@@ -376,3 +376,43 @@ fn preparing_compiles_the_plan_the_executions_open() {
     }
     assert_eq!(session.plan_stats().plan_lowerings, 0);
 }
+
+/// Point reads and index walks are recognized from the bound tree, so they
+/// decide names, literals and residuals exactly as the query program does.
+/// The shapes below are compared with a session that plans every execution
+/// generically.
+#[test]
+fn direct_plans_match_the_generic_program() {
+    let engine = Engine::in_memory().unwrap();
+    let mut direct = seed(&engine);
+    let mut generic = engine.session(SessionConfig::oracle());
+    generic.set_plan_controls(PlanControls {
+        generic_only: true,
+        ..PlanControls::default()
+    });
+    let cases: [(&str, Vec<Value>); 6] = [
+        ("SELECT name FROM a WHERE id = ?", vec![Value::Int64(7)]),
+        ("SELECT name, grp AS g FROM a WHERE id = ? AND grp > -1", vec![Value::Int64(7)]),
+        ("SELECT a.name FROM a WHERE ? = a.id AND name <> 'n1'", vec![Value::Int64(1)]),
+        ("SELECT id FROM b WHERE aid = ? ORDER BY aid", vec![Value::Int64(3)]),
+        ("SELECT id, id FROM a WHERE id = ?", vec![Value::Int64(9)]),
+        ("SELECT name FROM a WHERE id = ?", vec![Value::Null]),
+    ];
+    for (sql, binds) in &cases {
+        direct.reset_plan_stats();
+        for _ in 0..2 {
+            assert_eq!(
+                rows(&mut direct, sql, binds),
+                rows(&mut generic, sql, binds),
+                "{sql} {binds:?}"
+            );
+        }
+        assert_eq!(direct.plan_stats().simple_selects, 2, "{sql}");
+    }
+    // A correlated body names its outer column without a qualifier.
+    let sql = "SELECT id, (SELECT COUNT(*) FROM b WHERE aid = grp) FROM a WHERE id <= ? ORDER BY id";
+    assert_eq!(
+        rows(&mut direct, sql, &[Value::Int64(6)]),
+        rows(&mut generic, sql, &[Value::Int64(6)]),
+    );
+}

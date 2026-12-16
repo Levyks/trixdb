@@ -22,6 +22,7 @@ use trixdb_ir::expr::{
 };
 
 use super::compiled::{CompiledQuery, open_query};
+use super::direct::DirectPlan;
 use super::{
     LogicalQuery, QueryColumnUsage, ReadContext, access_path, bind,
     build_operators, map_bound_children,
@@ -143,6 +144,18 @@ impl QueryProgram {
         } else {
             physical.plan.output_schema().to_vec()
         })
+    }
+
+    /// The direct point or index walk that runs this statement without
+    /// operators, when its shape has one.
+    pub(crate) fn direct_select(&self) -> Option<DirectPlan> {
+        DirectPlan::select(&self.logical, self.catalog_generation)
+    }
+
+    /// The per-outer-row evaluation of a subquery body without operators, when
+    /// its shape allows one.
+    pub(crate) fn direct_subquery(&self) -> Option<DirectPlan> {
+        DirectPlan::subquery(&self.logical, self.catalog_generation)
     }
 
     /// Result columns of every execution of this program.

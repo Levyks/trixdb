@@ -14,7 +14,7 @@ use crate::planner::{
     QueryProgram, QueryColumnUsage, ReadContext, analyze_query_column_usage,
     plan_query,
 };
-use crate::simple_plan::{SimpleSelectPlan, compile_simple_select};
+use crate::planner::direct::{self, DirectPlan};
 use super::*;
 
 pub(crate) type ExactProbeHit = (Arc<ParsedStatement>, Arc<str>, Option<Arc<[Value]>>);
@@ -41,7 +41,7 @@ pub(crate) struct TextCacheEntry {
     /// [`trixdb_ir::BindKey`] (schema, search path, dialect, modes, NLS
     /// formats, time zone, package context, language epoch and collation).
     /// `None` inside records that the statement has no direct path.
-    simple_plan: Option<(u64, trixdb_ir::BindKey, Option<Arc<SimpleSelectPlan>>)>,
+    simple_plan: Option<(u64, trixdb_ir::BindKey, Option<Arc<DirectPlan>>)>,
     query_program: Option<(
         u64,
         trixdb_ir::BindKey,
@@ -334,11 +334,10 @@ impl TextCache {
     pub(super) fn simple_plan(
         &mut self,
         sql: &str,
-        query: &sqlparser::ast::Query,
-        layout: &crate::params::BindLayout,
         config: &LanguageState,
         pinned: &crate::catalog::CatalogState,
-    ) -> Option<Arc<SimpleSelectPlan>> {
+        compile: impl FnOnce() -> Option<DirectPlan>,
+    ) -> Option<Arc<DirectPlan>> {
         let generation = pinned.generation();
         let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();
         let cached = self
@@ -358,7 +357,7 @@ impl TextCache {
         }
         // Compile strictly against the caller's pinned catalog cut so the
         // cached generation label always matches the compiled definitions (G05.B).
-        let plan = compile_simple_select(query, pinned, config, layout).map(Arc::new);
+        let plan = compile().map(Arc::new);
         if plan.is_some() {
             self.compilations += 1;
         }
@@ -455,7 +454,7 @@ impl Session {
         query: &sqlparser::ast::Query,
         layout: &crate::params::BindLayout,
         pinned: &crate::catalog::CatalogState,
-    ) -> Option<Arc<SimpleSelectPlan>> {
+    ) -> Option<Arc<DirectPlan>> {
         if self.instrumentation.controls.disable_cache || self.instrumentation.controls.generic_only
         {
             return None;
@@ -467,8 +466,39 @@ impl Session {
             Some(rights) => rights.scoped_config(&self.language),
             None => std::borrow::Cow::Borrowed(&self.language),
         };
+        let cut_rights = self.rights_context(pinned);
+        let storage = &self.engine.inner.storage;
         self.text_cache
-            .simple_plan(sql, query, layout, &config, pinned)
+            .simple_plan(sql, &config, pinned, || {
+                // Binding reads no rows; the transaction only completes the
+                // binder's context.
+                let probe = storage.begin().ok()?;
+                let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&probe));
+                let nulls: Vec<Value> = vec![Value::Null; layout.arity];
+                let ctx = ReadContext {
+                    txn: &probe,
+                    frozen: &frozen,
+                    catalog: pinned,
+                    config: &config,
+                    binds: &nulls,
+                    layout,
+                    partition_trace: None,
+                    explain_only: false,
+                    view_path: &[],
+                    instr: None,
+                    cancel: trixdb_core::cancel::Cancel::never(),
+                    subquery_outer: None,
+                    outer_used_out: None,
+                    storage: None,
+                    catalog_pin: None,
+                    pending_stat_churn: None,
+                    for_update: None,
+                    cte_rows: &[],
+                    rights: cut_rights,
+                    slots: None,
+                };
+                direct::compile(query, &ctx)
+            })
             .inspect(|_| {
                 instr.stats.count(&instr.stats.simple_plan_cache_hits, 1);
             })
@@ -543,7 +573,7 @@ impl Session {
             self.check_privileges(&pin, &parsed)?;
         }
         let mut prepared_usage: Option<Arc<QueryColumnUsage>> = None;
-        let mut prepared_simple: Option<Arc<SimpleSelectPlan>> = None;
+        let mut prepared_simple: Option<Arc<DirectPlan>> = None;
         let mut prepared_program: Option<Arc<QueryProgram>> = None;
         let (kind, columns) = match &parsed.statement {
             _ if matches!(
@@ -594,13 +624,6 @@ impl Session {
                     slots: None,
                 };
                 let usage = Arc::new(analyze_query_column_usage(query, self.language.dialect));
-                let simple = compile_simple_select(
-                    query,
-                    &pin,
-                    &self.language,
-                    &parsed.bind_layout,
-                )
-                .map(Arc::new);
                 // Also kept beside a direct path, for the values it declines.
                 let program = {
                     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Lowering);
@@ -627,7 +650,10 @@ impl Session {
                     }
                 };
                 prepared_usage = Some(usage);
-                prepared_simple = simple;
+                prepared_simple = program
+                    .as_ref()
+                    .and_then(|program| program.direct_select())
+                    .map(Arc::new);
                 prepared_program = program;
                 drop(probe);
                 (
@@ -1373,7 +1399,7 @@ pub(super) fn object_version_matches(
 
 /// Conservatively parameterizes literal-only single `SELECT ... WHERE` equality/range
 /// predicates into positional binds (`:1` / `?`) so varying literal predicates
-/// share one parsed statement, column-usage analysis, `SimpleSelectPlan`, and
+/// share one parsed statement, column-usage analysis, `DirectPlan`, and
 /// `QueryProgram`. Returns `None` for any construct whose semantics could
 /// depend on literal form (e.g. `ORDER BY 1`, arithmetic, typed literals, subqueries).
 pub(super) fn try_normalize_literals(

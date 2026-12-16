@@ -1,82 +1,77 @@
-//! Conservative cached execution plans for simple single-table SELECTs.
+//! Direct plans: a point read or index walk over one base table that runs
+//! without building operators.
 //!
-//! This is deliberately not a general prepared-plan cache. It handles the
-//! dominant embedded OLTP shape—direct column projection over one base table
-//! with ANDed column/bind comparisons—and falls back to the ordinary binder
-//! and planner for every other query. Cached plans are keyed by catalog
-//! generation, so DDL and interval-partition publication force recompilation.
+//! A [`DirectPlan`] is a specialization of the bound logical tree, so names,
+//! literal types and clause legality are decided by the binder alone. It is
+//! taken only when the tree is a column projection of one table under ANDed
+//! column comparisons; every other tree runs its compiled query program.
 
 use std::sync::Arc;
 
-use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, LimitClause, OrderByKind, Query, Select, SelectFlavor,
-    SelectItem, SetExpr, TableFactor, Value as AstValue,
-};
+use sqlparser::ast::{Query, SetExpr, TableFactor};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
+use trixdb_executor::operators::{Executor, compare_keys_for_sort};
+use trixdb_executor::{IndexWalk, RangeBinding, RawEvalResult, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::RangeProgram;
+use trixdb_ir::expr::{AggregateFunc, BoundExpr};
 use trixdb_ir::{BinaryOp, CompareOp};
-use trixdb_executor::{IndexWalk, RangeBinding};
+use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
+use trixdb_planner::simplify;
 use trixdb_planner::{IndexRangeChoice, RangeConjunct, RangeOrder, choose_index_range};
 use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
 
+use super::{LogicalPlan, LogicalQuery, ReadContext, analyze_query_column_usage, bind};
 use crate::catalog::TableDef;
 use crate::config::LanguageState;
 use crate::controls::PlanInstrumentation;
-use trixdb_executor::operators::{Executor, compare_keys_for_sort};
-use trixdb_ir::expr::BoundExpr;
-use trixdb_ir::Scope;
-use crate::ident::normalize_ident;
-use crate::planner::{object_name_parts, resolve_schema_name};
-use trixdb_executor::{RawEvalResult, partitions_for_scan, scan_table_rows};
-use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
 
-const MAX_MATERIALIZED_SIMPLE_LIMIT: usize = 1024;
+const MAX_MATERIALIZED_LIMIT: usize = 1024;
 
-pub(crate) enum FastSimpleOutput {
+pub(crate) enum DirectOutput {
     Rows(Vec<ColumnMeta>, Vec<Row>),
     Stream(Box<dyn Executor>, Vec<ColumnMeta>),
 }
 
 #[derive(Clone, Copy)]
-enum SimpleReadView<'a> {
+enum ReadView<'a> {
     Txn(&'a Transaction),
     Snapshot(&'a dyn KvSnapshot),
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SimpleSelectPlan {
+pub(crate) struct DirectPlan {
     pub(crate) catalog_generation: u64,
     /// True when the predicate equality-constrains every column of a unique
     /// key, capping the result at one row regardless of bind values. The
-    /// materializing fast path may only fire then (E4) unless a small constant
+    /// materializing path may only fire then (E4) unless a small constant
     /// `row_limit` is proven with an ordered index scan; unbounded scans
-    /// stream through [`trixdb_executor::IndexRangeExec`] or the generic pipeline.
+    /// stream through [`trixdb_executor::IndexRangeExec`] or the query program.
     pub(crate) uniquely_bounded: bool,
     pub(crate) row_limit: Option<usize>,
     table: Arc<TableDef>,
-    projection: Vec<SimpleProjection>,
+    projection: Vec<Projection>,
     is_count_star: bool,
     projection_unique: bool,
-    predicate: Vec<SimpleComparison>,
-    sort_keys: Vec<SimpleSortKey>,
+    predicate: Vec<Conjunct>,
+    sort_keys: Vec<DirectSortKey>,
     needed_columns: Vec<bool>,
     proj_needed_columns: Vec<bool>,
     output_schema: Vec<ColumnMeta>,
-    direct_point: Option<DirectPointSpec>,
-    direct_index_range: Option<DirectIndexRangeSpec>,
+    direct_point: Option<PointSpec>,
+    direct_index_range: Option<IndexSpec>,
 }
 
-/// Compiled index access: the typed range program plus the SQL operands that
-/// feed its bounds. Built once with the plan; executions only supply values.
+/// Compiled index access: the typed range program plus the operands that feed
+/// its bounds. Built once with the plan; executions only supply values.
 #[derive(Debug, Clone)]
-struct DirectIndexRangeSpec {
+struct IndexSpec {
     range: RangeProgram,
     /// Bound slot `n` in `range` takes the value of `probes[n]`.
-    probes: Vec<SimpleOperand>,
+    probes: Vec<Operand>,
     residual_indices: Vec<usize>,
 }
 
-impl SimpleSelectPlan {
+impl DirectPlan {
     /// True when this plan has a direct execution path (either point lookup
     /// or index-ordered range scan).
     pub(crate) fn has_direct_path(&self) -> bool {
@@ -87,8 +82,8 @@ impl SimpleSelectPlan {
     /// proves it. Used to check a typed NULL against the prepared parameter.
     pub(crate) fn bind_data_types(&self, arity: usize) -> Vec<Option<DataType>> {
         let mut types = vec![None; arity];
-        let mut record = |ty: &DataType, op: &SimpleOperand| {
-            if let SimpleOperand::Bind { index, .. } = op
+        let mut record = |ty: &DataType, op: &Operand| {
+            if let Operand::Bind { index } = op
                 && let Some(slot) = types.get_mut(*index)
                 && slot.is_none()
             {
@@ -97,8 +92,8 @@ impl SimpleSelectPlan {
         };
         for cmp in &self.predicate {
             match (&cmp.left, &cmp.right) {
-                (SimpleOperand::Column { data_type, .. }, other)
-                | (other, SimpleOperand::Column { data_type, .. }) => record(data_type, other),
+                (Operand::Column { data_type, .. }, other)
+                | (other, Operand::Column { data_type, .. }) => record(data_type, other),
                 _ => {}
             }
         }
@@ -107,40 +102,40 @@ impl SimpleSelectPlan {
 }
 
 #[derive(Debug, Clone)]
-struct DirectPointSpec {
-    target: DirectPointTarget,
-    /// Indices into `SimpleSelectPlan::predicate` that still need in-memory
+struct PointSpec {
+    target: PointTarget,
+    /// Indices into `DirectPlan::predicate` that still need in-memory
     /// checking after decoding the single row.
     residual_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
-enum DirectPointTarget {
+enum PointTarget {
     PrimaryKey {
-        keys: Vec<(DataType, Domain, SimpleOperand)>,
+        keys: Vec<(DataType, Domain, Operand)>,
     },
     UniqueIndex {
         index_id: u32,
-        keys: Vec<(DataType, Domain, SimpleOperand)>,
+        keys: Vec<(DataType, Domain, Operand)>,
     },
 }
 
 #[derive(Debug, Clone)]
-enum SimpleProjection {
+enum Projection {
     Column { source_idx: usize },
     Literal(Value),
     CountStar,
 }
 
 #[derive(Debug, Clone)]
-struct SimpleComparison {
-    left: SimpleOperand,
+struct Conjunct {
+    left: Operand,
     op: CompareOp,
-    right: SimpleOperand,
+    right: Operand,
 }
 
 #[derive(Debug, Clone)]
-struct SimpleSortKey {
+struct DirectSortKey {
     source_idx: usize,
     /// The sorted column's domain.
     domain: trixdb_core::Domain,
@@ -149,7 +144,7 @@ struct SimpleSortKey {
 }
 
 #[derive(Debug, Clone)]
-enum SimpleOperand {
+enum Operand {
     Column {
         index: usize,
         data_type: DataType,
@@ -160,33 +155,29 @@ enum SimpleOperand {
         domain: Domain,
     },
     OuterCol { index: usize },
-    Bind { index: usize, text: String },
-    /// Compile-time constant. Literals convert exactly once at compilation
-    /// through the same exact-numeric and string-normalization rules the
-    /// generic binder applies — cached plans stay bind-independent.
+    Bind { index: usize },
+    /// A literal as the binder converted it for its comparison.
     Literal(Value),
 }
 
-/// Compile `query` into the conservative simple-select shape, or return `None`
-/// so the caller uses the fully general planner. Compilation deliberately
-/// rejects ambiguous constructs rather than duplicating all binder behavior.
-/// Cardinality proof for the fast-path gate: every column of the primary key
-/// or of one unique index carries an equality comparison, so at most one row
-/// can match no matter what values the binds take. Oracle partial-NULL
-/// composite-key duplication does not weaken this — a fully
-/// equality-constrained key either matches nothing (any NULL constant never
-/// compares equal) or one exact key value, which uniqueness stores once.
-fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[SimpleComparison]) -> bool {
+/// Cardinality proof for the materializing gate: every column of the primary
+/// key or of one unique index carries an equality comparison, so at most one
+/// row can match no matter what values the binds take. Oracle partial-NULL
+/// composite-key duplication does not weaken this: a fully equality-constrained
+/// key either matches nothing (any NULL constant never compares equal) or one
+/// exact key value, which uniqueness stores once.
+fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[Conjunct]) -> bool {
     let mut equality_columns = std::collections::BTreeSet::new();
     for comparison in predicate {
         // `a = b` between two columns bounds neither; outer-row columns are
         // constants of one evaluation.
         let (column, other) = match (&comparison.left, &comparison.right) {
-            (SimpleOperand::Column { index, .. }, other)
-            | (other, SimpleOperand::Column { index, .. }) => (*index, other),
+            (Operand::Column { index, .. }, other) | (other, Operand::Column { index, .. }) => {
+                (*index, other)
+            }
             _ => continue,
         };
-        if comparison.op == CompareOp::Eq && !matches!(other, SimpleOperand::Column { .. }) {
+        if comparison.op == CompareOp::Eq && !matches!(other, Operand::Column { .. }) {
             equality_columns.insert(column);
         }
     }
@@ -211,357 +202,293 @@ fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[SimpleComparison]
     })
 }
 
-pub(crate) fn compile_simple_select(
-    query: &Query,
-    catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
-    layout: &crate::params::BindLayout,
-) -> Option<SimpleSelectPlan> {
-    compile_simple_select_internal(query, catalog, config, layout, None, false)
-        // A statement uses this plan only for its direct point and index
-        // walks; every other shape runs its compiled query program.
-        .filter(SimpleSelectPlan::has_direct_path)
-}
-
-/// Compile a scalar or EXISTS subquery into a bind-and-outer-row reusable plan
-/// when it matches the conservative single-table shape.
-pub(crate) fn compile_simple_subquery(
-    query: &Query,
-    catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
-    layout: &crate::params::BindLayout,
-    outer_scope: &Scope,
-) -> Option<SimpleSelectPlan> {
-    compile_simple_select_internal(query, catalog, config, layout, Some(outer_scope), true)
-}
-
-fn parse_constant_simple_limit(query: &Query) -> Option<Option<usize>> {
-    fn lit_usize(expr: &Expr) -> Option<usize> {
-        let Expr::Value(val) = expr else {
-            return None;
-        };
-        let AstValue::Number(text, false) = &val.value else {
-            return None;
-        };
-        text.parse::<usize>().ok()
-    }
-    if query.limit_clause.is_some() && query.fetch.is_some() {
+/// The direct plan of a statement that has no compiled program yet. `None`
+/// covers both a shape without a direct path and a query that does not bind;
+/// the caller's program reports the error.
+pub(crate) fn compile(query: &Query, ctx: &ReadContext<'_, '_>) -> Option<DirectPlan> {
+    // Only a single-table block can produce one, so other statements are not
+    // bound here.
+    let single_table = query.with.is_none()
+        && query.locks.is_empty()
+        && matches!(query.body.as_ref(), SetExpr::Select(select)
+            if select.from.len() == 1
+                && select.from[0].joins.is_empty()
+                && matches!(select.from[0].relation, TableFactor::Table { .. }));
+    if !single_table {
         return None;
     }
-    if let Some(limit_clause) = &query.limit_clause {
-        let LimitClause::LimitOffset {
-            limit: Some(limit_expr),
-            offset: None,
-            limit_by,
-        } = limit_clause
-        else {
-            return None;
-        };
-        if !limit_by.is_empty() {
+    let usage = analyze_query_column_usage(query, ctx.config.dialect);
+    let logical = bind::bind_query_template(query, ctx, &usage).ok().flatten()?;
+    DirectPlan::select(
+        &simplify::optimize_logical(logical),
+        ctx.catalog.generation(),
+    )
+}
+
+impl DirectPlan {
+    /// The direct point or index walk of a statement's bound tree.
+    pub(crate) fn select(logical: &LogicalQuery, catalog_generation: u64) -> Option<Self> {
+        if logical.used_outer {
             return None;
         }
-        return Some(Some(lit_usize(limit_expr)?));
+        Self::recognize(logical, catalog_generation, false).filter(Self::has_direct_path)
     }
-    if let Some(fetch) = &query.fetch {
-        if fetch.with_ties || fetch.percent {
+
+    /// A scalar or `EXISTS` subquery body that is evaluated per outer row
+    /// without building operators, whichever access path it takes.
+    pub(crate) fn subquery(logical: &LogicalQuery, catalog_generation: u64) -> Option<Self> {
+        if logical.limit.is_some() {
             return None;
         }
-        let n = match &fetch.quantity {
-            None => 1,
-            Some(expr) => lit_usize(expr)?,
+        Self::recognize(logical, catalog_generation, true)
+    }
+
+    fn recognize(
+        logical: &LogicalQuery,
+        catalog_generation: u64,
+        subquery: bool,
+    ) -> Option<Self> {
+        if !logical.recursion.is_empty()
+            || logical.locks.is_some()
+            || logical.window.is_some()
+            || logical.deferred_projection.is_some()
+            || logical.offset != 0
+        {
+            return None;
+        }
+        let row_limit = match logical.limit {
+            Some(limit) => Some(usize::try_from(limit).ok()?),
+            None => None,
         };
-        return Some(Some(n));
-    }
-    Some(None)
-}
-
-fn compile_simple_select_internal(
-    query: &Query,
-    catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
-    layout: &crate::params::BindLayout,
-    outer_scope: Option<&Scope>,
-    allow_subquery_shapes: bool,
-) -> Option<SimpleSelectPlan> {
-    if query.with.is_some()
-        || !query.locks.is_empty()
-        || query.for_clause.is_some()
-        || query.settings.is_some()
-        || query.format_clause.is_some()
-        || !query.pipe_operators.is_empty()
-    {
-        return None;
-    }
-    if allow_subquery_shapes && (query.limit_clause.is_some() || query.fetch.is_some()) {
-        return None;
-    }
-    let row_limit = parse_constant_simple_limit(query)?;
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return None;
-    };
-    if !simple_select_shape(select) {
-        return None;
-    }
-    // Projections are compiled from direct column references only, so any
-    // sequence pseudocolumn — never a plain column — fails compilation here
-    // and falls back to the generic planner, whose deferred projection owns
-    // per-row allocation (Q2.2).
-
-    let table_with_joins = select.from.first()?;
-    if !table_with_joins.joins.is_empty() {
-        return None;
-    }
-    let TableFactor::Table {
-        name,
-        alias,
-        args,
-        with_hints,
-        partitions,
-        index_hints,
-        ..
-    } = &table_with_joins.relation
-    else {
-        return None;
-    };
-    if args.is_some()
-        || !with_hints.is_empty()
-        || !partitions.is_empty()
-        || !index_hints.is_empty()
-        || alias
-            .as_ref()
-            .is_some_and(|alias| !alias.columns.is_empty())
-    {
-        return None;
-    }
-    let parts = object_name_parts(name, config).ok()?;
-    let (schema, table_name) = resolve_schema_name(&parts, config);
-    let catalog_generation = catalog.generation();
-    let (object_schema, object) = catalog.resolve_object_name(&schema, &table_name);
-    let table = catalog.table(&object_schema, &object)?;
-    if catalog_generation != catalog.generation() {
-        return None;
-    }
-    let qualifier = alias
-        .as_ref()
-        .map(|alias| normalize_ident(&alias.name, config.dialect))
-        .unwrap_or_else(|| table_name.clone());
-
-    let mut projection = Vec::new();
-    let mut output_schema = Vec::new();
-    let mut needed_columns = vec![false; table.columns.len()];
-    let mut proj_needed_columns = vec![false; table.columns.len()];
-    let mut is_count_star = false;
-    if allow_subquery_shapes
-        && select.projection.len() == 1
-        && let Some(count_meta) = match_count_star(&select.projection[0], config)
-    {
-        is_count_star = true;
-        projection.push(SimpleProjection::CountStar);
-        output_schema.push(count_meta);
-    }
-    if !is_count_star {
-        for item in &select.projection {
-            let (expr, output_name) = match item {
-                SelectItem::UnnamedExpr(expr) => (
-                    expr,
-                    inferred_simple_column_name(expr, config).unwrap_or_else(|| "COL".to_string()),
-                ),
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    (expr, normalize_ident(alias, config.dialect))
+        let (relation, outputs) = match logical.body.as_ref() {
+            LogicalPlan::Project {
+                input,
+                exprs,
+                subqueries: None,
+                ..
+            } => (input, Some(exprs)),
+            LogicalPlan::Aggregate {
+                input,
+                group_exprs,
+                specs,
+                output_exprs,
+                having: None,
+                ..
+            } if subquery
+                && group_exprs.is_empty()
+                && matches!(specs.as_slice(), [spec]
+                    if spec.func == AggregateFunc::Count
+                        && spec.arg.is_none()
+                        && !spec.distinct
+                        && spec.ordered.is_none())
+                && matches!(output_exprs.as_slice(), [BoundExpr::AggregateRef(0)]) =>
+            {
+                (input, None)
+            }
+            _ => return None,
+        };
+        let (table, filter) = match relation.as_ref() {
+            LogicalPlan::TableScan(scan) if scan.scan_predicate.is_none() => (&scan.table, None),
+            LogicalPlan::Selection {
+                input,
+                direct_filter,
+                post_conjuncts,
+                subqueries: None,
+                ..
+            } if post_conjuncts.is_empty() => match input.as_ref() {
+                LogicalPlan::TableScan(scan)
+                    if direct_filter.is_some() || scan.scan_predicate.is_none() =>
+                {
+                    (&scan.table, direct_filter.as_ref())
                 }
                 _ => return None,
-            };
-            if let Some(source_idx) = column_reference(expr, &table, &qualifier, config) {
-                if matches!(item, SelectItem::UnnamedExpr(_))
-                    && inferred_simple_column_name(expr, config).is_none()
-                {
-                    return None;
+            },
+            _ => return None,
+        };
+        let table = Arc::clone(table);
+        let width = table.columns.len();
+        let mut needed_columns = vec![false; width];
+        let mut proj_needed_columns = vec![false; width];
+
+        let is_count_star = outputs.is_none();
+        let mut projection = Vec::new();
+        match outputs {
+            None => projection.push(Projection::CountStar),
+            Some(exprs) => {
+                for expr in exprs {
+                    match expr {
+                        // Positions past the table's columns are row numbers
+                        // and other appended values.
+                        BoundExpr::Column { index, .. } if *index < width => {
+                            needed_columns[*index] = true;
+                            proj_needed_columns[*index] = true;
+                            projection.push(Projection::Column { source_idx: *index });
+                        }
+                        BoundExpr::Literal(value) if subquery => {
+                            projection.push(Projection::Literal(value.clone()));
+                        }
+                        _ => return None,
+                    }
                 }
-                // Read in the session zone by the full planner.
-                if config.time_zone_minutes != 0
-                    && matches!(
-                        table.columns[source_idx].data_type,
-                        DataType::TimestampLtz { .. }
-                    )
-                {
-                    return None;
-                }
-                needed_columns[source_idx] = true;
-                proj_needed_columns[source_idx] = true;
-                projection.push(SimpleProjection::Column { source_idx });
-                output_schema.push(ColumnMeta::new(
-                    output_name,
-                    table.columns[source_idx].data_type.clone(),
-                    true,
-                ));
-            } else if allow_subquery_shapes
-                && let Expr::Value(val) = expr
-                && let Some(lit) = literal_from_ast(val, config)
-            {
-                let dt = literal_data_type(&lit);
-                projection.push(SimpleProjection::Literal(lit));
-                output_schema.push(ColumnMeta::new(output_name, dt, true));
-            } else {
-                return None;
             }
         }
-    }
-    if projection.is_empty() {
-        return None;
-    }
-    if is_count_star && query.order_by.is_some() {
-        return None;
-    }
-    let mut seen_cols = std::collections::BTreeSet::new();
-    let mut projection_unique = true;
-    for proj in &projection {
-        if let SimpleProjection::Column { source_idx } = proj
-            && !seen_cols.insert(*source_idx)
-        {
-            projection_unique = false;
-            break;
+        if projection.is_empty() {
+            return None;
         }
-    }
+        let mut seen_columns = std::collections::BTreeSet::new();
+        let projection_unique = projection.iter().all(|item| match item {
+            Projection::Column { source_idx } => seen_columns.insert(*source_idx),
+            _ => true,
+        });
 
-    let mut predicate = Vec::new();
-    if let Some(selection) = &select.selection {
-        let mut conjuncts = Vec::new();
-        collect_simple_conjuncts(selection, &mut conjuncts);
-        for conjunct in conjuncts {
-            let Expr::BinaryOp { left, op, right } = conjunct else {
-                return None;
-            };
-            let op = match op {
-                BinaryOperator::Eq => CompareOp::Eq,
-                BinaryOperator::NotEq => CompareOp::NotEq,
-                BinaryOperator::Gt => CompareOp::Gt,
-                BinaryOperator::GtEq => CompareOp::GtEq,
-                BinaryOperator::Lt => CompareOp::Lt,
-                BinaryOperator::LtEq => CompareOp::LtEq,
-                _ => return None,
-            };
-            let left = simple_operand(left, &table, &qualifier, config, layout, outer_scope)?;
-            let right = simple_operand(right, &table, &qualifier, config, layout, outer_scope)?;
-            for operand in [&left, &right] {
-                if let SimpleOperand::Column { index, .. } = operand {
+        let mut predicate = Vec::new();
+        if let Some(filter) = filter {
+            collect_conjuncts(filter, &table, subquery, &mut predicate)?;
+        }
+        for conjunct in &predicate {
+            for operand in [&conjunct.left, &conjunct.right] {
+                if let Operand::Column { index, .. } = operand {
                     needed_columns[*index] = true;
                 }
             }
-            predicate.push(SimpleComparison {
-                left,
-                op,
-                right,
-            });
         }
-    }
 
-    let mut sort_keys = Vec::new();
-    if let Some(order_by) = &query.order_by {
-        if order_by.interpolate.is_some() {
-            return None;
-        }
-        let OrderByKind::Expressions(expressions) = &order_by.kind else {
-            return None;
-        };
-        for order in expressions {
-            if order.with_fill.is_some() {
+        let output_width = logical.output_schema.len();
+        let mut sort_keys = Vec::new();
+        if let Some(keys) = &logical.order_by {
+            if is_count_star {
                 return None;
             }
-            let source_idx = if let Expr::Identifier(ident) = &order.expr {
-                let output_name = normalize_ident(ident, config.dialect);
-                let matches = output_schema
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, column)| column.name == output_name)
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>();
-                match matches.as_slice() {
-                    [output_index] => match projection[*output_index] {
-                        SimpleProjection::Column { source_idx } => source_idx,
+            for key in keys {
+                let BoundExpr::Column { index, .. } = &key.expr else {
+                    return None;
+                };
+                let source_idx = if *index < output_width {
+                    match projection.get(*index)? {
+                        Projection::Column { source_idx } => *source_idx,
                         _ => return None,
-                    },
-                    [] => column_reference(&order.expr, &table, &qualifier, config)?,
-                    _ => return None,
-                }
-            } else {
-                column_reference(&order.expr, &table, &qualifier, config)?
-            };
-            needed_columns[source_idx] = true;
-            let desc = order.options.asc == Some(false);
-            sort_keys.push(SimpleSortKey {
-                domain: table.columns.get(source_idx)?.domain.clone(),
-                source_idx,
-                desc,
-                nulls_first: order
-                    .options
-                    .nulls_first
-                    .unwrap_or_else(|| config.dialect.default_nulls_first(desc)),
-            });
+                    }
+                } else if logical.carry_input_for_order && *index - output_width < width {
+                    *index - output_width
+                } else {
+                    return None;
+                };
+                needed_columns[source_idx] = true;
+                sort_keys.push(DirectSortKey {
+                    source_idx,
+                    domain: table.columns[source_idx].domain.clone(),
+                    desc: key.desc,
+                    nulls_first: key.nulls_first,
+                });
+            }
         }
+
+        let uniquely_bounded = uniquely_bounded_by_equality(&table, &predicate);
+        let direct_point = if !subquery
+            && sort_keys.is_empty()
+            && table.partition.is_none()
+            && !predicate.is_empty()
+        {
+            build_point_spec(&table, &predicate)
+        } else {
+            None
+        };
+        let direct_index_range =
+            if !subquery && table.partition.is_none() && direct_point.is_none() {
+                build_index_spec(&table, &predicate, &sort_keys, row_limit)
+            } else {
+                None
+            };
+        if row_limit.is_some() && !uniquely_bounded && direct_index_range.is_none() {
+            return None;
+        }
+
+        Some(Self {
+            catalog_generation,
+            uniquely_bounded,
+            row_limit,
+            table,
+            projection,
+            is_count_star,
+            projection_unique,
+            predicate,
+            sort_keys,
+            needed_columns,
+            proj_needed_columns,
+            output_schema: logical.output_schema.clone(),
+            direct_point,
+            direct_index_range,
+        })
     }
+}
 
-    let uniquely_bounded = uniquely_bounded_by_equality(&table, &predicate);
-    let direct_point = if !is_count_star
-        && outer_scope.is_none()
-        && sort_keys.is_empty()
-        && table.partition.is_none()
-        && !predicate.is_empty()
-    {
-        build_direct_point_spec(&table, &predicate)
-    } else {
-        None
-    };
-    let direct_index_range = if !is_count_star
-        && outer_scope.is_none()
-        && table.partition.is_none()
-        && direct_point.is_none()
-    {
-        build_direct_index_range_spec(&table, &predicate, &sort_keys, row_limit)
-    } else {
-        None
-    };
-
-    if row_limit.is_some() && !uniquely_bounded && direct_index_range.is_none() {
+/// Flatten an `AND` chain of column comparisons, or `None` when any conjunct
+/// is something else.
+fn collect_conjuncts(
+    expr: &BoundExpr,
+    table: &TableDef,
+    subquery: bool,
+    out: &mut Vec<Conjunct>,
+) -> Option<()> {
+    let BoundExpr::Binary { left, op, right } = expr else {
         return None;
-    }
-
-    Some(SimpleSelectPlan {
-        catalog_generation,
-        uniquely_bounded,
-        row_limit,
-        table,
-        projection,
-        is_count_star,
-        projection_unique,
-        predicate,
-        sort_keys,
-        needed_columns,
-        proj_needed_columns,
-        output_schema,
-        direct_point,
-        direct_index_range,
-    })
+    };
+    let op = match op {
+        BinaryOp::And => {
+            collect_conjuncts(left, table, subquery, out)?;
+            return collect_conjuncts(right, table, subquery, out);
+        }
+        BinaryOp::Eq => CompareOp::Eq,
+        BinaryOp::NotEq => CompareOp::NotEq,
+        BinaryOp::Lt => CompareOp::Lt,
+        BinaryOp::LtEq => CompareOp::LtEq,
+        BinaryOp::Gt => CompareOp::Gt,
+        BinaryOp::GtEq => CompareOp::GtEq,
+        _ => return None,
+    };
+    let operand = |expr: &BoundExpr| match expr {
+        BoundExpr::Column {
+            index,
+            data_type,
+            declared,
+        } => table.columns.get(*index).map(|column| Operand::Column {
+            index: *index,
+            data_type: data_type.clone(),
+            declared: declared.clone(),
+            domain: column.domain.clone(),
+        }),
+        BoundExpr::Literal(value) => Some(Operand::Literal(value.clone())),
+        BoundExpr::BindSlot { index, .. } => Some(Operand::Bind { index: *index }),
+        BoundExpr::Outer { index, .. } if subquery => Some(Operand::OuterCol { index: *index }),
+        _ => None,
+    };
+    out.push(Conjunct {
+        left: operand(left)?,
+        op,
+        right: operand(right)?,
+    });
+    Some(())
 }
 
 /// A `column <op> constant-or-bind` comparison with the column on the left.
-fn column_probe(comparison: &SimpleComparison) -> Option<(usize, CompareOp, &SimpleOperand)> {
+fn column_probe(comparison: &Conjunct) -> Option<(usize, CompareOp, &Operand)> {
     let (column, op, probe) = match (&comparison.left, &comparison.right) {
-        (SimpleOperand::Column { index, .. }, probe) => (*index, comparison.op, probe),
-        (probe, SimpleOperand::Column { index, .. }) => (*index, comparison.op.flip(), probe),
+        (Operand::Column { index, .. }, probe) => (*index, comparison.op, probe),
+        (probe, Operand::Column { index, .. }) => (*index, comparison.op.flip(), probe),
         _ => return None,
     };
     match probe {
-        SimpleOperand::Bind { .. } | SimpleOperand::Literal(_) => Some((column, op, probe)),
-        SimpleOperand::Column { .. } | SimpleOperand::OuterCol { .. } => None,
+        Operand::Bind { .. } | Operand::Literal(_) => Some((column, op, probe)),
+        Operand::Column { .. } | Operand::OuterCol { .. } => None,
     }
 }
 
-fn build_direct_index_range_spec(
+fn build_index_spec(
     table: &TableDef,
-    predicate: &[SimpleComparison],
-    sort_keys: &[SimpleSortKey],
+    predicate: &[Conjunct],
+    sort_keys: &[DirectSortKey],
     row_limit: Option<usize>,
-) -> Option<DirectIndexRangeSpec> {
+) -> Option<IndexSpec> {
     let order = match sort_keys {
         [] => None,
         [key] => Some(RangeOrder {
@@ -608,18 +535,18 @@ fn build_direct_index_range_spec(
     let residual_indices = (0..predicate.len())
         .filter(|index| covered[0] != Some(*index) && covered[1] != Some(*index))
         .collect();
-    Some(DirectIndexRangeSpec {
+    Some(IndexSpec {
         range,
         probes,
         residual_indices,
     })
 }
 
-fn build_direct_point_spec(
+fn build_point_spec(
     table: &TableDef,
-    predicate: &[SimpleComparison],
-) -> Option<DirectPointSpec> {
-    let find_eq = |col_idx: usize| -> Option<(usize, SimpleOperand)> {
+    predicate: &[Conjunct],
+) -> Option<PointSpec> {
+    let find_eq = |col_idx: usize| -> Option<(usize, Operand)> {
         predicate.iter().enumerate().find_map(|(pred_idx, cmp)| {
             let (column, op, probe) = column_probe(cmp)?;
             (column == col_idx && op == CompareOp::Eq).then(|| (pred_idx, probe.clone()))
@@ -647,8 +574,8 @@ fn build_direct_point_spec(
             let residual_indices = (0..predicate.len())
                 .filter(|idx| !covered.contains(idx))
                 .collect();
-            return Some(DirectPointSpec {
-                target: DirectPointTarget::PrimaryKey { keys },
+            return Some(PointSpec {
+                target: PointTarget::PrimaryKey { keys },
                 residual_indices,
             });
         }
@@ -675,8 +602,8 @@ fn build_direct_point_spec(
             let residual_indices = (0..predicate.len())
                 .filter(|idx| !covered.contains(idx))
                 .collect();
-            return Some(DirectPointSpec {
-                target: DirectPointTarget::UniqueIndex {
+            return Some(PointSpec {
+                target: PointTarget::UniqueIndex {
                     index_id: index.id,
                     keys,
                 },
@@ -688,256 +615,14 @@ fn build_direct_point_spec(
     None
 }
 
-fn simple_select_shape(select: &Select) -> bool {
-    let group_by_empty = match &select.group_by {
-        GroupByExpr::Expressions(exprs, modifiers) => exprs.is_empty() && modifiers.is_empty(),
-        GroupByExpr::All(_) => false,
-    };
-    select.optimizer_hints.is_empty()
-        && select.distinct.is_none()
-        && select.select_modifiers.is_none()
-        && select.top.is_none()
-        && !select.top_before_distinct
-        && select.exclude.is_none()
-        && select.into.is_none()
-        && select.from.len() == 1
-        && select.lateral_views.is_empty()
-        && select.prewhere.is_none()
-        && select.connect_by.is_empty()
-        && group_by_empty
-        && select.cluster_by.is_empty()
-        && select.distribute_by.is_empty()
-        && select.sort_by.is_empty()
-        && select.having.is_none()
-        && select.named_window.is_empty()
-        && select.qualify.is_none()
-        && !select.window_before_qualify
-        && select.value_table_mode.is_none()
-        && matches!(select.flavor, SelectFlavor::Standard)
-}
-
-fn inferred_simple_column_name(expr: &Expr, config: &LanguageState) -> Option<String> {
-    match expr {
-        Expr::Identifier(ident) => Some(normalize_ident(ident, config.dialect)),
-        Expr::CompoundIdentifier(parts) => parts
-            .last()
-            .map(|part| normalize_ident(part, config.dialect)),
-        _ => None,
-    }
-}
-
-fn column_reference(
-    expr: &Expr,
-    table: &TableDef,
-    qualifier: &str,
-    config: &LanguageState,
-) -> Option<usize> {
-    let column = match expr {
-        Expr::Identifier(ident) => normalize_ident(ident, config.dialect),
-        Expr::CompoundIdentifier(parts) => {
-            let normalized = parts
-                .iter()
-                .map(|part| normalize_ident(part, config.dialect))
-                .collect::<Vec<_>>();
-            let matches_qualifier = match normalized.as_slice() {
-                [candidate, _] => candidate == qualifier,
-                // Mirror the general binder's terminal-table fallback for
-                // schema.table.column references. In particular, an aliased
-                // table cannot be referenced through its original table name.
-                [_, table_name, _] => table_name == qualifier,
-                _ => false,
-            };
-            if !matches_qualifier {
-                return None;
-            }
-            normalized.last()?.clone()
-        }
-        _ => return None,
-    };
-    table.column_index(&column)
-}
-
-fn match_count_star(item: &SelectItem, config: &LanguageState) -> Option<ColumnMeta> {
-    let (expr, output_name) = match item {
-        SelectItem::UnnamedExpr(expr) => (expr, "COUNT(*)".to_string()),
-        SelectItem::ExprWithAlias { expr, alias } => {
-            (expr, normalize_ident(alias, config.dialect))
-        }
-        _ => return None,
-    };
-    let Expr::Function(func) = expr else {
-        return None;
-    };
-    if func.filter.is_some() || func.over.is_some() || !func.within_group.is_empty() {
-        return None;
-    }
-    let name = func.name.0.last()?.as_ident()?;
-    if !name.value.eq_ignore_ascii_case("COUNT") {
-        return None;
-    }
-    let sqlparser::ast::FunctionArguments::List(list) = &func.args else {
-        return None;
-    };
-    if list.duplicate_treatment.is_some() || list.args.len() != 1 {
-        return None;
-    }
-    match &list.args[0] {
-        sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Wildcard) => {
-            Some(ColumnMeta::new(output_name, DataType::Int64, true))
-        }
-        _ => None,
-    }
-}
-
-fn literal_from_ast(value: &sqlparser::ast::ValueWithSpan, config: &LanguageState) -> Option<Value> {
-    match &value.value {
-        AstValue::Number(text, _) => {
-            if !text.contains(['.', 'e', 'E']) {
-                if let Ok(v) = text.parse::<i64>() {
-                    Some(Value::Int64(v))
-                } else {
-                    trixdb_core::numeric::parse_exact_decimal(text).ok().map(Value::Decimal)
-                }
-            } else {
-                trixdb_core::numeric::parse_exact_decimal(text).ok().map(Value::Decimal)
-            }
-        }
-        AstValue::SingleQuotedString(s)
-        | AstValue::DoubleQuotedString(s)
-        | AstValue::EscapedStringLiteral(s)
-        | AstValue::UnicodeStringLiteral(s)
-        | AstValue::NationalStringLiteral(s) => Some(if config.empty_string_as_null && s.is_empty() {
-            Value::Null
-        } else {
-            Value::Varchar(s.clone())
-        }),
-        AstValue::QuoteDelimitedStringLiteral(s) | AstValue::NationalQuoteDelimitedStringLiteral(s) => {
-            Some(if config.empty_string_as_null && s.value.is_empty() {
-                Value::Null
-            } else {
-                Value::Varchar(s.value.clone())
-            })
-        }
-        AstValue::Null => Some(Value::Null),
-        AstValue::Boolean(b) => Some(Value::Bool(*b)),
-        _ => None,
-    }
-}
-
-fn literal_data_type(value: &Value) -> DataType {
-    match value {
-        Value::Null => DataType::Varchar { max_len: None },
-        Value::Bool(_) => DataType::Bool,
-        Value::Int64(_) => DataType::Int64,
-        Value::Float64(_) => DataType::Float64,
-        Value::Decimal(_) => DataType::Decimal {
-            precision: None,
-            scale: None,
-        },
-        Value::Varchar(_) => DataType::Varchar { max_len: None },
-        Value::Timestamp(_) => DataType::timestamp(),
-        Value::TimestampTz { .. } => DataType::TimestampTz { precision: 6 },
-        Value::Time(_) => DataType::Time { precision: 6 },
-        Value::IntervalYm(_) => DataType::IntervalYm { precision: 9 },
-        Value::IntervalDs(_) => DataType::IntervalDs {
-            day_precision: 9,
-            fraction_precision: 6,
-        },
-        Value::Bytes(_) => DataType::Bytes,
-    }
-}
-
-fn outer_column_reference(
-    expr: &Expr,
-    outer: &Scope,
-    config: &LanguageState,
-) -> Option<usize> {
-    let Expr::CompoundIdentifier(parts) = expr else {
-        return None;
-    };
-    let normalized = parts
-        .iter()
-        .map(|part| normalize_ident(part, config.dialect))
-        .collect::<Vec<_>>();
-    let (qualifier, column) = match normalized.as_slice() {
-        [qualifier, column] => (qualifier.as_str(), column.as_str()),
-        [_, table_name, column] => (table_name.as_str(), column.as_str()),
-        _ => return None,
-    };
-    outer.resolve(Some(qualifier), column).ok()
-}
-
-fn simple_operand(
-    expr: &Expr,
-    table: &TableDef,
-    qualifier: &str,
-    config: &LanguageState,
-    layout: &crate::params::BindLayout,
-    outer_scope: Option<&Scope>,
-) -> Option<SimpleOperand> {
-    if let Some(index) = column_reference(expr, table, qualifier, config) {
-        return Some(SimpleOperand::Column {
-            index,
-            data_type: table.columns[index].data_type.clone(),
-            declared: table.columns[index].declared.clone(),
-            domain: table.columns[index].domain.clone(),
-        });
-    }
-    if let Expr::Value(value) = expr {
-        // Literal operands compile as constants — the exact same conversions the
-        // generic binder performs (D exactness: integer-or-decimal, never a
-        // rounding parse; empty-string normalization per dialect).
-        if let Some(lit) = literal_from_ast(value, config) {
-            return Some(SimpleOperand::Literal(lit));
-        }
-        let AstValue::Placeholder(text) = &value.value else {
-            return None;
-        };
-        // Placeholders carry internal occurrence ids fixed at parse time. Slots
-        // are looked up, never allocated here, so cached plans are independent of
-        // compilation visitation order.
-        let id = crate::params::BindLayout::decode_internal(text)?;
-        let occurrence = layout.occurrence(id)?;
-        let label = match &occurrence.label {
-            crate::params::BindLabel::Numbered(number) => format!(":{number}"),
-            crate::params::BindLabel::Named { spelling, .. } => spelling.clone(),
-            crate::params::BindLabel::Anonymous => "?".to_string(),
-        };
-        return Some(SimpleOperand::Bind {
-            index: occurrence.slot as usize,
-            text: label,
-        });
-    }
-    if let Some(outer) = outer_scope
-        && let Some(index) = outer_column_reference(expr, outer, config)
-    {
-        return Some(SimpleOperand::OuterCol { index });
-    }
-    None
-}
-
-fn collect_simple_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    if let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::And,
-        right,
-    } = expr
-    {
-        collect_simple_conjuncts(left, out);
-        collect_simple_conjuncts(right, out);
-    } else {
-        out.push(expr);
-    }
-}
-
 fn operand_bound(
-    operand: &SimpleOperand,
+    operand: &Operand,
     binds: &[Value],
     outer_row: Option<&[Value]>,
     config: &LanguageState,
 ) -> Result<BoundExpr, DbError> {
     match operand {
-        SimpleOperand::Column {
+        Operand::Column {
             index,
             data_type,
             declared,
@@ -947,7 +632,7 @@ fn operand_bound(
             data_type: data_type.clone(),
             declared: declared.clone(),
         }),
-        SimpleOperand::OuterCol { index } => {
+        Operand::OuterCol { index } => {
             let value = outer_row
                 .and_then(|values| values.get(*index))
                 .cloned()
@@ -958,10 +643,10 @@ fn operand_bound(
             };
             Ok(BoundExpr::Literal(value))
         }
-        SimpleOperand::Bind { index, text } => {
+        Operand::Bind { index } => {
             let Some(value) = binds.get(*index) else {
                 return Err(DbError::TypeMismatch(format!(
-                    "bind `{text}` requires value at index {index}, but only {} values were supplied",
+                    "bind requires value at index {index}, but only {} values were supplied",
                     binds.len()
                 )));
             };
@@ -971,12 +656,12 @@ fn operand_bound(
             };
             Ok(BoundExpr::Literal(value))
         }
-        SimpleOperand::Literal(value) => Ok(BoundExpr::Literal(value.clone())),
+        Operand::Literal(value) => Ok(BoundExpr::Literal(value.clone())),
     }
 }
 
 fn instantiate_predicate(
-    plan: &SimpleSelectPlan,
+    plan: &DirectPlan,
     binds: &[Value],
     outer_row: Option<&[Value]>,
     config: &LanguageState,
@@ -1004,8 +689,8 @@ fn instantiate_predicate(
 /// path is chosen from the instantiated bounds, so each row can take a point,
 /// range, index or full read.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_simple_select_with_outer(
-    plan: &SimpleSelectPlan,
+pub(crate) fn execute_with_outer(
+    plan: &DirectPlan,
     txn: &Transaction,
     frozen: &trixdb_storage::FrozenReadView,
     catalog: &crate::catalog::CatalogState,
@@ -1017,7 +702,7 @@ pub(crate) fn execute_simple_select_with_outer(
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Err(DbError::Internal(
-            "stale simple SELECT plan reached execution".into(),
+            "stale direct plan reached execution".into(),
         ));
     }
     let effective_limit = match (plan.row_limit, row_limit) {
@@ -1121,7 +806,7 @@ pub(crate) fn execute_simple_select_with_outer(
     if sorting {
         let mut input_sorted = true;
         for pair in filtered.windows(2) {
-            if compare_simple_rows_for_sort(&pair[0], &pair[1], &plan.sort_keys)
+            if compare_rows_for_sort(&pair[0], &pair[1], &plan.sort_keys)
                 == std::cmp::Ordering::Greater
             {
                 input_sorted = false;
@@ -1129,7 +814,7 @@ pub(crate) fn execute_simple_select_with_outer(
             }
         }
         if !input_sorted {
-            filtered.sort_by(|a, b| compare_simple_rows_for_sort(a, b, &plan.sort_keys));
+            filtered.sort_by(|a, b| compare_rows_for_sort(a, b, &plan.sort_keys));
         }
         if let Some(limit) = effective_limit
             && filtered.len() > limit
@@ -1145,7 +830,7 @@ pub(crate) fn execute_simple_select_with_outer(
         if plan.projection_unique {
             for projection in &plan.projection {
                 match projection {
-                    SimpleProjection::Column { source_idx } => {
+                    Projection::Column { source_idx } => {
                         let Some(value) = source.get_mut(*source_idx) else {
                             return Err(DbError::Internal(format!(
                                 "row column index {} out of bounds",
@@ -1154,14 +839,14 @@ pub(crate) fn execute_simple_select_with_outer(
                         };
                         values.push(std::mem::replace(value, Value::Null));
                     }
-                    SimpleProjection::Literal(lit) => values.push(lit.clone()),
-                    SimpleProjection::CountStar => unreachable!("handled above"),
+                    Projection::Literal(lit) => values.push(lit.clone()),
+                    Projection::CountStar => unreachable!("handled above"),
                 }
             }
         } else {
             for projection in &plan.projection {
                 match projection {
-                    SimpleProjection::Column { source_idx } => {
+                    Projection::Column { source_idx } => {
                         let Some(value) = source.get(*source_idx) else {
                             return Err(DbError::Internal(format!(
                                 "row column index {} out of bounds",
@@ -1170,8 +855,8 @@ pub(crate) fn execute_simple_select_with_outer(
                         };
                         values.push(value.clone());
                     }
-                    SimpleProjection::Literal(lit) => values.push(lit.clone()),
-                    SimpleProjection::CountStar => unreachable!("handled above"),
+                    Projection::Literal(lit) => values.push(lit.clone()),
+                    Projection::CountStar => unreachable!("handled above"),
                 }
             }
         }
@@ -1180,7 +865,7 @@ pub(crate) fn execute_simple_select_with_outer(
     Ok((plan.output_schema.clone(), out))
 }
 
-fn compare_simple_rows_for_sort(a: &Row, b: &Row, keys: &[SimpleSortKey]) -> std::cmp::Ordering {
+fn compare_rows_for_sort(a: &Row, b: &Row, keys: &[DirectSortKey]) -> std::cmp::Ordering {
     for key in keys {
         let ordering = compare_keys_for_sort(
             Some(&key.domain),
@@ -1196,28 +881,28 @@ fn compare_simple_rows_for_sort(a: &Row, b: &Row, keys: &[SimpleSortKey]) -> std
     std::cmp::Ordering::Equal
 }
 
-fn eval_simple_operand_value<'a>(
-    operand: &'a SimpleOperand,
+fn eval_operand<'a>(
+    operand: &'a Operand,
     row_vals: Option<&'a [Value]>,
     binds: &'a [Value],
     config: &LanguageState,
 ) -> Result<std::borrow::Cow<'a, Value>, DbError> {
     use std::borrow::Cow;
     match operand {
-        SimpleOperand::Column { index, .. } => {
+        Operand::Column { index, .. } => {
             let row = row_vals.ok_or_else(|| {
                 DbError::Internal("column operand in point key lookup".into())
             })?;
             Ok(Cow::Borrowed(&row[*index]))
         }
-        SimpleOperand::OuterCol { .. } => Err(DbError::Internal(
+        Operand::OuterCol { .. } => Err(DbError::Internal(
             "outer column operand in non-subquery direct lookup".into(),
         )),
-        SimpleOperand::Literal(v) => Ok(Cow::Borrowed(v)),
-        SimpleOperand::Bind { index, text } => {
+        Operand::Literal(v) => Ok(Cow::Borrowed(v)),
+        Operand::Bind { index } => {
             let Some(val) = binds.get(*index) else {
                 return Err(DbError::TypeMismatch(format!(
-                    "bind `{text}` requires value at index {index}, but only {} values were supplied",
+                    "bind requires value at index {index}, but only {} values were supplied",
                     binds.len()
                 )));
             };
@@ -1248,19 +933,19 @@ fn align_declared<'a>(
     }
 }
 
-fn eval_simple_comparison_on_row(
-    cmp: &SimpleComparison,
+fn eval_conjunct_on_row(
+    cmp: &Conjunct,
     row_vals: &[Value],
     binds: &[Value],
     config: &LanguageState,
 ) -> Result<bool, DbError> {
-    let mut left = eval_simple_operand_value(&cmp.left, Some(row_vals), binds, config)?;
-    let mut right = eval_simple_operand_value(&cmp.right, Some(row_vals), binds, config)?;
+    let mut left = eval_operand(&cmp.left, Some(row_vals), binds, config)?;
+    let mut right = eval_operand(&cmp.right, Some(row_vals), binds, config)?;
     match (&cmp.left, &cmp.right) {
-        (SimpleOperand::Column { domain, declared, .. }, _) => {
+        (Operand::Column { domain, declared, .. }, _) => {
             right = align_declared(domain, declared, right);
         }
-        (_, SimpleOperand::Column { domain, declared, .. }) => {
+        (_, Operand::Column { domain, declared, .. }) => {
             left = align_declared(domain, declared, left);
         }
         _ => {}
@@ -1274,29 +959,29 @@ fn eval_simple_comparison_on_row(
 type DirectQueryRows = (Vec<ColumnMeta>, Vec<Row>);
 
 #[inline]
-fn eval_simple_cmp_raw(
+fn eval_conjunct_raw(
     raw: &key_codec::RawV2Row<'_>,
-    cmp: &SimpleComparison,
+    cmp: &Conjunct,
     binds: &[Value],
     config: &LanguageState,
 ) -> Result<RawEvalResult, DbError> {
     use key_codec::RawCol;
     let (col_idx, col_ty, domain, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
-        (SimpleOperand::Column { index, data_type, declared, domain }, other) => {
+        (Operand::Column { index, data_type, declared, domain }, other) => {
             (*index, data_type, domain, declared.as_str(), cmp.op, other)
         }
-        (other, SimpleOperand::Column { index, data_type, declared, domain }) => {
+        (other, Operand::Column { index, data_type, declared, domain }) => {
             (*index, data_type, domain, declared.as_str(), cmp.op.flip(), other)
         }
         _ => return Ok(RawEvalResult::Fallback),
     };
-    if matches!(other, SimpleOperand::Column { .. } | SimpleOperand::OuterCol { .. }) {
+    if matches!(other, Operand::Column { .. } | Operand::OuterCol { .. }) {
         return Ok(RawEvalResult::Fallback);
     }
     let rhs = align_declared(
         domain,
         declared,
-        eval_simple_operand_value(other, None, binds, config)?,
+        eval_operand(other, None, binds, config)?,
     );
     if rhs.is_null() {
         return Ok(RawEvalResult::Reject);
@@ -1356,7 +1041,7 @@ fn eval_simple_cmp_raw(
 #[inline]
 fn eval_residual_and_decode(
     bytes: &[u8],
-    plan: &SimpleSelectPlan,
+    plan: &DirectPlan,
     residual_indices: &[usize],
     binds: &[Value],
     config: &LanguageState,
@@ -1367,7 +1052,7 @@ fn eval_residual_and_decode(
     if !full_decode && let Some(raw_row) = key_codec::RawV2Row::parse(bytes)? {
         let mut fallback = false;
         for &pred_idx in residual_indices {
-            match eval_simple_cmp_raw(&raw_row, &plan.predicate[pred_idx], binds, config)? {
+            match eval_conjunct_raw(&raw_row, &plan.predicate[pred_idx], binds, config)? {
                 RawEvalResult::Reject => {
                     if let Some(instr) = instr {
                         instr.stats.count(&instr.stats.projected_row_decodes, 1);
@@ -1410,7 +1095,7 @@ fn eval_residual_and_decode(
     };
     crate::rowstore::decode_scanned_row_into(bytes, needed, instr, row_vals)?;
     for &pred_idx in residual_indices {
-        if !eval_simple_comparison_on_row(&plan.predicate[pred_idx], row_vals, binds, config)? {
+        if !eval_conjunct_on_row(&plan.predicate[pred_idx], row_vals, binds, config)? {
             return Ok(false);
         }
     }
@@ -1418,16 +1103,16 @@ fn eval_residual_and_decode(
 }
 
 #[inline]
-fn project_row_vals(plan: &SimpleSelectPlan, row_vals: &mut [Value]) -> Result<Row, DbError> {
+fn project_row_vals(plan: &DirectPlan, row_vals: &mut [Value]) -> Result<Row, DbError> {
     let mut out_vals = Vec::with_capacity(plan.projection.len());
     if plan.projection_unique {
         for proj in &plan.projection {
             match proj {
-                SimpleProjection::Column { source_idx } => {
+                Projection::Column { source_idx } => {
                     out_vals.push(std::mem::replace(&mut row_vals[*source_idx], Value::Null));
                 }
-                SimpleProjection::Literal(lit) => out_vals.push(lit.clone()),
-                SimpleProjection::CountStar => {
+                Projection::Literal(lit) => out_vals.push(lit.clone()),
+                Projection::CountStar => {
                     return Err(DbError::Internal("unexpected COUNT(*) in row projection".into()));
                 }
             }
@@ -1435,11 +1120,11 @@ fn project_row_vals(plan: &SimpleSelectPlan, row_vals: &mut [Value]) -> Result<R
     } else {
         for proj in &plan.projection {
             match proj {
-                SimpleProjection::Column { source_idx } => {
+                Projection::Column { source_idx } => {
                     out_vals.push(row_vals[*source_idx].clone());
                 }
-                SimpleProjection::Literal(lit) => out_vals.push(lit.clone()),
-                SimpleProjection::CountStar => {
+                Projection::Literal(lit) => out_vals.push(lit.clone()),
+                Projection::CountStar => {
                     return Err(DbError::Internal("unexpected COUNT(*) in row projection".into()));
                 }
             }
@@ -1448,9 +1133,9 @@ fn project_row_vals(plan: &SimpleSelectPlan, row_vals: &mut [Value]) -> Result<R
     Ok(Row::new(out_vals))
 }
 
-/// SQL side of the index range operator: selective decode, typed residual
+/// Frontend side of the index range operator: selective decode, typed residual
 /// comparisons and projection of one base row.
-struct SimpleRowDecoder<P, C> {
+struct DirectRowDecoder<P, C> {
     plan: P,
     config: C,
     binds: Vec<Value>,
@@ -1458,13 +1143,13 @@ struct SimpleRowDecoder<P, C> {
     row_vals: Vec<Value>,
 }
 
-impl<P, C> trixdb_executor::RowDecoder for SimpleRowDecoder<P, C>
+impl<P, C> trixdb_executor::RowDecoder for DirectRowDecoder<P, C>
 where
-    P: std::ops::Deref<Target = SimpleSelectPlan> + Send,
+    P: std::ops::Deref<Target = DirectPlan> + Send,
     C: std::borrow::Borrow<LanguageState> + Send,
 {
     fn decode(&mut self, bytes: &[u8]) -> Result<Option<Row>, DbError> {
-        let plan: &SimpleSelectPlan = &self.plan;
+        let plan: &DirectPlan = &self.plan;
         let Some(spec) = plan.direct_index_range.as_ref() else {
             return Err(DbError::Internal(
                 "index range decoder on a plan without a range".into(),
@@ -1492,11 +1177,11 @@ where
     }
 }
 
-/// Fast execution path on a read-only `KvSnapshot` (used by autocommit single-statement SELECTs)
-/// or any `SimpleSelectPlan` supporting direct point or index-range execution.
+/// Direct execution on a read-only `KvSnapshot`, used by autocommit
+/// single-statement SELECTs.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_fast_snapshot(
-    plan: &Arc<SimpleSelectPlan>,
+pub(crate) fn execute_snapshot(
+    plan: &Arc<DirectPlan>,
     snapshot: &Arc<dyn KvSnapshot>,
     snapshot_seq: u64,
     catalog: &crate::catalog::CatalogState,
@@ -1504,7 +1189,7 @@ pub(crate) fn execute_fast_snapshot(
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
-) -> Result<Option<FastSimpleOutput>, DbError> {
+) -> Result<Option<DirectOutput>, DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Ok(None);
     }
@@ -1513,7 +1198,7 @@ pub(crate) fn execute_fast_snapshot(
         return Ok(None);
     }
     if plan.row_limit == Some(0) {
-        return Ok(Some(FastSimpleOutput::Rows(
+        return Ok(Some(DirectOutput::Rows(
             plan.output_schema.clone(),
             Vec::new(),
         )));
@@ -1522,20 +1207,20 @@ pub(crate) fn execute_fast_snapshot(
         && let Some((schema, rows)) = try_execute_direct_point(
             plan,
             direct,
-            SimpleReadView::Snapshot(snapshot.as_ref()),
+            ReadView::Snapshot(snapshot.as_ref()),
             config,
             binds,
             instr_ref,
             cancel,
         )?
     {
-        return Ok(Some(FastSimpleOutput::Rows(schema, rows)));
+        return Ok(Some(DirectOutput::Rows(schema, rows)));
     }
     if let Some(spec) = &plan.direct_index_range {
         return try_execute_direct_index_range(
             plan,
             spec,
-            SimpleReadView::Snapshot(snapshot.as_ref()),
+            ReadView::Snapshot(snapshot.as_ref()),
             || Arc::new(FrozenReadView::from_snapshot(Arc::clone(snapshot), snapshot_seq)),
             config,
             binds,
@@ -1547,15 +1232,15 @@ pub(crate) fn execute_fast_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_fast_txn(
-    plan: &Arc<SimpleSelectPlan>,
+pub(crate) fn execute_txn(
+    plan: &Arc<DirectPlan>,
     txn: &Transaction,
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
-) -> Result<Option<FastSimpleOutput>, DbError> {
+) -> Result<Option<DirectOutput>, DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Ok(None);
     }
@@ -1564,7 +1249,7 @@ pub(crate) fn execute_fast_txn(
         return Ok(None);
     }
     if plan.row_limit == Some(0) {
-        return Ok(Some(FastSimpleOutput::Rows(
+        return Ok(Some(DirectOutput::Rows(
             plan.output_schema.clone(),
             Vec::new(),
         )));
@@ -1573,20 +1258,20 @@ pub(crate) fn execute_fast_txn(
         && let Some((schema, rows)) = try_execute_direct_point(
             plan,
             direct,
-            SimpleReadView::Txn(txn),
+            ReadView::Txn(txn),
             config,
             binds,
             instr_ref,
             cancel,
         )?
     {
-        return Ok(Some(FastSimpleOutput::Rows(schema, rows)));
+        return Ok(Some(DirectOutput::Rows(schema, rows)));
     }
     if let Some(spec) = &plan.direct_index_range {
         return try_execute_direct_index_range(
             plan,
             spec,
-            SimpleReadView::Txn(txn),
+            ReadView::Txn(txn),
             || Arc::new(FrozenReadView::capture(txn)),
             config,
             binds,
@@ -1599,24 +1284,24 @@ pub(crate) fn execute_fast_txn(
 
 #[allow(clippy::too_many_arguments)]
 fn try_execute_direct_index_range(
-    plan: &Arc<SimpleSelectPlan>,
-    spec: &DirectIndexRangeSpec,
-    view: SimpleReadView<'_>,
+    plan: &Arc<DirectPlan>,
+    spec: &IndexSpec,
+    view: ReadView<'_>,
     make_frozen: impl FnOnce() -> Arc<FrozenReadView>,
     config: &LanguageState,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
-) -> Result<Option<FastSimpleOutput>, DbError> {
+) -> Result<Option<DirectOutput>, DbError> {
     let binding = IndexWalk::bind(&spec.range, &plan.table, &mut |slot| {
         let operand = spec.probes.get(slot).ok_or_else(|| {
             DbError::Internal(format!("index range bound {slot} has no operand"))
         })?;
-        eval_simple_operand_value(operand, None, binds, config).map(|value| value.into_owned())
+        eval_operand(operand, None, binds, config).map(|value| value.into_owned())
     })?;
     let mut walk = match binding {
         RangeBinding::Empty => {
-            return Ok(Some(FastSimpleOutput::Rows(
+            return Ok(Some(DirectOutput::Rows(
                 plan.output_schema.clone(),
                 Vec::new(),
             )));
@@ -1634,9 +1319,9 @@ fn try_execute_direct_index_range(
     }
 
     if let Some(limit) = plan.row_limit
-        && limit <= MAX_MATERIALIZED_SIMPLE_LIMIT
+        && limit <= MAX_MATERIALIZED_LIMIT
     {
-        let mut decoder = SimpleRowDecoder {
+        let mut decoder = DirectRowDecoder {
             plan: plan.as_ref(),
             config,
             binds: binds.to_vec(),
@@ -1650,7 +1335,7 @@ fn try_execute_direct_index_range(
             limit,
             &mut decoder,
         )?;
-        return Ok(Some(FastSimpleOutput::Rows(plan.output_schema.clone(), rows)));
+        return Ok(Some(DirectOutput::Rows(plan.output_schema.clone(), rows)));
     }
 
     // Unbounded result count (or huge LIMIT): stream lazily via Executor so
@@ -1658,7 +1343,7 @@ fn try_execute_direct_index_range(
     if plan.row_limit.is_some() {
         return Ok(None);
     }
-    let decoder = SimpleRowDecoder {
+    let decoder = DirectRowDecoder {
         plan: Arc::clone(plan),
         config: config.clone(),
         binds: binds.to_vec(),
@@ -1672,37 +1357,37 @@ fn try_execute_direct_index_range(
         plan.output_schema.clone(),
         cancel.clone(),
     );
-    Ok(Some(FastSimpleOutput::Stream(
+    Ok(Some(DirectOutput::Stream(
         Box::new(exec),
         plan.output_schema.clone(),
     )))
 }
 
-fn point_read<'a>(view: SimpleReadView<'a>) -> trixdb_executor::PointRead<'a> {
+fn point_read<'a>(view: ReadView<'a>) -> trixdb_executor::PointRead<'a> {
     match view {
-        SimpleReadView::Txn(txn) => trixdb_executor::PointRead::Txn(txn),
-        SimpleReadView::Snapshot(snapshot) => trixdb_executor::PointRead::Snapshot(snapshot),
+        ReadView::Txn(txn) => trixdb_executor::PointRead::Txn(txn),
+        ReadView::Snapshot(snapshot) => trixdb_executor::PointRead::Snapshot(snapshot),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn try_execute_direct_point(
-    plan: &SimpleSelectPlan,
-    direct: &DirectPointSpec,
-    view: SimpleReadView<'_>,
+    plan: &DirectPlan,
+    direct: &PointSpec,
+    view: ReadView<'_>,
     config: &LanguageState,
     binds: &[Value],
     instr: Option<&PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectQueryRows>, DbError> {
     let keys = match &direct.target {
-        DirectPointTarget::PrimaryKey { keys } | DirectPointTarget::UniqueIndex { keys, .. } => {
+        PointTarget::PrimaryKey { keys } | PointTarget::UniqueIndex { keys, .. } => {
             keys
         }
     };
     let mut key_values = Vec::with_capacity(keys.len());
     for (data_type, domain, operand) in keys {
-        let raw = eval_simple_operand_value(operand, None, binds, config)?;
+        let raw = eval_operand(operand, None, binds, config)?;
         if raw.is_null() {
             return Ok(Some((plan.output_schema.clone(), Vec::new())));
         }
@@ -1716,7 +1401,7 @@ fn try_execute_direct_point(
     }
     let read = point_read(view);
     let row_key = match &direct.target {
-        DirectPointTarget::PrimaryKey { .. } => {
+        PointTarget::PrimaryKey { .. } => {
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.point_scans, 1);
             }
@@ -1725,7 +1410,7 @@ fn try_execute_direct_point(
                 &key_values,
             )?)
         }
-        DirectPointTarget::UniqueIndex { index_id, .. } => {
+        PointTarget::UniqueIndex { index_id, .. } => {
             let index = plan
                 .table
                 .physical_indexes()

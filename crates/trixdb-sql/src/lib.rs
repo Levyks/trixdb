@@ -34,7 +34,6 @@ pub mod rowstore;
 pub mod seqproj;
 pub mod session;
 pub mod statistics;
-mod simple_plan;
 pub mod subquery_runner;
 pub(crate) mod mysql_vars;
 pub use trixdb_dialect_mysql::mysql_type;

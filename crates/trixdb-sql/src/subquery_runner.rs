@@ -2,7 +2,7 @@
 //!
 //! The executor owns demand-driven evaluation order, uncorrelated caching,
 //! cancellation and budgets (`executor::ScalarSubqueryEvaluator`). Everything
-//! that needs the parser AST, the planner, the simple-select fast path or the
+//! that needs the parser AST, the planner, the direct plans or the
 //! stored-routine host lives here. A captured query is compiled once into a
 //! program whose outer references are filled from each outer row; a query the
 //! binder cannot compile is re-planned from its syntax tree per row.
@@ -59,7 +59,7 @@ pub struct ScalarSubquerySpec {
     pub(crate) program: Option<std::sync::Arc<crate::planner::QueryProgram>>,
     /// Precompiled value-independent plan for simple single-table correlated
     /// or uncorrelated subqueries (zero AST re-analysis or re-planning per row).
-    pub(crate) simple_plan: Option<std::sync::Arc<crate::simple_plan::SimpleSelectPlan>>,
+    pub(crate) simple_plan: Option<std::sync::Arc<crate::planner::direct::DirectPlan>>,
     /// A stored function call: the qualified routine name. `query` then
     /// selects the call's arguments, and `data_type` is the return type.
     pub routine: Option<String>,
@@ -181,7 +181,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             } else {
                 Some(2)
             };
-            let (_, rows) = crate::simple_plan::execute_simple_select_with_outer(
+            let (_, rows) = crate::planner::direct::execute_with_outer(
                 simple,
                 txn,
                 &self.runtime.frozen,

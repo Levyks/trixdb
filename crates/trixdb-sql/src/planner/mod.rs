@@ -18,6 +18,7 @@ pub(crate) mod access_path;
 pub(crate) mod bind;
 pub(crate) mod compiled;
 mod cost;
+pub(crate) mod direct;
 pub(crate) mod program;
 mod recursive;
 mod pivot;

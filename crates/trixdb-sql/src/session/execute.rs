@@ -17,8 +17,8 @@ use crate::planner::{
     QueryColumnUsage, QueryProgram, ReadContext, plan_query,
     plan_query_with_column_usage,
 };
-use crate::simple_plan::{
-    FastSimpleOutput, SimpleSelectPlan, execute_fast_snapshot, execute_fast_txn,
+use crate::planner::direct::{
+    DirectOutput, DirectPlan, execute_snapshot, execute_txn,
 };
 use super::*;
 
@@ -56,7 +56,7 @@ pub(crate) enum StatementOutput {
 #[derive(Default)]
 pub(crate) struct Precompiled {
     pub(crate) usage: Option<Arc<QueryColumnUsage>>,
-    pub(crate) plan: Option<Arc<SimpleSelectPlan>>,
+    pub(crate) plan: Option<Arc<DirectPlan>>,
     pub(crate) program: Option<Arc<QueryProgram>>,
     /// Prepared-handle validity proof rechecked against the statement's
     /// actual pinned cut immediately before effects (G05.B).
@@ -65,7 +65,7 @@ pub(crate) struct Precompiled {
 
 pub(crate) struct PreparedQuery<'a> {
     pub(crate) column_usage: Option<&'a QueryColumnUsage>,
-    pub(crate) simple_plan: Option<Arc<SimpleSelectPlan>>,
+    pub(crate) simple_plan: Option<Arc<DirectPlan>>,
     pub(crate) query_program: Option<Arc<QueryProgram>>,
     pub(crate) compile_program: bool,
     pub(crate) compiled_program_out: &'a mut Option<Option<Arc<QueryProgram>>>,
@@ -1018,7 +1018,7 @@ impl Session {
                         st_add(&ST_ENTRY, st_entry_end.duration_since(start).as_nanos() as u64);
                     }
                     st_add(&ST_COUNT, 1);
-                    if let Some(fast) = execute_fast_snapshot(
+                    if let Some(fast) = execute_snapshot(
                         &plan,
                         &snapshot,
                         snapshot_seq,
@@ -1034,10 +1034,10 @@ impl Session {
                         let st_exec_end = st_clock();
                         st_add(&ST_EXEC, st_elapsed(st_entry_start));
                         let out = match fast {
-                            FastSimpleOutput::Rows(schema, rows) => {
+                            DirectOutput::Rows(schema, rows) => {
                                 StatementOutput::Done(DoneOutput::Rows { schema, rows })
                             }
-                            FastSimpleOutput::Stream(exec, schema) => {
+                            DirectOutput::Stream(exec, schema) => {
                                 let cancel_guard = cancel.flag_arc().map(|flag| {
                                     slot_guard.disarm();
                                     crate::prepared::CursorCancelGuard::new(
@@ -2564,7 +2564,7 @@ impl Session {
                     && query.locks.is_empty()
                     && !instr.controls.generic_only
                     && !instr.controls.force_base_scan
-                    && let Some(fast) = execute_fast_txn(
+                    && let Some(fast) = execute_txn(
                         plan,
                         txn,
                         catalog_state,
@@ -2577,10 +2577,10 @@ impl Session {
                     instr.stats.count(&instr.stats.simple_selects, 1);
                     return Ok((
                         match fast {
-                            FastSimpleOutput::Rows(schema, rows) => {
+                            DirectOutput::Rows(schema, rows) => {
                                 StatementOutput::Done(DoneOutput::Rows { schema, rows })
                             }
-                            FastSimpleOutput::Stream(exec, schema) => StatementOutput::Stream {
+                            DirectOutput::Stream(exec, schema) => StatementOutput::Stream {
                                 exec,
                                 schema,
                                 cancel: None,

@@ -252,7 +252,7 @@ pub(crate) struct Compiled {
     /// exactly while the handle's validity matches (the handle validation
     /// implies the plan's). Skips text-keyed cache lookups entirely on
     /// prepared re-execution. Holds its direct point or index walk.
-    pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
+    pub(crate) simple_plan: Option<Arc<crate::planner::direct::DirectPlan>>,
     /// Column usage analysis computed once at prepare.
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
     /// Compiled program for queries that bypass `simple_plan`.
@@ -272,7 +272,7 @@ pub(crate) struct Compiled {
 pub(crate) struct CompiledParts {
     pub(crate) sql: String,
     pub(crate) parsed: Arc<ParsedStatement>,
-    pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
+    pub(crate) simple_plan: Option<Arc<crate::planner::direct::DirectPlan>>,
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
     pub(crate) query_program: Option<Arc<crate::planner::QueryProgram>>,
     pub(crate) engine: Arc<crate::session::EngineInnerToken>,

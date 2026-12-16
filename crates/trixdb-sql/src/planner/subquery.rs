@@ -217,14 +217,10 @@ pub(crate) fn build_subquery_specs(
         let simple_plan = if routine.is_some() || capture.list || ctx.instr.as_ref().is_some_and(|i| i.controls.force_base_scan) {
             None
         } else {
-            crate::simple_plan::compile_simple_subquery(
-                &capture.query,
-                ctx.catalog,
-                ctx.config,
-                ctx.layout,
-                &capture.outer_scope,
-            )
-            .map(std::sync::Arc::new)
+            program
+                .as_ref()
+                .and_then(|program| program.direct_subquery())
+                .map(std::sync::Arc::new)
         };
         slot_types.push(data_type.clone());
         let spec = Arc::new(ScalarSubquerySpec {

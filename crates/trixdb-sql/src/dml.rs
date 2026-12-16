@@ -2275,14 +2275,10 @@ impl<'a> DmlSubqueryEval<'a> {
             let simple_plan = if capture.list {
                 None
             } else {
-                crate::simple_plan::compile_simple_subquery(
-                    &capture.query,
-                    catalog,
-                    config,
-                    layout,
-                    &capture.outer_scope,
-                )
-                .map(std::sync::Arc::new)
+                program
+                    .as_ref()
+                    .and_then(|program| program.direct_subquery())
+                    .map(std::sync::Arc::new)
             };
             let spec = std::sync::Arc::new(crate::subquery_runner::ScalarSubquerySpec {
                 routine: None,
@@ -2332,7 +2328,7 @@ impl<'a> DmlSubqueryEval<'a> {
             && simple.catalog_generation == self.catalog_pin.generation()
         {
             let row_limit = Some(if spec.first_row_only { 1 } else { 2 });
-            let (_, rows) = crate::simple_plan::execute_simple_select_with_outer(
+            let (_, rows) = crate::planner::direct::execute_with_outer(
                 simple,
                 txn,
                 self.frozen,
