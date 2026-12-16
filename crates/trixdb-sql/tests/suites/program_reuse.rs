@@ -1,0 +1,128 @@
+//! A generic query is compiled once per statement and opened once per
+//! execution. Bind values still choose the access path, and every execution
+//! matches a session that plans from the syntax tree each time.
+//! Source-only regression cases; not executed during the source pass.
+
+use trixdb_core::Value;
+use trixdb_sql::controls::PlanControls;
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
+
+fn rows(session: &mut Session, sql: &str, binds: &[Value]) -> Vec<Vec<Value>> {
+    let result = session.execute(sql, binds).unwrap();
+    let Outcome::Rows(cursor) = result.outcome else {
+        panic!("expected rows");
+    };
+    cursor
+        .into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values)
+        .collect()
+}
+
+fn seed(engine: &Engine) -> Session {
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE a(id NUMBER PRIMARY KEY, grp NUMBER, name VARCHAR2(20))",
+        "CREATE TABLE b(id NUMBER PRIMARY KEY, aid NUMBER)",
+        "CREATE INDEX b_aid ON b(aid)",
+    ] {
+        session.execute(sql, &[]).unwrap();
+    }
+    for id in 1..=40i64 {
+        session
+            .execute(
+                "INSERT INTO a VALUES(?, ?, ?)",
+                &[
+                    Value::Int64(id),
+                    Value::Int64(id % 4),
+                    Value::Varchar(format!("n{id}")),
+                ],
+            )
+            .unwrap();
+        session
+            .execute(
+                "INSERT INTO b VALUES(?, ?)",
+                &[Value::Int64(id), Value::Int64(id % 20 + 1)],
+            )
+            .unwrap();
+    }
+    session.execute("COMMIT", &[]).unwrap();
+    session
+}
+
+/// Join, grouping, a pushed-down conjunct, a filter the binds can make
+/// trivially true, and a set operation.
+const QUERIES: [&str; 4] = [
+    "SELECT a.grp, COUNT(*) FROM a JOIN b ON b.aid = a.id WHERE a.id >= ? GROUP BY a.grp ORDER BY a.grp",
+    "SELECT a.id, b.id FROM a, b WHERE a.id = b.aid AND a.id = ? ORDER BY b.id",
+    "SELECT a.id, b.id FROM a, b WHERE a.id = b.aid AND ? = 3 ORDER BY a.id, b.id",
+    "SELECT id FROM a WHERE grp = ? UNION ALL SELECT aid FROM b WHERE id < 3 ORDER BY 1",
+];
+
+fn binds() -> [Value; 4] {
+    [Value::Int64(1), Value::Int64(3), Value::Int64(19), Value::Null]
+}
+
+#[test]
+fn text_and_prepared_executions_reuse_one_program_and_match_fresh_planning() {
+    let engine = Engine::in_memory().unwrap();
+    let mut cached = seed(&engine);
+    let mut fresh = engine.session(SessionConfig::oracle());
+    fresh.set_plan_controls(PlanControls {
+        disable_cache: true,
+        ..PlanControls::default()
+    });
+    for sql in QUERIES {
+        cached.reset_plan_stats();
+        for value in binds() {
+            let binds = [value];
+            assert_eq!(
+                rows(&mut cached, sql, &binds),
+                rows(&mut fresh, sql, &binds),
+                "{sql} {binds:?}"
+            );
+        }
+        let stats = cached.plan_stats();
+        assert_eq!(stats.program_compiles, 1, "{sql}");
+        assert_eq!(stats.program_opens, 4, "{sql}");
+
+        cached.reset_plan_stats();
+        let statement = cached.prepare(sql).unwrap();
+        for value in binds() {
+            let binds = [value];
+            let result = cached.execute_prepared(&statement, &binds).unwrap();
+            let Outcome::Rows(cursor) = result.outcome else {
+                panic!("expected rows");
+            };
+            let prepared: Vec<Vec<Value>> = cursor
+                .into_rows()
+                .unwrap()
+                .into_iter()
+                .map(|row| row.values)
+                .collect();
+            assert_eq!(prepared, rows(&mut fresh, sql, &binds), "{sql} {binds:?}");
+        }
+        let stats = cached.plan_stats();
+        assert_eq!(stats.program_compiles, 1, "{sql}");
+        assert_eq!(stats.program_opens, 4, "{sql}");
+    }
+}
+
+#[test]
+fn a_statement_clock_is_not_compiled_into_a_program() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    session.reset_plan_stats();
+    for _ in 0..3 {
+        rows(
+            &mut session,
+            "SELECT grp, COUNT(*), SYSDATE FROM a GROUP BY grp",
+            &[],
+        );
+    }
+    let stats = session.plan_stats();
+    assert_eq!(stats.program_compiles, 0);
+    assert_eq!(stats.program_uncacheable, 1);
+    assert_eq!(stats.program_opens, 0);
+}
