@@ -1,7 +1,6 @@
 //! AST-to-`LogicalQuery` binder (name resolution, dialect rules, view expansion,
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
-use crate::config::CreationContextExt as _;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use trixdb_core::Decimal;
@@ -2862,7 +2861,20 @@ fn bind_table_factor<'t>(
                 view.qualified_name()
             )));
         }
-        let view_config = view.creation.caller_binding_config(ctx.config);
+        // A view binds under its creation language/name scope, with the
+        // caller's identity, formats, zone, display values and variables; the
+        // remaining transient session fields reset to binding defaults.
+        let mut view_config = ctx.config.clone();
+        view_config.dialect = view.creation.dialect;
+        view_config.schema = view.creation.schema.clone();
+        view_config.empty_string_as_null = view.creation.empty_string_as_null;
+        view_config.autocommit = false;
+        view_config.last_insert_id = 0;
+        view_config.row_count = -1;
+        view_config.warning_count = 0;
+        view_config.operator_budget_bytes = 1 << 30;
+        view_config.spill = None;
+        view_config.routine_package = None;
         let parsed = crate::parser::view_statement(ctx.catalog, &view)
             .map_err(|error| invalid_view_error(&view, error))?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
