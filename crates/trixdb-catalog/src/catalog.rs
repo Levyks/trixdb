@@ -807,7 +807,12 @@ impl CatalogState {
         &self.statistics
     }
 
-    pub fn with_forked_statistics(&self) -> Self {
+    /// This cut for an independent engine (memory template and its forks).
+    /// The immutable definition maps stay shared. Everything that can be
+    /// filled or mutated after publication is private to the result:
+    /// statistics, the trigger index, parsed view and default text, and the
+    /// compiled slot each program unit owns.
+    pub fn forked(&self) -> Self {
         Self {
             tables: self.tables.clone(),
             views: self.views.clone(),
@@ -818,12 +823,18 @@ impl CatalogState {
             grants: self.grants.clone(),
             comments: self.comments.clone(),
             synonyms: self.synonyms.clone(),
-            program_units: self.program_units.clone(),
+            program_units: Arc::new(
+                self.program_units
+                    .iter()
+                    // A cloned unit starts with an empty compiled slot.
+                    .map(|(key, unit)| (key.clone(), Arc::new(unit.as_ref().clone())))
+                    .collect(),
+            ),
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::new(self.statistics.fork_snapshot()),
-            unit_index: Arc::clone(&self.unit_index),
-            definitions: Arc::clone(&self.definitions),
+            unit_index: Arc::default(),
+            definitions: Arc::default(),
         }
     }
 
@@ -1315,7 +1326,7 @@ impl Catalog {
     pub fn from_pinned_state(state: Arc<CatalogState>) -> Self {
         let generation = state.generation;
         Self {
-            state: Arc::new(RwLock::new(Arc::new(state.with_forked_statistics()))),
+            state: Arc::new(RwLock::new(Arc::new(state.forked()))),
             next_generation: Arc::new(AtomicU64::new(generation + 1)),
         }
     }
