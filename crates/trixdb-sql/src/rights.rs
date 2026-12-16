@@ -38,7 +38,7 @@ use trixdb_core::{DbError, Dialect};
 use crate::catalog::CatalogState;
 use crate::config::CreationContext;
 use crate::config::CreationContextExt as _;
-use crate::effects::Effects;
+use trixdb_frontend_support::classify::Effects;
 use crate::parser::ParsedStatement;
 use crate::security::{Access, Subject};
 use crate::LanguageState;

@@ -26,7 +26,7 @@ use trixdb_ir::spec::JoinType;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
 use crate::expr::Binder;
 use trixdb_ir::{Scope, ScopeColumn};
-use crate::ident::{fold_unquoted, normalize_ident};
+use crate::ident::normalize_ident;
 
 use trixdb_planner::logical::{
     ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate,
@@ -2484,11 +2484,6 @@ fn expand_projection(
     Ok(out)
 }
 
-/// The heading Oracle gives an expression column written as `text`.
-pub(crate) fn oracle_heading_of(text: &str) -> String {
-    oracle_heading(text, &crate::params::BindLayout::default())
-}
-
 /// A query that the lowering passes will rewrite (a stored function call, a
 /// `ROWID`) heads its unaliased expression columns with the text the client
 /// wrote, not the rewritten form. Give those columns the heading as an alias
@@ -2534,16 +2529,21 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
         return std::borrow::Cow::Borrowed(query);
     }
     struct Pin<'l> {
-        layout: &'l crate::params::BindLayout,
+        layout: &'l trixdb_frontend_support::bind::BindLayout,
+        frontend: crate::dialect::Frontend,
     }
-    fn pin_set(set: &mut SetExpr, layout: &crate::params::BindLayout) {
+    fn pin_set(
+        set: &mut SetExpr,
+        layout: &trixdb_frontend_support::bind::BindLayout,
+        frontend: &crate::dialect::Frontend,
+    ) {
         match set {
             SetExpr::Select(select) => {
                 for item in &mut select.projection {
                     if let SelectItem::UnnamedExpr(expr) = item
                         && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
                     {
-                        let heading = oracle_heading(&expr.to_string(), layout);
+                        let heading = frontend.expression_heading(&expr.to_string(), layout);
                         let expr = expr.clone();
                         *item = SelectItem::ExprWithAlias {
                             expr,
@@ -2552,131 +2552,24 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
                     }
                 }
             }
-            SetExpr::SetOperation { left, .. } => pin_set(left, layout),
+            SetExpr::SetOperation { left, .. } => pin_set(left, layout, frontend),
             _ => {}
         }
     }
     impl VisitorMut for Pin<'_> {
         type Break = ();
         fn pre_visit_query(&mut self, query: &mut Query) -> std::ops::ControlFlow<()> {
-            pin_set(query.body.as_mut(), self.layout);
+            pin_set(query.body.as_mut(), self.layout, &self.frontend);
             std::ops::ControlFlow::Continue(())
         }
     }
     let mut owned = query.clone();
-    let mut pin = Pin { layout: ctx.layout };
+    let mut pin = Pin {
+        layout: ctx.layout,
+        frontend: ctx.config.frontend(),
+    };
     let _ = VisitMut::visit(&mut owned, &mut pin);
     std::borrow::Cow::Owned(owned)
-}
-
-/// Oracle heads an unaliased expression column with its text, upper-cased and
-/// without white space; only quoted identifiers keep theirs.
-fn oracle_heading(text: &str, layout: &crate::params::BindLayout) -> String {
-    let mut out = String::with_capacity(text.len());
-    let (mut literal, mut quoted) = (false, false);
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' if !quoted => literal = !literal,
-            '"' if !literal => quoted = !quoted,
-            // A placeholder token stands for the bind as written.
-            '\u{1}' => {
-                let mut id = String::new();
-                while let Some(digit) = chars.next_if(char::is_ascii_digit) {
-                    id.push(digit);
-                }
-                match id.parse().ok().and_then(|id| layout.occurrence(id)) {
-                    Some(occurrence) => match &occurrence.label {
-                        crate::params::BindLabel::Numbered(n) => out.push_str(&format!(":{n}")),
-                        crate::params::BindLabel::Named { spelling, .. } => {
-                            out.push(':');
-                            out.push_str(spelling);
-                        }
-                        crate::params::BindLabel::Anonymous => out.push('?'),
-                    },
-                    None => out.push('?'),
-                }
-                continue;
-            }
-            _ => {}
-        }
-        if quoted {
-            out.push(c);
-        } else if !c.is_whitespace() {
-            out.extend(c.to_uppercase());
-        }
-    }
-    // Interval types were respelled for the parser; head them as Oracle does.
-    for (token, spelled) in [
-        (trixdb_core::sqltext::INTERVAL_DS_TYPE, "INTERVALDAYTOSECOND"),
-        (trixdb_core::sqltext::INTERVAL_YM_TYPE, "INTERVALYEARTOMONTH"),
-    ] {
-        while let Some(at) = out.find(token) {
-            let end = out[at..].find(')').map_or(out.len(), |close| at + close + 1);
-            out.replace_range(at..end, spelled);
-        }
-    }
-    out = out.replace("DBMS_LOB.\"SUBSTR\"", "DBMS_LOB.SUBSTR");
-    out = trixdb_dialect_oracle::json_clause::unfold_heading(&out);
-    unspell_keep(&out)
-}
-
-/// Undo the parser's respelling of `agg(x) KEEP (DENSE_RANK FIRST ORDER BY k)`
-/// as `KEEP_FIRST_AGG(x) WITHIN GROUP (ORDER BY k)`, in an already
-/// white-space-free heading.
-fn unspell_keep(heading: &str) -> String {
-    let mut out = String::with_capacity(heading.len());
-    let mut rest = heading;
-    'scan: while let Some(at) = rest.find("KEEP_") {
-        let tail = &rest[at + 5..];
-        let (rank, tail) = if let Some(t) = tail.strip_prefix("FIRST_") {
-            ("FIRST", t)
-        } else if let Some(t) = tail.strip_prefix("LAST_") {
-            ("LAST", t)
-        } else {
-            out.push_str(&rest[..at + 5]);
-            rest = &rest[at + 5..];
-            continue;
-        };
-        let word_start = at == 0 || !rest.as_bytes()[at - 1].is_ascii_alphanumeric() && rest.as_bytes()[at - 1] != b'_';
-        let Some(open) = tail.find('(') else { break };
-        let close_of = |text: &str, open: usize| -> Option<usize> {
-            let mut depth = 0i32;
-            let (mut literal, mut quoted) = (false, false);
-            for (i, c) in text.char_indices().skip_while(|(i, _)| *i < open) {
-                match c {
-                    '\'' if !quoted => literal = !literal,
-                    '"' if !literal => quoted = !quoted,
-                    '(' if !literal && !quoted => depth += 1,
-                    ')' if !literal && !quoted => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(i);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        };
-        if let (true, Some(call_close)) = (word_start, close_of(tail, open)) {
-            let after = &tail[call_close + 1..];
-            if let Some(order) = after.strip_prefix("WITHINGROUP(")
-                && let Some(clause_close) = close_of(after, "WITHINGROUP".len())
-                && let Some(key) = order[..clause_close - "WITHINGROUP(".len()].strip_prefix("ORDERBY")
-            {
-                out.push_str(&rest[..at]);
-                out.push_str(&tail[..=call_close]);
-                out.push_str(&format!("KEEP(DENSE_RANK{rank}ORDERBY{key})"));
-                rest = &after[clause_close + 1..];
-                continue 'scan;
-            }
-        }
-        out.push_str(&rest[..at + 5]);
-        rest = &rest[at + 5..];
-    }
-    out.push_str(rest);
-    out
 }
 
 fn infer_expression_name(expr: &Expr, binder: &Binder<'_>) -> String {
@@ -2687,8 +2580,8 @@ fn infer_expression_name(expr: &Expr, binder: &Binder<'_>) -> String {
             .last()
             .map(|part| normalize_ident(part, dialect))
             .unwrap_or_else(|| "EXPR".into()),
-        other if crate::dialect::semantics_for(dialect).source_text_headings => oracle_heading(&other.to_string(), binder.layout()),
-        other => fold_unquoted(&other.to_string(), dialect),
+        other => crate::dialect::Frontend::for_dialect(dialect)
+            .expression_heading(&other.to_string(), binder.layout()),
     }
 }
 

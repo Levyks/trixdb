@@ -38,7 +38,7 @@ pub(crate) fn compile(
     insert: &Insert,
     table: &TableDef,
     config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
+    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
 ) -> Result<Option<Upsert>, DbError> {
     if insert.on.is_none() && !insert.replace_into && !insert.ignore {
         return Ok(None);

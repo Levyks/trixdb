@@ -2142,7 +2142,7 @@ impl Session {
         parsed: &ParsedStatement,
         insert: &sqlparser::ast::Insert,
         rows: &[Vec<Value>],
-        layout: &crate::params::BindLayout,
+        layout: &trixdb_frontend_support::bind::BindLayout,
         first_generated: &mut Option<u64>,
     ) -> Result<u64, crate::prepared::BatchFailure> {
         // The handle was validated and the batch authorized for this cut by
@@ -2376,7 +2376,7 @@ impl Session {
         program: &crate::dml::InsertProgram,
         pinned: &std::sync::Arc<crate::catalog::CatalogState>,
         args: &[Value],
-        layout: &crate::params::BindLayout,
+        layout: &trixdb_frontend_support::bind::BindLayout,
         first_rowid: Option<i64>,
         index: usize,
         has_sequence: bool,
@@ -2862,7 +2862,7 @@ impl Session {
                     txn,
                     &write_env,
                     config,
-                    crate::params::BindInputs::new(binds, &parsed.bind_layout),
+                    trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     sequence_currval,
                 )?;
@@ -2882,7 +2882,7 @@ impl Session {
                     txn,
                     &write_env,
                     config,
-                    crate::params::BindInputs::new(binds, &parsed.bind_layout),
+                    trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     &parsed.write_program,
                     sequence_currval,
@@ -2903,7 +2903,7 @@ impl Session {
                     txn,
                     &write_env,
                     config,
-                    crate::params::BindInputs::new(binds, &parsed.bind_layout),
+                    trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
                     &parsed.write_program,
                 )?;
@@ -2923,7 +2923,7 @@ impl Session {
                     txn,
                     &write_env,
                     config,
-                    crate::params::BindInputs::new(binds, &parsed.bind_layout),
+                    trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
                     merge,
                     sequence_currval,
                 )?;
@@ -3249,7 +3249,7 @@ fn compile_batch_insert_cells(
     insert: &sqlparser::ast::Insert,
     target_width: usize,
     config: &LanguageState,
-    layout: &crate::params::BindLayout,
+    layout: &trixdb_frontend_support::bind::BindLayout,
 ) -> Option<Vec<BatchInsertCell>> {
     let source = insert.source.as_ref()?;
     let sqlparser::ast::SetExpr::Values(values) = source.body.as_ref() else {
@@ -3277,7 +3277,7 @@ fn compile_batch_insert_cells(
         }
         if let sqlparser::ast::Expr::Value(v) = expr
             && let sqlparser::ast::Value::Placeholder(text) = &v.value
-            && let Some(id) = crate::params::BindLayout::decode_internal(text)
+            && let Some(id) = trixdb_frontend_support::bind::BindLayout::decode_internal(text)
             && let Some(occ) = layout.occurrence(id)
         {
             compiled.push(BatchInsertCell::BindSlot(occ.slot as usize));
@@ -3404,7 +3404,7 @@ fn instead_of_insert(
     txn: &mut Transaction,
     insert: &sqlparser::ast::Insert,
     (schema, name): (&str, &str),
-    layout: &crate::params::BindLayout,
+    layout: &trixdb_frontend_support::bind::BindLayout,
     binds: &[Value],
 ) -> Result<u64, DbError> {
     use crate::trigger::TriggerDriver;

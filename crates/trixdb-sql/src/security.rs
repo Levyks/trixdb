@@ -721,7 +721,7 @@ pub(crate) fn authorize_extension(
             OracleDdlCommand::AlterTable(alter) => own_or(&alter.table_name, "ALTER ANY TABLE"),
         },
         StatementExtension::InsertAll => {
-            let (targets, sources) = crate::dml::insert_all_objects(sql, context.dialect)?;
+            let (targets, sources) = trixdb_dialect_oracle::insert_all::objects(sql)?;
             let uses = targets
                 .iter()
                 .map(|name| (name, Action::Insert))

@@ -3,15 +3,14 @@
 use std::sync::Arc;
 
 use sqlparser::ast::Statement;
-use sqlparser::dialect::{MySqlDialect, OracleDialect};
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Token;
 use trixdb_core::DbError;
 
 use trixdb_core::Dialect;
 use trixdb_core::sqltext::skip_leading_comments;
-use trixdb_dialect_oracle::grammar as oracle;
 use trixdb_dialect_oracle::partition::PartitionClause;
+pub use trixdb_dialect_oracle::statement::StatementExtension;
+use trixdb_frontend_support::bind::BindLayout;
+use trixdb_frontend_support::classify::{Classification, Effects};
 
 #[derive(Debug, Clone)]
 pub struct ParsedStatement {
@@ -23,178 +22,73 @@ pub struct ParsedStatement {
     /// Lexical bind-slot assignment fixed at parse time. Every placeholder
     /// occurrence in `statement` is an internal occurrence token resolvable
     /// through this layout; slots can never depend on visitation order.
-    pub bind_layout: crate::params::BindLayout,
+    pub bind_layout: BindLayout,
     /// Set for the account and session statements sqlparser cannot read;
     /// `statement` is then a placeholder that nothing executes.
     pub account: Option<Box<trixdb_dialect_oracle::account::AccountStatement>>,
-    /// Seconds specified in Oracle `FOR UPDATE ... WAIT <n>` (extracted
-    /// pre-parse because `sqlparser` 0.62 only parses `NOWAIT`/`SKIP LOCKED`).
+    /// Seconds specified in Oracle `FOR UPDATE ... WAIT <n>`.
     pub for_update_wait: Option<u64>,
     /// Set for Oracle statements sqlparser cannot represent; `statement` is
     /// then a placeholder that nothing executes.
     pub extension: Option<Box<StatementExtension>>,
     /// Oracle `CREATE TABLE` clauses the sqlparser AST has no place for.
     pub create_hints: trixdb_dialect_oracle::ddl::OracleCreateHints,
-    /// What the statement can do, classified once when it is built.
-    effects: crate::effects::Effects,
+    /// What the statement is, classified once by its frontend.
+    class: Classification,
     /// The compiled form of an `UPDATE` or `DELETE`, built on first execution.
     pub(crate) write_program: crate::mutation_program::ProgramSlot,
 }
 
-#[derive(Debug, Clone)]
-pub enum StatementExtension {
-    Ddl(trixdb_dialect_oracle::ddl::OracleDdlCommand),
-    /// Multitable `INSERT ALL` / `INSERT FIRST`, parsed again by its executor.
-    InsertAll,
-}
-
 impl ParsedStatement {
     pub fn is_ddl(&self) -> bool {
-        match self.extension.as_deref() {
-            Some(StatementExtension::Ddl(_)) => true,
-            Some(StatementExtension::InsertAll) => false,
-            None => matches!(
-                self.statement,
-                Statement::CreateTable(_)
-                    | Statement::CreateView(_)
-                    | Statement::CreateIndex(_)
-                    | Statement::CreateSequence { .. }
-                    | Statement::CreateDatabase { .. }
-                    | Statement::CreateSchema { .. }
-                    | Statement::Drop { .. }
-                    | Statement::AlterTable(_)
-                    | Statement::Truncate(_)
-                    | Statement::Analyze(_)
-            ),
-        }
+        self.class.ddl
     }
 
     /// Whether the statement controls transaction boundaries (`COMMIT`, `ROLLBACK`,
     /// `START TRANSACTION`, `SET TRANSACTION`, `SAVEPOINT`, `RELEASE SAVEPOINT`).
     pub fn is_tx_control(&self) -> bool {
-        matches!(
-            self.statement,
-            Statement::Commit { .. }
-                | Statement::Rollback { .. }
-                | Statement::StartTransaction { .. }
-                | Statement::Savepoint { .. }
-                | Statement::ReleaseSavepoint { .. }
-                | Statement::Set(sqlparser::ast::Set::SetTransaction { .. })
-        )
+        self.class.tx_control
     }
 
     /// Whether the statement mutates session-wide state (`USE`, `SET autocommit`, `ALTER SESSION`).
     pub fn is_session_state(&self) -> bool {
-        if matches!(
-            self.account.as_deref(),
-            Some(trixdb_dialect_oracle::account::AccountStatement::AlterSession(_))
-        ) {
-            return true;
-        }
-        match &self.statement {
-            Statement::Use(_) => true,
-            Statement::Set(sqlparser::ast::Set::SingleAssignment { variable, .. }) => variable
-                .0
-                .last()
-                .and_then(|p| p.as_ident())
-                .is_some_and(|id| id.value.eq_ignore_ascii_case("autocommit")),
-            _ => false,
-        }
+        self.class.session_state
     }
 
     /// Whether the statement asks for the rows it writes.
     pub fn has_returning(&self) -> bool {
-        match &self.statement {
-            Statement::Insert(insert) => insert.returning.is_some(),
-            Statement::Update(update) => update.returning.is_some(),
-            Statement::Delete(delete) => delete.returning.is_some(),
-            Statement::Merge(merge) => matches!(
-                merge.output,
-                Some(sqlparser::ast::OutputClause::Returning { .. })
-            ),
-            _ => false,
-        }
+        self.class.returning
     }
 
     /// Whether the statement reports a row count.
     pub fn is_dml(&self) -> bool {
-        matches!(
-            self.extension.as_deref(),
-            Some(StatementExtension::InsertAll)
-        ) || matches!(
-            self.statement,
-            Statement::Insert(_)
-                | Statement::Update(_)
-                | Statement::Delete(_)
-                | Statement::Merge(_)
-        )
+        self.class.dml
     }
 
     /// What the statement can do: reads, writes, definition changes, sequence
     /// allocation, row locks and code it may run. Computed once.
-    pub fn effects(&self) -> crate::effects::Effects {
-        self.effects
+    pub fn effects(&self) -> Effects {
+        self.class.effects
     }
 
     /// Whether a read-only session may run the statement.
     pub fn is_read_only(&self) -> bool {
-        !self.effects.refused_by_read_only_session()
-    }
-
-    /// Classify the statement; every constructor ends here.
-    fn finish(mut self) -> Self {
-        self.effects = if let Some(account) = &self.account {
-            if matches!(
-                account.as_ref(),
-                trixdb_dialect_oracle::account::AccountStatement::AlterSession(_)
-            ) {
-                crate::effects::Effects::NONE
-            } else {
-                crate::effects::Effects::schema()
-            }
-        } else {
-            match self.extension.as_deref() {
-                Some(StatementExtension::Ddl(_)) => crate::effects::Effects::schema(),
-                Some(StatementExtension::InsertAll) => crate::effects::Effects {
-                    reads: true,
-                    writes: true,
-                    invokes_code: true,
-                    allocates_sequence: self.original_sql.to_ascii_uppercase().contains("NEXTVAL"),
-                    ..crate::effects::Effects::NONE
-                },
-                None => crate::effects::classify(&self.statement),
-            }
-        };
-        self
+        !self.class.effects.refused_by_read_only_session()
     }
 
     /// A statement a session command builds itself instead of parsing text.
     pub(crate) fn synthetic(statement: Statement, sql: &str) -> Self {
         Self {
+            class: Classification::of(&statement),
             statement,
-            ..Self::placeholder(sql, Default::default(), None)
-        }
-        .finish()
-    }
-
-    fn placeholder(
-        sql: &str,
-        bind_layout: crate::params::BindLayout,
-        extension: Option<StatementExtension>,
-    ) -> Self {
-        Self {
-            statement: Statement::Discard {
-                object_type: sqlparser::ast::DiscardObject::ALL,
-            },
             partition_clause: None,
             original_sql: Arc::from(sql),
-            bind_layout,
+            bind_layout: BindLayout::default(),
             account: None,
             for_update_wait: None,
-            extension: extension.map(Box::new),
-            write_program: Default::default(),
+            extension: None,
             create_hints: Default::default(),
-            effects: crate::effects::Effects::NONE,
+            write_program: Default::default(),
         }
     }
 }
@@ -373,232 +267,44 @@ fn is_identifier_continue(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '#')
 }
 
+/// Compile one statement's text with the frontend of `dialect` (G14.B). The
+/// closed dispatch happens once, here.
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Parse);
     let sql = skip_leading_comments(sql);
-    // Closed frontend dispatch happens once here, at statement compilation
-    // entry (G14.B). The rest of parsing and binding receives one frontend.
-    let frontend = crate::dialect::Frontend::for_dialect(dialect);
-    if let Some(account) = frontend.parse_account(sql) {
-        return Ok(ParsedStatement {
-            account: Some(Box::new(account?)),
-            ..ParsedStatement::placeholder(sql, Default::default(), None)
-        }
-        .finish());
-    }
-    let original = sql;
-    reject_reserved_markers(original, dialect)?;
-    let sql = match dialect {
-        Dialect::Oracle => without_returning_into(sql)?,
-        Dialect::MySql => sql,
-    };
-    let text = sql;
-    let mut create_hints = Default::default();
-    let mut rewritten_ddl = None;
-    // Every Oracle clause pass lexes the whole statement, to find DDL,
-    // multitable inserts or clauses a plain query or DML statement cannot
-    // contain.
-    let plain = dialect == Dialect::Oracle && oracle::is_plain_statement(sql);
-    if dialect == Dialect::Oracle && !plain {
-        if let Some(command) = trixdb_dialect_oracle::ddl::parse_oracle_ddl_statement(sql)? {
-            return Ok(ParsedStatement::placeholder(
-                sql,
-                Default::default(),
-                Some(StatementExtension::Ddl(command)),
-            )
-            .finish());
-        }
-        if let Some(layout) = crate::dml::scan_insert_all(sql, dialect)? {
-            return Ok(ParsedStatement::placeholder(
-                sql,
-                layout,
-                Some(StatementExtension::InsertAll),
-            )
-            .finish());
-        }
-        if let Some(preprocessed) = trixdb_dialect_oracle::ddl::preprocess_oracle_ddl(sql)? {
-            create_hints = preprocessed.hints;
-            rewritten_ddl = Some(preprocessed.sql);
-        }
-    }
-    let sql = rewritten_ddl.as_deref().unwrap_or(text);
-    // Tokenize once per text variant, rewriting every placeholder occurrence
-    // into an internal occurrence token and fixing its slot lexically before
-    // the planner ever visits an expression.
-    let parse_with = |text: &str| -> Result<(Vec<Statement>, crate::params::BindLayout), DbError> {
-        let scanned = crate::params::scan_statement(text, dialect)?;
-        let parsed = match &frontend {
-            crate::dialect::Frontend::Oracle(_) => Parser::new(&OracleDialect {})
-                .with_tokens_with_locations(scanned.tokens)
-                .parse_statements(),
-            crate::dialect::Frontend::MySql(_) => Parser::new(&MySqlDialect {})
-                .with_tokens_with_locations(scanned.tokens)
-                .parse_statements(),
-        };
-        parsed
-            .map(|statements| (statements, scanned.layout))
-            .map_err(|error| {
-                // Positions name the text the client sent, not the rewritten one.
-                DbError::Syntax(crate::origin::relocate_message(
-                    error.to_string(),
-                    text,
-                    original,
-                ))
-            })
-    };
-    let (mut statements, bind_layout, partition_clause, for_update_wait) = match &frontend {
+    let original_sql: Arc<str> = Arc::from(sql);
+    Ok(match crate::dialect::Frontend::for_dialect(dialect) {
         crate::dialect::Frontend::Oracle(_) => {
-            let parsed = oracle::parse_statements(sql, plain, parse_with, |text| {
-                Ok(crate::params::scan_statement(text, dialect)?.layout)
-            })?;
-            (
-                parsed.statements,
-                parsed.layout,
-                parsed.partition_clause,
-                parsed.for_update_wait,
-            )
+            let parsed = trixdb_dialect_oracle::statement::parse(sql)?;
+            ParsedStatement {
+                statement: parsed.statement,
+                partition_clause: parsed.partition_clause,
+                original_sql,
+                bind_layout: parsed.bind_layout,
+                account: parsed.account,
+                for_update_wait: parsed.for_update_wait,
+                extension: parsed.extension,
+                create_hints: parsed.create_hints,
+                class: parsed.class,
+                write_program: Default::default(),
+            }
         }
         crate::dialect::Frontend::MySql(_) => {
-            let (statements, layout) =
-                trixdb_dialect_mysql::grammar::parse_statements(sql, parse_with)?;
-            (statements, layout, None, None)
-        }
-    };
-    if statements.len() != 1 {
-        return Err(DbError::Syntax(format!(
-            "expected one statement, parsed {}",
-            statements.len()
-        )));
-    }
-    let mut statement = statements.remove(0);
-    match &frontend {
-        crate::dialect::Frontend::Oracle(_) => trixdb_dialect_oracle::headings::pin_headings(
-            &mut statement,
-            original,
-            crate::planner::oracle_heading_of,
-        ),
-        crate::dialect::Frontend::MySql(_) => {
-            trixdb_dialect_mysql::headings::pin_headings(&mut statement, original)
-        }
-    }
-    Ok(ParsedStatement {
-        statement,
-        partition_clause,
-        original_sql: Arc::from(original),
-        bind_layout,
-        account: None,
-        for_update_wait,
-        extension: None,
-        create_hints,
-        effects: crate::effects::Effects::NONE,
-        write_program: Default::default(),
-    }
-    .finish())
-}
-
-/// Refuse client text that spells a name the grammar passes add for themselves:
-/// accepted, it would be read as the engine's own marker.
-fn reject_reserved_markers(sql: &str, dialect: Dialect) -> Result<(), DbError> {
-    if !sql
-        .as_bytes()
-        .windows(4)
-        .any(|window| window.eq_ignore_ascii_case(b"TRIX"))
-        && !sql.contains("__NEW_ROW")
-    {
-        return Ok(());
-    }
-    for token in crate::params::scan_statement(sql, dialect)?.tokens {
-        let reserved = match &token.token {
-            Token::Word(word) => {
-                let name = word.value.to_ascii_uppercase();
-                ["TRIXDB$", "TRIX$", "__TRIXDB_"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-                    || name == "__NEW_ROW"
+            let parsed = trixdb_dialect_mysql::statement::parse(sql)?;
+            ParsedStatement {
+                statement: parsed.statement,
+                partition_clause: None,
+                original_sql,
+                bind_layout: parsed.bind_layout,
+                account: None,
+                for_update_wait: None,
+                extension: None,
+                create_hints: Default::default(),
+                class: parsed.class,
+                write_program: Default::default(),
             }
-            Token::SingleQuotedString(text) => text.starts_with(trixdb_ir::json_spec::MARK),
-            _ => false,
-        };
-        if reserved {
-            return Err(DbError::Syntax(format!(
-                "`{}` is a reserved name",
-                token.token
-            )));
         }
-    }
-    Ok(())
-}
-
-/// A client's `RETURNING <items> INTO <binds>` without its `INTO` list. The
-/// OUT binds take no input value: the statement's rows carry one column per
-/// OUT bind, in order. Other text, stored program bodies included, is returned
-/// unchanged.
-fn without_returning_into(sql: &str) -> Result<&str, DbError> {
-    let verb: String = sql
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    if !matches!(verb.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")
-        || !sql.to_ascii_uppercase().contains("RETURNING")
-    {
-        return Ok(sql);
-    }
-    let scanned = crate::params::scan_statement(sql, Dialect::Oracle)?;
-    let mut depth = 0usize;
-    let mut returning = false;
-    let mut items = 1usize;
-    let mut into = false;
-    let mut targets = 0usize;
-    for token in &scanned.tokens {
-        match &token.token {
-            Token::Whitespace(_) | Token::SemiColon | Token::EOF => {}
-            Token::Word(word)
-                if depth == 0
-                    && word.quote_style.is_none()
-                    && word.value.eq_ignore_ascii_case("RETURNING") =>
-            {
-                returning = true;
-                items = 1;
-                into = false;
-            }
-            Token::Word(word)
-                if depth == 0
-                    && returning
-                    && !into
-                    && word.quote_style.is_none()
-                    && word.value.eq_ignore_ascii_case("INTO") =>
-            {
-                into = true;
-            }
-            Token::Placeholder(_) if into => targets += 1,
-            Token::Comma if into => {}
-            _ if into => return Ok(sql),
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
-            Token::Comma if returning && depth == 0 => items += 1,
-            _ => {}
-        }
-    }
-    if !into || targets == 0 {
-        return Ok(sql);
-    }
-    if targets != items {
-        return Err(DbError::Syntax(format!(
-            "RETURNING names {items} expressions but INTO names {targets} binds"
-        )));
-    }
-    let occurrences = &scanned.layout.occurrences;
-    let Some(first) = occurrences.get(occurrences.len().saturating_sub(targets)) else {
-        return Ok(sql);
-    };
-    // Only whitespace separates `INTO` from the first OUT bind.
-    let head = sql[..first.byte_start].trim_end();
-    let cut = head.len().saturating_sub("INTO".len());
-    match head.get(cut..) {
-        Some(word) if word.eq_ignore_ascii_case("INTO") => Ok(head[..cut].trim_end()),
-        _ => Ok(sql),
-    }
+    })
 }
 
 #[cfg(test)]

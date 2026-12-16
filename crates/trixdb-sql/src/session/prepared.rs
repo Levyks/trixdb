@@ -452,7 +452,7 @@ impl Session {
         &mut self,
         sql: &str,
         query: &sqlparser::ast::Query,
-        layout: &crate::params::BindLayout,
+        layout: &trixdb_frontend_support::bind::BindLayout,
         pinned: &crate::catalog::CatalogState,
     ) -> Option<Arc<DirectPlan>> {
         if self.instrumentation.controls.disable_cache
@@ -574,18 +574,18 @@ impl Session {
             meta.occurrences += 1;
             if meta.occurrences == 1 {
                 meta.kind = match &occurrence.label {
-                    crate::params::BindLabel::Numbered(position) => {
+                    trixdb_frontend_support::bind::BindLabel::Numbered(position) => {
                         crate::prepared::BindKind::Numbered {
                             position: *position,
                         }
                     }
-                    crate::params::BindLabel::Named { spelling, quoted } => {
+                    trixdb_frontend_support::bind::BindLabel::Named { spelling, quoted } => {
                         crate::prepared::BindKind::Named {
                             name: spelling.clone(),
                             quoted: *quoted,
                         }
                     }
-                    crate::params::BindLabel::Anonymous => crate::prepared::BindKind::Positional,
+                    trixdb_frontend_support::bind::BindLabel::Anonymous => crate::prepared::BindKind::Positional,
                 };
             }
         }

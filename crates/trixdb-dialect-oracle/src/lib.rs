@@ -15,6 +15,8 @@ pub mod parameters;
 pub mod raise;
 pub mod relations;
 pub mod types;
+pub mod insert_all;
+pub mod statement;
 
 use trixdb_core::{Dialect, IsolationLevel};
 use trixdb_ir::dialect::{ConcatMode, DialectSemantics, UniqueNulls};

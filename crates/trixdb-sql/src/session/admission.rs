@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use trixdb_core::DbError;
 
 use crate::catalog::CatalogState;
-use crate::effects::Effects;
+use trixdb_frontend_support::classify::Effects;
 use crate::parser::ParsedStatement;
 use super::SessionIdentity;
 use crate::rights::{EffectiveRights, NameScope, RightsContext, RightsSubject};

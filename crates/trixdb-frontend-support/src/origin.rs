@@ -9,7 +9,7 @@
 
 use sqlparser::tokenizer::Location;
 
-use crate::params::LineIndex;
+use crate::bind::LineIndex;
 
 /// One maximal run of the rewritten text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,7 @@ struct Segment {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct OriginMap {
+pub struct OriginMap {
     segments: Vec<Segment>,
     original_len: usize,
 }
@@ -122,7 +122,7 @@ fn common(rewritten: &[(usize, &str)], original: &[(usize, &str)]) -> Vec<(usize
 }
 
 impl OriginMap {
-    pub(crate) fn between(rewritten: &str, original: &str) -> Self {
+    pub fn between(rewritten: &str, original: &str) -> Self {
         let new = chunks(rewritten);
         let old = chunks(original);
         let prefix = new.iter().zip(&old).take_while(|(a, b)| a.1 == b.1).count();
@@ -176,7 +176,7 @@ impl OriginMap {
     }
 
     /// The original byte offset of a byte offset in the rewritten text.
-    pub(crate) fn to_original(&self, rewritten: usize) -> usize {
+    pub fn to_original(&self, rewritten: usize) -> usize {
         match self
             .segments
             .iter()
@@ -191,7 +191,7 @@ impl OriginMap {
 
 /// A parser message with its trailing `at Line: L, Column: C` moved from the
 /// rewritten text to the client's.
-pub(crate) fn relocate_message(message: String, rewritten: &str, original: &str) -> String {
+pub fn relocate_message(message: String, rewritten: &str, original: &str) -> String {
     if rewritten == original {
         return message;
     }

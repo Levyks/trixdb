@@ -99,6 +99,8 @@ mod g04_auth;
 mod g09_vendor_guard;
 #[path = "suites/g09_diagnostics.rs"]
 mod g09_diagnostics;
+#[path = "suites/g14_frontends.rs"]
+mod g14_frontends;
 #[path = "suites/g05_validity.rs"]
 mod g05_validity;
 #[path = "suites/g10_g16_access.rs"]

@@ -41,7 +41,7 @@ pub enum BindKind {
 }
 
 /// Metadata for one parameter placeholder. Positions are zero-based slots in
-/// the argument array; the compiler's lexical [`crate::params::BindLayout`]
+/// the argument array; the compiler's lexical [`trixdb_frontend_support::bind::BindLayout`]
 /// is the single source of truth for the slot and its spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParameterMeta {
@@ -321,7 +321,7 @@ impl Prepared {
     /// The compiler's immutable lexical bind layout (named/numbered/anonymous
     /// occurrence slots and repeated-name rules) this handle was compiled
     /// against. Validation and metadata both derive from this one layout.
-    pub fn bind_layout(&self) -> &crate::params::BindLayout {
+    pub fn bind_layout(&self) -> &trixdb_frontend_support::bind::BindLayout {
         &self.inner.parsed.bind_layout
     }
 

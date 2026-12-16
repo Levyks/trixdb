@@ -6724,7 +6724,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 ))));
             }
             let stmt = stmts.remove(0);
-            let lines = crate::params::LineIndex::new(&pre);
+            let lines = trixdb_frontend_support::bind::LineIndex::new(&pre);
             let offset = |location| lines.byte_offset(&pre, location);
             let mut sql_binds: Vec<Value> = Vec::new();
             // (start, end) in `pre` of each replaced reference, with its bind.
@@ -6828,7 +6828,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 return self.prepare_sql_token_fallback(sql);
             }
             // Positions are in `pre`; the statement that runs is the written one.
-            let origin = crate::origin::OriginMap::between(&pre, sql);
+            let origin = trixdb_frontend_support::origin::OriginMap::between(&pre, sql);
             edits.sort_unstable();
             let mut out = String::with_capacity(sql.len() + edits.len() * 4);
             let mut copied = 0usize;

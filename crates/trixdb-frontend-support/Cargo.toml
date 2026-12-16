@@ -1,0 +1,12 @@
+[package]
+name = "trixdb-frontend-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private AST utilities the TrixDB SQL frontends share: bind layout, parser source positions and statement classification"
+
+[dependencies]
+trixdb-core.workspace = true
+trixdb-ir.workspace = true
+sqlparser.workspace = true

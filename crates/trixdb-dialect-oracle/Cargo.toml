@@ -8,6 +8,7 @@ description = "Oracle SQL frontend: parsing with source fidelity, AST extensions
 
 [dependencies]
 trixdb-core.workspace = true
+trixdb-frontend-support.workspace = true
 trixdb-ir.workspace = true
 trixdb-catalog.workspace = true
 sqlparser.workspace = true

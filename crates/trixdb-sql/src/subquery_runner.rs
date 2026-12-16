@@ -29,7 +29,7 @@ pub struct ScalarSubqueryRuntime {
     pub frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
     pub config: crate::LanguageState,
     pub binds: Vec<Value>,
-    pub layout: crate::params::BindLayout,
+    pub layout: trixdb_frontend_support::bind::BindLayout,
     pub cancel: trixdb_core::cancel::Cancel,
     /// The rights stored functions this statement calls run under.
     pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,

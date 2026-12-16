@@ -116,6 +116,19 @@ impl Frontend {
         }
     }
 
+    /// The heading this frontend gives an unaliased expression written as
+    /// `text`.
+    pub fn expression_heading(
+        &self,
+        text: &str,
+        layout: &trixdb_frontend_support::bind::BindLayout,
+    ) -> String {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::headings::heading(text, layout),
+            Self::MySql(_) => trixdb_dialect_mysql::naming::fold_unquoted(text),
+        }
+    }
+
     /// The clauses of a JSON call this frontend's grammar marked, if `text`
     /// is such a marker.
     pub fn json_clauses(
@@ -169,18 +182,6 @@ impl Frontend {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::types::convert_data_type(ast),
             Self::MySql(_) => trixdb_dialect_mysql::types::convert_data_type(ast),
-        }
-    }
-
-    /// The account or session statement `sql` is in this frontend's native
-    /// grammar, if it is one sqlparser cannot read.
-    pub fn parse_account(
-        &self,
-        sql: &str,
-    ) -> Option<Result<trixdb_dialect_oracle::account::AccountStatement, trixdb_core::DbError>> {
-        match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::account::parse(sql),
-            Self::MySql(_) => None,
         }
     }
 

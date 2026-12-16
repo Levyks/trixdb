@@ -8,6 +8,7 @@ description = "MySQL SQL frontend: parsing with source fidelity, declared type e
 
 [dependencies]
 trixdb-core.workspace = true
+trixdb-frontend-support.workspace = true
 trixdb-ir.workspace = true
 trixdb-catalog.workspace = true
 sqlparser.workspace = true

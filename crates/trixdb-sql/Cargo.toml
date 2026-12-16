@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 trixdb-core.workspace = true
+trixdb-frontend-support.workspace = true
 trixdb-ir.workspace = true
 trixdb-storage.workspace = true
 trixdb-catalog.workspace = true

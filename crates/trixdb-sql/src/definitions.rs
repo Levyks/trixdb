@@ -244,7 +244,7 @@ pub(crate) fn bound_default(
     if let Some(bound) = stored {
         return Ok(bound);
     }
-    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
+    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
     binder.allow_sequence_refs = true;
     binder.capture_bind_slots = true;
     binder.slot_definition_values = true;

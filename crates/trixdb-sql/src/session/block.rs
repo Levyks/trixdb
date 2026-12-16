@@ -28,7 +28,7 @@ impl Session {
         // A dead identity runs nothing, not even the EXECUTE check of a callee:
         // the rule rolls the open transaction back and refuses.
         self.require_live_identity()?;
-        let _permit = self.admit(crate::effects::Effects::code())?;
+        let _permit = self.admit(trixdb_frontend_support::classify::Effects::code())?;
         if let Some(callee) = callee {
             let rights = self.effective_rights();
             if rights.is_restricted() {
@@ -158,7 +158,7 @@ impl Session {
     /// published in memory and nothing is written to storage, so read-only
     /// sessions may run either.
     fn gather_table_stats(&mut self, schema: &str, name: &str) -> Result<(), DbError> {
-        let permit = self.admit(crate::effects::Effects::statistics())?;
+        let permit = self.admit(trixdb_frontend_support::classify::Effects::statistics())?;
         self.ensure_txn()?;
         let catalog = self
             .pinned_catalog

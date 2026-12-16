@@ -20,7 +20,7 @@ use crate::prepared::ParameterMeta;
 struct Target<'a> {
     table: Arc<TableDef>,
     config: &'a LanguageState,
-    layout: &'a crate::params::BindLayout,
+    layout: &'a trixdb_frontend_support::bind::BindLayout,
     parameters: &'a mut [ParameterMeta],
 }
 
@@ -148,7 +148,7 @@ impl Target<'_> {
     fn record(&mut self, column: usize, expr: &Expr) {
         if let Expr::Value(value) = expr
             && let SqlValue::Placeholder(text) = &value.value
-            && let Some(id) = crate::params::BindLayout::decode_internal(text)
+            && let Some(id) = trixdb_frontend_support::bind::BindLayout::decode_internal(text)
             && let Some(occurrence) = self.layout.occurrence(id)
             && let Some(meta) = self.parameters.get_mut(occurrence.slot as usize)
             && meta.data_type.is_none()

@@ -189,7 +189,7 @@ pub struct Binder<'a> {
     /// Lexical slot assignment fixed at parse time. The binder never
     /// allocates positions: every placeholder already carries an internal
     /// occurrence id, and this map is the only way to resolve it.
-    layout: &'a crate::params::BindLayout,
+    layout: &'a trixdb_frontend_support::bind::BindLayout,
     /// Scalar subqueries captured during binding, in slot order. The planner
     /// drains this table after binding projection expressions.
     pub scalar_subqueries: Vec<ScalarSubqueryCapture>,
@@ -249,7 +249,7 @@ impl<'a> Binder<'a> {
     pub fn new(
         binds: &'a [Value],
         config: &'a LanguageState,
-        layout: &'a crate::params::BindLayout,
+        layout: &'a trixdb_frontend_support::bind::BindLayout,
     ) -> Self {
         Self {
             allow_sequence_refs: false,
@@ -272,7 +272,7 @@ impl<'a> Binder<'a> {
         }
     }
 
-    pub(crate) fn layout(&self) -> &crate::params::BindLayout {
+    pub(crate) fn layout(&self) -> &trixdb_frontend_support::bind::BindLayout {
         self.layout
     }
 
@@ -1251,7 +1251,7 @@ impl<'a> Binder<'a> {
                     return self.bind_placeholder_slot(text);
                 }
                 let value = self.bind_value_for_placeholder(text)?;
-                let declared = crate::params::BindLayout::decode_internal(text)
+                let declared = trixdb_frontend_support::bind::BindLayout::decode_internal(text)
                     .and_then(|id| self.layout.occurrence(id))
                     .and_then(|occurrence| self.layout.declared_type(occurrence.slot as usize));
                 return Ok(typed_bind(value, declared));
@@ -1274,7 +1274,7 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_placeholder_slot(&self, text: &str) -> Result<BoundExpr, DbError> {
-        let id = crate::params::BindLayout::decode_internal(text).ok_or_else(|| {
+        let id = trixdb_frontend_support::bind::BindLayout::decode_internal(text).ok_or_else(|| {
             DbError::Internal(format!(
                 "placeholder `{text}` was not assigned a lexical occurrence at parse time"
             ))
@@ -1292,7 +1292,7 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {
-        let id = crate::params::BindLayout::decode_internal(text).ok_or_else(|| {
+        let id = trixdb_frontend_support::bind::BindLayout::decode_internal(text).ok_or_else(|| {
             DbError::Internal(format!(
                 "placeholder `{text}` was not assigned a lexical occurrence at parse time"
             ))
@@ -1303,9 +1303,9 @@ impl<'a> Binder<'a> {
         let index = occurrence.slot as usize;
         let Some(value) = self.binds.get(index) else {
             let label = match &occurrence.label {
-                crate::params::BindLabel::Numbered(number) => format!(":{number}"),
-                crate::params::BindLabel::Named { spelling, .. } => spelling.clone(),
-                crate::params::BindLabel::Anonymous => "?".to_string(),
+                trixdb_frontend_support::bind::BindLabel::Numbered(number) => format!(":{number}"),
+                trixdb_frontend_support::bind::BindLabel::Named { spelling, .. } => spelling.clone(),
+                trixdb_frontend_support::bind::BindLabel::Anonymous => "?".to_string(),
             };
             return Err(DbError::TypeMismatch(format!(
                 "bind `{label}` requires value at index {index}, but only {} values were supplied",
@@ -2188,7 +2188,7 @@ mod builtin_tests {
     use crate::expr::Binder;
     use trixdb_core::{DbError, Decimal, Row, Value};
     use trixdb_ir::Scope;
-    use crate::params::BindLayout;
+    use trixdb_frontend_support::bind::BindLayout;
     use trixdb_core::Dialect;
     use crate::LanguageState;
     use sqlparser::ast::{SelectItem, SetExpr, Statement};

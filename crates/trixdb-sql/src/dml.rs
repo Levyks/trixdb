@@ -7,10 +7,6 @@ use sqlparser::ast::{
     MergeInsertKind, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject,
     TableWithJoins, Update,
 };
-use sqlparser::dialect::{Dialect as SqlpDialect, MySqlDialect, OracleDialect};
-use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Token;
 use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
@@ -24,6 +20,7 @@ use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
+use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
 use crate::plsql::{TriggerEvent, TriggerTiming};
 use crate::planner::{
     ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred, object_name_parts,
@@ -834,7 +831,7 @@ pub(crate) fn insert_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
+    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     insert: &Insert,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
@@ -1060,7 +1057,7 @@ impl VirtualColumns {
                         column: *index,
                     };
                     let mut binder =
-                        Binder::new(&[], &config, crate::params::BindLayout::empty());
+                        Binder::new(&[], &config, trixdb_frontend_support::bind::BindLayout::empty());
                     let bound = crate::definitions::column_expression(catalog, key, sql, &config)
                         .and_then(|expr| binder.bind(&expr, &scope))
                         .map_err(|error| {
@@ -1348,7 +1345,7 @@ fn insert_input_rows(
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     binds: &[Value],
-    layout: &crate::params::BindLayout,
+    layout: &trixdb_frontend_support::bind::BindLayout,
     insert: &Insert,
     width: usize,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
@@ -1534,7 +1531,7 @@ fn return_row(
 fn compile_update(
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
+    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
     deferred: bool,
     output: &crate::rights::FunctionOutput,
@@ -1611,7 +1608,7 @@ fn compile_update(
 fn compile_delete(
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
+    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     delete: &Delete,
     deferred: bool,
     output: &crate::rights::FunctionOutput,
@@ -1671,7 +1668,7 @@ pub(crate) fn update_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
+    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
     slot: &ProgramSlot,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
@@ -1879,7 +1876,7 @@ pub(crate) fn delete_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
+    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     delete: &Delete,
     slot: &ProgramSlot,
 ) -> Result<(u32, DmlCounts), DbError> {
@@ -2229,7 +2226,7 @@ struct DmlSubqueryEval<'a> {
     storage: Option<&'a Storage>,
     config: &'a LanguageState,
     binds: &'a [Value],
-    layout: &'a crate::params::BindLayout,
+    layout: &'a trixdb_frontend_support::bind::BindLayout,
     cancel: &'a trixdb_core::cancel::Cancel,
     rights: std::sync::Arc<crate::rights::RightsContext>,
     scalar_cache: Vec<Option<Value>>,
@@ -2246,7 +2243,7 @@ impl<'a> DmlSubqueryEval<'a> {
         storage: Option<&'a Storage>,
         config: &'a LanguageState,
         binds: &'a [Value],
-        layout: &'a crate::params::BindLayout,
+        layout: &'a trixdb_frontend_support::bind::BindLayout,
         cancel: &'a trixdb_core::cancel::Cancel,
         rights: std::sync::Arc<crate::rights::RightsContext>,
     ) -> Result<Self, DbError> {
@@ -2863,7 +2860,7 @@ fn materialize_merge_source(
     frozen: &std::sync::Arc<FrozenReadView>,
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
+    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
     cancel: &trixdb_core::cancel::Cancel,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
@@ -2936,7 +2933,7 @@ pub(crate) fn merge_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &LanguageState,
-    inputs: crate::params::BindInputs<'_>,
+    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     merge: &Merge,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
@@ -3523,237 +3520,6 @@ pub(crate) fn merge_tracked(
     ))
 }
 
-struct MultiTableIntoAst {
-    table: ObjectName,
-    columns: Vec<ObjectName>,
-    values: Option<Vec<Expr>>,
-}
-
-struct MultiTableWhenAst {
-    condition: Expr,
-    into_clauses: Vec<MultiTableIntoAst>,
-}
-
-enum MultiTableInsertAst {
-    Unconditional {
-        into_clauses: Vec<MultiTableIntoAst>,
-        source: Box<Query>,
-    },
-    Conditional {
-        is_first: bool,
-        when_clauses: Vec<MultiTableWhenAst>,
-        else_clauses: Vec<MultiTableIntoAst>,
-        source: Box<Query>,
-    },
-}
-
-fn parse_multi_table_into_clause(parser: &mut Parser<'_>) -> Result<MultiTableIntoAst, DbError> {
-    parser
-        .expect_keyword(Keyword::INTO)
-        .map_err(|e| DbError::Syntax(e.to_string()))?;
-    let table = parser
-        .parse_object_name(false)
-        .map_err(|e| DbError::Syntax(e.to_string()))?;
-    let mut columns = Vec::new();
-    if parser.consume_token(&Token::LParen) {
-        let idents = parser
-            .parse_comma_separated(|p| p.parse_identifier())
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        parser
-            .expect_token(&Token::RParen)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        columns = idents
-            .into_iter()
-            .map(|ident| ObjectName::from(vec![ident]))
-            .collect();
-    }
-    let values = if parser.parse_keyword(Keyword::VALUES) {
-        parser
-            .expect_token(&Token::LParen)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        let exprs = parser
-            .parse_comma_separated(Parser::parse_expr)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        parser
-            .expect_token(&Token::RParen)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        Some(exprs)
-    } else {
-        None
-    };
-    Ok(MultiTableIntoAst {
-        table,
-        columns,
-        values,
-    })
-}
-
-fn parse_multi_table_insert_all(
-    sql: &str,
-    dialect: trixdb_core::Dialect,
-) -> Result<Option<(MultiTableInsertAst, crate::params::BindLayout)>, DbError> {
-    let scanned = crate::params::scan_statement(sql, dialect)?;
-    let mut non_ws = scanned
-        .tokens
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)));
-    let Some(first) = non_ws.next() else {
-        return Ok(None);
-    };
-    let Some(second) = non_ws.next() else {
-        return Ok(None);
-    };
-    let is_insert = matches!(&first.token, Token::Word(w) if w.keyword == Keyword::INSERT);
-    let is_all_or_first = matches!(
-        &second.token,
-        Token::Word(w) if w.keyword == Keyword::ALL || w.keyword == Keyword::FIRST
-    );
-    if !is_insert || !is_all_or_first {
-        return Ok(None);
-    }
-
-    let dialect_impl: Box<dyn SqlpDialect> = match dialect {
-        trixdb_core::Dialect::Oracle => Box::new(OracleDialect {}),
-        trixdb_core::Dialect::MySql => Box::new(MySqlDialect {}),
-    };
-    let mut parser =
-        Parser::new(dialect_impl.as_ref()).with_tokens_with_locations(scanned.tokens);
-    parser
-        .expect_keyword(Keyword::INSERT)
-        .map_err(|e| DbError::Syntax(e.to_string()))?;
-    let is_first = if parser.parse_keyword(Keyword::FIRST) {
-        true
-    } else {
-        parser
-            .expect_keyword(Keyword::ALL)
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        false
-    };
-
-    let ast = if parser.peek_keyword(Keyword::WHEN) {
-        let mut when_clauses = Vec::new();
-        while parser.parse_keyword(Keyword::WHEN) {
-            let condition = parser
-                .parse_expr()
-                .map_err(|e| DbError::Syntax(e.to_string()))?;
-            parser
-                .expect_keyword(Keyword::THEN)
-                .map_err(|e| DbError::Syntax(e.to_string()))?;
-            let mut into_clauses = Vec::new();
-            while parser.peek_keyword(Keyword::INTO) {
-                into_clauses.push(parse_multi_table_into_clause(&mut parser)?);
-            }
-            if into_clauses.is_empty() {
-                return Err(DbError::Syntax(
-                    "INSERT ALL/FIRST WHEN clause requires at least one INTO clause".into(),
-                ));
-            }
-            when_clauses.push(MultiTableWhenAst {
-                condition,
-                into_clauses,
-            });
-        }
-        let mut else_clauses = Vec::new();
-        if parser.parse_keyword(Keyword::ELSE) {
-            while parser.peek_keyword(Keyword::INTO) {
-                else_clauses.push(parse_multi_table_into_clause(&mut parser)?);
-            }
-            if else_clauses.is_empty() {
-                return Err(DbError::Syntax(
-                    "INSERT ALL/FIRST ELSE clause requires at least one INTO clause".into(),
-                ));
-            }
-        }
-        let source = parser
-            .parse_query()
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        MultiTableInsertAst::Conditional {
-            is_first,
-            when_clauses,
-            else_clauses,
-            source,
-        }
-    } else {
-        if is_first {
-            return Err(DbError::Syntax(
-                "INSERT FIRST requires at least one WHEN clause".into(),
-            ));
-        }
-        let mut into_clauses = Vec::new();
-        while parser.peek_keyword(Keyword::INTO) {
-            into_clauses.push(parse_multi_table_into_clause(&mut parser)?);
-        }
-        if into_clauses.is_empty() {
-            return Err(DbError::Syntax(
-                "INSERT ALL requires at least one INTO clause".into(),
-            ));
-        }
-        let source = parser
-            .parse_query()
-            .map_err(|e| DbError::Syntax(e.to_string()))?;
-        MultiTableInsertAst::Unconditional {
-            into_clauses,
-            source,
-        }
-    };
-
-    let _ = parser.consume_token(&Token::SemiColon);
-    if parser.peek_token().token != Token::EOF {
-        return Err(DbError::Syntax(format!(
-            "unexpected trailing token in multi-table INSERT: {}",
-            parser.peek_token()
-        )));
-    }
-    Ok(Some((ast, scanned.layout)))
-}
-
-/// The bind layout of `sql` when it is a multitable insert.
-pub(crate) fn scan_insert_all(
-    sql: &str,
-    dialect: trixdb_core::Dialect,
-) -> Result<Option<crate::params::BindLayout>, DbError> {
-    Ok(parse_multi_table_insert_all(sql, dialect)?.map(|(_, layout)| layout))
-}
-
-/// The tables a multitable insert writes and the relations it reads.
-pub(crate) fn insert_all_objects(
-    sql: &str,
-    dialect: trixdb_core::Dialect,
-) -> Result<(Vec<ObjectName>, Vec<ObjectName>), DbError> {
-    let Some((ast, _)) = parse_multi_table_insert_all(sql, dialect)? else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let mut targets = Vec::new();
-    let mut sources = Vec::new();
-    let mut read = |name: &ObjectName| {
-        sources.push(name.clone());
-        std::ops::ControlFlow::<()>::Continue(())
-    };
-    match &ast {
-        MultiTableInsertAst::Unconditional {
-            into_clauses,
-            source,
-        } => {
-            targets.extend(into_clauses.iter().map(|into| into.table.clone()));
-            let _ = sqlparser::ast::visit_relations(source, &mut read);
-        }
-        MultiTableInsertAst::Conditional {
-            when_clauses,
-            else_clauses,
-            source,
-            ..
-        } => {
-            targets.extend(else_clauses.iter().map(|into| into.table.clone()));
-            for when in when_clauses {
-                targets.extend(when.into_clauses.iter().map(|into| into.table.clone()));
-                let _ = sqlparser::ast::visit_relations(&when.condition, &mut read);
-            }
-            let _ = sqlparser::ast::visit_relations(source, &mut read);
-        }
-    }
-    Ok((targets, sources))
-}
-
 /// Rows written per table id, and in total, by a multitable insert.
 type MultiInsertOutcome = (Vec<(u32, u64)>, u64);
 
@@ -3818,11 +3584,11 @@ pub(crate) fn try_execute_insert_all(
     env: &WriteEnv<'_>,
     config: &LanguageState,
     binds: &[Value],
-    layout: &crate::params::BindLayout,
+    layout: &trixdb_frontend_support::bind::BindLayout,
     sql: &str,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<Option<MultiInsertOutcome>, DbError> {
-    let Some((ast, scanned_layout)) = parse_multi_table_insert_all(sql, config.dialect)? else {
+    let Some((ast, scanned_layout)) = trixdb_dialect_oracle::insert_all::parse(sql)? else {
         return Ok(None);
     };
     let effective_layout = if layout.arity == 0 && !scanned_layout.occurrences.is_empty() {

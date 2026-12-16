@@ -24,11 +24,9 @@
 //! only ever generates placeholder tokens starting with `?` or `$`, never with
 //! the control prefix used here.
 
-use sqlparser::dialect::{Dialect as SqlpDialect, MySqlDialect, OracleDialect};
+use sqlparser::dialect::Dialect as SqlpDialect;
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 use trixdb_core::DbError;
-
-use trixdb_core::Dialect;
 
 /// Maximum number of bind slots in one statement.
 pub const MAX_BIND_SLOTS: u32 = 65_535;
@@ -292,19 +290,12 @@ pub struct ScannedStatement {
     pub layout: BindLayout,
 }
 
-fn sqlparser_dialect(dialect: Dialect) -> Box<dyn SqlpDialect> {
-    match dialect {
-        Dialect::Oracle => Box::new(OracleDialect {}),
-        Dialect::MySql => Box::new(MySqlDialect {}),
-    }
-}
-
-/// Tokenize `sql`, recognize placeholder occurrences and rewrite the token
-/// stream so every occurrence is a single placeholder token carrying its
-/// internal id. Byte ranges refer to `sql` as passed here.
-pub fn scan_statement(sql: &str, dialect: Dialect) -> Result<ScannedStatement, DbError> {
-    let dialect_impl = sqlparser_dialect(dialect);
-    let tokens = Tokenizer::new(dialect_impl.as_ref(), sql)
+/// Tokenize `sql` with the frontend's `grammar`, recognize placeholder
+/// occurrences and rewrite the token stream so every occurrence is a single
+/// placeholder token carrying its internal id. Byte ranges refer to `sql` as
+/// passed here.
+pub fn scan_statement(sql: &str, grammar: &dyn SqlpDialect) -> Result<ScannedStatement, DbError> {
+    let tokens = Tokenizer::new(grammar, sql)
         .tokenize_with_location()
         .map_err(|error| DbError::Syntax(error.to_string()))?;
     scan_tokens(sql, tokens)
@@ -493,12 +484,46 @@ pub fn scan_tokens(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<ScannedState
     })
 }
 
+/// Refuse client text that spells a name the grammar passes add for themselves:
+/// accepted, it would be read as the engine's own marker.
+pub fn reject_reserved_markers(sql: &str, grammar: &dyn SqlpDialect) -> Result<(), DbError> {
+    if !sql
+        .as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"TRIX"))
+        && !sql.contains("__NEW_ROW")
+    {
+        return Ok(());
+    }
+    for token in scan_statement(sql, grammar)?.tokens {
+        let reserved = match &token.token {
+            Token::Word(word) => {
+                let name = word.value.to_ascii_uppercase();
+                ["TRIXDB$", "TRIX$", "__TRIXDB_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    || name == "__NEW_ROW"
+            }
+            Token::SingleQuotedString(text) => text.starts_with(trixdb_ir::json_spec::MARK),
+            _ => false,
+        };
+        if reserved {
+            return Err(DbError::Syntax(format!(
+                "`{}` is a reserved name",
+                token.token
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlparser::dialect::OracleDialect;
 
     fn slots_for(sql: &str) -> Vec<(u32, String)> {
-        let scanned = scan_statement(sql, Dialect::Oracle).unwrap();
+        let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
         scanned
             .layout
             .occurrences
@@ -541,11 +566,11 @@ mod tests {
     #[test]
     fn numbered_positions_are_reserved_before_anonymous() {
         // `:2` reserves slot 1 even though it appears textually after `?`.
-        let scanned = scan_statement("SELECT ? , :2 FROM dual", Dialect::Oracle).unwrap();
+        let scanned = scan_statement("SELECT ? , :2 FROM dual", &OracleDialect {}).unwrap();
         let slots: Vec<u32> = scanned.layout.occurrences.iter().map(|o| o.slot).collect();
         assert_eq!(slots, vec![0, 1]);
         // And in reversed order the same holds.
-        let scanned = scan_statement("SELECT :2 , ? FROM dual", Dialect::Oracle).unwrap();
+        let scanned = scan_statement("SELECT :2 , ? FROM dual", &OracleDialect {}).unwrap();
         let slots: Vec<u32> = scanned.layout.occurrences.iter().map(|o| o.slot).collect();
         assert_eq!(slots, vec![1, 0]);
         assert_eq!(scanned.layout.arity, 2);
@@ -553,23 +578,23 @@ mod tests {
 
     #[test]
     fn sparse_numbering_extends_arity_through_largest_slot() {
-        let scanned = scan_statement("SELECT :5 FROM dual", Dialect::Oracle).unwrap();
+        let scanned = scan_statement("SELECT :5 FROM dual", &OracleDialect {}).unwrap();
         assert_eq!(scanned.layout.arity, 5);
         assert_eq!(scanned.layout.occurrences[0].slot, 4);
     }
 
     #[test]
     fn zero_and_overflow_positions_are_rejected() {
-        assert!(scan_statement("SELECT :0 FROM dual", Dialect::Oracle).is_err());
+        assert!(scan_statement("SELECT :0 FROM dual", &OracleDialect {}).is_err());
         let overflow = format!("SELECT :{} FROM dual", MAX_BIND_SLOTS + 1);
-        assert!(scan_statement(&overflow, Dialect::Oracle).is_err());
+        assert!(scan_statement(&overflow, &OracleDialect {}).is_err());
     }
 
     #[test]
     fn question_marks_in_strings_and_comments_are_not_binds() {
         let scanned = scan_statement(
             "SELECT '?' AS s, ? FROM items /* ? */ WHERE id = ?",
-            Dialect::Oracle,
+            &OracleDialect {},
         )
         .unwrap();
         assert_eq!(scanned.layout.arity, 2);
@@ -582,7 +607,7 @@ mod tests {
     #[test]
     fn question_marks_in_strings_byte_ranges_are_exact() {
         let sql = sql_for_test();
-        let scanned = scan_statement(sql, Dialect::Oracle).unwrap();
+        let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
         assert_eq!(scanned.layout.occurrences.len(), 2);
         for occ in &scanned.layout.occurrences {
             assert_eq!(&sql[occ.byte_start..occ.byte_end], "?");
@@ -592,7 +617,7 @@ mod tests {
     #[test]
     fn non_ascii_before_bind_maps_correct_byte_range() {
         let sql = "SELECT 'héllo' , :x FROM dual";
-        let scanned = scan_statement(sql, Dialect::Oracle).unwrap();
+        let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
         assert_eq!(scanned.layout.occurrences.len(), 1);
         let occ = &scanned.layout.occurrences[0];
         assert_eq!(&sql[occ.byte_start..occ.byte_end], ":x");
@@ -601,7 +626,7 @@ mod tests {
     #[test]
     fn crlf_lines_map_correct_byte_range() {
         let sql = "SELECT 1\r\nFROM dual\r\nWHERE x = :v";
-        let scanned = scan_statement(sql, Dialect::Oracle).unwrap();
+        let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
         assert_eq!(scanned.layout.occurrences.len(), 1);
         let occ = &scanned.layout.occurrences[0];
         assert_eq!(&sql[occ.byte_start..occ.byte_end], ":v");
@@ -611,7 +636,7 @@ mod tests {
     fn decimal_number_after_colon_is_not_a_bind() {
         // `:1.5` must not become slot 0 plus debris; the colon stays and the
         // parser will reject it, which is correct for unsupported syntax.
-        let scanned = scan_statement("SELECT :1.5 FROM dual", Dialect::Oracle).unwrap();
+        let scanned = scan_statement("SELECT :1.5 FROM dual", &OracleDialect {}).unwrap();
         assert!(scanned.layout.occurrences.is_empty());
     }
 
@@ -625,7 +650,7 @@ mod tests {
             "SELECT $1 FROM dual",
             "SELECT :x FROM dual",
         ] {
-            let scanned = scan_statement(sql, Dialect::Oracle).unwrap();
+            let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
             for occ in &scanned.layout.occurrences {
                 let spelling = BindLayout::internal_spelling(occ.id);
                 assert!(spelling.starts_with('\u{1}'));

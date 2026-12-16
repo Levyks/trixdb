@@ -11,7 +11,7 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use trixdb_core::Dialect;
 
 use crate::config::LanguageState;
-use crate::params::LineIndex;
+use trixdb_frontend_support::bind::LineIndex;
 use crate::parser::parse_statement;
 
 /// One significant token of the original statement.

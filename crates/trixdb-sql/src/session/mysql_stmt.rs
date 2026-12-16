@@ -227,7 +227,7 @@ impl Session {
     /// database in place; a read-only refusal comes first and commits nothing.
     fn create_database(&mut self, name: &ObjectName, if_not_exists: bool) -> Result<(), DbError> {
         let schema = crate::ident::object_last_name(name, trixdb_core::Dialect::MySql)?;
-        let permit = self.admit(crate::effects::Effects::schema())?;
+        let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         // Existence check and registration happen under exclusive schema
         // admission on a fresh cut, so nothing can appear in between.
@@ -263,7 +263,7 @@ impl Session {
     /// concurrent CREATE TABLE cannot slip in between.
     fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {
         let schema = crate::ident::object_last_name(name, trixdb_core::Dialect::MySql)?;
-        let permit = self.admit(crate::effects::Effects::schema())?;
+        let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();
         let live = self.engine.catalog().pin();

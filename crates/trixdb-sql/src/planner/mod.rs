@@ -47,7 +47,6 @@ use crate::ident::normalize_ident;
 use trixdb_planner::logical::{self, PlanPayload};
 
 use trixdb_ir::expr::map_bound_children;
-pub(crate) use bind::oracle_heading_of;
 pub(crate) use program::QueryProgram;
 
 /// What this frontend plans after binding: captured subquery syntax, the
@@ -86,7 +85,7 @@ pub struct ReadContext<'a, 't> {
     pub config: &'a LanguageState,
     pub binds: &'a [Value],
     /// Lexical bind layout fixed at parse time for the executing statement.
-    pub layout: &'a crate::params::BindLayout,
+    pub layout: &'a trixdb_frontend_support::bind::BindLayout,
     /// Optional planner trace used by EXPLAIN. Normal execution leaves this
     /// unset; the trace records committed/MVCC-visible partition pruning
     /// decisions without executing the scan operators.

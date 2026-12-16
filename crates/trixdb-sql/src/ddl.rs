@@ -802,7 +802,7 @@ fn validate_virtual_expr(
     if let Some(error) = failure {
         return Err(error);
     }
-    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
+    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
     binder.bind(expr, scope)?;
     Ok(())
 }
@@ -861,7 +861,7 @@ pub fn create_table_as_select(
             catalog,
             config,
             binds: &[],
-            layout: crate::params::BindLayout::empty(),
+            layout: trixdb_frontend_support::bind::BindLayout::empty(),
             partition_trace: None,
             explain_only: false,
             instr: None,
@@ -1430,7 +1430,7 @@ pub fn create_view(
             catalog,
             config,
             binds: &[],
-            layout: crate::params::BindLayout::empty(),
+            layout: trixdb_frontend_support::bind::BindLayout::empty(),
             partition_trace: None,
             explain_only: true,
             instr: None,
@@ -1794,7 +1794,7 @@ fn function_index_column(
     }
     let scope = table.scope(None);
     validate_virtual_expr(expr, &scope, config)?;
-    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
+    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
     let bound = binder.bind(expr, &scope)?;
     let data_type = bound.data_type();
     let name = format!("{FUNCTION_INDEX_PREFIX}{:05}$", table.columns.len() + 1);
@@ -2402,7 +2402,7 @@ pub fn create_sequence(
 }
 
 fn sequence_i64(expr: &Expr, config: &LanguageState) -> Result<i64, DbError> {
-    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
+    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
     let bound = binder.bind(expr, &Scope::default())?;
     match bound.eval(&trixdb_core::Row::new(Vec::new()))? {
         trixdb_core::Value::Int64(value) => Ok(value),
@@ -3067,7 +3067,7 @@ fn eval_default_for_existing_row(
     };
     let creation_config = creation.binding_config();
     let expr = crate::dml::parse_default_expr(sql, &creation_config)?;
-    let mut binder = Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
+    let mut binder = Binder::new(&[], &creation_config, trixdb_frontend_support::bind::BindLayout::empty());
     binder.allow_sequence_refs = true;
     let bound = binder.bind(&expr, &Scope::default())?;
     let resolved = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?;
@@ -3309,7 +3309,7 @@ fn alter_add_columns(
             let mut currval = crate::seqproj::SequenceCurrval::new();
             let virtual_bound = if let Some(expr) = &virtual_expr {
                 let mut binder =
-                    Binder::new(&[], config, crate::params::BindLayout::empty());
+                    Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
                 Some(binder.bind(expr, &table.scope(None))?)
             } else {
                 None

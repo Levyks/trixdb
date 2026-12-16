@@ -40,7 +40,7 @@ pub use trixdb_sql::prepared::{
     OwnedRowIter, ParameterMeta, Prepared, QueryCursor, ResultColumn, SessionStatus,
     StatementKind, StatementRef, value_cost,
 };
-pub use trixdb_sql::params::{BindLabel, BindLayout};
+pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
 pub use trixdb_sql::session::prepared::validate_bound_params;
 pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
 pub use trixdb_sql::{

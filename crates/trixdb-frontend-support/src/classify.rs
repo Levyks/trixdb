@@ -110,6 +110,80 @@ impl Effects {
     }
 }
 
+/// What a statement is, computed once by the frontend that parsed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Classification {
+    /// What it can do.
+    pub effects: Effects,
+    /// Defines, alters or drops a definition, or gathers statistics.
+    pub ddl: bool,
+    /// Controls transaction boundaries.
+    pub tx_control: bool,
+    /// Mutates session-wide state.
+    pub session_state: bool,
+    /// Reports a row count.
+    pub dml: bool,
+    /// Asks for the rows it writes.
+    pub returning: bool,
+}
+
+impl Classification {
+    /// The classification of a statement the parser read.
+    pub fn of(statement: &Statement) -> Self {
+        Self {
+            effects: classify(statement),
+            ddl: matches!(
+                statement,
+                Statement::CreateTable(_)
+                    | Statement::CreateView(_)
+                    | Statement::CreateIndex(_)
+                    | Statement::CreateSequence { .. }
+                    | Statement::CreateDatabase { .. }
+                    | Statement::CreateSchema { .. }
+                    | Statement::Drop { .. }
+                    | Statement::AlterTable(_)
+                    | Statement::Truncate(_)
+                    | Statement::Analyze(_)
+            ),
+            tx_control: matches!(
+                statement,
+                Statement::Commit { .. }
+                    | Statement::Rollback { .. }
+                    | Statement::StartTransaction { .. }
+                    | Statement::Savepoint { .. }
+                    | Statement::ReleaseSavepoint { .. }
+                    | Statement::Set(Set::SetTransaction { .. })
+            ),
+            session_state: match statement {
+                Statement::Use(_) => true,
+                Statement::Set(Set::SingleAssignment { variable, .. }) => variable
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")),
+                _ => false,
+            },
+            dml: matches!(
+                statement,
+                Statement::Insert(_)
+                    | Statement::Update(_)
+                    | Statement::Delete(_)
+                    | Statement::Merge(_)
+            ),
+            returning: match statement {
+                Statement::Insert(insert) => insert.returning.is_some(),
+                Statement::Update(update) => update.returning.is_some(),
+                Statement::Delete(delete) => delete.returning.is_some(),
+                Statement::Merge(merge) => matches!(
+                    merge.output,
+                    Some(sqlparser::ast::OutputClause::Returning { .. })
+                ),
+                _ => false,
+            },
+        }
+    }
+}
+
 /// Classify one parsed statement.
 pub fn classify(statement: &Statement) -> Effects {
     match statement {
