@@ -184,13 +184,12 @@ impl SubqueryRunner for AstSubqueryRunner {
             let (_, rows) = crate::simple_plan::execute_simple_select_with_outer(
                 simple,
                 txn,
-                Some(&self.runtime.frozen),
+                &self.runtime.frozen,
                 &self.runtime.catalog,
                 &self.runtime.config,
                 &self.runtime.binds,
                 Some(&row.values[..outer_len]),
                 row_limit,
-                None,
                 &self.runtime.cancel,
             )?;
             return match rows.len() {

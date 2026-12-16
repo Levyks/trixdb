@@ -2217,13 +2217,12 @@ impl<'a> DmlSubqueryEval<'a> {
             let (_, rows) = crate::simple_plan::execute_simple_select_with_outer(
                 simple,
                 txn,
-                Some(self.frozen),
+                self.frozen,
                 &self.catalog_pin,
                 self.config,
                 self.binds,
                 Some(&row.values[..outer_len]),
                 row_limit,
-                None,
                 self.cancel,
             )?;
             match rows.len() {

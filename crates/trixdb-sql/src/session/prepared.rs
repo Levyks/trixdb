@@ -40,7 +40,8 @@ pub(crate) struct TextCacheEntry {
     /// Plans are valid for one catalog generation and one unified
     /// [`trixdb_ir::BindKey`] (schema, search path, dialect, modes, NLS
     /// formats, time zone, package context, language epoch and collation).
-    simple_plan: Option<(u64, trixdb_ir::BindKey, Arc<SimpleSelectPlan>)>,
+    /// `None` inside records that the statement has no direct path.
+    simple_plan: Option<(u64, trixdb_ir::BindKey, Option<Arc<SimpleSelectPlan>>)>,
     query_program: Option<(
         u64,
         trixdb_ir::BindKey,
@@ -349,7 +350,7 @@ impl TextCache {
         if let Some((plan_generation, plan_bind, plan)) = cached {
             if plan_generation == generation && plan_bind.same_context(&bind) {
                 self.touch(sql);
-                return Some(plan);
+                return plan;
             }
             self.invalidations += 1;
             if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
@@ -358,16 +359,18 @@ impl TextCache {
         }
         // Compile strictly against the caller's pinned catalog cut so the
         // cached generation label always matches the compiled definitions (G05.B).
-        let plan = compile_simple_select(query, pinned, config, layout, engine_id).map(Arc::new)?;
-        self.compilations += 1;
+        let plan = compile_simple_select(query, pinned, config, layout, engine_id).map(Arc::new);
+        if plan.is_some() {
+            self.compilations += 1;
+        }
         if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
             if entry.simple_plan.is_none() {
                 entry.estimated_bytes += Self::SIMPLE_PLAN_BYTES;
                 self.total_bytes += Self::SIMPLE_PLAN_BYTES;
             }
-            entry.simple_plan = Some((generation, bind, Arc::clone(&plan)));
+            entry.simple_plan = Some((generation, bind, plan.clone()));
         }
-        Some(plan)
+        plan
     }
 
     pub(super) fn query_program_get(
@@ -613,7 +616,8 @@ impl Session {
                     self.engine.inner.engine_id,
                 )
                 .map(Arc::new);
-                let program = if !simple.as_ref().is_some_and(|p| p.uniquely_bounded) {
+                // Also kept beside a direct path, for the values it declines.
+                let program = {
                     let compiled = QueryProgram::compile(query, &ctx, &usage)?;
                     // The probe context carries no instrumentation.
                     let stats = &self.instrumentation.stats;
@@ -624,8 +628,6 @@ impl Session {
                     };
                     stats.count(counter, 1);
                     compiled.map(Arc::new)
-                } else {
-                    None
                 };
                 prepared_usage = Some(usage);
                 prepared_simple = simple;

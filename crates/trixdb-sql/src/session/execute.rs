@@ -19,7 +19,6 @@ use crate::planner::{
 };
 use crate::simple_plan::{
     FastSimpleOutput, SimpleSelectPlan, execute_fast_snapshot, execute_fast_txn,
-    execute_simple_select,
 };
 use super::*;
 
@@ -984,14 +983,9 @@ impl Session {
             let handle_valid_on_cut = precompiled_validity
                 .as_ref()
                 .is_none_or(|validity| self.validity_matches_cut(validity, &pinned));
-            let fast_plan = precompiled_plan
-                .as_ref()
-                .filter(|p| p.has_direct_path())
-                .cloned()
-                .or_else(|| {
-                    self.simple_plan_cached(sql, query, &parsed.bind_layout, &pinned)
-                        .filter(|p| p.has_direct_path())
-                });
+            let fast_plan = precompiled_plan.clone().or_else(|| {
+                self.simple_plan_cached(sql, query, &parsed.bind_layout, &pinned)
+            });
             if let Some(plan) = fast_plan {
                 if handle_valid_on_cut && plan.catalog_generation == pinned.generation() {
                     if let Some(st_entry_end) = st_clock()
@@ -2513,52 +2507,32 @@ impl Session {
                 let instr = prepared_query.instr;
                 if let Some(plan) = prepared_query.simple_plan.as_ref()
                     && query.locks.is_empty()
-                    && plan.catalog_generation == catalog_state.generation()
                     && !instr.controls.generic_only
+                    && !instr.controls.force_base_scan
+                    && let Some(fast) = execute_fast_txn(
+                        plan,
+                        txn,
+                        catalog_state,
+                        config,
+                        binds,
+                        Some(instr),
+                        &env.cancel,
+                    )?
                 {
-                    if plan.has_direct_path()
-                        && !instr.controls.force_base_scan
-                        && let Some(fast) = execute_fast_txn(
-                            &plan,
-                            txn,
-                            catalog_state,
-                            config,
-                            binds,
-                            Some(instr),
-                            &env.cancel,
-                        )?
-                    {
-                        instr.stats.count(&instr.stats.simple_selects, 1);
-                        return Ok((
-                            match fast {
-                                FastSimpleOutput::Rows(schema, rows) => {
-                                    StatementOutput::Done(DoneOutput::Rows { schema, rows })
-                                }
-                                FastSimpleOutput::Stream(exec, schema) => StatementOutput::Stream {
-                                    exec,
-                                    schema,
-                                    cancel: None,
-                                },
+                    instr.stats.count(&instr.stats.simple_selects, 1);
+                    return Ok((
+                        match fast {
+                            FastSimpleOutput::Rows(schema, rows) => {
+                                StatementOutput::Done(DoneOutput::Rows { schema, rows })
+                            }
+                            FastSimpleOutput::Stream(exec, schema) => StatementOutput::Stream {
+                                exec,
+                                schema,
+                                cancel: None,
                             },
-                            Vec::new(),
-                        ));
-                    }
-                    if plan.uniquely_bounded {
-                        instr.stats.count(&instr.stats.simple_selects, 1);
-                        let (schema, rows) = execute_simple_select(
-                            &plan,
-                            txn,
-                            catalog_state,
-                            config,
-                            binds,
-                            Some(instr),
-                            &env.cancel,
-                        )?;
-                        return Ok((
-                            StatementOutput::Done(DoneOutput::Rows { schema, rows }),
-                            Vec::new(),
-                        ));
-                    }
+                        },
+                        Vec::new(),
+                    ));
                 }
                 instr.stats.count(&instr.stats.generic_selects, 1);
                 let has_locks = !query.locks.is_empty();

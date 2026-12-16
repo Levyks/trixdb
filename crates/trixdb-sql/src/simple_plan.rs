@@ -224,6 +224,9 @@ pub(crate) fn compile_simple_select(
     engine_id: u64,
 ) -> Option<SimpleSelectPlan> {
     compile_simple_select_internal(query, catalog, config, layout, None, false, engine_id)
+        // A statement uses this plan only for its direct point and index
+        // walks; every other shape runs its compiled query program.
+        .filter(SimpleSelectPlan::has_direct_path)
 }
 
 /// Compile a scalar or EXISTS subquery into a bind-and-outer-row reusable plan
@@ -1151,44 +1154,19 @@ fn instantiate_predicate(
     Ok(predicate)
 }
 
-/// Execute a cached simple plan against the caller's current MVCC transaction.
-/// The access path is chosen from the instantiated bounds on every execution,
-/// so changing bind values can choose point/range/index/full-scan access exactly
-/// as the ordinary planner does.
-pub(crate) fn execute_simple_select(
-    plan: &SimpleSelectPlan,
-    txn: &Transaction,
-    catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
-    binds: &[Value],
-    instr: Option<&crate::controls::PlanInstrumentation>,
-    cancel: &trixdb_core::cancel::Cancel,
-) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
-    execute_simple_select_with_outer(
-        plan,
-        txn,
-        None,
-        catalog,
-        config,
-        binds,
-        None,
-        None,
-        instr,
-        cancel,
-    )
-}
-
+/// Evaluate a scalar or `EXISTS` subquery body for one outer row. The access
+/// path is chosen from the instantiated bounds, so each row can take a point,
+/// range, index or full read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_simple_select_with_outer(
     plan: &SimpleSelectPlan,
     txn: &Transaction,
-    frozen_override: Option<&trixdb_storage::FrozenReadView>,
+    frozen: &trixdb_storage::FrozenReadView,
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     binds: &[Value],
     outer_row: Option<&[Value]>,
     row_limit: Option<usize>,
-    instr: Option<&crate::controls::PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     if plan.catalog_generation != catalog.generation() {
@@ -1203,42 +1181,18 @@ pub(crate) fn execute_simple_select_with_outer(
     if effective_limit == Some(0) {
         return Ok((plan.output_schema.clone(), Vec::new()));
     }
-    if let Some(direct) = &plan.direct_point
-        && frozen_override.is_none()
-        && !instr.is_some_and(|i| i.controls.force_base_scan)
-        && let Some(fast) = try_execute_direct_point(
-            plan,
-            direct,
-            SimpleReadView::Txn(txn),
-            catalog,
-            config,
-            binds,
-            instr,
-            cancel,
-        )?
-    {
-        return Ok(fast);
-    }
     let predicate = instantiate_predicate(plan, binds, outer_row, config)?;
     let partition_list = partitions_for_scan(
         txn,
         catalog,
         &plan.table,
         &partition_bounds(&plan.table, predicate.as_ref()),
-        instr,
+        None,
     )?;
-    let owned_frozen;
-    let frozen = match frozen_override {
-        Some(f) => f,
-        None => {
-            owned_frozen = trixdb_storage::FrozenReadView::capture(txn);
-            &owned_frozen
-        }
-    };
-    let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
+    // Plans are not compiled under the forced-base-scan control.
     let exact = predicate
         .as_ref()
-        .is_some_and(|pred| exactly_enforced(pred, &plan.table, force_base));
+        .is_some_and(|pred| exactly_enforced(pred, &plan.table, false));
     let all_false_needed;
     let needed = if plan.is_count_star && exact {
         all_false_needed = vec![false; plan.table.columns.len()];
@@ -1250,9 +1204,9 @@ pub(crate) fn execute_simple_select_with_outer(
         frozen,
         &plan.table,
         &partition_list,
-        &choose_access(&plan.table, predicate.as_ref(), force_base),
+        &choose_access(&plan.table, predicate.as_ref(), false),
         Some(needed),
-        instr,
+        None,
         cancel,
     )?;
     // The residual filter may only be skipped when the chosen access enforces
