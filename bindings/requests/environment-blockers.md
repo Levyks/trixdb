@@ -1,39 +1,23 @@
-# B8 environmental qualification blockers (2026-12-16)
+# B8 qualification status and remaining environmental blockers (2026-12-16)
 
-The integrated B8 checks below passed on the available Windows x86_64 host. The remaining platform/vendor matrix entries are blocked by host/tool availability, not by binding code; record these observations when rerunning on another host.
+The Windows x86_64 and Linux x86_64 qualification paths and real vendor MySQL/Oracle JDBC comparisons have been run. Raw evidence is in [`evidence/b8-linux-vendor-evidence.txt`](evidence/b8-linux-vendor-evidence.txt). Remaining open items below are either genuinely unavailable on this host or outside the embedded bindings boundary / blocked on engine requests.
 
-## Evidence from the available host
+## Completed on this host
 
-- Host: `Microsoft Windows NT 10.0.26300.0`, x86_64.
-- Java/Maven/Rust/BoltFFI available through the prepared developer environment: JDK 21.0.11 Temurin, Maven 3.9.16, rustc/cargo 1.98.0, BoltFFI 0.32.1.
-- External packaged consumer qualification: `bindings/java/scripts/qualify-b8.ps1` runs the repackaged Spring Boot application twice from independent JVMs against one file-backed store (`jdbc:trixdb:file:...`) and verifies `qualification-app=ok rows=3` both times with no Hikari eviction, then runs `qualify-native.ps1` (packaged native JAR loading, missing native library, ABI mismatch, external `DriverManager` JAR consumer).
+- **Windows x86_64** (host): native/release build, clean MSVC linking, `boltffi pack java --deny-skipped` through local shim, packaged Spring Boot two-JVM file reopen, external JAR DriverManager consumer, missing/mismatched native checks, full Maven suite (85 tests, 3 skipped), B7 Rust/Maven/Gradle.
+- **Linux x86_64** (disposable Docker image from `eclipse-temurin:21-jdk-jammy` + `rust:1-bookworm`, clang 14.0.6, Maven 3.9.16):
+  - unmodified `boltffi pack java --deny-skipped` succeeded on Linux (`Done in 386.5s`, `libtrixdb_ffi_jni.so`);
+  - Rust FFI test 1 passed; B7 Rust 9+1 passed; full Maven suite `BUILD SUCCESS` with 85 tests, 0 failures, 3 skipped;
+  - packaged Spring Boot app two independent JVM launches against one file-backed store and external JDBC JAR consumer both passed via `bindings/java/scripts/qualify-b8.sh`.
+  - Note: Linux BoltFFI desktop linking requires `clang` in PATH; the minimal `rust:1-bookworm` image lacked it until `apt-get install clang`. System Debian Maven 3.8.7 failed only on `trixdb-migrations-example` because `exec-maven-plugin:3.7.0` requires Maven >= 3.9.0; downloading Maven 3.9.16 resolved it.
+- **Real vendor MySQL**: disposable `mysql:8.4` container (MySQL 8.4.13 Community Server, `mysql` client 8.4.13) with Connector/J 8.4.0 compared through the same JDBC workflow as embedded TrixDB MySQL. Typed rows, transactions, and batch counts matched; bound `LIMIT ?` succeeded on vendor (`ok rows=1`) while TrixDB fails with engine request #3 (`type mismatch: LIMIT must be a non-negative integer`); `SELECT DATABASE()` returned `trixdb_compare` on vendor vs `null` on TrixDB; product identity is `MySQL/8.4.13` vs `TrixDB/0.1.0`.
+- **Real vendor Oracle**: disposable `gvenzl/oracle-free:23-slim-faststart` container (Oracle AI Database 26ai Free 23.26.4.0.0, `sqlplus`) with OJDBC 23.5.0.24.07 compared through the same JDBC workflow as embedded TrixDB Oracle. Typed rows, transactions, and batch counts matched; bound `FETCH FIRST ? ROWS ONLY` succeeded on vendor (`ok rows=1`) while TrixDB fails with engine request #3 (`type mismatch: FETCH FIRST must be a non-negative integer`); current schema expression returned `SYSTEM` on vendor vs `DEFAULT` on embedded TrixDB; product identity is the Oracle banner vs `TrixDB/0.1.0`.
+- Disposable containers/network/volume and temporary archives were removed after the run; no existing container was touched.
 
-## Linux/macOS qualification blocker
+## Remaining blockers/open gates
 
-Commands attempted on this host:
-
-```text
-Get-Command wsl -> C:\Windows\system32\wsl.exe
-wsl -d Debian -- bash -lc 'which java rustc cargo mvn || true'
-  Linux ... x86_64
-  (no java, rustc, cargo or mvn output; java: command not found)
-Get-Command mysql -> missing
-Get-Command sqlplus -> missing
-Get-Command psql -> missing
-docker info --format '{{.ServerVersion}}' -> 29.8.0 (Docker Desktop available)
-docker images --format '{{.Repository}}:{{.Tag}}' -> local application images only
-```
-
-The Debian WSL distribution has no JDK/Rust/Maven toolchain, and the local Docker image cache contains no JDK/Rust/Linux build image for this campaign. No Linux/macOS host or Linux JDK 21 + Rust + Maven toolchain was allocated, so cross-platform native packaging, Linux/macOS loading, clean-host classloader extraction and platform-specific fixture exchange remain unqualified. Do not claim those platforms from the Windows run.
-
-To close this gate on a Linux host: run `bindings/java/scripts/build-native.ps1` equivalent with the platform C toolchain (or a portable shell implementation of the same `boltffi generate java --deny-skipped` + staticlib/ordinary archive link flow), `mvn test -DfailIfNoTests=false` in `bindings/java`, and external packaged Spring Boot/JAR consumer checks from a clean working directory. On macOS repeat with Apple Clang; BoltFFI does not use MSVC `/WHOLEARCHIVE` there, so no equivalent import-descriptor workaround should be assumed.
-
-## Real vendor MySQL/Oracle client blocker
-
-- No `mysql` or `sqlplus` executable is installed on this host, and no disposable vendor MySQL/Oracle server instance or JDBC vendor driver JAR was allocated for this campaign.
-- `review/release`/`QUALIFICATION.md` requires an owned disposable server with verified server identity and an actual absolute JDBC driver JAR; a tag or an unrelated existing container must not be used.
-- Therefore the B8 real vendor-server/client comparison matrix (live MySQL 8.x / Oracle reference observations, vendor wire-driver metadata/diagnostics/LOB streaming) remains explicitly open. The Windows qualification instead compares the embedded JDBC/FFI paths with the direct public Rust facade on the same workload and records the vendor-client gap here and in `BINDINGS.md`.
-
-## Portable image exchange blocker
-
-Engine request #2 (public portable image import/export/validation contract) remains open. B7 build inputs, fingerprints, resource packaging and Rust/Maven/Gradle tooling pass, but no engine image is emitted/consumed and cross-host image exchange cannot be run without inventing a second format. See `BINDINGS.md` and `bindings/requests/b2-chunked-lob/README.md` (request #5) / engine request table.
+- **macOS host**: no macOS machine/toolchain was available on this Windows host. Apple Clang/loader behavior for the packaged JNI library remains unqualified; do not claim macOS from Linux+Windows evidence.
+- **Upstream BoltFFI issue #1116**: Windows MSVC `boltffi pack java --deny-skipped` still fails directly until the upstream tool drops `/WHOLEARCHIVE`; the local `boltffi-pack-clean.ps1` shim (`msvc-cl-shim.c`) makes the unmodified pack command succeed without `/FORCE:MULTIPLE` (see `evidence/b6-boltffi-pack-clean.txt`). Linux unmodified pack succeeds directly. Remove the shim once a fixed BoltFFI release is pinned.
+- **Engine requests #2–#5**: portable image import/export contract (#2, blocks B7 image creation/consumption and cross-host image exchange), bound pagination (#3, confirmed by both real vendor comparisons), Oracle identity generation (#4), and chunked LOB streaming (#5, reproducer in `b2-chunked-lob/`). No second image format or literal/alternative SQL substitution is used.
+- **TrixDB network-listener/vendor-wire matrix**: these comparisons exercised embedded TrixDB JDBC against real vendor servers/clients with equivalent SQL. The separate TrixDB network MySQL/TNS listener tests (engine/server scope) were not rerun in this bindings campaign; record any future release matrix separately.
+- **Engine endurance/release stress** remains owned by the engine release team and was not run (explicitly out of scope for bindings).
