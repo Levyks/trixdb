@@ -68,8 +68,9 @@ try {
     Write-Host "Building Rust staticlib ($profileDir)..."
     $previousErrorAction = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $cargoOutput = & cargo rustc --manifest-path (Join-Path $crateDir "Cargo.toml") `
-        --lib --target $target @profileArgs -- --print native-static-libs 2>&1
+    $cargoArgs = @("rustc", "--manifest-path", (Join-Path $crateDir "Cargo.toml"),
+        "--lib", "--target", $target) + $profileArgs + @("--", "--print", "native-static-libs")
+    $cargoOutput = & cargo @cargoArgs 2>&1
     $cargoExit = $LASTEXITCODE
     $ErrorActionPreference = $previousErrorAction
     $cargoOutput = $cargoOutput | ForEach-Object { "$_" }

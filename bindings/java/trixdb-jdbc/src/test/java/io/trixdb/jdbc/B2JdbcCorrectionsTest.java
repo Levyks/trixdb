@@ -435,4 +435,48 @@ class B2JdbcCorrectionsTest {
                     java.util.Optional.empty(), new long[0])));
         }
     }
+
+    @ParameterizedTest
+    @EnumSource(SqlDialect.class)
+    void lobViewsAreMaterializedAndConnectionCreationWorks(SqlDialect dialect) throws Exception {
+        try (Connection conn = DriverManager.getConnection(url(dialect));
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE lob_fixture (id " + bigint(dialect)
+                    + " PRIMARY KEY, doc VARCHAR(64), payload " + (dialect == SqlDialect.ORACLE
+                    ? "RAW(16)" : "VARBINARY(16)") + ")");
+            try (PreparedStatement ps = conn.prepareStatement(
+                    dialect == SqlDialect.ORACLE
+                            ? "INSERT INTO lob_fixture VALUES (:1, :2, :3)"
+                            : "INSERT INTO lob_fixture VALUES (?, ?, ?)")) {
+                ps.setLong(1, 1L);
+                ps.setString(2, "clob-text");
+                ps.setBytes(3, new byte[] {1, 2, 3, 4});
+                assertEquals(1, ps.executeUpdate());
+            }
+            try (ResultSet rs = st.executeQuery("SELECT id, doc, payload FROM lob_fixture")) {
+                assertTrue(rs.next());
+                java.sql.Clob clob = rs.getClob("doc");
+                java.sql.NClob nclob = rs.getNClob("doc");
+                java.sql.Blob blob = rs.getBlob("payload");
+                assertNotNull(clob);
+                assertNotNull(nclob);
+                assertNotNull(blob);
+                assertEquals("clob-text", clob.getSubString(1, (int) clob.length()));
+                assertEquals("clob-text", nclob.getSubString(1, (int) nclob.length()));
+                assertArrayEquals(new byte[] {1, 2, 3, 4}, blob.getBytes(1, (int) blob.length()));
+                clob.free();
+                nclob.free();
+                blob.free();
+            }
+            java.sql.Clob createdClob = conn.createClob();
+            java.sql.NClob createdNClob = conn.createNClob();
+            java.sql.Blob createdBlob = conn.createBlob();
+            assertEquals(0L, createdClob.length());
+            assertEquals(0L, createdNClob.length());
+            assertEquals(0L, createdBlob.length());
+            createdClob.free();
+            createdNClob.free();
+            createdBlob.free();
+        }
+    }
 }

@@ -43,6 +43,7 @@ final class TrixCancellation {
         private ScheduledFuture<?> timeoutTask;
 
         Scope(int timeoutSeconds) {
+            TrixTransportMetrics.nativeCall();
             this.token = TrixNative.newCancelToken();
             this.timeoutSeconds = timeoutSeconds;
             if (timeoutSeconds > 0) {
@@ -60,6 +61,7 @@ final class TrixCancellation {
                     return;
                 }
                 try {
+                    TrixTransportMetrics.nativeCall();
                     token.cancel();
                 } catch (IllegalStateException ignored) {
                     // The execution already released its scope.
@@ -90,6 +92,7 @@ final class TrixCancellation {
                 if (task != null) {
                     task.cancel(false);
                 }
+                TrixTransportMetrics.nativeCall();
                 token.close();
             }
         }

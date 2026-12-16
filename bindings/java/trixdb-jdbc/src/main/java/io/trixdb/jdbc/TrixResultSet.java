@@ -80,6 +80,7 @@ public final class TrixResultSet implements ResultSet {
         this.statement = statement;
         this.cursor = cursor;
         this.scope = scope;
+        TrixTransportMetrics.describeCall();
         this.columns = cursor.columns();
         this.columnIndexByLowerName = buildNameMap(this.columns);
         this.metaData = new TrixResultSetMetaData(this.columns);
@@ -165,6 +166,7 @@ public final class TrixResultSet implements ResultSet {
             int remaining = maxRows > 0 ? Math.min(fetchSize, maxRows - totalRowsRead) : fetchSize;
             try {
                 RowBatch batch = cursor.fetch(Math.max(1, remaining), DEFAULT_MAX_BATCH_BYTES);
+                TrixTransportMetrics.fetchCall(batch.rows().size(), batch.bytes());
                 currentBatch = batch.rows();
                 batchIndex = -1;
                 eof = batch.eof();
@@ -190,6 +192,7 @@ public final class TrixResultSet implements ResultSet {
         if (current != null) {
             cursor = null;
             try {
+                TrixTransportMetrics.closeCalls(2);
                 if (forceClose) {
                     current.closeChecked();
                 } else {
@@ -225,6 +228,7 @@ public final class TrixResultSet implements ResultSet {
         cursor = null;
         if (current != null) {
             try {
+                TrixTransportMetrics.closeCalls(2);
                 current.closeChecked();
             } catch (TrixError err) {
                 failure = TrixErrorMapper.toSqlException(err);
@@ -694,12 +698,24 @@ public final class TrixResultSet implements ResultSet {
     @Override public Object getObject(String columnLabel, Map<String, Class<?>> map) throws SQLException { throw TrixErrorMapper.unsupported("type maps"); }
     @Override public Ref getRef(int columnIndex) throws SQLException { throw TrixErrorMapper.unsupported("Ref"); }
     @Override public Ref getRef(String columnLabel) throws SQLException { throw TrixErrorMapper.unsupported("Ref"); }
-    @Override public Blob getBlob(int columnIndex) throws SQLException { throw TrixErrorMapper.unsupported("Blob"); }
-    @Override public Blob getBlob(String columnLabel) throws SQLException { throw TrixErrorMapper.unsupported("Blob"); }
-    @Override public Clob getClob(int columnIndex) throws SQLException { throw TrixErrorMapper.unsupported("Clob"); }
-    @Override public Clob getClob(String columnLabel) throws SQLException { throw TrixErrorMapper.unsupported("Clob"); }
-    @Override public NClob getNClob(int columnIndex) throws SQLException { throw TrixErrorMapper.unsupported("NClob"); }
-    @Override public NClob getNClob(String columnLabel) throws SQLException { throw TrixErrorMapper.unsupported("NClob"); }
+    @Override
+    public Blob getBlob(int columnIndex) throws SQLException {
+        byte[] bytes = getBytes(columnIndex);
+        return bytes == null ? null : TrixLobSupport.blob(bytes);
+    }
+    @Override public Blob getBlob(String columnLabel) throws SQLException { return getBlob(findColumn(columnLabel)); }
+    @Override
+    public Clob getClob(int columnIndex) throws SQLException {
+        String text = getString(columnIndex);
+        return text == null ? null : TrixLobSupport.clob(text);
+    }
+    @Override public Clob getClob(String columnLabel) throws SQLException { return getClob(findColumn(columnLabel)); }
+    @Override
+    public NClob getNClob(int columnIndex) throws SQLException {
+        String text = getString(columnIndex);
+        return text == null ? null : TrixLobSupport.nclob(text);
+    }
+    @Override public NClob getNClob(String columnLabel) throws SQLException { return getNClob(findColumn(columnLabel)); }
     @Override public Array getArray(int columnIndex) throws SQLException { throw TrixErrorMapper.unsupported("Array"); }
     @Override public Array getArray(String columnLabel) throws SQLException { throw TrixErrorMapper.unsupported("Array"); }
     @Override public URL getURL(int columnIndex) throws SQLException { throw TrixErrorMapper.unsupported("URL"); }

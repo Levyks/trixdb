@@ -519,9 +519,9 @@ public final class TrixConnection implements Connection {
         }
     }
     @Override public int getHoldability() throws SQLException { ensureOpen(); return ResultSet.HOLD_CURSORS_OVER_COMMIT; }
-    @Override public Clob createClob() throws SQLException { throw TrixErrorMapper.unsupported("createClob"); }
-    @Override public Blob createBlob() throws SQLException { throw TrixErrorMapper.unsupported("createBlob"); }
-    @Override public NClob createNClob() throws SQLException { throw TrixErrorMapper.unsupported("createNClob"); }
+    @Override public Clob createClob() throws SQLException { ensureOpen(); return TrixLobSupport.emptyClob(); }
+    @Override public Blob createBlob() throws SQLException { ensureOpen(); return TrixLobSupport.emptyBlob(); }
+    @Override public NClob createNClob() throws SQLException { ensureOpen(); return TrixLobSupport.emptyNClob(); }
     @Override public SQLXML createSQLXML() throws SQLException { throw TrixErrorMapper.unsupported("createSQLXML"); }
     @Override public Array createArrayOf(String typeName, Object[] elements) throws SQLException { throw TrixErrorMapper.unsupported("createArrayOf"); }
     @Override public Struct createStruct(String typeName, Object[] attributes) throws SQLException { throw TrixErrorMapper.unsupported("createStruct"); }

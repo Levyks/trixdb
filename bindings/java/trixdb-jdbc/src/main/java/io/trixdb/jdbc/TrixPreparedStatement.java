@@ -71,7 +71,9 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         String fallback = null;
         StatementDescription desc;
         try {
+            TrixTransportMetrics.prepareCall();
             handle = connection.session().prepare(sql);
+            TrixTransportMetrics.describeCall();
             desc = handle.describe();
         } catch (TrixError err) {
             if (err.code() == ErrorCode.UNSUPPORTED
@@ -107,15 +109,19 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
             if (directOnlySql != null || err.code() != ErrorCode.STALE_STATEMENT) {
                 throw err;
             }
+            TrixTransportMetrics.prepareCall();
             TrixPrepared fresh = connection.session().prepare(sql);
+            TrixTransportMetrics.describeCall();
             StatementDescription freshDescription = fresh.describe();
             if (freshDescription.parameters().size() != boundParams.length) {
+                TrixTransportMetrics.nativeCall();
                 fresh.close();
                 throw err;
             }
             TrixPrepared old = prepared;
             prepared = fresh;
             if (old != null) {
+                TrixTransportMetrics.nativeCall();
                 old.close();
             }
             return call.call(prepared);
@@ -151,6 +157,7 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         List<FfiParam> params = snapshotParams();
         TrixCancellation.Scope scope = beginScope();
         try {
+            TrixTransportMetrics.executeCall();
             TrixCursor cursor = directOnlySql != null
                     ? connection.session().queryWithCancel(scope.token(), directOnlySql, List.of())
                     : withPrepared(p -> connection.session()
@@ -181,6 +188,7 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         List<FfiParam> params = snapshotParams();
         TrixCancellation.Scope scope = beginScope();
         try {
+            TrixTransportMetrics.executeCall();
             TrixExecution exec = directOnlySql != null
                     ? connection.session().executeWithCancel(scope.token(), directOnlySql, List.of())
                     : withPrepared(p -> connection.session()
@@ -208,6 +216,7 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         List<FfiParam> params = snapshotParams();
         TrixCancellation.Scope scope = beginScope();
         try {
+            TrixTransportMetrics.executeCall();
             TrixExecution exec = directOnlySql != null
                     ? connection.session().executeWithCancel(scope.token(), directOnlySql, List.of())
                     : withPrepared(p -> connection.session()
@@ -267,6 +276,7 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
             if (directOnlySql != null) {
                 throw TrixErrorMapper.unsupported("batch for direct-only statements");
             }
+            TrixTransportMetrics.executeCall();
             BatchOutcome outcome = withPrepared(p -> connection.session()
                     .executeBatchPreparedWithCancel(scope.token(), p, batch, true, 0));
             long[] exact = outcome.counts();
@@ -337,6 +347,7 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
             super.close();
         } finally {
             if (prepared != null) {
+                TrixTransportMetrics.nativeCall();
                 prepared.close();
             }
         }
