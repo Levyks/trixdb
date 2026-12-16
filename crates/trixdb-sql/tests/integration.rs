@@ -99,6 +99,8 @@ mod g09_vendor_guard;
 mod g09_diagnostics;
 #[path = "suites/g05_validity.rs"]
 mod g05_validity;
+#[path = "suites/g10_g16_access.rs"]
+mod g10_g16_access;
 #[path = "suites/g15_g17_integration.rs"]
 mod g15_g17_integration;
 #[path = "suites/mysql_audit.rs"]

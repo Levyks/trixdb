@@ -4,8 +4,9 @@ use crate::CatalogScope;
 use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, Query, SelectItem, SetExpr, TableFactor,
 };
-use trixdb_core::DataType;
+use trixdb_core::{DataType, Domain};
 
+use crate::catalog::ColumnDef;
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope};
 
 use super::access_path::lookup_types_exactly_compatible;
@@ -27,6 +28,16 @@ pub(super) struct SemiJoinPlan {
     /// Whether probing the inner table once per outer row is indexed, which
     /// makes it the better choice for the first few rows.
     pub(super) indexed: bool,
+}
+
+/// The type both sides of the semi-join are keyed under. A MySQL `BOOLEAN`
+/// column is typed `Bool` but stores integers in its `tinyint(1)` domain, so
+/// keying it by the expression type would reject its own values.
+fn key_type(column: Option<&ColumnDef>, data_type: DataType) -> DataType {
+    match (&data_type, column.map(|column| &column.domain)) {
+        (DataType::Bool, Some(Domain::Signed { .. })) => DataType::Int64,
+        _ => data_type,
+    }
 }
 
 /// Recognize a whole conjunct that is `[NOT] EXISTS (...)` or
@@ -173,7 +184,7 @@ pub(super) fn decorrelate(
             data_type: outer_type,
             declared: capture.outer_scope.columns[outer_index].declared.clone(),
         });
-        types.push(inner_type);
+        types.push(key_type(table.columns.get(inner_index), inner_type));
     }
 
     match needle {
@@ -188,13 +199,13 @@ pub(super) fn decorrelate(
             else {
                 return None;
             };
-            let (_, data_type) = column_in(expr, &inner)?;
+            let (index, data_type) = column_in(expr, &inner)?;
             if !lookup_types_exactly_compatible(&needle.data_type(), &data_type) {
                 return None;
             }
             columns.push(SelectItem::UnnamedExpr(expr.clone()));
             probes.push(needle.clone());
-            types.push(data_type);
+            types.push(key_type(table.columns.get(index), data_type));
         }
         // Without correlation EXISTS is one cached evaluation already, and a
         // projection that was not reduced to a constant affects cardinality.

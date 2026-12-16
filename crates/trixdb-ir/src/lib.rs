@@ -13,7 +13,7 @@ pub mod plan;
 pub mod scope;
 pub use plan::{
     ExprId, ExprNode, ExprOp, ExprProps, JoinKind,
-    OutputSlot, Plan, PlanProperties, Program, ProgramOp, RangeBoundProgram, Rel, RelId,
+    OutputSlot, Plan, PlanProperties, Program, ProgramOp, RangeBoundProgram, RangeProgram, Rel, RelId,
     SetOpKind, SlotId, SubplanId, verify_plan,
 };
 pub use scope::{Scope, ScopeColumn};

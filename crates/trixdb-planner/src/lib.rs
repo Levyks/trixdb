@@ -11,9 +11,13 @@ use trixdb_catalog::{CatalogState, TableDef, TableStats};
 use trixdb_core::{DataType, DbError};
 use trixdb_ir::controls::PlanControls;
 use trixdb_ir::{
-    ExprId, ExprNode, ExprOp, ExprProps, Plan, Program, ProgramOp, RangeBoundProgram, Rel, RelId,
-    Validity, verify_plan,
+    BinaryOp, CompareOp, ExprId, ExprNode, ExprOp, ExprProps, Plan, Program, ProgramOp, Rel, RelId,
+    UnaryOp, Validity, verify_plan,
 };
+
+mod range;
+
+pub use range::{IndexRangeChoice, RangeConjunct, RangeOrder, choose_index_range};
 
 /// Infer expression properties (`volatile`, `may_fail`, `has_subquery`,
 /// `has_runtime_slot`, `rejects_null`) bottom-up for safe rewriting (G15.C).
@@ -30,7 +34,8 @@ pub fn infer_expr_props(exprs: &mut [ExprNode]) {
                     volatile: c.volatile,
                     has_subquery: c.has_subquery,
                     has_runtime_slot: c.has_runtime_slot,
-                    rejects_null: true,
+                    // `IS NULL` accepts NULL; only `IS NOT NULL` rejects it.
+                    rejects_null: matches!(exprs[i].op, ExprOp::IsNull { negated: true, .. }),
                 }
             }
             ExprOp::Runtime(_) => ExprProps {
@@ -50,19 +55,33 @@ pub fn infer_expr_props(exprs: &mut [ExprNode]) {
             ExprOp::Unary { expr, .. } | ExprOp::Cast { expr, .. } => {
                 let c = exprs.get(expr.0 as usize).map(|e| e.props).unwrap_or_default();
                 ExprProps {
-                    may_fail: c.may_fail || matches!(exprs[i].op, ExprOp::Cast { .. }),
+                    may_fail: c.may_fail || !matches!(exprs[i].op, ExprOp::Unary { op: UnaryOp::Plus, .. }),
+                    // `NOT` over a null-rejecting child is not itself proven.
+                    rejects_null: c.rejects_null && !matches!(exprs[i].op, ExprOp::Unary { op: UnaryOp::Not, .. }),
                     ..c
                 }
             }
             ExprOp::Binary { left, right, .. } | ExprOp::Compare { left, right, .. } => {
                 let l = exprs.get(left.0 as usize).map(|e| e.props).unwrap_or_default();
                 let r = exprs.get(right.0 as usize).map(|e| e.props).unwrap_or_default();
+                let (arithmetic, rejects_null) = match &exprs[i].op {
+                    ExprOp::Compare { .. } => (false, true),
+                    ExprOp::Binary { op, .. } => match op {
+                        BinaryOp::And => (false, l.rejects_null || r.rejects_null),
+                        BinaryOp::Or => (false, l.rejects_null && r.rejects_null),
+                        BinaryOp::StringConcat => (false, false),
+                        op if op.is_comparison() => (false, true),
+                        _ => (true, false),
+                    },
+                    _ => (false, false),
+                };
                 ExprProps {
                     volatile: l.volatile || r.volatile,
-                    may_fail: l.may_fail || r.may_fail,
+                    // Arithmetic overflows and divides by zero.
+                    may_fail: l.may_fail || r.may_fail || arithmetic,
                     has_subquery: l.has_subquery || r.has_subquery,
                     has_runtime_slot: l.has_runtime_slot || r.has_runtime_slot,
-                    rejects_null: matches!(exprs[i].op, ExprOp::Compare { .. }),
+                    rejects_null,
                 }
             }
             ExprOp::LazyCase { branches, else_expr } => {
@@ -186,7 +205,7 @@ fn lower_rel(
                     projection: projection.clone(),
                     residual: *predicate,
                 };
-                if let Some(key_exprs) = extract_pk_eq_exprs(plan, *pred_id, table) {
+                if let Some(key_exprs) = extract_pk_eq_exprs(plan, *pred_id, &table) {
                     let fast = ProgramOp::PkGet {
                         table_id: *table_id,
                         key_exprs: key_exprs.clone(),
@@ -196,7 +215,7 @@ fn lower_rel(
                 }
                 if table.partition.is_none()
                     && let Some((index_id, key_exprs)) =
-                        extract_unique_index_eq_exprs(plan, *pred_id, table)
+                        extract_unique_index_eq_exprs(plan, *pred_id, &table)
                 {
                     let fast = ProgramOp::UniqueGet {
                         table_id: *table_id,
@@ -206,20 +225,18 @@ fn lower_rel(
                     };
                     return guard_key_access(plan, exprs, &key_exprs, fast, generic_scan);
                 }
-                if table.partition.is_none()
-                    && let Some((index_id, eq, lower, upper)) =
-                        extract_index_range(plan, *pred_id, table)
-                {
-                    return Ok(ProgramOp::IndexRange {
-                        table_id: *table_id,
-                        index_id,
-                        covering: false,
-                        projection,
-                        residual: Some(*pred_id),
-                        eq,
-                        lower,
-                        upper,
-                    });
+                if table.partition.is_none() {
+                    let mut conjuncts = Vec::new();
+                    collect_range_conjuncts(plan, *pred_id, &mut conjuncts);
+                    if let Some(choice) = choose_index_range(&table, &conjuncts, None, false) {
+                        // The whole predicate stays as the residual, so a bound
+                        // only narrows the walk and never admits a false row.
+                        return Ok(ProgramOp::IndexRange {
+                            range: choice.range,
+                            projection,
+                            residual: Some(*pred_id),
+                        });
+                    }
                 }
             }
             Ok(ProgramOp::Scan {
@@ -244,24 +261,8 @@ fn lower_rel(
                 project: projected.iter().map(|(_, e)| *e).collect(),
             })
         }
-        Rel::Join {
-            kind,
-            left,
-            right,
-            ..
-        } => {
-            let l = lower_rel(plan, *left, catalog, controls, exprs)?;
-            let r = lower_rel(plan, *right, catalog, controls, exprs)?;
-            Ok(ProgramOp::HashJoin {
-                kind: *kind,
-                build: Box::new(l),
-                probe: Box::new(r),
-                build_keys: Vec::new(),
-                probe_keys: Vec::new(),
-            })
-        }
         other => Err(DbError::Unsupported(format!(
-            "IR lowering for operator {other:?} is routed through legacy physical builder"
+            "IR lowering does not implement operator {other:?}"
         ))),
     }
 }
@@ -390,8 +391,8 @@ fn collect_pk_eq(
                 return false;
             };
             let (column, probe) = match (left_op, right_op) {
-                (ExprOp::Input(slot), _) => (slot.0, *right),
-                (_, ExprOp::Input(slot)) => (slot.0, *left),
+                (ExprOp::Input(slot), _) if constant_like_expr(plan, *right) => (slot.0, *right),
+                (_, ExprOp::Input(slot)) if constant_like_expr(plan, *left) => (slot.0, *left),
                 _ => return false,
             };
             let Some(position) = table
@@ -477,8 +478,12 @@ fn collect_index_eq(
                 return false;
             };
             let (column, probe) = match (left_op, right_op) {
-                (ExprOp::Input(slot), _) => (slot.0 as usize, *right),
-                (_, ExprOp::Input(slot)) => (slot.0 as usize, *left),
+                (ExprOp::Input(slot), _) if constant_like_expr(plan, *right) => {
+                    (slot.0 as usize, *right)
+                }
+                (_, ExprOp::Input(slot)) if constant_like_expr(plan, *left) => {
+                    (slot.0 as usize, *left)
+                }
                 _ => return false,
             };
             let Some(position) = index
@@ -498,129 +503,50 @@ fn collect_index_eq(
     }
 }
 
-/// Extract an equality or range probe on the leading column of a physical
-/// secondary index. The original predicate stays as the residual, so the
-/// extracted bound only narrows the scan and can never admit a false row.
-fn extract_index_range(
-    plan: &Plan,
-    pred_id: ExprId,
-    table: &TableDef,
-) -> Option<(
-    u32,
-    Option<ExprId>,
-    Option<RangeBoundProgram>,
-    Option<RangeBoundProgram>,
-)> {
-    for index in table.physical_indexes() {
-        let first = index.columns.first()?;
-        let first_desc = first.desc;
-        let mut eq = None;
-        let mut lower = None;
-        let mut upper = None;
-        collect_range_conjuncts(
-            plan,
-            pred_id,
-            first.column_idx,
-            &mut eq,
-            &mut lower,
-            &mut upper,
-        );
-        if first_desc && eq.is_none() {
-            continue;
-        }
-        if eq.is_none() && lower.is_none() && upper.is_none() {
-            continue;
-        }
-        return Some((index.id, eq, lower, upper));
-    }
-    None
-}
-
-fn collect_range_conjuncts(
-    plan: &Plan,
-    pred_id: ExprId,
-    column: usize,
-    eq: &mut Option<ExprId>,
-    lower: &mut Option<RangeBoundProgram>,
-    upper: &mut Option<RangeBoundProgram>,
-) {
+/// The `column <op> probe` conjuncts of a predicate, column always on the left.
+/// Other conjuncts contribute nothing and stay in the residual.
+fn collect_range_conjuncts(plan: &Plan, pred_id: ExprId, out: &mut Vec<RangeConjunct>) {
     let Some(node) = plan.exprs.get(pred_id.0 as usize) else {
         return;
     };
-    match &node.op {
+    let (op, left, right) = match &node.op {
         ExprOp::Binary {
-            op: trixdb_ir::BinaryOp::And,
+            op: BinaryOp::And,
             left,
             right,
         } => {
-            collect_range_conjuncts(plan, *left, column, eq, lower, upper);
-            collect_range_conjuncts(plan, *right, column, eq, lower, upper);
+            collect_range_conjuncts(plan, *left, out);
+            collect_range_conjuncts(plan, *right, out);
+            return;
         }
         ExprOp::Compare {
             op, left, right, ..
-        } => record_range_comparison(plan, column, *op, *left, *right, eq, lower, upper),
-        ExprOp::Binary { op, left, right } => {
-            if let Some(compare) = op.comparison() {
-                record_range_comparison(plan, column, compare, *left, *right, eq, lower, upper);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn record_range_comparison(
-    plan: &Plan,
-    column: usize,
-    op: trixdb_ir::CompareOp,
-    left: ExprId,
-    right: ExprId,
-    eq: &mut Option<ExprId>,
-    lower: &mut Option<RangeBoundProgram>,
-    upper: &mut Option<RangeBoundProgram>,
-) {
-    let Some(left_op) = plan.exprs.get(left.0 as usize).map(|expr| &expr.op) else {
+        } => (*op, *left, *right),
+        ExprOp::Binary { op, left, right } => match op.comparison() {
+            Some(compare) => (compare, *left, *right),
+            None => return,
+        },
+        _ => return,
+    };
+    let (Some(left_node), Some(right_node)) = (
+        plan.exprs.get(left.0 as usize),
+        plan.exprs.get(right.0 as usize),
+    ) else {
         return;
     };
-    let Some(right_op) = plan.exprs.get(right.0 as usize).map(|expr| &expr.op) else {
-        return;
-    };
-    let (probe, op) = match (left_op, right_op) {
-        (ExprOp::Input(slot), _)
-            if slot.0 as usize == column && constant_like_expr(plan, right) =>
-        {
-            (right, op)
-        }
-        (_, ExprOp::Input(slot))
-            if slot.0 as usize == column && constant_like_expr(plan, left) =>
-        {
-            (left, op.flip())
+    let (column, op, probe): (usize, CompareOp, ExprId) = match (&left_node.op, &right_node.op) {
+        (ExprOp::Input(slot), _) if constant_like_expr(plan, right) => (slot.0 as usize, op, right),
+        (_, ExprOp::Input(slot)) if constant_like_expr(plan, left) => {
+            (slot.0 as usize, op.flip(), left)
         }
         _ => return,
     };
-    match op {
-        trixdb_ir::CompareOp::Eq => {
-            if eq.is_none() {
-                *eq = Some(probe);
-            }
-        }
-        trixdb_ir::CompareOp::Gt | trixdb_ir::CompareOp::GtEq => {
-            if eq.is_none() && lower.is_none() {
-                *lower = Some(RangeBoundProgram {
-                    expr: probe,
-                    inclusive: op == trixdb_ir::CompareOp::GtEq,
-                });
-            }
-        }
-        trixdb_ir::CompareOp::Lt | trixdb_ir::CompareOp::LtEq => {
-            if eq.is_none() && upper.is_none() {
-                *upper = Some(RangeBoundProgram {
-                    expr: probe,
-                    inclusive: op == trixdb_ir::CompareOp::LtEq,
-                });
-            }
-        }
-        trixdb_ir::CompareOp::NotEq => {}
-    }
+    out.push(RangeConjunct {
+        ordinal: out.len(),
+        column,
+        op,
+        probe,
+    });
 }
 
 fn constant_like_expr(plan: &Plan, id: ExprId) -> bool {

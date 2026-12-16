@@ -304,12 +304,10 @@ fn planner_lowers_typed_index_range_and_applies_residual() {
         "leading-column range predicate must lower to IndexRange"
     );
     match &program.root {
-        ProgramOp::IndexRange {
-            eq,
-            lower,
-            upper,
-            ..
-        } => {
+        ProgramOp::IndexRange { range, .. } => {
+            let trixdb_ir::RangeProgram {
+                eq, lower, upper, ..
+            } = range;
             assert!(eq.is_none());
             assert!(matches!(
                 lower,
@@ -369,4 +367,26 @@ fn planner_lowers_typed_index_range_and_applies_residual() {
     specialized_ids.sort_by_key(|v| format!("{v:?}"));
     generic_ids.sort_by_key(|v| format!("{v:?}"));
     assert_eq!(specialized_ids, generic_ids);
+}
+
+#[test]
+fn verifier_rejects_cycles_and_forward_expression_references() {
+    let mut exprs = Vec::new();
+    let input = input_expr(&mut exprs, 0);
+    let probe = push_expr(&mut exprs, ExprOp::Bind(0), DataType::Int64, true);
+    let predicate = cmp_expr(&mut exprs, CompareOp::Eq, input, probe);
+    let mut cyclic = scan_plan(1, 1, predicate, exprs.clone());
+    cyclic.nodes = vec![Rel::Filter {
+        input: RelId(0),
+        predicate,
+    }]
+    .into_boxed_slice();
+    assert!(trixdb_ir::verify_plan(&cyclic).is_err());
+
+    // A child above its parent would break one-pass property inference.
+    exprs[input.0 as usize].op = ExprOp::IsNull {
+        expr: predicate,
+        negated: false,
+    };
+    assert!(trixdb_ir::verify_plan(&scan_plan(1, 1, predicate, exprs)).is_err());
 }

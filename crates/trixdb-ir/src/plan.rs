@@ -301,35 +301,124 @@ pub fn verify_plan(plan: &Plan) -> Result<(), DbError> {
             }
         }
     }
-    for expr in plan.exprs.iter() {
+    // Expression children precede their parents in the arena. That makes the
+    // arena acyclic and lets properties be inferred in one bottom-up pass.
+    for (index, expr) in plan.exprs.iter().enumerate() {
+        let child = |id: ExprId| -> Result<(), DbError> {
+            if (id.0 as usize) >= index {
+                return Err(DbError::Internal(format!(
+                    "IR verification failed: ExprId({}) is not below its parent ExprId({index})",
+                    id.0
+                )));
+            }
+            Ok(())
+        };
         match &expr.op {
             ExprOp::Unary { expr, .. }
             | ExprOp::Cast { expr, .. }
-            | ExprOp::IsNull { expr, .. } => check_expr(*expr)?,
+            | ExprOp::IsNull { expr, .. } => child(*expr)?,
             ExprOp::Binary { left, right, .. } | ExprOp::Compare { left, right, .. } => {
-                check_expr(*left)?;
-                check_expr(*right)?;
+                child(*left)?;
+                child(*right)?;
             }
             ExprOp::LazyCase { branches, else_expr } => {
                 for (c, t) in branches {
-                    check_expr(*c)?;
-                    check_expr(*t)?;
+                    child(*c)?;
+                    child(*t)?;
                 }
                 if let Some(e) = else_expr {
-                    check_expr(*e)?;
+                    child(*e)?;
                 }
             }
             ExprOp::Builtin { args, .. } | ExprOp::Routine { args, .. } => {
                 for a in args {
-                    check_expr(*a)?;
+                    child(*a)?;
+                }
+            }
+            ExprOp::Outer { depth, .. } => {
+                if *depth == 0 {
+                    return Err(DbError::Internal(
+                        "IR verification failed: outer reference with depth 0".into(),
+                    ));
                 }
             }
             ExprOp::Input(_)
-            | ExprOp::Outer { .. }
             | ExprOp::Bind(_)
             | ExprOp::Runtime(_)
             | ExprOp::Constant(_)
             | ExprOp::Subquery(_) => {}
+        }
+    }
+    for rel in plan.nodes.iter() {
+        let output_slots: Vec<SlotId> = match rel {
+            Rel::Scan { output_slots, .. } | Rel::Virtual { output_slots, .. } => {
+                output_slots.clone()
+            }
+            Rel::Values { rows, output_slots } => {
+                if rows.iter().any(|row| row.len() != output_slots.len()) {
+                    return Err(DbError::Internal(
+                        "IR verification failed: VALUES row width differs from its slots".into(),
+                    ));
+                }
+                output_slots.clone()
+            }
+            Rel::Project { exprs, .. } => exprs.iter().map(|(slot, _)| *slot).collect(),
+            _ => continue,
+        };
+        let mut seen = std::collections::HashSet::with_capacity(output_slots.len());
+        if !output_slots.iter().all(|slot| seen.insert(*slot)) {
+            return Err(DbError::Internal(
+                "IR verification failed: duplicate output slot".into(),
+            ));
+        }
+    }
+    verify_acyclic(plan)
+}
+
+/// Relational inputs of one node.
+fn rel_inputs(rel: &Rel) -> [Option<RelId>; 2] {
+    match rel {
+        Rel::Scan { .. } | Rel::Values { .. } | Rel::Virtual { .. } => [None, None],
+        Rel::Filter { input, .. }
+        | Rel::Project { input, .. }
+        | Rel::Aggregate { input, .. }
+        | Rel::Window { input, .. }
+        | Rel::Distinct { input }
+        | Rel::Sort { input, .. }
+        | Rel::Fetch { input, .. }
+        | Rel::Hierarchy { input, .. }
+        | Rel::Lock { input, .. } => [Some(*input), None],
+        Rel::Join { left, right, .. }
+        | Rel::Set { left, right, .. }
+        | Rel::Apply { left, right, .. } => [Some(*left), Some(*right)],
+        Rel::Recursive { anchor, step, .. } => [Some(*anchor), Some(*step)],
+    }
+}
+
+/// Node references form a DAG: recursion is expressed by `Rel::Recursive`,
+/// never by an edge back to an ancestor. Ids are already bounds checked.
+fn verify_acyclic(plan: &Plan) -> Result<(), DbError> {
+    // 0 unvisited, 1 on the current path, 2 finished.
+    let mut state = vec![0u8; plan.nodes.len()];
+    let mut stack = vec![(plan.root.0 as usize, false)];
+    while let Some((node, leaving)) = stack.pop() {
+        if leaving {
+            state[node] = 2;
+            continue;
+        }
+        match state[node] {
+            2 => continue,
+            1 => {
+                return Err(DbError::Internal(format!(
+                    "IR verification failed: relational cycle through RelId({node})"
+                )));
+            }
+            _ => {}
+        }
+        state[node] = 1;
+        stack.push((node, true));
+        for input in rel_inputs(&plan.nodes[node]).into_iter().flatten() {
+            stack.push((input.0 as usize, false));
         }
     }
     Ok(())
@@ -340,6 +429,22 @@ pub fn verify_plan(plan: &Plan) -> Result<(), DbError> {
 pub struct RangeBoundProgram {
     pub expr: ExprId,
     pub inclusive: bool,
+}
+
+/// Ordered walk of one physical secondary index, bounded on its leading column.
+/// Bounds are expression slots, so one compiled spec serves every execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RangeProgram {
+    pub table_id: u32,
+    pub index_id: u32,
+    pub eq: Option<ExprId>,
+    pub lower: Option<RangeBoundProgram>,
+    pub upper: Option<RangeBoundProgram>,
+    /// Walk the index backwards to satisfy a descending ORDER BY.
+    pub reverse: bool,
+    /// Leading NULL entries can be skipped when there is no lower bound: the
+    /// column is NOT NULL or a comparison on it rejects NULL.
+    pub skip_nulls: bool,
 }
 
 /// Physical operator inside a reusable immutable [`Program`] (G16.A/B/C).
@@ -357,14 +462,10 @@ pub enum ProgramOp {
         projection: Vec<usize>,
     },
     IndexRange {
-        table_id: u32,
-        index_id: u32,
-        covering: bool,
+        range: RangeProgram,
         projection: Vec<usize>,
+        /// Evaluated against the full base row, before projection.
         residual: Option<ExprId>,
-        eq: Option<ExprId>,
-        lower: Option<RangeBoundProgram>,
-        upper: Option<RangeBoundProgram>,
     },
     Scan {
         table_id: u32,
@@ -380,24 +481,6 @@ pub enum ProgramOp {
         input: Box<ProgramOp>,
         filter: Option<ExprId>,
         project: Vec<ExprId>,
-    },
-    HashJoin {
-        kind: JoinKind,
-        build: Box<ProgramOp>,
-        probe: Box<ProgramOp>,
-        build_keys: Vec<ExprId>,
-        probe_keys: Vec<ExprId>,
-    },
-    MergeJoin {
-        kind: JoinKind,
-        left: Box<ProgramOp>,
-        right: Box<ProgramOp>,
-    },
-    LookupJoin {
-        kind: JoinKind,
-        outer: Box<ProgramOp>,
-        inner_table_id: u32,
-        index_id: u32,
     },
 }
 
