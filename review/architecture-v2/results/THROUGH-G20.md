@@ -265,8 +265,11 @@ Items that need a live reference run before they can be claimed; until then they
 
 ## [G14 — Extract both SQL frontends](../G14.md)
 
-- [ ] **G14.A** Real parser and extension inventory
-  - Gap: no written inventory or end-to-end trace, and no `Parsed` value with extension side structure or origin map.
+- [x] **G14.A** Real parser and extension inventory
+  - Path Inventory, SELECT/DDL/session traces for both languages and the parsed value in section F of [INTEGRATION](INTEGRATION.md); `parse_statement` -> `ParsedStatement` carries source, AST, extension side structures and the lexical parameter layout, with `origin::OriginMap` for parser positions.
+  - Previous No written inventory or trace, no origin map.
+  - Witness `oracle_lexical_fixtures`, `mysql_lexical_fixtures` (comments, escapes, q-quotes, quoted and backtick names, nested strings, UTF-8 byte spans, repeated and numbered binds), unrun. The origin map is built where a position leaves the parser, not stored; MySQL session commands parse without the frontend passes.
+  - Review SOURCE crates/trixdb-sql/src/parser.rs parse_statement
 - [ ] **G14.B** Frontend dispatch and binding
   - Gap: bind scanning, statement classification, account grammar, `INSERT ALL`, MySQL session commands, type mapping and coercion remain in `trixdb-sql` with `Dialect` matches in shared code.
 - [x] **G14.C** Source fidelity and parameter order

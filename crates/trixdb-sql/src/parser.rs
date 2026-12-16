@@ -622,6 +622,51 @@ mod tests {
         parse_statement("SELECT 'TRIXDB$x' AS trixdb_note FROM dual", Dialect::Oracle).unwrap();
     }
 
+    /// One lexical case: the statement text and, per bind occurrence in text
+    /// order, the written placeholder and the slot it reads.
+    fn lexical(sql: &str, dialect: Dialect, binds: &[(&str, u32)]) {
+        let parsed = parse_statement(sql, dialect).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(&*parsed.original_sql, sql, "source is kept as written");
+        let found: Vec<(&str, u32)> = parsed
+            .bind_layout
+            .occurrences
+            .iter()
+            .map(|o| (&sql[o.byte_start..o.byte_end], o.slot))
+            .collect();
+        assert_eq!(found, binds, "{sql}");
+    }
+
+    #[test]
+    fn oracle_lexical_fixtures() {
+        let o = Dialect::Oracle;
+        // Comments hide placeholders and terminators.
+        lexical("SELECT :a /* :b ; */ FROM dual -- :c", o, &[(":a", 0)]);
+        // Doubled quotes and strings holding quote-like text.
+        lexical("SELECT 'it''s :x', 'say \"?\"', :x FROM dual", o, &[(":x", 0)]);
+        // q-quotes with every delimiter shape, holding quotes and binds.
+        lexical("SELECT q'[a ' :b ;]', q'{''}', q'!x'!', :c FROM dual", o, &[(":c", 0)]);
+        // Quoted identifiers are names, not text to scan.
+        lexical("SELECT \"a :b\", :d FROM t", o, &[(":d", 0)]);
+        // Byte spans after multi-byte characters.
+        lexical("SELECT 'é€🚀', :n FROM dual", o, &[(":n", 0)]);
+        // Repeated names share a slot; numbers are explicit positions.
+        lexical(
+            "SELECT :v, :w, :V FROM dual",
+            o,
+            &[(":v", 0), (":w", 1), (":V", 0)],
+        );
+        lexical("SELECT :2, :1, :2 FROM dual", o, &[(":2", 1), (":1", 0), (":2", 1)]);
+    }
+
+    #[test]
+    fn mysql_lexical_fixtures() {
+        let m = Dialect::MySql;
+        lexical("SELECT ? /* ? */ # ?\n, ? -- ?", m, &[("?", 0), ("?", 1)]);
+        lexical("SELECT 'a\\'?b', \"?\", ?", m, &[("?", 0)]);
+        lexical("SELECT `a?b`, ? FROM `t`", m, &[("?", 0)]);
+        lexical("SELECT 'é€🚀', ?", m, &[("?", 0)]);
+    }
+
     #[test]
     fn splits_semicolons_outside_strings() {
         let parts = split_statements("select ';'; select 2;").unwrap();
