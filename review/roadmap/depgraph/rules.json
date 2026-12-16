@@ -495,7 +495,6 @@
       "planner::semijoin": "frontend-support",
       "plsql": "dialect-oracle",
       "prepared": "engine",
-      "routine": "engine",
       "rights": "engine",
       "rowstore": "rowstore",
       "security": "engine",

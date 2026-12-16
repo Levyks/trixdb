@@ -30,7 +30,6 @@ pub mod session;
 mod stored_text;
 pub mod subquery_runner;
 pub mod rights;
-pub(crate) mod routine;
 pub(crate) mod trigger;
 mod upsert;
 pub mod security;

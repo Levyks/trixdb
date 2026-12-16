@@ -2490,7 +2490,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 rights: self.rights.clone(),
                 slots: self.slots.clone(),
             };
-            let value = crate::routine::call_function(&runtime, txn, routine, args)?;
+            let value = runtime.call_function(txn, routine, args)?;
             trixdb_ir::value::coerce_value(value, &spec.data_type)?
         } else if let Some(simple) = &spec.simple_plan
             && simple.catalog_generation == self.catalog_pin.generation()
