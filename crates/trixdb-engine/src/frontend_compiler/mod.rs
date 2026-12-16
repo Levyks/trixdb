@@ -19,6 +19,7 @@ pub(crate) mod bind;
 pub(crate) mod compiled;
 mod cost;
 pub(crate) mod direct;
+pub(crate) mod dml;
 pub(crate) mod program;
 mod recursive;
 pub(crate) mod rewrite;
@@ -53,7 +54,7 @@ use trixdb_ir::expr::map_bound_children;
 pub(crate) struct SqlPayload;
 
 impl PlanPayload for SqlPayload {
-    type Subquery = crate::planner::subquery::PlannedSubqueryCapture;
+    type Subquery = crate::frontend_compiler::subquery::PlannedSubqueryCapture;
     type ViewEnv = std::sync::Arc<dyn BindConfig>;
     type Correlated = std::sync::Arc<recursive::Member>;
     type Recursion = std::sync::Arc<recursive::RecursiveTable>;

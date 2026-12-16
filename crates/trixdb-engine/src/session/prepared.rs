@@ -10,12 +10,12 @@ use trixdb_ir::{ObjectKind, ObjectVersion, Validity};
 
 use super::*;
 use crate::config::LanguageState;
-use crate::mutation_program::WriteProgramSlot;
-use crate::parser::{ParsedStatement, parse_statement};
-use crate::planner::direct::DirectPlan;
-use crate::planner::{
+use crate::frontend_compiler::direct::DirectPlan;
+use crate::frontend_compiler::{
     QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, plan_query,
 };
+use crate::mutation_program::WriteProgramSlot;
+use crate::parser::{ParsedStatement, parse_statement};
 use trixdb_frontend_support::script::ProceduralEntry;
 
 pub(crate) type ExactProbeHit = (
@@ -1953,7 +1953,7 @@ fn compile_direct_plan(
         return None;
     }
     let usage = analyze_query_column_usage(query, ctx.config.dialect());
-    let logical = crate::planner::bind::bind_query_template(query, ctx, &usage)
+    let logical = crate::frontend_compiler::bind::bind_query_template(query, ctx, &usage)
         .ok()
         .flatten()?;
     DirectPlan::select(

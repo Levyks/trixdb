@@ -19,10 +19,12 @@ mod definitions;
 pub mod dialect;
 pub mod dml;
 pub mod expr;
+pub mod frontend_compiler;
 mod mutation_program;
 pub mod parser;
 pub mod password;
-pub mod planner;
+/// SQL frontend compiler and query-program glue (parser-aware).
+pub use frontend_compiler as planner;
 pub mod prepared;
 pub mod rights;
 pub mod rowstore;

@@ -35,13 +35,13 @@ use crate::constraints::referencing;
 use crate::dialect::oracle::raise;
 use crate::dialect::{BindConfig, resolve_schema_name};
 use crate::expr::Binder;
+use crate::frontend_compiler::{ReadContext, collect_planned_maybe_deferred, plan_query};
 use crate::keyutil::{
     all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
     unique_index_guard_range,
 };
 use crate::parser::normalize_ident;
 use crate::parser::object_name_parts;
-use crate::planner::{ReadContext, collect_planned_maybe_deferred, plan_query};
 use crate::rowstore::drop_partition_data_and_metadata;
 use trixdb_dialect_oracle::ddl::{
     AlterSequenceOption, OracleAlterTable, OracleAlterTableOp, OracleConstraintKind,

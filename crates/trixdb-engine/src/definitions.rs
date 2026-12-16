@@ -121,7 +121,7 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
     let config = ctx.session.caller_binding(&view.creation);
     let frozen = Arc::new(trixdb_storage::FrozenReadView::capture(ctx.txn));
     let view_path = [(view.schema.clone(), view.name.clone())];
-    let read = crate::planner::ReadContext {
+    let read = crate::frontend_compiler::ReadContext {
         txn: ctx.txn,
         frozen: &frozen,
         catalog: ctx.catalog,
@@ -145,8 +145,8 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
         virtual_relation: crate::sysrel::open_relation,
         subquery_runner: crate::subquery_runner::build_subquery_runner,
     };
-    let usage = crate::planner::analyze_query_column_usage(query, config.dialect());
-    match crate::planner::bind::bind_query_template(query, &read, &usage) {
+    let usage = crate::frontend_compiler::analyze_query_column_usage(query, config.dialect());
+    match crate::frontend_compiler::bind::bind_query_template(query, &read, &usage) {
         Ok(Some(bound)) => {
             bound.output_schema.len() == view.columns.len()
                 && bound

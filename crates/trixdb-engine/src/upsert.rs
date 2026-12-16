@@ -2,66 +2,16 @@
 //! `REPLACE INTO` and `INSERT IGNORE`. A conflict is any row already holding
 //! the new row's primary key or one of its unique keys.
 
-use trixdb_frontend_support::CatalogScope;
-
 use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::catalog::TableDef;
-use crate::dialect::BindConfig;
 use crate::dml::{TableWriter, WriteEnv};
-use crate::expr::Binder;
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
+/// MySQL conflict actions are lowered by the SQL frontend into this
+/// parser-free executor-owned decision.
+pub(crate) use trixdb_frontend_support::dml::BoundUpsert as Upsert;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_rowstore::values::coerce_column;
-
-/// Qualifier of the rejected row inside `ON DUPLICATE KEY UPDATE`.
-const NEW_ROW: &str = "__NEW_ROW";
-
-pub(crate) enum Upsert {
-    Ignore,
-    Replace,
-    /// Assignments over the existing row followed by the rejected one.
-    Update(Vec<(usize, BoundExpr)>),
-}
-
-/// Bind the conflict rule extracted from a MySQL INSERT statement.
-pub(crate) fn compile(
-    syntax: Option<trixdb_dialect_mysql::lower::UpsertSyntax>,
-    table: &TableDef,
-    config: &dyn BindConfig,
-    inputs: trixdb_frontend_support::bind::BindInputs<'_>,
-) -> Result<Option<Upsert>, DbError> {
-    let Some(syntax) = syntax else {
-        return Ok(None);
-    };
-    let (row_alias, assignments) = match syntax {
-        trixdb_dialect_mysql::lower::UpsertSyntax::Ignore => return Ok(Some(Upsert::Ignore)),
-        trixdb_dialect_mysql::lower::UpsertSyntax::Replace => return Ok(Some(Upsert::Replace)),
-        trixdb_dialect_mysql::lower::UpsertSyntax::Update {
-            row_alias,
-            assignments,
-        } => (row_alias, assignments),
-    };
-    let existing = table.scope(None);
-    let mut rejected = table.scope(Some(row_alias.unwrap_or_else(|| NEW_ROW.into())));
-    for column in &mut rejected.columns {
-        // Unqualified names mean the existing row.
-        column.hidden = true;
-    }
-    let scope = existing.merge(&rejected);
-    let mut binder = Binder::new(inputs.values, config, inputs.layout);
-    let mut bound = Vec::with_capacity(assignments.len());
-    for assignment in assignments {
-        let column = table
-            .column_index(&assignment.column)
-            .filter(|index| !table.columns[*index].hidden)
-            .ok_or_else(|| DbError::ColumnNotFound(assignment.column.clone()))?;
-        let value = trixdb_dialect_mysql::lower::rejected_row_values(assignment.value, NEW_ROW);
-        bound.push((column, binder.bind(&value, &scope)?));
-    }
-    Ok(Some(Upsert::Update(bound)))
-}
 
 /// Apply the rule to one row about to be inserted. Returns the affected count
 /// MySQL reports when the row was handled here, or `None` when the caller

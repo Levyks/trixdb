@@ -22,7 +22,7 @@ use crate::dialect::BindConfig;
 use crate::dml::{
     CandidateAccess, CompiledWriteProgram, DmlWriteProgram, DmlWriteProgramSlot, WriteExprs,
 };
-use crate::planner::subquery::PlannedSubqueryCapture;
+use crate::frontend_compiler::subquery::PlannedSubqueryCapture;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, child_exprs};
 
 /// The compiled program the session cache stores: executor-owned artifacts
@@ -67,7 +67,7 @@ impl DmlWriteProgram for WriteProgram {
         slots: &trixdb_ir::RuntimeSlotFrame,
     ) -> Result<CandidateAccess, DbError> {
         let table = &self.compiled.target.table;
-        let frame = crate::planner::program::Frame::with_values(binds, config, slots);
+        let frame = crate::frontend_compiler::program::Frame::with_values(binds, config, slots);
         Ok(match frame.bind_access(&self.compiled.access, table)? {
             Some(bound) => CandidateAccess {
                 path: bound.path,
@@ -103,7 +103,7 @@ impl DmlWriteProgram for WriteProgram {
         if !slotted {
             return Ok(Cow::Borrowed(exprs));
         }
-        let frame = crate::planner::program::Frame::with_values(binds, config, slots);
+        let frame = crate::frontend_compiler::program::Frame::with_values(binds, config, slots);
         let fill = |expr: &BoundExpr| frame.expr(expr);
         Ok(Cow::Owned(WriteExprs {
             assignments: exprs
@@ -123,6 +123,7 @@ impl DmlWriteProgram for WriteProgram {
                 .iter()
                 .map(&fill)
                 .collect::<Result<_, _>>()?,
+            returning_names: exprs.returning_names.clone(),
         }))
     }
 }

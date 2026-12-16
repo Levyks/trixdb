@@ -483,18 +483,10 @@
       "params": "frontend-support",
       "parser": "frontend-support",
       "password": "engine",
-      "planner": "planner",
-      "planner::recursive": "frontend-support",
       "mutation_program": "engine",
       "definitions": "engine",
       "catalog_scope": "engine",
       "origin": "frontend-support",
-      "planner::bind": "frontend-support",
-      "planner::logical": "ir",
-      "planner::pivot": "frontend-support",
-      "planner::rewrite": "frontend-support",
-      "planner::rowid": "frontend-support",
-      "planner::semijoin": "frontend-support",
       "plsql": "dialect-oracle",
       "prepared": "engine",
       "rights": "engine",
@@ -511,7 +503,8 @@
       "classify": "engine",
       "db_upgrade": "engine",
       "mysql": "engine",
-      "oracle": "engine"
+      "oracle": "engine",
+      "frontend_compiler": "frontend-support"
     },
     "patterns": {
       "DbError::Oracle": [

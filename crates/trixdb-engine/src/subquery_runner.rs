@@ -21,9 +21,9 @@ use trixdb_dialect_oracle::routine::{GET_DDL, resolve_callable};
 
 use crate::dialect::BindConfig;
 use crate::expr::ScalarSubqueryCapture;
-use crate::planner::ScalarSubquerySpec;
-use crate::planner::subquery::PlannedSubqueryCapture;
-use crate::planner::{ReadContext, analyze_query_column_usage};
+use crate::frontend_compiler::ScalarSubquerySpec;
+use crate::frontend_compiler::subquery::PlannedSubqueryCapture;
+use crate::frontend_compiler::{ReadContext, analyze_query_column_usage};
 use trixdb_ir::SubqueryRunner;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
@@ -53,7 +53,7 @@ pub struct ScalarSubqueryRuntime {
 /// is installed on [`ReadContext`] as the engine half of the subquery port.
 pub fn build_subquery_runner(
     specs: Vec<std::sync::Arc<ScalarSubquerySpec>>,
-    ctx: &crate::planner::ReadContext<'_, '_>,
+    ctx: &crate::frontend_compiler::ReadContext<'_, '_>,
 ) -> Result<trixdb_ir::expr::SubqueryHandle, DbError> {
     let storage = ctx.storage.clone().ok_or_else(|| {
         DbError::Unsupported("subqueries are not supported in this execution context".into())
@@ -137,7 +137,7 @@ impl SubqueryRunner for AstSubqueryRunner {
         let txn = txn_guard.as_ref().unwrap();
         let outer_len = spec.outer_scope.columns.len().min(row.values.len());
         let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
-        let ctx = crate::planner::ReadContext {
+        let ctx = crate::frontend_compiler::ReadContext {
             txn,
             frozen: &self.runtime.frozen,
             catalog: &self.runtime.catalog,
@@ -185,7 +185,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             } else {
                 Some(2)
             };
-            let (_, rows) = crate::planner::direct::execute_with_outer(
+            let (_, rows) = crate::frontend_compiler::direct::execute_with_outer(
                 simple,
                 txn,
                 &self.runtime.frozen,
@@ -213,7 +213,7 @@ impl SubqueryRunner for AstSubqueryRunner {
         }
         let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
         let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ctx = crate::planner::ReadContext {
+        let ctx = crate::frontend_compiler::ReadContext {
             txn,
             frozen: &self.runtime.frozen,
             catalog: &self.runtime.catalog,
@@ -377,7 +377,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             virtual_relation: crate::sysrel::open_relation,
             subquery_runner: build_subquery_runner,
         };
-        crate::planner::collect_planned(query, &ctx)
+        crate::frontend_compiler::collect_planned(query, &ctx)
     }
 
     fn execute_sql(&mut self, _sql: &str, _binds: &[Value]) -> Result<u64, DbError> {
@@ -458,7 +458,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         storage: Option<Storage>,
         catalog_pin: Option<Arc<crate::catalog::CatalogState>>,
         query: &sqlparser::ast::Query,
-    ) -> Result<crate::planner::MaybeDeferredRows, DbError> {
+    ) -> Result<crate::frontend_compiler::MaybeDeferredRows, DbError> {
         let ctx = ReadContext {
             txn,
             frozen,
@@ -483,7 +483,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             virtual_relation: crate::sysrel::open_relation,
             subquery_runner: build_subquery_runner,
         };
-        crate::planner::collect_planned_maybe_deferred(query, &ctx)
+        crate::frontend_compiler::collect_planned_maybe_deferred(query, &ctx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -562,13 +562,16 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             };
             let usage = analyze_query_column_usage(effective_query, config.dialect());
             let probe_logical =
-                crate::planner::bind::bind_query(effective_query, &probe_ctx, &usage)?;
+                crate::frontend_compiler::bind::bind_query(effective_query, &probe_ctx, &usage)?;
             // The probe already reported any bind error.
-            let program =
-                crate::planner::QueryProgram::compile_body(effective_query, &probe_ctx, &usage)
-                    .ok()
-                    .flatten()
-                    .map(std::sync::Arc::new);
+            let program = crate::frontend_compiler::QueryProgram::compile_body(
+                effective_query,
+                &probe_ctx,
+                &usage,
+            )
+            .ok()
+            .flatten()
+            .map(std::sync::Arc::new);
             let probe_schema = probe_logical.output_schema;
             if routine.is_none() && !capture.first_row_only && probe_schema.len() != 1 {
                 return Err(DbError::SubqueryTooManyColumns {
@@ -685,7 +688,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             && simple.catalog_generation == self.catalog_pin.generation()
         {
             let row_limit = Some(if spec.first_row_only { 1 } else { 2 });
-            let (_, rows) = crate::planner::direct::execute_with_outer(
+            let (_, rows) = crate::frontend_compiler::direct::execute_with_outer(
                 simple,
                 txn,
                 self.frozen,
@@ -1008,7 +1011,7 @@ impl crate::dml::DmlSubqueryHost for EngineDmlHost {
             self.rights.clone(),
             request.storage,
             request.catalog_pin,
-            request.query,
+            request.query.ast(),
         )
     }
 

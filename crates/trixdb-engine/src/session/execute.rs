@@ -12,12 +12,12 @@ use crate::ddl::{
     create_index, create_sequence, create_view, drop_object, truncate_table_partitions,
 };
 use crate::dml::{delete_tracked, insert_tracked, update_tracked};
-use crate::mutation_program::WriteProgramSlot;
-use crate::parser::{ParsedStatement, StatementExtension};
-use crate::planner::direct::{DirectOutput, DirectPlan, execute_snapshot, execute_txn};
-use crate::planner::{
+use crate::frontend_compiler::direct::{DirectOutput, DirectPlan, execute_snapshot, execute_txn};
+use crate::frontend_compiler::{
     QueryColumnUsage, QueryProgram, ReadContext, plan_query, plan_query_with_column_usage,
 };
+use crate::mutation_program::WriteProgramSlot;
+use crate::parser::{ParsedStatement, StatementExtension};
 use trixdb_executor::operators::collect;
 use trixdb_frontend_support::script::ProceduralEntry;
 
@@ -2238,12 +2238,16 @@ impl Session {
             self.authorize(permit, &pinned, parsed)
                 .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         }
-        let program = crate::dml::InsertProgram::compile(
-            &pinned,
-            &self.language,
-            insert,
-            self.function_output.as_ref(),
-        )
+        let program = (|| {
+            let lowering = crate::frontend_compiler::dml::InsertLowering::new(insert);
+            let target = lowering.lower_target_plan(&pinned, &self.language)?;
+            crate::dml::InsertProgram::compile_target(
+                &pinned,
+                &self.language,
+                &target,
+                self.function_output.as_ref(),
+            )
+        })()
         .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         // Hidden rowids allocate in one block for the whole batch, exactly as
         // a multi-row VALUES statement allocates once per statement.
@@ -2645,13 +2649,15 @@ impl Session {
                 ));
             }
             Some(StatementExtension::InsertAll) => {
+                let insert_all =
+                    crate::frontend_compiler::dml::insert_all_source(&parsed.original_sql)?;
                 let (churn, affected) = crate::dml::try_execute_insert_all(
                     txn,
                     &write_env,
                     config,
                     binds,
                     &parsed.bind_layout,
-                    &parsed.original_sql,
+                    insert_all.as_deref(),
                     sequence_currval,
                 )?
                 .ok_or_else(|| DbError::Internal("multitable insert expected".into()))?;
@@ -3067,12 +3073,13 @@ impl Session {
                 ))
             }
             Statement::Insert(statement) => {
+                let source = crate::frontend_compiler::dml::InsertLowering::new(statement);
                 let (table_id, counts) = insert_tracked(
                     txn,
                     &write_env,
                     config,
                     trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
-                    statement,
+                    &source,
                     sequence_currval,
                 )?;
                 give_back(env, returned, &returned_schema);
@@ -3117,12 +3124,13 @@ impl Session {
                 ))
             }
             Statement::Update(statement) => {
+                let source = crate::frontend_compiler::dml::UpdateLowering::new(statement);
                 let (table_id, counts) = update_tracked(
                     txn,
                     &write_env,
                     config,
                     trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
-                    statement,
+                    &source,
                     write_program,
                     sequence_currval,
                 )?;
@@ -3158,12 +3166,13 @@ impl Session {
                 ))
             }
             Statement::Delete(statement) => {
+                let source = crate::frontend_compiler::dml::DeleteLowering::new(statement);
                 let (table_id, counts) = delete_tracked(
                     txn,
                     &write_env,
                     config,
                     trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
-                    statement,
+                    &source,
                     write_program,
                 )?;
                 give_back(env, returned, &returned_schema);
@@ -3178,12 +3187,13 @@ impl Session {
                 ))
             }
             Statement::Merge(merge) => {
+                let source = crate::frontend_compiler::dml::MergeLowering::new(merge);
                 let (table_id, counts) = crate::dml::merge_tracked(
                     txn,
                     &write_env,
                     config,
                     trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
-                    merge,
+                    &source,
                     sequence_currval,
                 )?;
                 give_back(env, returned, &returned_schema);
@@ -3479,7 +3489,7 @@ fn json_escape(text: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn explain_json(
     statement: &sqlparser::ast::Statement,
-    trace: Vec<crate::planner::PartitionScanTrace>,
+    trace: Vec<crate::frontend_compiler::PartitionScanTrace>,
     analyze: bool,
     verbose: bool,
     actual_rows: Option<usize>,
@@ -3919,7 +3929,7 @@ fn view_rows(
         virtual_relation: crate::sysrel::open_relation,
         subquery_runner: crate::subquery_runner::build_subquery_runner,
     };
-    let (_, rows) = crate::planner::collect_planned(query, &ctx)?;
+    let (_, rows) = crate::frontend_compiler::collect_planned(query, &ctx)?;
     Ok(rows.into_iter().map(|row| row.values).collect())
 }
 
@@ -4211,7 +4221,7 @@ fn instead_of_insert(
                 virtual_relation: crate::sysrel::open_relation,
                 subquery_runner: crate::subquery_runner::build_subquery_runner,
             };
-            let (_, rows) = crate::planner::collect_planned(source, &ctx)?;
+            let (_, rows) = crate::frontend_compiler::collect_planned(source, &ctx)?;
             rows.into_iter().map(|row| row.values).collect()
         }
     };

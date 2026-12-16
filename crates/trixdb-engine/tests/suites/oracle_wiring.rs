@@ -28,6 +28,32 @@ fn rows(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
         .collect()
 }
 
+fn returning_rows(
+    session: &mut Session,
+    sql: &str,
+    binds: &[Value],
+) -> (Vec<String>, Vec<Vec<Value>>) {
+    let Outcome::Rows(cursor) = session
+        .execute(sql, binds)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .outcome
+    else {
+        panic!("expected RETURNING rows for `{sql}`");
+    };
+    let schema = cursor
+        .schema()
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let rows = cursor
+        .into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values)
+        .collect();
+    (schema, rows)
+}
+
 fn count(session: &mut Session, table: &str) -> Value {
     rows(session, &format!("SELECT COUNT(*) FROM {table}"))[0][0].clone()
 }
@@ -194,6 +220,69 @@ fn merge_and_insert_all_run_through_the_session() {
     );
     run(&mut s, "INSERT INTO src VALUES (1, 11)");
     assert_eq!(oracle_code(&mut s, merge), 30926);
+}
+
+#[test]
+fn dml_returning_headings_and_conditional_insert_all_use_frontend_lowering() {
+    let engine = Engine::in_memory().unwrap();
+    let mut s = engine.session(SessionConfig::oracle());
+    run(&mut s, "CREATE TABLE ret (id NUMBER PRIMARY KEY, v NUMBER)");
+    run(&mut s, "CREATE TABLE all_hi (id NUMBER, v NUMBER)");
+    run(&mut s, "CREATE TABLE all_lo (id NUMBER, v NUMBER)");
+    run(&mut s, "CREATE TABLE all_src (id NUMBER, v NUMBER)");
+
+    // INSERT lower_returning + describe_returning_bound.
+    let (schema, values) = returning_rows(
+        &mut s,
+        "INSERT INTO ret VALUES (1, 10) RETURNING id, v AS label",
+        &[],
+    );
+    assert_eq!(schema, ["ID", "LABEL"]);
+    assert_eq!(values, [[Value::Int64(1), Value::Int64(10)]]);
+
+    // UPDATE returning_names survives execution/cached-program instantiation.
+    let (schema, values) = returning_rows(
+        &mut s,
+        "UPDATE ret SET v = v + ? WHERE id = 1 RETURNING id, v AS next_v",
+        &[Value::Int64(5)],
+    );
+    assert_eq!(schema, ["ID", "NEXT_V"]);
+    assert_eq!(values, [[Value::Int64(1), Value::Int64(15)]]);
+    let (schema, values) = returning_rows(
+        &mut s,
+        "UPDATE ret SET v = v + ? WHERE id = 1 RETURNING id, v AS next_v",
+        &[Value::Int64(5)],
+    );
+    assert_eq!(schema, ["ID", "NEXT_V"]);
+    assert_eq!(values, [[Value::Int64(1), Value::Int64(20)]]);
+
+    // DELETE lower_returning + describe_returning_bound.
+    let (schema, values) = returning_rows(
+        &mut s,
+        "DELETE FROM ret WHERE id = 1 RETURNING id, v AS old_v",
+        &[],
+    );
+    assert_eq!(schema, ["ID", "OLD_V"]);
+    assert_eq!(values, [[Value::Int64(1), Value::Int64(20)]]);
+
+    // Conditional INSERT ALL lowers WHEN/ELSE targets into parser-free plans.
+    run(&mut s, "INSERT INTO all_src VALUES (1, 10), (2, 20)");
+    let done = s
+        .execute(
+            "INSERT ALL WHEN v >= 20 THEN INTO all_hi VALUES (id, v) \
+             ELSE INTO all_lo VALUES (id, v) SELECT id, v FROM all_src",
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(done.outcome, Outcome::Mutation(m) if m.affected == 2));
+    assert_eq!(
+        rows(&mut s, "SELECT id, v FROM all_hi ORDER BY id"),
+        [[Value::Int64(2), Value::Int64(20)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id, v FROM all_lo ORDER BY id"),
+        [[Value::Int64(1), Value::Int64(10)]]
+    );
 }
 
 #[test]

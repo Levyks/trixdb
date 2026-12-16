@@ -176,7 +176,7 @@ pub fn open_relation(
     parts: &[String],
     columns: Vec<ColumnMeta>,
     request: RelationRequest,
-    ctx: &crate::planner::ReadContext<'_, '_>,
+    ctx: &crate::frontend_compiler::ReadContext<'_, '_>,
 ) -> Result<Box<dyn trixdb_executor::operators::Executor>, DbError> {
     let relation = crate::dialect::Frontend::for_dialect(ctx.config.dialect())
         .virtual_relation(parts)

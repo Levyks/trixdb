@@ -8,8 +8,8 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 6,
-  "module-external": 2,
+  "module-edge": 0,
+  "module-external": 0,
   "scan-gap": 0,
   "unmapped-package": 0,
   "facade-reexport": 0
@@ -23,114 +23,6 @@
    "owner_goal": "G17",
    "removal_milestone": "G17 complete: remaining cross-component references removed",
    "reason": "parser crate below the compiler (component engine)"
-  },
-  {
-   "id": "module-edge:planner->planner::bind",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "planner::bind",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-engine/src/planner/compiled.rs",
-    "crates/trixdb-engine/src/planner/program.rs",
-    "crates/trixdb-engine/src/planner/subquery.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
-   "reason": "planner -> frontend-support"
-  },
-  {
-   "id": "module-edge:planner->planner::recursive",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "planner::recursive",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-engine/src/planner/compiled.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
-   "reason": "planner -> frontend-support"
-  },
-  {
-   "id": "module-edge:planner->planner::semijoin",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "planner::semijoin",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/planner/access_path.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
-   "reason": "planner -> frontend-support"
-  },
-  {
-   "id": "module-edge:planner::bind->planner",
-   "category": "module-edge",
-   "from": "planner::bind",
-   "to": "planner",
-   "sites": 10,
-   "files": [
-    "crates/trixdb-engine/src/planner/bind.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: planner/executor split along the IR",
-   "reason": "frontend-support -> planner"
-  },
-  {
-   "id": "module-edge:planner::recursive->planner",
-   "category": "module-edge",
-   "from": "planner::recursive",
-   "to": "planner",
-   "sites": 5,
-   "files": [
-    "crates/trixdb-engine/src/planner/recursive.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: planner/executor split along the IR",
-   "reason": "frontend-support -> planner"
-  },
-  {
-   "id": "module-edge:planner::semijoin->planner",
-   "category": "module-edge",
-   "from": "planner::semijoin",
-   "to": "planner",
-   "sites": 5,
-   "files": [
-    "crates/trixdb-engine/src/planner/semijoin.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: planner/executor split along the IR",
-   "reason": "frontend-support -> planner"
-  },
-  {
-   "id": "module-external:dml->sqlparser",
-   "category": "module-external",
-   "from": "dml",
-   "to": "sqlparser",
-   "sites": 19,
-   "files": [
-    "crates/trixdb-engine/src/dml.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "executor -> external"
-  },
-  {
-   "id": "module-external:planner->sqlparser",
-   "category": "module-external",
-   "from": "planner",
-   "to": "sqlparser",
-   "sites": 17,
-   "files": [
-    "crates/trixdb-engine/src/planner/mod.rs",
-    "crates/trixdb-engine/src/planner/program.rs",
-    "crates/trixdb-engine/src/planner/subquery.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "planner -> external"
   }
  ],
  "epoch": 7,
