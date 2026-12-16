@@ -521,7 +521,7 @@ fn enforce_unique_indexes_impl(
                     .iter()
                     .map(|column| {
                         (
-                            table.columns[column.column_idx].data_type.clone(),
+                            table.columns[column.column_idx].key_data_type(),
                             column.desc,
                         )
                     })

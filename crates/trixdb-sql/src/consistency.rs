@@ -176,7 +176,7 @@ pub fn check_table_consistency(
                     .iter()
                     .map(|column| {
                         (
-                            table.columns[column.column_idx].data_type.clone(),
+                            table.columns[column.column_idx].key_data_type(),
                             column.desc,
                         )
                     })

@@ -1509,7 +1509,11 @@ fn insert_input_rows(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_default_expr(sql: &str, config: &LanguageState) -> Result<Expr, DbError> {
-    let parsed = parse_statement(&format!("SELECT {sql}"), config.dialect)?;
+    // Parenthesize the expression so a trailing token from the surrounding
+    // DDL clause (for example `NOT` in `DEFAULT 1 + 2 NOT NULL`) cannot be
+    // parsed as a select-item alias and silently accepted. Unwrap exactly the
+    // wrapper's own Nested node, preserving parentheses written by the client.
+    let parsed = parse_statement(&format!("SELECT ({sql})"), config.dialect)?;
     let Statement::Query(query) = parsed.statement else {
         return Err(DbError::Internal("default did not parse as a query".into()));
     };
@@ -1529,7 +1533,10 @@ pub(crate) fn parse_default_expr(sql: &str, config: &LanguageState) -> Result<Ex
             "default expression must be a single scalar expression".into(),
         ));
     }
-    Ok(expr.clone())
+    Ok(match expr {
+        Expr::Nested(inner) => inner.as_ref().clone(),
+        other => other.clone(),
+    })
 }
 
 pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {

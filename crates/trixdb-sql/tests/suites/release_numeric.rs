@@ -22,7 +22,7 @@ fn float_two_pow_63_is_rejected_everywhere() {
         let two_pow_63 = Value::Float64(9223372036854775808.0);
         let outcome = s
             .execute(
-                "INSERT INTO t VALUES(:1, :2)",
+                "INSERT INTO t VALUES(?, ?)",
                 &[two_pow_63.clone(), Value::Int64(1)],
             );
         assert!(
@@ -32,7 +32,7 @@ fn float_two_pow_63_is_rejected_everywhere() {
         // The largest exactly-representable valid float input is fine.
         let valid = s
             .execute(
-                "INSERT INTO t VALUES(:1, :2)",
+                "INSERT INTO t VALUES(?, ?)",
                 &[
                     Value::Float64(9223372036854775807.0 - 1024.0),
                     Value::Int64(1),
@@ -58,7 +58,7 @@ fn mysql_int_and_unsigned_limits_reject_before_lossy_cast() {
         s.execute("CREATE TABLE i(id INTEGER PRIMARY KEY)", &[]).unwrap();
         s.execute("CREATE TABLE u(id BIGINT UNSIGNED PRIMARY KEY)", &[]).unwrap();
         let put = |s: &mut trixdb_sql::Session, table: &str, v: Value| {
-            s.execute(&format!("INSERT INTO {table} VALUES(:1)"), &[v])
+            s.execute(&format!("INSERT INTO {table} VALUES(?)"), &[v])
         };
         for (value, ok) in [
             (2147483647.0, true),

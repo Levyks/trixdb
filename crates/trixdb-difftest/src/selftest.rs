@@ -285,8 +285,8 @@ async fn erroneous_state_is_detected_even_when_the_statement_agrees() {
     let r = run(
         UPDATE,
         vec![
-            reference(fake("ref", answering("SELECT * FROM people", people(9)))),
-            fake("cand", answering("SELECT * FROM people", people(7))),
+            reference(fake("ref", answering(r#"SELECT * FROM "CORPUS".people"#, people(9)))),
+            fake("cand", answering(r#"SELECT * FROM "CORPUS".people"#, people(7))),
         ],
     )
     .await;
@@ -549,7 +549,7 @@ mod rework {
         let r = run(ONE, vec![reference(fake("ref", answering(SQL, good()))), fake("cand", answering(SQL, fault("panic")))]).await;
         assert!(has(&r[0], "cand", "harness-fault"), "{:?}", r[0].failures);
         // A fault in a snapshot or a reuse probe is a fault too.
-        let r = run(UPDATE, vec![fake("cand", |q| (q == "SELECT * FROM people").then(|| Outcome::failure(Stage::Execute, "bridge")))]).await;
+        let r = run(UPDATE, vec![fake("cand", |q| (q == r#"SELECT * FROM "CORPUS".people"#).then(|| Outcome::failure(Stage::Execute, "bridge")))]).await;
         assert!(has(&r[0], "cand", "harness-fault"), "{:?}", r[0].failures);
         // A golden never matches a fault.
         let golden = "-- case: g\nSELECT id FROM teams\n-- ok\n-- end\n";
@@ -679,11 +679,11 @@ mod rework {
     async fn equal_snapshot_errors_and_target_only_tables_are_differences() {
         // Both targets cannot read `people` and the case removes nothing: not a match.
         let gone = Outcome::Error { code: 942, message: "m".into(), stage: Stage::Execute, rows_before: 0 };
-        let r = run(UPDATE, vec![reference(fake("ref", answering("SELECT * FROM people", gone.clone()))), fake("cand", answering("SELECT * FROM people", gone.clone()))]).await;
+        let r = run(UPDATE, vec![reference(fake("ref", answering(r#"SELECT * FROM "CORPUS".people"#, gone.clone()))), fake("cand", answering(r#"SELECT * FROM "CORPUS".people"#, gone.clone()))]).await;
         assert!(has(&r[0], "cand", "state-error"), "{:?}", r[0].failures);
         // A case that drops tables may see the same error on both sides.
         let drop = "-- case: d\nDROP TABLE people\n-- differential\n-- end\n";
-        let r = run(drop, vec![reference(fake("ref", answering("SELECT * FROM people", gone.clone()))), fake("cand", answering("SELECT * FROM people", gone))]).await;
+        let r = run(drop, vec![reference(fake("ref", answering(r#"SELECT * FROM "CORPUS".people"#, gone.clone()))), fake("cand", answering(r#"SELECT * FROM "CORPUS".people"#, gone))]).await;
         assert!(r[0].failures.is_empty(), "{:?}", r[0].failures);
         // A table only the target captured.
         let mut want = State::new();

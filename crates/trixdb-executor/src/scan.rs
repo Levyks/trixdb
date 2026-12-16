@@ -84,7 +84,7 @@ pub(crate) fn index_column_types(
         .iter()
         .map(|column| {
             (
-                table.columns[column.column_idx].data_type.clone(),
+                table.columns[column.column_idx].key_data_type(),
                 column.desc,
             )
         })
@@ -504,7 +504,7 @@ pub(crate) fn analyze_covering(
     let pk_types = table
         .primary_key
         .iter()
-        .map(|position| table.columns[*position].data_type.clone())
+        .map(|position| table.columns[*position].key_data_type())
         .collect();
     let mut index_slot_column = vec![None; index_columns.len()];
     let mut pk_slot_column = vec![None; table.primary_key.len()];
@@ -1056,7 +1056,7 @@ impl UniqueProbe {
                     .iter()
                     .map(|column| {
                         (
-                            self.table.columns[column.column_idx].data_type.clone(),
+                            self.table.columns[column.column_idx].key_data_type(),
                             column.desc,
                         )
                     })

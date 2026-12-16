@@ -174,6 +174,16 @@ pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
         )));
     }
     let mut statement = statements.remove(0);
+    // Database and bare-schema DDL is MySQL namespace management; Oracle
+    // rejects it before any implicit DDL commit or session state change.
+    if matches!(
+        statement,
+        Statement::CreateDatabase { .. } | Statement::CreateSchema { .. }
+    ) {
+        return Err(DbError::Unsupported(
+            "CREATE DATABASE/SCHEMA is not supported in Oracle mode".into(),
+        ));
+    }
     crate::headings::pin_headings(&mut statement, original);
     let class = Classification::of(&statement);
     Ok(OracleStatement {

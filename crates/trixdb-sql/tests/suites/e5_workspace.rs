@@ -138,7 +138,7 @@ fn distinct_charges_keys_not_rows() {
     );
     // id is distinct per row Ã¢â‚¬â€ 20k distinct keys blow the same cap.
     let mut session = fixture(20_000, 16 << 10);
-    let mut cursor = session.query("SELECT DISTINCT id FROM ws", &[]).unwrap();
+    let mut cursor = session.query("SELECT DISTINCT v FROM ws", &[]).unwrap();
     let mut error = None;
     loop {
         match cursor.next_row() {

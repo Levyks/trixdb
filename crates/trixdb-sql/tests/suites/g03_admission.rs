@@ -105,10 +105,9 @@ fn setup(trigger: bool) -> (Engine, Session) {
     run(&mut admin, "CREATE TABLE b (id NUMBER, v NUMBER)");
     run(&mut admin, "CREATE SEQUENCE sq");
     if trigger {
-        run(&mut admin, "CREATE TABLE other (x NUMBER)");
         run(
             &mut admin,
-            "CREATE OR REPLACE TRIGGER other_trg BEFORE INSERT ON other FOR EACH ROW BEGIN NULL; END;",
+            "CREATE OR REPLACE TRIGGER b_trg BEFORE INSERT ON b FOR EACH ROW BEGIN NULL; END;",
         );
     }
     admin.commit().unwrap();
@@ -375,7 +374,7 @@ fn accounts(trigger: bool) -> (Engine, Session) {
     if trigger {
         run(
             &mut admin,
-            "CREATE OR REPLACE TRIGGER other_trg BEFORE INSERT ON other FOR EACH ROW BEGIN NULL; END;",
+            "CREATE OR REPLACE TRIGGER emp_trg BEFORE INSERT ON emp FOR EACH ROW BEGIN NULL; END;",
         );
     }
     (engine, admin)

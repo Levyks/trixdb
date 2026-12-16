@@ -138,7 +138,7 @@ fn statement_clock_is_per_execution_not_per_prepare() {
     let engine = fixture();
     let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
     let stmt = session
-        .prepare("SELECT SYSDATE() FROM items WHERE id = 1")
+        .prepare("SELECT SYSTIMESTAMP FROM items WHERE id = 1")
         .unwrap();
     let first = session.execute_prepared(&stmt, &[]).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -149,8 +149,8 @@ fn statement_clock_is_per_execution_not_per_prepare() {
         };
         let rows = cursor.fetch(1, 1 << 20).unwrap();
         match rows[0].values[0] {
-            Value::Timestamp(instant) => instant,
-            ref other => panic!("expected timestamp, got {other:?}"),
+            Value::TimestampTz { utc_micros, .. } => utc_micros,
+            ref other => panic!("expected timestamp with time zone, got {other:?}"),
         }
     };
     let a = read(first);

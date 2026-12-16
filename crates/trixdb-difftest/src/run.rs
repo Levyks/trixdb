@@ -161,7 +161,19 @@ async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> 
         let position = |name: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name));
         for (index, cols) in indexes.iter().take(8) {
             let Some(at): Option<Vec<usize>> = cols.iter().map(|c| position(c)).collect() else {
-                report.errors.push(format!("{table}.{index}: index column not in the table's result"));
+                // Oracle materializes a function-based index key as a hidden
+                // SYS_NC...$ column. It is part of the index metadata, not of
+                // the table's SELECT * projection; probing it would require
+                // re-evaluating the indexed expression, which this metadata
+                // alone does not carry.
+                if cols.iter().any(|c| {
+                    let upper = c.to_ascii_uppercase();
+                    upper.starts_with("SYS_NC") && upper.ends_with('$')
+                }) {
+                    report.skipped += 1;
+                } else {
+                    report.errors.push(format!("{table}.{index}: index column not in the table's result"));
+                }
                 continue;
             };
             // The whole key, and the leading column of a composite.
@@ -188,7 +200,8 @@ async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> 
                     }
                     let quote = |c: &str| if dialect.is_mysql() { format!("`{c}`") } else { format!("\"{c}\"") };
                     let predicate: Vec<String> = names.iter().zip(&literals).map(|(c, l)| format!("{} = {l}", quote(c))).collect();
-                    let sql = format!("SELECT * FROM {table} WHERE {}", predicate.join(" AND "));
+                    let from = if dialect.is_mysql() { table.clone() } else { format!("\"CORPUS\".{table}") };
+                    let sql = format!("SELECT * FROM {from} WHERE {}", predicate.join(" AND "));
                     let mut found = conn.run(&sql, &[]).await;
                     report.probes += 1;
                     let Outcome::Rows { rows: via, .. } = &mut found else {
@@ -272,10 +285,18 @@ pub fn removes_tables(case: &Case) -> bool {
     })
 }
 
-async fn snapshot(conn: &mut dyn Conn, names: &BTreeSet<String>) -> State {
+async fn snapshot(conn: &mut dyn Conn, names: &BTreeSet<String>, dialect: Dialect) -> State {
     let mut state = State::new();
     for name in names {
-        let mut outcome = conn.run(&format!("SELECT * FROM {name}"), &[]).await;
+        // Oracle tables are owned by CORPUS even after a case changes its
+        // CURRENT_SCHEMA; qualify the probe so state verification does not
+        // depend on unqualified name resolution.
+        let table = if dialect.is_mysql() {
+            name.clone()
+        } else {
+            format!("\"CORPUS\".{name}")
+        };
+        let mut outcome = conn.run(&format!("SELECT * FROM {table}"), &[]).await;
         match &mut outcome {
             Outcome::Rows { rows, .. } => rows.sort(),
             // Only the code is comparable across engines.
@@ -443,7 +464,7 @@ pub async fn observe(
     match close {
         Close::Rollback => {
             if mutates {
-                own = snapshot(main.as_mut(), &names).await;
+                own = snapshot(main.as_mut(), &names, dialect).await;
                 probes.push(("own", probe_indexes(main.as_mut(), &own, dialect).await));
                 if other.is_none() {
                     other = Some(env.connect().await?);
@@ -453,7 +474,7 @@ pub async fn observe(
                 if let Some((sql, _)) = &case.verify {
                     verify = Some(other.run(sql, &[]).await);
                 }
-                independent = snapshot(other.as_mut(), &names).await;
+                independent = snapshot(other.as_mut(), &names, dialect).await;
             }
             closing = as_stage(main.run("ROLLBACK", &[]).await, Stage::Rollback);
             if mutates {
@@ -461,16 +482,16 @@ pub async fn observe(
                 // changed its own context (current schema, time zone).
                 let mut fresh = env.connect().await?;
                 fresh.run("ROLLBACK", &[]).await;
-                after_close = snapshot(fresh.as_mut(), &names).await;
+                after_close = snapshot(fresh.as_mut(), &names, dialect).await;
                 probes.push(("after-rollback", probe_indexes(fresh.as_mut(), &after_close, dialect).await));
             }
         }
         Close::Commit => {
-            own = snapshot(main.as_mut(), &names).await;
+            own = snapshot(main.as_mut(), &names, dialect).await;
             closing = as_stage(main.run("COMMIT", &[]).await, Stage::Commit);
             let mut fresh = env.connect().await?;
             fresh.run("ROLLBACK", &[]).await;
-            after_close = snapshot(fresh.as_mut(), &names).await;
+            after_close = snapshot(fresh.as_mut(), &names, dialect).await;
             probes.push(("published", probe_indexes(fresh.as_mut(), &after_close, dialect).await));
         }
     }
@@ -480,7 +501,7 @@ pub async fn observe(
     let reopened = match mutates {
         true => match env.durable().await? {
             Some(mut conn) => {
-                let state = snapshot(conn.as_mut(), &names).await;
+                let state = snapshot(conn.as_mut(), &names, dialect).await;
                 probes.push(("reopened", probe_indexes(conn.as_mut(), &state, dialect).await));
                 Some(state)
             }

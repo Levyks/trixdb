@@ -319,7 +319,9 @@ fn open_clauses(
     };
     let mut output_schema = query.output_schema.clone();
     // A scalar subquery is typed only once its evaluator is built; until then
-    // its column carries the unsized VARCHAR placeholder.
+    // its column carries the unsized VARCHAR placeholder. Projection results
+    // whose expression type depends on runtime values are updated by the
+    // Project node that owns those expressions.
     for (column, opened) in output_schema.iter_mut().zip(plan.output_schema()) {
         if column.data_type == (DataType::Varchar { max_len: None }) {
             column.data_type = opened.data_type.clone();
@@ -490,11 +492,9 @@ fn open_node(
                         trixdb_ir::expr::rewrite_scalar_subqueries_lazy(expr, &slot_types, &evaluator)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                for (column, expr) in schema.iter_mut().zip(&exprs) {
-                    if matches!(expr.node(), ExprKind::ScalarSubqueryEval { .. }) {
-                        column.data_type = expr.data_type();
-                    }
-                }
+            }
+            for (column, expr) in schema.iter_mut().zip(&exprs) {
+                column.data_type = expr.data_type();
             }
             child.wrap(|input| {
                 if *carry_input_for_order {

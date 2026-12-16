@@ -68,6 +68,16 @@ impl ColumnDef {
         trixdb_core::probe_domain_key(&self.data_type, &self.domain, probe)
     }
 
+    /// The canonical type used in ordered key components for this column.
+    /// MySQL `BOOLEAN` is reported as [`DataType::Bool`] but declared as
+    /// `tinyint(1)`, whose signed domain stores and keys integers.
+    pub fn key_data_type(&self) -> DataType {
+        match (&self.data_type, &self.domain) {
+            (DataType::Bool, Domain::Signed { .. } | Domain::Unsigned { .. }) => DataType::Int64,
+            _ => self.data_type.clone(),
+        }
+    }
+
     pub fn visible(
         name: impl Into<String>,
         data_type: DataType,
@@ -1231,13 +1241,24 @@ impl Catalog {
             // object decode.
             crate::upgrade::check_header_in_txn(txn)?;
         }
+        // A store without the versioned header is the legacy v1 format:
+        // its table records predate the trailing field 12 and decode as
+        // definition version 0. New-format records require that field so a
+        // truncated encoding cannot masquerade as legacy.
+        let legacy_tables = txn
+            .get(0, &[crate::upgrade::tag_registry::META_CATALOG_HEADER])?
+            .is_none();
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
         let mut sequences = BTreeMap::new();
         let mut partitions = BTreeMap::new();
         for (_, value) in scan_prefix(txn, 0, &key_codec::meta_table_catalog_prefix())? {
-            let table: TableDef = crate::catalog_codec::decode_table(&value)
-                .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
+            let table: TableDef = if legacy_tables {
+                crate::catalog_codec::decode_table_legacy(&value)
+            } else {
+                crate::catalog_codec::decode_table(&value)
+            }
+            .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
             tables.insert((table.schema.clone(), table.name.clone()), Arc::new(table));
         }
         for (_, value) in scan_prefix(txn, 0, &[META_VIEW_CATALOG])? {

@@ -178,7 +178,14 @@ fn recursion_through_sql_is_bounded() {
         "CREATE OR REPLACE FUNCTION again(n NUMBER) RETURN NUMBER IS r NUMBER; \
          BEGIN SELECT again(n + 1) INTO r FROM dual; RETURN r; END;",
     );
-    assert!(oracle.execute("SELECT again(1) FROM dual", &[]).is_err());
+    let Outcome::Rows(mut cursor) = oracle
+        .execute("SELECT again(1) FROM dual", &[])
+        .unwrap()
+        .outcome
+    else {
+        panic!("expected rows");
+    };
+    assert!(cursor.next_row().is_err(), "recursive SQL must be bounded");
 }
 
 #[test]

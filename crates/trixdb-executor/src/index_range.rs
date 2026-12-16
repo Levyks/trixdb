@@ -162,7 +162,7 @@ impl IndexWalk {
             index_columns: index
                 .columns
                 .iter()
-                .map(|c| (table.columns[c.column_idx].data_type.clone(), c.desc))
+                .map(|c| (table.columns[c.column_idx].key_data_type(), c.desc))
                 .collect(),
             start,
             end,

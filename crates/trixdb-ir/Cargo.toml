@@ -12,9 +12,6 @@ trixdb-core.workspace = true
 serde = { workspace = true, features = ["rc"] }
 chrono.workspace = true
 chrono-tz.workspace = true
-rand.workspace = true
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }

@@ -132,14 +132,13 @@ fn repeated_execution_through_cached_plans_agrees() {
     // Repeated execution of the same SQL text exercises the cached plan
     // paths in both dialects; results must be identical across repetitions
     // and dialects.
-    for config in [SessionConfig::oracle(), SessionConfig::mysql()] {
+    for (config, sql) in [
+        (SessionConfig::oracle(), "SELECT v FROM rp WHERE id = :1"),
+        (SessionConfig::mysql(), "SELECT v FROM rp WHERE id = ?"),
+    ] {
         let mut session = engine.session(config);
         for _ in 0..3 {
-            let result = rows(
-                &mut session,
-                "SELECT v FROM rp WHERE id = :1",
-                &[Value::Int64(2)],
-            );
+            let result = rows(&mut session, sql, &[Value::Int64(2)]);
             assert_eq!(result, vec![vec![Value::Int64(20)]]);
         }
     }
@@ -211,17 +210,20 @@ fn shared_schema_visible_in_matching_shape() {
 #[test]
 fn lossy_input_is_rejected_in_both_dialects() {
     let engine = Engine::in_memory().unwrap();
-    for config in [SessionConfig::oracle(), SessionConfig::mysql()] {
+    for (config, sql) in [
+        (SessionConfig::oracle(), "SELECT :1 FROM dual"),
+        (SessionConfig::mysql(), "SELECT ?"),
+    ] {
         let mut session = engine.session(config);
         // Non-finite floats are rejected at the bind boundary.
         let err = session
-            .execute("SELECT :1", &[Value::Float64(f64::NAN)])
+            .execute(sql, &[Value::Float64(f64::NAN)])
             .unwrap_err();
-        assert!(err.to_string().contains("non-finite"));
+        assert!(err.to_string().contains("non-finite"), "{sql}: {err}");
         let err = session
-            .execute("SELECT :1", &[Value::Float64(f64::INFINITY)])
+            .execute(sql, &[Value::Float64(f64::INFINITY)])
             .unwrap_err();
-        assert!(err.to_string().contains("non-finite"));
+        assert!(err.to_string().contains("non-finite"), "{sql}: {err}");
         // The session stays usable after rejection.
         session.execute("SELECT 1", &[]).ok();
     }

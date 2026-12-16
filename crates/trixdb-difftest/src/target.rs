@@ -774,6 +774,12 @@ impl Wire {
                 minute: d.minute,
                 second: d.second,
             }),
+            WireValue::IntervalYm(months) => {
+                Cell::Interval(IntervalParts::YearMonth { months: i64::from(*months) })
+            }
+            WireValue::IntervalDs(micros) => {
+                Cell::Interval(IntervalParts::DaySecond { nanos: i128::from(*micros) * 1000 })
+            }
             WireValue::Timestamp(t) => {
                 let offset = (desc.family == Family::TimestampTz).then(|| {
                     let sign = if t.tz_hour_offset < 0 || t.tz_minute_offset < 0 { -1 } else { 1 };

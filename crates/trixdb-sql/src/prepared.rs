@@ -607,6 +607,10 @@ impl CursorCancelGuard {
     fn flag(&self) -> std::sync::Arc<trixdb_core::cancel::CancelFlag> {
         self.flag.clone()
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.is_cancelled()
+    }
 }
 
 impl Drop for CursorCancelGuard {
@@ -705,7 +709,21 @@ impl QueryCursor {
     /// commits cannot change rows it has not produced yet. It stays valid
     /// after the next statement and after handle-cache eviction; its pinned
     /// snapshot is released when the cursor is dropped or explicitly closed.
+    /// Whether this streaming cursor's own cancellation generation is set.
+    fn cursor_cancelled(&self) -> bool {
+        matches!(
+            &self.source,
+            CursorSource::Streaming {
+                cancel: Some(guard),
+                ..
+            } if guard.is_cancelled()
+        )
+    }
+
     pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        if self.cursor_cancelled() {
+            return Err(DbError::Cancelled);
+        }
         if let Some(err) = self.pending_error.take() {
             return Err(err);
         }
@@ -783,6 +801,9 @@ impl QueryCursor {
     ///   inferred from a short batch under the byte budget.
     pub fn fetch_bounded(&mut self, limits: FetchLimits) -> Result<FetchedBatch, DbError> {
         limits.validate()?;
+        if self.cursor_cancelled() {
+            return Err(DbError::Cancelled);
+        }
         if let Some(err) = self.pending_error.take() {
             return Err(err);
         }

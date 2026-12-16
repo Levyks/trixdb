@@ -274,3 +274,38 @@ fn group_by_rejects_non_grouped_non_aggregate_references() {
         .unwrap();
     assert_eq!(rows(result), vec![vec![Value::Int64(10), Value::Int64(2)]]);
 }
+
+#[test]
+fn bind_dependent_result_type_matches_between_planned_and_generic_execution() {
+    let (_engine, mut session) = engine_session();
+    // First execution compiles and caches the query program from the template
+    // whose untyped bind slot has only a placeholder type. The descriptor of
+    // the result must still follow the runtime bind value.
+    for _ in 0..2 {
+        let result = session
+            .execute("SELECT :1 * 2 FROM DUAL", &[Value::Float64(1.25)])
+            .unwrap();
+        let Outcome::Rows(mut cursor) = result.outcome else {
+            panic!("expected rows")
+        };
+        assert_eq!(
+            cursor.schema()[0].data_type,
+            trixdb_core::DataType::Float64
+        );
+        let fetched = cursor.fetch(10, 1 << 20).unwrap();
+        assert_eq!(fetched[0].values, vec![Value::Float64(2.5)]);
+    }
+    // The cached program is generic for another runtime bind type as well.
+    let result = session
+        .execute("SELECT :1 * 2 FROM DUAL", &[Value::Int64(21)])
+        .unwrap();
+    let Outcome::Rows(mut cursor) = result.outcome else {
+        panic!("expected rows")
+    };
+    assert_eq!(
+        cursor.schema()[0].data_type,
+        trixdb_core::DataType::Int64
+    );
+    let fetched = cursor.fetch(10, 1 << 20).unwrap();
+    assert_eq!(fetched[0].values, vec![Value::Int64(42)]);
+}

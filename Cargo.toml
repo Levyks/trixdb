@@ -45,7 +45,7 @@ trixdb-server-mysql = { version = "0.1.0", path = "crates/trixdb-server-mysql" }
 tnswire = { version = "0.1.0", path = "../tnswire", default-features = false }
 async-trait = "0.1"
 bytes = "1"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock", "oldtime"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "now", "oldtime"] }
 chrono-tz = "0.10"
 pbkdf2 = "0.12"
 postcard = { version = "1", features = ["alloc"] }
@@ -66,3 +66,6 @@ incremental = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[patch.crates-io]
+oracle-rs = { path = "vendor/oracle-rs" }

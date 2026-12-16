@@ -1,3 +1,36 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index a14cd33..ecd4d17 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -20,7 +20,7 @@ cbc = { version = "0.1", features = ["block-padding", "alloc"] }
+ pbkdf2 = { version = "0.12", features = ["simple"] }
+ hex = "0.4"
+ rand = "0.8"
+-chrono = "0.4"
++chrono = { version = "0.4", default-features = false, features = ["std", "now", "oldtime"] }
+ socket2 = "0.6"
+ event-listener = "5"
+ futures-io = "0.3"
+diff --git a/src/backend.rs b/src/backend.rs
+index f664a2f..0bb89b5 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -159,8 +159,13 @@ impl DescribeCaps {
+             // ojdbc and ODP.NET both need compact sb1 scale on the jdbc
+             // describe path. Both get real NUMBER(p,s) / TIMESTAMP scale.
+             report_number_scale: true,
+-            native_binary_floats: thin_strict,
+-            native_intervals: thin_strict,
++            // Compact-describe thin clients (python-oracledb thin and
++            // oracle-rs) decode type 101 BINARY_DOUBLE; oracle-rs omits the
++            // response-completion capability but still supports it.
++            native_binary_floats: !newer_describe_framing && !oci_dialect,
++            // Compact-describe thin clients (python-oracledb thin and
++            // oracle-rs) decode the native interval types 182/183.
++            native_intervals: !newer_describe_framing && !oci_dialect,
+             native_timestamps: true,
+             oci: oci_dialect,
+             timestamp_scale_zero: false,
 diff --git a/src/buffer.rs b/src/buffer.rs
 index cc6fc7f..9539f6d 100644
 --- a/src/buffer.rs

@@ -659,7 +659,32 @@ pub fn upgrade_catalog_copy(
         let derived = DerivedRanges::new(&state, *partition);
         src_txn.for_each_key(*partition, &mut |key, value| {
             if logical(*partition, key) && !derived.contains(key) {
-                writer.put(*partition, key.to_vec(), value.to_vec())?;
+                // Catalog object records are rewritten into the current codec
+                // rather than copied as legacy bytes, so the destination's
+                // versioned header always describes the format it holds.
+                let stored = if *partition == 0 {
+                    match key.first() {
+                        Some(&tag_registry::KEY_TABLE_CATALOG) => {
+                            let table = crate::catalog_codec::decode_table_legacy(value)
+                                .map_err(|e| failed(format_args!("source table decode: {e}")))?;
+                            crate::catalog_codec::encode_table(&table)
+                        }
+                        Some(&tag_registry::META_VIEW_CATALOG) => {
+                            let view = crate::catalog_codec::decode_view(value)
+                                .map_err(|e| failed(format_args!("source view decode: {e}")))?;
+                            crate::catalog_codec::encode_view(&view)
+                        }
+                        Some(&tag_registry::META_SEQUENCE_CATALOG) => {
+                            let sequence = crate::catalog_codec::decode_sequence(value)
+                                .map_err(|e| failed(format_args!("source sequence decode: {e}")))?;
+                            crate::catalog_codec::encode_sequence(&sequence)
+                        }
+                        _ => value.to_vec(),
+                    }
+                } else {
+                    value.to_vec()
+                };
+                writer.put(*partition, key.to_vec(), stored)?;
             }
             Ok(())
         })?;
