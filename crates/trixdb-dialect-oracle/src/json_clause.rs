@@ -40,7 +40,7 @@ fn mask(text: &str) -> Vec<u8> {
 
 /// Fold the clauses of every JSON call in `sql`. Returns the text unchanged
 /// when no call has clauses.
-pub(crate) fn fold(sql: &str) -> String {
+pub fn fold(sql: &str) -> String {
     if !sql.to_ascii_uppercase().contains("JSON_") {
         return sql.to_string();
     }
@@ -143,7 +143,7 @@ pub(crate) fn fold(sql: &str) -> String {
 }
 
 /// Put the clauses back in a heading built from a folded call.
-pub(crate) fn unfold_heading(heading: &str) -> String {
+pub fn unfold_heading(heading: &str) -> String {
     let mut out = String::with_capacity(heading.len());
     let mut rest = heading;
     let needle = format!(",'{MARK}");
@@ -242,7 +242,7 @@ fn syntax(clause: &str) -> DbError {
 }
 
 /// Read the folded clause text.
-pub(crate) fn parse(text: &str) -> Result<Spec, DbError> {
+pub fn parse(text: &str) -> Result<Spec, DbError> {
     let toks = tokens(text);
     let word = |i: usize| match toks.get(i) {
         Some((Token::Word(w), ..)) => Some(w.as_str()),

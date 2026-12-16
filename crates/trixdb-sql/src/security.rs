@@ -636,7 +636,7 @@ pub(crate) fn authorize_extension(
     sql: &str,
     context: &CreationContext,
 ) -> Result<(), DbError> {
-    use crate::ddl::OracleDdlCommand;
+    use trixdb_dialect_oracle::ddl::OracleDdlCommand;
     use crate::parser::StatementExtension;
     let user = who.name;
     let access = Access::of_subject(catalog, who)

@@ -854,7 +854,7 @@ impl<'a> Binder<'a> {
             && let Some(BoundExpr::Literal(Value::Varchar(text))) = args.get(2)
             && let Some(clauses) = text.strip_prefix(trixdb_ir::json_spec::MARK)
         {
-            let spec = crate::json_clause::parse(clauses)?;
+            let spec = trixdb_dialect_oracle::json_clause::parse(clauses)?;
             args.truncate(2);
             args.push(BoundExpr::Literal(Value::Varchar(spec.encode())));
             for default in [&spec.default_empty, &spec.default_error].into_iter().flatten() {
