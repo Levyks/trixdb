@@ -4,7 +4,7 @@
 //! Assertions count physical entries, not just visible rows.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 /// Count physical row+index entries across partition zero (guards) and the
 /// data partition for a table, split by key kind. Returns (rows, secondary,
@@ -132,8 +132,7 @@ fn failed_unique_update_preserves_old_value() {
 
     // Updating row 2's email to row 1's value must fail, and row 2 must
     // keep its old value Ã¢â‚¬â€ a failed new unique value never erases the old.
-    let outcome = session
-        .execute("UPDATE up SET email = 'a@x' WHERE id = 2", &[]);
+    let outcome = session.execute("UPDATE up SET email = 'a@x' WHERE id = 2", &[]);
     assert!(outcome.is_err(), "unique violation: {outcome:?}");
     session.rollback().unwrap();
     let result = session

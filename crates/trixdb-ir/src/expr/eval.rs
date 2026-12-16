@@ -5,12 +5,13 @@ use std::borrow::Cow;
 use crate::{BinaryOp, UnaryOp};
 use trixdb_core::{DataType, DbError, Row, Value};
 
-use crate::value::{NumericOp, coerce_value, negate_numeric, numeric_binary, value_to_display_string};
+use crate::value::{
+    NumericOp, coerce_value, negate_numeric, numeric_binary, value_to_display_string,
+};
 
 use super::coerce::{column_domain, compare_in_domain};
 use super::functions::{eval_scalar, scalar_data_type};
-use super::{AggregateFunc, AggregateSpec, BoundExpr, ExprRef, ExprKind, SequenceOp};
-
+use super::{AggregateFunc, AggregateSpec, BoundExpr, ExprKind, ExprRef, SequenceOp};
 
 impl<'a> ExprRef<'a> {
     /// Evaluate for a consumer that only reads the value using the unified D10
@@ -250,7 +251,8 @@ impl<'a> ExprRef<'a> {
             ExprKind::Aggregate(_) => Err(DbError::Internal(
                 "aggregate evaluated outside aggregate executor".into(),
             )),
-            ExprKind::AggregateRef(index) => ctx.aggregate_values
+            ExprKind::AggregateRef(index) => ctx
+                .aggregate_values
                 .and_then(|values| values.get(*index))
                 .cloned()
                 .ok_or_else(|| DbError::Internal("aggregate reference out of bounds".into())),
@@ -436,11 +438,7 @@ pub fn eval_unary(op: UnaryOp, value: &Value) -> Result<Value, DbError> {
 
 /// The binary operator rules shared by bound expressions and program nodes:
 /// comparison, three-valued logic, arithmetic and concatenation.
-pub fn eval_binary(
-    left: &Value,
-    op: &BinaryOp,
-    right: &Value,
-) -> Result<Value, DbError> {
+pub fn eval_binary(left: &Value, op: &BinaryOp, right: &Value) -> Result<Value, DbError> {
     eval_binary_in(None, left, op, right)
 }
 
@@ -664,7 +662,10 @@ pub fn contains_sequence_ref<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
 /// is opened: a bind or an outer column.
 pub fn contains_open_value<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
     let expr = expr.into();
-    if matches!(expr.node(), ExprKind::BindSlot { .. } | ExprKind::Outer { .. }) {
+    if matches!(
+        expr.node(),
+        ExprKind::BindSlot { .. } | ExprKind::Outer { .. }
+    ) {
         return true;
     }
     child_exprs(expr).into_iter().any(contains_open_value)
@@ -739,7 +740,10 @@ pub fn materialize_sequence_refs<'a>(
                     .or_else(|| currval.get(&id))
                     .copied()
                     .ok_or_else(|| {
-                        DbError::Rule(trixdb_core::Rule::CurrvalBeforeNextval { schema: schema.to_string(), name: name.to_string() })
+                        DbError::Rule(trixdb_core::Rule::CurrvalBeforeNextval {
+                            schema: schema.to_string(),
+                            name: name.to_string(),
+                        })
                     })?,
             };
             BoundExpr::literal(Value::Int64(value))
@@ -829,9 +833,6 @@ mod tests {
         );
         let children = child_exprs(expr.as_ref());
         assert_eq!(children.len(), 3);
-        assert_eq!(
-            expr.eval(&Row::new(vec![])).unwrap(),
-            Value::Bool(true)
-        );
+        assert_eq!(expr.eval(&Row::new(vec![])).unwrap(), Value::Bool(true));
     }
 }

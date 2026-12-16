@@ -15,11 +15,11 @@ mod observe;
 mod oracle;
 mod render;
 mod run;
+#[cfg(test)]
+mod selftest;
 mod shrink;
 mod target;
 mod variant;
-#[cfg(test)]
-mod selftest;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -151,7 +151,11 @@ fn args() -> Result<Args, String> {
 }
 
 fn dialect_of(args: &Args) -> Dialect {
-    if args.mysql { Dialect::Mysql } else { Dialect::Oracle }
+    if args.mysql {
+        Dialect::Mysql
+    } else {
+        Dialect::Oracle
+    }
 }
 
 /// Reference target names a ledger may name in a dialect.
@@ -164,7 +168,10 @@ fn references(dialect: Dialect) -> &'static [&'static str] {
 
 /// Target labels a ledger may name in this dialect.
 fn valid_targets(dialect: Dialect) -> Vec<String> {
-    let mut names: Vec<String> = variant::catalog(dialect, true).into_iter().map(|i| i.name).collect();
+    let mut names: Vec<String> = variant::catalog(dialect, true)
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
     names.extend(references(dialect).iter().map(|s| s.to_string()));
     names
 }
@@ -192,7 +199,10 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
         let seed = || value.parse().map_err(|_| format!("bad seed `{value}`"));
         match flag.as_str() {
             "--targets" => {
-                if targets.replace(value.split(',').map(str::to_string).collect()).is_some() {
+                if targets
+                    .replace(value.split(',').map(str::to_string).collect())
+                    .is_some()
+                {
                     return Err("--targets given twice".into());
                 }
             }
@@ -216,15 +226,20 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
             "--generate" => out.generate.push((seed()?, false)),
             "--holdout" => out.generate.push((seed()?, true)),
             "--count" => out.count = value.parse().map_err(|_| "bad count".to_string())?,
-            "--shrink" => out.shrink = value.parse().map_err(|_| "bad shrink budget".to_string())?,
-            "--require-targets" => out.require_targets.extend(value.split(',').map(str::to_string)),
+            "--shrink" => {
+                out.shrink = value.parse().map_err(|_| "bad shrink budget".to_string())?
+            }
+            "--require-targets" => out
+                .require_targets
+                .extend(value.split(',').map(str::to_string)),
             "--coverage" => out.coverage = Some(value.into()),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
     if out.coverage.is_some() {
         // A report from files only: nothing else is resolved.
-        out.corpus = corpus.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus"));
+        out.corpus =
+            corpus.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus"));
         return Ok(out);
     }
     out.mysql = match dialect.as_deref() {
@@ -249,14 +264,19 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
             ));
         }
         if ambient.legacy_mysql_endpoint {
-            return Err("TRIXDB_MYSQL / TRIXDB_MYSQL_ADMIN are no longer accepted: the reference is \
+            return Err(
+                "TRIXDB_MYSQL / TRIXDB_MYSQL_ADMIN are no longer accepted: the reference is \
                         always a fresh container owned by this run, never an existing server. \
                         Unset them and use --managed-mysql IMAGE"
-                .into());
+                    .into(),
+            );
         }
         let image = Image::parse(&image)?;
         if image.product().is_oracle() {
-            return Err(format!("--managed-mysql takes a MySQL or MariaDB image, not {}", image.reference()));
+            return Err(format!(
+                "--managed-mysql takes a MySQL or MariaDB image, not {}",
+                image.reference()
+            ));
         }
         out.managed = Some(image);
     }
@@ -266,7 +286,10 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
         }
         let image = Image::parse(&image)?;
         if !image.product().is_oracle() {
-            return Err(format!("--managed-oracle takes an Oracle image, not {}", image.reference()));
+            return Err(format!(
+                "--managed-oracle takes an Oracle image, not {}",
+                image.reference()
+            ));
         }
         if !ambient.oracle_disposable {
             return Err(format!(
@@ -313,7 +336,11 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
     let _ = explicit;
 
     let own = valid_targets(dialect);
-    let other = valid_targets(if out.mysql { Dialect::Oracle } else { Dialect::Mysql });
+    let other = valid_targets(if out.mysql {
+        Dialect::Oracle
+    } else {
+        Dialect::Mysql
+    });
     let mut seen = BTreeSet::new();
     for name in &names {
         if !seen.insert(name.as_str()) {
@@ -321,7 +348,10 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
         }
         if !own.contains(name) {
             return Err(if other.contains(name) {
-                format!("target `{name}` does not belong to the {} dialect", if out.mysql { "mysql" } else { "oracle" })
+                format!(
+                    "target `{name}` does not belong to the {} dialect",
+                    if out.mysql { "mysql" } else { "oracle" }
+                )
             } else {
                 format!("unknown target `{name}`")
             });
@@ -330,9 +360,14 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
             return Err(format!("target `{name}` needs --ojdbc-jar PATH (absolute)"));
         }
     }
-    let aliases: Vec<&String> = names.iter().filter(|n| MYSQL_REFERENCES.contains(&n.as_str())).collect();
+    let aliases: Vec<&String> = names
+        .iter()
+        .filter(|n| MYSQL_REFERENCES.contains(&n.as_str()))
+        .collect();
     match (out.mysql, &out.managed, aliases.as_slice()) {
-        (true, _, [_, _, ..]) => return Err("conflicting reference targets: mariadb and mysql-reference".into()),
+        (true, _, [_, _, ..]) => {
+            return Err("conflicting reference targets: mariadb and mysql-reference".into());
+        }
         (true, None, [alias]) => {
             return Err(format!(
                 "target `{alias}` needs an owned reference: pass --managed-mysql IMAGE \
@@ -371,13 +406,21 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
     }
     for required in &out.require_targets {
         if !names.contains(required) {
-            return Err(format!("--require-targets names `{required}`, which this run does not include"));
+            return Err(format!(
+                "--require-targets names `{required}`, which this run does not include"
+            ));
         }
     }
-    if out.require_reference && !names.iter().any(|n| references(dialect).contains(&n.as_str())) {
-        return Err("--require-reference: no reference target is part of this run \
+    if out.require_reference
+        && !names
+            .iter()
+            .any(|n| references(dialect).contains(&n.as_str()))
+    {
+        return Err(
+            "--require-reference: no reference target is part of this run \
                     (add --managed-mysql / --managed-oracle IMAGE, or TRIXDB_ORACLE)"
-            .into());
+                .into(),
+        );
     }
     out.targets = names;
     out.corpus = corpus.unwrap_or_else(|| {
@@ -404,21 +447,36 @@ fn profile_of(dialect: Dialect, reference: Option<&dyn Target>) -> Profile {
 }
 
 /// One offline target by name, or `None` for a reference name.
-fn offline(name: &str, dialect: Dialect, profile: &Arc<Profile>, jar: Option<&JdbcJar>) -> Result<Option<Box<dyn Target>>, String> {
+fn offline(
+    name: &str,
+    dialect: Dialect,
+    profile: &Arc<Profile>,
+    jar: Option<&JdbcJar>,
+) -> Result<Option<Box<dyn Target>>, String> {
     let is_reference = references(dialect).contains(&name);
     if is_reference {
         return Ok(None);
     }
     let embedded = |base: &str| -> Option<Box<dyn Target>> {
-        let suffix = if name == base { "" } else { name.strip_prefix(base)?.strip_prefix('-')? };
+        let suffix = if name == base {
+            ""
+        } else {
+            name.strip_prefix(base)?.strip_prefix('-')?
+        };
         let spec = variant::embedded_spec(suffix)?;
         Some(Box::new(Memory::new(name, spec, profile.clone())))
     };
     let target: Option<Box<dyn Target>> = if dialect.is_mysql() {
         match name {
             "mysql-redb" => Some(Box::new(Redb::new(name, profile.clone()))),
-            "mysql-wire" => Some(Box::new(mysql::MysqlWire::new(name, false, profile.clone()))),
-            "mysql-wire-prepared" => Some(Box::new(mysql::MysqlWire::new(name, true, profile.clone()))),
+            "mysql-wire" => Some(Box::new(mysql::MysqlWire::new(
+                name,
+                false,
+                profile.clone(),
+            ))),
+            "mysql-wire-prepared" => {
+                Some(Box::new(mysql::MysqlWire::new(name, true, profile.clone())))
+            }
             _ => embedded("mysql"),
         }
     } else if name == "redb" {
@@ -436,15 +494,26 @@ fn offline(name: &str, dialect: Dialect, profile: &Arc<Profile>, jar: Option<&Jd
             None
         } else {
             let jar = jar.ok_or_else(|| format!("target {name} needs --ojdbc-jar"))?;
-            Some(Box::new(oracle::TnsJdbc::new(name, prefetch, profile.clone(), jar)?))
+            Some(Box::new(oracle::TnsJdbc::new(
+                name,
+                prefetch,
+                profile.clone(),
+                jar,
+            )?))
         }
     } else if name == "tns" || name.starts_with("tns-") {
-        let suffix = name.strip_prefix("tns").and_then(|s| s.strip_prefix('-')).unwrap_or("");
-        WireSpec::named(suffix).map(|spec| Box::new(Tns::new(name, spec, profile.clone())) as Box<dyn Target>)
+        let suffix = name
+            .strip_prefix("tns")
+            .and_then(|s| s.strip_prefix('-'))
+            .unwrap_or("");
+        WireSpec::named(suffix)
+            .map(|spec| Box::new(Tns::new(name, spec, profile.clone())) as Box<dyn Target>)
     } else {
         embedded("memory")
     };
-    target.map(Some).ok_or_else(|| format!("unknown target `{name}`"))
+    target
+        .map(Some)
+        .ok_or_else(|| format!("unknown target `{name}`"))
 }
 
 async fn targets(args: &Args, backend: &dyn Fn() -> Box<dyn Backend>) -> Result<Built, String> {
@@ -453,24 +522,37 @@ async fn targets(args: &Args, backend: &dyn Fn() -> Box<dyn Backend>) -> Result<
     let mut lease = None;
     // The reference is launched first: its reported settings are the run's
     // profile, which every other target is built with.
-    let wants_reference = args.targets.iter().any(|n| references(dialect).contains(&n.as_str()));
+    let wants_reference = args
+        .targets
+        .iter()
+        .any(|n| references(dialect).contains(&n.as_str()));
     if wants_reference {
         if dialect.is_mysql() {
-            let image = args.managed.clone().ok_or("reference target without an owned lease")?;
+            let image = args
+                .managed
+                .clone()
+                .ok_or("reference target without an owned lease")?;
             let (reference, handle) = mysql::Reference::launch(backend(), image).await?;
             out.push(Box::new(reference));
             lease = Some(handle);
         } else {
-            let jar = args.ojdbc.as_ref().ok_or("target oracle needs --ojdbc-jar")?;
+            let jar = args
+                .ojdbc
+                .as_ref()
+                .ok_or("target oracle needs --ojdbc-jar")?;
             if let Some(image) = args.managed.clone() {
                 let (reference, handle) = oracle::Oracle::launch(backend(), image, jar).await?;
                 out.push(Box::new(reference));
                 lease = Some(handle);
             } else {
-                let spec = std::env::var("TRIXDB_ORACLE").map_err(|_| "target oracle needs TRIXDB_ORACLE".to_string())?;
-                let admin = std::env::var("TRIXDB_ORACLE_ADMIN").unwrap_or_else(|_| "system/oracle".into());
+                let spec = std::env::var("TRIXDB_ORACLE")
+                    .map_err(|_| "target oracle needs TRIXDB_ORACLE".to_string())?;
+                let admin =
+                    std::env::var("TRIXDB_ORACLE_ADMIN").unwrap_or_else(|_| "system/oracle".into());
                 let disposable = std::env::var("TRIXDB_ORACLE_DISPOSABLE").as_deref() == Ok("1");
-                out.push(Box::new(oracle::Oracle::external(&spec, &admin, disposable, jar)?));
+                out.push(Box::new(oracle::Oracle::external(
+                    &spec, &admin, disposable, jar,
+                )?));
             }
         }
     }
@@ -491,7 +573,8 @@ async fn run(args: Args) -> Result<bool, String> {
         return coverage_report(&args, index);
     }
     let jar = args.ojdbc.clone();
-    let (mut built, lease) = targets(&args, &move || Box::new(DockerBackend::new(jar.clone()))).await?;
+    let (mut built, lease) =
+        targets(&args, &move || Box::new(DockerBackend::new(jar.clone()))).await?;
     let compared = tokio::select! {
         result = compare(&args, &mut built) => result,
         _ = tokio::signal::ctrl_c() => Err("interrupted".to_string()),
@@ -510,7 +593,10 @@ fn coverage_report(args: &Args, index: &std::path::Path) -> Result<bool, String>
     let md = std::fs::read_to_string(index).map_err(|e| format!("{}: {e}", index.display()))?;
     let sections = coverage::parse_index(&md);
     if sections.is_empty() {
-        return Err(format!("{}: no `## Title (N)` sections with case tables", index.display()));
+        return Err(format!(
+            "{}: no `## Title (N)` sections with case tables",
+            index.display()
+        ));
     }
     let base = args.corpus.clone();
     let mut corpus = coverage::load_corpus(&base, "corpus")?;
@@ -525,18 +611,29 @@ fn coverage_report(args: &Args, index: &std::path::Path) -> Result<bool, String>
     // MySQL entries are indexed under their group name alone; map them.
     let mut sections = sections;
     for section in &mut sections {
-        if section.entries.iter().any(|e| e.file.contains("/corpus/mysql/")) {
+        if section
+            .entries
+            .iter()
+            .any(|e| e.file.contains("/corpus/mysql/"))
+        {
             for e in &mut section.entries {
                 e.id = format!("mysql/{}", e.id);
             }
         }
     }
-    let ledgers: Vec<_> = ["expected-failures.oracle-23.txt", "expected-failures.oracle-11.txt", "expected-failures.mysql-8.txt"]
-        .iter()
-        .filter_map(|f| std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(f)).ok())
-        .map(|t| coverage::ledger_ids(&t))
+    let ledgers: Vec<_> = [
+        "expected-failures.oracle-23.txt",
+        "expected-failures.oracle-11.txt",
+        "expected-failures.mysql-8.txt",
+    ]
+    .iter()
+    .filter_map(|f| std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(f)).ok())
+    .map(|t| coverage::ledger_ids(&t))
+    .collect();
+    let valid: Vec<String> = valid_targets(Dialect::Oracle)
+        .into_iter()
+        .chain(valid_targets(Dialect::Mysql))
         .collect();
-    let valid: Vec<String> = valid_targets(Dialect::Oracle).into_iter().chain(valid_targets(Dialect::Mysql)).collect();
     let valid: Vec<&str> = valid.iter().map(String::as_str).collect();
     let report = coverage::analyze(&sections, &corpus, &ledgers, &valid);
     for line in report.lines() {
@@ -552,7 +649,10 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
         return Err("no targets".into());
     }
     let dialect = dialect_of(args);
-    let profile = profile_of(dialect, targets.iter().find(|t| t.is_reference()).map(|t| &**t));
+    let profile = profile_of(
+        dialect,
+        targets.iter().find(|t| t.is_reference()).map(|t| &**t),
+    );
     let has_reference = targets.iter().any(|t| t.is_reference());
     let groups: Vec<Group> = if args.generate.is_empty() {
         case::load(&args.corpus)?
@@ -601,7 +701,10 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
     if reports.is_empty() {
         return Err("no case ran".into());
     }
-    let build = targets.iter().find(|t| t.is_reference()).and_then(|t| t.build());
+    let build = targets
+        .iter()
+        .find(|t| t.is_reference())
+        .and_then(|t| t.build());
     if has_reference && build.is_none() {
         return Err("the reference target did not report its server build".into());
     }
@@ -618,7 +721,10 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
     }
     let pid = profile.id();
 
-    let mut record = ledger::RunRecord { profile: pid.clone(), ..Default::default() };
+    let mut record = ledger::RunRecord {
+        profile: pid.clone(),
+        ..Default::default()
+    };
     let mut notes = BTreeMap::new();
     let (mut failed_cases, mut skipped_runs) = (0, 0);
     let mut conversions: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -646,7 +752,13 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
                 .insert(f.signature.clone());
             notes.insert(
                 (r.id.clone(), f.target.clone(), f.stage, f.signature.clone()),
-                f.detail.lines().next().unwrap_or("").chars().take(140).collect::<String>(),
+                f.detail
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(140)
+                    .collect::<String>(),
             );
         }
         for (name, n) in &r.conversions {
@@ -705,20 +817,29 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
     }
     let gaps = target::grant_gaps();
     if !gaps.is_empty() {
-        println!("grants the TrixDB wire account could not be given (the reference has them): {}", gaps.join("; "));
+        println!(
+            "grants the TrixDB wire account could not be given (the reference has them): {}",
+            gaps.join("; ")
+        );
     }
 
     let mut unmet: Vec<String> = Vec::new();
     if args.require_reference {
         let missing = reports.iter().filter(|r| !r.reference_ran).count();
         if !has_reference || missing > 0 {
-            unmet.push(format!("--require-reference: {missing} of {} case(s) were not judged by a reference", reports.len()));
+            unmet.push(format!(
+                "--require-reference: {missing} of {} case(s) were not judged by a reference",
+                reports.len()
+            ));
         }
     }
     for t in &args.require_targets {
         let n = executed_by.get(t).copied().unwrap_or(0);
         if n != reports.len() {
-            unmet.push(format!("--require-targets: {t} executed {n} of {} case(s)", reports.len()));
+            unmet.push(format!(
+                "--require-targets: {t} executed {n} of {} case(s)",
+                reports.len()
+            ));
         }
     }
     for line in &unmet {
@@ -759,7 +880,10 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
     for message in &judged.problems {
         println!("LEDGER {message}");
     }
-    println!("ledger: {} known failures reproduced, {} entries not exercised by this run", judged.known, judged.unexercised);
+    println!(
+        "ledger: {} known failures reproduced, {} entries not exercised by this run",
+        judged.known, judged.unexercised
+    );
     if !judged.rejected.is_empty() {
         return Err(format!("ledger {} cannot judge this run", path.display()));
     }
@@ -782,16 +906,34 @@ async fn shrink_failures(
             break;
         }
         let Some(failure) = report.failures.iter().find(|f| {
-            !compare::is_infrastructure(&f.signature) && targets.iter().any(|t| t.name() == f.target && !t.is_reference())
+            !compare::is_infrastructure(&f.signature)
+                && targets
+                    .iter()
+                    .any(|t| t.name() == f.target && !t.is_reference())
         }) else {
             continue;
         };
-        let Some((gname, cname)) = report.id.split_once("::") else { continue };
-        let Some(group) = groups.iter().find(|g| g.name == gname) else { continue };
-        let Some(case) = group.cases.iter().find(|c| c.name == cname) else { continue };
-        let want = shrink::Failing::from_signature(&failure.target, failure.stage, &failure.signature);
+        let Some((gname, cname)) = report.id.split_once("::") else {
+            continue;
+        };
+        let Some(group) = groups.iter().find(|g| g.name == gname) else {
+            continue;
+        };
+        let Some(case) = group.cases.iter().find(|c| c.name == cname) else {
+            continue;
+        };
+        let want =
+            shrink::Failing::from_signature(&failure.target, failure.stage, &failure.signature);
         match shrink::minimize(targets, group, case, profile, &want, args.shrink).await {
-            Ok(shrunk) => print!("{}", shrink::render(r#gen::reproduce(&group.name).as_deref(), (group, case), &want, &shrunk)),
+            Ok(shrunk) => print!(
+                "{}",
+                shrink::render(
+                    r#gen::reproduce(&group.name).as_deref(),
+                    (group, case),
+                    &want,
+                    &shrunk
+                )
+            ),
             Err(e) => println!("shrink: {e}"),
         }
         shown += 1;
@@ -822,8 +964,18 @@ mod config_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const ARMED: Ambient = Ambient { oracle: false, oracle_disposable: false, mysql_disposable: true, legacy_mysql_endpoint: false };
-    const ORACLE_ARMED: Ambient = Ambient { oracle: false, oracle_disposable: true, mysql_disposable: false, legacy_mysql_endpoint: false };
+    const ARMED: Ambient = Ambient {
+        oracle: false,
+        oracle_disposable: false,
+        mysql_disposable: true,
+        legacy_mysql_endpoint: false,
+    };
+    const ORACLE_ARMED: Ambient = Ambient {
+        oracle: false,
+        oracle_disposable: true,
+        mysql_disposable: false,
+        legacy_mysql_endpoint: false,
+    };
 
     fn parse(argv: &[&str], ambient: Ambient) -> Result<Args, String> {
         parse_args(argv.iter().map(|s| s.to_string()), ambient)
@@ -859,30 +1011,110 @@ mod config_tests {
 
     #[tokio::test]
     async fn rejected_configurations_never_reach_a_backend() {
-        let legacy = Ambient { legacy_mysql_endpoint: true, ..ARMED };
-        let unarmed = Ambient { mysql_disposable: false, ..ARMED };
+        let legacy = Ambient {
+            legacy_mysql_endpoint: true,
+            ..ARMED
+        };
+        let unarmed = Ambient {
+            mysql_disposable: false,
+            ..ARMED
+        };
         let bad: Vec<(&[&str], Ambient)> = vec![
-            (&["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"], unarmed),
-            (&["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"], legacy),
-            (&["--dialect", "mysql", "--managed-mysql", "mariadb:latest"], ARMED),
-            (&["--dialect", "mysql", "--managed-mysql", "mariadb:11.8", "--managed-mysql", "mariadb:12.3"], ARMED),
+            (
+                &["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"],
+                unarmed,
+            ),
+            (
+                &["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"],
+                legacy,
+            ),
+            (
+                &["--dialect", "mysql", "--managed-mysql", "mariadb:latest"],
+                ARMED,
+            ),
+            (
+                &[
+                    "--dialect",
+                    "mysql",
+                    "--managed-mysql",
+                    "mariadb:11.8",
+                    "--managed-mysql",
+                    "mariadb:12.3",
+                ],
+                ARMED,
+            ),
             (&["--managed-mysql", "mariadb:11.8"], ARMED),
-            (&["--managed-mysql", "mariadb:11.8", "--dialect", "oracle"], ARMED),
+            (
+                &["--managed-mysql", "mariadb:11.8", "--dialect", "oracle"],
+                ARMED,
+            ),
             (&["--dialect", "mysql", "--targets", "mysql,mariadb"], ARMED),
-            (&["--dialect", "mysql", "--targets", "mysql,mariadb"], legacy),
-            (&["--targets", "mysql,mysql-reference", "--dialect", "mysql"], ARMED),
-            (&["--dialect", "mysql", "--targets", "mariadb,mysql-reference", "--managed-mysql", "mariadb:11.8"], ARMED),
-            (&["--dialect", "mysql", "--targets", "mysql-reference", "--managed-mysql", "mariadb:11.8"], ARMED),
+            (
+                &["--dialect", "mysql", "--targets", "mysql,mariadb"],
+                legacy,
+            ),
+            (
+                &["--targets", "mysql,mysql-reference", "--dialect", "mysql"],
+                ARMED,
+            ),
+            (
+                &[
+                    "--dialect",
+                    "mysql",
+                    "--targets",
+                    "mariadb,mysql-reference",
+                    "--managed-mysql",
+                    "mariadb:11.8",
+                ],
+                ARMED,
+            ),
+            (
+                &[
+                    "--dialect",
+                    "mysql",
+                    "--targets",
+                    "mysql-reference",
+                    "--managed-mysql",
+                    "mariadb:11.8",
+                ],
+                ARMED,
+            ),
             (&["--dialect", "mysql", "--targets", "mysql,mysql"], ARMED),
             (&["--dialect", "mysql", "--targets", "mysql,tns"], ARMED),
             (&["--targets", "memory,mysql-wire"], ARMED),
             (&["--targets", "mariadb"], ARMED),
             (&["--dialect", "mysql", "--dialect", "mysql"], ARMED),
             // An Oracle image on the MySQL flag and the reverse.
-            (&["--dialect", "mysql", "--managed-mysql", "gvenzl/oracle-free:23"], ARMED),
-            (&["--dialect", "mysql", "--managed-oracle", "gvenzl/oracle-free:23"], ARMED),
+            (
+                &[
+                    "--dialect",
+                    "mysql",
+                    "--managed-mysql",
+                    "gvenzl/oracle-free:23",
+                ],
+                ARMED,
+            ),
+            (
+                &[
+                    "--dialect",
+                    "mysql",
+                    "--managed-oracle",
+                    "gvenzl/oracle-free:23",
+                ],
+                ARMED,
+            ),
             // Two owned references in one run.
-            (&["--dialect", "mysql", "--managed-mysql", "mysql:8.4", "--managed-oracle", "gvenzl/oracle-free:23"], ARMED),
+            (
+                &[
+                    "--dialect",
+                    "mysql",
+                    "--managed-mysql",
+                    "mysql:8.4",
+                    "--managed-oracle",
+                    "gvenzl/oracle-free:23",
+                ],
+                ARMED,
+            ),
             // An unknown variant, and an unavailable one named outright.
             (&["--variants", "memory-nonsense"], ARMED),
             (&["--variants", "tns-jdbc"], ARMED),
@@ -900,41 +1132,119 @@ mod config_tests {
     #[tokio::test]
     async fn oracle_owned_references_need_intent_a_jar_and_no_existing_server() {
         let (_dir, jar) = jar();
-        let ok = ["--managed-oracle", "gvenzl/oracle-free:23", "--ojdbc-jar", jar.as_str()];
-        assert!(parse(&ok, Ambient::default()).unwrap_err().contains("TRIXDB_ORACLE_DISPOSABLE=1"));
-        assert!(parse(&["--managed-oracle", "gvenzl/oracle-free:23"], ORACLE_ARMED).unwrap_err().contains("--ojdbc-jar"));
-        let existing = Ambient { oracle: true, ..ORACLE_ARMED };
-        assert!(parse(&ok, existing).unwrap_err().contains("one real reference"));
-        assert!(parse(&["--managed-oracle", "gvenzl/oracle-free:23", "--ojdbc-jar", "relative.jar"], ORACLE_ARMED).unwrap_err().contains("absolute"));
+        let ok = [
+            "--managed-oracle",
+            "gvenzl/oracle-free:23",
+            "--ojdbc-jar",
+            jar.as_str(),
+        ];
+        assert!(
+            parse(&ok, Ambient::default())
+                .unwrap_err()
+                .contains("TRIXDB_ORACLE_DISPOSABLE=1")
+        );
+        assert!(
+            parse(&["--managed-oracle", "gvenzl/oracle-free:23"], ORACLE_ARMED)
+                .unwrap_err()
+                .contains("--ojdbc-jar")
+        );
+        let existing = Ambient {
+            oracle: true,
+            ..ORACLE_ARMED
+        };
+        assert!(
+            parse(&ok, existing)
+                .unwrap_err()
+                .contains("one real reference")
+        );
+        assert!(
+            parse(
+                &[
+                    "--managed-oracle",
+                    "gvenzl/oracle-free:23",
+                    "--ojdbc-jar",
+                    "relative.jar"
+                ],
+                ORACLE_ARMED
+            )
+            .unwrap_err()
+            .contains("absolute")
+        );
         // The environment alone never selects an external reference without the jar and intent.
-        let external = Ambient { oracle: true, ..Ambient::default() };
-        assert!(parse(&["--targets", "oracle"], external).unwrap_err().contains("DISPOSABLE"));
+        let external = Ambient {
+            oracle: true,
+            ..Ambient::default()
+        };
+        assert!(
+            parse(&["--targets", "oracle"], external)
+                .unwrap_err()
+                .contains("DISPOSABLE")
+        );
         let a = parse(&ok, ORACLE_ARMED).unwrap();
         assert_eq!(a.targets.last().unwrap(), "oracle");
-        assert!(a.targets.contains(&"tns-jdbc".to_string()), "the jar enables the JDBC target by default");
+        assert!(
+            a.targets.contains(&"tns-jdbc".to_string()),
+            "the jar enables the JDBC target by default"
+        );
         // Both Oracle product lines are accepted.
-        for image in ["gvenzl/oracle-xe:11", "gvenzl/oracle-free:23", "gvenzl/oracle-free:23-slim"] {
-            assert!(parse(&["--managed-oracle", image, "--ojdbc-jar", jar.as_str()], ORACLE_ARMED).is_ok(), "{image}");
+        for image in [
+            "gvenzl/oracle-xe:11",
+            "gvenzl/oracle-free:23",
+            "gvenzl/oracle-free:23-slim",
+        ] {
+            assert!(
+                parse(
+                    &["--managed-oracle", image, "--ojdbc-jar", jar.as_str()],
+                    ORACLE_ARMED
+                )
+                .is_ok(),
+                "{image}"
+            );
         }
     }
 
     #[test]
     fn actionable_messages() {
-        let legacy = Ambient { legacy_mysql_endpoint: true, ..ARMED };
-        let e = parse(&["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"], legacy).err().unwrap();
-        assert!(e.contains("Unset them") && e.contains("--managed-mysql"), "{e}");
-        let e = parse(&["--dialect", "mysql", "--targets", "mariadb"], legacy).err().unwrap();
+        let legacy = Ambient {
+            legacy_mysql_endpoint: true,
+            ..ARMED
+        };
+        let e = parse(
+            &["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"],
+            legacy,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            e.contains("Unset them") && e.contains("--managed-mysql"),
+            "{e}"
+        );
+        let e = parse(&["--dialect", "mysql", "--targets", "mariadb"], legacy)
+            .err()
+            .unwrap();
         assert!(e.contains("--managed-mysql IMAGE"), "{e}");
-        let e = parse(&["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"], Ambient::default()).err().unwrap();
+        let e = parse(
+            &["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"],
+            Ambient::default(),
+        )
+        .err()
+        .unwrap();
         assert!(e.contains("TRIXDB_MYSQL_DISPOSABLE=1"), "{e}");
     }
 
     #[tokio::test]
     async fn offline_mysql_targets_use_no_launcher() {
         // An ambient endpoint no longer selects anything.
-        let legacy = Ambient { legacy_mysql_endpoint: true, ..ARMED };
+        let legacy = Ambient {
+            legacy_mysql_endpoint: true,
+            ..ARMED
+        };
         for ambient in [Ambient::default(), ARMED, legacy] {
-            let (built, backends) = start(&["--dialect", "mysql", "--targets", "mysql,mysql-wire"], ambient).await;
+            let (built, backends) = start(
+                &["--dialect", "mysql", "--targets", "mysql,mysql-wire"],
+                ambient,
+            )
+            .await;
             let (targets, lease) = built.unwrap();
             assert_eq!(backends, 0);
             assert!(lease.is_none() && targets.iter().all(|t| !t.is_reference()));
@@ -946,9 +1256,16 @@ mod config_tests {
     #[test]
     fn oracle_defaults_are_preserved() {
         let a = parse(&[], Ambient::default()).unwrap();
-        assert_eq!(a.targets, ["memory", "memory-prepared", "memory-unopt", "redb", "tns"]);
+        assert_eq!(
+            a.targets,
+            ["memory", "memory-prepared", "memory-unopt", "redb", "tns"]
+        );
         let (_dir, jar) = jar();
-        let external = Ambient { oracle: true, oracle_disposable: true, ..Ambient::default() };
+        let external = Ambient {
+            oracle: true,
+            oracle_disposable: true,
+            ..Ambient::default()
+        };
         let a = parse(&["--ojdbc-jar", &jar], external).unwrap();
         assert_eq!(&a.targets[5..], ["tns-jdbc", "oracle"]);
         assert!(a.corpus.ends_with("corpus") && !a.mysql && a.managed.is_none());
@@ -956,36 +1273,106 @@ mod config_tests {
 
     #[test]
     fn argument_order_is_immaterial() {
-        let one = parse(&["--dialect", "mysql", "--targets", "mysql-wire,mysql", "--filter", "x"], ARMED).unwrap();
-        let two = parse(&["--filter", "x", "--targets", "mysql-wire,mysql", "--dialect", "mysql"], ARMED).unwrap();
+        let one = parse(
+            &[
+                "--dialect",
+                "mysql",
+                "--targets",
+                "mysql-wire,mysql",
+                "--filter",
+                "x",
+            ],
+            ARMED,
+        )
+        .unwrap();
+        let two = parse(
+            &[
+                "--filter",
+                "x",
+                "--targets",
+                "mysql-wire,mysql",
+                "--dialect",
+                "mysql",
+            ],
+            ARMED,
+        )
+        .unwrap();
         assert_eq!((one.targets, one.corpus), (two.targets, two.corpus));
-        let one = parse(&["--dialect", "mysql", "--managed-mysql", "mysql:8.4"], ARMED).unwrap();
-        let two = parse(&["--managed-mysql", "mysql:8.4", "--dialect", "mysql"], ARMED).unwrap();
+        let one = parse(
+            &["--dialect", "mysql", "--managed-mysql", "mysql:8.4"],
+            ARMED,
+        )
+        .unwrap();
+        let two = parse(
+            &["--managed-mysql", "mysql:8.4", "--dialect", "mysql"],
+            ARMED,
+        )
+        .unwrap();
         assert_eq!(one.targets, ["mysql", "mysql-wire", "mysql-reference"]);
         assert_eq!(one.targets, two.targets);
         // The alias may be spelled out, once, if it matches the image.
-        let three = parse(&["--targets", "mysql-reference,mysql", "--dialect", "mysql", "--managed-mysql", "mysql:8.4"], ARMED).unwrap();
+        let three = parse(
+            &[
+                "--targets",
+                "mysql-reference,mysql",
+                "--dialect",
+                "mysql",
+                "--managed-mysql",
+                "mysql:8.4",
+            ],
+            ARMED,
+        )
+        .unwrap();
         assert_eq!(three.targets, ["mysql-reference", "mysql"]);
     }
 
     #[tokio::test]
     async fn variants_are_selectable_by_name_and_group_in_both_dialects() {
-        let a = parse(&["--variants", "memory-nocache,tns-fetch2"], Ambient::default()).unwrap();
-        assert!(a.targets.contains(&"memory-nocache".to_string()) && a.targets.contains(&"tns-fetch2".to_string()));
-        let a = parse(&["--variants", "plan", "--targets", "memory"], Ambient::default()).unwrap();
-        for want in ["memory-generic", "memory-fullscan", "memory-fulldecode", "memory-poison", "memory-index", "memory-nocache"] {
+        let a = parse(
+            &["--variants", "memory-nocache,tns-fetch2"],
+            Ambient::default(),
+        )
+        .unwrap();
+        assert!(
+            a.targets.contains(&"memory-nocache".to_string())
+                && a.targets.contains(&"tns-fetch2".to_string())
+        );
+        let a = parse(
+            &["--variants", "plan", "--targets", "memory"],
+            Ambient::default(),
+        )
+        .unwrap();
+        for want in [
+            "memory-generic",
+            "memory-fullscan",
+            "memory-fulldecode",
+            "memory-poison",
+            "memory-index",
+            "memory-nocache",
+        ] {
             assert!(a.targets.iter().any(|t| t == want), "{want}");
         }
         // Group `all` without the jar reports what it cannot run.
         let a = parse(&["--variants", "all"], Ambient::default()).unwrap();
-        assert!(a.unavailable.iter().any(|u| u.name == "tns-jdbc") && !a.targets.iter().any(|t| t.contains("jdbc")));
+        assert!(
+            a.unavailable.iter().any(|u| u.name == "tns-jdbc")
+                && !a.targets.iter().any(|t| t.contains("jdbc"))
+        );
         let a = parse(&["--dialect", "mysql", "--variants", "all"], ARMED).unwrap();
         assert!(a.unavailable.iter().any(|u| u.name == "mysql-wire-fetch2"));
         // Every selectable offline variant of both dialects builds a target of its own name.
-        for (argv, ambient) in [(vec!["--variants", "all"], Ambient::default()), (vec!["--dialect", "mysql", "--variants", "all"], ARMED)] {
+        for (argv, ambient) in [
+            (vec!["--variants", "all"], Ambient::default()),
+            (vec!["--dialect", "mysql", "--variants", "all"], ARMED),
+        ] {
             let wanted = parse(&argv, ambient).unwrap().targets;
             let (built, backends) = start(&argv, ambient).await;
-            let built: Vec<String> = built.unwrap().0.iter().map(|t| t.name().to_string()).collect();
+            let built: Vec<String> = built
+                .unwrap()
+                .0
+                .iter()
+                .map(|t| t.name().to_string())
+                .collect();
             assert_eq!(backends, 0);
             for n in &wanted {
                 assert!(built.contains(n), "{n} was not built");
@@ -997,11 +1384,18 @@ mod config_tests {
     #[tokio::test]
     async fn managed_run_names_three_targets_and_cleans_up() {
         let fake = Fake::new(ID_A, 40001);
-        let args = parse(&["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"], ARMED).unwrap();
+        let args = parse(
+            &["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"],
+            ARMED,
+        )
+        .unwrap();
         let handle = fake.clone();
         // The fake serves nothing on its port: the settings probe cannot
         // connect, and the owned container is removed again.
-        let err = targets(&args, &move || Box::new(handle.clone())).await.err().unwrap();
+        let err = targets(&args, &move || Box::new(handle.clone()))
+            .await
+            .err()
+            .unwrap();
         assert!(err.contains("removed"), "{err}");
         assert_eq!(fake.with(|s| s.removed.clone()), [ID_A]);
     }
@@ -1010,16 +1404,35 @@ mod config_tests {
     async fn failed_launch_removes_only_the_created_container() {
         let fake = Fake::new(ID_A, 40001);
         fake.with(|s| s.fail = vec!["start"]);
-        let args = parse(&["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"], ARMED).unwrap();
+        let args = parse(
+            &["--dialect", "mysql", "--managed-mysql", "mariadb:11.8"],
+            ARMED,
+        )
+        .unwrap();
         let handle = fake.clone();
-        let err = targets(&args, &move || Box::new(handle.clone())).await.err().unwrap();
+        let err = targets(&args, &move || Box::new(handle.clone()))
+            .await
+            .err()
+            .unwrap();
         assert!(err.contains("start") && err.contains("removed"), "{err}");
         assert_eq!(fake.with(|s| s.removed.clone()), [ID_A]);
     }
 
     #[test]
     fn requirements_and_coverage_flags_parse() {
-        let a = parse(&["--require-reference", "--managed-mysql", "mysql:8.4", "--dialect", "mysql", "--require-targets", "mysql"], ARMED).unwrap();
+        let a = parse(
+            &[
+                "--require-reference",
+                "--managed-mysql",
+                "mysql:8.4",
+                "--dialect",
+                "mysql",
+                "--require-targets",
+                "mysql",
+            ],
+            ARMED,
+        )
+        .unwrap();
         assert!(a.require_reference && a.require_targets == ["mysql"]);
         let a = parse(&["--coverage", "/x/CASES.md"], Ambient::default()).unwrap();
         assert_eq!(a.coverage.unwrap().to_str(), Some("/x/CASES.md"));

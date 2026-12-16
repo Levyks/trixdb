@@ -17,22 +17,13 @@ fn fixture() -> trixdb_engine::Session {
         )
         .unwrap();
     session
-        .execute(
-            "INSERT INTO items VALUES(1, 'SCOTT', 'alpha')",
-            &[],
-        )
+        .execute("INSERT INTO items VALUES(1, 'SCOTT', 'alpha')", &[])
         .unwrap();
     session
-        .execute(
-            "INSERT INTO items VALUES(2, 'SCOTT', 'beta')",
-            &[],
-        )
+        .execute("INSERT INTO items VALUES(2, 'SCOTT', 'beta')", &[])
         .unwrap();
     session
-        .execute(
-            "INSERT INTO items VALUES(3, 'SYS', 'gamma')",
-            &[],
-        )
+        .execute("INSERT INTO items VALUES(3, 'SYS', 'gamma')", &[])
         .unwrap();
     session.commit().unwrap();
     session
@@ -67,7 +58,11 @@ fn driver_idiom_open_for_returns_cursor_rows() {
                  open xyzzy for SELECT id, name FROM items WHERE owner = in_owner ORDER BY id;\n\
                  :2 := xyzzy;\n\
                  end;";
-    let mut out = run_block(&mut session, block, &[Value::Varchar("SCOTT".into()), Value::Null]);
+    let mut out = run_block(
+        &mut session,
+        block,
+        &[Value::Varchar("SCOTT".into()), Value::Null],
+    );
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].label, "2");
     let bind = out.remove(0);
@@ -169,9 +164,7 @@ fn undeclared_variable_fails_honestly() {
     let block = "begin\n\
                  ghost := :1;\n\
                  end;";
-    let err = session
-        .execute(block, &[Value::Null])
-        .unwrap_err();
+    let err = session.execute(block, &[Value::Null]).unwrap_err();
     assert!(
         matches!(err, trixdb_core::DbError::PlsqlCompile(_))
             && err.to_string().contains("must be declared"),
@@ -219,7 +212,11 @@ fn substitution_never_touches_string_literals() {
                  open xyzzy for select id from items where name = 'in_owner' or owner = in_owner;\n\
                  :2 := xyzzy;\n\
                  end;";
-    let mut out = run_block(&mut session, block, &[Value::Varchar("SYS".into()), Value::Null]);
+    let mut out = run_block(
+        &mut session,
+        block,
+        &[Value::Varchar("SYS".into()), Value::Null],
+    );
     let VarValue::Cursor(mut cursor) = out.remove(0).value else {
         panic!("cursor expected");
     };

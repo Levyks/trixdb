@@ -2,7 +2,7 @@
 //! alias backed by the row key, never a physical secondary.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn scalar(session: &mut trixdb_engine::Session, sql: &str) -> Value {
     let result = session.execute(sql, &[]).unwrap();
@@ -29,8 +29,7 @@ fn primary_key_constraint_is_enforced_without_physical_secondary() {
         .execute("INSERT INTO pka VALUES (1, 'a')", &[])
         .unwrap();
     session.commit().unwrap();
-    let dup = session
-        .execute("INSERT INTO pka VALUES (1, 'b')", &[]);
+    let dup = session.execute("INSERT INTO pka VALUES (1, 'b')", &[]);
     assert!(
         dup.is_err(),
         "duplicate PK must violate without physical entries"
@@ -99,9 +98,7 @@ fn drop_index_on_primary_alias_is_rejected() {
         "expected constraint-protection error, got: {error}"
     );
     // And the constraint still holds afterwards.
-    session
-        .execute("INSERT INTO pkc VALUES (1)", &[])
-        .unwrap();
+    session.execute("INSERT INTO pkc VALUES (1)", &[]).unwrap();
     let dup = session.execute("INSERT INTO pkc VALUES (1)", &[]);
     assert!(dup.is_err(), "PK enforcement must survive the failed drop");
 }
@@ -110,9 +107,7 @@ fn drop_index_on_primary_alias_is_rejected() {
 fn hidden_rowid_tables_have_no_primary_alias() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    session
-        .execute("CREATE TABLE pkd(v INTEGER)", &[])
-        .unwrap();
+    session.execute("CREATE TABLE pkd(v INTEGER)", &[]).unwrap();
     session.commit().unwrap();
     let count = scalar(
         &mut session,

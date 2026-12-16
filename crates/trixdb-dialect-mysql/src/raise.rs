@@ -14,17 +14,32 @@ fn my(code: u16, message: impl Into<String>) -> DbError {
 
 /// ER_UNKNOWN_SYSTEM_VARIABLE.
 pub fn unknown_system_variable(name: &str) -> DbError {
-    my(1193, format!("Unknown system variable '{}'", name.to_ascii_lowercase()))
+    my(
+        1193,
+        format!("Unknown system variable '{}'", name.to_ascii_lowercase()),
+    )
 }
 
 /// ER_DB_CREATE_EXISTS.
 pub fn database_exists(schema: &str) -> DbError {
-    my(1007, format!("Can't create database '{}'; database exists", schema.to_lowercase()))
+    my(
+        1007,
+        format!(
+            "Can't create database '{}'; database exists",
+            schema.to_lowercase()
+        ),
+    )
 }
 
 /// ER_DB_DROP_EXISTS.
 pub fn database_missing(schema: &str) -> DbError {
-    my(1008, format!("Can't drop database '{}'; database doesn't exist", schema.to_lowercase()))
+    my(
+        1008,
+        format!(
+            "Can't drop database '{}'; database doesn't exist",
+            schema.to_lowercase()
+        ),
+    )
 }
 
 /// ER_DB_DROP_RMDIR; nothing has been changed.

@@ -255,7 +255,9 @@ pub enum DbError {
     /// A failed statement could not be proved atomic, so the transaction
     /// must be rolled back before the session continues. The statement did
     /// not run.
-    #[error("session is poisoned: statement atomicity could not be proved; roll back the transaction before continuing")]
+    #[error(
+        "session is poisoned: statement atomicity could not be proved; roll back the transaction before continuing"
+    )]
     SessionPoisoned,
     /// GRANT named a procedure, function or package that does not exist.
     #[error("program unit does not exist: {0}")]
@@ -435,13 +437,18 @@ pub enum Rule {
     HavingNotGrouped,
     AliasColumnCount,
     AmbiguousColumn(String),
-    JoinColumnQualifier { natural: bool },
+    JoinColumnQualifier {
+        natural: bool,
+    },
     FunctionArgumentCount(String),
     PercentileFraction(String),
     WindowNotAllowed,
     WindowFrame(String),
     WindowRequiresOrder(String),
-    CurrvalBeforeNextval { schema: String, name: String },
+    CurrvalBeforeNextval {
+        schema: String,
+        name: String,
+    },
     PivotAggregate,
     /// A column cannot both have a DEFAULT and be generated or an identity.
     DefaultWithGenerated,
@@ -456,7 +463,10 @@ pub enum Rule {
     TransactionControlInTrigger(String),
     /// Statistics cannot be gathered: insufficient privileges or the table
     /// does not exist.
-    StatisticsUnavailable { schema: String, name: String },
+    StatisticsUnavailable {
+        schema: String,
+        name: String,
+    },
     /// Stored code nested through SQL or unit calls beyond the limit.
     RecursionDepth(u32),
     /// A generated column or function-based index calls a nondeterministic
@@ -516,29 +526,49 @@ impl std::fmt::Display for Rule {
                 f.write_str("SYS_CONNECT_BY_PATH and CONNECT_BY_ROOT require CONNECT BY")
             }
             Self::SiblingsWithoutConnectBy => f.write_str("ORDER SIBLINGS BY requires CONNECT BY"),
-            Self::ViewColumnNeedsAlias => f.write_str("must name this expression with a column alias"),
-            Self::MandatoryColumnNeedsEmptyTable => f.write_str("table must be empty to add mandatory (NOT NULL) column"),
-            Self::ColumnInMultiColumnConstraint => f.write_str("column is referenced in a multi-column constraint"),
-            Self::ModifyTypeNeedsEmptyColumn => f.write_str("column to be modified must be empty to change datatype"),
-            Self::ConstraintNullValues => f.write_str("cannot enable constraint - null values found"),
-            Self::RenameAcrossSchemas => f.write_str("ALTER TABLE RENAME may not specify a different schema"),
+            Self::ViewColumnNeedsAlias => {
+                f.write_str("must name this expression with a column alias")
+            }
+            Self::MandatoryColumnNeedsEmptyTable => {
+                f.write_str("table must be empty to add mandatory (NOT NULL) column")
+            }
+            Self::ColumnInMultiColumnConstraint => {
+                f.write_str("column is referenced in a multi-column constraint")
+            }
+            Self::ModifyTypeNeedsEmptyColumn => {
+                f.write_str("column to be modified must be empty to change datatype")
+            }
+            Self::ConstraintNullValues => {
+                f.write_str("cannot enable constraint - null values found")
+            }
+            Self::RenameAcrossSchemas => {
+                f.write_str("ALTER TABLE RENAME may not specify a different schema")
+            }
             Self::DuplicateWithName => f.write_str("duplicate name in WITH clause"),
-            Self::RecursiveCycle => f.write_str("cycle detected while executing recursive WITH query"),
-            Self::RecursiveWithoutUnionAll => f.write_str("recursive WITH clause must use a UNION ALL operation"),
-            Self::RecursiveWithoutAnchor => f.write_str("recursive WITH clause needs an anchor and a recursive member"),
-            Self::RecursiveColumnCount => f.write_str("query block has incorrect number of result columns"),
+            Self::RecursiveCycle => {
+                f.write_str("cycle detected while executing recursive WITH query")
+            }
+            Self::RecursiveWithoutUnionAll => {
+                f.write_str("recursive WITH clause must use a UNION ALL operation")
+            }
+            Self::RecursiveWithoutAnchor => {
+                f.write_str("recursive WITH clause needs an anchor and a recursive member")
+            }
+            Self::RecursiveColumnCount => {
+                f.write_str("query block has incorrect number of result columns")
+            }
             Self::SysConnectByPathArguments => {
                 f.write_str("invalid number of arguments to SYS_CONNECT_BY_PATH")
             }
             Self::SysConnectByPathSeparator => {
                 f.write_str("the SYS_CONNECT_BY_PATH separator must be a literal")
             }
-            Self::SelectNotGrouped => f.write_str(
-                "SELECT expression must be grouped or wrapped in an aggregate function",
-            ),
-            Self::HavingNotGrouped => f.write_str(
-                "HAVING expression must be grouped or wrapped in an aggregate function",
-            ),
+            Self::SelectNotGrouped => {
+                f.write_str("SELECT expression must be grouped or wrapped in an aggregate function")
+            }
+            Self::HavingNotGrouped => {
+                f.write_str("HAVING expression must be grouped or wrapped in an aggregate function")
+            }
             Self::AliasColumnCount => {
                 f.write_str("number of column names does not match the query")
             }
@@ -562,9 +592,9 @@ impl std::fmt::Display for Rule {
             Self::DefaultWithGenerated => {
                 f.write_str("DEFAULT cannot be combined with GENERATED/IDENTITY column")
             }
-            Self::ZonedKey => f.write_str(
-                "a TIMESTAMP WITH TIME ZONE column cannot be unique or a primary key",
-            ),
+            Self::ZonedKey => {
+                f.write_str("a TIMESTAMP WITH TIME ZONE column cannot be unique or a primary key")
+            }
             Self::IndexEnforcesKey(n) => write!(
                 f,
                 "cannot drop index {n} used for enforcement of the primary key"
@@ -579,11 +609,12 @@ impl std::fmt::Display for Rule {
                 f,
                 "Unable to analyze TABLE \"{schema}\".\"{name}\", insufficient privileges or does not exist"
             ),
-            Self::PivotAggregate => {
-                f.write_str("expect aggregate function inside pivot operation")
-            }
+            Self::PivotAggregate => f.write_str("expect aggregate function inside pivot operation"),
             Self::RecursionDepth(limit) => {
-                write!(f, "maximum number of recursive SQL levels ({limit}) exceeded")
+                write!(
+                    f,
+                    "maximum number of recursive SQL levels ({limit}) exceeded"
+                )
             }
             Self::ImpureExpression => {
                 f.write_str("only pure functions can be specified in a virtual column expression")
@@ -692,8 +723,14 @@ pub enum SequenceFault {
     CounterOverflow,
     IncrementZero,
     MinExceedsMax,
-    MinAboveCurrent { min: i64, current: i64 },
-    MaxBelowCurrent { max: i64, current: i64 },
+    MinAboveCurrent {
+        min: i64,
+        current: i64,
+    },
+    MaxBelowCurrent {
+        max: i64,
+        current: i64,
+    },
     CacheTooSmall,
     StartNotAlterable,
     /// An option value does not fit the supported 64-bit range.
@@ -707,9 +744,9 @@ fn sequence_text(name: &str, fault: &SequenceFault) -> String {
         SequenceFault::CounterOverflow => format!("sequence {name} overflow"),
         SequenceFault::IncrementZero => "sequence INCREMENT cannot be zero".to_string(),
         SequenceFault::MinExceedsMax => "sequence MINVALUE cannot exceed MAXVALUE".to_string(),
-        SequenceFault::MinAboveCurrent { min, current } => format!(
-            "sequence {name} MINVALUE ({min}) cannot exceed current value ({current})"
-        ),
+        SequenceFault::MinAboveCurrent { min, current } => {
+            format!("sequence {name} MINVALUE ({min}) cannot exceed current value ({current})")
+        }
         SequenceFault::MaxBelowCurrent { max, current } => format!(
             "sequence {name} MAXVALUE ({max}) cannot be less than current value ({current})"
         ),

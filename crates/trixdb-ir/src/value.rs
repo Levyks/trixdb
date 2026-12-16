@@ -32,7 +32,10 @@ fn coerce_unsigned(value: Value, bits: u8, target: &DataType) -> Result<Value, D
         });
     }
     // Validate once against the stored domain without re-rounding.
-    domain.enforce("", number.to_i64().map_or(Value::Decimal(number), Value::Int64))
+    domain.enforce(
+        "",
+        number.to_i64().map_or(Value::Decimal(number), Value::Int64),
+    )
 }
 
 fn coerce_uuid(value: Value, target: &DataType) -> Result<Value, DbError> {
@@ -117,7 +120,9 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             let decimal = match effective_scale {
                 Some(scale) => decimal
                     .round_to_scale(i32::from(scale), RoundingStrategy::MidpointAwayFromZero)
-                    .ok_or_else(|| DbError::NumericOverflow { operation: "rounding".into() })?,
+                    .ok_or_else(|| DbError::NumericOverflow {
+                        operation: "rounding".into(),
+                    })?,
                 None => decimal,
             };
             validate_decimal_precision(decimal, *precision, effective_scale)?;
@@ -287,7 +292,9 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
 fn check_leading(leading: u64, precision: u8) -> Result<(), DbError> {
     if leading >= 10u64.pow(u32::from(precision)) {
         return Err(DbError::OutOfRange {
-            domain: RangeDomain::IntervalLeading { precision: Some(precision) },
+            domain: RangeDomain::IntervalLeading {
+                precision: Some(precision),
+            },
             column: None,
         });
     }
@@ -301,7 +308,10 @@ pub fn local_datetime(value: Value, target: &DataType) -> Result<i64, DbError> {
         Value::TimestampTz {
             utc_micros,
             offset_minutes,
-        } => Ok(trixdb_core::datetime::local_micros(utc_micros, offset_minutes)),
+        } => Ok(trixdb_core::datetime::local_micros(
+            utc_micros,
+            offset_minutes,
+        )),
         Value::Varchar(s) => parse_timestamp(&s),
         other => type_err(&other, target),
     }
@@ -520,7 +530,9 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
                 a.checked_rem(b)
             }
         }
-        .ok_or_else(|| DbError::NumericOverflow { operation: "arithmetic".into() })?;
+        .ok_or_else(|| DbError::NumericOverflow {
+            operation: "arithmetic".into(),
+        })?;
         return Ok(Value::Decimal(result));
     }
     match (left, right) {
@@ -528,7 +540,9 @@ pub fn numeric_binary(left: &Value, right: &Value, op: NumericOp) -> Result<Valu
             let exact = |r: Option<i64>, wide: fn(Decimal, Decimal) -> Option<Decimal>| {
                 r.map(Value::Int64)
                     .or_else(|| wide(Decimal::from(*a), Decimal::from(*b)).map(Value::Decimal))
-                    .ok_or_else(|| DbError::NumericOverflow { operation: "arithmetic".into() })
+                    .ok_or_else(|| DbError::NumericOverflow {
+                        operation: "arithmetic".into(),
+                    })
             };
             match op {
                 NumericOp::Add => exact(a.checked_add(*b), Decimal::checked_add),

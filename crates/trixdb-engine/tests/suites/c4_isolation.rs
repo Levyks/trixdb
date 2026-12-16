@@ -5,7 +5,7 @@
 //! requests.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, IsolationLevel, SessionConfig};
+use trixdb_engine::{Engine, IsolationLevel, SessionConfig, prepared::Outcome};
 
 fn count(session: &mut trixdb_engine::Session, sql: &str) -> i64 {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -48,10 +48,7 @@ fn repeatable_reads_within_one_transaction() {
     reader
         .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
         .unwrap();
-    assert_eq!(
-        count(&mut reader, "SELECT v FROM iso WHERE id = 1"),
-        10
-    );
+    assert_eq!(count(&mut reader, "SELECT v FROM iso WHERE id = 1"), 10);
 
     // A concurrent writer commits a change.
     let mut writer = engine.session(SessionConfig::oracle());
@@ -61,17 +58,11 @@ fn repeatable_reads_within_one_transaction() {
     writer.commit().unwrap();
 
     // The open transaction still reads its original snapshot.
-    assert_eq!(
-        count(&mut reader, "SELECT v FROM iso WHERE id = 1"),
-        10
-    );
+    assert_eq!(count(&mut reader, "SELECT v FROM iso WHERE id = 1"), 10);
     reader.commit().unwrap();
 
     // A fresh transaction sees the committed write.
-    assert_eq!(
-        count(&mut reader, "SELECT v FROM iso WHERE id = 1"),
-        99
-    );
+    assert_eq!(count(&mut reader, "SELECT v FROM iso WHERE id = 1"), 99);
 }
 
 #[test]
@@ -82,10 +73,7 @@ fn read_your_writes_within_transaction() {
         .execute("INSERT INTO iso VALUES (2, 20)", &[])
         .unwrap();
     assert_eq!(count(&mut session, "SELECT COUNT(*) FROM iso"), 2);
-    assert_eq!(
-        count(&mut session, "SELECT v FROM iso WHERE id = 2"),
-        20
-    );
+    assert_eq!(count(&mut session, "SELECT v FROM iso WHERE id = 2"), 20);
     session.rollback().unwrap();
     assert_eq!(count(&mut session, "SELECT COUNT(*) FROM iso"), 1);
 }
@@ -119,10 +107,7 @@ fn same_key_write_conflict_aborts_later_commit() {
 
     // The winner's write is the only one visible.
     let mut check = engine.session(SessionConfig::oracle());
-    assert_eq!(
-        count(&mut check, "SELECT v FROM iso WHERE id = 1"),
-        100
-    );
+    assert_eq!(count(&mut check, "SELECT v FROM iso WHERE id = 1"), 100);
 }
 
 #[test]

@@ -22,8 +22,7 @@ fn unique_build_budget_exceeded_fails_without_publishing() {
             .unwrap();
     }
     session.commit().unwrap();
-    let build = session
-        .execute("CREATE UNIQUE INDEX ub_v ON ub(v)", &[]);
+    let build = session.execute("CREATE UNIQUE INDEX ub_v ON ub(v)", &[]);
     let error = build.expect_err("exceeding the budget must fail the build");
     assert!(
         error.to_string().contains("workspace budget"),
@@ -64,8 +63,7 @@ fn unique_build_within_budget_succeeds_and_enforces() {
         .execute("CREATE UNIQUE INDEX ub2_v ON ub2(v)", &[])
         .expect("small build within the default budget succeeds");
     session.commit().unwrap();
-    let dup = session
-        .execute("INSERT INTO ub2 VALUES (99, 100)", &[]);
+    let dup = session.execute("INSERT INTO ub2 VALUES (99, 100)", &[]);
     assert!(dup.is_err(), "built index must enforce uniqueness");
 }
 

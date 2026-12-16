@@ -3,18 +3,15 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use trixdb_core::{Decimal, ColumnMeta, DbError, Domain, Row, Value};
+use trixdb_core::{ColumnMeta, DbError, Decimal, Domain, Row, Value};
 
+use crate::spill::{SpillFile, SpillReader, SpillScope, SpillWriter, encoded_record_size};
+use crate::volcano::{
+    Executor, FxHashMap, OperatorLimits, RowBuf, coerce_key_row, compare_keys_for_sort,
+    estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal, sort_domain,
+};
 use trixdb_core::numeric::NumericDomain;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
-use crate::spill::{
-    SpillFile, SpillReader, SpillScope, SpillWriter, encoded_record_size,
-};
-use crate::volcano::{
-    compare_keys_for_sort, sort_domain,
-    Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
-    key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,
-};
 
 pub struct DistinctExec {
     input: Option<Box<dyn Executor>>,
@@ -106,8 +103,10 @@ impl DistinctExec {
                 nulls_first: true,
             })
             .collect();
-        let domains: Vec<Option<Domain>> =
-            keys.iter().map(|key| sort_domain(&key.expr.data_type())).collect();
+        let domains: Vec<Option<Domain>> = keys
+            .iter()
+            .map(|key| sort_domain(&key.expr.data_type()))
+            .collect();
         let budget = self.limits.budget_bytes;
         let mut input = self.input.take().expect("distinct input not initialized");
         let mut rows: Vec<Row> = Vec::new();
@@ -265,7 +264,10 @@ impl Executor for DistinctExec {
             });
             if !duplicate {
                 let retained = estimate_row_bytes(out.as_row())
-                    + key.iter().map(|v| estimate_row_bytes(&Row::new(vec![v.clone()]))).sum::<u64>();
+                    + key
+                        .iter()
+                        .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
+                        .sum::<u64>();
                 self.limits.charge_workspace(retained, "distinct")?;
                 let idx = self.seen_keys.len();
                 self.seen_keys.push(key);
@@ -588,10 +590,12 @@ impl SortExec {
         let mut buf = RowBuf::with_capacity(self.schema.len());
         while input.next_into(&mut buf)? {
             self.examined += 1;
-            self.limits.account_row(self.examined, buf.as_row(), "sort")?;
+            self.limits
+                .account_row(self.examined, buf.as_row(), "sort")?;
             if input_sorted
                 && let Some(previous) = rows.last()
-                && compare_rows_for_sort(previous, buf.as_row(), &self.keys, &self.domains)? == std::cmp::Ordering::Greater
+                && compare_rows_for_sort(previous, buf.as_row(), &self.keys, &self.domains)?
+                    == std::cmp::Ordering::Greater
             {
                 input_sorted = false;
             }
@@ -718,11 +722,7 @@ impl Executor for SortExec {
             self.initialize()?;
         }
         while self.spilled.is_some() {
-            if self
-                .spilled_limit
-                .as_ref()
-                .is_some_and(|limit| limit.done)
-            {
+            if self.spilled_limit.as_ref().is_some_and(|limit| limit.done) {
                 self.spilled = None;
                 return Ok(false);
             }
@@ -742,11 +742,7 @@ impl Executor for SortExec {
                         *out.values_mut() = row.values;
                         return Ok(true);
                     }
-                    if self
-                        .spilled_limit
-                        .as_ref()
-                        .is_some_and(|limit| limit.done)
-                    {
+                    if self.spilled_limit.as_ref().is_some_and(|limit| limit.done) {
                         self.spilled = None;
                         return Ok(false);
                     }
@@ -806,10 +802,7 @@ impl SpillRunWriter {
         }
         let needs_new = match &self.current {
             None => true,
-            Some(writer) => writer
-                .bytes()
-                .saturating_add(record_size)
-                > self.max_file_bytes,
+            Some(writer) => writer.bytes().saturating_add(record_size) > self.max_file_bytes,
         };
         if needs_new {
             if let Some(writer) = self.current.take() {
@@ -910,7 +903,9 @@ impl SpillMerge {
         let Some(best) = best else {
             return Ok(None);
         };
-        let row = self.current[best].take().expect("selected reader has a row");
+        let row = self.current[best]
+            .take()
+            .expect("selected reader has a row");
         let next = self.readers[best].next_row()?;
         self.current[best] = next;
         Ok(Some(row))
@@ -1047,8 +1042,7 @@ impl SpillOutputLimit {
             }
             if self.ties
                 && let Some(last) = &self.last_emitted
-                && compare_rows_for_sort(last, row, keys, domains)?
-                    == std::cmp::Ordering::Equal
+                && compare_rows_for_sort(last, row, keys, domains)? == std::cmp::Ordering::Equal
             {
                 return Ok(true);
             }
@@ -1113,8 +1107,7 @@ pub(crate) fn compare_rows_for_sort(
     for (key, domain) in keys.iter().zip(domains) {
         let av = key.expr.eval_ref(a)?;
         let bv = key.expr.eval_ref(b)?;
-        let ordering =
-            compare_keys_for_sort(domain.as_ref(), &av, &bv, key.desc, key.nulls_first);
+        let ordering = compare_keys_for_sort(domain.as_ref(), &av, &bv, key.desc, key.nulls_first);
         if ordering != std::cmp::Ordering::Equal {
             return Ok(ordering);
         }
@@ -1122,15 +1115,14 @@ pub(crate) fn compare_rows_for_sort(
     Ok(std::cmp::Ordering::Equal)
 }
 
-
 #[cfg(test)]
 mod spill_sort_tests {
     use super::*;
-    use crate::operators::VecExec;
     use crate::SpillPolicy;
+    use crate::operators::VecExec;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use trixdb_core::cancel::Cancel;
     use trixdb_core::DataType;
+    use trixdb_core::cancel::Cancel;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -1159,9 +1151,8 @@ mod spill_sort_tests {
             desc: false,
             nulls_first: true,
         }];
-        let mut sort = SortExec::new(Box::new(VecExec::new(schema, rows)), keys).with_limits(
-            OperatorLimits::new(token, 128).with_spill(Some(Arc::clone(&scope))),
-        );
+        let mut sort = SortExec::new(Box::new(VecExec::new(schema, rows)), keys)
+            .with_limits(OperatorLimits::new(token, 128).with_spill(Some(Arc::clone(&scope))));
         let error = sort.next_row().expect_err("cancelled sort must fail");
         assert!(matches!(error, DbError::Cancelled), "got {error:?}");
         drop(sort);

@@ -4,19 +4,20 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tnswire::backend::{DescribeCaps, LoginContext};
+use tnswire::credentials::AuthProof;
 use tnswire::error::Error;
 use tnswire::profile::WireProfile;
 use tnswire::server::OracleVersion;
 use tnswire::wire::BindValue;
-use tnswire::credentials::AuthProof;
-use trixdb_server_tns::{TnsLoginProof, TokioRuntime, TrixdbBackend, TrixdbBackendFactory};
 use trixdb_engine::Engine;
 use trixdb_engine::{DevCredentials, ListenerAuth};
+use trixdb_server_tns::{TnsLoginProof, TokioRuntime, TrixdbBackend, TrixdbBackendFactory};
 
 /// A factory for a listener that accepts the development credential.
 fn dev_factory(engine: Engine) -> TrixdbBackendFactory<TokioRuntime> {
-    TrixdbBackendFactory::new(engine)
-        .auth(ListenerAuth::DevelopmentLoopback(DevCredentials::new("trixdb").unwrap()))
+    TrixdbBackendFactory::new(engine).auth(ListenerAuth::DevelopmentLoopback(
+        DevCredentials::new("trixdb").unwrap(),
+    ))
 }
 
 type TestBackend = TrixdbBackend<TokioRuntime>;
@@ -37,10 +38,7 @@ fn login() -> LoginContext {
 
 async fn open_typed_backend() -> Arc<TestBackend> {
     let engine = Engine::in_memory().unwrap();
-    dev_factory(engine)
-        .open_typed(login())
-        .await
-        .unwrap()
+    dev_factory(engine).open_typed(login()).await.unwrap()
 }
 
 fn typed_request<'a>(statement: &'a Statement, input: Input<'a>, auto_commit: bool) -> Request<'a> {
@@ -63,10 +61,7 @@ async fn run(backend: &Arc<TestBackend>, sql: &str) -> Reply {
         .unwrap()
 }
 
-async fn typed_backend_with_row(
-    initial_a: i64,
-    initial_b: i64,
-) -> Arc<TestBackend> {
+async fn typed_backend_with_row(initial_a: i64, initial_b: i64) -> Arc<TestBackend> {
     let backend = open_typed_backend().await;
     run(&backend, "CREATE TABLE bind_test (a NUMBER, b NUMBER)").await;
     run(
@@ -78,10 +73,7 @@ async fn typed_backend_with_row(
     backend
 }
 
-async fn fetch_single_number_typed(
-    backend: &Arc<TestBackend>,
-    sql: &str,
-) -> Option<Vec<u8>> {
+async fn fetch_single_number_typed(backend: &Arc<TestBackend>, sql: &str) -> Option<Vec<u8>> {
     let mut cursor = match run(backend, sql).await {
         Reply::Rows(cursor) => cursor,
         other => panic!("expected rows, got {other:?}"),
@@ -304,19 +296,13 @@ async fn cancel_during_long_fetch_terminates_engine_work_early() {
 
     // The break never crosses into the next cursor: a fresh query on the same
     // session runs correctly and completely.
-    let mut fresh = match run(
-        &backend,
-        "SELECT a.a FROM cancel_a a WHERE a.a = 42",
-    )
-    .await
-    {
+    let mut fresh = match run(&backend, "SELECT a.a FROM cancel_a a WHERE a.a = 42").await {
         Reply::Rows(cursor) => cursor,
         other => panic!("expected rows, got {other:?}"),
     };
     let rows = fresh.next_batch(10).await.unwrap();
     assert_eq!(rows.len(), 1, "post-cancel work unaffected");
 }
-
 
 /// E4 exact-arity normalization: drivers legitimately over-bind (trailing
 /// values beyond the statement's logical slots). The adapter truncates to
@@ -347,7 +333,11 @@ async fn wire_extras_are_truncated_at_the_adapter() {
     // Batch path normalizes identically per row.
     let backend = open_typed_backend().await;
     let typed: &dyn BackendSession = backend.as_ref();
-    run(&backend, "CREATE TABLE batch_extra (id NUMBER PRIMARY KEY, v NUMBER)").await;
+    run(
+        &backend,
+        "CREATE TABLE batch_extra (id NUMBER PRIMARY KEY, v NUMBER)",
+    )
+    .await;
     let stmt = Statement::new("INSERT INTO batch_extra (id, v) VALUES (:1, :2)");
     let rows = vec![
         vec![
@@ -385,8 +375,11 @@ async fn read_only_backend_permits_reads_and_blocks_mutations_with_ora_01031() {
             schema: "SCOTT".into(),
             ..trixdb_engine::SessionConfig::oracle()
         });
-        s.execute("CREATE TABLE ro_items (id NUMBER PRIMARY KEY, v NUMBER)", &[])
-            .unwrap();
+        s.execute(
+            "CREATE TABLE ro_items (id NUMBER PRIMARY KEY, v NUMBER)",
+            &[],
+        )
+        .unwrap();
         s.execute("INSERT INTO ro_items VALUES (1, 10)", &[])
             .unwrap();
         s.execute("CREATE VIEW ro_view AS SELECT id, v FROM ro_items", &[])
@@ -451,7 +444,10 @@ async fn read_only_backend_permits_reads_and_blocks_mutations_with_ora_01031() {
 
     // Batch execution is also rejected with ORA-01031.
     let batch_stmt = Statement::new("INSERT INTO ro_items VALUES (:1, :2)");
-    let batch_rows = vec![vec![BindValue::Number("2".into()), BindValue::Number("20".into())]];
+    let batch_rows = vec![vec![
+        BindValue::Number("2".into()),
+        BindValue::Number("20".into()),
+    ]];
     let err = typed
         .execute(typed_request(&batch_stmt, Input::Batch(&batch_rows), true))
         .await
@@ -467,7 +463,8 @@ async fn catalog_user_lacking_create_session_is_denied_ora_01045() {
     let engine = Engine::in_memory().unwrap();
     {
         let mut s = engine.session(trixdb_engine::SessionConfig::oracle());
-        s.execute("CREATE USER locked_u IDENTIFIED BY pw", &[]).unwrap();
+        s.execute("CREATE USER locked_u IDENTIFIED BY pw", &[])
+            .unwrap();
     }
     let lease = engine.authenticate("LOCKED_U", "pw").unwrap();
     let err = match TrixdbBackendFactory::new(engine)

@@ -68,7 +68,6 @@ pub type OrderedAggregate = crate::spec::OrderedAggregate<BoundExpr>;
 pub type HierarchyPath = crate::spec::HierarchyPath<BoundExpr>;
 pub type HierarchyExtras = crate::spec::HierarchyExtras<BoundExpr>;
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarFunc {
     MySql(MySqlFunc),
@@ -114,7 +113,9 @@ pub enum ScalarFunc {
     ToNumber,
     ToTimestamp,
     AddMonths,
-    LastDay { strip_time: bool },
+    LastDay {
+        strip_time: bool,
+    },
     Extract(ExtractField),
     DateAddDays,
     DateSubDays,

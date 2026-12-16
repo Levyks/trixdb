@@ -6,18 +6,15 @@ use trixdb_core::{DbError, PartitionId, PartitionMeta, UniqueKey, Value};
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
+use crate::keyutil::{
+    index_key_pk_suffix, partitioned_primary_key_guard_key, row_key_for_pk_suffix,
+    unique_index_guard_key,
+};
+use crate::partition_runtime::{anchored_bucket_bounds, partition_name};
 use trixdb_catalog::{
     Catalog, IndexDef, TableDef, allocate_counter_range, commit_metadata_mutation,
     delete_partition_metadata, persist_partition, scan_partitions, scan_partitions_visible,
     write_partition_bucket_guard,
-};
-use crate::keyutil::{
-    index_key_pk_suffix, partitioned_primary_key_guard_key,
-    row_key_for_pk_suffix, unique_index_guard_key,
-};
-use crate::partition_runtime::{
-    anchored_bucket_bounds,
-    partition_name,
 };
 
 use crate::encode::row_and_index_keys;
@@ -71,15 +68,10 @@ pub fn find_or_create_partition(
     // committed this interval partition in live_catalog even though the
     // transaction's pinned catalog cut predates it (fixes 92ms/row repeat
     // partition creation in partition_load_probe).
-    if let Some(part) = live_catalog
-        .pin()
-        .partitions(table.id)
-        .iter()
-        .find(|part| {
-            (part.low_bound <= *ts && *ts < part.high_bound)
-                || (part.low_bound == low && part.high_bound == high)
-        })
-    {
+    if let Some(part) = live_catalog.pin().partitions(table.id).iter().find(|part| {
+        (part.low_bound <= *ts && *ts < part.high_bound)
+            || (part.low_bound == low && part.high_bound == high)
+    }) {
         return Ok(part.clone());
     }
     create_interval_partition_committed(storage, live_catalog, table, spec, *ts, low, high)
@@ -293,22 +285,14 @@ fn write_row_and_indexes_scratch_impl(
         None
     };
     if let Some(guard_key) = &pk_guard {
-        validate_guard_claim(
-            txn,
-            catalog,
-            table,
-            guard_key,
-            || unique_violation(table, None, row),
-        )?;
+        validate_guard_claim(txn, catalog, table, guard_key, || {
+            unique_violation(table, None, row)
+        })?;
     }
     for (guard_key, index) in &unique_guards {
-        validate_guard_claim(
-            txn,
-            catalog,
-            table,
-            guard_key,
-            || unique_violation(table, Some(index), row),
-        )?;
+        validate_guard_claim(txn, catalog, table, guard_key, || {
+            unique_violation(table, Some(index), row)
+        })?;
     }
     enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
     key_codec::encode_row_into(row, &mut scratch.row_bytes)?;
@@ -369,22 +353,14 @@ fn write_row_and_indexes_impl(
         None
     };
     if let Some(guard_key) = &pk_guard {
-        validate_guard_claim(
-            txn,
-            catalog,
-            table,
-            guard_key,
-            || unique_violation(table, None, row),
-        )?;
+        validate_guard_claim(txn, catalog, table, guard_key, || {
+            unique_violation(table, None, row)
+        })?;
     }
     for (guard_key, index) in &unique_guards {
-        validate_guard_claim(
-            txn,
-            catalog,
-            table,
-            guard_key,
-            || unique_violation(table, Some(index), row),
-        )?;
+        validate_guard_claim(txn, catalog, table, guard_key, || {
+            unique_violation(table, Some(index), row)
+        })?;
     }
     enforce_unique_indexes_impl(txn, catalog, table, partition, row, None)?;
     let encoded_row = key_codec::encode_row(row)?;
@@ -408,7 +384,11 @@ pub fn constraint_guard_keys(table: &TableDef, row: &[Value]) -> Result<Vec<Vec<
     let mut keys: Vec<Vec<u8>> = partitioned_user_primary_key_guard(table, row)?
         .into_iter()
         .collect();
-    keys.extend(unique_index_guards(table, row)?.into_iter().map(|(key, _)| key));
+    keys.extend(
+        unique_index_guards(table, row)?
+            .into_iter()
+            .map(|(key, _)| key),
+    );
     Ok(keys)
 }
 
@@ -433,7 +413,8 @@ fn unique_index_guards<'a>(
             // in-domain; a mismatch here is a coercion bug and must surface
             // rather than write or omit a wrong guard.
             Some(
-                table.canonical_index(index, &values)
+                table
+                    .canonical_index(index, &values)
                     .map(|values| (unique_index_guard_key(table.id, index.id, &values), index)),
             )
         })
@@ -484,7 +465,10 @@ fn enforce_unique_indexes_impl(
     row: &[Value],
     ignore_row_key: Option<&[u8]>,
 ) -> Result<(), DbError> {
-    if !table.physical_indexes().any(|index| index.unique && index.state.enabled) {
+    if !table
+        .physical_indexes()
+        .any(|index| index.unique && index.state.enabled)
+    {
         return Ok(());
     }
     let mut partition_ids = BTreeSet::new();
@@ -497,7 +481,10 @@ fn enforce_unique_indexes_impl(
         partition_ids.extend(metadata_partitions.into_iter().map(|part| part.id));
     }
     let partitions: Vec<_> = partition_ids.into_iter().collect();
-    for index in table.physical_indexes().filter(|index| index.unique && index.state.enabled) {
+    for index in table
+        .physical_indexes()
+        .filter(|index| index.unique && index.state.enabled)
+    {
         let index_values = table.index_values(index, row);
         // The persisted NULL policy decides when a key participates in
         // uniqueness validation at all.
@@ -624,14 +611,21 @@ pub fn find_conflicting_row(
     }
     let guards = partitioned_user_primary_key_guard(table, row)?
         .into_iter()
-        .chain(unique_index_guards(table, row)?.into_iter().map(|(key, _)| key));
+        .chain(
+            unique_index_guards(table, row)?
+                .into_iter()
+                .map(|(key, _)| key),
+        );
     for guard_key in guards {
         let Some(bytes) = txn.get(0, &guard_key)? else {
             continue;
         };
         let (owner, _, pk_suffix) = crate::keyutil::decode_guard_owner(&bytes)?;
         if table.partition.is_some()
-            && !catalog.partitions(table.id).iter().any(|part| part.id == owner)
+            && !catalog
+                .partitions(table.id)
+                .iter()
+                .any(|part| part.id == owner)
         {
             continue;
         }

@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 
 use trixdb_core::{DataType, DbError, Row, Value};
-use trixdb_ir::expr::{ExprKind, self as coerce, BoundExpr, ExprRef, collect_expr_columns, compare_sql_values};
+use trixdb_ir::expr::{
+    self as coerce, BoundExpr, ExprKind, ExprRef, collect_expr_columns, compare_sql_values,
+};
 use trixdb_ir::value::{NumericOp, numeric_binary, value_to_display_string};
 use trixdb_ir::{BinaryOp, CompareOp, EvalCtx};
 
@@ -45,10 +47,7 @@ impl VolcanoExpr for BoundExpr {
         collect_expr_columns(self, out);
     }
 
-    fn compare_sql(
-        left: &Value,
-        right: &Value,
-    ) -> Result<Option<std::cmp::Ordering>, DbError> {
+    fn compare_sql(left: &Value, right: &Value) -> Result<Option<std::cmp::Ordering>, DbError> {
         compare_sql_values(left, right)
     }
 

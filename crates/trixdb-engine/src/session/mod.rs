@@ -4,19 +4,19 @@ mod account;
 mod admission;
 mod bind_types;
 mod block;
-mod mysql_stmt;
 pub mod execute;
+mod mysql_stmt;
 pub mod prepared;
 mod temp;
 pub mod txn;
 
-pub use admission::{AdmissionEvent, BatchPath};
 #[cfg(feature = "test-support")]
 pub use admission::AdmissionRecorder;
-pub(crate) use execute::statement_kind_name;
+pub use admission::{AdmissionEvent, BatchPath};
 use admission::{Authorized, Permit};
-use txn::CommitSettlement;
+pub(crate) use execute::statement_kind_name;
 pub(crate) use prepared::TextCache;
+use txn::CommitSettlement;
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -954,7 +954,6 @@ pub struct Session {
     pub(super) txn_read_only: bool,
 }
 
-
 pub(super) struct CancelSlotGuard(Option<trixdb_core::cancel::CancelHandle>);
 impl CancelSlotGuard {
     /// Transfer cancellation ownership out of the statement boundary: used
@@ -1094,7 +1093,6 @@ impl Session {
     pub fn reset_plan_stats(&mut self) {
         self.instrumentation.stats.reset();
     }
-
 
     pub(super) fn effective_isolation(&self) -> IsolationLevel {
         self.txn_isolation.unwrap_or(self.session_isolation)

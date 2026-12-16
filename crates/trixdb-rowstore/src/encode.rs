@@ -1,6 +1,5 @@
 //! Row value serialization, index key encoding, and projected decoding.
 
-
 use trixdb_catalog::{ColumnDef, TableDef};
 use trixdb_core::{DbError, Value};
 use trixdb_ir::controls::PlanInstrumentation;
@@ -55,7 +54,10 @@ pub fn decode_scanned_row_into(
             instr.stats.count(&instr.stats.full_row_decodes, 1);
         }
         key_codec::decode_row_into(bytes, out)?;
-        trixdb_core::stage::count(trixdb_core::stage::Counter::DecodedColumns, out.len() as u64);
+        trixdb_core::stage::count(
+            trixdb_core::stage::Counter::DecodedColumns,
+            out.len() as u64,
+        );
         Ok(())
     }
 }
@@ -256,7 +258,10 @@ pub fn decode_projected_into(
     col_indices: &[usize],
     out: &mut Vec<Value>,
 ) -> Result<(), DbError> {
-    trixdb_core::stage::count(trixdb_core::stage::Counter::DecodedColumns, col_indices.len() as u64);
+    trixdb_core::stage::count(
+        trixdb_core::stage::Counter::DecodedColumns,
+        col_indices.len() as u64,
+    );
     let col_count = key_codec::row_column_count(bytes)?;
     for &idx in col_indices {
         if idx >= col_count {
@@ -338,4 +343,3 @@ mod projected_decode_tests {
         assert_eq!(buf.capacity(), cap_after_first);
     }
 }
-

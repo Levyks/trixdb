@@ -549,7 +549,9 @@ pub mod domain_tags {
 
 pub fn encode_domain(domain: &Domain) -> Vec<u8> {
     use domain_tags::*;
-    use trixdb_core::domain::{CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy};
+    use trixdb_core::domain::{
+        CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy,
+    };
     let mut w = TlvWriter::default();
     match domain {
         Domain::Signed { bits } => {
@@ -1079,7 +1081,9 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
         Some(1) => Some(crate::catalog::ConstraintProvenance::PrimaryKey),
         Some(2) => Some(crate::catalog::ConstraintProvenance::Unique),
         Some(other) => {
-            return Err(corrupt(format!("unknown constraint-provenance tag {other}")))
+            return Err(corrupt(format!(
+                "unknown constraint-provenance tag {other}"
+            )));
         }
     };
     Ok(IndexDef {
@@ -1691,17 +1695,19 @@ pub fn decode_program_unit(
     kind: crate::catalog::ProgramUnitKind,
     name: &str,
 ) -> Result<crate::catalog::ProgramUnitDef, DbError> {
-    let unit = |source, creation, rights, owner_id, definition_version, references| crate::catalog::ProgramUnitDef {
-        schema: schema.to_string(),
-        name: name.to_string(),
-        kind,
-        source,
-        creation,
-        rights,
-        owner_id,
-        definition_version,
-        references,
-        compiled: Default::default(),
+    let unit = |source, creation, rights, owner_id, definition_version, references| {
+        crate::catalog::ProgramUnitDef {
+            schema: schema.to_string(),
+            name: name.to_string(),
+            kind,
+            source,
+            creation,
+            rights,
+            owner_id,
+            definition_version,
+            references,
+            compiled: Default::default(),
+        }
     };
     let Some(body) = data.strip_prefix(PROGRAM_UNIT_FORMAT_MAGIC) else {
         // Raw source predates stored contexts. Only the Oracle procedural

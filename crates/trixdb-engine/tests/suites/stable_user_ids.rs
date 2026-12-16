@@ -45,7 +45,10 @@ fn scenario(engine: &Engine) {
         .execute("CREATE TABLE aaa.z (id INTEGER)", &[])
         .unwrap();
     let after = user_id_of(&mut session, &session_user());
-    assert_eq!(before, after, "creating AAA.Z must not renumber the session user");
+    assert_eq!(
+        before, after,
+        "creating AAA.Z must not renumber the session user"
+    );
     // AAA itself is registered exactly once with its own distinct id.
     let aaa = user_id_of(&mut session, "AAA");
     assert_ne!(aaa, after, "distinct users must hold distinct ids");
@@ -77,8 +80,12 @@ fn user_ids_survive_reopen() {
         let engine = Engine::open(dir.path()).unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         rows_of(&mut session, "SELECT 1 FROM dual");
-        session.execute("CREATE TABLE aaa.z (id INTEGER)", &[]).unwrap();
-        session.execute("CREATE TABLE zzz.y (id INTEGER)", &[]).unwrap();
+        session
+            .execute("CREATE TABLE aaa.z (id INTEGER)", &[])
+            .unwrap();
+        session
+            .execute("CREATE TABLE zzz.y (id INTEGER)", &[])
+            .unwrap();
         for user in [session_user(), "AAA".into(), "ZZZ".into()] {
             ids_before.push((user.clone(), user_id_of(&mut session, &user)));
         }
@@ -105,11 +112,17 @@ fn user_ids_survive_rollback_of_object_creation() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     rows_of(&mut session, "SELECT 1 FROM dual");
-    session.execute("CREATE TABLE mmm.a (id INTEGER)", &[]).unwrap();
+    session
+        .execute("CREATE TABLE mmm.a (id INTEGER)", &[])
+        .unwrap();
     let mmm = user_id_of(&mut session, "MMM");
-    session.execute("CREATE TABLE bbb.b (id INTEGER)", &[]).unwrap();
+    session
+        .execute("CREATE TABLE bbb.b (id INTEGER)", &[])
+        .unwrap();
     assert_eq!(user_id_of(&mut session, "MMM"), mmm);
-    session.execute("CREATE TABLE zzz.c (id INTEGER)", &[]).unwrap();
+    session
+        .execute("CREATE TABLE zzz.c (id INTEGER)", &[])
+        .unwrap();
     assert_eq!(user_id_of(&mut session, "MMM"), mmm);
     let bbb = user_id_of(&mut session, "BBB");
     let zzz = user_id_of(&mut session, "ZZZ");

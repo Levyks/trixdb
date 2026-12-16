@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tnswire::backend::{DescribeCaps, LoginContext, OracleBackendFactory};
 use tnswire::error::Result;
 use tnswire::runtime::AsyncRuntime;
-use trixdb_core::cancel::{Cancel, CancelFlag, CancelSignal};
 use trixdb_core::DbError;
+use trixdb_core::cancel::{Cancel, CancelFlag, CancelSignal};
 use trixdb_engine::{BatchFailure, Engine, MutationResult, Prepared, Session, SessionConfig};
 
 use crate::workers::Workers;
@@ -278,7 +278,9 @@ impl StatementCache {
 }
 
 pub(crate) fn lock_cache<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Run array DML through the bounded prepared cache, re-preparing once when the
@@ -358,10 +360,8 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
         let mut config = SessionConfig::oracle();
         // Oracle's USER and default SCHEMA are the same namespace. Fold
         // unquoted names to uppercase.
-        let username = trixdb_engine::fold_unquoted(
-            login.username.trim(),
-            trixdb_core::Dialect::Oracle,
-        );
+        let username =
+            trixdb_engine::fold_unquoted(login.username.trim(), trixdb_core::Dialect::Oracle);
         config.schema = username.clone();
         config.user = username.clone();
         let caps = DescribeCaps::for_client(
@@ -387,14 +387,12 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
                         trixdb_engine::ListenerAuth::DevelopmentLoopback(_)
                     ) =>
             {
-                trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback {
-                    user: user.clone(),
-                }
+                trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback { user: user.clone() }
             }
             _ => {
-                return Err(crate::convert::db_error(
-                    trixdb_core::DbError::Identity(trixdb_core::IdentityFault::Unauthenticated),
-                ));
+                return Err(crate::convert::db_error(trixdb_core::DbError::Identity(
+                    trixdb_core::IdentityFault::Unauthenticated,
+                )));
             }
         };
         let mut session = self
@@ -452,7 +450,8 @@ impl<R: AsyncRuntime> Drop for TrixdbBackend<R> {
 }
 
 pub(crate) fn alter_session_setting(oracle_sql: &str) -> Option<String> {
-    let normalized = trixdb_core::sqltext::skip_leading_comments(oracle_sql.trim_end().trim_end_matches(';'));
+    let normalized =
+        trixdb_core::sqltext::skip_leading_comments(oracle_sql.trim_end().trim_end_matches(';'));
     let upper = normalized.to_ascii_uppercase();
     let mut words = upper.split_whitespace();
     if words.next() != Some("ALTER")
@@ -468,7 +467,7 @@ pub(crate) fn alter_session_setting(oracle_sql: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{alter_session_setting, CancelClaims, StatementCache};
+    use super::{CancelClaims, StatementCache, alter_session_setting};
     use std::sync::Arc;
 
     #[test]

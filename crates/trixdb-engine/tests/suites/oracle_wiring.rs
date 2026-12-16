@@ -48,7 +48,10 @@ fn temporary_rows_are_private_and_follow_on_commit() {
     let engine = Engine::in_memory().unwrap();
     let mut a = engine.session(SessionConfig::oracle());
     let mut b = engine.session(SessionConfig::oracle());
-    run(&mut a, "CREATE GLOBAL TEMPORARY TABLE kept (id NUMBER PRIMARY KEY) ON COMMIT PRESERVE ROWS");
+    run(
+        &mut a,
+        "CREATE GLOBAL TEMPORARY TABLE kept (id NUMBER PRIMARY KEY) ON COMMIT PRESERVE ROWS",
+    );
     run(&mut a, "CREATE GLOBAL TEMPORARY TABLE gone (id NUMBER)");
     for session in [&mut a, &mut b] {
         // The same key in two sessions never conflicts.
@@ -74,12 +77,18 @@ fn temporary_rows_are_private_and_follow_on_commit() {
 fn synonyms_resolve_and_appear_in_the_dictionary() {
     let engine = Engine::in_memory().unwrap();
     let mut s = engine.session(SessionConfig::oracle());
-    run(&mut s, "CREATE TABLE base (id NUMBER PRIMARY KEY, v NUMBER)");
+    run(
+        &mut s,
+        "CREATE TABLE base (id NUMBER PRIMARY KEY, v NUMBER)",
+    );
     run(&mut s, "CREATE SEQUENCE seq");
     run(&mut s, "CREATE SYNONYM alias_t FOR base");
     run(&mut s, "CREATE SYNONYM alias_s FOR seq");
     run(&mut s, "INSERT INTO alias_t VALUES (alias_s.NEXTVAL, 10)");
-    run(&mut s, "UPDATE alias_t SET v = alias_t.v + 1 WHERE alias_t.id = 1");
+    run(
+        &mut s,
+        "UPDATE alias_t SET v = alias_t.v + 1 WHERE alias_t.id = 1",
+    );
     assert_eq!(
         rows(&mut s, "SELECT alias_t.v FROM alias_t WHERE alias_t.id = 1"),
         [[Value::Int64(11)]]
@@ -87,14 +96,20 @@ fn synonyms_resolve_and_appear_in_the_dictionary() {
     run(&mut s, "DELETE FROM alias_t");
     assert_eq!(count(&mut s, "base"), Value::Int64(0));
     assert_eq!(
-        rows(&mut s, "SELECT synonym_name, table_name FROM user_synonyms ORDER BY 1"),
+        rows(
+            &mut s,
+            "SELECT synonym_name, table_name FROM user_synonyms ORDER BY 1"
+        ),
         [
             [text("ALIAS_S"), text("SEQ")],
             [text("ALIAS_T"), text("BASE")]
         ]
     );
     assert_eq!(
-        rows(&mut s, "SELECT COUNT(*) FROM user_objects WHERE object_type = 'SYNONYM'"),
+        rows(
+            &mut s,
+            "SELECT COUNT(*) FROM user_objects WHERE object_type = 'SYNONYM'"
+        ),
         [[Value::Int64(2)]]
     );
 }
@@ -107,7 +122,10 @@ fn comments_appear_in_the_dictionary() {
     run(&mut s, "COMMENT ON TABLE doc IS 'documents'");
     run(&mut s, "COMMENT ON COLUMN doc.v IS 'value'");
     assert_eq!(
-        rows(&mut s, "SELECT comments FROM user_tab_comments WHERE table_name = 'DOC'"),
+        rows(
+            &mut s,
+            "SELECT comments FROM user_tab_comments WHERE table_name = 'DOC'"
+        ),
         [[text("documents")]]
     );
     assert_eq!(
@@ -132,8 +150,14 @@ fn identity_and_virtual_columns_refuse_supplied_values() {
     assert_eq!(rows(&mut s, "SELECT twice FROM t"), [[Value::Int64(10)]]);
     run(&mut s, "UPDATE t SET a = 6");
     assert_eq!(rows(&mut s, "SELECT twice FROM t"), [[Value::Int64(12)]]);
-    assert_eq!(oracle_code(&mut s, "INSERT INTO t (id, a) VALUES (9, 1)"), 32795);
-    assert_eq!(oracle_code(&mut s, "INSERT INTO t (a, twice) VALUES (1, 1)"), 54013);
+    assert_eq!(
+        oracle_code(&mut s, "INSERT INTO t (id, a) VALUES (9, 1)"),
+        32795
+    );
+    assert_eq!(
+        oracle_code(&mut s, "INSERT INTO t (a, twice) VALUES (1, 1)"),
+        54013
+    );
     assert_eq!(oracle_code(&mut s, "UPDATE t SET twice = 1"), 54017);
     assert_eq!(oracle_code(&mut s, "UPDATE t SET id = 1"), 32796);
 }
@@ -144,7 +168,10 @@ fn merge_and_insert_all_run_through_the_session() {
     let mut s = engine.session(SessionConfig::oracle());
     run(&mut s, "CREATE TABLE src (id NUMBER, v NUMBER)");
     run(&mut s, "CREATE TABLE dst (id NUMBER PRIMARY KEY, v NUMBER)");
-    run(&mut s, "INSERT ALL INTO src VALUES (1, 10) INTO src VALUES (2, 20) SELECT * FROM dual");
+    run(
+        &mut s,
+        "INSERT ALL INTO src VALUES (1, 10) INTO src VALUES (2, 20) SELECT * FROM dual",
+    );
     run(&mut s, "INSERT INTO dst VALUES (1, 0)");
     let merge = "MERGE INTO dst d USING src s ON (d.id = s.id) \
                  WHEN MATCHED THEN UPDATE SET d.v = s.v \
@@ -176,8 +203,11 @@ fn a_failing_block_undoes_only_its_own_work() {
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY)");
     run(&mut s, "INSERT INTO t VALUES (1)");
     assert!(
-        s.execute("BEGIN INSERT INTO t VALUES (2); INSERT INTO t VALUES (1); END;", &[])
-            .is_err()
+        s.execute(
+            "BEGIN INSERT INTO t VALUES (2); INSERT INTO t VALUES (1); END;",
+            &[]
+        )
+        .is_err()
     );
     assert_eq!(count(&mut s, "t"), Value::Int64(1));
     s.rollback().unwrap();

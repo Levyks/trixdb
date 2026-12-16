@@ -81,7 +81,10 @@ fn derive_row(
         if enforced != *value {
             return Err(failed(
                 table,
-                &format!("column {} stores a value outside its declared domain", column.name),
+                &format!(
+                    "column {} stores a value outside its declared domain",
+                    column.name
+                ),
             ));
         }
     }
@@ -211,7 +214,12 @@ fn verify_table_partition(
         for guard in &derived.guards {
             match dest.get(0, guard)? {
                 Some(owner) if owner == derived.owner => {}
-                Some(_) => return Err(failed(table, "a constraint guard owner differs in the copy")),
+                Some(_) => {
+                    return Err(failed(
+                        table,
+                        "a constraint guard owner differs in the copy",
+                    ));
+                }
                 None => return Err(failed(table, "a constraint guard is missing from the copy")),
             }
             expected_guards += 1;
@@ -269,13 +277,8 @@ fn verify_copy_with_state(
             .collect();
         let mut expected_guards = 0u64;
         for &partition in partitions {
-            let (_, guards) = verify_table_partition(
-                table,
-                partition,
-                source,
-                &dest_txn,
-                &mut index_counts,
-            )?;
+            let (_, guards) =
+                verify_table_partition(table, partition, source, &dest_txn, &mut index_counts)?;
             expected_guards += guards;
         }
         let mut stored_guards = 0u64;
@@ -383,11 +386,7 @@ fn unique_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, DbError> {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| DbError::Storage("system clock is before the Unix epoch".into()))?
             .as_nanos();
-        let path = parent.join(format!(
-            "{prefix}-{}-{}-{id}",
-            std::process::id(),
-            nanos
-        ));
+        let path = parent.join(format!("{prefix}-{}-{}-{id}", std::process::id(), nanos));
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -479,11 +478,12 @@ fn canonicalize_future_path(path: &Path) -> Result<PathBuf, DbError> {
         Ok(resolved) => Ok(resolved),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let Some(name) = path.file_name() else {
-                return Err(DbError::Storage(
-                    "upgrade destination has no name".into(),
-                ));
+                return Err(DbError::Storage("upgrade destination has no name".into()));
             };
-            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
             let parent = canonicalize_path(parent)?;
             Ok(parent.join(name))
         }
@@ -638,10 +638,7 @@ pub fn upgrade_database_directory(
 }
 
 #[cfg(feature = "redb")]
-fn build_copy(
-    source: &Storage,
-    partial: &Path,
-) -> Result<CatalogInspection, DbError> {
+fn build_copy(source: &Storage, partial: &Path) -> Result<CatalogInspection, DbError> {
     let target = Storage::redb(partial)?;
     let report = upgrade_database_catalog(source, &target);
     let close_target = target.close();

@@ -3,7 +3,7 @@
 //! general keyed path.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn rows(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {
@@ -42,10 +42,7 @@ fn integer_groups_exact_counts() {
     }
     values.push(format!("({id}, NULL, 3.00, 'z')"));
     session
-        .execute(
-            &format!("INSERT INTO g VALUES {}", values.join(",")),
-            &[],
-        )
+        .execute(&format!("INSERT INTO g VALUES {}", values.join(",")), &[])
         .unwrap();
     let out = rows(
         session
@@ -72,10 +69,7 @@ fn all_distinct_keys_one_group_each() {
         .map(|i| format!("({i}, {i}, 1.00, 'x')"))
         .collect();
     session
-        .execute(
-            &format!("INSERT INTO g VALUES {}", values.join(",")),
-            &[],
-        )
+        .execute(&format!("INSERT INTO g VALUES {}", values.join(",")), &[])
         .unwrap();
     let grouped = rows(
         session
@@ -117,9 +111,7 @@ fn empty_input_grouped_produces_no_rows() {
     );
     assert!(out.is_empty());
     // Global aggregation on empty input still emits exactly one row.
-    let out = rows(
-        session.execute("SELECT COUNT(*) FROM g", &[]).unwrap(),
-    );
+    let out = rows(session.execute("SELECT COUNT(*) FROM g", &[]).unwrap());
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].values[0], Value::Int64(0));
 }
@@ -193,7 +185,10 @@ fn aggregate_values_correct_across_groups() {
     let sum1 = out[0].values[2].clone();
     let sum2 = out[1].values[2].clone();
     assert!(
-        matches!(sum1, Value::Decimal(_) | Value::Int64(_) | Value::Float64(_)),
+        matches!(
+            sum1,
+            Value::Decimal(_) | Value::Int64(_) | Value::Float64(_)
+        ),
         "sum type: {sum1:?}"
     );
     let as_f64 = |v: &Value| match v {

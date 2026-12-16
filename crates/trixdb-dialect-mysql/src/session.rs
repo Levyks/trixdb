@@ -15,17 +15,31 @@ use trixdb_core::DbError;
 #[derive(Debug)]
 pub enum SessionCommand {
     /// `SET name = value`, for a user (`@name`) or system variable.
-    Assign { name: String, value: Box<Expr> },
+    Assign {
+        name: String,
+        value: Box<Expr>,
+    },
     /// `SET NAMES`.
     SetNames,
     Use(ObjectName),
     /// `SHOW DATABASES [LIKE pattern]`.
-    ShowDatabases { pattern: Option<String> },
-    CreateDatabase { name: ObjectName, if_not_exists: bool },
-    DropDatabase { name: ObjectName, if_exists: bool },
+    ShowDatabases {
+        pattern: Option<String>,
+    },
+    CreateDatabase {
+        name: ObjectName,
+        if_not_exists: bool,
+    },
+    DropDatabase {
+        name: ObjectName,
+        if_exists: bool,
+    },
     /// `DESCRIBE table`, as the `SHOW COLUMNS` statement it means and the text
     /// that keys its plan.
-    Describe { statement: Box<Statement>, sql: String },
+    Describe {
+        statement: Box<Statement>,
+        sql: String,
+    },
     /// A recognized form that is refused.
     Refused(DbError),
 }
@@ -47,7 +61,10 @@ pub fn session_command(sql: &str) -> Option<SessionCommand> {
         )
     };
     if !database_ddl
-        && !matches!(keyword.as_str(), "SET" | "USE" | "DESCRIBE" | "DESC" | "SHOW")
+        && !matches!(
+            keyword.as_str(),
+            "SET" | "USE" | "DESCRIBE" | "DESC" | "SHOW"
+        )
     {
         return None;
     }

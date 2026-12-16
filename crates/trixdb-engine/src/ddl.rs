@@ -1,14 +1,13 @@
 //! DDL execution and persistent catalog maintenance.
 
-use trixdb_frontend_support::CatalogScope;
 use crate::config::CreationContextExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use trixdb_frontend_support::CatalogScope;
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef as AstColumnDef,
-    CommentObject, CreateIndex, CreateTable, CreateTableOptions,
-    CreateView, Expr, Ident, IndexColumn, ObjectName,
-    ObjectType, OnCommit, RenameTableNameKind, SequenceOptions,
+    CommentObject, CreateIndex, CreateTable, CreateTableOptions, CreateView, Expr, Ident,
+    IndexColumn, ObjectName, ObjectType, OnCommit, RenameTableNameKind, SequenceOptions,
 };
 use trixdb_core::{
     ConstraintAction, ConstraintState, DataType, DbError, ObjectKind, PartitionMeta, PartitionSpec,
@@ -18,44 +17,42 @@ use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
 use crate::catalog::{
-    FUNCTION_INDEX_PREFIX,
-    CatalogState, ColumnDef, ConstraintProvenance, DependencyKind, IdentityDef,
-    IdentityGeneration, ObjectDependency,
-    IndexColumnDef, IndexDef, IndexKind, SequenceDef, SynonymDef, TableDef, TableExtras,
-    TempTableScope, ViewDef, allocate_counter_range, allocate_table_rowids,
-    delete_column_comment, delete_comments_for_table, delete_partition_bucket_guard,
-    delete_partition_metadata, delete_sequence_catalog_entry, delete_synonym_catalog_entry,
-    delete_table_catalog_entry, delete_table_comment, delete_table_extras,
-    delete_view_catalog_entry, ensure_namespace_in_txn, persist_column_comment, persist_partition,
-    persist_sequence, persist_synonym, persist_table, persist_table_comment,
-    persist_table_dependencies, persist_table_extras,
-    persist_view, read_sequence_state, scan_partitions, write_partition_bucket_guard,
+    CatalogState, ColumnDef, ConstraintProvenance, DependencyKind, FUNCTION_INDEX_PREFIX,
+    IdentityDef, IdentityGeneration, IndexColumnDef, IndexDef, IndexKind, ObjectDependency,
+    SequenceDef, SynonymDef, TableDef, TableExtras, TempTableScope, ViewDef,
+    allocate_counter_range, allocate_table_rowids, delete_column_comment,
+    delete_comments_for_table, delete_partition_bucket_guard, delete_partition_metadata,
+    delete_sequence_catalog_entry, delete_synonym_catalog_entry, delete_table_catalog_entry,
+    delete_table_comment, delete_table_extras, delete_view_catalog_entry, ensure_namespace_in_txn,
+    persist_column_comment, persist_partition, persist_sequence, persist_synonym, persist_table,
+    persist_table_comment, persist_table_dependencies, persist_table_extras, persist_view,
+    read_sequence_state, scan_partitions, write_partition_bucket_guard,
 };
 use crate::config::LanguageState;
-use crate::dialect::oracle::raise;
 use crate::constraints::{Declared, referencing};
-use crate::expr::Binder;
-use trixdb_ir::Scope;
 use crate::dialect::normalize_ident;
-use trixdb_frontend_support::ddl::{ColumnChange, ColumnEdit, ConstraintSpec, IdentityKind};
+use crate::dialect::oracle::raise;
+use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::expr::Binder;
 use crate::keyutil::{
     all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
     unique_index_guard_range,
 };
+use crate::planner::{ReadContext, collect_planned_maybe_deferred, plan_query};
+use crate::rowstore::drop_partition_data_and_metadata;
 use trixdb_dialect_oracle::ddl::{
     AlterSequenceOption, OracleAlterTable, OracleAlterTableOp, OracleConstraintKind,
     OracleCreateHints, OracleDdlCommand, parse_oracle_ddl_statement,
 };
 use trixdb_dialect_oracle::partition::PartitionClause;
-use crate::dialect::{object_name_parts, resolve_schema_name};
-use crate::planner::{ReadContext, collect_planned_maybe_deferred, plan_query};
-use crate::rowstore::drop_partition_data_and_metadata;
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
-use trixdb_ir::access::AccessPath;
 use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
 };
+use trixdb_frontend_support::ddl::{ColumnChange, ColumnEdit, ConstraintSpec, IdentityKind};
+use trixdb_ir::Scope;
+use trixdb_ir::access::AccessPath;
 
 /// The edges other objects draw to tables: views through their queries,
 /// triggers through their target and routines through the names in their text.
@@ -63,8 +60,7 @@ use trixdb_executor::{
 fn external_edges(
     catalog: &CatalogState,
 ) -> Result<BTreeMap<(String, String), BTreeSet<(DependencyKind, String)>>, DbError> {
-    let mut edges: BTreeMap<(String, String), BTreeSet<(DependencyKind, String)>> =
-        BTreeMap::new();
+    let mut edges: BTreeMap<(String, String), BTreeSet<(DependencyKind, String)>> = BTreeMap::new();
     for view in catalog.views() {
         let parsed = crate::parser::view_statement(catalog, view)?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
@@ -167,7 +163,17 @@ pub fn create_table(
     partition_clause: Option<&PartitionClause>,
     source: &str,
 ) -> Result<Option<TableDef>, DbError> {
-    create_table_with_hints(txn, storage, catalog, config, rights, create, partition_clause, None, source)
+    create_table_with_hints(
+        txn,
+        storage,
+        catalog,
+        config,
+        rights,
+        create,
+        partition_clause,
+        None,
+        source,
+    )
 }
 
 fn oracle_constraint_kind(spec: &ConstraintSpec) -> OracleConstraintKind {
@@ -180,10 +186,7 @@ fn oracle_constraint_kind(spec: &ConstraintSpec) -> OracleConstraintKind {
     }
 }
 
-fn apply_oracle_constraint_states(
-    specs: &mut [ConstraintSpec],
-    hints: Option<&OracleCreateHints>,
-) {
+fn apply_oracle_constraint_states(specs: &mut [ConstraintSpec], hints: Option<&OracleCreateHints>) {
     let Some(hints) = hints else {
         return;
     };
@@ -202,9 +205,7 @@ fn apply_oracle_constraint_states(
                 name.as_deref(),
                 (columns.len() == 1).then(|| columns[0].as_str()),
             ),
-            ConstraintSpec::Check { name, column, .. } => {
-                (name.as_deref(), column.as_deref())
-            }
+            ConstraintSpec::Check { name, column, .. } => (name.as_deref(), column.as_deref()),
             ConstraintSpec::ForeignKey { name, columns, .. } => (
                 name.as_deref(),
                 (columns.len() == 1).then(|| columns[0].as_str()),
@@ -220,7 +221,10 @@ fn apply_oracle_constraint_states(
                 .find(|(idx, hint)| {
                     !used[*idx]
                         && hint.kind == kind
-                        && hint.name.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(name))
+                        && hint
+                            .name
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(name))
                 })
                 .map(|(idx, _)| idx);
         }
@@ -271,7 +275,15 @@ pub fn create_table_with_hints(
 ) -> Result<Option<TableDef>, DbError> {
     if create.query.is_some() {
         return create_table_as_select(
-            txn, storage, catalog, config, rights, create, partition_clause, hints, source,
+            txn,
+            storage,
+            catalog,
+            config,
+            rights,
+            create,
+            partition_clause,
+            hints,
+            source,
         );
     }
     if let Some(like) = &create.like {
@@ -387,7 +399,9 @@ pub fn create_table_with_hints(
             column.set_declared(declared_type)?;
         }
         column.default_sql = spec.default.as_ref().map(|expr| {
-            config.frontend().expression_text(source, Some(&ast_column.name.value), expr)
+            config
+                .frontend()
+                .expression_text(source, Some(&ast_column.name.value), expr)
         });
         if column.default_sql.is_some() {
             column.default_creation = Some(crate::config::CreationContext::capture(config));
@@ -415,11 +429,7 @@ pub fn create_table_with_hints(
                 name,
                 columns: names,
                 state,
-            } => unique_sets.push((
-                name.clone(),
-                column_positions(&columns, names)?,
-                *state,
-            )),
+            } => unique_sets.push((name.clone(), column_positions(&columns, names)?, *state)),
             // MySQL KEY/INDEX members are non-unique bare indexes, exactly
             // like a standalone CREATE INDEX.
             ConstraintSpec::Index {
@@ -459,14 +469,15 @@ pub fn create_table_with_hints(
 
     // Validate virtual generated column expressions against non-virtual columns.
     if !pending_virtuals.is_empty() {
-        let virtual_indices: HashSet<usize> =
-            pending_virtuals.iter().map(|v| v.col_idx).collect();
+        let virtual_indices: HashSet<usize> = pending_virtuals.iter().map(|v| v.col_idx).collect();
         let non_virtual_scope = Scope {
             columns: columns
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| !virtual_indices.contains(idx))
-                .map(|(_, c)| trixdb_ir::ScopeColumn::new(c.name.clone(), None, c.data_type.clone(), false))
+                .map(|(_, c)| {
+                    trixdb_ir::ScopeColumn::new(c.name.clone(), None, c.data_type.clone(), false)
+                })
                 .collect(),
         };
         for pending in &pending_virtuals {
@@ -478,7 +489,8 @@ pub fn create_table_with_hints(
             column_extras.generated_expr_sql = Some(config.frontend().expression_text(
                 source,
                 Some(&pending.col_name),
-                &pending.expr));
+                &pending.expr,
+            ));
             column_extras.generated_creation =
                 Some(crate::config::CreationContext::capture(config));
         }
@@ -505,7 +517,11 @@ pub fn create_table_with_hints(
 
     reject_zoned_key(
         &columns,
-        declared_pk_cols.as_deref().unwrap_or_default().iter().copied(),
+        declared_pk_cols
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .copied(),
     )?;
     for (_, unique, _) in &unique_sets {
         reject_zoned_key(&columns, unique.iter().copied())?;
@@ -738,8 +754,7 @@ fn create_table_like(
     }
     let source_parts = object_name_parts(&like.name, config)?;
     let (source_schema, source_name) = resolve_schema_name(&source_parts, config);
-    let (source_schema, source_name) =
-        catalog.resolve_object_name(&source_schema, &source_name);
+    let (source_schema, source_name) = catalog.resolve_object_name(&source_schema, &source_name);
     let source = catalog
         .table(&source_schema, &source_name)
         .ok_or_else(|| DbError::TableNotFound(format!("{source_schema}.{source_name}")))?;
@@ -885,7 +900,11 @@ fn validate_virtual_expr(
     if let Some(error) = failure {
         return Err(error);
     }
-    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
+    let mut binder = Binder::new(
+        &[],
+        config,
+        trixdb_frontend_support::bind::BindLayout::empty(),
+    );
     binder.bind(expr, scope)?;
     Ok(())
 }
@@ -919,7 +938,9 @@ pub fn create_table_as_select(
         ));
     }
     let Some(query) = &create.query else {
-        return Err(DbError::Syntax("CREATE TABLE AS SELECT requires a query".into()));
+        return Err(DbError::Syntax(
+            "CREATE TABLE AS SELECT requires a query".into(),
+        ));
     };
     let temporary_scope = map_temporary_scope(create)?;
     let parts = object_name_parts(&create.name, config)?;
@@ -980,7 +1001,9 @@ pub fn create_table_as_select(
     };
 
     if schema_meta.is_empty() {
-        return Err(DbError::Syntax("CREATE TABLE AS SELECT query has no columns".into()));
+        return Err(DbError::Syntax(
+            "CREATE TABLE AS SELECT query has no columns".into(),
+        ));
     }
     if !create.columns.is_empty() && create.columns.len() != schema_meta.len() {
         return Err(DbError::TypeMismatch(format!(
@@ -1009,10 +1032,9 @@ pub fn create_table_as_select(
                 }
                 constraints.extend(spec.constraints);
                 let default_sql = spec.default.as_ref().map(|expr| {
-                    config.frontend().expression_text(
-                        source,
-                        Some(&ast_col.name.value),
-                        expr)
+                    config
+                        .frontend()
+                        .expression_text(source, Some(&ast_col.name.value), expr)
                 });
                 (
                     spec.name,
@@ -1072,11 +1094,7 @@ pub fn create_table_as_select(
                 name,
                 columns: names,
                 state,
-            } => unique_sets.push((
-                name.clone(),
-                column_positions(&columns, names)?,
-                *state,
-            )),
+            } => unique_sets.push((name.clone(), column_positions(&columns, names)?, *state)),
             ConstraintSpec::Check {
                 name,
                 column,
@@ -1134,7 +1152,11 @@ pub fn create_table_as_select(
     }
     reject_zoned_key(
         &columns,
-        declared_pk_cols.as_deref().unwrap_or_default().iter().copied(),
+        declared_pk_cols
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .copied(),
     )?;
     for (_, unique, _) in &unique_sets {
         reject_zoned_key(&columns, unique.iter().copied())?;
@@ -1313,11 +1335,9 @@ pub fn create_table_as_select(
                     let raw = src_iter.next().unwrap_or(Value::Null);
                     let val = trixdb_rowstore::values::coerce_column(raw, col)?;
                     if !col.nullable && val.is_null() {
-                        return Err(DbError::NotNullViolation(format!(
-                            "{}.{}",
-                            table.qualified_name(),
-                            col.name
-                        ).into()));
+                        return Err(DbError::NotNullViolation(
+                            format!("{}.{}", table.qualified_name(), col.name).into(),
+                        ));
                     }
                     phys_row.push(val);
                 }
@@ -1344,7 +1364,10 @@ pub fn create_table_as_select(
                     storage.ensure_partition(id)?;
                     let part = PartitionMeta {
                         id,
-                        name: trixdb_rowstore::partition_runtime::partition_name(low, spec.interval_unit),
+                        name: trixdb_rowstore::partition_runtime::partition_name(
+                            low,
+                            spec.interval_unit,
+                        ),
                         low_bound: low,
                         high_bound: high,
                     };
@@ -1398,7 +1421,10 @@ pub fn create_materialized_view(
             "materialized view build did not parse as CREATE TABLE".into(),
         ));
     };
-    let Some(built) = create_table_as_select(txn, storage, catalog, config, rights, &table, None, None, source)? else {
+    let Some(built) = create_table_as_select(
+        txn, storage, catalog, config, rights, &table, None, None, source,
+    )?
+    else {
         return Ok(());
     };
     let extras = TableExtras {
@@ -1534,7 +1560,8 @@ pub fn create_view(
         // A MySQL heading keeps the spelling the query wrote (`id`), but the
         // resolution key is the shared fold, or another dialect could never
         // name the column. The written spelling is kept for display.
-        let inferred_fold = config.semantics().folds_inferred_names && index >= explicit_names.len();
+        let inferred_fold =
+            config.semantics().folds_inferred_names && index >= explicit_names.len();
         let column_name = explicit_names.get(index).cloned().unwrap_or_else(|| {
             if inferred_fold {
                 crate::dialect::fold_unquoted(&runtime.name, config.dialect)
@@ -1545,8 +1572,11 @@ pub fn create_view(
         if !seen.insert(column_name.clone()) {
             return Err(DbError::ColumnAlreadyExists(column_name.to_string()));
         }
-        let mut column =
-            ColumnDef::visible(column_name.clone(), runtime.data_type.clone(), runtime.nullable)?;
+        let mut column = ColumnDef::visible(
+            column_name.clone(),
+            runtime.data_type.clone(),
+            runtime.nullable,
+        )?;
         if inferred_fold && runtime.name != column_name {
             column.spelling = runtime.name.clone();
         }
@@ -1653,7 +1683,9 @@ pub fn create_index(
         if create.if_not_exists {
             return Ok(None);
         }
-        return Err(DbError::IndexAlreadyExists(format!("{schema}.{index_name}")));
+        return Err(DbError::IndexAlreadyExists(format!(
+            "{schema}.{index_name}"
+        )));
     }
     let mut lowered_columns = create.columns.clone();
     let mut extras = catalog.table_extras(table.id).cloned().unwrap_or_default();
@@ -1747,10 +1779,9 @@ pub fn create_index(
                 )));
             }
             if !seen.insert(guard_key) {
-                return Err(DbError::UniqueViolation(format!(
-                    "existing rows violate unique index {}",
-                    index.name
-                ).into()));
+                return Err(DbError::UniqueViolation(
+                    format!("existing rows violate unique index {}", index.name).into(),
+                ));
             }
         }
         let pk_values = table.pk_values(&row.values);
@@ -1803,9 +1834,10 @@ fn function_index_column(
                 .get(&column.name)
                 .and_then(|ext| ext.generated_expr_sql.as_deref())
                 .is_some_and(|sql| {
-                    config.frontend().parse_scalar_expression(sql).is_ok_and(|parsed| {
-                        normalized_expr_text(&parsed.to_string()) == wanted
-                    })
+                    config
+                        .frontend()
+                        .parse_scalar_expression(sql)
+                        .is_ok_and(|parsed| normalized_expr_text(&parsed.to_string()) == wanted)
                 })
         {
             return Ok(column.name.clone());
@@ -1813,7 +1845,11 @@ fn function_index_column(
     }
     let scope = table.scope(None);
     validate_virtual_expr(expr, &scope, config)?;
-    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
+    let mut binder = Binder::new(
+        &[],
+        config,
+        trixdb_frontend_support::bind::BindLayout::empty(),
+    );
     let bound = binder.bind(expr, &scope)?;
     let data_type = bound.data_type();
     let name = format!("{FUNCTION_INDEX_PREFIX}{:05}$", table.columns.len() + 1);
@@ -1828,9 +1864,9 @@ fn function_index_column(
     };
     {
         let column_extras = extras.columns.entry(name.clone()).or_default();
-        column_extras.generated_expr_sql = Some(config.frontend().expression_text(source, None, expr));
-        column_extras.generated_creation =
-            Some(crate::config::CreationContext::capture(config));
+        column_extras.generated_expr_sql =
+            Some(config.frontend().expression_text(source, None, expr));
+        column_extras.generated_creation = Some(crate::config::CreationContext::capture(config));
     }
     shift_slots_for_insert(table, insert_pos);
     let mut column = ColumnDef::visible(name.clone(), data_type, true)?;
@@ -1874,7 +1910,9 @@ fn resolve_index_columns_with_direction(
             .column_index(&name)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
         if table.columns[column_idx].hidden
-            && !table.columns[column_idx].name.starts_with(FUNCTION_INDEX_PREFIX)
+            && !table.columns[column_idx]
+                .name
+                .starts_with(FUNCTION_INDEX_PREFIX)
         {
             return Err(DbError::Unsupported(
                 "indexes on hidden rowid columns are not supported".into(),
@@ -2160,7 +2198,9 @@ pub fn drop_object(
                 // with ORA-02429 (cannot drop index used for enforcement of
                 // primary/unique key); the constraint must be dropped instead.
                 if index.is_primary_alias() {
-                    return Err(DbError::Rule(trixdb_core::Rule::IndexEnforcesKey(index.name.clone())));
+                    return Err(DbError::Rule(trixdb_core::Rule::IndexEnforcesKey(
+                        index.name.clone(),
+                    )));
                 }
                 drop_index(txn, &table, &index)?;
                 dropped.push(DroppedObject {
@@ -2421,7 +2461,11 @@ pub fn create_sequence(
 }
 
 fn sequence_i64(expr: &Expr, config: &LanguageState) -> Result<i64, DbError> {
-    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
+    let mut binder = Binder::new(
+        &[],
+        config,
+        trixdb_frontend_support::bind::BindLayout::empty(),
+    );
     let bound = binder.bind(expr, &Scope::default())?;
     match bound.eval(&trixdb_core::Row::new(Vec::new()))? {
         trixdb_core::Value::Int64(value) => Ok(value),
@@ -2471,7 +2515,9 @@ pub fn alter_sequence(
         ));
     }
     if options.is_empty() {
-        return Err(DbError::Syntax("ALTER SEQUENCE requires at least one option".into()));
+        return Err(DbError::Syntax(
+            "ALTER SEQUENCE requires at least one option".into(),
+        ));
     }
     let parts = object_name_parts(name_object, config)?;
     let (schema, name) = resolve_schema_name(&parts, config);
@@ -2689,7 +2735,14 @@ pub fn drop_synonym(
         if if_exists {
             return Ok(());
         }
-        return Err(DbError::DropTargetMissing { kind: if public { ObjectKind::PublicSynonym } else { ObjectKind::Synonym }, name: format!("{schema}.{name}") });
+        return Err(DbError::DropTargetMissing {
+            kind: if public {
+                ObjectKind::PublicSynonym
+            } else {
+                ObjectKind::Synonym
+            },
+            name: format!("{schema}.{name}"),
+        });
     }
     delete_synonym_catalog_entry(txn, &schema, &name);
     Ok(())
@@ -2743,10 +2796,7 @@ pub fn alter_table(
                         .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?
                         .as_ref()
                         .clone();
-                    let extras = catalog
-                        .table_extras(table.id)
-                        .cloned()
-                        .unwrap_or_default();
+                    let extras = catalog.table_extras(table.id).cloned().unwrap_or_default();
                     table_state = Some((table, extras));
                 }
             }
@@ -2808,10 +2858,7 @@ pub fn alter_table(
                 drop_behavior,
                 ..
             } => {
-                let cascade = matches!(
-                    drop_behavior,
-                    Some(sqlparser::ast::DropBehavior::Cascade)
-                );
+                let cascade = matches!(drop_behavior, Some(sqlparser::ast::DropBehavior::Cascade));
                 let parts_dropped = alter_drop_columns(
                     txn,
                     storage,
@@ -2831,41 +2878,32 @@ pub fn alter_table(
                 name,
                 drop_behavior,
             } => {
-                let cascade = matches!(
-                    drop_behavior,
-                    Some(sqlparser::ast::DropBehavior::Cascade)
-                );
+                let cascade = matches!(drop_behavior, Some(sqlparser::ast::DropBehavior::Cascade));
                 let cname = normalize_ident(name, config.dialect);
                 alter_drop_constraint(
-                    txn,
-                    storage,
-                    catalog,
-                    &mut table,
-                    &cname,
-                    *if_exists,
-                    cascade,
+                    txn, storage, catalog, &mut table, &cname, *if_exists, cascade,
                 )?;
                 modified_table = true;
             }
             AlterTableOperation::DropPrimaryKey { drop_behavior } => {
-                let cascade = matches!(
-                    drop_behavior,
-                    Some(sqlparser::ast::DropBehavior::Cascade)
-                );
+                let cascade = matches!(drop_behavior, Some(sqlparser::ast::DropBehavior::Cascade));
                 let pk_name = table
                     .indexes
                     .iter()
                     .find(|i| i.constraint == Some(ConstraintProvenance::PrimaryKey))
                     .map(|i| i.name.clone())
-                    .ok_or(DbError::ConstraintMissing { name: None, action: ConstraintAction::Drop })?;
+                    .ok_or(DbError::ConstraintMissing {
+                        name: None,
+                        action: ConstraintAction::Drop,
+                    })?;
                 alter_drop_constraint(txn, storage, catalog, &mut table, &pk_name, false, cascade)?;
                 modified_table = true;
             }
-            AlterTableOperation::DropForeignKey { name, drop_behavior } => {
-                let cascade = matches!(
-                    drop_behavior,
-                    Some(sqlparser::ast::DropBehavior::Cascade)
-                );
+            AlterTableOperation::DropForeignKey {
+                name,
+                drop_behavior,
+            } => {
+                let cascade = matches!(drop_behavior, Some(sqlparser::ast::DropBehavior::Cascade));
                 let cname = normalize_ident(name, config.dialect);
                 alter_drop_constraint(txn, storage, catalog, &mut table, &cname, false, cascade)?;
                 modified_table = true;
@@ -2876,12 +2914,10 @@ pub fn alter_table(
                 options,
                 ..
             } => {
-                let change = config.frontend().lower_change(
-                    col_name,
-                    Some(data_type),
-                    options,
-                    false,
-                )?;
+                let change =
+                    config
+                        .frontend()
+                        .lower_change(col_name, Some(data_type), options, false)?;
                 alter_modify_columns(
                     txn,
                     catalog,
@@ -2894,7 +2930,16 @@ pub fn alter_table(
                 modified_table = true;
             }
             AlterTableOperation::AlterColumn { column_name, op } => {
-                alter_column_op(txn, catalog, config, &mut table, &mut extras, column_name, op, source)?;
+                alter_column_op(
+                    txn,
+                    catalog,
+                    config,
+                    &mut table,
+                    &mut extras,
+                    column_name,
+                    op,
+                    source,
+                )?;
                 modified_table = true;
             }
             AlterTableOperation::RenameColumn {
@@ -2921,7 +2966,10 @@ pub fn alter_table(
             AlterTableOperation::ValidateConstraint { name } => {
                 let cname = normalize_ident(name, config.dialect);
                 if !constraint_exists(&table, &cname) {
-                    return Err(DbError::ConstraintMissing { name: Some(cname.to_string()), action: ConstraintAction::Validate });
+                    return Err(DbError::ConstraintMissing {
+                        name: Some(cname.to_string()),
+                        action: ConstraintAction::Validate,
+                    });
                 }
             }
             other => {
@@ -3110,8 +3158,7 @@ fn alter_set_constraint_state(
                 };
                 table.primary_key = vec![rowid_slot];
                 if !raw_rows.is_empty() {
-                    let first =
-                        allocate_table_rowids(storage, table.id, raw_rows.len() as u64)?;
+                    let first = allocate_table_rowids(storage, table.id, raw_rows.len() as u64)?;
                     for (i, (part, _, mut values)) in raw_rows.into_iter().enumerate() {
                         let rowid = Value::Int64(first + i as i64);
                         if rowid_slot < values.len() {
@@ -3186,8 +3233,7 @@ fn alter_set_constraint_state(
         let index = table.indexes[pos].clone();
         if state.validated {
             let raw_rows = scan_all_table_rows_raw(txn, table)?;
-            let row_values: Vec<Vec<Value>> =
-                raw_rows.iter().map(|(_, _, v)| v.clone()).collect();
+            let row_values: Vec<Vec<Value>> = raw_rows.iter().map(|(_, _, v)| v.clone()).collect();
             validate_unique_constraint_rows(table, &index, &row_values)?;
             backfill_unique_index(txn, catalog, table, &index).map_err(|error| match error {
                 DbError::UniqueViolation(_) => {
@@ -3234,15 +3280,14 @@ fn alter_set_constraint_state(
             let mut key = table.foreign_keys[pos].clone();
             key.state = state;
             let raw_rows = scan_all_table_rows_raw(txn, table)?;
-            let row_values: Vec<Vec<Value>> =
-                raw_rows.iter().map(|(_, _, v)| v.clone()).collect();
+            let row_values: Vec<Vec<Value>> = raw_rows.iter().map(|(_, _, v)| v.clone()).collect();
             crate::constraints::validate_foreign_key_rows(txn, catalog, table, &key, &row_values)
                 .map_err(|error| match error {
-                    DbError::ForeignKeyParentMissing(_) => {
-                        DbError::Rule(trixdb_core::Rule::EnableForeignKeyViolation)
-                    }
-                    other => other,
-                })?;
+                DbError::ForeignKeyParentMissing(_) => {
+                    DbError::Rule(trixdb_core::Rule::EnableForeignKeyViolation)
+                }
+                other => other,
+            })?;
         }
         table.foreign_keys[pos].state = state;
         return Ok(());
@@ -3273,10 +3318,7 @@ fn table_partitions_for_alter(
 /// Partition id, row key and decoded cells of one stored row.
 type RawRow = (u64, Vec<u8>, Vec<Value>);
 
-fn scan_all_table_rows_raw(
-    txn: &Transaction,
-    table: &TableDef,
-) -> Result<Vec<RawRow>, DbError> {
+fn scan_all_table_rows_raw(txn: &Transaction, table: &TableDef) -> Result<Vec<RawRow>, DbError> {
     let partitions = table_partitions_for_alter(txn, table)?;
     let (row_start, row_end) = key_codec::table_range(table.id);
     let mut out = Vec::new();
@@ -3314,7 +3356,11 @@ fn eval_default_for_existing_row(
     };
     let creation_config = creation.binding_config();
     let expr = creation_config.frontend().parse_scalar_expression(sql)?;
-    let mut binder = Binder::new(&[], &creation_config, trixdb_frontend_support::bind::BindLayout::empty());
+    let mut binder = Binder::new(
+        &[],
+        &creation_config,
+        trixdb_frontend_support::bind::BindLayout::empty(),
+    );
     binder.allow_sequence_refs = true;
     let bound = binder.bind(&expr, &Scope::default())?;
     let resolved = trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?;
@@ -3376,7 +3422,9 @@ fn alter_add_columns(
         })?;
         let nullable = spec.nullable;
         let mut default_sql = spec.default.as_ref().map(|expr| {
-            config.frontend().expression_text(source, Some(&ast_col.name.value), expr)
+            config
+                .frontend()
+                .expression_text(source, Some(&ast_col.name.value), expr)
         });
         let identity_spec = spec
             .identity
@@ -3384,10 +3432,15 @@ fn alter_add_columns(
         let virtual_expr = spec.generated;
 
         let has_rows = table_has_any_rows(txn, table)?;
-        if !nullable && default_sql.is_none() && identity_spec.is_none() && virtual_expr.is_none()
+        if !nullable
+            && default_sql.is_none()
+            && identity_spec.is_none()
+            && virtual_expr.is_none()
             && has_rows
         {
-            return Err(DbError::Rule(trixdb_core::Rule::MandatoryColumnNeedsEmptyTable));
+            return Err(DbError::Rule(
+                trixdb_core::Rule::MandatoryColumnNeedsEmptyTable,
+            ));
         }
 
         // Insert visible columns before trailing hidden `_ROWID` if present.
@@ -3412,11 +3465,7 @@ fn alter_add_columns(
             )?;
             persist_sequence(txn, &seq)?;
             default_sql = Some(format!("\"{}\".\"{}\".NEXTVAL", table.schema, seq_name));
-            extras
-                .columns
-                .entry(col_name.clone())
-                .or_default()
-                .identity = Some(IdentityDef {
+            extras.columns.entry(col_name.clone()).or_default().identity = Some(IdentityDef {
                 generation,
                 sequence_schema: table.schema.clone(),
                 sequence_name: seq_name,
@@ -3435,7 +3484,8 @@ fn alter_add_columns(
             column_extras.generated_expr_sql = Some(config.frontend().expression_text(
                 source,
                 Some(&ast_col.name.value),
-                expr));
+                expr,
+            ));
             column_extras.generated_creation =
                 Some(crate::config::CreationContext::capture(config));
         }
@@ -3448,8 +3498,7 @@ fn alter_add_columns(
         }
         new_col.default_sql = default_sql;
         if new_col.default_sql.is_some() {
-            new_col.default_creation =
-                Some(crate::config::CreationContext::capture(config));
+            new_col.default_creation = Some(crate::config::CreationContext::capture(config));
         }
         table.columns.insert(insert_pos, new_col);
 
@@ -3457,8 +3506,11 @@ fn alter_add_columns(
             let rows = scan_all_table_rows_raw(txn, table)?;
             let mut currval = trixdb_executor::seqproj::SequenceCurrval::new();
             let virtual_bound = if let Some(expr) = &virtual_expr {
-                let mut binder =
-                    Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
+                let mut binder = Binder::new(
+                    &[],
+                    config,
+                    trixdb_frontend_support::bind::BindLayout::empty(),
+                );
                 Some(binder.bind(expr, &table.scope(None))?)
             } else {
                 None
@@ -3527,12 +3579,13 @@ fn ensure_constraint_name_available(
     catalog: &CatalogState,
     name: &str,
 ) -> Result<(), DbError> {
-    if constraint_exists(table, name)
-        || table.indexes.iter().any(|i| i.name == name)
-    {
+    if constraint_exists(table, name) || table.indexes.iter().any(|i| i.name == name) {
         return Err(DbError::ConstraintNameInUse(name.to_string()));
     }
-    for other in catalog.tables().filter(|t| t.schema == table.schema && t.id != table.id) {
+    for other in catalog
+        .tables()
+        .filter(|t| t.schema == table.schema && t.id != table.id)
+    {
         if constraint_exists(other, name) || other.indexes.iter().any(|i| i.name == name) {
             return Err(DbError::ConstraintNameInUse(name.to_string()));
         }
@@ -3580,10 +3633,9 @@ fn backfill_unique_index(
         if index.nulls.guard_required(&values) {
             let guard_key = unique_index_guard_key(table.id, index.id, &key_values);
             if !seen.insert(guard_key.clone()) {
-                return Err(DbError::UniqueViolation(format!(
-                    "existing rows violate unique constraint {}",
-                    index.name
-                ).into()));
+                return Err(DbError::UniqueViolation(
+                    format!("existing rows violate unique constraint {}", index.name).into(),
+                ));
             }
             let pk_values = table.canonical_pk(&table.pk_values(&row.values))?;
             let owner = crate::keyutil::encode_guard_owner(
@@ -3629,7 +3681,11 @@ fn alter_add_constraints(
     let _ = storage;
     for constraint in constraints {
         match constraint {
-            ConstraintSpec::PrimaryKey { name, columns, state } => {
+            ConstraintSpec::PrimaryKey {
+                name,
+                columns,
+                state,
+            } => {
                 if table
                     .indexes
                     .iter()
@@ -3705,7 +3761,11 @@ fn alter_add_constraints(
                     rebuild_rows_and_indexes_for_new_pk(txn, catalog, &old_table, table)?;
                 }
             }
-            ConstraintSpec::Unique { name, columns, state } => {
+            ConstraintSpec::Unique {
+                name,
+                columns,
+                state,
+            } => {
                 let state = state.normalized();
                 let uq_cols = column_positions(&table.columns, columns)?;
                 reject_zoned_key(&table.columns, uq_cols.iter().copied())?;
@@ -3885,9 +3945,7 @@ fn alter_drop_constraint(
                     });
                 }
                 let mut child = child.as_ref().clone();
-                child
-                    .foreign_keys
-                    .retain(|k| k.name != fk.name);
+                child.foreign_keys.retain(|k| k.name != fk.name);
                 persist_table(txn, &child)?;
             }
         }
@@ -3910,8 +3968,7 @@ fn alter_drop_constraint(
             };
             table.primary_key = vec![rowid_slot];
             if !raw_rows.is_empty() {
-                let first_rowid =
-                    allocate_table_rowids(storage, table.id, raw_rows.len() as u64)?;
+                let first_rowid = allocate_table_rowids(storage, table.id, raw_rows.len() as u64)?;
                 for (i, (part_id, _, mut values)) in raw_rows.into_iter().enumerate() {
                     let rowid = Value::Int64(first_rowid + i as i64);
                     if rowid_slot < values.len() {
@@ -3949,7 +4006,10 @@ fn alter_drop_constraint(
     if if_exists {
         return Ok(());
     }
-    Err(DbError::ConstraintMissing { name: Some(name.to_string()), action: ConstraintAction::Drop })
+    Err(DbError::ConstraintMissing {
+        name: Some(name.to_string()),
+        action: ConstraintAction::Drop,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4027,19 +4087,28 @@ fn alter_drop_columns(
     // Check multi-column constraints referencing dropped columns unless CASCADE.
     let pk_drops = table.primary_key.iter().any(|s| drop_slots.contains(s));
     if pk_drops && table.primary_key.len() > 1 && !cascade {
-        return Err(DbError::Rule(trixdb_core::Rule::ColumnInMultiColumnConstraint));
+        return Err(DbError::Rule(
+            trixdb_core::Rule::ColumnInMultiColumnConstraint,
+        ));
     }
     for index in &table.indexes {
-        if index.columns.iter().any(|c| drop_slots.contains(&c.column_idx))
+        if index
+            .columns
+            .iter()
+            .any(|c| drop_slots.contains(&c.column_idx))
             && index.columns.len() > 1
             && !cascade
         {
-            return Err(DbError::Rule(trixdb_core::Rule::ColumnInMultiColumnConstraint));
+            return Err(DbError::Rule(
+                trixdb_core::Rule::ColumnInMultiColumnConstraint,
+            ));
         }
     }
     for fk in &table.foreign_keys {
         if fk.columns.iter().any(|s| drop_slots.contains(s)) && fk.columns.len() > 1 && !cascade {
-            return Err(DbError::Rule(trixdb_core::Rule::ColumnInMultiColumnConstraint));
+            return Err(DbError::Rule(
+                trixdb_core::Rule::ColumnInMultiColumnConstraint,
+            ));
         }
     }
 
@@ -4051,9 +4120,11 @@ fn alter_drop_columns(
     }
 
     // Drop indexes referencing any dropped column.
-    table
-        .indexes
-        .retain(|idx| !idx.columns.iter().any(|c| drop_slots.contains(&c.column_idx)));
+    table.indexes.retain(|idx| {
+        !idx.columns
+            .iter()
+            .any(|c| drop_slots.contains(&c.column_idx))
+    });
     table
         .foreign_keys
         .retain(|fk| !fk.columns.iter().any(|s| drop_slots.contains(s)));
@@ -4072,8 +4143,7 @@ fn alter_drop_columns(
         delete_column_comment(txn, &table.schema, &table.name, col_name);
         if let Some(col_ext) = extras.columns.remove(col_name)
             && let Some(identity) = col_ext.identity
-            && let Some(seq) =
-                catalog.sequence(&identity.sequence_schema, &identity.sequence_name)
+            && let Some(seq) = catalog.sequence(&identity.sequence_schema, &identity.sequence_name)
         {
             delete_sequence_catalog_entry(txn, &seq);
         }
@@ -4213,7 +4283,11 @@ fn alter_set_unused_columns(
         if table.primary_key.contains(&idx) {
             return Err(raise::set_unused_primary_key_column());
         }
-        if table.partition.as_ref().is_some_and(|p| p.column_idx == idx) {
+        if table
+            .partition
+            .as_ref()
+            .is_some_and(|p| p.column_idx == idx)
+        {
             return Err(DbError::Partition(
                 "cannot set unused partitioning key column".into(),
             ));
@@ -4255,15 +4329,12 @@ fn alter_set_unused_columns(
                 table.indexes.retain(|i| i.id != index_id);
             }
         }
-        table
-            .foreign_keys
-            .retain(|fk| !fk.columns.contains(&idx));
+        table.foreign_keys.retain(|fk| !fk.columns.contains(&idx));
         let old_name = table.columns[idx].name.clone();
         delete_column_comment(txn, &table.schema, &table.name, &old_name);
         if let Some(col_ext) = extras.columns.remove(&old_name)
             && let Some(identity) = col_ext.identity
-            && let Some(seq) =
-                catalog.sequence(&identity.sequence_schema, &identity.sequence_name)
+            && let Some(seq) = catalog.sequence(&identity.sequence_schema, &identity.sequence_name)
         {
             delete_sequence_catalog_entry(txn, &seq);
         }
@@ -4356,7 +4427,8 @@ fn alter_modify_columns(
                 target.declared = new_declared;
                 target.set_data_type(new_type)?;
                 for (part_id, row_key, mut values) in rows {
-                    let coerced = trixdb_rowstore::values::coerce_column(values[col_idx].clone(), &target)?;
+                    let coerced =
+                        trixdb_rowstore::values::coerce_column(values[col_idx].clone(), &target)?;
                     if coerced != values[col_idx] {
                         any_value_changed = true;
                     }
@@ -4396,7 +4468,9 @@ fn alter_modify_columns(
                 }
                 ColumnEdit::Null => {
                     if table.primary_key.contains(&col_idx) {
-                        return Err(DbError::Rule(trixdb_core::Rule::PrimaryKeyColumnNull(table.columns[col_idx].name.clone())));
+                        return Err(DbError::Rule(trixdb_core::Rule::PrimaryKeyColumnNull(
+                            table.columns[col_idx].name.clone(),
+                        )));
                     }
                     table.columns[col_idx].nullable = true;
                 }
@@ -4404,18 +4478,15 @@ fn alter_modify_columns(
                     table.columns[col_idx].default_sql = Some(config.frontend().expression_text(
                         source,
                         Some(&item.written.value),
-                        expr));
+                        expr,
+                    ));
                     table.columns[col_idx].default_creation =
                         Some(crate::config::CreationContext::capture(config));
                 }
             }
         }
         if item.default_on_null {
-            extras
-                .columns
-                .entry(col_name)
-                .or_default()
-                .default_on_null = true;
+            extras.columns.entry(col_name).or_default().default_on_null = true;
         }
     }
     Ok(())
@@ -4464,7 +4535,8 @@ fn alter_column_op(
             table.columns[col_idx].default_sql = Some(config.frontend().expression_text(
                 source,
                 Some(&column_name.value),
-                value));
+                value,
+            ));
             table.columns[col_idx].default_creation =
                 Some(crate::config::CreationContext::capture(config));
             Ok(())
@@ -4578,10 +4650,7 @@ fn alter_rename_table(
             persist_column_comment(txn, &table.schema, &new_name, &col.name, &comment)?;
         }
     }
-    txn.delete(
-        0,
-        key_codec::meta_name_index_key(&table.schema, &old_name),
-    );
+    txn.delete(0, key_codec::meta_name_index_key(&table.schema, &old_name));
     table.name = new_name;
     table.spelling = crate::dialect::raw_object_spelling(target_name).unwrap_or_default();
     Ok(())
@@ -4741,13 +4810,7 @@ pub fn rename_tables(
             persist_table_comment(txn, &rename.new_schema, &rename.new_name, comment)?;
         }
         for (column, comment) in &rename.column_comments {
-            persist_column_comment(
-                txn,
-                &rename.new_schema,
-                &rename.new_name,
-                column,
-                comment,
-            )?;
+            persist_column_comment(txn, &rename.new_schema, &rename.new_name, column, comment)?;
         }
     }
     Ok(())
@@ -4848,7 +4911,11 @@ pub fn execute_oracle_ddl_command(
                 let parts = object_name_parts(name, config)?;
                 let (schema, package) = resolve_schema_name(&parts, config);
                 if catalog
-                    .program_unit(&schema, crate::catalog::ProgramUnitKind::PackageSpec, &package)
+                    .program_unit(
+                        &schema,
+                        crate::catalog::ProgramUnitKind::PackageSpec,
+                        &package,
+                    )
                     .is_none()
                 {
                     return Err(raise::package_without_specification(&package));
@@ -4878,9 +4945,13 @@ pub fn execute_oracle_ddl_command(
                     catalog.resolve_object_name(&table_schema, &table_name);
                 let on_view = catalog.view(&table_schema, &table_name).is_some();
                 if catalog.table(&table_schema, &table_name).is_none() && !on_view {
-                    return Err(DbError::TableNotFound(format!("{table_schema}.{table_name}")));
+                    return Err(DbError::TableNotFound(format!(
+                        "{table_schema}.{table_name}"
+                    )));
                 }
-                if on_view != (header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf) {
+                if on_view
+                    != (header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf)
+                {
                     return Err(raise::trigger_type_for_object(on_view));
                 }
             }
@@ -4898,9 +4969,9 @@ pub fn execute_oracle_ddl_command(
                 use crate::catalog::ProgramUnitKind as Kind;
                 let callable = [Kind::Procedure, Kind::Function, Kind::PackageSpec];
                 if callable.contains(kind)
-                    && callable
-                        .iter()
-                        .any(|other| other != kind && catalog.program_unit(&schema, *other, &name).is_some())
+                    && callable.iter().any(|other| {
+                        other != kind && catalog.program_unit(&schema, *other, &name).is_some()
+                    })
                 {
                     return Err(DbError::TableAlreadyExists(format!(
                         "name is already used by an existing object: {schema}.{name}"
@@ -4924,9 +4995,7 @@ pub fn execute_oracle_ddl_command(
             // passwords or transaction options.
             let creation = crate::config::CreationContext::capture(config);
             let rights = match kind {
-                crate::catalog::ProgramUnitKind::Trigger => {
-                    crate::catalog::RightsPolicy::Definer
-                }
+                crate::catalog::ProgramUnitKind::Trigger => crate::catalog::RightsPolicy::Definer,
                 crate::catalog::ProgramUnitKind::Procedure
                 | crate::catalog::ProgramUnitKind::Function
                 | crate::catalog::ProgramUnitKind::PackageSpec => {
@@ -4937,11 +5006,7 @@ pub fn execute_oracle_ddl_command(
                     }
                 }
                 crate::catalog::ProgramUnitKind::PackageBody => catalog
-                    .program_unit(
-                        &schema,
-                        crate::catalog::ProgramUnitKind::PackageSpec,
-                        &name,
-                    )
+                    .program_unit(&schema, crate::catalog::ProgramUnitKind::PackageSpec, &name)
                     .map(|spec| spec.rights)
                     .unwrap_or(crate::catalog::RightsPolicy::Definer),
             };
@@ -4973,7 +5038,10 @@ pub fn execute_oracle_ddl_command(
             let parts = object_name_parts(name, config)?;
             let (schema, name) = resolve_schema_name(&parts, config);
             if catalog.program_unit(&schema, *kind, &name).is_none() {
-                return Err(DbError::DropTargetMissing { kind: program_unit_object_kind(*kind), name: format!("{schema}.{name}") });
+                return Err(DbError::DropTargetMissing {
+                    kind: program_unit_object_kind(*kind),
+                    name: format!("{schema}.{name}"),
+                });
             }
             crate::catalog::delete_program_unit(txn, &schema, *kind, &name);
             // A unit created later under this name starts without grants.
@@ -5028,7 +5096,12 @@ mod tests {
         LanguageState::oracle()
     }
 
-    fn run_sql_ddl(storage: &Storage, catalog: &crate::catalog::Catalog, cfg: &LanguageState, sql: &str) {
+    fn run_sql_ddl(
+        storage: &Storage,
+        catalog: &crate::catalog::Catalog,
+        cfg: &LanguageState,
+        sql: &str,
+    ) {
         let mut txn = storage.begin().unwrap();
         let state = catalog.pin();
         if let Some(cmd) = parse_oracle_ddl_statement(sql).unwrap() {
@@ -5040,19 +5113,77 @@ mod tests {
             let parsed = parse_statement(text, cfg.dialect).unwrap();
             match &parsed.statement {
                 sqlparser::ast::Statement::CreateTable(c) => {
-                    create_table_with_hints(&mut txn, storage, &state, cfg, &crate::rights::RightsContext::trusted(state.clone()), c, parsed.partition_clause.as_ref(), hints, sql).unwrap();
+                    create_table_with_hints(
+                        &mut txn,
+                        storage,
+                        &state,
+                        cfg,
+                        &crate::rights::RightsContext::trusted(state.clone()),
+                        c,
+                        parsed.partition_clause.as_ref(),
+                        hints,
+                        sql,
+                    )
+                    .unwrap();
                 }
                 sqlparser::ast::Statement::AlterTable(a) => {
                     alter_table(&mut txn, storage, &state, cfg, a, sql).unwrap();
                 }
-                sqlparser::ast::Statement::Comment { object_type, object_name, comment, .. } => {
-                    execute_comment(&mut txn, &state, cfg, object_type, object_name, comment.as_deref()).unwrap();
+                sqlparser::ast::Statement::Comment {
+                    object_type,
+                    object_name,
+                    comment,
+                    ..
+                } => {
+                    execute_comment(
+                        &mut txn,
+                        &state,
+                        cfg,
+                        object_type,
+                        object_name,
+                        comment.as_deref(),
+                    )
+                    .unwrap();
                 }
-                sqlparser::ast::Statement::CreateSequence { temporary, if_not_exists, name, data_type, sequence_options, owned_by } => {
-                    create_sequence(&mut txn, storage, &state, cfg, *temporary, *if_not_exists, name, data_type.as_ref(), sequence_options, owned_by.as_ref()).unwrap();
+                sqlparser::ast::Statement::CreateSequence {
+                    temporary,
+                    if_not_exists,
+                    name,
+                    data_type,
+                    sequence_options,
+                    owned_by,
+                } => {
+                    create_sequence(
+                        &mut txn,
+                        storage,
+                        &state,
+                        cfg,
+                        *temporary,
+                        *if_not_exists,
+                        name,
+                        data_type.as_ref(),
+                        sequence_options,
+                        owned_by.as_ref(),
+                    )
+                    .unwrap();
                 }
-                sqlparser::ast::Statement::Drop { object_type, if_exists, names, cascade, .. } => {
-                    drop_object(&mut txn, &state, cfg, object_type, *if_exists, names, *cascade).unwrap();
+                sqlparser::ast::Statement::Drop {
+                    object_type,
+                    if_exists,
+                    names,
+                    cascade,
+                    ..
+                } => {
+                    drop_object(
+                        &mut txn,
+                        &state,
+                        cfg,
+                        object_type,
+                        *if_exists,
+                        names,
+                        *cascade,
+                    )
+                    .unwrap();
                 }
                 other => panic!("unexpected statement in test helper: {other}"),
             }
@@ -5060,7 +5191,8 @@ mod tests {
         // Commit & publish catalog diff.
         let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf).unwrap();
         let cat = catalog.clone();
-        let completion = diff.map(|d| Box::new(move || cat.publish_diff(d)) as trixdb_storage::CommitCompletion);
+        let completion =
+            diff.map(|d| Box::new(move || cat.publish_diff(d)) as trixdb_storage::CommitCompletion);
         txn.commit_with(completion).unwrap();
     }
 
@@ -5069,16 +5201,40 @@ mod tests {
         let storage = Storage::in_memory().unwrap();
         let catalog = crate::catalog::Catalog::load(&storage).unwrap();
         let cfg = oracle_cfg();
-        run_sql_ddl(&storage, &catalog, &cfg, "CREATE TABLE src (id NUMBER(10) PRIMARY KEY, name VARCHAR2(30))");
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "CREATE TABLE src (id NUMBER(10) PRIMARY KEY, name VARCHAR2(30))",
+        );
         {
             let mut txn = storage.begin().unwrap();
             let state = catalog.pin();
             let src = state.table("DEFAULT", "SRC").unwrap();
-            write_row_and_indexes_visible(&mut txn, &state, &src, 0, &[Value::Int64(1), Value::Varchar("Ada".into())]).unwrap();
-            write_row_and_indexes_visible(&mut txn, &state, &src, 0, &[Value::Int64(2), Value::Varchar("Linus".into())]).unwrap();
+            write_row_and_indexes_visible(
+                &mut txn,
+                &state,
+                &src,
+                0,
+                &[Value::Int64(1), Value::Varchar("Ada".into())],
+            )
+            .unwrap();
+            write_row_and_indexes_visible(
+                &mut txn,
+                &state,
+                &src,
+                0,
+                &[Value::Int64(2), Value::Varchar("Linus".into())],
+            )
+            .unwrap();
             txn.commit().unwrap();
         }
-        run_sql_ddl(&storage, &catalog, &cfg, "CREATE TABLE ctas_demo AS SELECT id, name FROM src WHERE id = 2");
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "CREATE TABLE ctas_demo AS SELECT id, name FROM src WHERE id = 2",
+        );
         let state = catalog.pin();
         let ctas = state.table("DEFAULT", "CTAS_DEMO").unwrap();
         assert_eq!(ctas.columns.iter().filter(|c| !c.hidden).count(), 2);
@@ -5095,9 +5251,17 @@ mod tests {
         let catalog = crate::catalog::Catalog::load(&storage).unwrap();
         let cfg = oracle_cfg();
 
-        run_sql_ddl(&storage, &catalog, &cfg, "CREATE GLOBAL TEMPORARY TABLE gtt_demo (id NUMBER) ON COMMIT PRESERVE ROWS");
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "CREATE GLOBAL TEMPORARY TABLE gtt_demo (id NUMBER) ON COMMIT PRESERVE ROWS",
+        );
         let gtt = catalog.table("DEFAULT", "GTT_DEMO").unwrap();
-        assert_eq!(catalog.pin().temporary_scope(gtt.id), Some(TempTableScope::PreserveRows));
+        assert_eq!(
+            catalog.pin().temporary_scope(gtt.id),
+            Some(TempTableScope::PreserveRows)
+        );
 
         run_sql_ddl(
             &storage,
@@ -5133,7 +5297,11 @@ mod tests {
         let t = catalog.table("DEFAULT", "ID_TBL").unwrap();
         let identity = catalog.pin().column_identity(t.id, "ID").unwrap().clone();
         assert_eq!(identity.generation, IdentityGeneration::Always);
-        assert!(catalog.sequence(&identity.sequence_schema, &identity.sequence_name).is_some());
+        assert!(
+            catalog
+                .sequence(&identity.sequence_schema, &identity.sequence_name)
+                .is_some()
+        );
 
         run_sql_ddl(
             &storage,
@@ -5148,7 +5316,11 @@ mod tests {
         );
 
         run_sql_ddl(&storage, &catalog, &cfg, "DROP TABLE id_tbl");
-        assert!(catalog.sequence(&identity.sequence_schema, &identity.sequence_name).is_none());
+        assert!(
+            catalog
+                .sequence(&identity.sequence_schema, &identity.sequence_name)
+                .is_none()
+        );
     }
 
     #[test]
@@ -5157,24 +5329,85 @@ mod tests {
         let catalog = crate::catalog::Catalog::load(&storage).unwrap();
         let cfg = oracle_cfg();
 
-        run_sql_ddl(&storage, &catalog, &cfg, "CREATE TABLE alt_t (id NUMBER, code VARCHAR2(5))");
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "CREATE TABLE alt_t (id NUMBER, code VARCHAR2(5))",
+        );
         {
             let mut txn = storage.begin().unwrap();
             let state = catalog.pin();
             let tbl = state.table("DEFAULT", "ALT_T").unwrap();
-            write_row_and_indexes_visible(&mut txn, &state, &tbl, 0, &[Value::Int64(1), Value::Varchar("ab".into()), Value::Int64(1)]).unwrap();
+            write_row_and_indexes_visible(
+                &mut txn,
+                &state,
+                &tbl,
+                0,
+                &[
+                    Value::Int64(1),
+                    Value::Varchar("ab".into()),
+                    Value::Int64(1),
+                ],
+            )
+            .unwrap();
             txn.commit().unwrap();
         }
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t ADD (label VARCHAR2(20) DEFAULT 'x')");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t MODIFY (code VARCHAR2(50))");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t MODIFY (label DEFAULT 'revised')");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t ADD CONSTRAINT alt_t_pk PRIMARY KEY (id)");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t ADD CONSTRAINT alt_t_uq UNIQUE (code)");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t RENAME COLUMN label TO tag");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t SET UNUSED (tag)");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t DROP CONSTRAINT alt_t_uq");
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t ADD (label VARCHAR2(20) DEFAULT 'x')",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t MODIFY (code VARCHAR2(50))",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t MODIFY (label DEFAULT 'revised')",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t ADD CONSTRAINT alt_t_pk PRIMARY KEY (id)",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t ADD CONSTRAINT alt_t_uq UNIQUE (code)",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t RENAME COLUMN label TO tag",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t SET UNUSED (tag)",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t DROP CONSTRAINT alt_t_uq",
+        );
         run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t DROP (code)");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER TABLE alt_t RENAME TO alt_t2");
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER TABLE alt_t RENAME TO alt_t2",
+        );
 
         let state = catalog.pin();
         assert!(state.table("DEFAULT", "ALT_T").is_none());
@@ -5190,18 +5423,44 @@ mod tests {
         let catalog = crate::catalog::Catalog::load(&storage).unwrap();
         let cfg = oracle_cfg();
 
-        run_sql_ddl(&storage, &catalog, &cfg, "CREATE TABLE p (id NUMBER, name VARCHAR2(20))");
-        run_sql_ddl(&storage, &catalog, &cfg, "COMMENT ON TABLE p IS 'people table'");
-        run_sql_ddl(&storage, &catalog, &cfg, "COMMENT ON COLUMN p.name IS 'person name'");
-        assert_eq!(catalog.table_comment("DEFAULT", "P").as_deref(), Some("people table"));
-        assert_eq!(catalog.column_comment("DEFAULT", "P", "NAME").as_deref(), Some("person name"));
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "CREATE TABLE p (id NUMBER, name VARCHAR2(20))",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "COMMENT ON TABLE p IS 'people table'",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "COMMENT ON COLUMN p.name IS 'person name'",
+        );
+        assert_eq!(
+            catalog.table_comment("DEFAULT", "P").as_deref(),
+            Some("people table")
+        );
+        assert_eq!(
+            catalog.column_comment("DEFAULT", "P", "NAME").as_deref(),
+            Some("person name")
+        );
 
         run_sql_ddl(&storage, &catalog, &cfg, "CREATE SYNONYM p_syn FOR p");
         assert_eq!(
             catalog.resolve_synonym_target("DEFAULT", "P_SYN"),
             Some(("DEFAULT".into(), "P".into()))
         );
-        run_sql_ddl(&storage, &catalog, &cfg, "CREATE OR REPLACE SYNONYM p_syn FOR other_t");
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "CREATE OR REPLACE SYNONYM p_syn FOR other_t",
+        );
         assert_eq!(
             catalog.resolve_synonym_target("DEFAULT", "P_SYN"),
             Some(("DEFAULT".into(), "OTHER_T".into()))
@@ -5209,8 +5468,18 @@ mod tests {
         run_sql_ddl(&storage, &catalog, &cfg, "DROP SYNONYM p_syn");
         assert!(catalog.synonym("DEFAULT", "P_SYN").is_none());
 
-        run_sql_ddl(&storage, &catalog, &cfg, "CREATE SEQUENCE s1 START WITH 1 INCREMENT BY 1");
-        run_sql_ddl(&storage, &catalog, &cfg, "ALTER SEQUENCE s1 INCREMENT BY 5 MAXVALUE 100 MINVALUE 1 CACHE 10 CYCLE");
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "CREATE SEQUENCE s1 START WITH 1 INCREMENT BY 1",
+        );
+        run_sql_ddl(
+            &storage,
+            &catalog,
+            &cfg,
+            "ALTER SEQUENCE s1 INCREMENT BY 5 MAXVALUE 100 MINVALUE 1 CACHE 10 CYCLE",
+        );
         let seq = catalog.sequence("DEFAULT", "S1").unwrap();
         assert_eq!(seq.increment, 5);
         assert_eq!(seq.max_value, Some(100));
@@ -5219,7 +5488,10 @@ mod tests {
         let err = parse_oracle_ddl_statement("ALTER SEQUENCE s1 START WITH 99").unwrap_err();
         assert!(matches!(
             err,
-            DbError::Sequence { fault: SequenceFault::StartNotAlterable, .. }
+            DbError::Sequence {
+                fault: SequenceFault::StartNotAlterable,
+                ..
+            }
         ));
     }
 }

@@ -44,7 +44,9 @@ pub(crate) fn column(meta: &ColumnMeta) -> Column {
         colflags |= ColumnFlags::NOT_NULL_FLAG;
     }
     let decimals = match &meta.data_type {
-        DataType::Decimal { scale: Some(scale), .. } => u8::try_from(*scale).unwrap_or(0),
+        DataType::Decimal {
+            scale: Some(scale), ..
+        } => u8::try_from(*scale).unwrap_or(0),
         _ => 0,
     };
     Column {
@@ -103,8 +105,12 @@ pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
             datetime(utc_micros).map_or(Cell::Null, Cell::DateTime)
         }
         Value::Time(micros) => Cell::Time(micros),
-        Value::IntervalYm(months) => Cell::Text(trixdb_core::datetime::interval_ym_to_string(months)),
-        Value::IntervalDs(micros) => Cell::Text(trixdb_core::datetime::interval_ds_to_string(micros)),
+        Value::IntervalYm(months) => {
+            Cell::Text(trixdb_core::datetime::interval_ym_to_string(months))
+        }
+        Value::IntervalDs(micros) => {
+            Cell::Text(trixdb_core::datetime::interval_ds_to_string(micros))
+        }
     }
 }
 
@@ -462,14 +468,14 @@ pub(crate) fn param_value(param: ParamValue<'_>) -> Result<Value, DbError> {
     Ok(match param.value.into_inner() {
         ValueInner::NULL => Value::Null,
         ValueInner::Int(v) => Value::Int64(v),
-        ValueInner::UInt(v) => match i64::try_from(v) {
-            Ok(v) => Value::Int64(v),
-            Err(_) => Value::Decimal(
-                v.to_string()
-                    .parse()
-                    .map_err(|_| DbError::TypeMismatch("unsigned parameter out of range".into()))?,
-            ),
-        },
+        ValueInner::UInt(v) => {
+            match i64::try_from(v) {
+                Ok(v) => Value::Int64(v),
+                Err(_) => Value::Decimal(v.to_string().parse().map_err(|_| {
+                    DbError::TypeMismatch("unsigned parameter out of range".into())
+                })?),
+            }
+        }
         ValueInner::Double(v) => Value::Float64(v),
         ValueInner::Bytes(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) if !blob => Value::Varchar(text.to_string()),
@@ -492,7 +498,11 @@ fn parse_datetime(bytes: &[u8]) -> Result<i64, DbError> {
     let year = i32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
     let (month, day) = (u32::from(bytes[2]), u32::from(bytes[3]));
     let (hour, minute, second) = if bytes.len() >= 7 {
-        (u32::from(bytes[4]), u32::from(bytes[5]), u32::from(bytes[6]))
+        (
+            u32::from(bytes[4]),
+            u32::from(bytes[5]),
+            u32::from(bytes[6]),
+        )
     } else {
         (0, 0, 0)
     };
@@ -516,12 +526,12 @@ fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {
     }
     let negative = bytes[0] != 0;
     let days = i64::from(u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]));
-    let seconds = days * 86_400
-        + i64::from(bytes[5]) * 3600
-        + i64::from(bytes[6]) * 60
-        + i64::from(bytes[7]);
+    let seconds =
+        days * 86_400 + i64::from(bytes[5]) * 3600 + i64::from(bytes[6]) * 60 + i64::from(bytes[7]);
     let micros = if bytes.len() >= 12 {
-        i64::from(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]))
+        i64::from(u32::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11],
+        ]))
     } else {
         0
     };
@@ -532,11 +542,8 @@ fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {
 /// The protocol error for a condition surfaced in `phase`: number, SQLSTATE
 /// and text all come from the MySQL renderer.
 pub(crate) fn wire_error(error: &DbError, phase: Phase) -> (ErrorKind, Vec<u8>) {
-    let diagnostic = trixdb_engine::mysql::diagnose(
-        error,
-        &FaultContext::in_phase(phase),
-        &Default::default(),
-    );
+    let diagnostic =
+        trixdb_engine::mysql::diagnose(error, &FaultContext::in_phase(phase), &Default::default());
     (kind_for(diagnostic.code), diagnostic.text.into_bytes())
 }
 
@@ -604,9 +611,14 @@ mod encoder_tests {
         assert_eq!(cells[1], Cell::Null);
         // Binary row: 0x00 header, one NULL-map byte for two columns, 8-byte
         // little-endian integer; the NULL column contributes no payload bytes.
-        assert_eq!(encoder.wire_row_bytes(&cells, ResultMode::Binary), 1 + 1 + 8);
+        assert_eq!(
+            encoder.wire_row_bytes(&cells, ResultMode::Binary),
+            1 + 1 + 8
+        );
         let mut binary = Vec::new();
-        cells[0].to_mysql_bin(&mut binary, &encoder.columns()[0]).unwrap();
+        cells[0]
+            .to_mysql_bin(&mut binary, &encoder.columns()[0])
+            .unwrap();
         assert_eq!(binary, 7i64.to_le_bytes());
         let mut null_text = Vec::new();
         cells[1].to_mysql_text(&mut null_text).unwrap();
@@ -617,20 +629,36 @@ mod encoder_tests {
     fn exact_numeric_timezone_embedded_nul_and_long_heading_bytes() {
         let long_name = "c".repeat(300);
         let schema = vec![
-            meta(&long_name, DataType::Decimal { precision: Some(38), scale: Some(18) }, false),
+            meta(
+                &long_name,
+                DataType::Decimal {
+                    precision: Some(38),
+                    scale: Some(18),
+                },
+                false,
+            ),
             meta("tz", DataType::TimestampTz { precision: 6 }, true),
             meta("text", DataType::Varchar { max_len: None }, true),
         ];
         let encoder = RowEncoder::new(&schema).unwrap();
         assert_eq!(encoder.columns()[0].column, long_name);
-        assert_eq!(encoder.columns()[0].coltype, ColumnType::MYSQL_TYPE_NEWDECIMAL);
-        assert_eq!(encoder.columns()[1].coltype, ColumnType::MYSQL_TYPE_DATETIME);
+        assert_eq!(
+            encoder.columns()[0].coltype,
+            ColumnType::MYSQL_TYPE_NEWDECIMAL
+        );
+        assert_eq!(
+            encoder.columns()[1].coltype,
+            ColumnType::MYSQL_TYPE_DATETIME
+        );
 
         let decimal = "-12345678901234567890.123456789012345678";
         let cells = encoder
             .encode_row(vec![
                 Value::Decimal(decimal.parse().unwrap()),
-                Value::TimestampTz { utc_micros: 0, offset_minutes: -210 },
+                Value::TimestampTz {
+                    utc_micros: 0,
+                    offset_minutes: -210,
+                },
                 Value::Varchar("a\0b".into()),
             ])
             .unwrap();
@@ -646,14 +674,24 @@ mod encoder_tests {
         let mut nul_text = Vec::new();
         cells[2].to_mysql_text(&mut nul_text).unwrap();
         assert_eq!(nul_text, vec![3, b'a', 0, b'b']);
-        assert_eq!(encoder.wire_row_bytes(&cells, ResultMode::Text), decimal_text.len() + tz_text.len() + nul_text.len());
+        assert_eq!(
+            encoder.wire_row_bytes(&cells, ResultMode::Text),
+            decimal_text.len() + tz_text.len() + nul_text.len()
+        );
     }
 
     #[test]
     fn loosely_inferred_values_are_converted_to_the_described_type() {
         let schema = vec![
             meta("total", DataType::Int64, true),
-            meta("price", DataType::Decimal { precision: None, scale: None }, true),
+            meta(
+                "price",
+                DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+                true,
+            ),
             meta("label", DataType::Varchar { max_len: None }, true),
         ];
         let encoder = RowEncoder::new(&schema).unwrap();
@@ -664,13 +702,29 @@ mod encoder_tests {
                 Value::Int64(9),
             ])
             .unwrap();
-        assert_eq!(cells, [Cell::Int(42), Cell::Text("7".into()), Cell::Text("9".into())]);
+        assert_eq!(
+            cells,
+            [
+                Cell::Int(42),
+                Cell::Text("7".into()),
+                Cell::Text("9".into())
+            ]
+        );
         // A fraction cannot travel in an 8-byte integer slot.
-        assert!(encoder
-            .encode_row(vec![Value::Decimal("1.5".parse().unwrap()), Value::Null, Value::Null])
-            .is_err());
+        assert!(
+            encoder
+                .encode_row(vec![
+                    Value::Decimal("1.5".parse().unwrap()),
+                    Value::Null,
+                    Value::Null
+                ])
+                .is_err()
+        );
         let tiny = RowEncoder::new(&[meta("t", DataType::Unsigned { bits: 8 }, true)]).unwrap();
-        assert_eq!(tiny.encode_row(vec![Value::Int64(255)]).unwrap(), [Cell::Int(255)]);
+        assert_eq!(
+            tiny.encode_row(vec![Value::Int64(255)]).unwrap(),
+            [Cell::Int(255)]
+        );
         assert!(tiny.encode_row(vec![Value::Int64(256)]).is_err());
     }
 
@@ -681,8 +735,14 @@ mod encoder_tests {
         assert!(encoder.encode_row(vec![]).is_err());
         assert!(encoder.encode_row(vec![Value::Null]).is_err());
         let nullable = RowEncoder::new(&[meta("id", DataType::Int64, true)]).unwrap();
-        assert!(nullable.encode_row(vec![Value::Varchar("7".into())]).is_err());
-        assert!(ColumnEncoder::new(&meta(&"x".repeat(64 * 1024 + 1), DataType::Int64, true)).is_err());
+        assert!(
+            nullable
+                .encode_row(vec![Value::Varchar("7".into())])
+                .is_err()
+        );
+        assert!(
+            ColumnEncoder::new(&meta(&"x".repeat(64 * 1024 + 1), DataType::Int64, true)).is_err()
+        );
     }
 }
 
@@ -708,7 +768,10 @@ mod tests {
         ];
         let encoder = RowEncoder::new(&schema).unwrap();
         assert_eq!(encoder.columns()[0].column, heading);
-        assert_eq!(encoder.columns()[0].coltype, ColumnType::MYSQL_TYPE_NEWDECIMAL);
+        assert_eq!(
+            encoder.columns()[0].coltype,
+            ColumnType::MYSQL_TYPE_NEWDECIMAL
+        );
 
         let exact = "12345678901234567890.000000001";
         let cells = encoder

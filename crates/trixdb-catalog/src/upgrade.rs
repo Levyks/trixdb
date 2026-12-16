@@ -214,138 +214,522 @@ pub mod tag_registry {
     use super::TagDoc;
 
     pub const METADATA_KEYS: &[TagDoc] = &[
-        TagDoc { tag: KEY_TABLE_CATALOG, name: "key_codec.META_TABLE_CATALOG", note: "table catalog payload [0x10][table_id u32]" },
-        TagDoc { tag: KEY_NAME_INDEX, name: "key_codec.META_NAME_INDEX", note: "name -> id index [0x11][schema][0][name]" },
-        TagDoc { tag: KEY_PARTITION, name: "key_codec.META_PARTITION", note: "partition metadata [0x12][table_id][partition_id]" },
-        TagDoc { tag: KEY_SEQUENCE_RUNTIME, name: "key_codec.META_SEQUENCE", note: "sequence runtime value" },
-        TagDoc { tag: KEY_2PC_WAL, name: "key_codec.META_2PC_WAL", note: "multi-partition roll-forward WAL" },
-        TagDoc { tag: META_COUNTER, name: "META_COUNTER", note: "id counters [0x15][name]" },
-        TagDoc { tag: META_SEQUENCE_CATALOG, name: "META_SEQUENCE_CATALOG", note: "sequence definitions" },
-        TagDoc { tag: META_CATALOG_HEADER, name: "META_CATALOG_HEADER", note: "12-byte CatalogHeader; shares leading byte 0x17 with redb partition lifecycle [0x17][partition u64]" },
-        TagDoc { tag: META_PARTITION_BUCKET, name: "META_PARTITION_BUCKET", note: "interval partition bucket guard" },
-        TagDoc { tag: META_VIEW_CATALOG, name: "META_VIEW_CATALOG", note: "view definitions [0x19][view_id]" },
-        TagDoc { tag: META_STORAGE_FORMAT_MARKER, name: "kv::FORMAT_MARKER_KEY", note: "storage-owned marker key, value b\"TRIXDB\\x01\"" },
-        TagDoc { tag: META_NAMESPACE_CATALOG, name: "META_NAMESPACE_CATALOG", note: "schema -> stable user id" },
-        TagDoc { tag: META_PRINCIPAL, name: "META_PRINCIPAL", note: "principal records" },
-        TagDoc { tag: META_GRANT, name: "META_GRANT", note: "grant records" },
-        TagDoc { tag: META_PASSWORD, name: "META_PASSWORD", note: "password verifiers" },
-        TagDoc { tag: META_COMMENT_CATALOG, name: "META_COMMENT_CATALOG", note: "table/column comments" },
-        TagDoc { tag: META_SYNONYM_CATALOG, name: "META_SYNONYM_CATALOG", note: "synonym targets" },
-        TagDoc { tag: META_TABLE_EXT_CATALOG, name: "META_TABLE_EXT_CATALOG", note: "table extras [0x21][table_id]" },
-        TagDoc { tag: META_PROGRAM_UNIT_CATALOG, name: "META_PROGRAM_UNIT_CATALOG", note: "stored program units [0x22][kind][schema][0][name]" },
-        TagDoc { tag: META_UPGRADE_PENDING, name: "META_UPGRADE_PENDING", note: "incomplete copy-upgrade marker [0x23]" },
+        TagDoc {
+            tag: KEY_TABLE_CATALOG,
+            name: "key_codec.META_TABLE_CATALOG",
+            note: "table catalog payload [0x10][table_id u32]",
+        },
+        TagDoc {
+            tag: KEY_NAME_INDEX,
+            name: "key_codec.META_NAME_INDEX",
+            note: "name -> id index [0x11][schema][0][name]",
+        },
+        TagDoc {
+            tag: KEY_PARTITION,
+            name: "key_codec.META_PARTITION",
+            note: "partition metadata [0x12][table_id][partition_id]",
+        },
+        TagDoc {
+            tag: KEY_SEQUENCE_RUNTIME,
+            name: "key_codec.META_SEQUENCE",
+            note: "sequence runtime value",
+        },
+        TagDoc {
+            tag: KEY_2PC_WAL,
+            name: "key_codec.META_2PC_WAL",
+            note: "multi-partition roll-forward WAL",
+        },
+        TagDoc {
+            tag: META_COUNTER,
+            name: "META_COUNTER",
+            note: "id counters [0x15][name]",
+        },
+        TagDoc {
+            tag: META_SEQUENCE_CATALOG,
+            name: "META_SEQUENCE_CATALOG",
+            note: "sequence definitions",
+        },
+        TagDoc {
+            tag: META_CATALOG_HEADER,
+            name: "META_CATALOG_HEADER",
+            note: "12-byte CatalogHeader; shares leading byte 0x17 with redb partition lifecycle [0x17][partition u64]",
+        },
+        TagDoc {
+            tag: META_PARTITION_BUCKET,
+            name: "META_PARTITION_BUCKET",
+            note: "interval partition bucket guard",
+        },
+        TagDoc {
+            tag: META_VIEW_CATALOG,
+            name: "META_VIEW_CATALOG",
+            note: "view definitions [0x19][view_id]",
+        },
+        TagDoc {
+            tag: META_STORAGE_FORMAT_MARKER,
+            name: "kv::FORMAT_MARKER_KEY",
+            note: "storage-owned marker key, value b\"TRIXDB\\x01\"",
+        },
+        TagDoc {
+            tag: META_NAMESPACE_CATALOG,
+            name: "META_NAMESPACE_CATALOG",
+            note: "schema -> stable user id",
+        },
+        TagDoc {
+            tag: META_PRINCIPAL,
+            name: "META_PRINCIPAL",
+            note: "principal records",
+        },
+        TagDoc {
+            tag: META_GRANT,
+            name: "META_GRANT",
+            note: "grant records",
+        },
+        TagDoc {
+            tag: META_PASSWORD,
+            name: "META_PASSWORD",
+            note: "password verifiers",
+        },
+        TagDoc {
+            tag: META_COMMENT_CATALOG,
+            name: "META_COMMENT_CATALOG",
+            note: "table/column comments",
+        },
+        TagDoc {
+            tag: META_SYNONYM_CATALOG,
+            name: "META_SYNONYM_CATALOG",
+            note: "synonym targets",
+        },
+        TagDoc {
+            tag: META_TABLE_EXT_CATALOG,
+            name: "META_TABLE_EXT_CATALOG",
+            note: "table extras [0x21][table_id]",
+        },
+        TagDoc {
+            tag: META_PROGRAM_UNIT_CATALOG,
+            name: "META_PROGRAM_UNIT_CATALOG",
+            note: "stored program units [0x22][kind][schema][0][name]",
+        },
+        TagDoc {
+            tag: META_UPGRADE_PENDING,
+            name: "META_UPGRADE_PENDING",
+            note: "incomplete copy-upgrade marker [0x23]",
+        },
     ];
 
     /// Records that are not TLV objects. `tag` is the key prefix.
     pub const RECORD_LAYOUTS: &[TagDoc] = &[
-        TagDoc { tag: META_NAMESPACE_CATALOG, name: "namespace", note: "key [0x1B][schema]; value user id u64 BE" },
-        TagDoc { tag: META_PRINCIPAL, name: "principal", note: "key [0x1C][name]; value [kind 1 user, 2 role][id u64 BE][version u64 BE]; 9-byte legacy value is version 0" },
-        TagDoc { tag: META_GRANT, name: "grant", note: "key [0x1D][grantee u64][grantor u64][privilege 1 system name, 2 role u64, 3 class action object, 4 owner 0 name]; value [option u8][version u64 BE]; 1-byte legacy value is version 0" },
-        TagDoc { tag: META_PASSWORD, name: "password", note: "key [0x1E][user id u64 BE]; value postcard PasswordVerifiers" },
-        TagDoc { tag: META_COMMENT_CATALOG, name: "comment", note: "key [0x1F][1 table, 2 column][schema][0][table]([0][column]); value [0xFF][version u64 BE][text]; bare UTF-8 legacy value is version 0" },
-        TagDoc { tag: META_SYNONYM_CATALOG, name: "synonym", note: "key [0x20][schema][0][name]; value [target schema][0][target name][0][version u64 BE]; legacy value has no version trailer" },
+        TagDoc {
+            tag: META_NAMESPACE_CATALOG,
+            name: "namespace",
+            note: "key [0x1B][schema]; value user id u64 BE",
+        },
+        TagDoc {
+            tag: META_PRINCIPAL,
+            name: "principal",
+            note: "key [0x1C][name]; value [kind 1 user, 2 role][id u64 BE][version u64 BE]; 9-byte legacy value is version 0",
+        },
+        TagDoc {
+            tag: META_GRANT,
+            name: "grant",
+            note: "key [0x1D][grantee u64][grantor u64][privilege 1 system name, 2 role u64, 3 class action object, 4 owner 0 name]; value [option u8][version u64 BE]; 1-byte legacy value is version 0",
+        },
+        TagDoc {
+            tag: META_PASSWORD,
+            name: "password",
+            note: "key [0x1E][user id u64 BE]; value postcard PasswordVerifiers",
+        },
+        TagDoc {
+            tag: META_COMMENT_CATALOG,
+            name: "comment",
+            note: "key [0x1F][1 table, 2 column][schema][0][table]([0][column]); value [0xFF][version u64 BE][text]; bare UTF-8 legacy value is version 0",
+        },
+        TagDoc {
+            tag: META_SYNONYM_CATALOG,
+            name: "synonym",
+            note: "key [0x20][schema][0][name]; value [target schema][0][target name][0][version u64 BE]; legacy value has no version trailer",
+        },
     ];
 
     pub const VIEW_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "id", note: "u32" },
-        TagDoc { tag: 2, name: "schema", note: "string" },
-        TagDoc { tag: 3, name: "name", note: "string" },
-        TagDoc { tag: 4, name: "query_sql", note: "stored query text" },
-        TagDoc { tag: 5, name: "columns", note: "nested list of ColumnDef" },
-        TagDoc { tag: 6, name: "creation", note: "CreationContext" },
-        TagDoc { tag: 7, name: "spelling", note: "declared view spelling" },
-        TagDoc { tag: VIEW_DEFINITION_VERSION, name: "definition_version", note: "u64; absent = 0" },
+        TagDoc {
+            tag: 1,
+            name: "id",
+            note: "u32",
+        },
+        TagDoc {
+            tag: 2,
+            name: "schema",
+            note: "string",
+        },
+        TagDoc {
+            tag: 3,
+            name: "name",
+            note: "string",
+        },
+        TagDoc {
+            tag: 4,
+            name: "query_sql",
+            note: "stored query text",
+        },
+        TagDoc {
+            tag: 5,
+            name: "columns",
+            note: "nested list of ColumnDef",
+        },
+        TagDoc {
+            tag: 6,
+            name: "creation",
+            note: "CreationContext",
+        },
+        TagDoc {
+            tag: 7,
+            name: "spelling",
+            note: "declared view spelling",
+        },
+        TagDoc {
+            tag: VIEW_DEFINITION_VERSION,
+            name: "definition_version",
+            note: "u64; absent = 0",
+        },
     ];
 
     pub const SEQUENCE_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "id", note: "u32" },
-        TagDoc { tag: 2, name: "schema", note: "string" },
-        TagDoc { tag: 3, name: "name", note: "string" },
-        TagDoc { tag: 4, name: "start", note: "i64" },
-        TagDoc { tag: 5, name: "increment", note: "i64" },
-        TagDoc { tag: 6, name: "min_value", note: "optional i64" },
-        TagDoc { tag: 7, name: "max_value", note: "optional i64" },
-        TagDoc { tag: 8, name: "cycle", note: "bool" },
-        TagDoc { tag: SEQUENCE_DEFINITION_VERSION, name: "definition_version", note: "u64; absent = 0" },
+        TagDoc {
+            tag: 1,
+            name: "id",
+            note: "u32",
+        },
+        TagDoc {
+            tag: 2,
+            name: "schema",
+            note: "string",
+        },
+        TagDoc {
+            tag: 3,
+            name: "name",
+            note: "string",
+        },
+        TagDoc {
+            tag: 4,
+            name: "start",
+            note: "i64",
+        },
+        TagDoc {
+            tag: 5,
+            name: "increment",
+            note: "i64",
+        },
+        TagDoc {
+            tag: 6,
+            name: "min_value",
+            note: "optional i64",
+        },
+        TagDoc {
+            tag: 7,
+            name: "max_value",
+            note: "optional i64",
+        },
+        TagDoc {
+            tag: 8,
+            name: "cycle",
+            note: "bool",
+        },
+        TagDoc {
+            tag: SEQUENCE_DEFINITION_VERSION,
+            name: "definition_version",
+            note: "u64; absent = 0",
+        },
     ];
 
     pub const OBJECT_KINDS: &[TagDoc] = &[
-        TagDoc { tag: OBJECT_TABLE, name: "KIND_TABLE", note: "TableDef TLV envelope" },
-        TagDoc { tag: OBJECT_VIEW, name: "KIND_VIEW", note: "ViewDef TLV envelope" },
-        TagDoc { tag: OBJECT_SEQUENCE, name: "KIND_SEQUENCE", note: "SequenceDef TLV envelope" },
-        TagDoc { tag: OBJECT_PARTITION_META, name: "KIND_PARTITION_META", note: "PartitionMeta TLV envelope" },
-        TagDoc { tag: OBJECT_TABLE_EXTRAS, name: "KIND_TABLE_EXTRAS", note: "TableExtras TLV envelope" },
+        TagDoc {
+            tag: OBJECT_TABLE,
+            name: "KIND_TABLE",
+            note: "TableDef TLV envelope",
+        },
+        TagDoc {
+            tag: OBJECT_VIEW,
+            name: "KIND_VIEW",
+            note: "ViewDef TLV envelope",
+        },
+        TagDoc {
+            tag: OBJECT_SEQUENCE,
+            name: "KIND_SEQUENCE",
+            note: "SequenceDef TLV envelope",
+        },
+        TagDoc {
+            tag: OBJECT_PARTITION_META,
+            name: "KIND_PARTITION_META",
+            note: "PartitionMeta TLV envelope",
+        },
+        TagDoc {
+            tag: OBJECT_TABLE_EXTRAS,
+            name: "KIND_TABLE_EXTRAS",
+            note: "TableExtras TLV envelope",
+        },
     ];
 
     pub const COLUMN_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "name", note: "canonical lookup name" },
-        TagDoc { tag: 2, name: "data_type", note: "canonical DataType bytes" },
-        TagDoc { tag: 3, name: "nullable", note: "bool" },
-        TagDoc { tag: 4, name: "hidden", note: "bool (rowid/function index)" },
-        TagDoc { tag: 5, name: "default_sql", note: "stored default text" },
-        TagDoc { tag: 6, name: "spelling", note: "declared identifier spelling (display only)" },
-        TagDoc { tag: 7, name: "declared", note: "legacy MySQL COLUMN_TYPE declaration provenance" },
-        TagDoc { tag: 8, name: "domain", note: "validated typed Domain TLV (new records)" },
-        TagDoc { tag: 9, name: "domain_provenance", note: "CanonicalType=1, Declaration=2, LegacyUnknown=3" },
-        TagDoc { tag: 10, name: "default_creation", note: "CreationContext of the default; absent = table creation" },
+        TagDoc {
+            tag: 1,
+            name: "name",
+            note: "canonical lookup name",
+        },
+        TagDoc {
+            tag: 2,
+            name: "data_type",
+            note: "canonical DataType bytes",
+        },
+        TagDoc {
+            tag: 3,
+            name: "nullable",
+            note: "bool",
+        },
+        TagDoc {
+            tag: 4,
+            name: "hidden",
+            note: "bool (rowid/function index)",
+        },
+        TagDoc {
+            tag: 5,
+            name: "default_sql",
+            note: "stored default text",
+        },
+        TagDoc {
+            tag: 6,
+            name: "spelling",
+            note: "declared identifier spelling (display only)",
+        },
+        TagDoc {
+            tag: 7,
+            name: "declared",
+            note: "legacy MySQL COLUMN_TYPE declaration provenance",
+        },
+        TagDoc {
+            tag: 8,
+            name: "domain",
+            note: "validated typed Domain TLV (new records)",
+        },
+        TagDoc {
+            tag: 9,
+            name: "domain_provenance",
+            note: "CanonicalType=1, Declaration=2, LegacyUnknown=3",
+        },
+        TagDoc {
+            tag: 10,
+            name: "default_creation",
+            note: "CreationContext of the default; absent = table creation",
+        },
     ];
 
     pub const CREATION_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "dialect", note: "1 Oracle, 2 MySql" },
-        TagDoc { tag: 2, name: "schema", note: "string" },
-        TagDoc { tag: 3, name: "empty_string_as_null", note: "bool byte" },
-        TagDoc { tag: 4, name: "settings", note: "BindSettings; absent = defaults" },
-        TagDoc { tag: 5, name: "owner_id", note: "u64 principal id; absent = none" },
+        TagDoc {
+            tag: 1,
+            name: "dialect",
+            note: "1 Oracle, 2 MySql",
+        },
+        TagDoc {
+            tag: 2,
+            name: "schema",
+            note: "string",
+        },
+        TagDoc {
+            tag: 3,
+            name: "empty_string_as_null",
+            note: "bool byte",
+        },
+        TagDoc {
+            tag: 4,
+            name: "settings",
+            note: "BindSettings; absent = defaults",
+        },
+        TagDoc {
+            tag: 5,
+            name: "owner_id",
+            note: "u64 principal id; absent = none",
+        },
     ];
 
     pub const BIND_SETTINGS_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "date_format", note: "optional string" },
-        TagDoc { tag: 2, name: "timestamp_format", note: "optional string" },
-        TagDoc { tag: 3, name: "time_zone_minutes", note: "i64" },
-        TagDoc { tag: 4, name: "time_zone_region", note: "optional string" },
+        TagDoc {
+            tag: 1,
+            name: "date_format",
+            note: "optional string",
+        },
+        TagDoc {
+            tag: 2,
+            name: "timestamp_format",
+            note: "optional string",
+        },
+        TagDoc {
+            tag: 3,
+            name: "time_zone_minutes",
+            note: "i64",
+        },
+        TagDoc {
+            tag: 4,
+            name: "time_zone_region",
+            note: "optional string",
+        },
     ];
 
     pub const CHECK_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "name", note: "string" },
-        TagDoc { tag: 2, name: "expr_sql", note: "stored predicate text" },
-        TagDoc { tag: 3, name: "creation", note: "CreationContext; absent = table creation" },
-        TagDoc { tag: 4, name: "enabled", note: "bool; absent = enabled" },
-        TagDoc { tag: 5, name: "validated", note: "bool; absent = validated" },
+        TagDoc {
+            tag: 1,
+            name: "name",
+            note: "string",
+        },
+        TagDoc {
+            tag: 2,
+            name: "expr_sql",
+            note: "stored predicate text",
+        },
+        TagDoc {
+            tag: 3,
+            name: "creation",
+            note: "CreationContext; absent = table creation",
+        },
+        TagDoc {
+            tag: 4,
+            name: "enabled",
+            note: "bool; absent = enabled",
+        },
+        TagDoc {
+            tag: 5,
+            name: "validated",
+            note: "bool; absent = validated",
+        },
     ];
 
     pub const COLUMN_EXTRAS_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "name", note: "column name" },
-        TagDoc { tag: 2, name: "default_on_null", note: "bool" },
-        TagDoc { tag: 3, name: "generated_expr_sql", note: "stored expression text" },
-        TagDoc { tag: 4, name: "identity", note: "IdentityDef" },
-        TagDoc { tag: 5, name: "generated_creation", note: "CreationContext; absent = table creation" },
+        TagDoc {
+            tag: 1,
+            name: "name",
+            note: "column name",
+        },
+        TagDoc {
+            tag: 2,
+            name: "default_on_null",
+            note: "bool",
+        },
+        TagDoc {
+            tag: 3,
+            name: "generated_expr_sql",
+            note: "stored expression text",
+        },
+        TagDoc {
+            tag: 4,
+            name: "identity",
+            note: "IdentityDef",
+        },
+        TagDoc {
+            tag: 5,
+            name: "generated_creation",
+            note: "CreationContext; absent = table creation",
+        },
     ];
 
     /// Program unit values are `b"TXPU\x01"` followed by these fields; a value
     /// without the magic is legacy raw source.
     pub const PROGRAM_UNIT_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "creation", note: "CreationContext" },
-        TagDoc { tag: 2, name: "rights", note: "1 Definer, 2 CurrentUser" },
-        TagDoc { tag: 3, name: "owner_id", note: "u64 principal id; 0 none" },
-        TagDoc { tag: 4, name: "source", note: "CREATE text" },
-        TagDoc { tag: 5, name: "definition_version", note: "u64; absent = legacy version 0" },
-        TagDoc { tag: 6, name: "references", note: "nested list of schema NUL name; absent = none" },
+        TagDoc {
+            tag: 1,
+            name: "creation",
+            note: "CreationContext",
+        },
+        TagDoc {
+            tag: 2,
+            name: "rights",
+            note: "1 Definer, 2 CurrentUser",
+        },
+        TagDoc {
+            tag: 3,
+            name: "owner_id",
+            note: "u64 principal id; 0 none",
+        },
+        TagDoc {
+            tag: 4,
+            name: "source",
+            note: "CREATE text",
+        },
+        TagDoc {
+            tag: 5,
+            name: "definition_version",
+            note: "u64; absent = legacy version 0",
+        },
+        TagDoc {
+            tag: 6,
+            name: "references",
+            note: "nested list of schema NUL name; absent = none",
+        },
     ];
 
     pub const TABLE_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "id", note: "u32" },
-        TagDoc { tag: 2, name: "schema", note: "string" },
-        TagDoc { tag: 3, name: "name", note: "string" },
-        TagDoc { tag: 4, name: "columns", note: "nested list of ColumnDef" },
-        TagDoc { tag: 5, name: "primary_key", note: "column slots u32 BE list" },
-        TagDoc { tag: 6, name: "indexes", note: "nested list of IndexDef" },
-        TagDoc { tag: 7, name: "partition", note: "optional PartitionSpec" },
-        TagDoc { tag: 8, name: "creation", note: "CreationContext" },
-        TagDoc { tag: 9, name: "spelling", note: "declared table spelling" },
-        TagDoc { tag: 10, name: "checks", note: "nested list of CheckDef" },
-        TagDoc { tag: 11, name: "foreign_keys", note: "nested list of ForeignKeyDef" },
-        TagDoc { tag: 12, name: "definition_version", note: "u64; absent = legacy version 0" },
-        TagDoc { tag: 13, name: "dependencies", note: "nested list: 1 kind, 2 name, 3 target id, 4 version" },
+        TagDoc {
+            tag: 1,
+            name: "id",
+            note: "u32",
+        },
+        TagDoc {
+            tag: 2,
+            name: "schema",
+            note: "string",
+        },
+        TagDoc {
+            tag: 3,
+            name: "name",
+            note: "string",
+        },
+        TagDoc {
+            tag: 4,
+            name: "columns",
+            note: "nested list of ColumnDef",
+        },
+        TagDoc {
+            tag: 5,
+            name: "primary_key",
+            note: "column slots u32 BE list",
+        },
+        TagDoc {
+            tag: 6,
+            name: "indexes",
+            note: "nested list of IndexDef",
+        },
+        TagDoc {
+            tag: 7,
+            name: "partition",
+            note: "optional PartitionSpec",
+        },
+        TagDoc {
+            tag: 8,
+            name: "creation",
+            note: "CreationContext",
+        },
+        TagDoc {
+            tag: 9,
+            name: "spelling",
+            note: "declared table spelling",
+        },
+        TagDoc {
+            tag: 10,
+            name: "checks",
+            note: "nested list of CheckDef",
+        },
+        TagDoc {
+            tag: 11,
+            name: "foreign_keys",
+            note: "nested list of ForeignKeyDef",
+        },
+        TagDoc {
+            tag: 12,
+            name: "definition_version",
+            note: "u64; absent = legacy version 0",
+        },
+        TagDoc {
+            tag: 13,
+            name: "dependencies",
+            note: "nested list: 1 kind, 2 name, 3 target id, 4 version",
+        },
     ];
 
     /// Object version fields of the view and sequence envelopes.
@@ -353,47 +737,187 @@ pub mod tag_registry {
     pub const SEQUENCE_DEFINITION_VERSION: u8 = 9;
 
     pub const INDEX_FIELDS: &[TagDoc] = &[
-        TagDoc { tag: 1, name: "id", note: "u32" },
-        TagDoc { tag: 2, name: "name", note: "string" },
-        TagDoc { tag: 3, name: "columns", note: "nested IndexColumnDef list" },
-        TagDoc { tag: 4, name: "unique", note: "bool" },
-        TagDoc { tag: 5, name: "kind", note: "1 PrimaryAlias, 2 Secondary" },
-        TagDoc { tag: 6, name: "nulls", note: "1 ExemptAllNull, 2 ExemptAnyNull" },
-        TagDoc { tag: 7, name: "spelling", note: "declared index spelling" },
-        TagDoc { tag: 8, name: "constraint", note: "1 PrimaryKey, 2 Unique, absent bare index" },
-        TagDoc { tag: 9, name: "enabled", note: "bool; absent = enabled" },
-        TagDoc { tag: 10, name: "validated", note: "bool; absent = validated" },
+        TagDoc {
+            tag: 1,
+            name: "id",
+            note: "u32",
+        },
+        TagDoc {
+            tag: 2,
+            name: "name",
+            note: "string",
+        },
+        TagDoc {
+            tag: 3,
+            name: "columns",
+            note: "nested IndexColumnDef list",
+        },
+        TagDoc {
+            tag: 4,
+            name: "unique",
+            note: "bool",
+        },
+        TagDoc {
+            tag: 5,
+            name: "kind",
+            note: "1 PrimaryAlias, 2 Secondary",
+        },
+        TagDoc {
+            tag: 6,
+            name: "nulls",
+            note: "1 ExemptAllNull, 2 ExemptAnyNull",
+        },
+        TagDoc {
+            tag: 7,
+            name: "spelling",
+            note: "declared index spelling",
+        },
+        TagDoc {
+            tag: 8,
+            name: "constraint",
+            note: "1 PrimaryKey, 2 Unique, absent bare index",
+        },
+        TagDoc {
+            tag: 9,
+            name: "enabled",
+            note: "bool; absent = enabled",
+        },
+        TagDoc {
+            tag: 10,
+            name: "validated",
+            note: "bool; absent = validated",
+        },
     ];
 
     pub const DATATYPE_TAGS: &[TagDoc] = &[
-        TagDoc { tag: DATA_TYPE_DECIMAL, name: "Decimal", note: "optional precision u8, optional scale i8" },
-        TagDoc { tag: DATA_TYPE_INT64, name: "Int64", note: "empty payload" },
-        TagDoc { tag: DATA_TYPE_FLOAT64, name: "Float64", note: "empty payload" },
-        TagDoc { tag: DATA_TYPE_VARCHAR, name: "Varchar", note: "presence + optional max_len u32" },
-        TagDoc { tag: DATA_TYPE_TIMESTAMP, name: "Timestamp", note: "precision u8 <= 9" },
-        TagDoc { tag: DATA_TYPE_BYTES, name: "Bytes", note: "empty payload" },
-        TagDoc { tag: DATA_TYPE_BOOL, name: "Bool", note: "empty payload" },
-        TagDoc { tag: DATA_TYPE_DATE, name: "Date", note: "Oracle DATE" },
-        TagDoc { tag: DATA_TYPE_DATEONLY, name: "DateOnly", note: "MySQL DATE" },
-        TagDoc { tag: DATA_TYPE_TIMESTAMPTZ, name: "TimestampTz", note: "stored offset" },
-        TagDoc { tag: DATA_TYPE_TIME, name: "Time", note: "precision u8 <= 6" },
-        TagDoc { tag: DATA_TYPE_INTERVAL_YM, name: "IntervalYm", note: "precision u8" },
-        TagDoc { tag: DATA_TYPE_INTERVAL_DS, name: "IntervalDs", note: "day_precision u8, fraction_precision u8" },
-        TagDoc { tag: DATA_TYPE_JSON, name: "Json", note: "empty payload" },
-        TagDoc { tag: DATA_TYPE_UUID, name: "Uuid", note: "empty payload" },
-        TagDoc { tag: DATA_TYPE_UNSIGNED, name: "Unsigned", note: "bits u8 in {8,16,24,32,64}" },
-        TagDoc { tag: DATA_TYPE_ENUM, name: "Enum", note: "length-prefixed UTF-8 members" },
-        TagDoc { tag: DATA_TYPE_TIMESTAMP_LTZ, name: "TimestampLtz", note: "instant/local zone" },
-        TagDoc { tag: DATA_TYPE_BLOB, name: "Blob", note: "binary delivered through a LOB locator" },
+        TagDoc {
+            tag: DATA_TYPE_DECIMAL,
+            name: "Decimal",
+            note: "optional precision u8, optional scale i8",
+        },
+        TagDoc {
+            tag: DATA_TYPE_INT64,
+            name: "Int64",
+            note: "empty payload",
+        },
+        TagDoc {
+            tag: DATA_TYPE_FLOAT64,
+            name: "Float64",
+            note: "empty payload",
+        },
+        TagDoc {
+            tag: DATA_TYPE_VARCHAR,
+            name: "Varchar",
+            note: "presence + optional max_len u32",
+        },
+        TagDoc {
+            tag: DATA_TYPE_TIMESTAMP,
+            name: "Timestamp",
+            note: "precision u8 <= 9",
+        },
+        TagDoc {
+            tag: DATA_TYPE_BYTES,
+            name: "Bytes",
+            note: "empty payload",
+        },
+        TagDoc {
+            tag: DATA_TYPE_BOOL,
+            name: "Bool",
+            note: "empty payload",
+        },
+        TagDoc {
+            tag: DATA_TYPE_DATE,
+            name: "Date",
+            note: "Oracle DATE",
+        },
+        TagDoc {
+            tag: DATA_TYPE_DATEONLY,
+            name: "DateOnly",
+            note: "MySQL DATE",
+        },
+        TagDoc {
+            tag: DATA_TYPE_TIMESTAMPTZ,
+            name: "TimestampTz",
+            note: "stored offset",
+        },
+        TagDoc {
+            tag: DATA_TYPE_TIME,
+            name: "Time",
+            note: "precision u8 <= 6",
+        },
+        TagDoc {
+            tag: DATA_TYPE_INTERVAL_YM,
+            name: "IntervalYm",
+            note: "precision u8",
+        },
+        TagDoc {
+            tag: DATA_TYPE_INTERVAL_DS,
+            name: "IntervalDs",
+            note: "day_precision u8, fraction_precision u8",
+        },
+        TagDoc {
+            tag: DATA_TYPE_JSON,
+            name: "Json",
+            note: "empty payload",
+        },
+        TagDoc {
+            tag: DATA_TYPE_UUID,
+            name: "Uuid",
+            note: "empty payload",
+        },
+        TagDoc {
+            tag: DATA_TYPE_UNSIGNED,
+            name: "Unsigned",
+            note: "bits u8 in {8,16,24,32,64}",
+        },
+        TagDoc {
+            tag: DATA_TYPE_ENUM,
+            name: "Enum",
+            note: "length-prefixed UTF-8 members",
+        },
+        TagDoc {
+            tag: DATA_TYPE_TIMESTAMP_LTZ,
+            name: "TimestampLtz",
+            note: "instant/local zone",
+        },
+        TagDoc {
+            tag: DATA_TYPE_BLOB,
+            name: "Blob",
+            note: "binary delivered through a LOB locator",
+        },
     ];
 
     pub const ROW_AND_KEY_TAGS: &[TagDoc] = &[
-        TagDoc { tag: KIND_ROW, name: "KIND_ROW", note: "row key prefix [table_id][0x01]" },
-        TagDoc { tag: KIND_INDEX, name: "KIND_INDEX", note: "index key prefix [table_id][0x02][index_id]" },
-        TagDoc { tag: KIND_PRIMARY_KEY_GUARD, name: "KIND_PRIMARY_KEY_GUARD", note: "partition-zero PK guard" },
-        TagDoc { tag: KIND_UNIQUE_INDEX_GUARD, name: "KIND_UNIQUE_INDEX_GUARD", note: "partition-zero unique guard" },
-        TagDoc { tag: ROW_FORMAT_V1, name: "ROW_FORMAT_V1", note: "legacy postcard row payload" },
-        TagDoc { tag: ROW_FORMAT_V2, name: "ROW_FORMAT_V2", note: "offset-table row payload" },
+        TagDoc {
+            tag: KIND_ROW,
+            name: "KIND_ROW",
+            note: "row key prefix [table_id][0x01]",
+        },
+        TagDoc {
+            tag: KIND_INDEX,
+            name: "KIND_INDEX",
+            note: "index key prefix [table_id][0x02][index_id]",
+        },
+        TagDoc {
+            tag: KIND_PRIMARY_KEY_GUARD,
+            name: "KIND_PRIMARY_KEY_GUARD",
+            note: "partition-zero PK guard",
+        },
+        TagDoc {
+            tag: KIND_UNIQUE_INDEX_GUARD,
+            name: "KIND_UNIQUE_INDEX_GUARD",
+            note: "partition-zero unique guard",
+        },
+        TagDoc {
+            tag: ROW_FORMAT_V1,
+            name: "ROW_FORMAT_V1",
+            note: "legacy postcard row payload",
+        },
+        TagDoc {
+            tag: ROW_FORMAT_V2,
+            name: "ROW_FORMAT_V2",
+            note: "offset-table row payload",
+        },
     ];
 }
 
@@ -427,9 +951,7 @@ pub fn inspect_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> 
             true,
         ),
     };
-    let incomplete_copy = txn
-        .get(0, &[tag_registry::META_UPGRADE_PENDING])?
-        .is_some();
+    let incomplete_copy = txn.get(0, &[tag_registry::META_UPGRADE_PENDING])?.is_some();
     let compatible = !incomplete_copy && header.check_compatible().is_ok();
     // Inspect through an unchecked state decode so an incompatible newer
     // header still yields a report rather than an error.
@@ -439,7 +961,9 @@ pub fn inspect_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> 
         notes.push("incomplete upgrade copy; discard it and upgrade the source again".into());
     }
     if legacy_v1_format {
-        notes.push("v1 catalog without explicit header; eligible for copy-based upgrade to v2.0".into());
+        notes.push(
+            "v1 catalog without explicit header; eligible for copy-based upgrade to v2.0".into(),
+        );
     }
     if !legacy_v1_format && header.major < CATALOG_MAJOR {
         notes.push(format!(
@@ -557,13 +1081,19 @@ impl DerivedRanges {
     fn new(state: &CatalogState, partition: PartitionId) -> Self {
         let mut ranges = Vec::new();
         for table in state.tables() {
-            ranges.push((key_codec::row_prefix(table.id), key_codec::row_prefix_end(table.id)));
+            ranges.push((
+                key_codec::row_prefix(table.id),
+                key_codec::row_prefix_end(table.id),
+            ));
             for index in table.physical_indexes() {
                 ranges.push(key_codec::index_range(table.id, index.id));
             }
             if partition == 0 {
                 ranges.push(prefix_range(table.id, tag_registry::KIND_PRIMARY_KEY_GUARD));
-                ranges.push(prefix_range(table.id, tag_registry::KIND_UNIQUE_INDEX_GUARD));
+                ranges.push(prefix_range(
+                    table.id,
+                    tag_registry::KIND_UNIQUE_INDEX_GUARD,
+                ));
             }
         }
         ranges.sort_by(|left, right| left.0.cmp(&right.0));
@@ -571,7 +1101,9 @@ impl DerivedRanges {
     }
 
     fn contains(&self, key: &[u8]) -> bool {
-        let next = self.ranges.partition_point(|(start, _)| start.as_slice() <= key);
+        let next = self
+            .ranges
+            .partition_point(|(start, _)| start.as_slice() <= key);
         let Some((_, end)) = next.checked_sub(1).and_then(|index| self.ranges.get(index)) else {
             return false;
         };
@@ -603,7 +1135,12 @@ fn prefix_range(table_id: u32, kind: u8) -> (Vec<u8>, Vec<u8>) {
 pub fn upgrade_catalog_copy(
     source: &Storage,
     dest: &Storage,
-    rebuild: impl FnOnce(&CatalogState, &Transaction, &mut UpgradeWriter<'_>, &[PartitionId]) -> Result<(), DbError>,
+    rebuild: impl FnOnce(
+        &CatalogState,
+        &Transaction,
+        &mut UpgradeWriter<'_>,
+        &[PartitionId],
+    ) -> Result<(), DbError>,
     verify: impl FnOnce(&CatalogState, &Transaction, &Storage) -> Result<(), DbError>,
 ) -> Result<CatalogInspection, DbError> {
     if source.same_storage(dest) {

@@ -6,7 +6,7 @@
 //! corruption: unique violations can never fire for rows the backfill skipped.
 
 use trixdb_core::{DbError, Value};
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -42,17 +42,14 @@ fn index_build_during_open_insert_rejects_stale_writer() {
 
     a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)", &[])
         .unwrap();
-    a.execute("INSERT INTO t VALUES (1, 10)", &[])
-        .unwrap();
+    a.execute("INSERT INTO t VALUES (1, 10)", &[]).unwrap();
     a.commit().unwrap();
 
     // A opens a transaction and inserts row 2 without committing.
-    a.execute("INSERT INTO t VALUES (2, 20)", &[])
-        .unwrap();
+    a.execute("INSERT INTO t VALUES (2, 20)", &[]).unwrap();
 
     // B builds a unique index over the committed content only.
-    b.execute("CREATE UNIQUE INDEX tk ON t (k)", &[])
-        .unwrap();
+    b.execute("CREATE UNIQUE INDEX tk ON t (k)", &[]).unwrap();
 
     // A's reads must still see row 1 through both the indexed path (if the
     // planner uses the new index in this transaction) and the scan path.
@@ -89,9 +86,7 @@ fn index_build_during_open_insert_rejects_stale_writer() {
         Vec::<i64>::new(),
         "the rejected row must not be reachable through the index"
     );
-    check
-        .execute("INSERT INTO t VALUES (2, 20)", &[])
-        .unwrap();
+    check.execute("INSERT INTO t VALUES (2, 20)", &[]).unwrap();
     check.commit().unwrap();
     let duplicate = check.execute("INSERT INTO t VALUES (3, 20)", &[]);
     assert!(
@@ -110,14 +105,11 @@ fn index_build_after_committed_insert_covers_both_rows() {
 
     a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)", &[])
         .unwrap();
-    a.execute("INSERT INTO t VALUES (1, 10)", &[])
-        .unwrap();
-    a.execute("INSERT INTO t VALUES (2, 20)", &[])
-        .unwrap();
+    a.execute("INSERT INTO t VALUES (1, 10)", &[]).unwrap();
+    a.execute("INSERT INTO t VALUES (2, 20)", &[]).unwrap();
     a.commit().unwrap();
 
-    b.execute("CREATE UNIQUE INDEX tk ON t (k)", &[])
-        .unwrap();
+    b.execute("CREATE UNIQUE INDEX tk ON t (k)", &[]).unwrap();
 
     let mut check = engine.session(oracle());
     assert_eq!(
@@ -137,10 +129,8 @@ fn unique_index_build_over_duplicates_fails_atomically() {
     let mut a = engine.session(oracle());
     a.execute("CREATE TABLE tdup (id INTEGER PRIMARY KEY, k INTEGER)", &[])
         .unwrap();
-    a.execute("INSERT INTO tdup VALUES (1, 10)", &[])
-        .unwrap();
-    a.execute("INSERT INTO tdup VALUES (2, 10)", &[])
-        .unwrap();
+    a.execute("INSERT INTO tdup VALUES (1, 10)", &[]).unwrap();
+    a.execute("INSERT INTO tdup VALUES (2, 10)", &[]).unwrap();
     a.commit().unwrap();
 
     let result = a.execute("CREATE UNIQUE INDEX tdk ON tdup (k)", &[]);
@@ -151,11 +141,9 @@ fn unique_index_build_over_duplicates_fails_atomically() {
 
     // The failed build left nothing behind: k=10 can still be inserted in new
     // rows, and a non-unique index build over the same data succeeds.
-    a.execute("INSERT INTO tdup VALUES (3, 10)", &[])
-        .unwrap();
+    a.execute("INSERT INTO tdup VALUES (3, 10)", &[]).unwrap();
     a.commit().unwrap();
-    a.execute("CREATE INDEX tdn ON tdup (k)", &[])
-        .unwrap();
+    a.execute("CREATE INDEX tdn ON tdup (k)", &[]).unwrap();
     assert_eq!(
         query_ids(&mut a, "SELECT id FROM tdup WHERE k = 10 ORDER BY id"),
         vec![1, 2, 3],
@@ -254,13 +242,11 @@ fn concurrent_ddl_statements_serialize_cleanly() {
     let engine_b = engine.clone();
     let a = std::thread::spawn(move || {
         let mut session = engine_a.session(oracle());
-        session
-            .execute("CREATE UNIQUE INDEX dsa ON ds (a)", &[])
+        session.execute("CREATE UNIQUE INDEX dsa ON ds (a)", &[])
     });
     let b = std::thread::spawn(move || {
         let mut session = engine_b.session(oracle());
-        session
-            .execute("CREATE UNIQUE INDEX dsb ON ds (b)", &[])
+        session.execute("CREATE UNIQUE INDEX dsb ON ds (b)", &[])
     });
     let (ra, rb) = (a.join(), b.join());
     // Both may succeed (they are disjoint), or one may fail with a conflict â€”

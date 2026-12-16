@@ -161,9 +161,9 @@ impl SpillScope {
     fn reserve_bytes(&self, amount: u64) -> Result<(), DbError> {
         let mut current = self.bytes.load(Ordering::Acquire);
         loop {
-            let next = current.checked_add(amount).ok_or_else(|| {
-                DbError::ResourceExceeded("spill byte quota overflow".into())
-            })?;
+            let next = current
+                .checked_add(amount)
+                .ok_or_else(|| DbError::ResourceExceeded("spill byte quota overflow".into()))?;
             if next > self.policy.max_total_bytes {
                 return Err(DbError::ResourceExceeded(format!(
                     "spill byte quota of {} bytes exceeded",
@@ -183,11 +183,11 @@ impl SpillScope {
     }
 
     fn release_bytes(&self, amount: u64) {
-        let _ = self.bytes.fetch_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |current| Some(current.saturating_sub(amount)),
-        );
+        let _ = self
+            .bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.saturating_sub(amount))
+            });
     }
 
     fn release_file(&self, bytes: u64) {
@@ -381,10 +381,7 @@ impl SpillReader {
     }
 
     pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        self.reader
-            .as_mut()
-            .expect("spill reader open")
-            .next_row()
+        self.reader.as_mut().expect("spill reader open").next_row()
     }
 }
 
@@ -407,9 +404,8 @@ impl SpillFileReader {
         expected_bytes: u64,
         width: usize,
     ) -> Result<Self, DbError> {
-        let handle = File::open(path).map_err(|error| {
-            DbError::ResourceExceeded(format!("spill read failed: {error}"))
-        })?;
+        let handle = File::open(path)
+            .map_err(|error| DbError::ResourceExceeded(format!("spill read failed: {error}")))?;
         let actual = handle
             .metadata()
             .map_err(|error| DbError::ResourceExceeded(format!("spill metadata failed: {error}")))?
@@ -490,17 +486,15 @@ impl SpillFileReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trixdb_core::Value;
     use std::sync::atomic::AtomicU64;
+    use trixdb_core::Value;
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
 
     fn test_policy() -> (PathBuf, SpillPolicy) {
         let id = NEXT_TEST.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "trixdb-spill-test-{}-{id}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("trixdb-spill-test-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let policy = SpillPolicy::new(&root);
         (root, policy)
@@ -569,7 +563,10 @@ mod tests {
         let row = Row::new(vec![Value::Varchar("x".repeat(64))]);
         let mut writer = SpillWriter::create(&scope).unwrap();
         let error = writer.write_row(&row).unwrap_err();
-        assert!(matches!(error, DbError::ResourceExceeded(_)), "got {error:?}");
+        assert!(
+            matches!(error, DbError::ResourceExceeded(_)),
+            "got {error:?}"
+        );
         drop(writer);
         drop(scope);
         // Exercise the live-file quota separately; the shared test root owns
@@ -586,7 +583,10 @@ mod tests {
         let error = SpillWriter::create(&scope)
             .err()
             .expect("file quota must reject a second live file");
-        assert!(matches!(error, DbError::ResourceExceeded(_)), "got {error:?}");
+        assert!(
+            matches!(error, DbError::ResourceExceeded(_)),
+            "got {error:?}"
+        );
         drop(first);
         drop(scope);
         let _ = std::fs::remove_dir_all(&root);

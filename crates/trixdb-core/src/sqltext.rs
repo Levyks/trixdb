@@ -32,7 +32,9 @@ pub fn select_item_sources(sql: &str) -> Option<Vec<String>> {
     let word_at = |at: usize, word: &str| {
         bytes.len() >= at + word.len()
             && bytes[at..at + word.len()].eq_ignore_ascii_case(word.as_bytes())
-            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b'$' | b'#')))
+            && (at == 0
+                || !(bytes[at - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[at - 1], b'_' | b'$' | b'#')))
             && bytes
                 .get(at + word.len())
                 .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#')))
@@ -55,7 +57,9 @@ pub fn select_item_sources(sql: &str) -> Option<Vec<String>> {
             continue;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let end = sql[i + 2..].find("*/").map_or(bytes.len(), |n| i + 2 + n + 2);
+            let end = sql[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |n| i + 2 + n + 2);
             // A hint right after SELECT is not part of the first heading.
             if in_list && item_start.is_none() {
                 i = end;
@@ -65,7 +69,11 @@ pub fn select_item_sources(sql: &str) -> Option<Vec<String>> {
             continue;
         }
         // Literals and quoted identifiers.
-        if matches!(c, b'q' | b'Q' | b'n' | b'N') && bytes.get(i + 1) == Some(&b'\'') || (matches!(c, b'n' | b'N') && matches!(bytes.get(i + 1), Some(b'q' | b'Q')) && bytes.get(i + 2) == Some(&b'\'')) {
+        if matches!(c, b'q' | b'Q' | b'n' | b'N') && bytes.get(i + 1) == Some(&b'\'')
+            || (matches!(c, b'n' | b'N')
+                && matches!(bytes.get(i + 1), Some(b'q' | b'Q'))
+                && bytes.get(i + 2) == Some(&b'\''))
+        {
             let quote = if bytes[i + 1] == b'\'' { i + 1 } else { i + 2 };
             let is_q = matches!(c, b'q' | b'Q') || quote == i + 2;
             if is_q && let Some(&open) = bytes.get(quote + 1) {
@@ -146,7 +154,13 @@ pub fn select_item_sources(sql: &str) -> Option<Vec<String>> {
                     }
                     continue;
                 }
-                if in_list && depth == 0 && (word_at(i, "FROM") || word_at(i, "UNION") || word_at(i, "INTERSECT") || word_at(i, "MINUS")) {
+                if in_list
+                    && depth == 0
+                    && (word_at(i, "FROM")
+                        || word_at(i, "UNION")
+                        || word_at(i, "INTERSECT")
+                        || word_at(i, "MINUS"))
+                {
                     finish(&mut items, item_start.take(), i);
                     return Some(items);
                 }

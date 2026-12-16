@@ -17,8 +17,12 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
         Float(_) | Real | Float4 | Float32 | Float64 | Float8 | Double(_) | DoublePrecision => {
             DataType::Float64
         }
-        Character(length) | Char(length) | CharacterVarying(length) | CharVarying(length)
-        | Varchar(length) | Nvarchar(length) => DataType::Varchar {
+        Character(length)
+        | Char(length)
+        | CharacterVarying(length)
+        | CharVarying(length)
+        | Varchar(length)
+        | Nvarchar(length) => DataType::Varchar {
             max_len: character_len(*length),
         },
         Clob(_)

@@ -3,7 +3,7 @@
 //! batch inputs, defaults, sequences and generated rowids.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {
@@ -23,9 +23,7 @@ fn repeated_ids_inside_batch_fail_at_second_occurrence() {
     session
         .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
         .unwrap();
-    let insert = session
-        .prepare("INSERT INTO b VALUES(?, ?)")
-        .unwrap();
+    let insert = session.prepare("INSERT INTO b VALUES(?, ?)").unwrap();
     let batch = vec![
         vec![Value::Int64(1), Value::Int64(10)],
         vec![Value::Int64(2), Value::Int64(20)],
@@ -63,9 +61,7 @@ fn failure_positions_zero_middle_last() {
         session
             .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
             .unwrap();
-        let insert = session
-            .prepare("INSERT INTO b VALUES(?, ?)")
-            .unwrap();
+        let insert = session.prepare("INSERT INTO b VALUES(?, ?)").unwrap();
         let failure = session
             .execute_many(&insert, &rows_values)
             .expect_err("must fail");
@@ -76,12 +72,8 @@ fn failure_positions_zero_middle_last() {
     session
         .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
         .unwrap();
-    session
-        .execute("INSERT INTO b VALUES(1, 1)", &[])
-        .unwrap();
-    let insert = session
-        .prepare("INSERT INTO b VALUES(?, ?)")
-        .unwrap();
+    session.execute("INSERT INTO b VALUES(1, 1)", &[]).unwrap();
+    let insert = session.prepare("INSERT INTO b VALUES(?, ?)").unwrap();
     let failure = session
         .execute_many(&insert, &[vec![Value::Int64(1), Value::Int64(9)]])
         .expect_err("conflict with committed row");
@@ -100,9 +92,7 @@ fn partial_null_unique_keys_oracle_semantics() {
     session
         .execute("CREATE UNIQUE INDEX bu ON b(a, c)", &[])
         .unwrap();
-    let insert = session
-        .prepare("INSERT INTO b VALUES(?, ?, ?)")
-        .unwrap();
+    let insert = session.prepare("INSERT INTO b VALUES(?, ?, ?)").unwrap();
     // Oracle semantics: rows with SOME (not all) NULL key components are
     // indexed and DO conflict Ã¢â‚¬â€ repeated (7, NULL) fails at the second row.
     let batch: Vec<Vec<Value>> = (1..=3i64)
@@ -134,16 +124,10 @@ fn defaults_apply_per_row_not_once() {
             &[],
         )
         .unwrap();
-    let insert = session
-        .prepare("INSERT INTO b(id) VALUES(?)")
-        .unwrap();
+    let insert = session.prepare("INSERT INTO b(id) VALUES(?)").unwrap();
     let batch: Vec<Vec<Value>> = (1..=4i64).map(|i| vec![Value::Int64(i)]).collect();
     session.execute_many(&insert, &batch).unwrap();
-    let rows = rows_of(
-        session
-            .execute("SELECT v FROM b ORDER BY id", &[])
-            .unwrap(),
-    );
+    let rows = rows_of(session.execute("SELECT v FROM b ORDER BY id", &[]).unwrap());
     assert_eq!(rows.len(), 4);
     for row in rows {
         assert_eq!(row.values[0], Value::Int64(42), "compiled default per row");
@@ -183,9 +167,7 @@ fn batch_then_rollback_undoes_everything() {
         .execute("CREATE TABLE b (id NUMBER PRIMARY KEY, v NUMBER)", &[])
         .unwrap();
     session.execute("BEGIN", &[]).ok();
-    let insert = session
-        .prepare("INSERT INTO b VALUES(?, ?)")
-        .unwrap();
+    let insert = session.prepare("INSERT INTO b VALUES(?, ?)").unwrap();
     let batch: Vec<Vec<Value>> = (1..=10i64)
         .map(|i| vec![Value::Int64(i), Value::Int64(i)])
         .collect();

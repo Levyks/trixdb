@@ -62,7 +62,10 @@ fn to_char_null_input_yields_null() {
 fn to_char_null_format_yields_null() {
     let mut s = session();
     let v = scalar(&mut s, "SELECT TO_CHAR(5, NULL) FROM dual");
-    assert!(matches!(v, Value::Null), "oracle null-format semantics, got {v:?}");
+    assert!(
+        matches!(v, Value::Null),
+        "oracle null-format semantics, got {v:?}"
+    );
 }
 
 #[test]
@@ -86,7 +89,10 @@ fn to_char_in_nvl_idiom() {
     // The ODP.NET probe shape: NVL(TO_CHAR(nullable_number), 'none').
     let mut s = session();
     expect_text(
-        scalar(&mut s, "SELECT NVL(TO_CHAR(CAST(NULL AS NUMBER)), 'none') FROM dual"),
+        scalar(
+            &mut s,
+            "SELECT NVL(TO_CHAR(CAST(NULL AS NUMBER)), 'none') FROM dual",
+        ),
         "none",
     );
 }

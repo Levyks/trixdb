@@ -9,7 +9,7 @@
 
 use trixdb_core::DbError;
 use trixdb_core::Dialect;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 use trixdb_storage::Storage;
 
 fn new_session() -> trixdb_engine::Session {
@@ -33,7 +33,8 @@ fn frontend_query_zero_rows_and_affected_counts() {
         .unwrap();
     let rows = match session
         .execute("SELECT id, name FROM items", &[])
-        .unwrap().outcome
+        .unwrap()
+        .outcome
     {
         Outcome::Rows(rows) => rows,
         other => panic!("expected rows, got {other:?}"),
@@ -44,7 +45,8 @@ fn frontend_query_zero_rows_and_affected_counts() {
     // Query over an empty relation: well-formed metadata, zero rows.
     let empty = match session
         .execute("SELECT id, name FROM items WHERE id = 999", &[])
-        .unwrap().outcome
+        .unwrap()
+        .outcome
     {
         Outcome::Rows(rows) => rows,
         other => panic!("expected rows, got {other:?}"),
@@ -55,7 +57,8 @@ fn frontend_query_zero_rows_and_affected_counts() {
     // Mutations report exact affected counts, including zero rows matched.
     let updated = match session
         .execute("UPDATE items SET name = 'beta' WHERE id = 999", &[])
-        .unwrap().outcome
+        .unwrap()
+        .outcome
     {
         trixdb_engine::Outcome::Mutation(m) => m.affected,
         other => panic!("expected affected, got {other:?}"),
@@ -77,7 +80,11 @@ fn frontend_rollback_discards_uncommitted_mutation() {
         .unwrap();
     session.rollback().unwrap();
 
-    let empty = match session.execute("SELECT id FROM ledger", &[]).unwrap().outcome {
+    let empty = match session
+        .execute("SELECT id FROM ledger", &[])
+        .unwrap()
+        .outcome
+    {
         Outcome::Rows(rows) => rows,
         other => panic!("expected rows, got {other:?}"),
     };
@@ -92,17 +99,14 @@ fn frontend_rollback_discards_uncommitted_mutation() {
 fn frontend_failed_commit_reports_structured_conflict() {
     let engine = Engine::new(Storage::in_memory().unwrap()).unwrap();
     let mut a = engine.session(SessionConfig::oracle());
-    a
-        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+    a.execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
         .unwrap();
     let mut b = engine.session(SessionConfig::oracle());
-    b
-        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+    b.execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
         .unwrap();
     a.execute("CREATE TABLE acct (id NUMBER PRIMARY KEY, bal NUMBER)", &[])
         .unwrap();
-    a.execute("INSERT INTO acct VALUES (1, 100)", &[])
-        .unwrap();
+    a.execute("INSERT INTO acct VALUES (1, 100)", &[]).unwrap();
     a.commit().unwrap();
 
     // Two overlapping write transactions on the same row: second committer
@@ -144,9 +148,7 @@ fn frontend_mysql_profile_session_drives_same_contract() {
     session
         .execute("CREATE TABLE t (id INT PRIMARY KEY)", &[])
         .unwrap();
-    session
-        .execute("INSERT INTO t VALUES (1)", &[])
-        .unwrap();
+    session.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
     let rows = match session.execute("SELECT id FROM t", &[]).unwrap().outcome {
         Outcome::Rows(rows) => rows,
         other => panic!("expected rows, got {other:?}"),

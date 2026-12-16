@@ -87,7 +87,10 @@ fn pin_query_headings(query: &mut sqlparser::ast::Query, sources: Option<Vec<Str
                     _ => continue,
                 }
             }
-            _ => match sources.as_ref().map(|items| strip_trailing_comment(&items[at])) {
+            _ => match sources
+                .as_ref()
+                .map(|items| strip_trailing_comment(&items[at]))
+            {
                 Some(source) if !source.is_empty() => source,
                 _ => continue,
             },
@@ -104,7 +107,9 @@ fn pin_query_headings(query: &mut sqlparser::ast::Query, sources: Option<Vec<Str
         for order in exprs {
             if let Expr::Identifier(ident) = &mut order.expr
                 && ident.quote_style.is_none()
-                && let Some(alias) = aliases.iter().find(|a| a.eq_ignore_ascii_case(&ident.value))
+                && let Some(alias) = aliases
+                    .iter()
+                    .find(|a| a.eq_ignore_ascii_case(&ident.value))
             {
                 *ident = Ident::with_quote('"', alias.clone());
             }
@@ -122,7 +127,11 @@ fn strip_trailing_comment(item: &str) -> String {
             quote @ (b'\'' | b'"' | b'`') => {
                 i += 1;
                 while i < bytes.len() && bytes[i] != quote {
-                    i += if bytes[i] == b'\\' && quote != b'`' { 2 } else { 1 };
+                    i += if bytes[i] == b'\\' && quote != b'`' {
+                        2
+                    } else {
+                        1
+                    };
                 }
                 i += 1;
             }
@@ -147,7 +156,11 @@ pub fn respell_mod(sql: &str) -> Option<String> {
             quote @ (b'\'' | b'"' | b'`') => {
                 i += 1;
                 while i < bytes.len() && bytes[i] != quote {
-                    i += if bytes[i] == b'\\' && quote != b'`' { 2 } else { 1 };
+                    i += if bytes[i] == b'\\' && quote != b'`' {
+                        2
+                    } else {
+                        1
+                    };
                 }
                 i += 1;
             }
@@ -166,7 +179,8 @@ pub fn respell_mod(sql: &str) -> Option<String> {
                     let previous = sql[..start].trim_end().bytes().last();
                     // An operator sits between two operands.
                     if next.is_some_and(|n| n != b'(' && n != b',' && n != b')')
-                        && previous.is_some_and(|p| word(p) || matches!(p, b')' | b'\'' | b'"' | b'`'))
+                        && previous
+                            .is_some_and(|p| word(p) || matches!(p, b')' | b'\'' | b'"' | b'`'))
                     {
                         out[start..i].copy_from_slice(b"%  ");
                         changed = true;
@@ -187,7 +201,10 @@ fn drop_from_dual(statement: &mut Statement) {
     struct Dual;
     impl VisitorMut for Dual {
         type Break = ();
-        fn post_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
+        fn post_visit_query(
+            &mut self,
+            query: &mut sqlparser::ast::Query,
+        ) -> std::ops::ControlFlow<()> {
             fn walk(set: &mut SetExpr) {
                 match set {
                     SetExpr::Select(select) => {

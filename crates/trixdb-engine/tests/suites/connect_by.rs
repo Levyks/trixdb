@@ -5,7 +5,7 @@
 //! it, and the `LEVEL <= n` row-generator idiom over DUAL.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, SessionConfig, prepared::Outcome as Outcome};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
@@ -44,7 +44,11 @@ fn rows(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    rows.into_rows().unwrap().into_iter().map(|r| r.values).collect()
+    rows.into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.values)
+        .collect()
 }
 
 fn int(value: &Value) -> i64 {
@@ -86,7 +90,11 @@ fn row_generator_idiom_over_dual() {
         .unwrap();
     let rows = rows(result);
     let levels: Vec<i64> = rows.iter().map(|row| int(&row[0])).collect();
-    assert_eq!(levels, vec![1, 2, 3, 4, 5], "row generator must yield exactly 5 rows");
+    assert_eq!(
+        levels,
+        vec![1, 2, 3, 4, 5],
+        "row generator must yield exactly 5 rows"
+    );
 }
 
 #[test]
@@ -102,7 +110,11 @@ fn where_filters_output_without_trimming_traversal() {
         .unwrap();
     let rows = rows(result);
     let ids: Vec<i64> = rows.iter().map(|row| int(&row[0])).collect();
-    assert_eq!(ids, vec![1, 4, 3, 5], "allen survives his filtered-out parent");
+    assert_eq!(
+        ids,
+        vec![1, 4, 3, 5],
+        "allen survives his filtered-out parent"
+    );
 }
 
 #[test]
@@ -126,16 +138,20 @@ fn start_with_selects_roots() {
 fn cycle_without_nocycle_errors() {
     let engine = Engine::in_memory().unwrap();
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE cyc (id NUMBER PRIMARY KEY, parent NUMBER)", &[])
+    s.execute(
+        "CREATE TABLE cyc (id NUMBER PRIMARY KEY, parent NUMBER)",
+        &[],
+    )
+    .unwrap();
+    s.execute("INSERT INTO cyc (id, parent) VALUES (1, 2)", &[])
         .unwrap();
-    s.execute("INSERT INTO cyc (id, parent) VALUES (1, 2)", &[]).unwrap();
-    s.execute("INSERT INTO cyc (id, parent) VALUES (2, 1)", &[]).unwrap();
+    s.execute("INSERT INTO cyc (id, parent) VALUES (2, 1)", &[])
+        .unwrap();
     s.execute("COMMIT", &[]).unwrap();
-    let result = s
-        .execute(
-            "SELECT id, LEVEL FROM cyc START WITH id = 1 CONNECT BY parent = PRIOR id",
-            &[],
-        );
+    let result = s.execute(
+        "SELECT id, LEVEL FROM cyc START WITH id = 1 CONNECT BY parent = PRIOR id",
+        &[],
+    );
     // The loop may surface at execute time or at row-pull time depending on
     // where the pipeline materializes; either way ORA-01436 must be the error.
     let err = match result {
@@ -147,21 +163,24 @@ fn cycle_without_nocycle_errors() {
             rows.into_rows().expect_err("cycle must raise ORA-01436")
         }
     };
-    assert!(
-        err.to_string().contains("CONNECT BY loop"),
-        "got {err}"
-    );
+    assert!(err.to_string().contains("CONNECT BY loop"), "got {err}");
 }
 
 #[test]
 fn nocycle_cuts_loop_edges() {
     let engine = Engine::in_memory().unwrap();
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE cyc2 (id NUMBER PRIMARY KEY, parent NUMBER)", &[])
+    s.execute(
+        "CREATE TABLE cyc2 (id NUMBER PRIMARY KEY, parent NUMBER)",
+        &[],
+    )
+    .unwrap();
+    s.execute("INSERT INTO cyc2 (id, parent) VALUES (1, 2)", &[])
         .unwrap();
-    s.execute("INSERT INTO cyc2 (id, parent) VALUES (1, 2)", &[]).unwrap();
-    s.execute("INSERT INTO cyc2 (id, parent) VALUES (2, 1)", &[]).unwrap();
-    s.execute("INSERT INTO cyc2 (id, parent) VALUES (3, 1)", &[]).unwrap();
+    s.execute("INSERT INTO cyc2 (id, parent) VALUES (2, 1)", &[])
+        .unwrap();
+    s.execute("INSERT INTO cyc2 (id, parent) VALUES (3, 1)", &[])
+        .unwrap();
     s.execute("COMMIT", &[]).unwrap();
     let result = s
         .execute(
@@ -175,7 +194,11 @@ fn nocycle_cuts_loop_edges() {
         .map(|row| (int(&row[0]), int(&row[1])))
         .collect();
     // 1 -> children {2,3}; 2's child is 1 (an ancestor Ã¢â‚¬â€ cut); 3's child is 1 (cut).
-    assert_eq!(shape, vec![(1, 1), (2, 2), (3, 2)], "loop edges cut, no repetition");
+    assert_eq!(
+        shape,
+        vec![(1, 1), (2, 2), (3, 2)],
+        "loop edges cut, no repetition"
+    );
 }
 
 #[test]
@@ -185,17 +208,20 @@ fn multiple_roots_traverse_independently() {
     // resets per root, so this must not false-trigger loop detection.
     let engine = Engine::in_memory().unwrap();
     let mut s = engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE mr (id NUMBER PRIMARY KEY, parent NUMBER)", &[])
+    s.execute(
+        "CREATE TABLE mr (id NUMBER PRIMARY KEY, parent NUMBER)",
+        &[],
+    )
+    .unwrap();
+    s.execute("INSERT INTO mr (id, parent) VALUES (1, NULL)", &[])
         .unwrap();
-    s.execute("INSERT INTO mr (id, parent) VALUES (1, NULL)", &[]).unwrap();
-    s.execute("INSERT INTO mr (id, parent) VALUES (2, 1)", &[]).unwrap();
-    s.execute("INSERT INTO mr (id, parent) VALUES (3, NULL)", &[]).unwrap();
+    s.execute("INSERT INTO mr (id, parent) VALUES (2, 1)", &[])
+        .unwrap();
+    s.execute("INSERT INTO mr (id, parent) VALUES (3, NULL)", &[])
+        .unwrap();
     s.execute("COMMIT", &[]).unwrap();
     let result = s
-        .execute(
-            "SELECT id, LEVEL FROM mr CONNECT BY parent = PRIOR id",
-            &[],
-        )
+        .execute("SELECT id, LEVEL FROM mr CONNECT BY parent = PRIOR id", &[])
         .unwrap();
     let rows = rows(result);
     let shape: Vec<(i64, i64)> = rows
@@ -246,8 +272,10 @@ fn budget_bounded_level_generator_streams_all_rows() {
     let mut config = SessionConfig::oracle();
     config.operator_budget_bytes = 4096;
     let mut session = engine.session(config);
-    let result = session
-        .execute("SELECT COUNT(*) FROM (SELECT LEVEL AS l FROM dual CONNECT BY LEVEL <= 100)", &[]);
+    let result = session.execute(
+        "SELECT COUNT(*) FROM (SELECT LEVEL AS l FROM dual CONNECT BY LEVEL <= 100)",
+        &[],
+    );
     match result {
         Ok(execution) => {
             let got = rows(execution);
@@ -260,8 +288,10 @@ fn budget_bounded_level_generator_streams_all_rows() {
     let mut config = SessionConfig::oracle();
     config.operator_budget_bytes = 4096;
     let mut session = engine.session(config);
-    let result = session
-        .execute("SELECT COUNT(*) FROM (SELECT LEVEL AS l FROM dual CONNECT BY LEVEL <= 1000)", &[]);
+    let result = session.execute(
+        "SELECT COUNT(*) FROM (SELECT LEVEL AS l FROM dual CONNECT BY LEVEL <= 1000)",
+        &[],
+    );
     // Honest accounting: depth 1000 retains ~24KiB of frame state Ã¢â‚¬â€ over
     // the budget. The failure must surface as resource exhaustion either at
     // execute time or row-materialization time, never as a wrong result.

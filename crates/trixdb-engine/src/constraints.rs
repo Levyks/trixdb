@@ -14,9 +14,9 @@
 //! race is carried by commit-time signal keys (see
 //! [`trixdb_storage::SIGNAL_CHECK`]).
 
-use trixdb_frontend_support::{CatalogScope, DefinitionNotes};
 use std::collections::HashSet;
 use std::sync::Arc;
+use trixdb_frontend_support::{CatalogScope, DefinitionNotes};
 
 use sqlparser::ast::{
     CheckConstraint, Expr, ForeignKeyConstraint, ReferentialAction, visit_expressions,
@@ -24,24 +24,27 @@ use sqlparser::ast::{
 use trixdb_core::{ConstraintState, DataType, DbError, ForeignKeyRef, Row, Value};
 use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, key_codec};
 
-use trixdb_core::cancel::Cancel;
 use crate::catalog::{CatalogState, CheckDef, DeleteRule, ForeignKeyDef, TableDef};
-use crate::expr::Binder;
-use trixdb_ir::expr::BoundExpr;
 use crate::dialect::normalize_ident;
 use crate::dialect::{BindConfig, object_name_parts, resolve_schema_name};
+use crate::expr::Binder;
+use trixdb_core::cancel::Cancel;
 use trixdb_executor::{LocatedRow, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;
+use trixdb_ir::expr::BoundExpr;
 
 /// Signal namespace: a child row referencing this parent key was written.
 const CHILD_ADDED: u8 = b'C';
 /// Signal namespace: this parent key stopped existing.
 const PARENT_REMOVED: u8 = b'P';
 
-
 /// The foreign key `key` of `child`, with display names taken from the
 /// pinned table definitions at the point of detection.
-pub(crate) fn fk_ref(child: &TableDef, parent: &TableDef, key: &ForeignKeyDef) -> Box<ForeignKeyRef> {
+pub(crate) fn fk_ref(
+    child: &TableDef,
+    parent: &TableDef,
+    key: &ForeignKeyDef,
+) -> Box<ForeignKeyRef> {
     let names = |table: &TableDef, slots: &[usize]| {
         slots
             .iter()
@@ -115,9 +118,9 @@ pub(crate) fn define(
             } => {
                 // The text is looked for under the constraint's name, or the
                 // column that declares it.
-                let written_name = name
-                    .clone()
-                    .or_else(|| column.map(|slot| table.columns[slot].display_spelling().to_string()));
+                let written_name = name.clone().or_else(|| {
+                    column.map(|slot| table.columns[slot].display_spelling().to_string())
+                });
                 let name = claim(name, format!("SYS_C{}_C{}", table.id, checks.len()))?;
                 validate_check(table, column, &check.expr, config)?;
                 checks.push(CheckDef {
@@ -190,7 +193,11 @@ fn validate_check(
     if let Some(error) = failure {
         return Err(error);
     }
-    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
+    let mut binder = Binder::new(
+        &[],
+        config,
+        trixdb_frontend_support::bind::BindLayout::empty(),
+    );
     binder.bind(expr, &table.scope(None))?;
     Ok(())
 }
@@ -292,7 +299,8 @@ fn foreign_key(
         .map(|slot| columns[referenced.iter().position(|r| r == slot).expect("checked")])
         .collect();
     for (child, parent_slot) in columns.iter().zip(&key_order) {
-        if family(&table.columns[*child].data_type) != family(&parent.columns[*parent_slot].data_type)
+        if family(&table.columns[*child].data_type)
+            != family(&parent.columns[*parent_slot].data_type)
         {
             return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyTypeMismatch));
         }
@@ -326,10 +334,7 @@ impl Removed {
 }
 
 /// Tables holding a foreign key that references `parent`, one entry per key.
-pub(crate) fn referencing(
-    catalog: &CatalogState,
-    parent: &TableDef,
-) -> ReferencingKeys {
+pub(crate) fn referencing(catalog: &CatalogState, parent: &TableDef) -> ReferencingKeys {
     let mut out = Vec::new();
     for table in catalog.tables() {
         for key in &table.foreign_keys {
@@ -437,10 +442,7 @@ fn cached_checks(
     })
 }
 
-fn bind_checks(
-    table: &TableDef,
-    output: &dyn DefinitionNotes,
-) -> Result<Vec<BoundCheck>, DbError> {
+fn bind_checks(table: &TableDef, output: &dyn DefinitionNotes) -> Result<Vec<BoundCheck>, DbError> {
     table
         .checks
         .iter()
@@ -448,7 +450,11 @@ fn bind_checks(
         .map(|check| {
             let creation = check.creation.as_ref().unwrap_or(&table.creation);
             let config: &dyn BindConfig = creation;
-            let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
+            let mut binder = Binder::new(
+                &[],
+                config,
+                trixdb_frontend_support::bind::BindLayout::empty(),
+            );
             let expr = config
                 .frontend()
                 .parse_scalar_expression(&check.expr_sql)
@@ -571,7 +577,12 @@ impl<'a> Statement<'a> {
     /// Every row written since the last call references an existing parent.
     /// An array insert calls this after each of its rows.
     pub(crate) fn verify_written(&mut self, txn: &mut Transaction) -> Result<(), DbError> {
-        verify_parents(txn, self.catalog, &self.table, &std::mem::take(&mut self.written))
+        verify_parents(
+            txn,
+            self.catalog,
+            &self.table,
+            &std::mem::take(&mut self.written),
+        )
     }
 
     /// The old images recorded since the last call.
@@ -594,8 +605,7 @@ pub(crate) fn validate_foreign_key_rows(
         .ok_or_else(|| DbError::Internal("foreign key lost its referenced table".into()))?;
     let mut seen = HashSet::new();
     for row in rows {
-        let Some((values, bytes)) =
-            key_bytes(&parent, &key.parent_columns, row, &key.columns)?
+        let Some((values, bytes)) = key_bytes(&parent, &key.parent_columns, row, &key.columns)?
         else {
             continue;
         };
@@ -603,7 +613,9 @@ pub(crate) fn validate_foreign_key_rows(
             continue;
         }
         if !parent_exists(txn, &parent, &key.parent_columns, &values)? {
-            return Err(DbError::ForeignKeyParentMissing(fk_ref(table, &parent, key)));
+            return Err(DbError::ForeignKeyParentMissing(fk_ref(
+                table, &parent, key,
+            )));
         }
     }
     Ok(())
@@ -625,8 +637,7 @@ fn verify_parents(
             .ok_or_else(|| DbError::Internal("foreign key lost its referenced table".into()))?;
         let mut seen = HashSet::new();
         for row in rows {
-            let Some((values, bytes)) =
-                key_bytes(&parent, &key.parent_columns, row, &key.columns)?
+            let Some((values, bytes)) = key_bytes(&parent, &key.parent_columns, row, &key.columns)?
             else {
                 continue;
             };
@@ -634,7 +645,9 @@ fn verify_parents(
                 continue;
             }
             if !parent_exists(txn, &parent, &key.parent_columns, &values)? {
-                return Err(DbError::ForeignKeyParentMissing(fk_ref(table, &parent, key)));
+                return Err(DbError::ForeignKeyParentMissing(fk_ref(
+                    table, &parent, key,
+                )));
             }
             let conflicts = &mut txn.context_mut().conflict_keys;
             conflicts.push((SIGNAL_CHECK, signal(PARENT_REMOVED, &parent, &bytes)));
@@ -686,8 +699,7 @@ pub(crate) fn orphaned_rows(
     )?;
     let mut matches = Vec::new();
     for row in located {
-        if let Some((_, bytes)) =
-            key_bytes(parent, &key.parent_columns, &row.values, &key.columns)?
+        if let Some((_, bytes)) = key_bytes(parent, &key.parent_columns, &row.values, &key.columns)?
             && gone.contains(&bytes)
         {
             matches.push(row);

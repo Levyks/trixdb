@@ -35,13 +35,13 @@ use std::sync::{Arc, Mutex};
 use sqlparser::ast::Statement;
 use trixdb_core::{DbError, Dialect};
 
+use crate::LanguageState;
 use crate::catalog::CatalogState;
 use crate::config::CreationContext;
 use crate::config::CreationContextExt as _;
-use trixdb_frontend_support::classify::Effects;
 use crate::parser::ParsedStatement;
 use crate::security::{Access, Subject};
-use crate::LanguageState;
+use trixdb_frontend_support::classify::Effects;
 
 /// Why these rights apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,12 +65,18 @@ pub struct RightsSubject {
 
 impl RightsSubject {
     pub(crate) fn new(name: impl Into<String>, id: Option<u64>) -> Self {
-        Self { name: name.into(), id }
+        Self {
+            name: name.into(),
+            id,
+        }
     }
 
     /// The borrowed form privilege checks take.
     pub(crate) fn as_subject(&self) -> Subject<'_> {
-        Subject { name: &self.name, id: self.id }
+        Subject {
+            name: &self.name,
+            id: self.id,
+        }
     }
 }
 
@@ -129,7 +135,11 @@ pub struct EffectiveRights {
 
 impl EffectiveRights {
     /// The rights of the session's own user.
-    pub(crate) fn caller(principal: Option<RightsSubject>, read_only: bool, txn_read_only: bool) -> Self {
+    pub(crate) fn caller(
+        principal: Option<RightsSubject>,
+        read_only: bool,
+        txn_read_only: bool,
+    ) -> Self {
         Self {
             principal,
             basis: RightsBasis::Caller,
@@ -377,10 +387,7 @@ impl RightsContext {
 
     /// The context a view's body runs in: its owner's rights. The owner
     /// stored with the view must still be that user.
-    pub(crate) fn view_frame(
-        &self,
-        view: &crate::catalog::ViewDef,
-    ) -> Result<Arc<Self>, DbError> {
+    pub(crate) fn view_frame(&self, view: &crate::catalog::ViewDef) -> Result<Arc<Self>, DbError> {
         let pinned = view.creation.owner_id;
         if pinned != 0
             && self
@@ -402,10 +409,7 @@ impl RightsContext {
         creation: &CreationContext,
     ) -> Arc<Self> {
         Arc::new(Self {
-            rights: self
-                .rights
-                .definer(owner, owner_id)
-                .with_language(creation),
+            rights: self.rights.definer(owner, owner_id).with_language(creation),
             security: Arc::clone(&self.security),
             output: Arc::clone(&self.output),
         })
@@ -414,7 +418,9 @@ impl RightsContext {
     /// The context of a stored function called from SQL.
     pub(crate) fn sql_call(&self) -> Result<Arc<Self>, DbError> {
         if self.rights.sql_calls >= MAX_SQL_NESTING {
-            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(MAX_SQL_NESTING)));
+            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(
+                MAX_SQL_NESTING,
+            )));
         }
         let mut rights = self.rights.clone();
         rights.sql_calls += 1;
@@ -436,7 +442,9 @@ impl RightsContext {
         self.rights
             .check_execute(&self.security, &unit.owner, &unit.name)?;
         if self.rights.units >= MAX_UNIT_NESTING {
-            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(MAX_UNIT_NESTING)));
+            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(
+                MAX_UNIT_NESTING,
+            )));
         }
         let mut rights = if unit.invoker_rights() {
             self.rights.clone()
@@ -482,7 +490,10 @@ impl Frames {
 
     /// Enter `unit`: `EXECUTE` is checked against the current frame, then the
     /// unit's own frame is pushed.
-    pub(crate) fn enter(&mut self, unit: &trixdb_dialect_oracle::plsql::UnitIdentity) -> Result<(), DbError> {
+    pub(crate) fn enter(
+        &mut self,
+        unit: &trixdb_dialect_oracle::plsql::UnitIdentity,
+    ) -> Result<(), DbError> {
         let next = self.current().enter(unit)?;
         self.stack.push(next);
         Ok(())
@@ -497,7 +508,10 @@ impl Frames {
 
     /// The schema names resolve in now.
     pub(crate) fn schema<'a>(&'a self, session_schema: &'a str) -> &'a str {
-        self.current().rights.frame_schema().unwrap_or(session_schema)
+        self.current()
+            .rights
+            .frame_schema()
+            .unwrap_or(session_schema)
     }
 
     /// The session configuration as the current frame sees it.
@@ -531,9 +545,9 @@ pub(crate) fn refuse_in_trigger(parsed: &ParsedStatement) -> Result<(), DbError>
         _ => None,
     };
     match what {
-        Some(what) => Err(DbError::Rule(trixdb_core::Rule::TransactionControlInTrigger(
-            what.to_string(),
-        ))),
+        Some(what) => Err(DbError::Rule(
+            trixdb_core::Rule::TransactionControlInTrigger(what.to_string()),
+        )),
         None => Ok(()),
     }
 }

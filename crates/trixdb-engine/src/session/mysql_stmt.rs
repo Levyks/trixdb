@@ -29,7 +29,11 @@ impl Session {
                 self.session_done()
             }
             SessionCommand::SetNames => {
-                for name in ["CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "CHARACTER_SET_RESULTS"] {
+                for name in [
+                    "CHARACTER_SET_CLIENT",
+                    "CHARACTER_SET_CONNECTION",
+                    "CHARACTER_SET_RESULTS",
+                ] {
                     self.language
                         .set_system_variable(name, Value::Varchar("utf8mb4".into()));
                 }
@@ -51,14 +55,23 @@ impl Session {
                 if let Some(pattern) = pattern.as_deref() {
                     names.retain(|name| like_matches(pattern, name));
                 }
-                let schema = vec![ColumnMeta::new("Database", DataType::Varchar { max_len: None }, false)];
+                let schema = vec![ColumnMeta::new(
+                    "Database",
+                    DataType::Varchar { max_len: None },
+                    false,
+                )];
                 let rows = names
                     .into_iter()
-                    .map(|n| Row { values: vec![Value::Varchar(n)] })
+                    .map(|n| Row {
+                        values: vec![Value::Varchar(n)],
+                    })
                     .collect();
                 self.session_rows(schema, rows)
             }
-            SessionCommand::CreateDatabase { name, if_not_exists } => {
+            SessionCommand::CreateDatabase {
+                name,
+                if_not_exists,
+            } => {
                 self.create_database(&name, if_not_exists)?;
                 self.session_done()
             }
@@ -151,7 +164,8 @@ impl Session {
         let admission = self.engine.inner.schema_admission.clone().write_owned();
         let live = self.engine.catalog().pin();
         let authorized = self.authorize_system(&permit, &live, Some("DROP USER"))?;
-        if !self.mysql_database_exists(&schema) || schema.eq_ignore_ascii_case("information_schema") {
+        if !self.mysql_database_exists(&schema) || schema.eq_ignore_ascii_case("information_schema")
+        {
             if if_exists {
                 return Ok(());
             }
@@ -171,10 +185,14 @@ impl Session {
             self.namespace_ensured = None;
         }
         self.note(AdmissionEvent::FirstEffect);
-        crate::catalog::commit_metadata_mutation(self.engine.storage(), Some(self.engine.catalog()), |txn| {
-            crate::catalog::delete_namespace_in_txn(txn, &schema);
-            Ok(())
-        })?;
+        crate::catalog::commit_metadata_mutation(
+            self.engine.storage(),
+            Some(self.engine.catalog()),
+            |txn| {
+                crate::catalog::delete_namespace_in_txn(txn, &schema);
+                Ok(())
+            },
+        )?;
         drop(admission);
         self.note(AdmissionEvent::Executed);
         Ok(())
@@ -207,7 +225,10 @@ impl Session {
     fn mysql_database_exists(&self, schema: &str) -> bool {
         schema.eq_ignore_ascii_case("information_schema")
             || schema.eq_ignore_ascii_case(&self.language.schema)
-            || self.mysql_databases().iter().any(|n| n.eq_ignore_ascii_case(schema))
+            || self
+                .mysql_databases()
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(schema))
     }
 
     fn session_status(&self) -> SessionStatus {

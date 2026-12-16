@@ -5,24 +5,24 @@
 pub mod binds;
 pub mod diagnostic;
 pub mod dictionary;
+pub mod functions;
 pub mod grammar;
 pub mod headings;
 pub mod lower;
-pub mod functions;
 pub mod mysql_type;
 pub mod naming;
 pub mod raise;
 pub mod relations;
 pub mod script;
-pub mod types;
+pub mod session;
 pub mod statement;
 pub mod table;
-pub mod session;
+pub mod types;
 pub mod variables;
 
 use trixdb_core::{Dialect, IsolationLevel, UniqueNulls};
-use trixdb_ir::dialect::DialectSemantics;
 use trixdb_ir::NullPlacement;
+use trixdb_ir::dialect::DialectSemantics;
 
 pub use diagnostic::{EMITTED_CODES, MysqlProfile, code, diagnose, render, sqlstate};
 

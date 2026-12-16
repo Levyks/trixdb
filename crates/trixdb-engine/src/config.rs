@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use trixdb_dialect_oracle::parameters::{display_parameter_default, is_display_parameter};
-use trixdb_core::{Dialect, DbError, Value};
 pub use trixdb_catalog::CreationContext;
+use trixdb_core::{DbError, Dialect, Value};
+use trixdb_dialect_oracle::parameters::{display_parameter_default, is_display_parameter};
 pub use trixdb_executor::spill::SpillPolicy;
 
 /// Build a [`CreationContext`] from a session's language state or rebuild a
@@ -324,7 +324,8 @@ impl LanguageState {
                 "ALTER SESSION SET {name} is not supported"
             )));
         }
-        self.display_params.insert(name.to_string(), value.to_string());
+        self.display_params
+            .insert(name.to_string(), value.to_string());
         Ok(())
     }
 
@@ -345,7 +346,10 @@ impl LanguageState {
     /// Read a typed MySQL user variable, `NULL` when never assigned.
     pub fn user_variable(&self, name: &str) -> Value {
         let key = format!("@{}", name.trim_start_matches('@').to_uppercase());
-        self.user_variables.get(&key).cloned().unwrap_or(Value::Null)
+        self.user_variables
+            .get(&key)
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 
     /// Assign a typed MySQL system variable (upper-case without `@@`).
@@ -402,7 +406,9 @@ impl SessionConfig {
         if let Some(spill) = &self.spill
             && let Err(error) = spill.validate()
         {
-            return Err(DbError::TypeMismatch(format!("session spill policy: {error}")));
+            return Err(DbError::TypeMismatch(format!(
+                "session spill policy: {error}"
+            )));
         }
         Ok(())
     }

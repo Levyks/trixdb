@@ -5,10 +5,10 @@
 
 use std::cell::RefCell;
 
+use crate::value::{NumericOp, numeric_binary, value_to_display_string};
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
 use regex::{Regex, RegexBuilder};
-use crate::value::{NumericOp, numeric_binary, value_to_display_string};
-use trixdb_core::{Decimal, DbError, FunctionFault, RoundingStrategy, Row, Value};
+use trixdb_core::{DbError, Decimal, FunctionFault, RoundingStrategy, Row, Value};
 
 use super::coerce::{value_to_i64, value_to_timestamp_micros};
 use super::{ExprList, OracleFunc};
@@ -180,11 +180,12 @@ fn months_between(values: &[Value]) -> Result<Value, DbError> {
     if a.day() == b.day() || (last(a) && last(b)) {
         return Ok(Value::Int64(months));
     }
-    let seconds = |d: NaiveDateTime| {
-        i64::from(d.day()) * 86_400 + i64::from(d.num_seconds_from_midnight())
-    };
+    let seconds =
+        |d: NaiveDateTime| i64::from(d.day()) * 86_400 + i64::from(d.num_seconds_from_midnight());
     let fraction = Decimal::from(seconds(a) - seconds(b)) / Decimal::from(31 * 86_400);
-    Ok(Value::Decimal((Decimal::from(months) + fraction).normalize()))
+    Ok(Value::Decimal(
+        (Decimal::from(months) + fraction).normalize(),
+    ))
 }
 
 const DAYS: [&str; 7] = [
@@ -252,10 +253,10 @@ fn remainder(values: &[Value]) -> Result<Value, DbError> {
         ))),
     };
     let (a, b) = (number(&values[0])?, number(&values[1])?);
-    let exact = a
-        .checked_div(b)
-        .ok_or(DbError::DivisionByZero)?;
-    let overflow = || DbError::NumericOverflow { operation: "remainder".into() };
+    let exact = a.checked_div(b).ok_or(DbError::DivisionByZero)?;
+    let overflow = || DbError::NumericOverflow {
+        operation: "remainder".into(),
+    };
     let result = b
         .checked_mul(round_half_even(exact).ok_or_else(overflow)?)
         .and_then(|product| a.checked_sub(product))
@@ -427,23 +428,26 @@ fn unit_floor(dt: NaiveDateTime, unit: &str) -> Option<(NaiveDateTime, NaiveDate
     let date = dt.date();
     let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0);
     let days_from = |start: NaiveDate, span: u64| {
-        Some((midnight(start)?, midnight(start.checked_add_days(Days::new(span))?)?))
+        Some((
+            midnight(start)?,
+            midnight(start.checked_add_days(Days::new(span))?)?,
+        ))
     };
     let months_from = |year: i32, month: u32, span: u32| {
         let start = NaiveDate::from_ymd_opt(year, month, 1)?;
-        Some((midnight(start)?, midnight(start.checked_add_months(Months::new(span))?)?))
+        Some((
+            midnight(start)?,
+            midnight(start.checked_add_months(Months::new(span))?)?,
+        ))
     };
     let weekly_from = |anchor: NaiveDate| {
         let behind = (date - anchor).num_days().rem_euclid(7) as u64;
         days_from(date.checked_sub_days(Days::new(behind))?, 7)
     };
-    let iso_year_start =
-        |year: i32| NaiveDate::from_isoywd_opt(year, 1, chrono::Weekday::Mon);
+    let iso_year_start = |year: i32| NaiveDate::from_isoywd_opt(year, 1, chrono::Weekday::Mon);
     match unit {
         "CC" | "SCC" => months_from((date.year() - 1) / 100 * 100 + 1, 1, 1200),
-        "SYYYY" | "YYYY" | "YEAR" | "SYEAR" | "YYY" | "YY" | "Y" => {
-            months_from(date.year(), 1, 12)
-        }
+        "SYYYY" | "YYYY" | "YEAR" | "SYEAR" | "YYY" | "YY" | "Y" => months_from(date.year(), 1, 12),
         "IYYY" | "IYY" | "IY" | "I" => {
             let year = date.iso_week().year();
             Some((
@@ -515,8 +519,8 @@ fn cased(name: &str, written: &str) -> String {
 const DATE_ELEMENTS: [&str; 41] = [
     "SYYYY", "SSSSS", "MONTH", "IYYY", "YYYY", "RRRR", "HH24", "HH12", "A.M.", "P.M.", "DDD",
     "DAY", "MON", "IYY", "YYY", "FF1", "FF2", "FF3", "FF4", "FF5", "FF6", "FF7", "FF8", "FF9",
-    "MM", "MI", "DD", "DY", "HH", "SS", "IW", "WW", "IY", "YY", "RR", "AM", "PM", "CC", "FM", "TZH",
-    "TZM",
+    "MM", "MI", "DD", "DY", "HH", "SS", "IW", "WW", "IY", "YY", "RR", "AM", "PM", "CC", "FM",
+    "TZH", "TZM",
 ];
 const DATE_SHORT_ELEMENTS: [&str; 8] = ["FF", "D", "J", "Q", "W", "I", "Y", "X"];
 
@@ -547,7 +551,10 @@ pub(super) fn format_datetime(
         let element = DATE_ELEMENTS
             .iter()
             .chain(&DATE_SHORT_ELEMENTS)
-            .find(|e| rest.get(..e.len()).is_some_and(|p| p.eq_ignore_ascii_case(e)))
+            .find(|e| {
+                rest.get(..e.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(e))
+            })
             .ok_or_else(|| fault(FunctionFault::DateFormat))?;
         let written = &rest[..element.len()];
         rest = &rest[element.len()..];
@@ -560,11 +567,7 @@ pub(super) fn format_datetime(
         };
         let name = |name: &str, width: usize, fill: bool| {
             let name = cased(name, written);
-            if fill {
-                name
-            } else {
-                format!("{name:width$}")
-            }
+            if fill { name } else { format!("{name:width$}") }
         };
         let year = i64::from(date.year());
         let iso_year = i64::from(date.iso_week().year());
@@ -608,7 +611,11 @@ pub(super) fn format_datetime(
             )),
             "DAY" => out.push_str(&name(weekday, 9, fill)),
             "DY" => out.push_str(&name(&weekday[..3], 3, fill)),
-            "J" => out.push_str(&number(i64::from(date.num_days_from_ce()) + 1_721_425, 7, fill)),
+            "J" => out.push_str(&number(
+                i64::from(date.num_days_from_ce()) + 1_721_425,
+                7,
+                fill,
+            )),
             "HH24" => out.push_str(&number(i64::from(dt.hour()), 2, fill)),
             "HH" | "HH12" => out.push_str(&number(hour12, 2, fill)),
             "MI" => out.push_str(&number(i64::from(dt.minute()), 2, fill)),
@@ -616,7 +623,10 @@ pub(super) fn format_datetime(
             "SSSSS" => out.push_str(&number(i64::from(dt.num_seconds_from_midnight()), 5, fill)),
             "AM" | "PM" => out.push_str(&cased(if dt.hour() < 12 { "AM" } else { "PM" }, written)),
             "A.M." | "P.M." => {
-                out.push_str(&cased(if dt.hour() < 12 { "A.M." } else { "P.M." }, written));
+                out.push_str(&cased(
+                    if dt.hour() < 12 { "A.M." } else { "P.M." },
+                    written,
+                ));
             }
             "X" => out.push('.'),
             fraction => {
@@ -663,9 +673,10 @@ pub(super) fn format_number(value: Decimal, format: &str) -> Result<String, DbEr
         return Err(invalid());
     }
     let negative = value.is_sign_negative() && !value.is_zero();
-    let rounded = value
-        .abs()
-        .round_dp_with_strategy(fraction.len() as u32, RoundingStrategy::MidpointAwayFromZero);
+    let rounded = value.abs().round_dp_with_strategy(
+        fraction.len() as u32,
+        RoundingStrategy::MidpointAwayFromZero,
+    );
     let whole = rounded.trunc().to_i128().ok_or_else(invalid)?;
     let mut digits: Vec<char> = if whole == 0 {
         Vec::new()
@@ -805,10 +816,7 @@ fn rowid_decode(values: &[Value]) -> Result<Value, DbError> {
     match tag {
         "i" => rest.parse().map(Value::Int64).map_err(|_| invalid()),
         "t" => rest.parse().map(Value::Timestamp).map_err(|_| invalid()),
-        "d" => rest
-            .parse()
-            .map(Value::Decimal)
-            .map_err(|_| invalid()),
+        "d" => rest.parse().map(Value::Decimal).map_err(|_| invalid()),
         "s" => {
             let bytes: Option<Vec<u8>> = (0..rest.len())
                 .step_by(2)
@@ -856,7 +864,8 @@ fn at_time_zone(values: &[Value]) -> Result<Value, DbError> {
     } else if let Some(minutes) = crate::zone::zone_offset(&zone) {
         minutes
     } else {
-        crate::zone::region_offset_minutes(&zone, utc_micros).ok_or_else(|| fault(FunctionFault::UnknownRegion))?
+        crate::zone::region_offset_minutes(&zone, utc_micros)
+            .ok_or_else(|| fault(FunctionFault::UnknownRegion))?
     };
     Ok(Value::TimestampTz {
         utc_micros,

@@ -5,7 +5,7 @@
 //! empty results or unused defaults.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -152,9 +152,7 @@ fn sequence_refs_rejected_in_predicate_grouping_and_distinct() {
 #[test]
 fn update_assignment_allocates_per_updated_row() {
     let (_engine, mut session) = setup();
-    session
-        .execute("UPDATE t SET v = s.NEXTVAL", &[])
-        .unwrap();
+    session.execute("UPDATE t SET v = s.NEXTVAL", &[]).unwrap();
     session.commit().unwrap();
     let result = rows(&mut session, "SELECT v FROM t ORDER BY id");
     let mut values: Vec<i64> = result

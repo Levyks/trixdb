@@ -5,7 +5,7 @@
 //! `SELECT DISTINCT t.a, t.b ... ORDER BY t.b` (Hibernate pagination idiom).
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
@@ -36,7 +36,11 @@ fn rows(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    rows.into_rows().unwrap().into_iter().map(|r| r.values).collect()
+    rows.into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.values)
+        .collect()
 }
 
 #[test]
@@ -107,14 +111,17 @@ fn distinct_order_by_unselected_expression_fails_honestly() {
     let mut session = fixture();
     // `model` is not in the select list: Oracle raises ORA-01791. TrixDB
     // must fail honestly rather than sort by collapsing input values.
-    let result = session
-        .execute("SELECT DISTINCT t.asset FROM m t ORDER BY t.model", &[]);
+    let result = session.execute("SELECT DISTINCT t.asset FROM m t ORDER BY t.model", &[]);
     let err = result.expect_err("unselected ORDER BY term must fail");
     assert!(
         matches!(err, trixdb_core::DbError::DistinctOrderByNotSelected(_)),
         "structured DistinctOrderByNotSelected expected, got {err:?}"
     );
-    assert_eq!(trixdb_engine::dialect::oracle::code(&err), 1791, "exact Oracle vendor code");
+    assert_eq!(
+        trixdb_engine::dialect::oracle::code(&err),
+        1791,
+        "exact Oracle vendor code"
+    );
 }
 
 #[test]

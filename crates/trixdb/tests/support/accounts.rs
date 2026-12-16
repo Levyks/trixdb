@@ -56,16 +56,26 @@ pub mod matrix {
     pub fn provision(exec: super::Exec<'_>) {
         exec(&format!("CREATE USER {APP} IDENTIFIED BY \"app-pw\""));
         exec(&format!("GRANT DBA TO {APP}"));
-        exec(&format!("CREATE TABLE {APP}.items (id NUMBER PRIMARY KEY, val VARCHAR2(20))"));
+        exec(&format!(
+            "CREATE TABLE {APP}.items (id NUMBER PRIMARY KEY, val VARCHAR2(20))"
+        ));
         exec(&format!("INSERT INTO {APP}.items VALUES (1, 'visible')"));
         exec("COMMIT");
-        exec(&format!("CREATE VIEW {APP}.items_v AS SELECT id, val FROM {APP}.items"));
-        exec(&format!("CREATE USER {ORDINARY} IDENTIFIED BY \"{ORDINARY_PASSWORD}\""));
+        exec(&format!(
+            "CREATE VIEW {APP}.items_v AS SELECT id, val FROM {APP}.items"
+        ));
+        exec(&format!(
+            "CREATE USER {ORDINARY} IDENTIFIED BY \"{ORDINARY_PASSWORD}\""
+        ));
         exec(&format!("GRANT CONNECT, RESOURCE TO {ORDINARY}"));
-        exec(&format!("CREATE USER {VIEW_ONLY} IDENTIFIED BY \"{VIEW_ONLY_PASSWORD}\""));
+        exec(&format!(
+            "CREATE USER {VIEW_ONLY} IDENTIFIED BY \"{VIEW_ONLY_PASSWORD}\""
+        ));
         exec(&format!("GRANT CREATE SESSION TO {VIEW_ONLY}"));
         exec(&format!("GRANT SELECT ON {APP}.items_v TO {VIEW_ONLY}"));
-        exec(&format!("CREATE USER {NO_SESSION} IDENTIFIED BY \"{NO_SESSION_PASSWORD}\""));
+        exec(&format!(
+            "CREATE USER {NO_SESSION} IDENTIFIED BY \"{NO_SESSION_PASSWORD}\""
+        ));
         exec(&format!("CREATE USER {NO_VERIFIER}"));
         exec(&format!("CREATE ROLE {ROLE}"));
     }

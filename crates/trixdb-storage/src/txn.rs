@@ -68,12 +68,10 @@ impl CommitWaiter {
     /// Block until the commit outcome arrives. If the receiver is dropped
     /// without receiving an answer, the outcome is unknown.
     pub fn wait(&mut self) -> Result<u64, DbError> {
-        self.rx
-            .recv()
-            .map_err(|_| DbError::CommitOutcomeUnknown {
-                batch_id: None,
-                detail: "commit coordinator dropped the outcome reply".into(),
-            })?
+        self.rx.recv().map_err(|_| DbError::CommitOutcomeUnknown {
+            batch_id: None,
+            detail: "commit coordinator dropped the outcome reply".into(),
+        })?
     }
 
     /// Non-blocking outcome check for the settle path. `Some` means the
@@ -84,12 +82,10 @@ impl CommitWaiter {
         match self.rx.try_recv() {
             Ok(outcome) => Some(outcome),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err(DbError::CommitOutcomeUnknown {
-                    batch_id: None,
-                    detail: "commit coordinator dropped the outcome reply".into(),
-                }))
-            }
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(DbError::CommitOutcomeUnknown {
+                batch_id: None,
+                detail: "commit coordinator dropped the outcome reply".into(),
+            })),
         }
     }
 }
@@ -371,8 +367,8 @@ impl LockTable {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        let Some(remaining) =
-                            deadline.and_then(|d| d.checked_duration_since(std::time::Instant::now()))
+                        let Some(remaining) = deadline
+                            .and_then(|d| d.checked_duration_since(std::time::Instant::now()))
                         else {
                             guard.waiting_for.remove(&txn_id);
                             return Err(DbError::LockWaitTimeout);
@@ -387,8 +383,7 @@ impl LockTable {
                             .wait_timeout(guard, remaining)
                             .unwrap_or_else(|e| e.into_inner());
                         guard = next_guard;
-                        if timeout_res.timed_out()
-                            && !guard.blockers(&key, txn_id, mode).is_empty()
+                        if timeout_res.timed_out() && !guard.blockers(&key, txn_id, mode).is_empty()
                         {
                             guard.waiting_for.remove(&txn_id);
                             return Err(DbError::LockWaitTimeout);
@@ -535,10 +530,7 @@ fn key_has_conflict(
             .is_some_and(|commit_seq| *commit_seq > snapshot_seq)
 }
 
-fn collect_batch(
-    first: CommitRequest,
-    rx: &mpsc::Receiver<CommitRequest>,
-) -> Vec<CommitRequest> {
+fn collect_batch(first: CommitRequest, rx: &mpsc::Receiver<CommitRequest>) -> Vec<CommitRequest> {
     let mut batch = vec![first];
     while batch.len() < 64 {
         match rx.try_recv() {
@@ -718,12 +710,7 @@ impl CoordinatorState {
                     }
                     _ => key,
                 };
-                key_has_conflict(
-                    &self.committed_writers,
-                    &batch_written,
-                    checked_at,
-                    key,
-                )
+                key_has_conflict(&self.committed_writers, &batch_written, checked_at, key)
             });
             let lock_blocked = has_write_conflict
                 || has_lock_conflict
@@ -816,7 +803,9 @@ impl CoordinatorState {
                 {
                     bump(
                         &CM_APPLY_NANOS,
-                        apply_start.map(|s| s.elapsed().as_nanos() as u64).unwrap_or(0),
+                        apply_start
+                            .map(|s| s.elapsed().as_nanos() as u64)
+                            .unwrap_or(0),
                     );
                     bump(
                         &CM_PUBLICATION_NANOS,
@@ -1099,8 +1088,7 @@ pub struct Storage {
 /// Shared empty overlay buffer reused across read transactions and views
 /// so starting a read query never allocates a fresh `Arc<BTreeMap<..>>`.
 fn empty_write_buf() -> &'static Arc<PartitionWriteOverlay> {
-    static EMPTY: std::sync::OnceLock<Arc<PartitionWriteOverlay>> =
-        std::sync::OnceLock::new();
+    static EMPTY: std::sync::OnceLock<Arc<PartitionWriteOverlay>> = std::sync::OnceLock::new();
     EMPTY.get_or_init(|| Arc::new(BTreeMap::new()))
 }
 
@@ -1407,8 +1395,7 @@ impl Storage {
     /// Whether both handles own the same underlying committed store. Copy
     /// upgrade refuses a source and destination that alias one store.
     pub fn same_storage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-            || Arc::ptr_eq(&self.inner.kv, &other.inner.kv)
+        Arc::ptr_eq(&self.inner, &other.inner) || Arc::ptr_eq(&self.inner.kv, &other.inner.kv)
     }
 
     /// Physical partitions that hold committed data, including partition zero.
@@ -1495,7 +1482,9 @@ impl TxnLockHandle {
         mode: LockMode,
         wait: LockWait,
     ) -> Result<bool, DbError> {
-        let (acquired, prev) = self.lock_table.acquire(self.txn_id, key.clone(), mode, wait)?;
+        let (acquired, prev) = self
+            .lock_table
+            .acquire(self.txn_id, key.clone(), mode, wait)?;
         if let Some(prev_mode) = prev {
             self.acquired
                 .lock()
@@ -1607,14 +1596,17 @@ impl Transaction {
 
     /// Keys first written by the statement that owns `token`.
     pub fn statement_new_keys(&self, token: StatementFrameToken) -> Vec<ConflictKey> {
-        self.ctx.savepoints.get(token.depth - 1).map_or_else(Vec::new, |frame| {
-            frame
-                .undo
-                .iter()
-                .filter(|(_, prior)| prior.is_none())
-                .map(|(key, _)| key.clone())
-                .collect()
-        })
+        self.ctx
+            .savepoints
+            .get(token.depth - 1)
+            .map_or_else(Vec::new, |frame| {
+                frame
+                    .undo
+                    .iter()
+                    .filter(|(_, prior)| prior.is_none())
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            })
     }
 
     /// Acquire a row lock on `key` (`SIGNAL_PUBLISH`/`SIGNAL_CHECK` skipped).
@@ -1624,7 +1616,9 @@ impl Transaction {
         mode: LockMode,
         wait: LockWait,
     ) -> Result<bool, DbError> {
-        let (acquired, prev) = self.lock_table.acquire(self.txn_id, key.clone(), mode, wait)?;
+        let (acquired, prev) = self
+            .lock_table
+            .acquire(self.txn_id, key.clone(), mode, wait)?;
         if let Some(prev_mode) = prev {
             self.ctx.lock_log.push((key, prev_mode));
         }
@@ -2317,10 +2311,7 @@ mod tests {
         a.put(0, b"x".to_vec(), b"a".to_vec());
         b.put(0, b"x".to_vec(), b"b".to_vec());
         a.commit().unwrap();
-        assert!(matches!(
-            b.commit(),
-            Err(DbError::SerializationConflict)
-        ));
+        assert!(matches!(b.commit(), Err(DbError::SerializationConflict)));
     }
 
     #[test]
@@ -2438,22 +2429,48 @@ mod tests {
         // Signal keys never enter or block in the lock table.
         let mut t1 = storage.begin().unwrap();
         let mut t2 = storage.begin().unwrap();
-        assert!(t1.lock_key((SIGNAL_PUBLISH, b"fk".to_vec()), LockMode::Exclusive, LockWait::NoWait).unwrap());
-        assert!(t2.lock_key((SIGNAL_CHECK, b"fk".to_vec()), LockMode::Exclusive, LockWait::NoWait).unwrap());
+        assert!(
+            t1.lock_key(
+                (SIGNAL_PUBLISH, b"fk".to_vec()),
+                LockMode::Exclusive,
+                LockWait::NoWait
+            )
+            .unwrap()
+        );
+        assert!(
+            t2.lock_key(
+                (SIGNAL_CHECK, b"fk".to_vec()),
+                LockMode::Exclusive,
+                LockWait::NoWait
+            )
+            .unwrap()
+        );
 
         // Exclusive vs NoWait / SkipLocked / Shared.
-        assert!(t1.lock_key(k1.clone(), LockMode::Exclusive, LockWait::NoWait).unwrap());
+        assert!(
+            t1.lock_key(k1.clone(), LockMode::Exclusive, LockWait::NoWait)
+                .unwrap()
+        );
         assert!(matches!(
             t2.lock_key(k1.clone(), LockMode::Exclusive, LockWait::NoWait),
             Err(DbError::ResourceBusy(_))
         ));
-        assert!(!t2.lock_key(k1.clone(), LockMode::Exclusive, LockWait::SkipLocked).unwrap());
+        assert!(
+            !t2.lock_key(k1.clone(), LockMode::Exclusive, LockWait::SkipLocked)
+                .unwrap()
+        );
 
         // Savepoint rollback releases only locks acquired after the savepoint.
         t1.savepoint("sp");
-        assert!(t1.lock_key(k2.clone(), LockMode::Exclusive, LockWait::NoWait).unwrap());
+        assert!(
+            t1.lock_key(k2.clone(), LockMode::Exclusive, LockWait::NoWait)
+                .unwrap()
+        );
         t1.rollback_to_savepoint("sp").unwrap();
-        assert!(t2.lock_key(k2.clone(), LockMode::Exclusive, LockWait::NoWait).unwrap());
+        assert!(
+            t2.lock_key(k2.clone(), LockMode::Exclusive, LockWait::NoWait)
+                .unwrap()
+        );
         t1.rollback();
         t2.rollback();
 
@@ -2464,24 +2481,35 @@ mod tests {
         let b2 = barrier.clone();
         let h1 = std::thread::spawn(move || {
             let mut tx = s1.begin().unwrap();
-            tx.lock_key((1, b"a".to_vec()), LockMode::Exclusive, LockWait::NoWait).unwrap();
+            tx.lock_key((1, b"a".to_vec()), LockMode::Exclusive, LockWait::NoWait)
+                .unwrap();
             barrier.wait();
-            let res = tx.lock_key((1, b"b".to_vec()), LockMode::Exclusive, LockWait::Wait(std::time::Duration::from_secs(2)));
+            let res = tx.lock_key(
+                (1, b"b".to_vec()),
+                LockMode::Exclusive,
+                LockWait::Wait(std::time::Duration::from_secs(2)),
+            );
             tx.rollback();
             res
         });
         let h2 = std::thread::spawn(move || {
             let mut tx = s2.begin().unwrap();
-            tx.lock_key((1, b"b".to_vec()), LockMode::Exclusive, LockWait::NoWait).unwrap();
+            tx.lock_key((1, b"b".to_vec()), LockMode::Exclusive, LockWait::NoWait)
+                .unwrap();
             b2.wait();
-            let res = tx.lock_key((1, b"a".to_vec()), LockMode::Exclusive, LockWait::Wait(std::time::Duration::from_secs(2)));
+            let res = tx.lock_key(
+                (1, b"a".to_vec()),
+                LockMode::Exclusive,
+                LockWait::Wait(std::time::Duration::from_secs(2)),
+            );
             tx.rollback();
             res
         });
         let r1 = h1.join().unwrap();
         let r2 = h2.join().unwrap();
         assert!(
-            matches!(r1, Err(DbError::DeadlockDetected)) || matches!(r2, Err(DbError::DeadlockDetected)),
+            matches!(r1, Err(DbError::DeadlockDetected))
+                || matches!(r2, Err(DbError::DeadlockDetected)),
             "expected DeadlockDetected in one participant, got r1={r1:?} r2={r2:?}"
         );
     }
@@ -2491,11 +2519,18 @@ mod tests {
         let storage = storage();
         storage.ensure_partition(1).unwrap();
         let mut locker = storage.begin().unwrap();
-        assert!(locker.lock_key((1, b"k".to_vec()), LockMode::Exclusive, LockWait::NoWait).unwrap());
+        assert!(
+            locker
+                .lock_key((1, b"k".to_vec()), LockMode::Exclusive, LockWait::NoWait)
+                .unwrap()
+        );
 
         let mut writer = storage.begin().unwrap();
         writer.put(1, b"k".to_vec(), b"v".to_vec());
-        assert!(matches!(writer.commit(), Err(DbError::SerializationConflict)));
+        assert!(matches!(
+            writer.commit(),
+            Err(DbError::SerializationConflict)
+        ));
 
         locker.rollback();
         let mut retry = storage.begin().unwrap();

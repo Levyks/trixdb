@@ -7,9 +7,9 @@ use std::time::Instant;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_engine::catalog::{Catalog, ColumnDef, TableDef};
 use trixdb_engine::config::CreationContextExt as _;
+use trixdb_engine::rowstore::write_row_and_indexes;
 use trixdb_executor::LazyScan;
 use trixdb_ir::access::AccessPath;
-use trixdb_engine::rowstore::write_row_and_indexes;
 use trixdb_storage::{Storage, Visit};
 
 const ROWS: i64 = 100_000;
@@ -25,7 +25,9 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
         primary_key,
         indexes: Vec::new(),
         partition: None,
-        creation: trixdb_engine::config::CreationContext::capture(&trixdb_engine::LanguageState::oracle()),
+        creation: trixdb_engine::config::CreationContext::capture(
+            &trixdb_engine::LanguageState::oracle(),
+        ),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         definition_version: 1,
@@ -310,9 +312,7 @@ fn scan_ablation() {
         session.execute("COMMIT", &[]).unwrap();
     }
     let best = time_min!({
-        let outcome = session
-            .execute("SELECT COUNT(*) FROM big2", &[])
-            .unwrap();
+        let outcome = session.execute("SELECT COUNT(*) FROM big2", &[]).unwrap();
         std::hint::black_box(&outcome);
     });
     println!("H SQL COUNT(*) end-to-end: {} ns/row", per_row(best));

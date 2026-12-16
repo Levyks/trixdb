@@ -14,7 +14,9 @@ fn fixture() -> Session {
     session
         .execute("CREATE TABLE m (id INTEGER PRIMARY KEY)", &[])
         .unwrap();
-    session.execute("INSERT INTO m VALUES (1), (2)", &[]).unwrap();
+    session
+        .execute("INSERT INTO m VALUES (1), (2)", &[])
+        .unwrap();
     session.execute("COMMIT", &[]).unwrap();
     session
 }
@@ -57,9 +59,15 @@ fn selected_branch_does_raise_multi_row_error() {
     // error must surface Ã¢â‚¬â€ demand-driven evaluation must not weaken the
     // scalar contract.
     let mut session = fixture();
-    let err = scalar(&mut session, "SELECT CASE WHEN 1=1 THEN (SELECT id FROM m) ELSE 7 END FROM dual")
-        .expect_err("selected multi-row branch must raise");
-    assert!(err.contains("single-row subquery returns more than one row"), "structured message expected: {err}");
+    let err = scalar(
+        &mut session,
+        "SELECT CASE WHEN 1=1 THEN (SELECT id FROM m) ELSE 7 END FROM dual",
+    )
+    .expect_err("selected multi-row branch must raise");
+    assert!(
+        err.contains("single-row subquery returns more than one row"),
+        "structured message expected: {err}"
+    );
 }
 
 #[test]
@@ -67,17 +75,26 @@ fn coalesce_short_circuits_after_first_non_null() {
     // The first argument is non-null, so the multi-row subquery argument
     // must never evaluate.
     let mut session = fixture();
-    let value = scalar(&mut session, "SELECT COALESCE(5, (SELECT id FROM m)) FROM dual")
-        .expect("short-circuited COALESCE must not raise");
+    let value = scalar(
+        &mut session,
+        "SELECT COALESCE(5, (SELECT id FROM m)) FROM dual",
+    )
+    .expect("short-circuited COALESCE must not raise");
     assert_eq!(value, Value::Int64(5));
 }
 
 #[test]
 fn coalesce_evaluates_when_first_is_null() {
     let mut session = fixture();
-    let err = scalar(&mut session, "SELECT COALESCE(NULL, (SELECT id FROM m)) FROM dual")
-        .expect_err("demanded multi-row subquery must raise");
-    assert!(err.contains("single-row subquery returns more than one row"), "structured message expected: {err}");
+    let err = scalar(
+        &mut session,
+        "SELECT COALESCE(NULL, (SELECT id FROM m)) FROM dual",
+    )
+    .expect_err("demanded multi-row subquery must raise");
+    assert!(
+        err.contains("single-row subquery returns more than one row"),
+        "structured message expected: {err}"
+    );
 }
 
 #[test]
@@ -99,8 +116,10 @@ fn correlated_subquery_in_projection_still_correct() {
     // Demand-driven evaluation must preserve correlated re-planning: the
     // outer reference binds per row.
     let mut session = fixture();
-    let execution = session
-        .execute("SELECT id, (SELECT COUNT(*) FROM m x WHERE x.id = m.id) FROM m ORDER BY id", &[]);
+    let execution = session.execute(
+        "SELECT id, (SELECT COUNT(*) FROM m x WHERE x.id = m.id) FROM m ORDER BY id",
+        &[],
+    );
     match execution {
         Ok(execution) => {
             let Outcome::Rows(rows) = execution.outcome else {

@@ -6,17 +6,17 @@ use std::sync::Arc;
 use trixdb_core::numeric::{NumericDomain, coerce_key_value};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
-use trixdb_ir::expr::{BoundExpr, SortKey};
-use trixdb_ir::spec::{AggregateFunc, AggregateSpec, OrderedAggregate};
+use super::{
+    Executor, FxHashMap, FxHasher, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
+    compare_keys_for_sort, estimate_row_bytes, hash_key_position, hash_key_row, key_position_eq,
+    key_rows_equal, sort_domain,
+};
 use crate::operators::{
     SpillMerge, SpillRun, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
 };
 use crate::spill::SpillScope;
-use super::{
-    Executor, FxHashMap, FxHasher, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
-    compare_keys_for_sort, sort_domain, estimate_row_bytes, hash_key_position, hash_key_row, key_position_eq,
-    key_rows_equal,
-};
+use trixdb_ir::expr::{BoundExpr, SortKey};
+use trixdb_ir::spec::{AggregateFunc, AggregateSpec, OrderedAggregate};
 
 pub struct HashAggregateExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
@@ -46,7 +46,7 @@ pub struct HashAggregateExec<E: VolcanoExpr> {
     examined: u64,
 }
 
-impl<E: VolcanoExpr> HashAggregateExec::<E> {
+impl<E: VolcanoExpr> HashAggregateExec<E> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         input: Box<dyn Executor>,
@@ -126,13 +126,8 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                 && !self.aggregates[0].distinct
                 && self.having.is_none()
                 && !self.carry_input_row
-                && self
-                    .output_exprs
-                    .iter()
-                    .all(|expr| expr.is_aggregate_ref());
-            if pure_count_star
-                && let Some(count) = input.count_output_exact()?
-            {
+                && self.output_exprs.iter().all(|expr| expr.is_aggregate_ref());
+            if pure_count_star && let Some(count) = input.count_output_exact()? {
                 let aggregate_values = vec![Value::Int64(count as i64)];
                 let base_row = Row::new(vec![Value::Null; self.input_width]);
                 let mut values = Vec::with_capacity(self.output_exprs.len());
@@ -144,7 +139,8 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                 return Ok(());
             }
             let mut row_count = 0usize;
-            let mut states: Vec<AggState<E>> = self.aggregates.iter().map(AggState::<E>::new).collect();
+            let mut states: Vec<AggState<E>> =
+                self.aggregates.iter().map(AggState::<E>::new).collect();
             let mut base_row = Row::new(vec![Value::Null; self.input_width]);
             let mut saw_row = false;
             // Drain pushes rows through the input — scans reuse one scratch
@@ -208,10 +204,10 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
         // NULL — same width (positional evaluation), no payload retention.
         let mut referenced: Vec<usize> = Vec::new();
         for expression in &self.output_exprs {
-            expression.collect_columns( &mut referenced);
+            expression.collect_columns(&mut referenced);
         }
         if let Some(having) = &self.having {
-            having.collect_columns( &mut referenced);
+            having.collect_columns(&mut referenced);
         }
         let mut retention_mask = vec![false; self.input_width];
         // carry_input_row appends the entire representative row downstream,
@@ -236,13 +232,11 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                 row.values
                     .iter()
                     .zip(retention_mask.iter())
-                    .map(|(value, kept)| {
-                        if *kept {
-                            value.clone()
-                        } else {
-                            Value::Null
-                        }
-                    })
+                    .map(
+                        |(value, kept)| {
+                            if *kept { value.clone() } else { Value::Null }
+                        },
+                    )
                     .collect(),
             )
         };
@@ -251,8 +245,8 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
         // Single exact-integer / exact-string key specializations: typed map
         // plus a separate NULL slot, no per-row key vector, coercion or Value
         // hashing on hot GROUP BY paths (P3.2 / Goal 3).
-        let single_int_key = self.group_exprs.len() == 1
-            && self.key_domains[0] == Some(NumericDomain::Int);
+        let single_int_key =
+            self.group_exprs.len() == 1 && self.key_domains[0] == Some(NumericDomain::Int);
         let single_str_key = !single_int_key
             && self.group_exprs.len() == 1
             && self.key_domains[0].is_none()
@@ -282,7 +276,10 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                             representative: &Row,
                             state_count: usize|
          -> Result<(), DbError> {
-            let key_bytes = key.iter().map(|v| estimate_row_bytes(&Row::new(vec![v.clone()]))).sum::<u64>();
+            let key_bytes = key
+                .iter()
+                .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
+                .sum::<u64>();
             limits.charge_workspace(
                 key_bytes + estimate_row_bytes(representative) + (state_count as u64) * 128,
                 "hash aggregate",
@@ -299,7 +296,7 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                         other => {
                             return Err(DbError::TypeMismatch(format!(
                                 "comparison domain integer input got {other:?}"
-                            )))
+                            )));
                         }
                     }
                 } else {
@@ -309,7 +306,7 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                         other => {
                             return Err(DbError::TypeMismatch(format!(
                                 "comparison domain integer input got {other:?}"
-                            )))
+                            )));
                         }
                     }
                 };
@@ -319,7 +316,12 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                         None => {
                             let index = groups.len();
                             let representative = mask_row(row);
-                            charge_group(limits, &[Value::Int64(key)], &representative, aggregates.len())?;
+                            charge_group(
+                                limits,
+                                &[Value::Int64(key)],
+                                &representative,
+                                aggregates.len(),
+                            )?;
                             groups.push((
                                 vec![Value::Int64(key)],
                                 representative,
@@ -334,7 +336,12 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                         None => {
                             let index = groups.len();
                             let representative = mask_row(row);
-                            charge_group(limits, &[Value::Null], &representative, aggregates.len())?;
+                            charge_group(
+                                limits,
+                                &[Value::Null],
+                                &representative,
+                                aggregates.len(),
+                            )?;
                             groups.push((
                                 vec![Value::Null],
                                 representative,
@@ -360,7 +367,12 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                             let index = groups.len();
                             let representative = mask_row(row);
                             let owned_key = Value::Varchar(s.clone());
-                            charge_group(limits, std::slice::from_ref(&owned_key), &representative, aggregates.len())?;
+                            charge_group(
+                                limits,
+                                std::slice::from_ref(&owned_key),
+                                &representative,
+                                aggregates.len(),
+                            )?;
                             groups.push((
                                 vec![owned_key],
                                 representative,
@@ -375,7 +387,12 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                         None => {
                             let index = groups.len();
                             let representative = mask_row(row);
-                            charge_group(limits, &[Value::Null], &representative, aggregates.len())?;
+                            charge_group(
+                                limits,
+                                &[Value::Null],
+                                &representative,
+                                aggregates.len(),
+                            )?;
                             groups.push((
                                 vec![Value::Null],
                                 representative,
@@ -390,9 +407,9 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                         let hash = hash_key_row(&key, key_domains);
                         let group_index = hash_table.get(&hash).and_then(|candidates| {
                             candidates.iter().copied().find(|index| {
-                                groups
-                                    .get(*index)
-                                    .is_some_and(|(existing, _, _)| key_rows_equal(existing, &key, key_domains))
+                                groups.get(*index).is_some_and(|(existing, _, _)| {
+                                    key_rows_equal(existing, &key, key_domains)
+                                })
                             })
                         });
                         match group_index {
@@ -421,9 +438,9 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                 let hash = hash_key_row(&key, key_domains);
                 let group_index = hash_table.get(&hash).and_then(|candidates| {
                     candidates.iter().copied().find(|index| {
-                        groups
-                            .get(*index)
-                            .is_some_and(|(existing, _, _)| key_rows_equal(existing, &key, key_domains))
+                        groups.get(*index).is_some_and(|(existing, _, _)| {
+                            key_rows_equal(existing, &key, key_domains)
+                        })
                     })
                 });
                 match group_index {
@@ -485,7 +502,7 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
     }
 }
 
-impl<E: VolcanoExpr> HashAggregateExec::<E> {
+impl<E: VolcanoExpr> HashAggregateExec<E> {
     fn initialize_spilled(&mut self, mut input: Box<dyn Executor>) -> Result<(), DbError> {
         let scope = Arc::clone(
             self.limits
@@ -527,9 +544,7 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
             tuple_values.extend_from_slice(&input_row.values);
             let row = Row::new(tuple_values);
             let row_bytes = estimate_row_bytes(&row);
-            if !rows.is_empty()
-                && self.limits.charged_bytes().saturating_add(row_bytes) > budget
-            {
+            if !rows.is_empty() && self.limits.charged_bytes().saturating_add(row_bytes) > budget {
                 flush_group_rows(
                     &scope,
                     &mut rows,
@@ -650,13 +665,11 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                     .values
                     .iter()
                     .zip(mask)
-                    .map(|(value, kept)| {
-                        if *kept {
-                            value.clone()
-                        } else {
-                            Value::Null
-                        }
-                    })
+                    .map(
+                        |(value, kept)| {
+                            if *kept { value.clone() } else { Value::Null }
+                        },
+                    )
                     .collect(),
             ),
             None => input_row.clone(),
@@ -680,8 +693,7 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
 
     fn finish_spill_group(&mut self) -> Result<Option<Row>, DbError> {
         let _key = self.spill_current_key.take();
-        let base_row =
-            std::mem::replace(&mut self.spill_base_row, Row::new(Vec::new()));
+        let base_row = std::mem::replace(&mut self.spill_base_row, Row::new(Vec::new()));
         let states = std::mem::take(&mut self.spill_states);
         let aggregate_values = states
             .iter()
@@ -713,9 +725,10 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
                     let group_count = self.spill_group_count;
                     let key = tuple.values[..group_count].to_vec();
                     let input_row = Row::new(tuple.values[group_count..].to_vec());
-                    let same = self.spill_current_key.as_ref().is_some_and(|current| {
-                        key_rows_equal(current, &key, &self.key_domains)
-                    });
+                    let same = self
+                        .spill_current_key
+                        .as_ref()
+                        .is_some_and(|current| key_rows_equal(current, &key, &self.key_domains));
                     let mut finished = None;
                     if same {
                         for (state, spec) in self.spill_states.iter_mut().zip(&self.aggregates) {
@@ -792,7 +805,7 @@ fn flush_group_rows(
     Ok(())
 }
 
-impl<E: VolcanoExpr> Executor for HashAggregateExec::<E> {
+impl<E: VolcanoExpr> Executor for HashAggregateExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -860,7 +873,7 @@ struct KeepState<E: VolcanoExpr> {
     inner: AggState<E>,
 }
 
-impl<E: VolcanoExpr> KeepState::<E> {
+impl<E: VolcanoExpr> KeepState<E> {
     fn update(&mut self, spec: &AggregateSpec<E>, row: &Row) -> Result<(), DbError> {
         let Some(ordered) = spec.ordered.as_deref() else {
             return Ok(());
@@ -907,7 +920,7 @@ struct OrderedState<E: VolcanoExpr> {
 /// Oracle's `VARCHAR2` limit on a `LISTAGG` result.
 const LISTAGG_LIMIT: usize = 4000;
 
-impl<E: VolcanoExpr> OrderedState::<E> {
+impl<E: VolcanoExpr> OrderedState<E> {
     fn sorted(&self) -> Vec<&(Vec<Value>, Value)> {
         let mut items: Vec<_> = self.items.iter().collect();
         let domains: Vec<_> = self
@@ -969,14 +982,15 @@ impl<E: VolcanoExpr> OrderedState::<E> {
         if low == high {
             return Ok(lower.clone());
         }
-        let weight = trixdb_core::numeric::parse_exact_decimal(&format!("{:.12}", position - low as f64))?;
+        let weight =
+            trixdb_core::numeric::parse_exact_decimal(&format!("{:.12}", position - low as f64))?;
         let step = E::num_sub(&items[high].1, lower)?;
         let part = E::num_mul(&step, &Value::Decimal(weight))?;
         E::num_add(lower, &part)
     }
 }
 
-impl<E: VolcanoExpr> AggState::<E> {
+impl<E: VolcanoExpr> AggState<E> {
     pub(super) fn new(spec: &AggregateSpec<E>) -> Self {
         let input_column = spec.arg.as_ref().map(|arg| arg.column_index());
         let keep = match spec.func {
@@ -1098,9 +1112,7 @@ impl<E: VolcanoExpr> AggState::<E> {
                     // the generic path would hold it, then fold generically.
                     if self.sum.is_null() {
                         self.sum = match self.sum_int.take() {
-                            Some(acc) => {
-                                E::num_add(&Value::Int64(acc), &value)?
-                            }
+                            Some(acc) => E::num_add(&Value::Int64(acc), &value)?,
                             None => value,
                         };
                     } else {
@@ -1178,4 +1190,3 @@ impl<E: VolcanoExpr> AggState::<E> {
         })
     }
 }
-

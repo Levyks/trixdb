@@ -29,9 +29,6 @@ mod tests {
     fn backtick_and_unquoted_share_fold_double_quote_is_exact() {
         assert_eq!(normalize_ident(&Ident::new("Mixed")), "MIXED");
         assert_eq!(normalize_ident(&Ident::with_quote('`', "Mixed")), "MIXED");
-        assert_eq!(
-            normalize_ident(&Ident::with_quote('"', "Mixed")),
-            "Mixed"
-        );
+        assert_eq!(normalize_ident(&Ident::with_quote('"', "Mixed")), "Mixed");
     }
 }

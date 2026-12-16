@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
+use crate::plsql::{StoredCode, UnitIdentity};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
     SetExpr, Value as AstValue, VisitMut, VisitorMut, visit_expressions,
@@ -18,7 +19,6 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use trixdb_catalog::{CatalogState, ProgramUnitKind};
 use trixdb_core::{DbError, Dialect};
-use crate::plsql::{StoredCode, UnitIdentity};
 
 /// Alias of the first projection item of a lowered routine call; it carries
 /// the routine's qualified name as a string literal.
@@ -31,7 +31,10 @@ fn function_name(expr: &Expr, _dialect: Dialect) -> Option<Vec<String>> {
     if function.over.is_some()
         || function.filter.is_some()
         || !function.within_group.is_empty()
-        || !matches!(function.args, FunctionArguments::List(_) | FunctionArguments::None)
+        || !matches!(
+            function.args,
+            FunctionArguments::List(_) | FunctionArguments::None
+        )
     {
         return None;
     }
@@ -95,8 +98,7 @@ pub fn lower_expr<'a>(
     package: Option<&str>,
 ) -> Cow<'a, Expr> {
     let mentions = visit_expressions(expr, |node| match function_name(node, dialect) {
-        Some(parts) if function_target(catalog, schema, package, &parts).is_some() =>
-        {
+        Some(parts) if function_target(catalog, schema, package, &parts).is_some() => {
             ControlFlow::Break(())
         }
         _ => ControlFlow::Continue(()),
@@ -106,7 +108,12 @@ pub fn lower_expr<'a>(
         return Cow::Borrowed(expr);
     }
     let mut owned = expr.clone();
-    let mut lowering = Lowering { catalog, dialect, schema, package };
+    let mut lowering = Lowering {
+        catalog,
+        dialect,
+        schema,
+        package,
+    };
     let _ = VisitMut::visit(&mut owned, &mut lowering);
     Cow::Owned(owned)
 }
@@ -125,8 +132,7 @@ impl VisitorMut for Lowering<'_> {
         let Some(parts) = function_name(expr, self.dialect) else {
             return ControlFlow::Continue(());
         };
-        let Some(qualified) =
-            function_target(self.catalog, self.schema, self.package, &parts)
+        let Some(qualified) = function_target(self.catalog, self.schema, self.package, &parts)
         else {
             return ControlFlow::Continue(());
         };
@@ -347,7 +353,10 @@ pub fn return_type(
         .ok_or_else(|| DbError::Internal(format!("stored function {qualified} disappeared")))?;
     let text = crate::plsql::stored_return_type(&code, qualified)?;
     // `table.column%TYPE` takes the column's type.
-    if let Some(anchor) = text.strip_suffix("%TYPE").or_else(|| text.strip_suffix("%type")) {
+    if let Some(anchor) = text
+        .strip_suffix("%TYPE")
+        .or_else(|| text.strip_suffix("%type"))
+    {
         let parts: Vec<String> = anchor
             .trim()
             .split('.')
@@ -377,4 +386,3 @@ pub fn return_type(
         .map_err(|e| DbError::Syntax(format!("unsupported return type `{text}`: {e}")))?;
     crate::types::convert_data_type(&ast)
 }
-

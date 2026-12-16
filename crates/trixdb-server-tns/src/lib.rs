@@ -208,8 +208,7 @@ impl CredentialSource for TrixdbCredentialSource {
     }
 
     fn resolve(&self, user: &str) -> Option<ResolvedAuth> {
-        let normalized =
-            trixdb_engine::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
+        let normalized = trixdb_engine::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         match self.engine.login_ticket(&normalized) {
             Ok(Some(ticket)) => {
                 let v = ticket.oracle_verifier();
@@ -297,7 +296,10 @@ pub struct TnsHandle {
 impl Drop for TnsHandle {
     fn drop(&mut self) {
         if self.server.is_some()
-            && self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0
+            && self
+                .active_workers
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
         {
             tracing::warn!(
                 outstanding_workers = self
@@ -312,7 +314,8 @@ impl Drop for TnsHandle {
 impl TnsHandle {
     /// Number of blocking engine workers currently running on this listener (G20.C).
     pub fn outstanding_workers(&self) -> usize {
-        self.active_workers.load(std::sync::atomic::Ordering::Acquire)
+        self.active_workers
+            .load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.server
@@ -339,13 +342,18 @@ impl TnsHandle {
         // Wire-session abort is not engine-worker settlement. Wait until the
         // blocking workers this listener started have dropped their guards,
         // using the listener runtime so both Tokio and smol settle asynchronously.
-        while self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0
+        while self
+            .active_workers
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
             && std::time::Instant::now() < deadline
         {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             (self.sleep)(Duration::from_millis(2).min(remaining)).await;
         }
-        let outstanding_workers = self.active_workers.load(std::sync::atomic::Ordering::Acquire);
+        let outstanding_workers = self
+            .active_workers
+            .load(std::sync::atomic::Ordering::Acquire);
         if outstanding_workers > 0 {
             tracing::warn!(
                 outstanding_workers,
@@ -446,7 +454,9 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     let active_workers = factory.active_workers();
     let server = Server::new(config, factory);
     let settle_runtime = runtime.clone();
-    let handle = server.start_with_listener_and_runtime(listener, runtime).await?;
+    let handle = server
+        .start_with_listener_and_runtime(listener, runtime)
+        .await?;
     Ok(TnsHandle {
         server: Some(handle),
         active_workers,
@@ -490,7 +500,12 @@ pub async fn serve_with_std_listener(
     options: TnsOptions,
 ) -> Result<TnsHandle> {
     listener.set_nonblocking(true)?;
-    serve_with_listener(engine, tokio::net::TcpListener::from_std(listener)?, options).await
+    serve_with_listener(
+        engine,
+        tokio::net::TcpListener::from_std(listener)?,
+        options,
+    )
+    .await
 }
 
 #[cfg(all(test, feature = "runtime-tokio"))]
@@ -517,7 +532,9 @@ mod tests {
             engine: engine.clone(),
             fallback: match auth {
                 ListenerAuth::CatalogOnly => Credentials::default(),
-                ListenerAuth::DevelopmentLoopback(dev) => Credentials::with_fallback(dev.secret_str()),
+                ListenerAuth::DevelopmentLoopback(dev) => {
+                    Credentials::with_fallback(dev.secret_str())
+                }
             },
         }
     }
@@ -531,7 +548,9 @@ mod tests {
         user: &str,
         password: &str,
     ) -> (AuthSecret, LoginContext) {
-        let mut resolved = source(engine, auth).resolve(user).expect("credential resolved");
+        let mut resolved = source(engine, auth)
+            .resolve(user)
+            .expect("credential resolved");
         if let Some(verification) = resolved.verification.take() {
             resolved.proof = Some(
                 verification
@@ -564,7 +583,10 @@ mod tests {
     }
 
     fn admin(engine: &Engine, sql: &str) {
-        engine.session(SessionConfig::oracle()).execute(sql, &[]).unwrap();
+        engine
+            .session(SessionConfig::oracle())
+            .execute(sql, &[])
+            .unwrap();
     }
 
     fn open(
@@ -584,7 +606,10 @@ mod tests {
     }
 
     fn refused(result: std::result::Result<Arc<TrixdbBackend<TokioRuntime>>, TnsError>) {
-        assert!(matches!(result, Err(TnsError::Ora { .. })), "expected an ORA refusal");
+        assert!(
+            matches!(result, Err(TnsError::Ora { .. })),
+            "expected an ORA refusal"
+        );
     }
 
     fn session_runs(backend: &TrixdbBackend<TokioRuntime>, sql: &str) -> bool {
@@ -598,7 +623,12 @@ mod tests {
         let AuthSecret::Verifier(verifier) = secret else {
             panic!("a catalog user is verified against its stored verifiers");
         };
-        let proof = context.proof.as_ref().unwrap().downcast_ref::<TnsLoginProof>().unwrap();
+        let proof = context
+            .proof
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<TnsLoginProof>()
+            .unwrap();
         let TnsLoginProof::Catalog(lease) = proof else {
             panic!("catalog proof");
         };
@@ -614,7 +644,11 @@ mod tests {
         assert!(verification.verify(b"secret1").is_some());
         assert!(!format!("{context:?}").contains("secret1"));
         // An unknown name has a secret only under the development listener.
-        assert!(source(&engine, &ListenerAuth::CatalogOnly).resolve("zed").is_none());
+        assert!(
+            source(&engine, &ListenerAuth::CatalogOnly)
+                .resolve("zed")
+                .is_none()
+        );
         let (secret, context) = handshake(&engine, &dev(), "zed", "dev-pw");
         assert!(matches!(secret, AuthSecret::Password(_)));
         assert!(matches!(
@@ -681,7 +715,10 @@ mod tests {
         let (_, mut context) = handshake(&engine, &dev(), "zed", "dev-pw");
         // Evidence for another name, development evidence on a catalog-only
         // listener, and no evidence at all.
-        let other = LoginContext { username: "alice".into(), ..context.clone() };
+        let other = LoginContext {
+            username: "alice".into(),
+            ..context.clone()
+        };
         refused(open(&engine, &dev(), other));
         refused(open(&engine, &ListenerAuth::CatalogOnly, context.clone()));
         context.proof = None;

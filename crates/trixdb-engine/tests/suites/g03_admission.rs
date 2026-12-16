@@ -78,7 +78,10 @@ enum Restriction {
     ReadOnlyTransaction,
 }
 
-const RESTRICTIONS: [Restriction; 2] = [Restriction::ReadOnlySession, Restriction::ReadOnlyTransaction];
+const RESTRICTIONS: [Restriction; 2] = [
+    Restriction::ReadOnlySession,
+    Restriction::ReadOnlyTransaction,
+];
 
 impl Restriction {
     fn applies(self, session: &mut Session) {
@@ -139,7 +142,9 @@ fn restricted_session_refuses_a_batch_before_any_effect_on_both_paths() {
                 let (_engine, mut fresh) = setup(trigger);
                 next_sequence_and_rowid(&mut fresh)
             };
-            let stmt = admin.prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)").unwrap();
+            let stmt = admin
+                .prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)")
+                .unwrap();
             admin.rollback().unwrap();
 
             let mut session = engine.session(oracle());
@@ -148,19 +153,33 @@ fn restricted_session_refuses_a_batch_before_any_effect_on_both_paths() {
                 .execute_many(&stmt, &batch_rows(3))
                 .expect_err(&label);
             assert_eq!(failure.row, 0, "{label}");
-            assert!(restriction.matches(&failure.error), "{label}: {:?}", failure.error);
+            assert!(
+                restriction.matches(&failure.error),
+                "{label}: {:?}",
+                failure.error
+            );
 
-            assert_eq!(count(&mut admin, "SELECT id FROM b"), 0, "{label}: rows written");
+            assert_eq!(
+                count(&mut admin, "SELECT id FROM b"),
+                0,
+                "{label}: rows written"
+            );
             assert_eq!(
                 next_sequence_and_rowid(&mut admin),
                 baseline,
                 "{label}: sequence or rowid was used"
             );
             // No transaction was opened, none committed, the restriction holds.
-            assert!(has_no_transaction(&mut session), "{label}: a transaction was opened");
+            assert!(
+                has_no_transaction(&mut session),
+                "{label}: a transaction was opened"
+            );
             if let Restriction::ReadOnlyTransaction = restriction {
                 let error = fail(&mut session, "INSERT INTO b VALUES (1, 1)");
-                assert!(is_read_only_transaction(&error), "{label}: the READ ONLY transaction ended");
+                assert!(
+                    is_read_only_transaction(&error),
+                    "{label}: the READ ONLY transaction ended"
+                );
             }
         }
     }
@@ -181,7 +200,11 @@ fn read_only_session_batch_leaves_the_open_transaction_alone() {
         assert!(is_read_only_session(&failure.error));
         // The pending row and the savepoint survive the denial.
         run(&mut session, "ROLLBACK TO SAVEPOINT mark");
-        assert_eq!(number(&mut session, "SELECT COUNT(*) FROM p"), 1, "trigger={trigger}");
+        assert_eq!(
+            number(&mut session, "SELECT COUNT(*) FROM p"),
+            1,
+            "trigger={trigger}"
+        );
         session.set_read_only(false);
         session.commit().unwrap();
         assert_eq!(number(&mut admin, "SELECT COUNT(*) FROM p"), 1);
@@ -222,7 +245,9 @@ fn read_only_session_refuses_every_effect_and_keeps_reading() {
     // The prepared single path obeys it too.
     let insert = admin.prepare("INSERT INTO b VALUES (?, 1)").unwrap();
     admin.rollback().unwrap();
-    let error = ro.execute_prepared(&insert, &[Value::Int64(1)]).unwrap_err();
+    let error = ro
+        .execute_prepared(&insert, &[Value::Int64(1)])
+        .unwrap_err();
     assert!(is_read_only_session(&error), "{error:?}");
 
     // Reads, transaction control and session settings still work.
@@ -267,7 +292,10 @@ fn read_only_transaction_refuses_writes_and_locks_but_not_nextval_or_ddl() {
     assert_eq!(number(&mut session, "SELECT sq.NEXTVAL FROM dual"), 1);
     assert_eq!(number(&mut session, "SELECT sq.NEXTVAL FROM dual"), 2);
     // Still read-only after the refusals and the reads.
-    assert!(is_read_only_transaction(&fail(&mut session, "DELETE FROM b")));
+    assert!(is_read_only_transaction(&fail(
+        &mut session,
+        "DELETE FROM b"
+    )));
     // DDL is allowed, commits, and ends the READ ONLY transaction.
     run(&mut session, "CREATE TABLE made (id NUMBER)");
     run(&mut session, "INSERT INTO b VALUES (3, 3)");
@@ -325,7 +353,11 @@ fn multi_name_drop_database_is_a_syntax_error_and_commits_nothing() {
     let error = fail(&mut s, "DROP DATABASE a, b");
     assert!(matches!(error, DbError::Syntax(_)), "{error:?}");
     run(&mut s, "ROLLBACK");
-    assert_eq!(count(&mut s, "SELECT * FROM t"), 0, "the pending INSERT was committed");
+    assert_eq!(
+        count(&mut s, "SELECT * FROM t"),
+        0,
+        "the pending INSERT was committed"
+    );
     assert_eq!(count(&mut s, "SHOW DATABASES LIKE 'a'"), 1);
     assert_eq!(count(&mut s, "SHOW DATABASES LIKE 'b'"), 1);
 }
@@ -334,7 +366,10 @@ fn multi_name_drop_database_is_a_syntax_error_and_commits_nothing() {
 fn describe_keeps_quoted_names() {
     let engine = Engine::in_memory().unwrap();
     let mut s = engine.session(mysql(true));
-    run(&mut s, "CREATE TABLE `my table` (`select` INT PRIMARY KEY, `a b` INT)");
+    run(
+        &mut s,
+        "CREATE TABLE `my table` (`select` INT PRIMARY KEY, `a b` INT)",
+    );
     run(&mut s, "CREATE TABLE `order` (id INT PRIMARY KEY)");
     let fields: Vec<Value> = values(&mut s, "DESCRIBE `my table`")
         .into_iter()
@@ -342,7 +377,10 @@ fn describe_keeps_quoted_names() {
         .collect();
     assert_eq!(
         fields,
-        vec![Value::Varchar("select".into()), Value::Varchar("a b".into())]
+        vec![
+            Value::Varchar("select".into()),
+            Value::Varchar("a b".into())
+        ]
     );
     assert_eq!(count(&mut s, "DESC `order`"), 1);
     assert_eq!(count(&mut s, "DESCRIBE `DEFAULT`.`my table`"), 2);
@@ -393,7 +431,9 @@ fn a_revoked_user_is_refused_the_same_way_on_both_batch_paths() {
         let (engine, mut admin) = accounts(trigger);
         run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
         let mut bob = engine.login(config("BOB")).unwrap();
-        let insert = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
+        let insert = bob
+            .prepare("INSERT INTO scott.emp VALUES (:1, :2)")
+            .unwrap();
         bob.execute_many(&insert, &pairs(2, 10)).unwrap();
         bob.commit().unwrap();
         assert_eq!(count(&mut admin, "SELECT id FROM emp"), 3);
@@ -409,7 +449,11 @@ fn a_revoked_user_is_refused_the_same_way_on_both_batch_paths() {
         );
         errors.push(refused.error.to_string());
         bob.commit().unwrap();
-        assert_eq!(count(&mut admin, "SELECT id FROM emp"), 3, "trigger={trigger}");
+        assert_eq!(
+            count(&mut admin, "SELECT id FROM emp"),
+            3,
+            "trigger={trigger}"
+        );
     }
     assert_eq!(errors[0], errors[1], "both paths give the same error");
 }
@@ -419,21 +463,47 @@ fn authorized_batches_and_statements_still_commit() {
     for trigger in [false, true] {
         let (engine, mut admin) = accounts(trigger);
         run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
-        let mut bob = engine.login(SessionConfig { autocommit: true, ..config("BOB") }).unwrap();
-        let insert = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
+        let mut bob = engine
+            .login(SessionConfig {
+                autocommit: true,
+                ..config("BOB")
+            })
+            .unwrap();
+        let insert = bob
+            .prepare("INSERT INTO scott.emp VALUES (:1, :2)")
+            .unwrap();
         let done = bob.execute_many(&insert, &pairs(3, 10)).unwrap();
         assert_eq!(done.affected, 3);
         run(&mut bob, "INSERT INTO scott.emp VALUES (50, 5)");
         // Autocommit published both without a COMMIT from bob.
-        assert_eq!(count(&mut admin, "SELECT id FROM emp"), 5, "trigger={trigger}");
+        assert_eq!(
+            count(&mut admin, "SELECT id FROM emp"),
+            5,
+            "trigger={trigger}"
+        );
     }
     // The unrestricted batch commits too, on both paths.
     for trigger in [false, true] {
         let (engine, mut admin) = setup(trigger);
-        let mut session = engine.session(SessionConfig { autocommit: true, ..oracle() });
-        let stmt = session.prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)").unwrap();
-        assert_eq!(session.execute_many(&stmt, &batch_rows(4)).unwrap().affected, 4);
-        assert_eq!(count(&mut admin, "SELECT id FROM b"), 4, "trigger={trigger}");
+        let mut session = engine.session(SessionConfig {
+            autocommit: true,
+            ..oracle()
+        });
+        let stmt = session
+            .prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute_many(&stmt, &batch_rows(4))
+                .unwrap()
+                .affected,
+            4
+        );
+        assert_eq!(
+            count(&mut admin, "SELECT id FROM b"),
+            4,
+            "trigger={trigger}"
+        );
     }
 }
 
@@ -444,9 +514,16 @@ fn ddl_refused_for_privilege_still_precommits_in_oracle() {
     let mut bob = engine.login(config("BOB")).unwrap();
     run(&mut bob, "INSERT INTO scott.emp VALUES (2, 2)");
     let error = fail(&mut bob, "CREATE TABLE mine (id INTEGER)");
-    assert!(matches!(error, DbError::InsufficientPrivileges(_)), "{error:?}");
+    assert!(
+        matches!(error, DbError::InsufficientPrivileges(_)),
+        "{error:?}"
+    );
     bob.rollback().unwrap();
-    assert_eq!(count(&mut admin, "SELECT id FROM emp"), 2, "the pending INSERT was not committed");
+    assert_eq!(
+        count(&mut admin, "SELECT id FROM emp"),
+        2,
+        "the pending INSERT was not committed"
+    );
 }
 
 /// BOB as a MySQL-dialect session; the principal itself comes from Oracle DDL.
@@ -470,12 +547,23 @@ fn restricted_mysql_user_needs_create_and_drop_user_for_database_ddl() {
     run(&mut bob, "INSERT INTO mine VALUES (1)");
 
     // Refused, and the refused DDL still committed the pending INSERT.
-    for sql in ["CREATE DATABASE newdb", "CREATE SCHEMA newdb", "DROP DATABASE IF EXISTS newdb"] {
+    for sql in [
+        "CREATE DATABASE newdb",
+        "CREATE SCHEMA newdb",
+        "DROP DATABASE IF EXISTS newdb",
+    ] {
         let error = fail(&mut bob, sql);
-        assert!(matches!(error, DbError::InsufficientPrivileges(_)), "{sql}: {error:?}");
+        assert!(
+            matches!(error, DbError::InsufficientPrivileges(_)),
+            "{sql}: {error:?}"
+        );
     }
     run(&mut bob, "ROLLBACK");
-    assert_eq!(count(&mut bob, "SELECT * FROM mine"), 1, "pre-commit did not run");
+    assert_eq!(
+        count(&mut bob, "SELECT * FROM mine"),
+        1,
+        "pre-commit did not run"
+    );
     assert_eq!(count(&mut bob, "SHOW DATABASES LIKE 'newdb'"), 0);
 
     // Allowed after the grant.
@@ -490,7 +578,10 @@ fn restricted_mysql_user_needs_create_and_drop_user_for_database_ddl() {
     run(&mut admin, "REVOKE CREATE USER, DROP USER FROM bob");
     for sql in ["CREATE DATABASE other_db", "DROP DATABASE newdb"] {
         let error = fail(&mut bob, sql);
-        assert!(matches!(error, DbError::InsufficientPrivileges(_)), "{sql}: {error:?}");
+        assert!(
+            matches!(error, DbError::InsufficientPrivileges(_)),
+            "{sql}: {error:?}"
+        );
     }
     assert_eq!(count(&mut bob, "SHOW DATABASES LIKE 'newdb'"), 1);
     assert_eq!(count(&mut bob, "SHOW DATABASES LIKE 'other_db'"), 0);
@@ -511,7 +602,10 @@ fn a_read_only_session_registers_no_namespace() {
     run(&mut ro, "SELECT 1 FROM dual");
     run(&mut ro, "COMMIT");
     fail(&mut ro, "CREATE TABLE t (id NUMBER)");
-    assert!(!registered("GHOST_RO"), "a read-only session wrote a namespace");
+    assert!(
+        !registered("GHOST_RO"),
+        "a read-only session wrote a namespace"
+    );
     // The same schema registers as soon as a writable session uses it.
     let mut rw = engine.session(config("GHOST_RO"));
     run(&mut rw, "SELECT 1 FROM dual");
@@ -531,10 +625,17 @@ fn a_refused_restricted_user_registers_no_namespace() {
             ..oracle()
         })
         .unwrap();
-    for sql in ["INSERT INTO scott.emp VALUES (9, 9)", "DROP TABLE scott.emp", "DELETE FROM scott.emp"] {
+    for sql in [
+        "INSERT INTO scott.emp VALUES (9, 9)",
+        "DROP TABLE scott.emp",
+        "DELETE FROM scott.emp",
+    ] {
         fail(&mut bob, sql);
     }
-    assert!(!registered("GHOST_USER"), "a refused statement wrote a namespace");
+    assert!(
+        !registered("GHOST_USER"),
+        "a refused statement wrote a namespace"
+    );
     // An authorized statement registers it afterwards.
     run(&mut bob, "SELECT sal FROM scott.emp");
     assert!(registered("GHOST_USER"));
@@ -556,7 +657,11 @@ fn a_failed_batch_names_its_row_and_keeps_earlier_transaction_work_on_both_paths
             let mut batch = batch_rows(3);
             batch[failing] = vec![Value::Int64(100)];
             let failure = session.execute_many(&stmt, &batch).unwrap_err();
-            assert_eq!(failure.row, failing, "{label}, trigger={trigger}: {:?}", failure.error);
+            assert_eq!(
+                failure.row, failing,
+                "{label}, trigger={trigger}: {:?}",
+                failure.error
+            );
             assert!(
                 matches!(failure.error, DbError::UniqueViolation(_)),
                 "{label}, trigger={trigger}: {:?}",
@@ -565,8 +670,16 @@ fn a_failed_batch_names_its_row_and_keeps_earlier_transaction_work_on_both_paths
             // Nothing from the batch is left; the earlier work is still there
             // and still pending.
             let ids = values(&mut session, "SELECT id FROM p");
-            assert_eq!(ids, vec![vec![Value::Int64(100)]], "{label}, trigger={trigger}");
-            assert_eq!(count(&mut admin, "SELECT id FROM p"), 0, "{label}: committed early");
+            assert_eq!(
+                ids,
+                vec![vec![Value::Int64(100)]],
+                "{label}, trigger={trigger}"
+            );
+            assert_eq!(
+                count(&mut admin, "SELECT id FROM p"),
+                0,
+                "{label}: committed early"
+            );
             session.commit().unwrap();
             assert_eq!(count(&mut admin, "SELECT id FROM p"), 1, "{label}");
         }
@@ -578,7 +691,9 @@ fn a_failed_batch_names_its_row_and_keeps_earlier_transaction_work_on_both_paths
 #[test]
 fn a_zero_row_batch_validates_the_handle_and_does_nothing() {
     let (engine, mut admin) = setup(false);
-    let stmt = admin.prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)").unwrap();
+    let stmt = admin
+        .prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)")
+        .unwrap();
     admin.rollback().unwrap();
 
     // Valid handle: zero affected rows, no transaction, no sequence value.
@@ -597,9 +712,20 @@ fn a_zero_row_batch_validates_the_handle_and_does_nothing() {
     // A handle compiled under another session context is refused.
     let mut elsewhere = engine.session(config("ELSEWHERE"));
     let refused = elsewhere.execute_many(&stmt, &[]).unwrap_err();
-    assert!(refused.error.to_string().contains("different session context"), "{:?}", refused.error);
     assert!(
-        engine.catalog().pin().namespace_user_id("ELSEWHERE").is_none(),
+        refused
+            .error
+            .to_string()
+            .contains("different session context"),
+        "{:?}",
+        refused.error
+    );
+    assert!(
+        engine
+            .catalog()
+            .pin()
+            .namespace_user_id("ELSEWHERE")
+            .is_none(),
         "an empty batch registered a namespace"
     );
 
@@ -607,12 +733,20 @@ fn a_zero_row_batch_validates_the_handle_and_does_nothing() {
     let (_other_engine, mut other_admin) = setup(false);
     let foreign_stmt = other_admin.prepare("INSERT INTO b VALUES (1, ?)").unwrap();
     let foreign = same.execute_many(&foreign_stmt, &[]).unwrap_err();
-    assert!(foreign.error.to_string().contains("different engine"), "{:?}", foreign.error);
+    assert!(
+        foreign.error.to_string().contains("different engine"),
+        "{:?}",
+        foreign.error
+    );
 
     // Stale handle: DDL changed the catalog after it was compiled.
     run(&mut admin, "CREATE TABLE later (id NUMBER)");
     let stale = same.execute_many(&stmt, &[]).unwrap_err();
-    assert!(stale.error.to_string().contains("stale"), "{:?}", stale.error);
+    assert!(
+        stale.error.to_string().contains("stale"),
+        "{:?}",
+        stale.error
+    );
 }
 
 #[test]
@@ -626,7 +760,9 @@ fn prepared_describe_is_unchanged_by_admission() {
     ro.execute_prepared(&select, &[]).unwrap();
     let insert = admin.prepare("INSERT INTO b VALUES (?, 1)").unwrap();
     admin.rollback().unwrap();
-    let error = ro.execute_prepared(&insert, &[Value::Int64(1)]).unwrap_err();
+    let error = ro
+        .execute_prepared(&insert, &[Value::Int64(1)])
+        .unwrap_err();
     assert!(is_read_only_session(&error), "{error:?}");
 }
 
@@ -667,7 +803,10 @@ fn insufficient(error: &DbError, needle: &str) -> bool {
 /// Refused for want of a privilege, as the user sees it: either a named
 /// privilege, or the object does not exist for them.
 fn denied(error: &DbError) -> bool {
-    matches!(error, DbError::InsufficientPrivileges(_) | DbError::TableNotFound(_))
+    matches!(
+        error,
+        DbError::InsufficientPrivileges(_) | DbError::TableNotFound(_)
+    )
 }
 
 #[test]
@@ -682,7 +821,10 @@ fn a_function_needs_execute_and_runs_with_its_owners_rights() {
     // With EXECUTE the body still runs as HR, who cannot read SCOTT.SECRET.
     run(&mut admin, "GRANT EXECUTE ON hr.peek TO bob");
     let error = fail(&mut bob, "SELECT hr.peek() FROM dual");
-    assert!(denied(&error), "the body ran with the caller's or no rights: {error:?}");
+    assert!(
+        denied(&error),
+        "the body ran with the caller's or no rights: {error:?}"
+    );
 
     // HR may read it: BOB, who may not, reads it through HR's function.
     run(&mut admin, "GRANT SELECT ON secret TO hr");
@@ -847,7 +989,10 @@ fn a_user_can_pass_execute_on_only_with_the_grant_option() {
         fail(&mut bob, "GRANT EXECUTE ON hr.who TO carol"),
         DbError::InsufficientPrivileges(_)
     ));
-    run(&mut admin, "GRANT EXECUTE ON hr.who TO bob WITH GRANT OPTION");
+    run(
+        &mut admin,
+        "GRANT EXECUTE ON hr.who TO bob WITH GRANT OPTION",
+    );
     run(&mut bob, "GRANT EXECUTE ON hr.who TO carol");
     let mut carol = engine.login(config("CAROL")).unwrap();
     assert_eq!(
@@ -882,7 +1027,10 @@ fn authid_current_user_is_honored_and_anything_else_is_refused() {
     run(&mut admin, "GRANT EXECUTE ON hr.peek_definer TO bob");
     let mut bob = engine.login(config("BOB")).unwrap();
     assert_eq!(number(&mut bob, "SELECT hr.peek_definer() FROM dual"), 1);
-    assert!(denied(&fail(&mut bob, "SELECT hr.peek_invoker() FROM dual")));
+    assert!(denied(&fail(
+        &mut bob,
+        "SELECT hr.peek_invoker() FROM dual"
+    )));
     run(&mut admin, "GRANT SELECT ON secret TO bob");
     assert_eq!(number(&mut bob, "SELECT hr.peek_invoker() FROM dual"), 1);
 
@@ -901,13 +1049,19 @@ fn a_dropped_user_takes_its_stored_units_and_their_grants_with_it() {
     assert_eq!(count(&mut bob, "SELECT hr.who() FROM dual"), 1);
     // Left behind, hr's unit would run unrestricted without a principal.
     let error = fail(&mut admin, "DROP USER hr");
-    assert!(matches!(error, DbError::Oracle { code: 1922, .. }), "{error:?}");
+    assert!(
+        matches!(error, DbError::Oracle { code: 1922, .. }),
+        "{error:?}"
+    );
     run(&mut admin, "DROP USER hr CASCADE");
     // The unit is gone, not merely refused: a user of that name who comes
     // back owns nothing...
     run(&mut admin, "CREATE USER hr IDENTIFIED BY secret");
     let error = fail(&mut admin, "SELECT hr.who() FROM dual");
-    assert!(!matches!(error, DbError::InsufficientPrivileges(_)), "{error:?}");
+    assert!(
+        !matches!(error, DbError::InsufficientPrivileges(_)),
+        "{error:?}"
+    );
     // ...and a unit created under the old name starts without bob's grant.
     run(
         &mut admin,
@@ -953,7 +1107,10 @@ fn procedures_and_packages_check_execute_and_run_as_their_owner() {
     run(&mut bob, "COMMIT");
     assert_eq!(count(&mut admin, "SELECT n FROM audit"), 1);
     // A package is granted as a whole.
-    assert!(insufficient(&fail(&mut bob, "CALL hr.pk.note_it()"), "EXECUTE on HR.PK"));
+    assert!(insufficient(
+        &fail(&mut bob, "CALL hr.pk.note_it()"),
+        "EXECUTE on HR.PK"
+    ));
     run(&mut admin, "GRANT EXECUTE ON hr.pk TO bob");
     run(&mut bob, "CALL hr.pk.note_it()");
     run(&mut bob, "COMMIT");
@@ -1006,7 +1163,10 @@ fn a_trigger_refuses_ddl_and_transaction_control_before_any_effect() {
     for (name, body) in [
         ("commit", "COMMIT;"),
         ("rollback", "ROLLBACK;"),
-        ("ddl", "EXECUTE IMMEDIATE 'CREATE TABLE made_by_trigger (a INTEGER)';"),
+        (
+            "ddl",
+            "EXECUTE IMMEDIATE 'CREATE TABLE made_by_trigger (a INTEGER)';",
+        ),
         ("truncate", "EXECUTE IMMEDIATE 'TRUNCATE TABLE audit';"),
         ("grant", "EXECUTE IMMEDIATE 'GRANT SELECT ON emp TO hr';"),
     ] {
@@ -1020,11 +1180,18 @@ fn a_trigger_refuses_ddl_and_transaction_control_before_any_effect() {
         let mut session = engine.login(config("BOB")).unwrap();
         let error = fail(&mut session, "INSERT INTO scott.emp VALUES (50, 1)");
         assert!(
-            matches!(error, DbError::Rule(trixdb_core::Rule::TransactionControlInTrigger(_))),
+            matches!(
+                error,
+                DbError::Rule(trixdb_core::Rule::TransactionControlInTrigger(_))
+            ),
             "{name}: {error:?}"
         );
         session.rollback().unwrap();
-        assert_eq!(count(&mut admin, "SELECT id FROM emp"), 2, "{name}: the row stayed");
+        assert_eq!(
+            count(&mut admin, "SELECT id FROM emp"),
+            2,
+            "{name}: the row stayed"
+        );
         assert!(
             admin.execute("SELECT * FROM made_by_trigger", &[]).is_err(),
             "{name}: the DDL ran"
@@ -1047,7 +1214,10 @@ fn blocks_and_calls_are_admitted_but_what_they_write_is_not_exempt() {
         restriction.applies(&mut s);
         // Read-only blocks run.
         run(&mut s, "BEGIN NULL; END;");
-        run(&mut s, "DECLARE n NUMBER; BEGIN SELECT COUNT(*) INTO n FROM emp; END;");
+        run(
+            &mut s,
+            "DECLARE n NUMBER; BEGIN SELECT COUNT(*) INTO n FROM emp; END;",
+        );
         // A block, EXECUTE IMMEDIATE, a CALL and a stored procedure that write
         // are refused, and nothing they began survives.
         for sql in [
@@ -1057,10 +1227,17 @@ fn blocks_and_calls_are_admitted_but_what_they_write_is_not_exempt() {
             "CALL scott.put()",
         ] {
             let error = fail(&mut s, sql);
-            assert!(restriction.matches(&error), "{restriction:?} {sql}: {error:?}");
+            assert!(
+                restriction.matches(&error),
+                "{restriction:?} {sql}: {error:?}"
+            );
         }
         s.rollback().unwrap();
-        assert_eq!(count(&mut admin, "SELECT n FROM audit"), 0, "{restriction:?}");
+        assert_eq!(
+            count(&mut admin, "SELECT n FROM audit"),
+            0,
+            "{restriction:?}"
+        );
     }
     // A function in a query reads under either restriction.
     let mut ro = engine.session(config("SCOTT"));
@@ -1105,7 +1282,10 @@ fn a_definer_unit_reads_the_dictionary_with_its_owners_visibility() {
     let mut bob = engine.login(config("BOB")).unwrap();
     // BOB cannot see SCOTT's table; HR's function sees it with HR's grant.
     assert_eq!(
-        number(&mut bob, "SELECT COUNT(*) FROM all_tables WHERE table_name = 'SECRET'"),
+        number(
+            &mut bob,
+            "SELECT COUNT(*) FROM all_tables WHERE table_name = 'SECRET'"
+        ),
         0
     );
     assert_eq!(number(&mut bob, "SELECT hr.visible() FROM dual"), 1);
@@ -1118,9 +1298,21 @@ fn a_definer_unit_reads_the_dictionary_with_its_owners_visibility() {
     run(&mut admin, "GRANT CREATE SESSION TO bob");
     run(&mut admin, "GRANT EXECUTE ON hr.visible TO bob");
     let error = fail(&mut bob, "SELECT hr.visible() FROM dual");
-    assert!(matches!(error, DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })
+        ),
+        "{error:?}"
+    );
     let error = fail(&mut bob, "SELECT 1 FROM dual");
-    assert!(matches!(error, DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. })
+        ),
+        "{error:?}"
+    );
     // A fresh session of the new BOB works.
     let mut again = engine.login(config("BOB")).unwrap();
     assert_eq!(number(&mut again, "SELECT hr.visible() FROM dual"), 1);
@@ -1250,27 +1442,35 @@ fn an_anchored_return_type_is_resolved_in_the_owners_schema() {
 #[test]
 fn create_trigger_covers_only_an_own_trigger_on_an_own_table() {
     let (engine, mut admin) = world();
-    for sql in [
-        "GRANT CREATE TABLE TO bob",
-        "GRANT CREATE TRIGGER TO bob",
-    ] {
+    for sql in ["GRANT CREATE TABLE TO bob", "GRANT CREATE TRIGGER TO bob"] {
         run(&mut admin, sql);
     }
     let mut bob = engine.login(config("BOB")).unwrap();
     run(&mut bob, "CREATE TABLE mine (a INTEGER)");
     let trigger = |name: &str, table: &str| {
-        format!("CREATE OR REPLACE TRIGGER {name} AFTER INSERT ON {table} FOR EACH ROW BEGIN NULL; END;")
+        format!(
+            "CREATE OR REPLACE TRIGGER {name} AFTER INSERT ON {table} FOR EACH ROW BEGIN NULL; END;"
+        )
     };
     run(&mut bob, &trigger("bob.t_own", "mine"));
     run(&mut bob, &trigger("bob.t_own", "bob.mine"));
     // A foreign table, a foreign trigger schema, or both, need CREATE ANY
     // TRIGGER; CREATE OR REPLACE is no different.
-    for (name, table) in [("bob.t_foreign_table", "scott.emp"), ("hr.t_foreign_schema", "mine")] {
+    for (name, table) in [
+        ("bob.t_foreign_table", "scott.emp"),
+        ("hr.t_foreign_schema", "mine"),
+    ] {
         let error = fail(&mut bob, &trigger(name, table));
-        assert!(insufficient(&error, "CREATE ANY TRIGGER"), "{name}: {error:?}");
+        assert!(
+            insufficient(&error, "CREATE ANY TRIGGER"),
+            "{name}: {error:?}"
+        );
     }
     let error = fail(&mut bob, &trigger("bob.t_own", "scott.emp"));
-    assert!(insufficient(&error, "CREATE ANY TRIGGER"), "replace: {error:?}");
+    assert!(
+        insufficient(&error, "CREATE ANY TRIGGER"),
+        "replace: {error:?}"
+    );
     // The failed replace left the own trigger as it was.
     run(&mut bob, &trigger("bob.t_own", "mine"));
     // With the ANY privilege both work, and dropping a trigger of another
@@ -1298,12 +1498,21 @@ fn a_restricted_creator_cannot_put_code_in_a_schema_without_a_principal() {
         "CREATE OR REPLACE TRIGGER scott.sneaky AFTER INSERT ON scott.emp FOR EACH ROW BEGIN NULL; END;",
     ] {
         let error = fail(&mut bob, sql);
-        assert!(matches!(error, DbError::UnknownPrincipal(_)), "{sql}: {error:?}");
+        assert!(
+            matches!(error, DbError::UnknownPrincipal(_)),
+            "{sql}: {error:?}"
+        );
     }
     // A schema that is a created user is fine, and the embedded owner may
     // still create units in its own schema.
-    run(&mut bob, "CREATE OR REPLACE PROCEDURE hr.fine IS BEGIN NULL; END;");
-    run(&mut admin, "CREATE OR REPLACE PROCEDURE scott.fine IS BEGIN NULL; END;");
+    run(
+        &mut bob,
+        "CREATE OR REPLACE PROCEDURE hr.fine IS BEGIN NULL; END;",
+    );
+    run(
+        &mut admin,
+        "CREATE OR REPLACE PROCEDURE scott.fine IS BEGIN NULL; END;",
+    );
 }
 
 #[test]
@@ -1317,8 +1526,14 @@ fn describing_is_authorized_before_anything_is_planned() {
         "SELECT id FROM scott.secret",
         "SELECT nope FROM scott.not_there",
     ] {
-        let error = bob.prepare(sql).err().unwrap_or_else(|| panic!("{sql}: prepared"));
-        assert!(matches!(error, DbError::TableNotFound(_)), "{sql}: {error:?}");
+        let error = bob
+            .prepare(sql)
+            .err()
+            .unwrap_or_else(|| panic!("{sql}: prepared"));
+        assert!(
+            matches!(error, DbError::TableNotFound(_)),
+            "{sql}: {error:?}"
+        );
     }
 }
 
@@ -1362,16 +1577,28 @@ fn no_context_runs_a_stored_unit_without_the_statements_rights() {
 #[test]
 fn a_procedure_function_and_package_cannot_share_a_name() {
     let (_engine, mut admin) = world();
-    run(&mut admin, "CREATE OR REPLACE FUNCTION hr.dup RETURN NUMBER IS BEGIN RETURN 1; END;");
+    run(
+        &mut admin,
+        "CREATE OR REPLACE FUNCTION hr.dup RETURN NUMBER IS BEGIN RETURN 1; END;",
+    );
     let procedure = "CREATE OR REPLACE PROCEDURE hr.dup IS BEGIN NULL; END;";
     let package = "CREATE OR REPLACE PACKAGE hr.dup IS PROCEDURE p; END;";
     for sql in [procedure, package] {
         let error = fail(&mut admin, sql);
-        assert!(matches!(error, DbError::TableAlreadyExists(_)), "{sql}: {error:?}");
+        assert!(
+            matches!(error, DbError::TableAlreadyExists(_)),
+            "{sql}: {error:?}"
+        );
     }
     // The same kind replaces itself; a package body shares its spec's name.
-    run(&mut admin, "CREATE OR REPLACE FUNCTION hr.dup RETURN NUMBER IS BEGIN RETURN 2; END;");
-    run(&mut admin, "CREATE OR REPLACE PACKAGE hr.pk IS PROCEDURE p; END;");
+    run(
+        &mut admin,
+        "CREATE OR REPLACE FUNCTION hr.dup RETURN NUMBER IS BEGIN RETURN 2; END;",
+    );
+    run(
+        &mut admin,
+        "CREATE OR REPLACE PACKAGE hr.pk IS PROCEDURE p; END;",
+    );
     run(
         &mut admin,
         "CREATE OR REPLACE PACKAGE BODY hr.pk IS PROCEDURE p IS BEGIN NULL; END; END;",
@@ -1381,7 +1608,10 @@ fn a_procedure_function_and_package_cannot_share_a_name() {
         "CREATE OR REPLACE PROCEDURE hr.pk IS BEGIN NULL; END;",
     ] {
         let error = fail(&mut admin, sql);
-        assert!(matches!(error, DbError::TableAlreadyExists(_)), "{sql}: {error:?}");
+        assert!(
+            matches!(error, DbError::TableAlreadyExists(_)),
+            "{sql}: {error:?}"
+        );
     }
     // After the drop the name is free for another kind.
     run(&mut admin, "DROP FUNCTION hr.dup");
@@ -1411,7 +1641,10 @@ fn a_denied_for_update_leaves_no_lock() {
     // A denial in the middle of the scan, after the first row was locked,
     // gives its lock back.
     let mut bob = engine.login(config("BOB")).unwrap();
-    let error = fail(&mut bob, "SELECT id FROM scott.emp WHERE hr.picky(id) > 0 FOR UPDATE");
+    let error = fail(
+        &mut bob,
+        "SELECT id FROM scott.emp WHERE hr.picky(id) > 0 FOR UPDATE",
+    );
     assert!(denied(&error), "{error:?}");
     assert_eq!(count(&mut other, "SELECT id FROM emp FOR UPDATE NOWAIT"), 2);
 }
@@ -1458,13 +1691,21 @@ fn prepared_and_batch_arity_is_exact_before_any_effect() {
         next_sequence_and_rowid(&mut fresh)
     };
     let (_engine, mut admin) = setup(false);
-    let stmt = admin.prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)").unwrap();
+    let stmt = admin
+        .prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)")
+        .unwrap();
     admin.rollback().unwrap();
     for args in [vec![], vec![Value::Int64(1), Value::Int64(2)]] {
-        let error = admin.execute_prepared(&stmt, &args).map(|_| ()).unwrap_err();
+        let error = admin
+            .execute_prepared(&stmt, &args)
+            .map(|_| ())
+            .unwrap_err();
         assert!(matches!(error, DbError::TypeMismatch(_)), "{error:?}");
     }
-    let rows_ = vec![vec![Value::Int64(1)], vec![Value::Int64(1), Value::Int64(2)]];
+    let rows_ = vec![
+        vec![Value::Int64(1)],
+        vec![Value::Int64(1), Value::Int64(2)],
+    ];
     let failure = admin.execute_many(&stmt, &rows_).unwrap_err();
     assert_eq!(failure.row, 1);
     assert!(matches!(failure.error, DbError::TypeMismatch(_)));
@@ -1483,23 +1724,34 @@ fn prepared_and_batch_arity_is_exact_before_any_effect() {
 fn a_refused_statement_leaves_no_transaction_it_opened_and_keeps_one_that_had_work() {
     let (engine, mut admin) = accounts(false);
     run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
-    let manual = SessionConfig { autocommit: false, ..config("BOB") };
+    let manual = SessionConfig {
+        autocommit: false,
+        ..config("BOB")
+    };
     let mut bob = engine.login(manual.clone()).unwrap();
 
     // Statement refused (no privilege on OTHER): the empty transaction it
     // opened is gone, so SET TRANSACTION is legal again.
     let error = fail(&mut bob, "INSERT INTO scott.other VALUES (1)");
     assert!(denied(&error), "{error:?}");
-    assert!(has_no_transaction(&mut bob), "a transaction survived the refusal");
+    assert!(
+        has_no_transaction(&mut bob),
+        "a transaction survived the refusal"
+    );
     bob.rollback().unwrap();
 
     // The same for a refused batch.
-    let batch = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
+    let batch = bob
+        .prepare("INSERT INTO scott.emp VALUES (:1, :2)")
+        .unwrap();
     bob.commit().unwrap();
     run(&mut admin, "REVOKE ALL ON emp FROM bob");
     let failure = bob.execute_many(&batch, &pairs(2, 40)).unwrap_err();
     assert_eq!(failure.row, 0);
-    assert!(has_no_transaction(&mut bob), "a transaction survived the refused batch");
+    assert!(
+        has_no_transaction(&mut bob),
+        "a transaction survived the refused batch"
+    );
     bob.rollback().unwrap();
 
     // A transaction that already holds work is not touched by a refusal.
@@ -1534,20 +1786,33 @@ fn analyze_and_dbms_stats_are_admitted_and_refused_alike() {
     let mut ro = engine.session(config("SCOTT"));
     ro.set_read_only(true);
     run(&mut ro, "ANALYZE TABLE emp COMPUTE STATISTICS");
-    run(&mut ro, "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;");
+    run(
+        &mut ro,
+        "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;",
+    );
     let mut rot = engine.session(config("SCOTT"));
     run(&mut rot, "SET TRANSACTION READ ONLY");
     run(&mut rot, "ANALYZE TABLE emp COMPUTE STATISTICS");
-    run(&mut rot, "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;");
+    run(
+        &mut rot,
+        "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;",
+    );
     // A user without the right gets the same refusal from both.
     let mut bob = engine.login(config("BOB")).unwrap();
     let a = fail(&mut bob, "ANALYZE TABLE scott.emp COMPUTE STATISTICS").to_string();
-    let b = fail(&mut bob, "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;").to_string();
+    let b = fail(
+        &mut bob,
+        "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;",
+    )
+    .to_string();
     assert_eq!(a, b);
     assert!(a.contains("insufficient privileges"), "{a}");
     run(&mut admin, "GRANT ANALYZE ANY TO bob");
     run(&mut bob, "ANALYZE TABLE scott.emp COMPUTE STATISTICS");
-    run(&mut bob, "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;");
+    run(
+        &mut bob,
+        "BEGIN DBMS_STATS.GATHER_TABLE_STATS('SCOTT', 'EMP'); END;",
+    );
 }
 
 #[test]
@@ -1582,11 +1847,17 @@ fn mysql_text_commands_under_a_restricted_principal() {
     let mut bob = mysql_bob(&engine, false);
     // Past the privilege check; whatever the engine answers next is its own.
     if let Err(error) = bob.execute("DESCRIBE `SCOTT`.`EMP`", &[]) {
-        assert!(!matches!(error, DbError::InsufficientPrivileges(_)), "{error:?}");
+        assert!(
+            !matches!(error, DbError::InsufficientPrivileges(_)),
+            "{error:?}"
+        );
     }
     // Database DDL needs the system privilege, and read-only refuses first.
     let error = fail(&mut bob, "CREATE DATABASE nope");
-    assert!(matches!(error, DbError::InsufficientPrivileges(_)), "{error:?}");
+    assert!(
+        matches!(error, DbError::InsufficientPrivileges(_)),
+        "{error:?}"
+    );
     bob.set_read_only(true);
     let error = fail(&mut bob, "CREATE DATABASE nope");
     assert!(is_read_only_session(&error), "{error:?}");
@@ -1611,8 +1882,14 @@ fn a_batch_leaves_the_same_session_state_on_every_path() {
                 "CREATE OR REPLACE TRIGGER other_trg BEFORE INSERT ON other FOR EACH ROW BEGIN NULL; END;",
             );
         }
-        let mut s = engine.session(SessionConfig { schema: "LAB".into(), ..mysql(true) });
-        run(&mut s, "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)");
+        let mut s = engine.session(SessionConfig {
+            schema: "LAB".into(),
+            ..mysql(true)
+        });
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)",
+        );
         run(&mut s, "INSERT INTO t (v) VALUES (0)");
         assert_eq!(number(&mut s, "SELECT LAST_INSERT_ID()"), 1);
         let stmt = s.prepare("INSERT INTO t (v) VALUES (?)").unwrap();
@@ -1622,7 +1899,10 @@ fn a_batch_leaves_the_same_session_state_on_every_path() {
         let last = number(&mut s, "SELECT LAST_INSERT_ID()");
         seen.push((row_count, last));
     }
-    assert_eq!(seen[0], seen[1], "the two paths published different session state");
+    assert_eq!(
+        seen[0], seen[1],
+        "the two paths published different session state"
+    );
     assert_eq!(seen[0].0, 4, "ROW_COUNT is the batch total");
     assert_eq!(seen[0].1, 2, "LAST_INSERT_ID is the first generated id");
 }
@@ -1663,14 +1943,21 @@ mod batches {
             .execute("GRANT SELECT, INSERT ON emp TO bob", &[])
             .unwrap();
         let mut bob = engine
-            .login(SessionConfig { autocommit: true, ..config("BOB") })
+            .login(SessionConfig {
+                autocommit: true,
+                ..config("BOB")
+            })
             .unwrap();
-        let insert = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
+        let insert = bob
+            .prepare("INSERT INTO scott.emp VALUES (:1, :2)")
+            .unwrap();
         after_first_row(&mut bob, &admin, mid_batch);
         let result = bob.execute_many(&insert, &pairs(5, 100));
         let rows_now = count(&mut admin.lock().unwrap(), "SELECT id FROM emp");
         (
-            result.map(|r| r.affected).map_err(|f| (f.row, f.error.to_string())),
+            result
+                .map(|r| r.affected)
+                .map_err(|f| (f.row, f.error.to_string())),
             rows_now,
         )
     }
@@ -1739,7 +2026,11 @@ mod batches {
                 ]
             };
             after_first_row(&mut bob, &admin, sqls);
-            let rows_ = vec![vec![Value::Int64(1)], vec![Value::Int64(2)], vec![Value::Int64(3)]];
+            let rows_ = vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+            ];
             let result = bob.execute_many(&update, &rows_);
             let sal = |id: i64| {
                 number(
@@ -1786,7 +2077,9 @@ mod recorded {
             for trigger in [false, true] {
                 let label = format!("{restriction:?}, trigger={trigger}");
                 let (engine, mut admin) = setup(trigger);
-                let stmt = admin.prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)").unwrap();
+                let stmt = admin
+                    .prepare("INSERT INTO b VALUES (sq.NEXTVAL, ?)")
+                    .unwrap();
                 admin.rollback().unwrap();
                 let mut session = engine.session(oracle());
                 restriction.applies(&mut session);
@@ -1866,7 +2159,12 @@ mod recorded {
             bob.execute_many(&insert, &batch).unwrap();
             assert_eq!(
                 recorder.events(),
-                vec![Event::Admitted, Event::Authorized, Event::FirstEffect, Event::Executed],
+                vec![
+                    Event::Admitted,
+                    Event::Authorized,
+                    Event::FirstEffect,
+                    Event::Executed
+                ],
                 "{label}"
             );
             let observed = (
@@ -1891,7 +2189,9 @@ mod recorded {
             let (engine, mut admin) = accounts(trigger);
             run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
             let mut bob = engine.login(config("BOB")).unwrap();
-            let insert = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
+            let insert = bob
+                .prepare("INSERT INTO scott.emp VALUES (:1, :2)")
+                .unwrap();
             bob.commit().unwrap();
             run(&mut admin, "REVOKE INSERT ON emp FROM bob");
             let recorder = record(&mut bob);
@@ -1909,7 +2209,10 @@ mod recorded {
     #[test]
     fn blocks_and_calls_record_admission_and_a_refusal_records_only_the_denial() {
         let (engine, mut admin) = world();
-        run(&mut admin, "CREATE OR REPLACE PROCEDURE scott.noop IS BEGIN NULL; END;");
+        run(
+            &mut admin,
+            "CREATE OR REPLACE PROCEDURE scott.noop IS BEGIN NULL; END;",
+        );
         let mut s = engine.session(config("SCOTT"));
         s.set_read_only(true);
         let recorder = record(&mut s);

@@ -4,14 +4,33 @@ use trixdb_engine::{Engine, SessionConfig};
 fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    session.execute("CREATE TABLE E1 (ID NUMBER PRIMARY KEY, V VARCHAR2(10))", &[]).unwrap();
-    session.execute("CREATE TABLE E2 (ID NUMBER PRIMARY KEY, E1ID NUMBER)", &[]).unwrap();
-    session.execute("INSERT INTO E1 (ID, V) VALUES (1, 'one')", &[]).unwrap();
-    session.execute("INSERT INTO E1 (ID, V) VALUES (2, 'two')", &[]).unwrap();
-    session.execute("INSERT INTO E1 (ID, V) VALUES (3, 'three')", &[]).unwrap();
-    session.execute("INSERT INTO E2 (ID, E1ID) VALUES (1, 1)", &[]).unwrap();
-    session.execute("INSERT INTO E2 (ID, E1ID) VALUES (2, 1)", &[]).unwrap();
-    session.execute("INSERT INTO E2 (ID, E1ID) VALUES (3, 2)", &[]).unwrap();
+    session
+        .execute(
+            "CREATE TABLE E1 (ID NUMBER PRIMARY KEY, V VARCHAR2(10))",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("CREATE TABLE E2 (ID NUMBER PRIMARY KEY, E1ID NUMBER)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO E1 (ID, V) VALUES (1, 'one')", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO E1 (ID, V) VALUES (2, 'two')", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO E1 (ID, V) VALUES (3, 'three')", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO E2 (ID, E1ID) VALUES (1, 1)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO E2 (ID, E1ID) VALUES (2, 1)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO E2 (ID, E1ID) VALUES (3, 2)", &[])
+        .unwrap();
     session.commit().unwrap();
     session
 }
@@ -36,7 +55,10 @@ fn expect(ids: &[&str]) -> Vec<String> {
 #[test]
 fn exists_uncorrelated_returns_all_rows_when_nonempty() {
     let mut session = fixture();
-    let rows = query_ids(&mut session, "SELECT ID FROM E1 WHERE EXISTS (SELECT 1 FROM E2) ORDER BY ID");
+    let rows = query_ids(
+        &mut session,
+        "SELECT ID FROM E1 WHERE EXISTS (SELECT 1 FROM E2) ORDER BY ID",
+    );
     assert_eq!(rows, expect(&["Int64(1)", "Int64(2)", "Int64(3)"]));
 }
 
@@ -73,11 +95,19 @@ fn exists_multirow_subquery_is_not_an_error() {
 #[test]
 fn exists_over_empty_relation_is_false() {
     let mut session = fixture();
-    session.execute("CREATE TABLE E3 (ID NUMBER PRIMARY KEY)", &[]).unwrap();
+    session
+        .execute("CREATE TABLE E3 (ID NUMBER PRIMARY KEY)", &[])
+        .unwrap();
     session.commit().unwrap();
-    let rows = query_ids(&mut session, "SELECT ID FROM E1 WHERE EXISTS (SELECT 1 FROM E3)");
+    let rows = query_ids(
+        &mut session,
+        "SELECT ID FROM E1 WHERE EXISTS (SELECT 1 FROM E3)",
+    );
     assert!(rows.is_empty());
-    let rows = query_ids(&mut session, "SELECT ID FROM E1 WHERE NOT EXISTS (SELECT 1 FROM E3)");
+    let rows = query_ids(
+        &mut session,
+        "SELECT ID FROM E1 WHERE NOT EXISTS (SELECT 1 FROM E3)",
+    );
     assert_eq!(rows.len(), 3);
 }
 

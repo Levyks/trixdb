@@ -25,9 +25,7 @@ use trixdb_engine::Outcome;
 
 use crate::Result;
 use crate::backend::{CancelClaims, TrixdbBackend, TrixdbLimits, execute_batch_cached};
-use crate::convert::{
-    ColumnEncoder, bind_to_value, column_meta, db_error, encode_value, in_phase,
-};
+use crate::convert::{ColumnEncoder, bind_to_value, column_meta, db_error, encode_value, in_phase};
 use crate::workers::Workers;
 
 fn read_only_error() -> Error {
@@ -145,7 +143,10 @@ fn restore_bind_names(name: &str, labels: &[(usize, String)]) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b':' {
-            let digits = bytes[i + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let digits = bytes[i + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
             if digits > 0
                 && let Ok(slot) = name[i + 1..i + 1 + digits].parse::<usize>()
                 && let Some((_, label)) = labels.iter().find(|(s, _)| s + 1 == slot)
@@ -252,9 +253,7 @@ fn build_typed_reply<R: AsyncRuntime>(
                         )
                     })?;
                 let value = match bind.value {
-                    trixdb_engine::VarValue::Null => {
-                        tnswire::contract::PlsqlOutValue::Scalar(None)
-                    }
+                    trixdb_engine::VarValue::Null => tnswire::contract::PlsqlOutValue::Scalar(None),
                     trixdb_engine::VarValue::Scalar(value) => {
                         let oracle_type = match &value {
                             trixdb_core::Value::Varchar(_) => 1,
@@ -650,7 +649,9 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                             Err(e) => Err(e),
                         };
                         if reply.is_ok() && auto_commit {
-                            session.commit().map_err(in_phase(trixdb_core::Phase::Commit))?;
+                            session
+                                .commit()
+                                .map_err(in_phase(trixdb_core::Phase::Commit))?;
                         }
                         reply
                     })
@@ -761,7 +762,9 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             .spawn_blocking(move || {
                 let _active = active;
                 let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-                session.commit().map_err(in_phase(trixdb_core::Phase::Commit))
+                session
+                    .commit()
+                    .map_err(in_phase(trixdb_core::Phase::Commit))
             })
             .await
             .map_err(|join| {
@@ -778,7 +781,9 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             .spawn_blocking(move || {
                 let _active = active;
                 let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-                session.rollback().map_err(in_phase(trixdb_core::Phase::Rollback))
+                session
+                    .rollback()
+                    .map_err(in_phase(trixdb_core::Phase::Rollback))
             })
             .await
             .map_err(|join| {

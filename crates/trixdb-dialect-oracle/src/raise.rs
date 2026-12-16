@@ -17,23 +17,26 @@ fn ora(code: u32, message: impl Into<String>) -> DbError {
     }
 }
 
-
-
-
-
-
-
 // Session and storage objects.
 pub fn set_transaction_not_first() -> DbError {
-    ora(1453, "SET TRANSACTION must be first statement of transaction")
+    ora(
+        1453,
+        "SET TRANSACTION must be first statement of transaction",
+    )
 }
 pub fn materialized_view_missing(schema: &str, object: &str) -> DbError {
-    ora(23401, format!("materialized view \"{schema}\".\"{object}\" does not exist"))
+    ora(
+        23401,
+        format!("materialized view \"{schema}\".\"{object}\" does not exist"),
+    )
 }
 
 // Oracle-only DDL rules.
 pub fn set_unused_primary_key_column() -> DbError {
-    ora(12988, "cannot set unused column that is part of primary key")
+    ora(
+        12988,
+        "cannot set unused column that is part of primary key",
+    )
 }
 pub fn package_without_specification(package: &str) -> DbError {
     ora(4067, format!("package {package} has no specification"))
@@ -46,7 +49,10 @@ pub fn trigger_type_for_object(on_view: bool) -> DbError {
     }
 }
 pub fn cascade_required(user: &str) -> DbError {
-    ora(1922, format!("CASCADE must be specified to drop user {user}"))
+    ora(
+        1922,
+        format!("CASCADE must be specified to drop user {user}"),
+    )
 }
 pub fn statistics_unavailable(schema: &str, name: &str) -> DbError {
     ora(
@@ -69,7 +75,10 @@ pub fn application_error_out_of_range(code: i64) -> DbError {
     )
 }
 pub fn buffer_overflow(limit: usize) -> DbError {
-    ora(20000, format!("ORU-10027: buffer overflow, limit of {limit} bytes"))
+    ora(
+        20000,
+        format!("ORU-10027: buffer overflow, limit of {limit} bytes"),
+    )
 }
 pub fn metadata_object_not_found(kind: &str, schema: &str, name: &str) -> DbError {
     ora(
@@ -78,13 +87,19 @@ pub fn metadata_object_not_found(kind: &str, schema: &str, name: &str) -> DbErro
     )
 }
 pub fn not_a_valid_subprogram(name: &str) -> DbError {
-    ora(6576, format!("not a valid function or procedure name: {name}"))
+    ora(
+        6576,
+        format!("not a valid function or procedure name: {name}"),
+    )
 }
 pub fn plsql_value_error(detail: impl std::fmt::Display) -> DbError {
     ora(6502, format!("PL/SQL: numeric or value error{detail}"))
 }
 pub fn plsql_null_assigned_to_not_null() -> DbError {
-    ora(6502, "PL/SQL: numeric or value error: NULL cannot be assigned to a NOT NULL variable")
+    ora(
+        6502,
+        "PL/SQL: numeric or value error: NULL cannot be assigned to a NOT NULL variable",
+    )
 }
 pub fn plsql_null_dynamic_sql(what: &str) -> DbError {
     ora(6502, format!("{what} is NULL"))
@@ -102,7 +117,10 @@ pub fn no_data_found() -> DbError {
     ora(1403, "no data found")
 }
 pub fn too_many_rows() -> DbError {
-    ora(1422, "exact fetch returns more than requested number of rows")
+    ora(
+        1422,
+        "exact fetch returns more than requested number of rows",
+    )
 }
 pub fn invalid_current_row() -> DbError {
     ora(1410, "invalid ROWID / no current row for WHERE CURRENT OF")
@@ -111,7 +129,10 @@ pub fn user_exception_with_code(code: u32, name: &str) -> DbError {
     ora(code, format!("user-defined exception ({name})"))
 }
 pub fn unhandled_user_exception(name: &str) -> DbError {
-    ora(6510, format!("PL/SQL: unhandled user-defined exception ({name})"))
+    ora(
+        6510,
+        format!("PL/SQL: unhandled user-defined exception ({name})"),
+    )
 }
 pub fn function_returned_without_value() -> DbError {
     ora(6503, "PL/SQL: Function returned without value")

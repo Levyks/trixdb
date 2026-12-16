@@ -80,7 +80,11 @@ fn query_rejects_non_query_before_touching_data() {
         .query("SELECT COUNT(*) FROM items WHERE id = 99", &[])
         .unwrap();
     let row = cursor.fetch(1, 1 << 20).unwrap();
-    assert_eq!(row[0].values[0], Value::Int64(0), "rejected insert wrote nothing");
+    assert_eq!(
+        row[0].values[0],
+        Value::Int64(0),
+        "rejected insert wrote nothing"
+    );
 
     // DDL rejected Ã¢â‚¬â€ object must not exist afterward.
     assert!(session.query("CREATE TABLE nope (id NUMBER)", &[]).is_err());
@@ -109,7 +113,10 @@ fn cursor_fetch_semantics_and_misuse() {
     assert_eq!(first.len(), 4);
     let rest = cursor.fetch(100, 1 << 20).unwrap();
     assert_eq!(rest.len(), 6);
-    assert!(cursor.fetch(100, 1 << 20).unwrap().is_empty(), "empty means EOF");
+    assert!(
+        cursor.fetch(100, 1 << 20).unwrap().is_empty(),
+        "empty means EOF"
+    );
     assert!(
         cursor.fetch(100, 1 << 20).unwrap().is_empty(),
         "EOF is stable Ã¢â‚¬â€ repeated fetches stay empty"

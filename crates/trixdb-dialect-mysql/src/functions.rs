@@ -2,9 +2,8 @@
 //! reachable here, so a foreign function fails at bind time.
 
 use trixdb_ir::expr::{
-    JsonFunc,
-    Builtin, BuiltinDef, ConcatMode, Determinism, ModZeroMode, MySqlBasic as Basic, MySqlFunc,
-    ReplaceMode, ScalarFunc, SqrtNegativeMode, common_builtin,
+    Builtin, BuiltinDef, ConcatMode, Determinism, JsonFunc, ModZeroMode, MySqlBasic as Basic,
+    MySqlFunc, ReplaceMode, ScalarFunc, SqrtNegativeMode, common_builtin,
 };
 
 /// Names read without parentheses whose value belongs to the statement or the

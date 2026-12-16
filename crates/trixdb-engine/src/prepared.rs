@@ -14,8 +14,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Domain, OwnedBind, Row, Value};
 use crate::parser::ParsedStatement;
+use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Domain, OwnedBind, Row, Value};
 
 /// What kind of statement a prepared handle represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,10 +141,14 @@ impl Description {
                 .parameters
                 .iter()
                 .position(|meta| match &meta.kind {
-                    BindKind::Named { name: bound, quoted: true } => bound == name,
-                    BindKind::Named { name: bound, quoted: false } => {
-                        bound.eq_ignore_ascii_case(name)
-                    }
+                    BindKind::Named {
+                        name: bound,
+                        quoted: true,
+                    } => bound == name,
+                    BindKind::Named {
+                        name: bound,
+                        quoted: false,
+                    } => bound.eq_ignore_ascii_case(name),
                     _ => false,
                 })
                 .ok_or_else(|| {
@@ -378,15 +382,11 @@ pub enum BatchMode {
     /// Buffer the whole streamed input and execute it in one atomic statement
     /// scope. A failure at any row leaves no batch effect behind. Input whose
     /// buffered size passes `max_bytes` is refused before anything executes.
-    Atomic {
-        max_bytes: usize,
-    },
+    Atomic { max_bytes: usize },
     /// Commit after each chunk of at most `max_rows` rows. Earlier chunks
     /// remain committed if a later chunk fails. Requires no pre-existing
     /// active transaction so unrelated work is never committed by a chunk.
-    ChunkCommit {
-        max_rows: std::num::NonZeroUsize,
-    },
+    ChunkCommit { max_rows: std::num::NonZeroUsize },
 }
 
 impl BatchMode {
@@ -576,7 +576,8 @@ impl CursorRegistry {
     }
 
     fn register(self: &std::sync::Arc<Self>) -> CursorRegistration {
-        self.active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         CursorRegistration(std::sync::Arc::clone(self))
     }
 }
@@ -587,7 +588,9 @@ struct CursorRegistration(std::sync::Arc<CursorRegistry>);
 
 impl Drop for CursorRegistration {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -729,12 +732,10 @@ impl QueryCursor {
         }
         match &mut self.source {
             CursorSource::Materialized(rows) => Ok(rows.pop_front()),
-            CursorSource::Streaming { exec, pending, .. } => {
-                match pending.take() {
-                    Some(row) => Ok(Some(row)),
-                    None => exec.next_row(),
-                }
-            }
+            CursorSource::Streaming { exec, pending, .. } => match pending.take() {
+                Some(row) => Ok(Some(row)),
+                None => exec.next_row(),
+            },
         }
     }
 
@@ -750,7 +751,7 @@ impl QueryCursor {
             source,
             pending_error,
             owner: _owner,
-        registration: _registration,
+            registration: _registration,
         } = self;
         if let Some(err) = pending_error {
             return Err(err);
@@ -758,9 +759,7 @@ impl QueryCursor {
         match source {
             CursorSource::Materialized(rows) => Ok(rows.into()),
             CursorSource::Streaming {
-                mut exec,
-                pending,
-                ..
+                mut exec, pending, ..
             } => {
                 let mut out = Vec::new();
                 if let Some(row) = pending {
@@ -1053,7 +1052,8 @@ impl BatchFailure {
     pub fn fault(&self) -> trixdb_core::Fault {
         trixdb_core::Fault::new(
             self.error.clone(),
-            trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Execute).at_row(self.row as u64),
+            trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Execute)
+                .at_row(self.row as u64),
         )
     }
 }
@@ -1107,7 +1107,10 @@ mod tests {
             &self.schema
         }
 
-        fn next_into(&mut self, out: &mut trixdb_executor::operators::RowBuf) -> Result<bool, DbError> {
+        fn next_into(
+            &mut self,
+            out: &mut trixdb_executor::operators::RowBuf,
+        ) -> Result<bool, DbError> {
             match self.items.pop_front() {
                 None => Ok(false),
                 Some(Ok(row)) => {
@@ -1149,11 +1152,7 @@ mod tests {
 
     #[test]
     fn deferred_row_survives_short_and_tiny_byte_batches() {
-        let mut cursor = scripted(vec![
-            Ok(int_row(1)),
-            Ok(int_row(2)),
-            Ok(int_row(3)),
-        ]);
+        let mut cursor = scripted(vec![Ok(int_row(1)), Ok(int_row(2)), Ok(int_row(3))]);
         let first = cursor
             .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 8))
             .unwrap();
@@ -1202,8 +1201,8 @@ mod tests {
     fn hard_value_cap_defers_error_after_prior_rows() {
         let big = Row::new(vec![Value::Varchar("x".repeat(100))]);
         let mut cursor = scripted(vec![Ok(int_row(1)), Ok(big)]);
-        let limits = FetchLimits::new(NonZeroUsize::new(10).unwrap(), 1 << 20)
-            .with_hard_value_cap(32);
+        let limits =
+            FetchLimits::new(NonZeroUsize::new(10).unwrap(), 1 << 20).with_hard_value_cap(32);
         let batch = cursor.fetch_bounded(limits).unwrap();
         assert_eq!(row_ints(&batch.rows), vec![1]);
         assert!(!batch.eof);
@@ -1223,10 +1222,8 @@ mod tests {
 
     #[test]
     fn materialized_deferred_row_survives_byte_and_row_boundaries() {
-        let mut cursor = QueryCursor::from_parts(
-            int_schema(),
-            vec![int_row(1), int_row(2), int_row(3)],
-        );
+        let mut cursor =
+            QueryCursor::from_parts(int_schema(), vec![int_row(1), int_row(2), int_row(3)]);
         let mut collected = Vec::new();
         for _ in 0..10 {
             let batch = cursor
@@ -1242,9 +1239,11 @@ mod tests {
             collected.extend(row_ints(&batch.rows));
         }
         assert_eq!(collected, vec![1, 2, 3]);
-        assert!(FetchLimits::new(NonZeroUsize::new(1).unwrap(), 0)
-            .validate()
-            .is_err());
+        assert!(
+            FetchLimits::new(NonZeroUsize::new(1).unwrap(), 0)
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

@@ -171,7 +171,10 @@ mod tests {
             BinaryOperator::MyIntegerDivide,
         ] {
             let lowered = lower_operator(&column, &op, &one).unwrap().unwrap();
-            assert!(lowered.to_string().contains("__TRIXDB_RIGHT_side"), "{lowered}");
+            assert!(
+                lowered.to_string().contains("__TRIXDB_RIGHT_side"),
+                "{lowered}"
+            );
             assert!(!lowered.to_string().contains("__TRIXDB_LEFT"), "{lowered}");
         }
         assert!(lower_operator(&column, &BinaryOperator::Plus, &one).is_none());

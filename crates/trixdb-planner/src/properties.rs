@@ -73,9 +73,10 @@ pub fn unique_keys<P: PlanPayload>(plan: &LogicalPlan<P>) -> Vec<Vec<usize>> {
             .map(|group| {
                 // Only a column is read back: any other expression is computed
                 // again over the group's representative row.
-                (matches!(group.node(), ExprKind::Column { .. }) && compares_exactly(&group.data_type()))
-                    .then(|| output_exprs.iter().position(|output| output == group))
-                    .flatten()
+                (matches!(group.node(), ExprKind::Column { .. })
+                    && compares_exactly(&group.data_type()))
+                .then(|| output_exprs.iter().position(|output| output == group))
+                .flatten()
             })
             .collect::<Option<Vec<_>>>()
             .into_iter()

@@ -91,7 +91,8 @@ pub struct Case {
 
 impl Case {
     pub fn is_ordered(&self) -> bool {
-        self.ordered.unwrap_or_else(|| has_top_level_order_by(&self.sql))
+        self.ordered
+            .unwrap_or_else(|| has_top_level_order_by(&self.sql))
     }
 
     pub fn order(&self) -> crate::compare::Order {
@@ -269,24 +270,32 @@ pub fn parse_group(name: &str, text: &str) -> Result<Group, String> {
             } else if let Some(v) = directive(l, "hold") {
                 case.setup.push(Step::Hold(v.to_string()));
             } else if let Some(v) = directive(l, "bind") {
-                case.binds.push(parse_bind(v).map_err(|e| format!("{at}: {e}"))?);
+                case.binds
+                    .push(parse_bind(v).map_err(|e| format!("{at}: {e}"))?);
             } else if directive(l, "source").is_some() {
             } else if let Some(v) = directive(l, "order-keys") {
                 case.order_keys = Some(
                     v.split(',')
-                        .map(|k| k.trim().parse().map_err(|_| format!("{at}: bad order key `{k}`")))
+                        .map(|k| {
+                            k.trim()
+                                .parse()
+                                .map_err(|_| format!("{at}: bad order key `{k}`"))
+                        })
                         .collect::<Result<_, _>>()?,
                 );
             } else if let Some(v) = directive(l, "clock") {
                 for r in v.split(',').map(str::trim) {
-                    case.clock.push(match (r.parse::<usize>(), r.split_once('.')) {
-                        (Ok(i), _) => ClockRef::Result(i),
-                        (_, Some((t, c))) if !t.is_empty() && !c.is_empty() => ClockRef::Stored {
-                            table: t.to_ascii_lowercase(),
-                            column: c.to_ascii_lowercase(),
-                        },
-                        _ => return Err(format!("{at}: bad clock reference `{r}`")),
-                    });
+                    case.clock
+                        .push(match (r.parse::<usize>(), r.split_once('.')) {
+                            (Ok(i), _) => ClockRef::Result(i),
+                            (_, Some((t, c))) if !t.is_empty() && !c.is_empty() => {
+                                ClockRef::Stored {
+                                    table: t.to_ascii_lowercase(),
+                                    column: c.to_ascii_lowercase(),
+                                }
+                            }
+                            _ => return Err(format!("{at}: bad clock reference `{r}`")),
+                        });
                 }
             } else if let Some(v) = directive(l, "tag") {
                 case.skip = v == "skip";
@@ -409,8 +418,8 @@ pub fn load(dir: &Path) -> Result<Vec<Group>, String> {
     files
         .into_iter()
         .map(|path| {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             parse_group(&name, &text)
         })
@@ -423,8 +432,13 @@ fn render_bind(bind: &Bind) -> String {
         Bind::Int(v) => format!("int {v}"),
         Bind::Float(v) => format!("float {v:?}"),
         Bind::Str(s) => format!("str {s}"),
-        Bind::Bytes(b) => format!("bytes {}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
-        Bind::Date(y, mo, d, h, mi, s) => format!("date {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"),
+        Bind::Bytes(b) => format!(
+            "bytes {}",
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        ),
+        Bind::Date(y, mo, d, h, mi, s) => {
+            format!("date {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+        }
     }
 }
 
@@ -451,10 +465,20 @@ pub fn render_corpus(group: &Group, case: &Case) -> String {
         out.push_str(&format!("-- bind: {}\n", render_bind(bind)));
     }
     if let Some(ordered) = case.ordered {
-        out.push_str(if ordered { "-- ordered\n" } else { "-- unordered\n" });
+        out.push_str(if ordered {
+            "-- ordered\n"
+        } else {
+            "-- unordered\n"
+        });
     }
     if let Some(keys) = &case.order_keys {
-        out.push_str(&format!("-- order-keys: {}\n", keys.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")));
+        out.push_str(&format!(
+            "-- order-keys: {}\n",
+            keys.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
     }
     if !case.clock.is_empty() {
         let refs: Vec<String> = case

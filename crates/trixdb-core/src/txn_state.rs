@@ -378,7 +378,9 @@ impl TxnState {
                     savepoints.push(name.to_ascii_uppercase());
                     Ok(TransitionEffect::SavepointPushed)
                 }
-                _ => Err(DbError::Syntax("no active transaction for savepoint".into())),
+                _ => Err(DbError::Syntax(
+                    "no active transaction for savepoint".into(),
+                )),
             },
             TxnEvent::RollbackToSavepoint(name) => match self {
                 Self::Active { savepoints, .. } => {
@@ -437,7 +439,10 @@ impl TxnState {
                 Ok(TransitionEffect::ScopeDiscarded)
             }
             TxnEvent::Rollback => {
-                if matches!(self, Self::Idle | Self::Active { .. } | Self::Committing { .. }) {
+                if matches!(
+                    self,
+                    Self::Idle | Self::Active { .. } | Self::Committing { .. }
+                ) {
                     *self = Self::Idle;
                 }
                 Ok(TransitionEffect::ScopeDiscarded)
@@ -482,12 +487,7 @@ pub fn transition_table() -> Vec<TransitionRow> {
             table.push(allowed(state, event, to, effect));
         }
     }
-    table.push(allowed(
-        Idle,
-        BeginImplicit,
-        Implicit,
-        OpenImplicitScope,
-    ));
+    table.push(allowed(Idle, BeginImplicit, Implicit, OpenImplicitScope));
     table.push(allowed(Idle, BeginExplicit, Explicit, OpenExplicitScope));
     table.push(refused(Implicit, BeginExplicit));
     table.push(refused(Explicit, BeginExplicit));
@@ -505,12 +505,7 @@ pub fn transition_table() -> Vec<TransitionRow> {
         table.push(allowed(state, CommitRolledBack, Idle, ScopeDiscarded));
         table.push(allowed(state, DdlPrecommit, Idle, CommitFinished));
         table.push(allowed(state, DdlPostcommit, Idle, CommitFinished));
-        table.push(allowed(
-            state,
-            CommitOutcomeUnknown,
-            InDoubt,
-            FenceInDoubt,
-        ));
+        table.push(allowed(state, CommitOutcomeUnknown, InDoubt, FenceInDoubt));
         table.push(allowed(state, Invalidate, Invalidated, FenceInvalidated));
     }
     for event in [Savepoint, RollbackToSavepoint, ReleaseSavepoint] {
@@ -693,7 +688,9 @@ mod tests {
                     }
                     (false, Err(_)) => assert_eq!(state, sample_state(from)),
                     (expected, actual) => {
-                        panic!("{from:?} --{event:?}--> expected allowed={expected}, got {actual:?}")
+                        panic!(
+                            "{from:?} --{event:?}--> expected allowed={expected}, got {actual:?}"
+                        )
                     }
                 }
             }

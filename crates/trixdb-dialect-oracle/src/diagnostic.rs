@@ -7,8 +7,8 @@
 //! made.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, IdentityFault, LengthUnit, ObjectKind, RangeDomain, ReferencedTarget,
-    Rule, SequenceFault, StaleReason, TemporalFault, Vendor, FunctionFault,
+    DbError, Diagnostic, Fault, FaultContext, FunctionFault, IdentityFault, LengthUnit, ObjectKind,
+    RangeDomain, ReferencedTarget, Rule, SequenceFault, StaleReason, TemporalFault, Vendor,
 };
 
 /// Version and mode inputs of the Oracle renderer. Empty today; every Oracle
@@ -230,10 +230,7 @@ fn classify(error: &DbError) -> (u32, String) {
         // Frontend-owned raw errors.
         DbError::Oracle { code, .. } => plain(*code),
         // A MySQL-language error has no Oracle number; never guess one.
-        DbError::Mysql { .. } => (
-            600,
-            format!("error raised by the MySQL dialect: {error}"),
-        ),
+        DbError::Mysql { .. } => (600, format!("error raised by the MySQL dialect: {error}")),
 
         // Structured conditions.
         DbError::ForeignKeyParentMissing(fk) => ora(
@@ -261,17 +258,16 @@ fn classify(error: &DbError) -> (u32, String) {
         ),
         DbError::OutOfRange { domain, .. } => match domain {
             RangeDomain::Decimal { .. } => ora(1438, error),
-            RangeDomain::Unsigned => ora(
-                1438,
-                "value out of range for unsigned column",
-            ),
+            RangeDomain::Unsigned => ora(1438, "value out of range for unsigned column"),
             // A declared integer domain created by another frontend has no
             // Oracle type of its own; the NUMBER precision error is the closest
             // vendor condition. Needs reference evidence.
             RangeDomain::DeclaredType { .. } => ora(1438, error),
             RangeDomain::IntervalLeading { .. } => ora(1873, error),
         },
-        DbError::NumericOverflow { operation } => ora(1426, format!("numeric overflow: {operation}")),
+        DbError::NumericOverflow { operation } => {
+            ora(1426, format!("numeric overflow: {operation}"))
+        }
         DbError::ValueTooLong {
             actual,
             limit,
@@ -348,7 +344,10 @@ mod function_fault_tests {
         for (fault, text) in [
             (FunctionFault::InvalidRowId, "ORA-01410: invalid ROWID"),
             (FunctionFault::JsonSyntax, "ORA-40441: JSON syntax error"),
-            (FunctionFault::NumberFormat, "ORA-01481: invalid number format model"),
+            (
+                FunctionFault::NumberFormat,
+                "ORA-01481: invalid number format model",
+            ),
         ] {
             assert_eq!(sqlerrm(&DbError::Function(fault)), text);
         }

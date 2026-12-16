@@ -6,15 +6,17 @@
 //! `parse_oracle_ddl_statement`, `preprocess_oracle_ddl`) for coordinator
 //! wiring.
 
+use trixdb_core::Dialect;
 use trixdb_core::{DataType, DbError, Value};
+use trixdb_dialect_oracle::ddl::{
+    OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl,
+};
 use trixdb_engine::catalog::{IdentityGeneration, TempTableScope};
-use trixdb_dialect_oracle::ddl::{OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl};
 use trixdb_engine::ddl::{
     alter_table, create_table_with_hints, drop_object, execute_comment, execute_oracle_ddl_command,
 };
 use trixdb_engine::parser::parse_statement;
 use trixdb_engine::prepared::Outcome;
-use trixdb_core::Dialect;
 use trixdb_engine::{Engine, LanguageState, SessionConfig};
 
 fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
@@ -85,8 +87,16 @@ fn run_ddl_via_entrypoints(engine: &Engine, cfg: &LanguageState, sql: &str) {
                 cascade,
                 ..
             } => {
-                drop_object(&mut txn, &state, cfg, object_type, *if_exists, names, *cascade)
-                    .unwrap();
+                drop_object(
+                    &mut txn,
+                    &state,
+                    cfg,
+                    object_type,
+                    *if_exists,
+                    names,
+                    *cascade,
+                )
+                .unwrap();
             }
             other => panic!("unexpected statement: {other}"),
         }
@@ -156,9 +166,14 @@ fn global_temporary_table_and_identity_autofill_end_to_end() {
         engine.catalog().pin().temporary_scope(gtt.id),
         Some(TempTableScope::PreserveRows)
     );
-    session.execute("INSERT INTO gtt_demo (id) VALUES (42)", &[]).unwrap();
+    session
+        .execute("INSERT INTO gtt_demo (id) VALUES (42)", &[])
+        .unwrap();
     session.commit().unwrap();
-    assert_eq!(rows(&mut session, "SELECT id FROM gtt_demo"), vec![vec![Value::Int64(42)]]);
+    assert_eq!(
+        rows(&mut session, "SELECT id FROM gtt_demo"),
+        vec![vec![Value::Int64(42)]]
+    );
 
     session
         .execute(
@@ -174,8 +189,12 @@ fn global_temporary_table_and_identity_autofill_end_to_end() {
         .unwrap()
         .clone();
     assert_eq!(id_meta.generation, IdentityGeneration::Always);
-    session.execute("INSERT INTO id_tbl (label) VALUES ('a')", &[]).unwrap();
-    session.execute("INSERT INTO id_tbl (label) VALUES ('b')", &[]).unwrap();
+    session
+        .execute("INSERT INTO id_tbl (label) VALUES ('a')", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO id_tbl (label) VALUES ('b')", &[])
+        .unwrap();
     assert_eq!(
         rows(&mut session, "SELECT id, label FROM id_tbl ORDER BY id"),
         vec![
@@ -190,8 +209,13 @@ fn global_temporary_table_and_identity_autofill_end_to_end() {
             &[],
         )
         .unwrap();
-    session.execute("INSERT INTO id_def (label) VALUES ('x')", &[]).unwrap();
-    assert_eq!(rows(&mut session, "SELECT id FROM id_def"), vec![vec![Value::Int64(1)]]);
+    session
+        .execute("INSERT INTO id_def (label) VALUES ('x')", &[])
+        .unwrap();
+    assert_eq!(
+        rows(&mut session, "SELECT id FROM id_def"),
+        vec![vec![Value::Int64(1)]]
+    );
 }
 
 #[test]
@@ -220,13 +244,21 @@ fn virtual_column_and_oracle_types_and_ora_12899() {
     let at = engine.catalog().table("DEFAULT", "ALL_TYPES").unwrap();
     assert_eq!(at.columns[0].data_type, DataType::CLOB);
     assert_eq!(at.columns[1].data_type, DataType::Bytes);
-    assert_eq!(at.columns[2].data_type, DataType::Varchar { max_len: Some(20) });
-    assert_eq!(at.columns[3].data_type, DataType::Varchar { max_len: Some(5) });
+    assert_eq!(
+        at.columns[2].data_type,
+        DataType::Varchar { max_len: Some(20) }
+    );
+    assert_eq!(
+        at.columns[3].data_type,
+        DataType::Varchar { max_len: Some(5) }
+    );
     assert_eq!(at.columns[4].data_type, DataType::Float64);
     assert_eq!(at.columns[5].data_type, DataType::Float64);
     assert_eq!(at.columns[6].data_type, DataType::Varchar { max_len: None });
 
-    session.execute("CREATE TABLE ddl_len (label VARCHAR2(4))", &[]).unwrap();
+    session
+        .execute("CREATE TABLE ddl_len (label VARCHAR2(4))", &[])
+        .unwrap();
     let err = session
         .execute("INSERT INTO ddl_len (label) VALUES ('toolong')", &[])
         .unwrap_err();
@@ -257,7 +289,11 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
     ));
     assert!(matches!(
         parse_oracle_ddl_statement("CREATE OR REPLACE SYNONYM t_syn FOR teams").unwrap(),
-        Some(OracleDdlCommand::CreateSynonym { or_replace: true, public: false, .. })
+        Some(OracleDdlCommand::CreateSynonym {
+            or_replace: true,
+            public: false,
+            ..
+        })
     ));
     assert!(matches!(
         parse_oracle_ddl_statement("DROP SYNONYM t_syn").unwrap(),
@@ -268,11 +304,13 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
         Some(OracleDdlCommand::AlterSequence { .. })
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE alt_demo ADD (label VARCHAR2(20) DEFAULT 'x')").unwrap(),
+        parse_oracle_ddl_statement("ALTER TABLE alt_demo ADD (label VARCHAR2(20) DEFAULT 'x')")
+            .unwrap(),
         Some(OracleDdlCommand::AlterTable(_))
     ));
     assert!(matches!(
-        parse_oracle_ddl_statement("ALTER TABLE mod_demo MODIFY (label DEFAULT 'revised')").unwrap(),
+        parse_oracle_ddl_statement("ALTER TABLE mod_demo MODIFY (label DEFAULT 'revised')")
+            .unwrap(),
         Some(OracleDdlCommand::AlterTable(_))
     ));
     assert!(matches!(
@@ -294,7 +332,10 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
     run_ddl_via_entrypoints(&engine, &cfg, "COMMENT ON TABLE t1 IS 'hello'");
     run_ddl_via_entrypoints(&engine, &cfg, "CREATE SYNONYM s1 FOR t1");
     let reloaded = trixdb_engine::catalog::Catalog::load(engine.storage()).unwrap();
-    assert_eq!(reloaded.table_comment("DEFAULT", "T1").as_deref(), Some("hello"));
+    assert_eq!(
+        reloaded.table_comment("DEFAULT", "T1").as_deref(),
+        Some("hello")
+    );
     assert_eq!(
         reloaded.resolve_synonym_target("DEFAULT", "S1"),
         Some(("DEFAULT".into(), "T1".into()))

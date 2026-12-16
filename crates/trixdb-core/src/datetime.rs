@@ -1,7 +1,7 @@
 //! UTC timestamp parsing and formatting helpers.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use crate::DbError;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
 pub fn now_micros() -> i64 {
     Utc::now().timestamp_micros()
@@ -64,7 +64,11 @@ fn split_offset(text: &str) -> Result<(&str, i16), DbError> {
     if let Some(local) = text.strip_suffix(['Z', 'z']) {
         return Ok((local.trim_end(), 0));
     }
-    let Some(at) = text.len().checked_sub(6).filter(|at| text.is_char_boundary(*at)) else {
+    let Some(at) = text
+        .len()
+        .checked_sub(6)
+        .filter(|at| text.is_char_boundary(*at))
+    else {
         return Ok((text, 0));
     };
     let (local, zone) = text.split_at(at);
@@ -127,8 +131,7 @@ fn field(text: &str, max: i64) -> Option<i64> {
 /// `SS[.ffffff]` in microseconds. Digits beyond the sixth must be zero.
 fn seconds_field(text: &str) -> Option<i64> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    if !fraction.bytes().all(|b| b.is_ascii_digit())
-        || fraction.bytes().skip(6).any(|b| b != b'0')
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) || fraction.bytes().skip(6).any(|b| b != b'0')
     {
         return None;
     }
@@ -214,7 +217,11 @@ pub fn interval_ds_to_string(micros: i64) -> String {
     let sign = if micros < 0 { '-' } else { '+' };
     let micros = micros.unsigned_abs();
     let day = 86_400_000_000;
-    format!("{sign}{:02} {}", micros / day, clock_to_string(micros % day))
+    format!(
+        "{sign}{:02} {}",
+        micros / day,
+        clock_to_string(micros % day)
+    )
 }
 
 /// Add calendar months. A month end stays a month end only through
@@ -355,8 +362,14 @@ mod tests {
             parse_timestamp_tz("2024-01-01 23:34:05-03:30").unwrap(),
             (base, -210)
         );
-        assert_eq!(parse_timestamp_tz("2024-01-02 03:04:05Z").unwrap(), (base, 0));
-        assert_eq!(parse_timestamp_tz("2024-01-02 03:04:05").unwrap(), (base, 0));
+        assert_eq!(
+            parse_timestamp_tz("2024-01-02 03:04:05Z").unwrap(),
+            (base, 0)
+        );
+        assert_eq!(
+            parse_timestamp_tz("2024-01-02 03:04:05").unwrap(),
+            (base, 0)
+        );
         assert_eq!(
             timestamp_tz_to_string(base, -210),
             "2024-01-01 23:34:05 -03:30"

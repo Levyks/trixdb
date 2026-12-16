@@ -1,5 +1,5 @@
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn engine_session() -> (Engine, trixdb_engine::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -11,7 +11,11 @@ fn rows(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(rows) = result.outcome else {
         panic!("expected rows")
     };
-    rows.into_rows().unwrap().into_iter().map(|row| row.values).collect()
+    rows.into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values)
+        .collect()
 }
 
 #[test]
@@ -111,59 +115,31 @@ fn oracle_sequence_option_order_and_cycle_are_honored() {
     }
 
     assert_eq!(
-        rows(
-            session
-                .execute("SELECT a.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        rows(session.execute("SELECT a.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![vec![Value::Int64(1)]]
     );
     assert_eq!(
-        rows(
-            session
-                .execute("SELECT a.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        rows(session.execute("SELECT a.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![vec![Value::Int64(3)]]
     );
     assert_eq!(
-        rows(
-            session
-                .execute("SELECT a.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        rows(session.execute("SELECT a.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![vec![Value::Int64(5)]]
     );
     assert_eq!(
-        rows(
-            session
-                .execute("SELECT a.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        rows(session.execute("SELECT a.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![vec![Value::Int64(1)]]
     );
     assert_eq!(
-        rows(
-            session
-                .execute("SELECT b.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        rows(session.execute("SELECT b.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![vec![Value::Int64(-1)]]
     );
     assert_eq!(
-        rows(
-            session
-                .execute("SELECT b.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        rows(session.execute("SELECT b.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![vec![Value::Int64(-2)]]
     );
     assert_eq!(
-        rows(
-            session
-                .execute("SELECT c.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        rows(session.execute("SELECT c.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![vec![Value::Int64(1)]]
     );
 }

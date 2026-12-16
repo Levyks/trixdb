@@ -2,34 +2,34 @@
 //! parser with source-span fidelity, and virtual dictionary metadata (G09, G14, T6/T13).
 
 pub mod account;
-pub mod ddl;
 pub mod binds;
+pub mod ddl;
 pub mod diagnostic;
 pub mod dictionary;
 pub mod functions;
 pub mod grammar;
-pub mod json_clause;
-pub mod partition;
-pub mod pivot;
-pub mod plsql;
 pub mod headings;
+pub mod insert_all;
+pub mod json_clause;
 pub mod lower;
 pub mod naming;
 pub mod outer_join;
 pub mod parameters;
+pub mod partition;
+pub mod pivot;
+pub mod plsql;
 pub mod raise;
 pub mod relations;
 pub mod routine;
 pub mod rowid;
 pub mod script;
-pub mod types;
-pub mod insert_all;
 pub mod statement;
 pub mod table;
+pub mod types;
 
 use trixdb_core::{Dialect, IsolationLevel, UniqueNulls};
-use trixdb_ir::dialect::DialectSemantics;
 use trixdb_ir::NullPlacement;
+use trixdb_ir::dialect::DialectSemantics;
 
 pub use diagnostic::{OracleProfile, code, diagnose, render, sqlerrm};
 

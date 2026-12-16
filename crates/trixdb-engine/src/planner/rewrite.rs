@@ -5,9 +5,7 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{
-    Ident, Query, TableAlias, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
-};
+use sqlparser::ast::{Ident, Query, TableAlias, TableFactor, Visit, VisitMut, Visitor, VisitorMut};
 use trixdb_core::{DbError, Dialect};
 
 use crate::dialect::normalize_ident;

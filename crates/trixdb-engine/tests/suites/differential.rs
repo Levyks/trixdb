@@ -756,39 +756,35 @@ fn differential_transaction_shapes() {
         fixture.alice.commit().unwrap();
         // Uncommitted insert invisible to the other session; committed row
         // visible.
-        out.push(run_statement(&mut fixture.bob, "INSERT INTO txn_t VALUES (2, 2)", false));
-        out.push(
-            run_statement(
-                &mut fixture.alice,
-                "SELECT id, v FROM txn_t ORDER BY id",
-                true,
-            ),
-        );
+        out.push(run_statement(
+            &mut fixture.bob,
+            "INSERT INTO txn_t VALUES (2, 2)",
+            false,
+        ));
+        out.push(run_statement(
+            &mut fixture.alice,
+            "SELECT id, v FROM txn_t ORDER BY id",
+            true,
+        ));
         // Rollback discards the second row.
         fixture.bob.rollback().unwrap();
-        out.push(
-            run_statement(
-                &mut fixture.alice,
-                "SELECT id, v FROM txn_t ORDER BY id",
-                true,
-            ),
-        );
+        out.push(run_statement(
+            &mut fixture.alice,
+            "SELECT id, v FROM txn_t ORDER BY id",
+            true,
+        ));
         // Update + commit through the writer session.
-        out.push(
-            run_statement(
-                &mut fixture.bob,
-                "UPDATE txn_t SET v = 10 WHERE id = 1",
-                false,
-            ),
-        );
+        out.push(run_statement(
+            &mut fixture.bob,
+            "UPDATE txn_t SET v = 10 WHERE id = 1",
+            false,
+        ));
         fixture.bob.commit().unwrap();
-        out.push(
-            run_statement(
-                &mut fixture.alice,
-                "SELECT id, v FROM txn_t ORDER BY id",
-                true,
-            ),
-        );
+        out.push(run_statement(
+            &mut fixture.alice,
+            "SELECT id, v FROM txn_t ORDER BY id",
+            true,
+        ));
         out
     }
 

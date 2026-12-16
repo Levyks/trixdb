@@ -5,13 +5,13 @@
 //! `trixdb-catalog`, `trixdb-ir`, and `chrono`. Zero `sqlparser`, zero `executor`,
 //! zero `session` hooks.
 
+#[cfg(feature = "test-support")]
+pub mod consistency;
 pub mod encode;
 pub mod keyutil;
 pub mod mutate;
 pub mod partition_runtime;
 pub mod values;
-#[cfg(feature = "test-support")]
-pub mod consistency;
 
 pub use encode::*;
 pub use keyutil::*;

@@ -48,7 +48,10 @@ struct ScanProbe {
 
 impl crate::volcano::RowProbe for ScanProbe {
     fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        Ok(self.scan.next_row()?.map(|located| Row::new(located.values)))
+        Ok(self
+            .scan
+            .next_row()?
+            .map(|located| Row::new(located.values)))
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
@@ -240,10 +243,7 @@ impl crate::volcano::InlAccess for ScanInlAccess {
             };
             let start = arena.len();
             arena.extend_from_slice(&probe.prefix);
-            arena.extend_from_slice(&key_codec::encode_key_component(
-                &converted,
-                first_desc,
-            ));
+            arena.extend_from_slice(&key_codec::encode_key_component(&converted, first_desc));
             targets.push((start, arena.len(), positions.len()));
             false
         });
@@ -252,9 +252,8 @@ impl crate::volcano::InlAccess for ScanInlAccess {
         }
         let arena = &self.count_keys;
         targets.sort_unstable_by(|a, b| arena[a.0..a.1].cmp(&arena[b.0..b.1]));
-        let target = |i: usize, targets: &[(usize, usize, usize)]| {
-            &arena[targets[i].0..targets[i].1]
-        };
+        let target =
+            |i: usize, targets: &[(usize, usize, usize)]| &arena[targets[i].0..targets[i].1];
         let partition = self.partitions[0].id;
         let table_end = || key_codec::row_prefix_end(self.table.id);
         let mut total = 0u64;
@@ -280,11 +279,8 @@ impl crate::volcano::InlAccess for ScanInlAccess {
                 instr.stats.count(&instr.stats.scan_visit_calls, 1);
             }
             let mut failed = None;
-            self.read.scan_visit(
-                partition,
-                target(0, &targets),
-                &end,
-                &mut |key, _| {
+            self.read
+                .scan_visit(partition, target(0, &targets), &end, &mut |key, _| {
                     visit(&mut visited)?;
                     while next < targets.len() {
                         let wanted = target(next, &targets);
@@ -295,8 +291,8 @@ impl crate::volcano::InlAccess for ScanInlAccess {
                         if key < wanted {
                             break;
                         }
-                        if let Err(error) = add_matches(total, targets[next].2, matches)
-                            .map(|sum| total = sum)
+                        if let Err(error) =
+                            add_matches(total, targets[next].2, matches).map(|sum| total = sum)
                         {
                             failed = Some(error);
                             return Ok(trixdb_storage::Visit::Stop);
@@ -310,8 +306,7 @@ impl crate::volcano::InlAccess for ScanInlAccess {
                         return Ok(trixdb_storage::Visit::Stop);
                     }
                     Ok(trixdb_storage::Visit::Continue)
-                },
-            )?;
+                })?;
             if let Some(error) = failed {
                 return Err(error);
             }
@@ -330,15 +325,13 @@ impl crate::volcano::InlAccess for ScanInlAccess {
             if let Some(instr) = &self.instr {
                 instr.stats.count(&instr.stats.scan_visit_calls, 1);
             }
-            self.read
-                .scan_visit(partition, wanted, &end, &mut |_, _| {
-                    visit(&mut visited)?;
-                    count += 1;
-                    Ok(trixdb_storage::Visit::Continue)
-                })?;
+            self.read.scan_visit(partition, wanted, &end, &mut |_, _| {
+                visit(&mut visited)?;
+                count += 1;
+                Ok(trixdb_storage::Visit::Continue)
+            })?;
             total = add_matches(total, targets[i].2, count)?;
         }
         Ok(total)
     }
-
 }

@@ -35,7 +35,10 @@ fn pushed_columns_and_filters_match_an_unpushed_scan() {
     run(&mut s, "CREATE VIEW v AS SELECT x FROM a");
 
     assert_eq!(
-        rows(&mut s, "SELECT table_name FROM user_tables WHERE table_name = 'A'"),
+        rows(
+            &mut s,
+            "SELECT table_name FROM user_tables WHERE table_name = 'A'"
+        ),
         vec![vec![text("A")]]
     );
     assert_eq!(

@@ -156,7 +156,11 @@ pub trait SubqueryRunner: Send + Sync + std::fmt::Debug {
     /// first-row-only (EXISTS) slot. More than one row of a single-row slot
     /// is [`trixdb_core::DbError::SingleRowSubqueryMultiRow`]. A stored
     /// function call slot returns the coerced routine result.
-    fn scalar(&self, slot: usize, outer: &trixdb_core::Row) -> Result<trixdb_core::Value, trixdb_core::DbError>;
+    fn scalar(
+        &self,
+        slot: usize,
+        outer: &trixdb_core::Row,
+    ) -> Result<trixdb_core::Value, trixdb_core::DbError>;
 
     /// Stream every result row of slot `slot` for one outer row into `sink`
     /// in order. A sink error stops the evaluation and is returned.
@@ -352,13 +356,11 @@ impl<'a> EvalCtx<'a> {
     /// Resolve a runtime slot from the execution frame.
     #[inline]
     pub fn slot(&self, slot: &RuntimeSlot) -> Result<Value, DbError> {
-        self.slots
-            .map(|frame| frame.resolve(slot))
-            .ok_or_else(|| {
-                DbError::Internal(format!(
-                    "runtime slot {slot:?} evaluated without a RuntimeSlotFrame"
-                ))
-            })
+        self.slots.map(|frame| frame.resolve(slot)).ok_or_else(|| {
+            DbError::Internal(format!(
+                "runtime slot {slot:?} evaluated without a RuntimeSlotFrame"
+            ))
+        })
     }
 
     /// Evaluate a demand-driven scalar subquery slot.
@@ -471,7 +473,6 @@ impl Validity {
         pinned_generation: u64,
         object_matches: impl FnMut(&ObjectVersion) -> bool,
     ) -> bool {
-        self.matches(engine_id, bind, pinned_generation)
-            && self.objects.iter().all(object_matches)
+        self.matches(engine_id, bind, pinned_generation) && self.objects.iter().all(object_matches)
     }
 }

@@ -67,7 +67,10 @@ fn semi_join_keys_a_value_wider_than_the_reported_type() {
     }
     for id in 0..100i64 {
         session
-            .execute("INSERT INTO probes VALUES (:1, 'a-long-tag')", &[Value::Int64(id)])
+            .execute(
+                "INSERT INTO probes VALUES (:1, 'a-long-tag')",
+                &[Value::Int64(id)],
+            )
             .unwrap();
     }
     session.commit().unwrap();
@@ -141,11 +144,7 @@ fn a_column_to_column_comparison_stays_residual() {
     let mut session = codes();
     // `code > other` cannot bound the index; `code` must not be probed with
     // another column's (unavailable) value.
-    let above = run(
-        &mut session,
-        "SELECT id FROM codes WHERE code > other",
-        &[],
-    );
+    let above = run(&mut session, "SELECT id FROM codes WHERE code > other", &[]);
     assert_eq!(above.len(), 147);
     let same = run(&mut session, "SELECT id FROM codes WHERE id = other", &[]);
     assert_eq!(same, vec![vec![Value::Int64(150)]]);

@@ -520,7 +520,6 @@ pub fn bounds_from_comparisons(comparisons: &[TimestampComparison]) -> RangeBoun
     bounds
 }
 
-
 /// Returns the exclusive retention cutoff corresponding to
 /// `now_micros - count units`.
 ///

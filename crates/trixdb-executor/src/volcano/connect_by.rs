@@ -54,7 +54,7 @@ struct ConnectByFrame {
     path_values: Vec<Value>,
 }
 
-impl<E: VolcanoExpr> ConnectByExec::<E> {
+impl<E: VolcanoExpr> ConnectByExec<E> {
     pub fn new(
         input: Box<dyn Executor>,
         condition: E,
@@ -320,7 +320,7 @@ impl<E: VolcanoExpr> ConnectByExec::<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for ConnectByExec::<E> {
+impl<E: VolcanoExpr> Executor for ConnectByExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }

@@ -65,8 +65,9 @@ pub(super) fn basic_data_type(self_: Basic) -> DataType {
     use Basic::*;
     match self_ {
         CharLength | Ord | Locate | Strcmp | Field | FindInSet | Year | Month | Day | Hour
-        | Minute | Second | DayOfWeek | WeekDay | DayOfYear | Quarter | ToDays | TimeToSec
-        => DataType::Int64,
+        | Minute | Second | DayOfWeek | WeekDay | DayOfYear | Quarter | ToDays | TimeToSec => {
+            DataType::Int64
+        }
         Unhex => DataType::Bytes,
         Exp | Ln | Log | Log10 | Log2 | Sin | Cos | Tan | Atan | Atan2 | Pi | Truncate => {
             DataType::Float64
@@ -87,11 +88,18 @@ fn datetime(v: &Value, name: &str) -> Result<NaiveDateTime, DbError> {
 }
 
 fn float(x: f64) -> Value {
-    if x.is_finite() { Value::Float64(x) } else { Value::Null }
+    if x.is_finite() {
+        Value::Float64(x)
+    } else {
+        Value::Null
+    }
 }
 
 fn midnight(date: NaiveDate) -> Value {
-    Value::Timestamp(date.and_hms_opt(0, 0, 0).map_or(0, |d| d.and_utc().timestamp_micros()))
+    Value::Timestamp(
+        date.and_hms_opt(0, 0, 0)
+            .map_or(0, |d| d.and_utc().timestamp_micros()),
+    )
 }
 
 pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
@@ -102,7 +110,11 @@ pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
             if values[0].is_null() {
                 return Ok(Value::Null);
             }
-            let parts: Vec<String> = values[1..].iter().filter(|v| !v.is_null()).map(text).collect();
+            let parts: Vec<String> = values[1..]
+                .iter()
+                .filter(|v| !v.is_null())
+                .map(text)
+                .collect();
             return Ok(Value::Varchar(parts.join(&text(&values[0]))));
         }
         Elt => {
@@ -149,9 +161,17 @@ pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
         },
         Unhex => {
             let digits = text(&values[0]);
-            let digits = if digits.len() % 2 == 1 { format!("0{digits}") } else { digits };
+            let digits = if digits.len() % 2 == 1 {
+                format!("0{digits}")
+            } else {
+                digits
+            };
             let bytes: Option<Vec<u8>> = (0..digits.len() / 2)
-                .map(|i| digits.get(i * 2..i * 2 + 2).and_then(|d| u8::from_str_radix(d, 16).ok()))
+                .map(|i| {
+                    digits
+                        .get(i * 2..i * 2 + 2)
+                        .and_then(|d| u8::from_str_radix(d, 16).ok())
+                })
                 .collect();
             bytes.map_or(Value::Null, Value::Bytes)
         }
@@ -159,16 +179,26 @@ pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
         Oct => Value::Varchar(format!("{:o}", int(0)? as u64)),
         Ord => Value::Int64(text(&values[0]).chars().next().map_or(0, |c| {
             let mut buf = [0u8; 4];
-            c.encode_utf8(&mut buf).bytes().fold(0i64, |acc, b| acc * 256 + i64::from(b))
+            c.encode_utf8(&mut buf)
+                .bytes()
+                .fold(0i64, |acc, b| acc * 256 + i64::from(b))
         })),
         Locate => {
-            let (needle, haystack) = (text(&values[0]).to_lowercase(), text(&values[1]).to_lowercase());
-            let start = if values.len() > 2 { (int(2)? - 1).max(0) as usize } else { 0 };
+            let (needle, haystack) = (
+                text(&values[0]).to_lowercase(),
+                text(&values[1]).to_lowercase(),
+            );
+            let start = if values.len() > 2 {
+                (int(2)? - 1).max(0) as usize
+            } else {
+                0
+            };
             let chars: Vec<char> = haystack.chars().collect();
             let tail: String = chars.iter().skip(start).collect();
-            Value::Int64(tail.find(&needle).map_or(0, |at| {
-                (start + tail[..at].chars().count()) as i64 + 1
-            }))
+            Value::Int64(
+                tail.find(&needle)
+                    .map_or(0, |at| (start + tail[..at].chars().count()) as i64 + 1),
+            )
         }
         InsertStr => {
             let (s, pos, len, new) = (text(&values[0]), int(1)?, int(2)?, text(&values[3]));
@@ -177,7 +207,11 @@ pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
                 Value::Varchar(s)
             } else {
                 let from = pos as usize - 1;
-                let to = if len < 0 { chars.len() } else { (from + len as usize).min(chars.len()) };
+                let to = if len < 0 {
+                    chars.len()
+                } else {
+                    (from + len as usize).min(chars.len())
+                };
                 let head: String = chars[..from].iter().collect();
                 let tail: String = chars[to..].iter().collect();
                 Value::Varchar(format!("{head}{new}{tail}"))
@@ -199,11 +233,16 @@ pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
                 }
             }
         }
-        Strcmp => Value::Int64(match text(&values[0]).to_lowercase().cmp(&text(&values[1]).to_lowercase()) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        }),
+        Strcmp => Value::Int64(
+            match text(&values[0])
+                .to_lowercase()
+                .cmp(&text(&values[1]).to_lowercase())
+            {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            },
+        ),
         Quote => {
             let mut out = String::from("'");
             for c in text(&values[0]).chars() {
@@ -242,7 +281,11 @@ pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
         }
         Log if values.len() == 2 => {
             let (b, x) = (num(0)?, num(1)?);
-            if b <= 0.0 || b == 1.0 || x <= 0.0 { Value::Null } else { float(x.ln() / b.ln()) }
+            if b <= 0.0 || b == 1.0 || x <= 0.0 {
+                Value::Null
+            } else {
+                float(x.ln() / b.ln())
+            }
         }
         Log => {
             let x = num(0)?;
@@ -250,11 +293,19 @@ pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
         }
         Log10 => {
             let x = num(0)?;
-            if x <= 0.0 { Value::Null } else { float(x.log10()) }
+            if x <= 0.0 {
+                Value::Null
+            } else {
+                float(x.log10())
+            }
         }
         Log2 => {
             let x = num(0)?;
-            if x <= 0.0 { Value::Null } else { float(x.log2()) }
+            if x <= 0.0 {
+                Value::Null
+            } else {
+                float(x.log2())
+            }
         }
         Sin => float(num(0)?.sin()),
         Cos => float(num(0)?.cos()),
@@ -267,14 +318,28 @@ pub(super) fn eval(func: Basic, values: &[Value]) -> Result<Value, DbError> {
         Hour => Value::Int64(i64::from(time_of(&values[0], "HOUR")?.0)),
         Minute => Value::Int64(i64::from(time_of(&values[0], "MINUTE")?.1)),
         Second => Value::Int64(i64::from(time_of(&values[0], "SECOND")?.2)),
-        DayOfWeek => Value::Int64(i64::from(datetime(&values[0], "DAYOFWEEK")?.weekday().num_days_from_sunday()) + 1),
-        WeekDay => Value::Int64(i64::from(datetime(&values[0], "WEEKDAY")?.weekday().num_days_from_monday())),
+        DayOfWeek => Value::Int64(
+            i64::from(
+                datetime(&values[0], "DAYOFWEEK")?
+                    .weekday()
+                    .num_days_from_sunday(),
+            ) + 1,
+        ),
+        WeekDay => Value::Int64(i64::from(
+            datetime(&values[0], "WEEKDAY")?
+                .weekday()
+                .num_days_from_monday(),
+        )),
         DayOfYear => Value::Int64(i64::from(datetime(&values[0], "DAYOFYEAR")?.ordinal())),
         DayName => Value::Varchar(datetime(&values[0], "DAYNAME")?.format("%A").to_string()),
         MonthName => Value::Varchar(datetime(&values[0], "MONTHNAME")?.format("%B").to_string()),
-        Quarter => Value::Int64(i64::from((datetime(&values[0], "QUARTER")?.month() - 1) / 3 + 1)),
+        Quarter => Value::Int64(i64::from(
+            (datetime(&values[0], "QUARTER")?.month() - 1) / 3 + 1,
+        )),
         Date => midnight(datetime(&values[0], "DATE")?.date()),
-        ToDays => Value::Int64(i64::from(datetime(&values[0], "TO_DAYS")?.date().num_days_from_ce()) + 365),
+        ToDays => Value::Int64(
+            i64::from(datetime(&values[0], "TO_DAYS")?.date().num_days_from_ce()) + 365,
+        ),
         FromDays => NaiveDate::from_num_days_from_ce_opt((int(0)? - 365) as i32)
             .map_or(Value::Null, midnight),
         TimeToSec => {
@@ -306,7 +371,11 @@ fn time_of(value: &Value, name: &str) -> Result<(u32, u32, u32), DbError> {
         && !text.contains('-')
         && let Some(parts) = text.trim().split_once(':')
     {
-        let h: u32 = parts.0.trim().parse().map_err(|_| DbError::TypeMismatch("bad time".into()))?;
+        let h: u32 = parts
+            .0
+            .trim()
+            .parse()
+            .map_err(|_| DbError::TypeMismatch("bad time".into()))?;
         let mut rest = parts.1.split(':');
         let m: u32 = rest.next().and_then(|v| v.parse().ok()).unwrap_or(0);
         let s: u32 = rest

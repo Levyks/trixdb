@@ -145,27 +145,60 @@ fn mysql_options(auth: Auth) -> MysqlOptions {
     }
 }
 
-async fn oracle_connect(host: &str, port: u16, user: &str, pw: &str) -> Result<oracle_rs::Connection, String> {
-    oracle_rs::Connection::connect_with_config(oracle_rs::Config::new(host, port, "TRIXDB", user, pw))
-        .await
-        .map_err(|e| e.to_string())
+async fn oracle_connect(
+    host: &str,
+    port: u16,
+    user: &str,
+    pw: &str,
+) -> Result<oracle_rs::Connection, String> {
+    oracle_rs::Connection::connect_with_config(oracle_rs::Config::new(
+        host, port, "TRIXDB", user, pw,
+    ))
+    .await
+    .map_err(|e| e.to_string())
 }
 
 async fn oracle_seen(conn: &oracle_rs::Connection) -> Seen {
     let ok = |sql: &'static str| async move { conn.query(sql, &[]).await.ok() };
-    let select_one = ok("SELECT 1 FROM DUAL").await.is_some_and(|r| r.rows.len() == 1);
-    let user = upper_user(
-        ok("SELECT USER FROM DUAL").await.and_then(|r| r.rows.first().and_then(|r| r.get_string(0).map(String::from))),
-    );
-    let own_ddl = conn.execute("CREATE TABLE probe_t (id NUMBER)", &[]).await.is_ok();
-    let view_rows = ok("SELECT val FROM app.items_v").await.map(|r| r.rows.len());
+    let select_one = ok("SELECT 1 FROM DUAL")
+        .await
+        .is_some_and(|r| r.rows.len() == 1);
+    let user = upper_user(ok("SELECT USER FROM DUAL").await.and_then(|r| {
+        r.rows
+            .first()
+            .and_then(|r| r.get_string(0).map(String::from))
+    }));
+    let own_ddl = conn
+        .execute("CREATE TABLE probe_t (id NUMBER)", &[])
+        .await
+        .is_ok();
+    let view_rows = ok("SELECT val FROM app.items_v")
+        .await
+        .map(|r| r.rows.len());
     let base_select = ok("SELECT val FROM app.items").await.is_some();
-    let base_dml = conn.execute("DELETE FROM app.items WHERE id = 99", &[]).await.is_ok();
-    let switched = conn.execute("ALTER SESSION SET CURRENT_SCHEMA = app", &[]).await.is_ok();
-    let user_after_switch = upper_user(
-        ok("SELECT USER FROM DUAL").await.and_then(|r| r.rows.first().and_then(|r| r.get_string(0).map(String::from))),
-    );
-    Seen { select_one, user, own_ddl, view_rows, base_select, base_dml, switched, user_after_switch }
+    let base_dml = conn
+        .execute("DELETE FROM app.items WHERE id = 99", &[])
+        .await
+        .is_ok();
+    let switched = conn
+        .execute("ALTER SESSION SET CURRENT_SCHEMA = app", &[])
+        .await
+        .is_ok();
+    let user_after_switch = upper_user(ok("SELECT USER FROM DUAL").await.and_then(|r| {
+        r.rows
+            .first()
+            .and_then(|r| r.get_string(0).map(String::from))
+    }));
+    Seen {
+        select_one,
+        user,
+        own_ddl,
+        view_rows,
+        base_select,
+        base_dml,
+        switched,
+        user_after_switch,
+    }
 }
 
 fn mysql_opts(host: &str, port: u16, user: &str, pw: &str) -> mysql_async::OptsBuilder {
@@ -176,28 +209,80 @@ fn mysql_opts(host: &str, port: u16, user: &str, pw: &str) -> mysql_async::OptsB
         .pass(Some(pw))
 }
 
-async fn mysql_connect(host: &str, port: u16, user: &str, pw: &str) -> Result<mysql_async::Conn, String> {
-    mysql_async::Conn::new(mysql_opts(host, port, user, pw)).await.map_err(|e| e.to_string())
+async fn mysql_connect(
+    host: &str,
+    port: u16,
+    user: &str,
+    pw: &str,
+) -> Result<mysql_async::Conn, String> {
+    mysql_async::Conn::new(mysql_opts(host, port, user, pw))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The MySQL session starts without a default schema (the client names one
 /// with USE), so the own-schema DDL is schema-qualified.
 async fn mysql_seen(conn: &mut mysql_async::Conn, own_schema: &str) -> Seen {
     let select_one = conn.query_first::<i64, _>("SELECT 1").await.ok().flatten() == Some(1);
-    let user = upper_user(conn.query_first::<String, _>("SELECT USER()").await.ok().flatten());
-    let own_ddl = conn.query_drop(format!("CREATE TABLE {own_schema}.probe_t (id INT)")).await.is_ok();
-    let view_rows = conn.query::<String, _>("SELECT val FROM app.items_v").await.ok().map(|r| r.len());
-    let base_select = conn.query::<String, _>("SELECT val FROM app.items").await.is_ok();
-    let base_dml = conn.query_drop("DELETE FROM app.items WHERE id = 99").await.is_ok();
+    let user = upper_user(
+        conn.query_first::<String, _>("SELECT USER()")
+            .await
+            .ok()
+            .flatten(),
+    );
+    let own_ddl = conn
+        .query_drop(format!("CREATE TABLE {own_schema}.probe_t (id INT)"))
+        .await
+        .is_ok();
+    let view_rows = conn
+        .query::<String, _>("SELECT val FROM app.items_v")
+        .await
+        .ok()
+        .map(|r| r.len());
+    let base_select = conn
+        .query::<String, _>("SELECT val FROM app.items")
+        .await
+        .is_ok();
+    let base_dml = conn
+        .query_drop("DELETE FROM app.items WHERE id = 99")
+        .await
+        .is_ok();
     let switched = conn.query_drop("USE app").await.is_ok();
-    let user_after_switch = upper_user(conn.query_first::<String, _>("SELECT USER()").await.ok().flatten());
-    Seen { select_one, user, own_ddl, view_rows, base_select, base_dml, switched, user_after_switch }
+    let user_after_switch = upper_user(
+        conn.query_first::<String, _>("SELECT USER()")
+            .await
+            .ok()
+            .flatten(),
+    );
+    Seen {
+        select_one,
+        user,
+        own_ddl,
+        view_rows,
+        base_select,
+        base_dml,
+        switched,
+        user_after_switch,
+    }
 }
 
-fn check(protocol: &str, auth: Auth, who: Who, accepted: bool, login: Result<(), String>, stmt: Stmt, seen: Option<Seen>) {
+fn check(
+    protocol: &str,
+    auth: Auth,
+    who: Who,
+    accepted: bool,
+    login: Result<(), String>,
+    stmt: Stmt,
+    seen: Option<Seen>,
+) {
     let (name, _) = who.credentials();
-    let row = format!("| {protocol} | tokio | 127.0.0.1:0 string | {auth:?} | {who:?} | login accepted={accepted} | {stmt:?} |");
-    println!("{row}  observed login={:?}", login.as_ref().map(|_| "accepted").map_err(|e| e.as_str()));
+    let row = format!(
+        "| {protocol} | tokio | 127.0.0.1:0 string | {auth:?} | {who:?} | login accepted={accepted} | {stmt:?} |"
+    );
+    println!(
+        "{row}  observed login={:?}",
+        login.as_ref().map(|_| "accepted").map_err(|e| e.as_str())
+    );
     assert_eq!(login.is_ok(), accepted, "{row}: {login:?}");
     if accepted {
         assert_eq!(seen.expect("session probed"), expected(name, stmt), "{row}");
@@ -208,7 +293,10 @@ fn check(protocol: &str, auth: Auth, who: Who, accepted: bool, login: Result<(),
 async fn tns_listener_matrix() {
     for auth in [CatalogOnly, Development] {
         let db = db_for(auth);
-        let listener = db.serve_tns_with_options("127.0.0.1:0", tns_options(auth)).await.unwrap();
+        let listener = db
+            .serve_tns_with_options("127.0.0.1:0", tns_options(auth))
+            .await
+            .unwrap();
         let port = listener.local_addr().port();
         for &(row_auth, who, accepted, stmt) in TABLE.iter().filter(|r| r.0 == auth) {
             let (user, pw) = who.credentials();
@@ -230,7 +318,10 @@ async fn tns_listener_matrix() {
 async fn mysql_listener_matrix() {
     for auth in [CatalogOnly, Development] {
         let db = db_for(auth);
-        let listener = db.serve_mysql_with_options("127.0.0.1:0", mysql_options(auth)).await.unwrap();
+        let listener = db
+            .serve_mysql_with_options("127.0.0.1:0", mysql_options(auth))
+            .await
+            .unwrap();
         let port = listener.local_addr().port();
         for &(row_auth, who, accepted, stmt) in TABLE.iter().filter(|r| r.0 == auth) {
             let (user, pw) = who.credentials();
@@ -242,7 +333,15 @@ async fn mysql_listener_matrix() {
                 }
                 Err(e) => (Err(e), None),
             };
-            check("mysql/mysql_async", row_auth, who, accepted, login, stmt, seen);
+            check(
+                "mysql/mysql_async",
+                row_auth,
+                who,
+                accepted,
+                login,
+                stmt,
+                seen,
+            );
         }
         listener.stop().await;
     }
@@ -268,7 +367,12 @@ enum Bind {
 /// Outcome of trying to start one listener.
 #[allow(dead_code)]
 enum Started {
-    Up(u16, Option<std::thread::JoinHandle<()>>, Option<smol::channel::Sender<()>>, Option<Box<dyn std::any::Any + Send>>),
+    Up(
+        u16,
+        Option<std::thread::JoinHandle<()>>,
+        Option<smol::channel::Sender<()>>,
+        Option<Box<dyn std::any::Any + Send>>,
+    ),
     Err(String),
 }
 
@@ -315,11 +419,19 @@ async fn start(proto: Proto, auth: Auth, source: Source<'_>) -> Started {
                 smol::block_on(async move {
                     let options = tns_options(auth);
                     let r = match (text, prebound) {
-                        (Some(a), _) => db.serve_tns_with_options_and_runtime(&a, options, trixdb::SmolRuntime).await,
+                        (Some(a), _) => {
+                            db.serve_tns_with_options_and_runtime(&a, options, trixdb::SmolRuntime)
+                                .await
+                        }
                         (_, Some(l)) => {
                             l.set_nonblocking(true).unwrap();
                             let l = smol::net::TcpListener::try_from(l).unwrap();
-                            db.serve_tns_with_listener_and_runtime(trixdb::SmolTcpListener::new(l), options, trixdb::SmolRuntime).await
+                            db.serve_tns_with_listener_and_runtime(
+                                trixdb::SmolTcpListener::new(l),
+                                options,
+                                trixdb::SmolRuntime,
+                            )
+                            .await
                         }
                         _ => unreachable!(),
                     };
@@ -394,7 +506,10 @@ async fn development_bind_policy_uses_the_actual_bound_address() {
                             // policy never saw it; it is not an accepted listener.
                             table.push(format!("| {proto:?} | Development | {spec} | {kind} | os-bind-failed ({e}) |"));
                             unbindable.push(format!("{proto:?} {spec} {kind}"));
-                            assert!(!spec.starts_with("127.") && !spec.starts_with("[::1]"), "{spec}: {e}");
+                            assert!(
+                                !spec.starts_with("127.") && !spec.starts_with("[::1]"),
+                                "{spec}: {e}"
+                            );
                             continue;
                         }
                     }
@@ -404,15 +519,25 @@ async fn development_bind_policy_uses_the_actual_bound_address() {
                 let started = start(proto, Development, source).await;
                 let got = match &started {
                     Started::Up(..) => Bind::Accepted,
-                    Started::Err(e) if e.contains("development loopback authentication refused") => Bind::Refused,
-                    Started::Err(e) if !prebound && !spec.starts_with("127.") && !spec.starts_with("[::1]") => {
-                        table.push(format!("| {proto:?} | Development | {spec} | {kind} | os-bind-failed ({e}) |"));
+                    Started::Err(e)
+                        if e.contains("development loopback authentication refused") =>
+                    {
+                        Bind::Refused
+                    }
+                    Started::Err(e)
+                        if !prebound && !spec.starts_with("127.") && !spec.starts_with("[::1]") =>
+                    {
+                        table.push(format!(
+                            "| {proto:?} | Development | {spec} | {kind} | os-bind-failed ({e}) |"
+                        ));
                         unbindable.push(format!("{proto:?} {spec} {kind}"));
                         continue;
                     }
                     Started::Err(e) => panic!("{proto:?} {spec} {kind}: unexpected error {e}"),
                 };
-                table.push(format!("| {proto:?} | Development | {spec} | {kind} | {got:?} |"));
+                table.push(format!(
+                    "| {proto:?} | Development | {spec} | {kind} | {got:?} |"
+                ));
                 assert_eq!(got, *want, "{proto:?} {spec} {kind}");
                 stop(started);
             }
@@ -437,7 +562,10 @@ async fn refused_prebound_socket_is_closed_before_accepting() {
         let started = start(proto, Development, Source::Prebound(socket)).await;
         assert!(matches!(started, Started::Err(_)), "{proto:?}");
         let attempt = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
-        assert!(attempt.is_err(), "{proto:?}: the refused socket must be closed, not listening");
+        assert!(
+            attempt.is_err(),
+            "{proto:?}: the refused socket must be closed, not listening"
+        );
     }
 }
 
@@ -445,15 +573,30 @@ async fn refused_prebound_socket_is_closed_before_accepting() {
 async fn catalog_only_is_not_bind_restricted_and_serves_ipv6_loopback() {
     for proto in [Proto::TnsTokio, Proto::Mysql] {
         let started = start(proto, CatalogOnly, Source::Text("[::1]:0")).await;
-        let Started::Up(port, ..) = &started else { panic!("{proto:?}: {}", match &started { Started::Err(e) => e.clone(), _ => String::new() }) };
+        let Started::Up(port, ..) = &started else {
+            panic!(
+                "{proto:?}: {}",
+                match &started {
+                    Started::Err(e) => e.clone(),
+                    _ => String::new(),
+                }
+            )
+        };
         match proto {
             Proto::Mysql => {
-                let mut c = mysql_connect("::1", *port, ORDINARY, ORDINARY_PASSWORD).await.expect("::1 login");
+                let mut c = mysql_connect("::1", *port, ORDINARY, ORDINARY_PASSWORD)
+                    .await
+                    .expect("::1 login");
                 assert_eq!(c.query_first::<i64, _>("SELECT 1").await.unwrap(), Some(1));
             }
             _ => {
-                let c = oracle_connect("::1", *port, ORDINARY, ORDINARY_PASSWORD).await.expect("::1 login");
-                assert_eq!(c.query("SELECT 1 FROM DUAL", &[]).await.unwrap().rows.len(), 1);
+                let c = oracle_connect("::1", *port, ORDINARY, ORDINARY_PASSWORD)
+                    .await
+                    .expect("::1 login");
+                assert_eq!(
+                    c.query("SELECT 1 FROM DUAL", &[]).await.unwrap().rows.len(),
+                    1
+                );
             }
         }
         stop(started);
@@ -469,7 +612,10 @@ fn empty_development_password_is_an_error_and_secrets_stay_out_of_debug() {
         bootstrap_admin: Some(("boss".into(), "bootstrap-secret".into())),
         ..TnsOptions::development_loopback("dev-secret").unwrap()
     };
-    let shown = format!("{options:?} {:?}", MysqlOptions::development_loopback("dev-secret").unwrap());
+    let shown = format!(
+        "{options:?} {:?}",
+        MysqlOptions::development_loopback("dev-secret").unwrap()
+    );
     assert!(!shown.contains("secret"), "{shown}");
 }
 
@@ -482,14 +628,28 @@ async fn tns_listener_answers_a_tls_hello_with_an_alert_and_keeps_serving() {
     let db = facade::matrix_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     // Record header of a TLS 1.2 ClientHello (handshake, version 3.3).
-    stream.write_all(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00]).await.unwrap();
+    stream
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00])
+        .await
+        .unwrap();
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).await.unwrap();
-    assert_eq!(reply, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28], "fatal handshake_failure alert, then close");
-    let c = oracle_connect("127.0.0.1", port, ORDINARY, ORDINARY_PASSWORD).await.expect("plain client still served");
-    assert_eq!(c.query("SELECT 1 FROM DUAL", &[]).await.unwrap().rows.len(), 1);
+    assert_eq!(
+        reply,
+        [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28],
+        "fatal handshake_failure alert, then close"
+    );
+    let c = oracle_connect("127.0.0.1", port, ORDINARY, ORDINARY_PASSWORD)
+        .await
+        .expect("plain client still served");
+    assert_eq!(
+        c.query("SELECT 1 FROM DUAL", &[]).await.unwrap().rows.len(),
+        1
+    );
     listener.stop().await;
 }
 
@@ -499,7 +659,9 @@ async fn mysql_listener_closes_an_unadvertised_ssl_request_before_authenticating
     let db = facade::matrix_database();
     let listener = db.serve_mysql("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().port();
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).await.unwrap();
     let mut greeting = vec![0u8; u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize];
@@ -516,13 +678,26 @@ async fn mysql_listener_closes_an_unadvertised_ssl_request_before_authenticating
     request.extend_from_slice(&[0u8; 23]);
     stream.write_all(&request).await.unwrap();
     let mut rest = Vec::new();
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
-    assert!(ended.is_ok(), "the connection must be closed, not left waiting");
-    assert!(rest.is_empty(), "no packet is sent (opensrv-mysql has no hook for an ERR here): {rest:?}");
-    let mut c = mysql_connect("127.0.0.1", port, ORDINARY, ORDINARY_PASSWORD).await.expect("plain client still served");
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut rest),
+    )
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the connection must be closed, not left waiting"
+    );
+    assert!(
+        rest.is_empty(),
+        "no packet is sent (opensrv-mysql has no hook for an ERR here): {rest:?}"
+    );
+    let mut c = mysql_connect("127.0.0.1", port, ORDINARY, ORDINARY_PASSWORD)
+        .await
+        .expect("plain client still served");
     assert_eq!(c.query_first::<i64, _>("SELECT 1").await.unwrap(), Some(1));
     // A client that requires SSL stops itself because the server never offers it.
-    let strict = mysql_opts("127.0.0.1", port, ORDINARY, ORDINARY_PASSWORD).ssl_opts(Some(mysql_async::SslOpts::default()));
+    let strict = mysql_opts("127.0.0.1", port, ORDINARY, ORDINARY_PASSWORD)
+        .ssl_opts(Some(mysql_async::SslOpts::default()));
     assert!(mysql_async::Conn::new(strict).await.is_err());
     listener.stop().await;
 }
@@ -543,7 +718,10 @@ const OFFER_CHECKSUM_REQUIRED: &str = "0000deadbeef008b1750180700040000040003000
 
 fn unhex(h: &str) -> Vec<u8> {
     let h: String = h.split_whitespace().collect();
-    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 /// One TNS packet: 8-byte header (`large` selects the 4-byte length form that
@@ -551,7 +729,11 @@ fn unhex(h: &str) -> Vec<u8> {
 async fn tns_send(s: &mut tokio::net::TcpStream, large: bool, kind: u8, payload: &[u8]) {
     use tokio::io::AsyncWriteExt;
     let total = (8 + payload.len()) as u32;
-    let mut p = if large { total.to_be_bytes().to_vec() } else { vec![(total >> 8) as u8, total as u8, 0, 0] };
+    let mut p = if large {
+        total.to_be_bytes().to_vec()
+    } else {
+        vec![(total >> 8) as u8, total as u8, 0, 0]
+    };
     p.extend_from_slice(&[kind, 0, 0, 0]);
     p.extend_from_slice(payload);
     s.write_all(&p).await.unwrap();
@@ -561,7 +743,11 @@ async fn tns_recv(s: &mut tokio::net::TcpStream, large: bool) -> (u8, Vec<u8>) {
     use tokio::io::AsyncReadExt;
     let mut h = [0u8; 8];
     s.read_exact(&mut h).await.unwrap();
-    let total = if large { u32::from_be_bytes([h[0], h[1], h[2], h[3]]) } else { u16::from_be_bytes([h[0], h[1]]) as u32 };
+    let total = if large {
+        u32::from_be_bytes([h[0], h[1], h[2], h[3]])
+    } else {
+        u16::from_be_bytes([h[0], h[1]]) as u32
+    };
     let mut body = vec![0u8; total as usize - 8];
     s.read_exact(&mut body).await.unwrap();
     (h[4], body)
@@ -569,7 +755,9 @@ async fn tns_recv(s: &mut tokio::net::TcpStream, large: bool) -> (u8, Vec<u8>) {
 
 /// Connect, answer RESEND if asked, read ACCEPT, send `offer`, return the reply.
 async fn ano_exchange(port: u16, offer: &str) -> (u8, Vec<u8>) {
-    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let mut connect = unhex(OJDBC_CONNECT_PREFIX);
     connect.extend_from_slice(b"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=1))(CONNECT_DATA=(SERVICE_NAME=TRIXDB)))");
     tns_send(&mut s, false, 1, &connect).await;

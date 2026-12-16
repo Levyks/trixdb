@@ -18,7 +18,9 @@ use trixdb::{Database, TnsOptions};
 
 #[tokio::main]
 async fn main() {
-    let listen = std::env::args().nth(1).unwrap_or_else(|| "127.0.0.1:1521".into());
+    let listen = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "127.0.0.1:1521".into());
     let path = std::env::args().nth(2);
     let database = match &path {
         Some(path) => Database::open(path).expect("open database"),

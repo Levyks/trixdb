@@ -1,5 +1,5 @@
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn count(session: &mut trixdb_engine::Session, sql: &str) -> i64 {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -92,7 +92,8 @@ fn sequence_allocation_is_not_rolled_back() {
     session.rollback().unwrap();
     let Outcome::Rows(mut rows) = session
         .execute("SELECT sr.NEXTVAL FROM DUAL", &[])
-        .unwrap().outcome
+        .unwrap()
+        .outcome
     else {
         panic!("rows")
     };

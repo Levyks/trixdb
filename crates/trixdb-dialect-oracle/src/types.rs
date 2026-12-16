@@ -21,8 +21,12 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
         Float(_) | Real | Float4 | Float32 | Float64 | Float8 | Double(_) | DoublePrecision => {
             DataType::Float64
         }
-        Character(length) | Char(length) | CharacterVarying(length) | CharVarying(length)
-        | Varchar(length) | Nvarchar(length) => DataType::Varchar {
+        Character(length)
+        | Char(length)
+        | CharacterVarying(length)
+        | CharVarying(length)
+        | Varchar(length)
+        | Nvarchar(length) => DataType::Varchar {
             max_len: character_len(*length),
         },
         Clob(_) | CharacterLargeObject(_) | CharLargeObject(_) => DataType::CLOB,
@@ -221,16 +225,18 @@ mod tests {
         assert_eq!(column("RAW(16)"), DataType::Bytes);
         assert_eq!(column("BINARY_FLOAT"), DataType::Float64);
         assert_eq!(column("BINARY_DOUBLE"), DataType::Float64);
-        assert_eq!(custom("nvarchar", &["32"]), DataType::Varchar { max_len: Some(32) });
+        assert_eq!(
+            custom("nvarchar", &["32"]),
+            DataType::Varchar { max_len: Some(32) }
+        );
     }
 
     // The Oracle grammar in sqlparser does not yet produce this node for a
     // column, so the mapping is checked directly.
     #[test]
     fn interval_column_types_carry_their_precisions() {
-        let interval = |fields, precision| {
-            convert_data_type(&AstDataType::Interval { fields, precision })
-        };
+        let interval =
+            |fields, precision| convert_data_type(&AstDataType::Interval { fields, precision });
         assert_eq!(
             interval(Some(IntervalFields::YearToMonth), None).unwrap(),
             DataType::IntervalYm { precision: 2 }

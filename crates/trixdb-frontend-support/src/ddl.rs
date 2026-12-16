@@ -4,8 +4,8 @@
 
 use sqlparser::ast::{
     CheckConstraint, ColumnDef as AstColumn, ColumnOption, ConstraintCharacteristics,
-    DataType as AstDataType, Expr, ForeignKeyConstraint, GeneratedAs, GeneratedExpressionMode, Ident,
-    IndexColumn, SequenceOptions, TableConstraint,
+    DataType as AstDataType, Expr, ForeignKeyConstraint, GeneratedAs, GeneratedExpressionMode,
+    Ident, IndexColumn, SequenceOptions, TableConstraint,
 };
 use sqlparser::tokenizer::Token;
 use trixdb_core::{ConstraintState, DataType, DbError, Rule};
@@ -158,10 +158,7 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
     let data_type = typed
         .then(|| rules.data_type(&column.data_type))
         .transpose()?;
-    let numeric = matches!(
-        data_type,
-        Some(DataType::Decimal { .. } | DataType::Int64)
-    );
+    let numeric = matches!(data_type, Some(DataType::Decimal { .. } | DataType::Int64));
     let mut spec = ColumnSpec {
         data_type,
         declared_type: rules.declared_type(&column.data_type),

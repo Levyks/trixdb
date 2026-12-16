@@ -40,9 +40,7 @@ fn fixture(rows: i64, budget_bytes: u64) -> Session {
 #[test]
 fn zero_budget_admits_streaming_count() {
     let mut session = fixture(5_000, 0);
-    let mut cursor = session
-        .query("SELECT COUNT(*) FROM ri", &[])
-        .unwrap();
+    let mut cursor = session.query("SELECT COUNT(*) FROM ri", &[]).unwrap();
     let mut rows = 0;
     while cursor.next_row().unwrap().is_some() {
         rows += 1;
@@ -55,9 +53,7 @@ fn zero_budget_admits_streaming_count() {
 #[test]
 fn zero_budget_stops_sort_with_structured_error() {
     let mut session = fixture(1_000, 0);
-    let mut cursor = session
-        .query("SELECT v FROM ri ORDER BY v", &[])
-        .unwrap();
+    let mut cursor = session.query("SELECT v FROM ri ORDER BY v", &[]).unwrap();
     let mut error = None;
     loop {
         match cursor.next_row() {
@@ -148,9 +144,7 @@ fn stuck_midfetch_releases_session_state() {
         // Drop mid-stream: 4,998 rows never fetched.
     }
     // The session answers new work immediately and correctly.
-    let mut cursor = session
-        .query("SELECT COUNT(*) FROM ri", &[])
-        .unwrap();
+    let mut cursor = session.query("SELECT COUNT(*) FROM ri", &[]).unwrap();
     let row = cursor.next_row().unwrap().expect("count row");
     assert_eq!(row.values[0], Value::Int64(5_000));
     drop(cursor);
@@ -194,11 +188,7 @@ fn writer_leases_are_counted_until_released() {
         .execute("INSERT INTO lt (id) VALUES (1)", &[])
         .unwrap();
     let open = storage.live_writer_leases();
-    assert_eq!(
-        open,
-        settled + 1,
-        "exactly one lease per open transaction"
-    );
+    assert_eq!(open, settled + 1, "exactly one lease per open transaction");
 
     // Commit releases it.
     session.commit().unwrap();

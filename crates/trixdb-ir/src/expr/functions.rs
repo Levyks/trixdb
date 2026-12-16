@@ -1,22 +1,22 @@
 //! Built-in scalar function registry and dialect-free evaluation.
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Timelike};
-use trixdb_core::{Decimal, RoundingStrategy, DataType, DbError, Row, Value};
+use trixdb_core::{DataType, DbError, Decimal, RoundingStrategy, Row, Value};
 
-use trixdb_core::datetime::parse_timestamp_with_format;
 use crate::value::{NumericOp, numeric_binary, value_to_display_string};
+use trixdb_core::datetime::parse_timestamp_with_format;
 
 use super::JsonFunc;
 use super::coerce::{
-    common_extremum_type, compare_sql_values, parse_oracle_number, trunc_digit_count,
-    value_to_f64, value_to_i64, value_to_timestamp_micros, widened_numeric_type,
+    common_extremum_type, compare_sql_values, parse_oracle_number, trunc_digit_count, value_to_f64,
+    value_to_i64, value_to_timestamp_micros, widened_numeric_type,
 };
 use super::oracle::{self, trunc_datetime};
-use super::{MySqlFunc, OracleFunc};
 use super::{
-    ConcatMode, ExprList, ExprRef, ExtractField, ExtremumNullMode, ModZeroMode, ReplaceMode, ScalarFunc,
-    SqrtNegativeMode, TrimSide,
+    ConcatMode, ExprList, ExprRef, ExtractField, ExtremumNullMode, ModZeroMode, ReplaceMode,
+    ScalarFunc, SqrtNegativeMode, TrimSide,
 };
+use super::{MySqlFunc, OracleFunc};
 
 const MICROS_PER_DAY: i128 = 86_400_000_000;
 
@@ -25,9 +25,7 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         // Untyped NULL arguments do not determine the result type; the
         // first non-null argument (and numeric widening across arguments)
         // does, matching MySQL's COALESCE/IFNULL rules.
-        ScalarFunc::Nvl | ScalarFunc::Coalesce | ScalarFunc::NullIf => {
-            common_extremum_type(args)
-        }
+        ScalarFunc::Nvl | ScalarFunc::Coalesce | ScalarFunc::NullIf => common_extremum_type(args),
         ScalarFunc::Upper
         | ScalarFunc::Lower
         | ScalarFunc::Concat(_)
@@ -83,7 +81,9 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         ScalarFunc::Json(func) => match func {
             JsonFunc::Exists => DataType::Bool,
             JsonFunc::Valid => DataType::Int64,
-            _ => DataType::Varchar { max_len: Some(4000) },
+            _ => DataType::Varchar {
+                max_len: Some(4000),
+            },
         },
         ScalarFunc::MySql(func) => match func {
             MySqlFunc::DateAdd { .. } | MySqlFunc::StrToDate | MySqlFunc::FromUnixtime => {
@@ -116,9 +116,13 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
             }
         }
         ScalarFunc::Round | ScalarFunc::Floor | ScalarFunc::Ceil | ScalarFunc::Abs => {
-            let input = args
-                .first()
-                .map_or(DataType::Decimal { precision: None, scale: None }, ExprRef::data_type);
+            let input = args.first().map_or(
+                DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+                ExprRef::data_type,
+            );
             if input.is_temporal() {
                 DataType::Date
             } else if matches!(
@@ -149,9 +153,9 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
             scale: None,
         },
         ScalarFunc::Extract(_) => DataType::Int64,
-        ScalarFunc::DateAddDays | ScalarFunc::DateSubDays => args
-            .first()
-            .map_or(DataType::Date, ExprRef::data_type),
+        ScalarFunc::DateAddDays | ScalarFunc::DateSubDays => {
+            args.first().map_or(DataType::Date, ExprRef::data_type)
+        }
     }
 }
 
@@ -339,8 +343,7 @@ pub(super) fn eval_scalar(
         ScalarFunc::Left => eval_left_right(true, args, row, ctx),
         ScalarFunc::Right => eval_left_right(false, args, row, ctx),
         ScalarFunc::Initcap => {
-            let Some(text) = eval_varchar_or_null(args.at(0), row, ctx, "INITCAP")?
-            else {
+            let Some(text) = eval_varchar_or_null(args.at(0), row, ctx, "INITCAP")? else {
                 return Ok(Value::Null);
             };
             Ok(Value::Varchar(initcap(&text)))
@@ -354,7 +357,9 @@ pub(super) fn eval_scalar(
             let ch = u32::try_from(code)
                 .ok()
                 .and_then(char::from_u32)
-                .ok_or_else(|| DbError::TypeMismatch(format!("CHR codepoint {code} out of range")))?;
+                .ok_or_else(|| {
+                    DbError::TypeMismatch(format!("CHR codepoint {code} out of range"))
+                })?;
             Ok(Value::Varchar(ch.to_string()))
         }
         ScalarFunc::Char => {
@@ -383,8 +388,7 @@ pub(super) fn eval_scalar(
             Ok(Value::Int64(code))
         }
         ScalarFunc::Reverse => {
-            let Some(text) = eval_varchar_or_null(args.at(0), row, ctx, "REVERSE")?
-            else {
+            let Some(text) = eval_varchar_or_null(args.at(0), row, ctx, "REVERSE")? else {
                 return Ok(Value::Null);
             };
             Ok(Value::Varchar(text.chars().rev().collect()))
@@ -396,19 +400,18 @@ pub(super) fn eval_scalar(
         ScalarFunc::Json(func) => super::json::eval(func, args, row, ctx),
         ScalarFunc::EnumOrdinal => {
             let value = args.at(0).eval_ctx(row, ctx)?;
-            let (DataType::Enum { members }, Value::Varchar(text)) = (args.at(0).data_type(), &value)
+            let (DataType::Enum { members }, Value::Varchar(text)) =
+                (args.at(0).data_type(), &value)
             else {
                 return Ok(Value::Null);
             };
             let at = members.iter().position(|member| member == text);
             Ok(at.map_or(Value::Null, |at| Value::Int64(at as i64 + 1)))
         }
-        ScalarFunc::LocalTimestamp(minutes) => {
-            Ok(match args.at(0).eval_ctx(row, ctx)? {
-                Value::Timestamp(utc) => Value::Timestamp(utc + i64::from(minutes) * 60_000_000),
-                other => other,
-            })
-        }
+        ScalarFunc::LocalTimestamp(minutes) => Ok(match args.at(0).eval_ctx(row, ctx)? {
+            Value::Timestamp(utc) => Value::Timestamp(utc + i64::from(minutes) * 60_000_000),
+            other => other,
+        }),
         ScalarFunc::Floor => eval_floor_ceil(false, args.at(0), row, ctx),
         ScalarFunc::Ceil => eval_floor_ceil(true, args.at(0), row, ctx),
         ScalarFunc::Abs => eval_abs(args.at(0), row, ctx),
@@ -450,9 +453,7 @@ pub(super) fn eval_scalar(
         ScalarFunc::Least(mode) => eval_extremum(false, mode, args, row, ctx),
         ScalarFunc::ToNumber => eval_to_number(args, row, ctx),
         ScalarFunc::AddMonths => eval_add_months(args, row, ctx),
-        ScalarFunc::LastDay { strip_time } => {
-            eval_last_day(strip_time, args.at(0), row, ctx)
-        }
+        ScalarFunc::LastDay { strip_time } => eval_last_day(strip_time, args.at(0), row, ctx),
         ScalarFunc::Extract(field) => eval_extract(field, args.at(0), row, ctx),
         ScalarFunc::DateAddDays => eval_date_add_days(false, args, row, ctx),
         ScalarFunc::DateSubDays => eval_date_add_days(true, args, row, ctx),
@@ -467,7 +468,9 @@ pub(super) fn eval_scalar(
             let b = value_to_timestamp_micros(&right, "TIMESTAMP subtraction")?;
             a.checked_sub(b)
                 .map(Value::IntervalDs)
-                .ok_or_else(|| DbError::NumericOverflow { operation: "TIMESTAMP subtraction".into() })
+                .ok_or_else(|| DbError::NumericOverflow {
+                    operation: "TIMESTAMP subtraction".into(),
+                })
         }
     }
 }
@@ -506,11 +509,7 @@ fn substr_oracle(text: &str, position: i64, length: Option<i64>) -> String {
     chars[start as usize..end as usize].iter().collect()
 }
 
-fn eval_trunc(
-    args: ExprList<'_>,
-    row: &Row,
-    ctx: &crate::EvalCtx<'_>,
-) -> Result<Value, DbError> {
+fn eval_trunc(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
     let value = args.at(0).eval_ctx(row, ctx)?;
     if value.is_null() {
         return Ok(Value::Null);
@@ -533,7 +532,10 @@ fn eval_trunc(
         Value::TimestampTz {
             utc_micros,
             offset_minutes,
-        } => Value::Timestamp(trixdb_core::datetime::local_micros(utc_micros, offset_minutes)),
+        } => Value::Timestamp(trixdb_core::datetime::local_micros(
+            utc_micros,
+            offset_minutes,
+        )),
         other => other,
     };
     match value {
@@ -562,7 +564,9 @@ fn eval_trunc(
             number
                 .round_to_scale(digits as i32, RoundingStrategy::ToZero)
                 .map(Value::Decimal)
-                .ok_or_else(|| DbError::NumericOverflow { operation: "TRUNC".into() })
+                .ok_or_else(|| DbError::NumericOverflow {
+                    operation: "TRUNC".into(),
+                })
         }
         Value::Int64(v) => {
             let digits = trunc_digit_count(&second)?;
@@ -605,11 +609,7 @@ fn eval_trunc(
     }
 }
 
-fn eval_to_char(
-    args: ExprList<'_>,
-    row: &Row,
-    ctx: &crate::EvalCtx<'_>,
-) -> Result<Value, DbError> {
+fn eval_to_char(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
     let value = args.at(0).eval_ctx(row, ctx)?;
     if value.is_null() {
         return Ok(Value::Null);
@@ -846,11 +846,7 @@ fn initcap(text: &str) -> String {
     out
 }
 
-fn eval_instr(
-    args: ExprList<'_>,
-    row: &Row,
-    ctx: &crate::EvalCtx<'_>,
-) -> Result<Value, DbError> {
+fn eval_instr(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
     let Some(haystack) = eval_varchar_or_null(args.at(0), row, ctx, "INSTR")? else {
         return Ok(Value::Null);
     };
@@ -928,11 +924,7 @@ fn eval_instr(
     Ok(Value::Int64(0))
 }
 
-fn eval_round(
-    args: ExprList<'_>,
-    row: &Row,
-    ctx: &crate::EvalCtx<'_>,
-) -> Result<Value, DbError> {
+fn eval_round(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
     if let Value::Timestamp(micros) = args.at(0).eval_ctx(row, ctx)? {
         let unit = match args.get(1) {
             None => None,
@@ -968,7 +960,9 @@ fn eval_round(
         Value::Decimal(number) => number
             .round_to_scale(digits as i32, RoundingStrategy::MidpointAwayFromZero)
             .map(Value::Decimal)
-            .ok_or_else(|| DbError::NumericOverflow { operation: "ROUND".into() }),
+            .ok_or_else(|| DbError::NumericOverflow {
+                operation: "ROUND".into(),
+            }),
         Value::Int64(v) => {
             if digits >= 0 {
                 return Ok(Value::Int64(v));
@@ -1041,17 +1035,16 @@ fn eval_floor_ceil(
     }
 }
 
-fn eval_abs(
-    arg: ExprRef<'_>,
-    row: &Row,
-    ctx: &crate::EvalCtx<'_>,
-) -> Result<Value, DbError> {
+fn eval_abs(arg: ExprRef<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
     match arg.eval_ctx(row, ctx)? {
         Value::Null => Ok(Value::Null),
-        Value::Int64(v) => v
-            .checked_abs()
-            .map(Value::Int64)
-            .ok_or_else(|| DbError::NumericOverflow { operation: "integer ABS".into() }),
+        Value::Int64(v) => {
+            v.checked_abs()
+                .map(Value::Int64)
+                .ok_or_else(|| DbError::NumericOverflow {
+                    operation: "integer ABS".into(),
+                })
+        }
         Value::Decimal(d) => Ok(Value::Decimal(d.abs())),
         Value::Float64(f) => Ok(Value::Float64(f.abs())),
         other => Err(DbError::TypeMismatch(format!(
@@ -1105,11 +1098,7 @@ fn eval_mod(
     numeric_binary(&left, &right, NumericOp::Mod)
 }
 
-fn eval_sign(
-    arg: ExprRef<'_>,
-    row: &Row,
-    ctx: &crate::EvalCtx<'_>,
-) -> Result<Value, DbError> {
+fn eval_sign(arg: ExprRef<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
     match arg.eval_ctx(row, ctx)? {
         Value::Null => Ok(Value::Null),
         Value::Int64(v) => Ok(Value::Int64(v.signum())),
@@ -1277,7 +1266,11 @@ fn eval_last_day(
     let last_day = days_in_month(dt.year(), dt.month());
     let new_date = NaiveDate::from_ymd_opt(dt.year(), dt.month(), last_day)
         .ok_or_else(|| DbError::TypeMismatch("LAST_DAY produced invalid date".into()))?;
-    let time = if strip_time { NaiveTime::MIN } else { dt.time() };
+    let time = if strip_time {
+        NaiveTime::MIN
+    } else {
+        dt.time()
+    };
     Ok(Value::Timestamp(
         new_date.and_time(time).and_utc().timestamp_micros(),
     ))
@@ -1347,7 +1340,11 @@ fn eval_date_add_days(
         return Ok(Value::Null);
     }
     if matches!(n, Value::IntervalYm(_) | Value::IntervalDs(_)) {
-        let op = if subtract { NumericOp::Sub } else { NumericOp::Add };
+        let op = if subtract {
+            NumericOp::Sub
+        } else {
+            NumericOp::Add
+        };
         return numeric_binary(&d, &n, op);
     }
     // Day arithmetic on a zone-aware value works on its local reading.
@@ -1361,13 +1358,16 @@ fn eval_date_add_days(
     let delta_micros: i128 = match n {
         Value::Int64(days) => i128::from(days)
             .checked_mul(MICROS_PER_DAY)
-            .ok_or_else(|| DbError::NumericOverflow { operation: "DATE arithmetic".into() })?,
-        Value::Decimal(days) => {
-            days.checked_mul(Decimal::from(MICROS_PER_DAY as i64))
-                .map(|v| v.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero))
-                .and_then(|v| v.to_i128())
-                .ok_or_else(|| DbError::NumericOverflow { operation: "DATE arithmetic".into() })?
-        }
+            .ok_or_else(|| DbError::NumericOverflow {
+                operation: "DATE arithmetic".into(),
+            })?,
+        Value::Decimal(days) => days
+            .checked_mul(Decimal::from(MICROS_PER_DAY as i64))
+            .map(|v| v.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero))
+            .and_then(|v| v.to_i128())
+            .ok_or_else(|| DbError::NumericOverflow {
+                operation: "DATE arithmetic".into(),
+            })?,
         Value::Float64(days) => {
             if !days.is_finite() {
                 return Err(DbError::TypeMismatch(
@@ -1375,11 +1375,10 @@ fn eval_date_add_days(
                 ));
             }
             let scaled = (days * (MICROS_PER_DAY as f64)).round();
-            if !scaled.is_finite()
-                || scaled < (i64::MIN as f64)
-                || scaled > (i64::MAX as f64)
-            {
-                return Err(DbError::NumericOverflow { operation: "DATE arithmetic".into() });
+            if !scaled.is_finite() || scaled < (i64::MIN as f64) || scaled > (i64::MAX as f64) {
+                return Err(DbError::NumericOverflow {
+                    operation: "DATE arithmetic".into(),
+                });
             }
             scaled as i128
         }
@@ -1395,7 +1394,9 @@ fn eval_date_add_days(
         i128::from(micros).checked_add(delta_micros)
     }
     .and_then(|v| i64::try_from(v).ok())
-    .ok_or_else(|| DbError::NumericOverflow { operation: "DATE arithmetic".into() })?;
+    .ok_or_else(|| DbError::NumericOverflow {
+        operation: "DATE arithmetic".into(),
+    })?;
     Ok(Value::Timestamp(result_micros))
 }
 
@@ -1414,6 +1415,8 @@ fn eval_date_diff_days(
     let diff_micros = i128::from(a) - i128::from(b);
     let days = Decimal::from_i128_with_scale(diff_micros, 0)
         .checked_div(Decimal::from(MICROS_PER_DAY as i64))
-        .ok_or_else(|| DbError::NumericOverflow { operation: "DATE subtraction".into() })?;
+        .ok_or_else(|| DbError::NumericOverflow {
+            operation: "DATE subtraction".into(),
+        })?;
     Ok(Value::Decimal(days))
 }

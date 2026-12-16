@@ -56,7 +56,10 @@ impl InboundMeter {
     fn over(&self, what: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("mysql {what} exceeds the {} byte inbound budget", self.budget),
+            format!(
+                "mysql {what} exceeds the {} byte inbound budget",
+                self.budget
+            ),
         )
     }
 
@@ -64,7 +67,8 @@ impl InboundMeter {
         while !bytes.is_empty() {
             if self.remaining == 0 {
                 let take = (HEADER - self.header_len).min(bytes.len());
-                self.header[self.header_len..self.header_len + take].copy_from_slice(&bytes[..take]);
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&bytes[..take]);
                 self.header_len += take;
                 bytes = &bytes[take..];
                 if self.header_len < HEADER {
@@ -163,14 +167,22 @@ mod tests {
         for byte in command(COM_STMT_SEND_LONG_DATA, 1, 42) {
             meter.observe(&[byte]).unwrap();
         }
-        meter.observe(&command(COM_STMT_SEND_LONG_DATA, 1, 42)).unwrap();
+        meter
+            .observe(&command(COM_STMT_SEND_LONG_DATA, 1, 42))
+            .unwrap();
         // Executing another statement releases nothing of statement 1.
         meter.observe(&command(COM_STMT_EXECUTE, 2, 0)).unwrap();
-        assert!(meter.observe(&command(COM_STMT_SEND_LONG_DATA, 1, 42)).is_err());
+        assert!(
+            meter
+                .observe(&command(COM_STMT_SEND_LONG_DATA, 1, 42))
+                .is_err()
+        );
 
         let mut meter = InboundMeter::new(100);
         for _ in 0..10 {
-            meter.observe(&command(COM_STMT_SEND_LONG_DATA, 1, 92)).unwrap();
+            meter
+                .observe(&command(COM_STMT_SEND_LONG_DATA, 1, 92))
+                .unwrap();
             meter.observe(&command(COM_STMT_EXECUTE, 1, 0)).unwrap();
         }
     }

@@ -13,8 +13,8 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -144,9 +144,7 @@ impl MysqlOptions {
     /// Opt into loopback-only development authentication with the shared
     /// `password`. An empty password is an error, never a silent fallback to
     /// catalog-only.
-    pub fn development_loopback(
-        password: impl Into<String>,
-    ) -> Result<Self, trixdb_core::DbError> {
+    pub fn development_loopback(password: impl Into<String>) -> Result<Self, trixdb_core::DbError> {
         Ok(Self {
             auth: trixdb_engine::ListenerAuth::development_loopback(password)?,
             ..Self::default()
@@ -202,7 +200,10 @@ impl MysqlHandle {
         let deadline = tokio::time::Instant::now() + grace;
         self.stop.notify_waiters();
         self.stop.notify_one();
-        let mut task = self.task.take().expect("mysql listener task present until shutdown");
+        let mut task = self
+            .task
+            .take()
+            .expect("mysql listener task present until shutdown");
         let timed_out = tokio::select! {
             biased;
             _ = &mut task => false,
@@ -255,7 +256,10 @@ struct DirectionTimeout {
 
 impl DirectionTimeout {
     fn new(duration: Option<Duration>) -> Self {
-        Self { duration, sleep: None }
+        Self {
+            duration,
+            sleep: None,
+        }
     }
     fn reset(&mut self) {
         self.sleep = None;
@@ -450,7 +454,9 @@ pub async fn serve_with_listener(
     let force = Arc::new(Notify::new());
     let accounting = Arc::new(WorkerAccounting::default());
     let limit = options.max_sessions.map(|n| Arc::new(Semaphore::new(n)));
-    let worker_limit = options.max_workers.map(|n| Arc::new(Semaphore::new(n.max(1))));
+    let worker_limit = options
+        .max_workers
+        .map(|n| Arc::new(Semaphore::new(n.max(1))));
     let read_timeout = options.read_timeout;
     let write_timeout = options.write_timeout;
     let handshake_timeout = options.handshake_timeout;

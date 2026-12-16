@@ -97,8 +97,15 @@ pub(crate) fn native_password_matches(stored: &[u8; 20], salt: &[u8], scramble: 
     if scramble.len() != 20 {
         return false;
     }
-    let mask = Sha1::new().chain_update(salt).chain_update(stored).finalize();
-    let stage1: Vec<u8> = scramble.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
+    let mask = Sha1::new()
+        .chain_update(salt)
+        .chain_update(stored)
+        .finalize();
+    let stage1: Vec<u8> = scramble
+        .iter()
+        .zip(mask.iter())
+        .map(|(a, b)| a ^ b)
+        .collect();
     let check: [u8; 20] = Sha1::digest(&stage1).into();
     // Compare every byte so the time taken says nothing about a prefix.
     check.iter().zip(stored).fold(0, |d, (a, b)| d | (a ^ b)) == 0

@@ -13,17 +13,17 @@ mod txn;
 
 #[cfg(all(feature = "redb", feature = "fault-injection"))]
 pub use kv::FaultMode;
-#[cfg(feature = "redb")]
-pub use kv::{FaultPoint, PartitionHandle, RedbKv};
 pub use kv::{
     FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv,
     PartitionWrites, RedbDurability, Visit, Visitor, WriteOp, is_storage_private_key,
 };
-pub use txn::{SIGNAL_CHECK, SIGNAL_PUBLISH};
+#[cfg(feature = "redb")]
+pub use kv::{FaultPoint, PartitionHandle, RedbKv};
 pub use txn::{
     CommitCompletion, CommitMetrics, CommitRequest, CommitWaiter, ConflictKey, FrozenReadView,
-    LeaseRegistry, LockMode, LockWait, PartitionWriteOverlay, Publication, Savepoint, SavepointKind,
-    SavepointUndo, SequenceNumber, StatementFrameToken, Storage, Transaction, TxnContext,
-    TxnLockHandle, commit_metrics, live_commit_coordinators, reset_commit_metrics,
+    LeaseRegistry, LockMode, LockWait, PartitionWriteOverlay, Publication, Savepoint,
+    SavepointKind, SavepointUndo, SequenceNumber, StatementFrameToken, Storage, Transaction,
+    TxnContext, TxnLockHandle, commit_metrics, live_commit_coordinators, reset_commit_metrics,
     run_commit_coordinator,
 };
+pub use txn::{SIGNAL_CHECK, SIGNAL_PUBLISH};

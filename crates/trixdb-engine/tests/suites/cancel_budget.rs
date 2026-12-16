@@ -5,7 +5,7 @@
 //! with `DbError::ResourceExceeded` instead of exhausting memory.
 
 use trixdb_core::{DbError, Value};
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn fixture(rows: i64) -> (trixdb_engine::Session, trixdb_engine::Engine) {
     let engine = Engine::in_memory().unwrap();
@@ -34,9 +34,7 @@ fn cancellation_handle_stops_scan() {
     // query must fail rather than return rows.
     // To prove the token is per-generation, first verify a normal query
     // passes, then cancel mid-flight using a second task.
-    let result = session
-        .execute("SELECT COUNT(*) FROM items", &[])
-        .unwrap();
+    let result = session.execute("SELECT COUNT(*) FROM items", &[]).unwrap();
     let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
@@ -53,9 +51,7 @@ fn cancellation_handle_stops_scan() {
     signaller.join().unwrap();
     // The cancel fired between statements â€” a no-op by design. The next
     // query must succeed.
-    let result = session
-        .execute("SELECT COUNT(*) FROM items", &[])
-        .unwrap();
+    let result = session.execute("SELECT COUNT(*) FROM items", &[]).unwrap();
     let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
@@ -191,8 +187,14 @@ fn default_budget_allows_ordinary_work() {
 
 #[test]
 fn cancelled_error_maps_to_ora_01013() {
-    assert_eq!(trixdb_engine::dialect::oracle::code(&DbError::Cancelled), 1013);
-    assert_eq!(trixdb_engine::dialect::mysql::code(&DbError::Cancelled), 1317);
+    assert_eq!(
+        trixdb_engine::dialect::oracle::code(&DbError::Cancelled),
+        1013
+    );
+    assert_eq!(
+        trixdb_engine::dialect::mysql::code(&DbError::Cancelled),
+        1317
+    );
     assert_eq!(
         trixdb_engine::dialect::oracle::code(&DbError::ResourceExceeded("x".into())),
         4030
@@ -210,7 +212,10 @@ fn concurrent_cancel_interrupts_running_scan() {
     // A cross join forces far more than 256 examined rows; the cursor
     // inherits the statement's cancellation generation (E4).
     let execution = session
-        .execute("SELECT COUNT(*) FROM items a, items b WHERE a.id = b.id", &[])
+        .execute(
+            "SELECT COUNT(*) FROM items a, items b WHERE a.id = b.id",
+            &[],
+        )
         .expect("the statement starts; cancellation lands while it runs");
     let Outcome::Rows(rows) = execution.outcome else {
         panic!("expected rows")
@@ -228,9 +233,7 @@ fn cancel_between_statements_is_noop() {
     let handle = session.cancellation();
     // No statement in flight: cancel must not poison the next generation.
     handle.cancel();
-    let result = session
-        .execute("SELECT COUNT(*) FROM items", &[])
-        .unwrap();
+    let result = session.execute("SELECT COUNT(*) FROM items", &[]).unwrap();
     let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
@@ -276,7 +279,9 @@ fn concurrent_cancel_interrupts_insert_batch() {
         session
             .execute("CREATE TABLE bi (id NUMBER PRIMARY KEY, v NUMBER)", &[])
             .unwrap();
-        session.execute("CREATE UNIQUE INDEX bi_v ON bi (v)", &[]).unwrap();
+        session
+            .execute("CREATE UNIQUE INDEX bi_v ON bi (v)", &[])
+            .unwrap();
         session.commit().unwrap();
         let stmt = session
             .prepare("INSERT INTO bi (id, v) VALUES (?, ?)")
@@ -292,7 +297,10 @@ fn concurrent_cancel_interrupts_insert_batch() {
         session.set_batch_observer(Arc::new(move || {
             let _ = written_tx.send(());
             // Parked until released (or the sender is dropped on failure).
-            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
         }));
         // Fires on every exit path, including a failed assertion below.
         struct Release(Option<mpsc::Sender<()>>);
@@ -335,20 +343,42 @@ fn concurrent_cancel_interrupts_insert_batch() {
                 ref other => panic!("count expected, got {other:?}"),
             }
         };
-        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi"), 0, "round {round}");
-        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi WHERE v = 1"), 0, "round {round}: index entry survived");
+        assert_eq!(
+            count(&mut session, "SELECT COUNT(*) FROM bi"),
+            0,
+            "round {round}"
+        );
+        assert_eq!(
+            count(&mut session, "SELECT COUNT(*) FROM bi WHERE v = 1"),
+            0,
+            "round {round}: index entry survived"
+        );
         let mut other = engine.session(trixdb_engine::SessionConfig::oracle());
-        other.execute("INSERT INTO bi VALUES (1, 1)", &[]).expect("row lock and unique entry must be free");
+        other
+            .execute("INSERT INTO bi VALUES (1, 1)", &[])
+            .expect("row lock and unique entry must be free");
         other.commit().unwrap();
-        session.execute("INSERT INTO bi VALUES (2, 2)", &[]).unwrap();
+        session
+            .execute("INSERT INTO bi VALUES (2, 2)", &[])
+            .unwrap();
         session.commit().unwrap();
-        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi"), 2, "round {round}");
+        assert_eq!(
+            count(&mut session, "SELECT COUNT(*) FROM bi"),
+            2,
+            "round {round}"
+        );
 
         // A cancellation after the generation closed is a no-op for the next one.
         handle.cancel();
-        session.execute("INSERT INTO bi VALUES (3, 3)", &[]).unwrap();
+        session
+            .execute("INSERT INTO bi VALUES (3, 3)", &[])
+            .unwrap();
         session.commit().unwrap();
-        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi"), 3, "round {round}");
+        assert_eq!(
+            count(&mut session, "SELECT COUNT(*) FROM bi"),
+            3,
+            "round {round}"
+        );
     }
 }
 

@@ -59,9 +59,17 @@ fn mysql_date_discards_time_datetime_keeps_fractions() {
     let d = micros_of(&rows[0][0]);
     let t = micros_of(&rows[0][1]);
     // DATE discards time-of-day: midnight-aligned exactly.
-    assert_eq!(d % 86_400_000_000, 0, "DATE must be midnight-aligned, got {d}");
+    assert_eq!(
+        d % 86_400_000_000,
+        0,
+        "DATE must be midnight-aligned, got {d}"
+    );
     // DATETIME(6) preserves the full microsecond fraction.
-    assert_eq!(t % 1_000_000, 123_456, "DATETIME(6) must preserve fractions, got {t}");
+    assert_eq!(
+        t % 1_000_000,
+        123_456,
+        "DATETIME(6) must preserve fractions, got {t}"
+    );
     // Sanity: same calendar day, time component present in t.
     assert_eq!(t / 1_000_000 % 86_400, 18 * 3600 + 30 * 60 + 31);
 }
@@ -100,7 +108,9 @@ fn mysql_show_create_renders_date_type_and_indexes() {
             &[],
         )
         .unwrap();
-    session.execute("CREATE INDEX name_ix ON constraints_test (name)", &[]).unwrap();
+    session
+        .execute("CREATE INDEX name_ix ON constraints_test (name)", &[])
+        .unwrap();
     session.execute("COMMIT", &[]).unwrap();
     let rows = rows_of(&mut session, "SHOW CREATE TABLE constraints_test");
     let Value::Varchar(ddl) = &rows[0][1] else {
@@ -117,8 +127,12 @@ fn mysql_show_create_renders_date_type_and_indexes() {
 fn mysql_view_columns_appear_in_information_schema() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
-    session.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER)", &[]).unwrap();
-    session.execute("CREATE VIEW v_probe AS SELECT id, k FROM a", &[]).unwrap();
+    session
+        .execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER)", &[])
+        .unwrap();
+    session
+        .execute("CREATE VIEW v_probe AS SELECT id, k FROM a", &[])
+        .unwrap();
     session.execute("COMMIT", &[]).unwrap();
     let rows = rows_of(
         &mut session,
@@ -133,14 +147,20 @@ fn mysql_view_columns_appear_in_information_schema() {
         .collect();
     // View columns keep their written spelling (reference MariaDB 11.8.10 and
     // MySQL 8.4.13 report `id`, `k`); the audit defect was their total absence.
-    assert_eq!(names, vec!["id".to_string(), "k".to_string()], "view columns must appear");
+    assert_eq!(
+        names,
+        vec!["id".to_string(), "k".to_string()],
+        "view columns must appear"
+    );
 }
 
 #[test]
 fn mysql_connect_by_is_dialect_error_not_internal() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
-    session.execute("CREATE TABLE a (id INTEGER PRIMARY KEY)", &[]).unwrap();
+    session
+        .execute("CREATE TABLE a (id INTEGER PRIMARY KEY)", &[])
+        .unwrap();
     let result = session.execute("SELECT LEVEL FROM a CONNECT BY LEVEL <= 1", &[]);
     let err = match result {
         Err(e) => e,
@@ -172,7 +192,10 @@ fn oracle_date_still_keeps_seconds() {
     let mut session = engine.session(SessionConfig::oracle());
     session.execute("CREATE TABLE od (d DATE)", &[]).unwrap();
     session
-        .execute("INSERT INTO od VALUES (TIMESTAMP '2022-04-05 18:30:31.999')", &[])
+        .execute(
+            "INSERT INTO od VALUES (TIMESTAMP '2022-04-05 18:30:31.999')",
+            &[],
+        )
         .unwrap();
     let rows = rows_of(&mut session, "SELECT d FROM od");
     let v = micros_of(&rows[0][0]);
@@ -241,9 +264,7 @@ fn mysql_create_table_like_copies_schema_and_identity() {
     session
         .execute("INSERT INTO ai (name) VALUES ('a')", &[])
         .unwrap();
-    session
-        .execute("CREATE TABLE ai2 LIKE ai", &[])
-        .unwrap();
+    session.execute("CREATE TABLE ai2 LIKE ai", &[]).unwrap();
     session
         .execute("INSERT INTO ai2 (name) VALUES ('b')", &[])
         .unwrap();
@@ -257,13 +278,15 @@ fn mysql_create_table_like_copies_schema_and_identity() {
 fn mysql_rename_table_swaps_names_atomically() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
-    session.execute("CREATE TABLE a (id INT PRIMARY KEY)", &[]).unwrap();
-    session.execute("CREATE TABLE b (id INT PRIMARY KEY)", &[]).unwrap();
+    session
+        .execute("CREATE TABLE a (id INT PRIMARY KEY)", &[])
+        .unwrap();
+    session
+        .execute("CREATE TABLE b (id INT PRIMARY KEY)", &[])
+        .unwrap();
     session.execute("INSERT INTO a VALUES (1)", &[]).unwrap();
     session.execute("INSERT INTO b VALUES (2)", &[]).unwrap();
-    session
-        .execute("RENAME TABLE a TO b, b TO a", &[])
-        .unwrap();
+    session.execute("RENAME TABLE a TO b, b TO a", &[]).unwrap();
     assert_eq!(
         rows_of(&mut session, "SELECT id FROM a"),
         vec![vec![Value::Int64(2)]]
@@ -286,5 +309,8 @@ fn mysql_coalesce_untyped_null_keeps_numeric_type() {
     let Outcome::Rows(cursor) = execution.outcome else {
         panic!("rows expected");
     };
-    assert!(matches!(cursor.schema()[0].data_type, trixdb_core::DataType::Int64));
+    assert!(matches!(
+        cursor.schema()[0].data_type,
+        trixdb_core::DataType::Int64
+    ));
 }

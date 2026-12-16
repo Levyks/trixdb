@@ -116,7 +116,12 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 4] = [Action::Select, Action::Insert, Action::Update, Action::Delete];
+    pub const ALL: [Action; 4] = [
+        Action::Select,
+        Action::Insert,
+        Action::Update,
+        Action::Delete,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -264,7 +269,10 @@ pub fn decode_grant_key(key: &[u8]) -> Result<GrantKey, DbError> {
             action: *Action::ALL.get(usize::from(rest[5])).ok_or_else(corrupt)?,
         },
         4 => {
-            let split = rest.iter().position(|byte| *byte == 0).ok_or_else(corrupt)?;
+            let split = rest
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or_else(corrupt)?;
             Privilege::Execute {
                 owner: String::from_utf8(rest[..split].to_vec()).map_err(|_| corrupt())?,
                 name: String::from_utf8(rest[split + 1..].to_vec()).map_err(|_| corrupt())?,

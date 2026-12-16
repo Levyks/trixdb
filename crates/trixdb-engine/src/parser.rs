@@ -5,8 +5,8 @@ use std::sync::Arc;
 use sqlparser::ast::Statement;
 use trixdb_core::DbError;
 
-use trixdb_core::Dialect;
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
+use trixdb_core::Dialect;
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_dialect_oracle::partition::PartitionClause;
 pub use trixdb_dialect_oracle::statement::StatementExtension;
@@ -40,7 +40,6 @@ pub struct ParsedStatement {
     pub(crate) write_program: crate::mutation_program::ProgramSlot,
 }
 
-
 /// The parsed query of a stored view.
 pub(crate) fn view_statement(
     catalog: &CatalogState,
@@ -50,9 +49,9 @@ pub(crate) fn view_statement(
         id: view.id,
         version: view.definition_version,
     };
-    catalog
-        .definitions()
-        .get_or_try_init(key, || parse_statement(&view.query_sql, view.creation.dialect))
+    catalog.definitions().get_or_try_init(key, || {
+        parse_statement(&view.query_sql, view.creation.dialect)
+    })
 }
 
 impl ParsedStatement {
@@ -165,7 +164,11 @@ mod tests {
             let error = parse_statement(sql, Dialect::Oracle).unwrap_err();
             assert!(error.to_string().contains("reserved"), "{sql}: {error}");
         }
-        parse_statement("SELECT 'TRIXDB$x' AS trixdb_note FROM dual", Dialect::Oracle).unwrap();
+        parse_statement(
+            "SELECT 'TRIXDB$x' AS trixdb_note FROM dual",
+            Dialect::Oracle,
+        )
+        .unwrap();
     }
 
     /// One lexical case: the statement text and, per bind occurrence in text
@@ -188,9 +191,17 @@ mod tests {
         // Comments hide placeholders and terminators.
         lexical("SELECT :a /* :b ; */ FROM dual -- :c", o, &[(":a", 0)]);
         // Doubled quotes and strings holding quote-like text.
-        lexical("SELECT 'it''s :x', 'say \"?\"', :x FROM dual", o, &[(":x", 0)]);
+        lexical(
+            "SELECT 'it''s :x', 'say \"?\"', :x FROM dual",
+            o,
+            &[(":x", 0)],
+        );
         // q-quotes with every delimiter shape, holding quotes and binds.
-        lexical("SELECT q'[a ' :b ;]', q'{''}', q'!x'!', :c FROM dual", o, &[(":c", 0)]);
+        lexical(
+            "SELECT q'[a ' :b ;]', q'{''}', q'!x'!', :c FROM dual",
+            o,
+            &[(":c", 0)],
+        );
         // Quoted identifiers are names, not text to scan.
         lexical("SELECT \"a :b\", :d FROM t", o, &[(":d", 0)]);
         // Byte spans after multi-byte characters.
@@ -201,7 +212,11 @@ mod tests {
             o,
             &[(":v", 0), (":w", 1), (":V", 0)],
         );
-        lexical("SELECT :2, :1, :2 FROM dual", o, &[(":2", 1), (":1", 0), (":2", 1)]);
+        lexical(
+            "SELECT :2, :1, :2 FROM dual",
+            o,
+            &[(":2", 1), (":1", 0), (":2", 1)],
+        );
     }
 
     #[test]
@@ -267,7 +282,8 @@ mod tests {
                 trixdb_core::ConstraintState::ENABLED_NOT_VALIDATED,
             ),
         ] {
-            let parsed = parse_statement(sql, Dialect::Oracle).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let parsed =
+                parse_statement(sql, Dialect::Oracle).unwrap_or_else(|e| panic!("{sql}: {e}"));
             let hint = parsed
                 .create_hints
                 .constraint_states
@@ -280,7 +296,11 @@ mod tests {
 
     #[test]
     fn unnamed_not_null_disable_parses_as_no_constraint() {
-        parse_statement("CREATE TABLE t (id NUMBER NOT NULL DISABLE)", Dialect::Oracle).unwrap();
+        parse_statement(
+            "CREATE TABLE t (id NUMBER NOT NULL DISABLE)",
+            Dialect::Oracle,
+        )
+        .unwrap();
         // A named one still carries a state this engine cannot store.
         let err = parse_statement(
             "CREATE TABLE t (id NUMBER CONSTRAINT nn NOT NULL DISABLE)",
@@ -302,7 +322,8 @@ mod tests {
     #[test]
     fn non_constraint_enable_still_fails_as_before() {
         // No constraint anchor in the item: no blanking, original parse error.
-        let err = parse_statement("CREATE TABLE t (id NUMBER ENABLE)", Dialect::Oracle).unwrap_err();
+        let err =
+            parse_statement("CREATE TABLE t (id NUMBER ENABLE)", Dialect::Oracle).unwrap_err();
         assert!(matches!(err, DbError::Syntax(_)), "got {err}");
     }
 

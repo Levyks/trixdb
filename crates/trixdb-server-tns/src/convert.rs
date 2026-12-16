@@ -75,9 +75,7 @@ pub(crate) fn column_meta(
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } if caps.lob_locators => tnswire::wire::ColumnMeta::clob(column.name.clone()),
-        DataType::Blob if caps.lob_locators => {
-            tnswire::wire::ColumnMeta::blob(column.name.clone())
-        }
+        DataType::Blob if caps.lob_locators => tnswire::wire::ColumnMeta::blob(column.name.clone()),
         DataType::Varchar { max_len } => tnswire::wire::ColumnMeta::varchar(
             column.name.clone(),
             max_len.unwrap_or(4000).clamp(1, 4000),
@@ -136,9 +134,7 @@ pub(crate) fn column_meta(
         DataType::Bool => tnswire::wire::ColumnMeta::number(column.name.clone(), 1, 0),
         DataType::Json => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
         DataType::Uuid => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 36),
-        DataType::Unsigned { .. } => {
-            tnswire::wire::ColumnMeta::number(column.name.clone(), 20, 0)
-        }
+        DataType::Unsigned { .. } => tnswire::wire::ColumnMeta::number(column.name.clone(), 20, 0),
         DataType::Enum { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
         // Already converted to the session zone; described as a plain
         // timestamp.
@@ -178,10 +174,7 @@ pub(crate) struct ColumnEncoder {
 }
 
 impl ColumnEncoder {
-    pub(crate) fn new(
-        column: &trixdb_core::ColumnMeta,
-        caps: DescribeCaps,
-    ) -> Result<Self> {
+    pub(crate) fn new(column: &trixdb_core::ColumnMeta, caps: DescribeCaps) -> Result<Self> {
         if column.name.len() > 64 * 1024 {
             return Err(Error::DataConversionError(
                 "result column heading exceeds the TNS metadata budget".into(),
@@ -199,10 +192,7 @@ impl ColumnEncoder {
                 max_len: Some(DataType::CLOB_LENGTH),
             } if caps.lob_locators => 112,
             DataType::Blob if caps.lob_locators => 113,
-            DataType::Varchar { .. }
-            | DataType::Json
-            | DataType::Uuid
-            | DataType::Enum { .. } => 1,
+            DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. } => 1,
             DataType::Date | DataType::DateOnly => 12,
             DataType::Timestamp { .. } | DataType::TimestampTz { .. }
                 if caps.native_timestamps && !caps.datetime_as_date =>
@@ -287,10 +277,9 @@ impl ColumnEncoder {
             DataType::Bytes | DataType::Blob => {
                 matches!(value, Value::Bytes(_) | Value::Varchar(_))
             }
-            DataType::Varchar { .. }
-            | DataType::Json
-            | DataType::Uuid
-            | DataType::Enum { .. } => matches!(value, Value::Varchar(_)),
+            DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. } => {
+                matches!(value, Value::Varchar(_))
+            }
             DataType::Date
             | DataType::DateOnly
             | DataType::Timestamp { .. }
@@ -307,10 +296,7 @@ impl ColumnEncoder {
             | DataType::Float64
             | DataType::Bool => matches!(
                 value,
-                Value::Bool(_)
-                    | Value::Int64(_)
-                    | Value::Float64(_)
-                    | Value::Decimal(_)
+                Value::Bool(_) | Value::Int64(_) | Value::Float64(_) | Value::Decimal(_)
             ),
         };
         if !agrees {
@@ -348,10 +334,7 @@ pub(crate) fn encode_value(value: &Value, oracle_type: u8, oci: bool) -> Result<
             181,
         ) => encode::encode_oracle_timestamp_tz(
             timestamp_naive(*utc_micros)?,
-            (
-                (offset_minutes / 60) as i8,
-                (offset_minutes % 60) as i8,
-            ),
+            ((offset_minutes / 60) as i8, (offset_minutes % 60) as i8),
             oci,
         ),
         // A client that cannot receive the zone sees the local reading.
@@ -547,7 +530,10 @@ mod tests {
         assert_eq!(encoder.oracle_type(), 1);
         assert_eq!(encoder.encode(&Value::Null).unwrap(), None);
         assert_eq!(
-            encoder.encode(&Value::Varchar("a\0b".into())).unwrap().unwrap(),
+            encoder
+                .encode(&Value::Varchar("a\0b".into()))
+                .unwrap()
+                .unwrap(),
             b"a\0b"
         );
         assert!(encoder.encode(&Value::Bytes(vec![1, 2])).is_err());
@@ -578,11 +564,8 @@ mod tests {
 
     #[test]
     fn compiled_encoder_agrees_on_timezones_and_exact_numeric() {
-        let tz_meta = trixdb_core::ColumnMeta::new(
-            "tz",
-            DataType::TimestampTz { precision: 6 },
-            true,
-        );
+        let tz_meta =
+            trixdb_core::ColumnMeta::new("tz", DataType::TimestampTz { precision: 6 }, true);
         let native = DescribeCaps {
             native_timestamps: true,
             ..DescribeCaps::LENIENT
@@ -623,4 +606,3 @@ mod tests {
         assert!(decimal_encoder.encode(&numeric).is_err());
     }
 }
-

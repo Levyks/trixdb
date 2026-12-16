@@ -83,7 +83,10 @@ fn analyze_publishes_bounded_sample_metadata_and_histogram() {
     let (engine, mut session) = fixture();
     for id in 0..5_000i64 {
         session
-            .execute("INSERT INTO t VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id % 17)])
+            .execute(
+                "INSERT INTO t VALUES(?, ?)",
+                &[Value::Int64(id), Value::Int64(id % 17)],
+            )
             .unwrap();
     }
     session.commit().unwrap();
@@ -92,7 +95,10 @@ fn analyze_publishes_bounded_sample_metadata_and_histogram() {
         .unwrap();
     let state = engine.catalog().pin();
     let table = state.tables().next().expect("table exists");
-    let stats = state.statistics().get(table.id).expect("statistics published");
+    let stats = state
+        .statistics()
+        .get(table.id)
+        .expect("statistics published");
     assert_eq!(stats.rows, 5_000);
     assert_eq!(stats.definition_version, table.definition_version);
     assert_eq!(stats.generation, state.generation());
@@ -131,7 +137,10 @@ fn explain_reports_statistics_estimates_and_cut_metadata() {
     let (_engine, mut session) = fixture();
     for id in 0..100i64 {
         session
-            .execute("INSERT INTO t VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id % 10)])
+            .execute(
+                "INSERT INTO t VALUES(?, ?)",
+                &[Value::Int64(id), Value::Int64(id % 10)],
+            )
             .unwrap();
     }
     session.commit().unwrap();
@@ -161,7 +170,6 @@ fn explain_reports_statistics_estimates_and_cut_metadata() {
     assert!(json.contains("\"stats_generation\":"), "{json}");
 }
 
-
 #[test]
 fn join_search_chooses_smaller_join_order_with_statistics() {
     let (_engine, mut session) = fixture();
@@ -169,23 +177,47 @@ fn join_search_chooses_smaller_join_order_with_statistics() {
         .execute("CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER)", &[])
         .unwrap();
     session
-        .execute("CREATE TABLE b(id INTEGER PRIMARY KEY, a_k INTEGER, c_k INTEGER)", &[])
+        .execute(
+            "CREATE TABLE b(id INTEGER PRIMARY KEY, a_k INTEGER, c_k INTEGER)",
+            &[],
+        )
         .unwrap();
     session
         .execute("CREATE TABLE c(id INTEGER PRIMARY KEY, k INTEGER)", &[])
         .unwrap();
     for id in 0..400i64 {
-        session.execute("INSERT INTO a VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id % 20)]).unwrap();
+        session
+            .execute(
+                "INSERT INTO a VALUES(?, ?)",
+                &[Value::Int64(id), Value::Int64(id % 20)],
+            )
+            .unwrap();
     }
     for id in 0..200i64 {
-        session.execute("INSERT INTO b VALUES(?, ?, ?)", &[Value::Int64(id), Value::Int64(id % 20), Value::Int64(id % 50)]).unwrap();
+        session
+            .execute(
+                "INSERT INTO b VALUES(?, ?, ?)",
+                &[
+                    Value::Int64(id),
+                    Value::Int64(id % 20),
+                    Value::Int64(id % 50),
+                ],
+            )
+            .unwrap();
     }
     for id in 0..50i64 {
-        session.execute("INSERT INTO c VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id)]).unwrap();
+        session
+            .execute(
+                "INSERT INTO c VALUES(?, ?)",
+                &[Value::Int64(id), Value::Int64(id)],
+            )
+            .unwrap();
     }
     session.commit().unwrap();
     for table in ["a", "b", "c"] {
-        session.execute(&format!("ANALYZE TABLE {table} COMPUTE STATISTICS"), &[]).unwrap();
+        session
+            .execute(&format!("ANALYZE TABLE {table} COMPUTE STATISTICS"), &[])
+            .unwrap();
     }
     let sql = "EXPLAIN SELECT a.id FROM a JOIN b ON b.a_k = a.k JOIN c ON c.k = b.c_k";
     let plan = explain(&mut session, sql);
@@ -240,7 +272,10 @@ fn join_search_keeps_written_order_without_statistics() {
     let a_at = plan.find("table=DEFAULT.A").expect("A scan");
     let b_at = plan.find("table=DEFAULT.B").expect("B scan");
     let c_at = plan.find("table=DEFAULT.C").expect("C scan");
-    assert!(a_at < b_at && b_at < c_at, "no statistics, written order: {plan}");
+    assert!(
+        a_at < b_at && b_at < c_at,
+        "no statistics, written order: {plan}"
+    );
 }
 
 #[test]
@@ -266,10 +301,7 @@ fn join_search_is_deterministic_for_long_chains() {
     session.commit().unwrap();
     let mut sql = String::from("SELECT t0.id FROM t0");
     for index in 1..10 {
-        sql.push_str(&format!(
-            " JOIN t{index} ON t{index}.k = t{}.k",
-            index - 1
-        ));
+        sql.push_str(&format!(" JOIN t{index} ON t{index}.k = t{}.k", index - 1));
     }
     for index in 0..10 {
         session
@@ -284,7 +316,11 @@ fn join_search_is_deterministic_for_long_chains() {
     };
     let plan = explain(&mut session, &format!("EXPLAIN {sql}"));
     let again = explain(&mut session, &format!("EXPLAIN {sql}"));
-    assert_eq!(scans(&plan), scans(&again), "greedy expansion must be deterministic");
+    assert_eq!(
+        scans(&plan),
+        scans(&again),
+        "greedy expansion must be deterministic"
+    );
     assert!(
         plan.find("table=DEFAULT.T5").unwrap() < plan.find("table=DEFAULT.T6").unwrap(),
         "the smallest leaf seeds greedy expansion: {plan}"
@@ -306,15 +342,19 @@ fn join_search_preserves_outer_join_barriers() {
     }
     for id in 0..5i64 {
         session
-            .execute("INSERT INTO a VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id)])
+            .execute(
+                "INSERT INTO a VALUES(?, ?)",
+                &[Value::Int64(id), Value::Int64(id)],
+            )
             .unwrap();
         session
-            .execute("INSERT INTO b VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id)])
+            .execute(
+                "INSERT INTO b VALUES(?, ?)",
+                &[Value::Int64(id), Value::Int64(id)],
+            )
             .unwrap();
     }
-    session
-        .execute("INSERT INTO c VALUES(0, 0)", &[])
-        .unwrap();
+    session.execute("INSERT INTO c VALUES(0, 0)", &[]).unwrap();
     session.commit().unwrap();
     for table in ["a", "b", "c"] {
         session

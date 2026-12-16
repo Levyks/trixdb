@@ -1,5 +1,5 @@
 use trixdb_core::{DbError, Value};
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn engine_session() -> (Engine, trixdb_engine::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -261,7 +261,12 @@ fn group_by_rejects_non_grouped_non_aggregate_references() {
     ] {
         let err = session.execute(sql, &[]).unwrap_err();
         assert!(
-            matches!(err, DbError::Rule(trixdb_core::Rule::SelectNotGrouped | trixdb_core::Rule::HavingNotGrouped)),
+            matches!(
+                err,
+                DbError::Rule(
+                    trixdb_core::Rule::SelectNotGrouped | trixdb_core::Rule::HavingNotGrouped
+                )
+            ),
             "{sql}: expected ORA-00979, got {err:?}"
         );
     }
@@ -288,10 +293,7 @@ fn bind_dependent_result_type_matches_between_planned_and_generic_execution() {
         let Outcome::Rows(mut cursor) = result.outcome else {
             panic!("expected rows")
         };
-        assert_eq!(
-            cursor.schema()[0].data_type,
-            trixdb_core::DataType::Float64
-        );
+        assert_eq!(cursor.schema()[0].data_type, trixdb_core::DataType::Float64);
         let fetched = cursor.fetch(10, 1 << 20).unwrap();
         assert_eq!(fetched[0].values, vec![Value::Float64(2.5)]);
     }
@@ -302,10 +304,7 @@ fn bind_dependent_result_type_matches_between_planned_and_generic_execution() {
     let Outcome::Rows(mut cursor) = result.outcome else {
         panic!("expected rows")
     };
-    assert_eq!(
-        cursor.schema()[0].data_type,
-        trixdb_core::DataType::Int64
-    );
+    assert_eq!(cursor.schema()[0].data_type, trixdb_core::DataType::Int64);
     let fetched = cursor.fetch(10, 1 << 20).unwrap();
     assert_eq!(fetched[0].values, vec![Value::Int64(42)]);
 }

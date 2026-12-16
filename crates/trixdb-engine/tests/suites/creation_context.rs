@@ -5,7 +5,7 @@
 //! session in the other dialect, including across close/reopen.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {

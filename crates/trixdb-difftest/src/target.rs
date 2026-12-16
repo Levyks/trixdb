@@ -125,12 +125,17 @@ impl Embedded {
         if dialect.is_mysql() {
             // The reference runs in a `corpus` database; so do we.
             for sql in ["CREATE DATABASE IF NOT EXISTS corpus", "USE corpus"] {
-                session.execute(sql, &[]).expect("select the corpus database");
+                session
+                    .execute(sql, &[])
+                    .expect("select the corpus database");
             }
         }
         session.set_plan_controls(spec.controls);
         Self {
-            inner: Arc::new(Mutex::new(Inner { session, tally: Tally::default() })),
+            inner: Arc::new(Mutex::new(Inner {
+                session,
+                tally: Tally::default(),
+            })),
             spec: spec.clone(),
             dialect,
         }
@@ -239,7 +244,10 @@ fn embedded_decimal(n: &trixdb_core::Number, data_type: &DataType, dialect: Dial
     let (mut digits, mut scale) = (coefficient.to_string(), -exp);
     // A MySQL DECIMAL(p,s) column reports every value at its declared scale.
     if dialect.is_mysql()
-        && let DataType::Decimal { scale: Some(declared), .. } = data_type
+        && let DataType::Decimal {
+            scale: Some(declared),
+            ..
+        } = data_type
     {
         let declared = i32::from(*declared);
         while scale < declared {
@@ -265,23 +273,44 @@ fn embedded_cell(value: &Value, data_type: &DataType, dialect: Dialect) -> Cell 
             match data_type {
                 DataType::DateOnly => Cell::Date(date),
                 DataType::Date if !mysql && nanos == 0 => Cell::Date(date),
-                _ => Cell::Timestamp(TimeParts { date, nanos, offset_minutes: None }),
+                _ => Cell::Timestamp(TimeParts {
+                    date,
+                    nanos,
+                    offset_minutes: None,
+                }),
             }
         }
-        Value::TimestampTz { utc_micros, offset_minutes } => {
+        Value::TimestampTz {
+            utc_micros,
+            offset_minutes,
+        } => {
             if mysql {
                 // MySQL reads the instant in the session zone (UTC here).
                 let (date, nanos) = split_micros(*utc_micros);
-                Cell::Timestamp(TimeParts { date, nanos, offset_minutes: None })
+                Cell::Timestamp(TimeParts {
+                    date,
+                    nanos,
+                    offset_minutes: None,
+                })
             } else {
                 let local = utc_micros + i64::from(*offset_minutes) * 60_000_000;
                 let (date, nanos) = split_micros(local);
-                Cell::Timestamp(TimeParts { date, nanos, offset_minutes: Some(*offset_minutes) })
+                Cell::Timestamp(TimeParts {
+                    date,
+                    nanos,
+                    offset_minutes: Some(*offset_minutes),
+                })
             }
         }
-        Value::Time(micros) => Cell::Time { nanos: i128::from(*micros) * 1000 },
-        Value::IntervalYm(months) => Cell::Interval(IntervalParts::YearMonth { months: i64::from(*months) }),
-        Value::IntervalDs(micros) => Cell::Interval(IntervalParts::DaySecond { nanos: i128::from(*micros) * 1000 }),
+        Value::Time(micros) => Cell::Time {
+            nanos: i128::from(*micros) * 1000,
+        },
+        Value::IntervalYm(months) => Cell::Interval(IntervalParts::YearMonth {
+            months: i64::from(*months),
+        }),
+        Value::IntervalDs(micros) => Cell::Interval(IntervalParts::DaySecond {
+            nanos: i128::from(*micros) * 1000,
+        }),
     }
 }
 
@@ -300,7 +329,13 @@ fn embedded_bind(bind: &Bind) -> Value {
     }
 }
 
-fn run_embedded(inner: &mut Inner, spec: &Spec, dialect: Dialect, sql: &str, binds: &[Value]) -> Outcome {
+fn run_embedded(
+    inner: &mut Inner,
+    spec: &Spec,
+    dialect: Dialect,
+    sql: &str,
+    binds: &[Value],
+) -> Outcome {
     let Inner { session, tally } = inner;
     let execution = if spec.prepared {
         // Statements the prepare surface does not take run as text, counted
@@ -332,7 +367,11 @@ fn run_embedded(inner: &mut Inner, spec: &Spec, dialect: Dialect, sql: &str, bin
                 .iter()
                 .map(|c| embedded_descriptor(c, dialect))
                 .collect();
-            let types: Vec<DataType> = cursor.schema().iter().map(|c| c.data_type.clone()).collect();
+            let types: Vec<DataType> = cursor
+                .schema()
+                .iter()
+                .map(|c| c.data_type.clone())
+                .collect();
             let chunk = spec.fetch;
             let mut rows: Vec<Vec<Cell>> = Vec::new();
             let mut batches = 0usize;
@@ -355,7 +394,11 @@ fn run_embedded(inner: &mut Inner, spec: &Spec, dialect: Dialect, sql: &str, bin
                         }
                     }
                     Err(e) => {
-                        let stage = if batches == 0 { Stage::FirstFetch } else { Stage::LaterFetch };
+                        let stage = if batches == 0 {
+                            Stage::FirstFetch
+                        } else {
+                            Stage::LaterFetch
+                        };
                         return db_error(&e, stage, rows.len(), dialect);
                     }
                 }
@@ -443,7 +486,12 @@ pub use crate::oracle::CORPUS_GRANTS;
 static GRANT_GAPS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub fn grant_gaps() -> Vec<String> {
-    GRANT_GAPS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    GRANT_GAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect()
 }
 
 /// Give the corpus user a catalog account the wire listeners (which
@@ -458,11 +506,16 @@ fn provision(db: &Database, profile: &Profile) -> Result<(), String> {
     }
     let mut admin = db.session().unwrap();
     let create = format!("CREATE USER \"{SCHEMA}\" IDENTIFIED BY \"{WIRE_PASSWORD}\"");
-    admin.execute(&create, &[]).map_err(|e| format!("provision {SCHEMA}: `{create}`: {e}"))?;
+    admin
+        .execute(&create, &[])
+        .map_err(|e| format!("provision {SCHEMA}: `{create}`: {e}"))?;
     for grant in CORPUS_GRANTS {
         let sql = format!("GRANT {grant} TO \"{SCHEMA}\"");
         if let Err(e) = admin.execute(&sql, &[]) {
-            GRANT_GAPS.lock().unwrap_or_else(|p| p.into_inner()).insert(format!("{grant}: {e}"));
+            GRANT_GAPS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(format!("{grant}: {e}"));
         }
     }
     Ok(())
@@ -475,7 +528,9 @@ async fn seed_database(db: &Database, seed: &[String], profile: &Profile) -> Res
     // higher-ranked `Send` check.
     let statements: Vec<&str> = seed.iter().map(String::as_str).chain(["COMMIT"]).collect();
     for sql in statements {
-        if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = conn.run(sql, &[]).await {
+        if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } =
+            conn.run(sql, &[]).await
+        {
             return Err(format!("seed `{sql}`: {message}"));
         }
     }
@@ -513,11 +568,18 @@ impl Env for MemoryEnv {
     }
     async fn durable(&mut self) -> Result<Option<Box<dyn Conn>>, String> {
         let fork = self.db.fork_in_memory().map_err(|e| e.to_string())?;
-        Ok(Some(Box::new(Embedded::new(&fork, &self.spec, &self.profile))))
+        Ok(Some(Box::new(Embedded::new(
+            &fork,
+            &self.spec,
+            &self.profile,
+        ))))
     }
 }
 
-pub(crate) async fn template_of(seed: &[String], profile: &Profile) -> Result<MemoryTemplate, String> {
+pub(crate) async fn template_of(
+    seed: &[String],
+    profile: &Profile,
+) -> Result<MemoryTemplate, String> {
     let db = Database::in_memory().map_err(|e| e.to_string())?;
     seed_database(&db, seed, profile).await?;
     db.memory_template().map_err(|e| e.to_string())
@@ -555,7 +617,11 @@ pub struct Redb {
 
 impl Redb {
     pub fn new(name: &str, profile: Arc<Profile>) -> Self {
-        Self { name: name.into(), seed: Vec::new(), profile }
+        Self {
+            name: name.into(),
+            seed: Vec::new(),
+            profile,
+        }
     }
 }
 
@@ -598,7 +664,11 @@ impl Target for Redb {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let db = Database::open(dir.path().join("db")).map_err(|e| e.to_string())?;
         seed_database(&db, &self.seed, &self.profile).await?;
-        Ok(Box::new(RedbEnv { db: Some(db), dir, profile: self.profile.clone() }))
+        Ok(Box::new(RedbEnv {
+            db: Some(db),
+            dir,
+            profile: self.profile.clone(),
+        }))
     }
 }
 
@@ -620,7 +690,11 @@ pub struct WireSpec {
 
 impl WireSpec {
     /// The unvaried client: default cache, 1000-row fetches.
-    pub const DEFAULT: WireSpec = WireSpec { cache: 20, fetch: 1000, repeat: false };
+    pub const DEFAULT: WireSpec = WireSpec {
+        cache: 20,
+        fetch: 1000,
+        repeat: false,
+    };
 
     pub fn claims(&self) -> Vec<Claim> {
         let mut out = Vec::new();
@@ -643,7 +717,10 @@ impl WireSpec {
             "" => Some(d),
             "text" => Some(WireSpec { cache: 0, ..d }),
             "prepared" => Some(WireSpec { repeat: true, ..d }),
-            other => variant::FETCH_SIZES.iter().find(|(n, _)| *n == other).map(|(_, n)| WireSpec { fetch: *n, ..d }),
+            other => variant::FETCH_SIZES
+                .iter()
+                .find(|(n, _)| *n == other)
+                .map(|(_, n)| WireSpec { fetch: *n, ..d }),
         }
     }
 }
@@ -654,7 +731,13 @@ struct Wire {
     counts: PathCounts,
 }
 
-async fn wire_connect(address: &str, service: &str, user: &str, pass: &str, spec: WireSpec) -> Result<Wire, String> {
+async fn wire_connect(
+    address: &str,
+    service: &str,
+    user: &str,
+    pass: &str,
+    spec: WireSpec,
+) -> Result<Wire, String> {
     let (host, port) = address.rsplit_once(':').ok_or("address needs host:port")?;
     let port = port.parse().map_err(|_| "bad port".to_string())?;
     let config = Config::new(host, port, service, user, pass).stmtcachesize(spec.cache);
@@ -662,7 +745,11 @@ async fn wire_connect(address: &str, service: &str, user: &str, pass: &str, spec
         .await
         .map_err(|_| "connect timeout".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
-    Ok(Wire { conn, spec, counts: PathCounts::default() })
+    Ok(Wire {
+        conn,
+        spec,
+        counts: PathCounts::default(),
+    })
 }
 
 /// A server-reported error carries its ORA code; anything else (transport,
@@ -672,12 +759,24 @@ fn wire_error(e: &oracle_rs::Error, stage: Stage, rows_before: usize) -> Outcome
     let code = match e {
         oracle_rs::Error::OracleError { code, .. } => Some(*code),
         _ => message.split_once("ORA-").and_then(|(_, rest)| {
-            rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .ok()
         }),
     };
     match code {
-        Some(code) if code > 0 => Outcome::Error { code, message, stage, rows_before },
-        _ => Outcome::failure(stage, format!("driver error without an ORA code: {message}")),
+        Some(code) if code > 0 => Outcome::Error {
+            code,
+            message,
+            stage,
+            rows_before,
+        },
+        _ => Outcome::failure(
+            stage,
+            format!("driver error without an ORA code: {message}"),
+        ),
     }
 }
 
@@ -751,9 +850,11 @@ impl Wire {
             // The driver hands a NUMBER column's value over as its decimal
             // text when it is declared NUMBER (observed against the TrixDB
             // listener); the column type, not the text, says it is a number.
-            WireValue::String(s) if desc.class == "NUMBER" => Cell::Exact(
-                Decimal::parse(s).map_err(|e| format!("column {} is NUMBER but its text is not: {e}", desc.name))?,
-            ),
+            WireValue::String(s) if desc.class == "NUMBER" => {
+                Cell::Exact(Decimal::parse(s).map_err(|e| {
+                    format!("column {} is NUMBER but its text is not: {e}", desc.name)
+                })?)
+            }
             WireValue::String(s) => Cell::Text(s.clone()),
             WireValue::Integer(v) => Cell::Exact(Decimal::from_i64(*v)),
             WireValue::Float(v) => {
@@ -774,15 +875,19 @@ impl Wire {
                 minute: d.minute,
                 second: d.second,
             }),
-            WireValue::IntervalYm(months) => {
-                Cell::Interval(IntervalParts::YearMonth { months: i64::from(*months) })
-            }
-            WireValue::IntervalDs(micros) => {
-                Cell::Interval(IntervalParts::DaySecond { nanos: i128::from(*micros) * 1000 })
-            }
+            WireValue::IntervalYm(months) => Cell::Interval(IntervalParts::YearMonth {
+                months: i64::from(*months),
+            }),
+            WireValue::IntervalDs(micros) => Cell::Interval(IntervalParts::DaySecond {
+                nanos: i128::from(*micros) * 1000,
+            }),
             WireValue::Timestamp(t) => {
                 let offset = (desc.family == Family::TimestampTz).then(|| {
-                    let sign = if t.tz_hour_offset < 0 || t.tz_minute_offset < 0 { -1 } else { 1 };
+                    let sign = if t.tz_hour_offset < 0 || t.tz_minute_offset < 0 {
+                        -1
+                    } else {
+                        1
+                    };
                     sign * (i16::from(t.tz_hour_offset.unsigned_abs()) * 60
                         + i16::from(t.tz_minute_offset.unsigned_abs()))
                 });
@@ -804,7 +909,12 @@ impl Wire {
                 Ok(LobData::Bytes(b)) => Cell::Bytes(b.to_vec()),
                 Err(e) => return Err(format!("lob read failed: {e}")),
             },
-            other => return Err(format!("unsupported wire value in column {}: {other:?}", desc.name)),
+            other => {
+                return Err(format!(
+                    "unsupported wire value in column {}: {other:?}",
+                    desc.name
+                ));
+            }
         })
     }
 
@@ -828,7 +938,11 @@ impl Wire {
         let mut more = result.has_more_rows;
         while more && result.cursor_id != 0 {
             self.counts.add(variant::FETCH_CALLS, 1);
-            match self.conn.fetch_more(result.cursor_id, &columns, self.spec.fetch as u32).await {
+            match self
+                .conn
+                .fetch_more(result.cursor_id, &columns, self.spec.fetch as u32)
+                .await
+            {
                 Ok(batch) => {
                     if batch.rows.len() > self.spec.fetch {
                         self.counts.add(variant::FETCH_OVERRUNS, 1);
@@ -844,7 +958,8 @@ impl Wire {
             .map(|c| {
                 let native = format!("{:?}", c.oracle_type);
                 let class = wire_class(&native);
-                let mut d = Descriptor::new(&c.name, class_family(class), &native).with_class(class);
+                let mut d =
+                    Descriptor::new(&c.name, class_family(class), &native).with_class(class);
                 // Only a constrained NUMBER reports a precision and scale.
                 if class == "NUMBER" && c.precision > 0 {
                     d.precision = Some(i32::from(c.precision));
@@ -855,7 +970,15 @@ impl Wire {
             })
             .collect();
         if std::env::var_os("DIFFTEST_DEBUG_WIRE").is_some() {
-            eprintln!("wire columns {:?}; first row {:?}", columns.iter().map(|c| (&c.name, &c.oracle_type)).collect::<Vec<_>>(), raw.first().map(|r| (0..r.len()).map(|i| r.get(i).cloned()).collect::<Vec<_>>()));
+            eprintln!(
+                "wire columns {:?}; first row {:?}",
+                columns
+                    .iter()
+                    .map(|c| (&c.name, &c.oracle_type))
+                    .collect::<Vec<_>>(),
+                raw.first()
+                    .map(|r| (0..r.len()).map(|i| r.get(i).cloned()).collect::<Vec<_>>())
+            );
         }
         let mut rows = Vec::with_capacity(raw.len());
         for (n, row) in raw.iter().enumerate() {
@@ -872,7 +995,10 @@ impl Wire {
             }
             rows.push(cells);
         }
-        Outcome::Rows { columns: descriptors, rows }
+        Outcome::Rows {
+            columns: descriptors,
+            rows,
+        }
     }
 
     async fn statement(&mut self, sql: &str, binds: &[WireValue]) -> Outcome {
@@ -887,7 +1013,9 @@ impl Wire {
                 Err(e) => wire_error(&e, Stage::Rollback, 0),
             },
             word => match self.conn.execute(sql, binds).await {
-                Ok(r) if matches!(word, "INSERT" | "UPDATE" | "DELETE" | "MERGE") => Outcome::Affected(r.rows_affected),
+                Ok(r) if matches!(word, "INSERT" | "UPDATE" | "DELETE" | "MERGE") => {
+                    Outcome::Affected(r.rows_affected)
+                }
                 Ok(_) => Outcome::Done,
                 Err(e) => wire_error(&e, Stage::Execute, 0),
             },
@@ -900,7 +1028,12 @@ impl Conn for Wire {
     fn caps(&self) -> Caps {
         // oracle-rs returns the first rows (a fixed prefetch of 100) with
         // the execute; later fetches are separate calls of the chosen size.
-        Caps { prepare: false, first_fetch: false, later_fetch: true, fetch_rows: Some(self.spec.fetch) }
+        Caps {
+            prepare: false,
+            first_fetch: false,
+            later_fetch: true,
+            fetch_rows: Some(self.spec.fetch),
+        }
     }
     fn paths(&mut self) -> PathCounts {
         self.counts.clone()
@@ -933,7 +1066,12 @@ pub struct Tns {
 
 impl Tns {
     pub fn new(name: &str, spec: WireSpec, profile: Arc<Profile>) -> Self {
-        Self { name: name.into(), spec, template: None, profile }
+        Self {
+            name: name.into(),
+            spec,
+            template: None,
+            profile,
+        }
     }
 }
 
@@ -947,10 +1085,22 @@ struct TnsEnv {
 impl Env for TnsEnv {
     async fn connect(&mut self) -> Result<Box<dyn Conn>, String> {
         if self.handle.is_none() {
-            self.handle = Some(self.db.serve_tns("127.0.0.1:0").await.map_err(|e| e.to_string())?);
+            self.handle = Some(
+                self.db
+                    .serve_tns("127.0.0.1:0")
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
         }
         let address = self.handle.as_ref().ok_or("no listener")?.local_addr();
-        let wire = wire_connect(&address.to_string(), "FREEPDB1", SCHEMA, WIRE_PASSWORD, self.spec).await?;
+        let wire = wire_connect(
+            &address.to_string(),
+            "FREEPDB1",
+            SCHEMA,
+            WIRE_PASSWORD,
+            self.spec,
+        )
+        .await?;
         Ok(Box::new(wire))
     }
     async fn close(&mut self) {

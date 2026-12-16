@@ -3,7 +3,7 @@
 //! Oracle dictionary does not resolve in MySQL sessions.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -87,8 +87,7 @@ fn oracle_dictionary_hidden_from_mysql() {
         fixture(&engine, SessionConfig::oracle());
         let mut oracle = engine.session(SessionConfig::oracle());
         // Oracle dictionary resolves in Oracle sessions.
-        let result = oracle
-            .execute("SELECT COUNT(*) FROM USER_TABLES", &[]);
+        let result = oracle.execute("SELECT COUNT(*) FROM USER_TABLES", &[]);
         assert!(result.is_ok(), "USER_TABLES resolves in Oracle mode");
     }
     let mut mysql = engine.session(SessionConfig::mysql());

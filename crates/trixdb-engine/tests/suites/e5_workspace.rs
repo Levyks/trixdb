@@ -3,7 +3,6 @@
 //! workspace, while many distinct groups, large sorts and big distinct sets
 //! stop at the cap with a structured resource error.
 
-
 use trixdb_core::{DbError, Value};
 use trixdb_engine::{Engine, Session, SessionConfig};
 
@@ -129,11 +128,7 @@ fn distinct_charges_keys_not_rows() {
     // k has only 7 distinct values across 20k rows Ã¢â‚¬â€ fits easily.
     let mut session = fixture(20_000, 16 << 10);
     assert_eq!(
-        pull_all(
-            session
-                .query("SELECT DISTINCT k FROM ws", &[])
-                .unwrap()
-        ),
+        pull_all(session.query("SELECT DISTINCT k FROM ws", &[]).unwrap()),
         7
     );
     // id is distinct per row Ã¢â‚¬â€ 20k distinct keys blow the same cap.
@@ -151,7 +146,10 @@ fn distinct_charges_keys_not_rows() {
         }
     }
     assert!(
-        matches!(error.expect("distinct ids must exceed the cap"), DbError::ResourceExceeded(_)),
+        matches!(
+            error.expect("distinct ids must exceed the cap"),
+            DbError::ResourceExceeded(_)
+        ),
         "distinct keys are the charged retention"
     );
 }

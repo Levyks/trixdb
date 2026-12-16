@@ -2,7 +2,7 @@
 //! oversized statements bypass caching without failing.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 #[test]
 fn eviction_beyond_capacity_stays_correct() {
@@ -143,5 +143,8 @@ fn literal_only_point_queries_share_cached_plan_and_preserve_oracle_nulls() {
     let mut quoted = session
         .query("SELECT id FROM items WHERE code = 'A''B'", &[])
         .unwrap();
-    assert_eq!(quoted.next_row().unwrap().unwrap().values[0], Value::Int64(6));
+    assert_eq!(
+        quoted.next_row().unwrap().unwrap().values[0],
+        Value::Int64(6)
+    );
 }

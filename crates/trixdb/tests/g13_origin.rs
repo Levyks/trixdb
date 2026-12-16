@@ -35,13 +35,13 @@ fn nested_failures_name_their_definitions() {
 fn a_dropped_reference_or_column_makes_objects_invalid() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session().unwrap();
-    run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY, extra NUMBER)");
-    run(&mut s, "CREATE VIEW v AS SELECT id, extra FROM t");
-    run(&mut s, "CREATE TABLE gone (id NUMBER PRIMARY KEY)");
     run(
         &mut s,
-        "CREATE PROCEDURE p IS BEGIN DELETE FROM gone; END;",
+        "CREATE TABLE t (id NUMBER PRIMARY KEY, extra NUMBER)",
     );
+    run(&mut s, "CREATE VIEW v AS SELECT id, extra FROM t");
+    run(&mut s, "CREATE TABLE gone (id NUMBER PRIMARY KEY)");
+    run(&mut s, "CREATE PROCEDURE p IS BEGIN DELETE FROM gone; END;");
     run(&mut s, "ALTER TABLE t DROP COLUMN extra");
     run(&mut s, "DROP TABLE gone");
     let cursor = s
@@ -69,7 +69,10 @@ fn a_dropped_reference_or_column_makes_objects_invalid() {
 fn view_failures_point_into_the_stored_query() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session().unwrap();
-    run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY, extra NUMBER)");
+    run(
+        &mut s,
+        "CREATE TABLE t (id NUMBER PRIMARY KEY, extra NUMBER)",
+    );
     run(&mut s, "CREATE VIEW v AS SELECT id, extra FROM t");
     run(&mut s, "ALTER TABLE t DROP COLUMN extra");
     let failed = s.query("SELECT * FROM v", &[]).map(|_| ());
@@ -145,7 +148,10 @@ fn a_later_user_takes_over_the_definitions_of_its_schema() {
 fn a_cached_default_follows_the_variable_it_reads() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session_with(trixdb::SessionConfig::mysql()).unwrap();
-    run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, n INT DEFAULT (@v))");
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT DEFAULT (@v))",
+    );
     run(&mut s, "SET @v = 1");
     run(&mut s, "INSERT INTO t (id) VALUES (1)");
     run(&mut s, "SET @v = 2");

@@ -29,13 +29,34 @@ fn ids(session: &mut trixdb::Session, sql: &str) -> Vec<i64> {
 fn between_is_and_of_two_comparisons_with_sql_three_valued_logic() {
     let db = Database::in_memory().unwrap();
     let mut session = db.session().unwrap();
-    assert_eq!(scalar(&mut session, "SELECT 10 BETWEEN NULL AND 5 FROM DUAL"), Value::Bool(false));
-    assert_eq!(scalar(&mut session, "SELECT 10 NOT BETWEEN NULL AND 5 FROM DUAL"), Value::Bool(true));
-    assert_eq!(scalar(&mut session, "SELECT 10 BETWEEN 1 AND NULL FROM DUAL"), Value::Null);
-    assert_eq!(scalar(&mut session, "SELECT 10 BETWEEN NULL AND 20 FROM DUAL"), Value::Null);
-    assert_eq!(scalar(&mut session, "SELECT 10 NOT BETWEEN 1 AND NULL FROM DUAL"), Value::Null);
-    assert_eq!(scalar(&mut session, "SELECT NULL BETWEEN 1 AND 5 FROM DUAL"), Value::Null);
-    assert_eq!(scalar(&mut session, "SELECT NULL NOT BETWEEN 20 AND 5 FROM DUAL"), Value::Null);
+    assert_eq!(
+        scalar(&mut session, "SELECT 10 BETWEEN NULL AND 5 FROM DUAL"),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        scalar(&mut session, "SELECT 10 NOT BETWEEN NULL AND 5 FROM DUAL"),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        scalar(&mut session, "SELECT 10 BETWEEN 1 AND NULL FROM DUAL"),
+        Value::Null
+    );
+    assert_eq!(
+        scalar(&mut session, "SELECT 10 BETWEEN NULL AND 20 FROM DUAL"),
+        Value::Null
+    );
+    assert_eq!(
+        scalar(&mut session, "SELECT 10 NOT BETWEEN 1 AND NULL FROM DUAL"),
+        Value::Null
+    );
+    assert_eq!(
+        scalar(&mut session, "SELECT NULL BETWEEN 1 AND 5 FROM DUAL"),
+        Value::Null
+    );
+    assert_eq!(
+        scalar(&mut session, "SELECT NULL NOT BETWEEN 20 AND 5 FROM DUAL"),
+        Value::Null
+    );
 
     session
         .execute(
@@ -77,7 +98,10 @@ fn not_between_keeps_unmatched_outer_join_rows() {
     let db = Database::in_memory().unwrap();
     let mut session = db.session().unwrap();
     session
-        .execute("CREATE TABLE outer_left (id NUMBER PRIMARY KEY, v NUMBER)", &[])
+        .execute(
+            "CREATE TABLE outer_left (id NUMBER PRIMARY KEY, v NUMBER)",
+            &[],
+        )
         .unwrap();
     session
         .execute(
@@ -101,7 +125,6 @@ fn not_between_keeps_unmatched_outer_join_rows() {
     );
 }
 
-
 #[test]
 fn deferred_cursor_batch_survives_intervening_work_and_reset_refusal() {
     use std::num::NonZeroUsize;
@@ -113,10 +136,7 @@ fn deferred_cursor_batch_survives_intervening_work_and_reset_refusal() {
         .execute("CREATE TABLE stream_t (id NUMBER PRIMARY KEY)", &[])
         .unwrap();
     session
-        .execute(
-            "INSERT INTO stream_t VALUES (1), (2), (3)",
-            &[],
-        )
+        .execute("INSERT INTO stream_t VALUES (1), (2), (3)", &[])
         .unwrap();
     session.commit().unwrap();
 
@@ -137,7 +157,10 @@ fn deferred_cursor_batch_survives_intervening_work_and_reset_refusal() {
         .execute("INSERT INTO stream_t VALUES (4)", &[])
         .unwrap();
     session.commit().unwrap();
-    assert!(session.reset().is_err(), "open streaming cursor refuses reset");
+    assert!(
+        session.reset().is_err(),
+        "open streaming cursor refuses reset"
+    );
     let second = cursor
         .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 8))
         .unwrap();

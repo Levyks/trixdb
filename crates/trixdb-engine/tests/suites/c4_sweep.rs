@@ -4,7 +4,7 @@
 //! the debt keys transactionally without ever decoding a row payload.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn count_guard_keys(engine: &Engine) -> usize {
     let txn = engine.storage().begin().unwrap();
@@ -171,8 +171,7 @@ fn reinsert_before_sweep_uses_membership_not_bytes() {
     );
     session.commit().unwrap();
 
-    let Outcome::Rows(mut rows) = session.execute("SELECT id FROM mp", &[]).unwrap().outcome
-    else {
+    let Outcome::Rows(mut rows) = session.execute("SELECT id FROM mp", &[]).unwrap().outcome else {
         panic!("not rows");
     };
     let row = rows.next_row().unwrap().unwrap();
@@ -266,7 +265,7 @@ fn replacement_inside_sweep_window_never_deleted() {
     });
 
     let sweep_engine = engine.clone();
-    let sweep = std::thread::spawn(move || { sweep_engine.sweep_guards_now() });
+    let sweep = std::thread::spawn(move || sweep_engine.sweep_guards_now());
 
     // Inside the window: insert a replacement reusing the same unique value.
     signal_rx.recv().unwrap();

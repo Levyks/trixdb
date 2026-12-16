@@ -1,7 +1,7 @@
 //! J1 verification: covering index probes engage and reconstruct correctly.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
@@ -15,9 +15,7 @@ fn fixture() -> trixdb_engine::Session {
     session
         .execute("CREATE INDEX idx_t_account ON t(account_id)", &[])
         .unwrap();
-    let ins = session
-        .prepare("INSERT INTO t VALUES(?, ?, ?)")
-        .unwrap();
+    let ins = session.prepare("INSERT INTO t VALUES(?, ?, ?)").unwrap();
     let batch: Vec<Vec<Value>> = (1..=100i64)
         .map(|i| vec![Value::Int64(i), Value::Int64(i % 7), Value::Int64(i * 3)])
         .collect();
@@ -108,9 +106,7 @@ fn decimal_fixture() -> trixdb_engine::Session {
         .map(|i| vec![Value::Int64(i), Value::Int64(i % 5)])
         .collect();
     session.execute_many(&ins_a, &batch).unwrap();
-    let ins_t = session
-        .prepare("INSERT INTO t VALUES(?, ?, ?)")
-        .unwrap();
+    let ins_t = session.prepare("INSERT INTO t VALUES(?, ?, ?)").unwrap();
     let batch: Vec<Vec<Value>> = (1..=50i64)
         .map(|i| {
             vec![
@@ -284,9 +280,7 @@ fn covering_scan_desc_index_column() {
     session
         .execute("CREATE INDEX idx_d_k ON d(k DESC)", &[])
         .unwrap();
-    let ins = session
-        .prepare("INSERT INTO d VALUES(?, ?, ?)")
-        .unwrap();
+    let ins = session.prepare("INSERT INTO d VALUES(?, ?, ?)").unwrap();
     let batch: Vec<Vec<Value>> = (1..=20i64)
         .map(|i| vec![Value::Int64(i), Value::Int64((i * 3) % 11), Value::Int64(i)])
         .collect();
@@ -318,9 +312,7 @@ fn covering_scan_composite_index_and_pk_suffix() {
     session
         .execute("CREATE INDEX idx_c_ab ON c(a, b)", &[])
         .unwrap();
-    let ins = session
-        .prepare("INSERT INTO c VALUES(?, ?, ?, ?)")
-        .unwrap();
+    let ins = session.prepare("INSERT INTO c VALUES(?, ?, ?, ?)").unwrap();
     let batch: Vec<Vec<Value>> = (1..=30i64)
         .map(|i| {
             vec![
@@ -370,9 +362,7 @@ fn covering_respects_delete_visibility() {
         .map(|i| vec![Value::Int64(i), Value::Int64(7)])
         .collect();
     session.execute_many(&ins, &batch).unwrap();
-    session
-        .execute("DELETE FROM v WHERE id <= 5", &[])
-        .unwrap();
+    session.execute("DELETE FROM v WHERE id <= 5", &[]).unwrap();
     session.execute("COMMIT", &[]).unwrap();
     // Deleted rows must never reconstruct: their index entries vanish in
     // the same commit as their base rows.
@@ -399,9 +389,7 @@ fn covering_respects_uncommitted_overlay() {
     // Oracle transactions begin implicitly and autocommit is off: the
     // insert lives in the transaction overlay. Covering reads merge
     // overlay entries exactly like base-probing scans.
-    session
-        .execute("INSERT INTO u VALUES(1, 7)", &[])
-        .unwrap();
+    session.execute("INSERT INTO u VALUES(1, 7)", &[]).unwrap();
     let result = session
         .execute("SELECT COUNT(k) FROM u WHERE k = 7 AND id + 1 > 0", &[])
         .unwrap();

@@ -41,7 +41,11 @@ const BASELINE_MYSQL: &[&str] = &[
 
 /// The tables every group starts with, in the dialect under test.
 pub fn baseline(dialect: Dialect) -> &'static [&'static str] {
-    if dialect.is_mysql() { BASELINE_MYSQL } else { BASELINE_ORACLE }
+    if dialect.is_mysql() {
+        BASELINE_MYSQL
+    } else {
+        BASELINE_ORACLE
+    }
 }
 
 pub fn error_label(code: u32, dialect: Dialect) -> String {
@@ -107,7 +111,9 @@ fn sql_literal(cell: &Cell, dialect: Dialect) -> Option<String> {
         Cell::Exact(d) => Some(d.plain()),
         // MySQL text comparison follows the column collation: the base-scan
         // side could not be reproduced locally.
-        Cell::Text(t) if !dialect.is_mysql() && !t.is_empty() => Some(format!("'{}'", t.replace('\'', "''"))),
+        Cell::Text(t) if !dialect.is_mysql() && !t.is_empty() => {
+            Some(format!("'{}'", t.replace('\'', "''")))
+        }
         _ => None,
     }
 }
@@ -127,7 +133,9 @@ async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> 
     let counters = |c: &mut dyn Conn| c.paths();
     let before = counters(conn);
     for (table, scanned) in state {
-        let Outcome::Rows { columns, rows } = scanned else { continue };
+        let Outcome::Rows { columns, rows } = scanned else {
+            continue;
+        };
         let bare = table.trim_matches(|c| c == '"' || c == '`');
         let quoted = table.starts_with('"') || table.starts_with('`');
         let meta = if dialect.is_mysql() {
@@ -140,25 +148,40 @@ async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> 
             format!(
                 "SELECT index_name, column_name, column_position FROM user_ind_columns \
                  WHERE table_name = '{}' ORDER BY index_name, column_position",
-                (if quoted { bare.to_string() } else { bare.to_ascii_uppercase() }).replace('\'', "''")
+                (if quoted {
+                    bare.to_string()
+                } else {
+                    bare.to_ascii_uppercase()
+                })
+                .replace('\'', "''")
             )
         };
         let listed = match conn.run(&meta, &[]).await {
             Outcome::Rows { rows, .. } => rows,
             other => {
-                report.unavailable = Some(format!("index metadata of {table}: {}", describe(&other, |c| format!("code {c}"))));
+                report.unavailable = Some(format!(
+                    "index metadata of {table}: {}",
+                    describe(&other, |c| format!("code {c}"))
+                ));
                 continue;
             }
         };
         let mut indexes: Vec<(String, Vec<String>)> = Vec::new();
         for row in &listed {
-            let (Some(Cell::Text(index)), Some(Cell::Text(column))) = (row.first(), row.get(1)) else { continue };
+            let (Some(Cell::Text(index)), Some(Cell::Text(column))) = (row.first(), row.get(1))
+            else {
+                continue;
+            };
             match indexes.iter_mut().find(|(i, _)| i == index) {
                 Some((_, cols)) => cols.push(column.clone()),
                 None => indexes.push((index.clone(), vec![column.clone()])),
             }
         }
-        let position = |name: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name));
+        let position = |name: &str| {
+            columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))
+        };
         for (index, cols) in indexes.iter().take(8) {
             let Some(at): Option<Vec<usize>> = cols.iter().map(|c| position(c)).collect() else {
                 // Oracle materializes a function-based index key as a hidden
@@ -172,7 +195,9 @@ async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> 
                 }) {
                     report.skipped += 1;
                 } else {
-                    report.errors.push(format!("{table}.{index}: index column not in the table's result"));
+                    report.errors.push(format!(
+                        "{table}.{index}: index column not in the table's result"
+                    ));
                 }
                 continue;
             };
@@ -186,10 +211,14 @@ async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> 
                 let mut seen: Vec<Vec<&Cell>> = Vec::new();
                 for row in rows {
                     let key: Vec<&Cell> = keys.iter().map(|k| &row[*k]).collect();
-                    if seen.iter().any(|s| s.iter().zip(&key).all(|(a, b)| same_key(a, b))) {
+                    if seen
+                        .iter()
+                        .any(|s| s.iter().zip(&key).all(|(a, b)| same_key(a, b)))
+                    {
                         continue;
                     }
-                    let literals: Option<Vec<String>> = key.iter().map(|c| sql_literal(c, dialect)).collect();
+                    let literals: Option<Vec<String>> =
+                        key.iter().map(|c| sql_literal(c, dialect)).collect();
                     let Some(literals) = literals else {
                         report.skipped += 1;
                         continue;
@@ -198,19 +227,38 @@ async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> 
                     if seen.len() > 20 {
                         break;
                     }
-                    let quote = |c: &str| if dialect.is_mysql() { format!("`{c}`") } else { format!("\"{c}\"") };
-                    let predicate: Vec<String> = names.iter().zip(&literals).map(|(c, l)| format!("{} = {l}", quote(c))).collect();
-                    let from = if dialect.is_mysql() { table.clone() } else { format!("\"CORPUS\".{table}") };
+                    let quote = |c: &str| {
+                        if dialect.is_mysql() {
+                            format!("`{c}`")
+                        } else {
+                            format!("\"{c}\"")
+                        }
+                    };
+                    let predicate: Vec<String> = names
+                        .iter()
+                        .zip(&literals)
+                        .map(|(c, l)| format!("{} = {l}", quote(c)))
+                        .collect();
+                    let from = if dialect.is_mysql() {
+                        table.clone()
+                    } else {
+                        format!("\"CORPUS\".{table}")
+                    };
                     let sql = format!("SELECT * FROM {from} WHERE {}", predicate.join(" AND "));
                     let mut found = conn.run(&sql, &[]).await;
                     report.probes += 1;
                     let Outcome::Rows { rows: via, .. } = &mut found else {
-                        report.errors.push(format!("{table}.{index}: `{sql}` -> {}", describe(&found, |c| format!("code {c}"))));
+                        report.errors.push(format!(
+                            "{table}.{index}: `{sql}` -> {}",
+                            describe(&found, |c| format!("code {c}"))
+                        ));
                         continue;
                     };
                     via.sort();
-                    let mut expected: Vec<&Vec<Cell>> =
-                        rows.iter().filter(|r| keys.iter().zip(&key).all(|(k, c)| same_key(&r[*k], c))).collect();
+                    let mut expected: Vec<&Vec<Cell>> = rows
+                        .iter()
+                        .filter(|r| keys.iter().zip(&key).all(|(k, c)| same_key(&r[*k], c)))
+                        .collect();
                     expected.sort();
                     if via.iter().collect::<Vec<_>>() != expected {
                         report.errors.push(format!(
@@ -226,7 +274,13 @@ async fn probe_indexes(conn: &mut dyn Conn, state: &State, dialect: Dialect) -> 
     }
     let after = counters(conn);
     if !before.0.is_empty() || !after.0.is_empty() {
-        let idx = |c: &PathCounts| c.sum(&[variant::POINT_SCANS, variant::INDEX_SCANS, variant::COVERING_SCANS]);
+        let idx = |c: &PathCounts| {
+            c.sum(&[
+                variant::POINT_SCANS,
+                variant::INDEX_SCANS,
+                variant::COVERING_SCANS,
+            ])
+        };
         report.via_index = Some(idx(&after).saturating_sub(idx(&before)));
     }
     report
@@ -267,7 +321,11 @@ pub fn tables(group: &Group, case: &Case, dialect: Dialect) -> BTreeSet<String> 
         if let Some(found) = create.captures(sql).and_then(|c| c.get(1)) {
             let name = found.as_str();
             let quoted = name.starts_with('"') || name.starts_with('`');
-            names.insert(if quoted { name.to_string() } else { name.to_ascii_lowercase() });
+            names.insert(if quoted {
+                name.to_string()
+            } else {
+                name.to_ascii_lowercase()
+            });
         }
     }
     names
@@ -281,7 +339,10 @@ pub fn removes_tables(case: &Case) -> bool {
     });
     steps.chain([case.sql.as_str()]).any(|sql| {
         let upper = sql.to_ascii_uppercase();
-        upper.contains("DROP") || upper.contains("RENAME") || upper.contains("FLASHBACK") || upper.contains("TRUNCATE")
+        upper.contains("DROP")
+            || upper.contains("RENAME")
+            || upper.contains("FLASHBACK")
+            || upper.contains("TRUNCATE")
     })
 }
 
@@ -310,7 +371,17 @@ async fn snapshot(conn: &mut dyn Conn, names: &BTreeSet<String>, dialect: Dialec
 
 fn as_stage(outcome: Outcome, stage: Stage) -> Outcome {
     match outcome {
-        Outcome::Error { code, message, rows_before, .. } => Outcome::Error { code, message, stage, rows_before },
+        Outcome::Error {
+            code,
+            message,
+            rows_before,
+            ..
+        } => Outcome::Error {
+            code,
+            message,
+            stage,
+            rows_before,
+        },
         other => other,
     }
 }
@@ -339,9 +410,16 @@ fn clock_ok(cell: &Cell, now: chrono::NaiveDateTime) -> bool {
         _ => return false,
     };
     let at = chrono::NaiveDate::from_ymd_opt(d.year, u32::from(d.month), u32::from(d.day))
-        .and_then(|date| date.and_hms_opt(u32::from(d.hour), u32::from(d.minute), u32::from(d.second)));
+        .and_then(|date| {
+            date.and_hms_opt(u32::from(d.hour), u32::from(d.minute), u32::from(d.second))
+        });
     // The local reading minus its offset is the UTC instant.
-    at.is_some_and(|at| (now - (at - chrono::Duration::minutes(offset))).num_minutes().abs() < CLOCK_TOLERANCE_MINUTES)
+    at.is_some_and(|at| {
+        (now - (at - chrono::Duration::minutes(offset)))
+            .num_minutes()
+            .abs()
+            < CLOCK_TOLERANCE_MINUTES
+    })
 }
 
 /// Check one declared clock column of a row set: every value must be a
@@ -349,9 +427,18 @@ fn clock_ok(cell: &Cell, now: chrono::NaiveDateTime) -> bool {
 /// [`Cell::ClockChecked`] keeping their kind; nothing else is touched. A
 /// directive that names a result, column or outcome that is not there is an
 /// error, never a silent pass.
-fn check_clock(outcome: &mut Outcome, column: ColumnRef<'_>, now: chrono::NaiveDateTime, label: &str, errors: &mut Vec<String>) {
+fn check_clock(
+    outcome: &mut Outcome,
+    column: ColumnRef<'_>,
+    now: chrono::NaiveDateTime,
+    label: &str,
+    errors: &mut Vec<String>,
+) {
     let Outcome::Rows { columns, rows } = outcome else {
-        errors.push(format!("{label}: clock directive but the outcome has no rows ({})", describe(outcome, |c| format!("code {c}"))));
+        errors.push(format!(
+            "{label}: clock directive but the outcome has no rows ({})",
+            describe(outcome, |c| format!("code {c}"))
+        ));
         return;
     };
     let index = match column {
@@ -369,7 +456,10 @@ fn check_clock(outcome: &mut Outcome, column: ColumnRef<'_>, now: chrono::NaiveD
         match clock_kind(&row[i]) {
             Some(kind) => row[i] = Cell::ClockChecked(kind),
             None => {
-                errors.push(format!("{label}: row {n} value {} is not a date or timestamp", row[i]));
+                errors.push(format!(
+                    "{label}: row {n} value {} is not a date or timestamp",
+                    row[i]
+                ));
             }
         }
     }
@@ -386,7 +476,13 @@ fn apply_clocks(case: &Case, obs: &mut Observed) {
     let mut errors = Vec::new();
     for r in &case.clock {
         match r {
-            ClockRef::Result(i) => check_clock(&mut obs.outcome, ColumnRef::Index(*i), now, "result", &mut errors),
+            ClockRef::Result(i) => check_clock(
+                &mut obs.outcome,
+                ColumnRef::Index(*i),
+                now,
+                "result",
+                &mut errors,
+            ),
             ClockRef::Stored { table, column } => {
                 let views = [
                     ("own", Some(&mut obs.own)),
@@ -396,10 +492,20 @@ fn apply_clocks(case: &Case, obs: &mut Observed) {
                 ];
                 for (view, state) in views {
                     // A view that was captured must hold the named table.
-                    let Some(state) = state.filter(|s| !s.is_empty()) else { continue };
+                    let Some(state) = state.filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
                     match state.get_mut(table) {
-                        Some(o) => check_clock(o, ColumnRef::Name(column), now, &format!("{view} {table}.{column}"), &mut errors),
-                        None => errors.push(format!("{view}: clock directive names table {table}, which was not captured")),
+                        Some(o) => check_clock(
+                            o,
+                            ColumnRef::Name(column),
+                            now,
+                            &format!("{view} {table}.{column}"),
+                            &mut errors,
+                        ),
+                        None => errors.push(format!(
+                            "{view}: clock directive names table {table}, which was not captured"
+                        )),
                     }
                 }
             }
@@ -428,7 +534,9 @@ pub async fn observe(
     for step in &case.setup {
         match step {
             Step::Run(sql) => {
-                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = main.run(sql, &[]).await {
+                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } =
+                    main.run(sql, &[]).await
+                {
                     setup_error.get_or_insert((sql.clone(), message));
                 }
             }
@@ -437,14 +545,18 @@ pub async fn observe(
             }
             Step::Hold(sql) => {
                 let mut conn = env.connect().await?;
-                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = conn.run(sql, &[]).await {
+                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } =
+                    conn.run(sql, &[]).await
+                {
                     setup_error.get_or_insert((sql.clone(), message));
                 }
                 holders.push(conn);
             }
             Step::Concurrent(sql) => {
                 let mut conn = env.connect().await?;
-                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = conn.run(sql, &[]).await {
+                if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } =
+                    conn.run(sql, &[]).await
+                {
                     setup_error.get_or_insert((sql.clone(), message));
                 }
                 conn.run("COMMIT", &[]).await;
@@ -455,10 +567,20 @@ pub async fn observe(
     main.reset_paths();
     let outcome = main.run(&case.sql, &case.binds).await;
     let paths = main.paths();
-    let reuse = main.run(if dialect.is_mysql() { "SELECT 1" } else { "SELECT 1 FROM dual" }, &[]).await;
+    let reuse = main
+        .run(
+            if dialect.is_mysql() {
+                "SELECT 1"
+            } else {
+                "SELECT 1 FROM dual"
+            },
+            &[],
+        )
+        .await;
     let names = tables(group, case, dialect);
     let mutates = case.mutates();
-    let (mut verify, mut own, mut independent, mut after_close) = (None, State::new(), State::new(), State::new());
+    let (mut verify, mut own, mut independent, mut after_close) =
+        (None, State::new(), State::new(), State::new());
     let mut probes: Vec<(&'static str, ProbeReport)> = Vec::new();
     let closing;
     match close {
@@ -483,7 +605,10 @@ pub async fn observe(
                 let mut fresh = env.connect().await?;
                 fresh.run("ROLLBACK", &[]).await;
                 after_close = snapshot(fresh.as_mut(), &names, dialect).await;
-                probes.push(("after-rollback", probe_indexes(fresh.as_mut(), &after_close, dialect).await));
+                probes.push((
+                    "after-rollback",
+                    probe_indexes(fresh.as_mut(), &after_close, dialect).await,
+                ));
             }
         }
         Close::Commit => {
@@ -492,7 +617,10 @@ pub async fn observe(
             let mut fresh = env.connect().await?;
             fresh.run("ROLLBACK", &[]).await;
             after_close = snapshot(fresh.as_mut(), &names, dialect).await;
-            probes.push(("published", probe_indexes(fresh.as_mut(), &after_close, dialect).await));
+            probes.push((
+                "published",
+                probe_indexes(fresh.as_mut(), &after_close, dialect).await,
+            ));
         }
     }
     drop(main);
@@ -502,7 +630,10 @@ pub async fn observe(
         true => match env.durable().await? {
             Some(mut conn) => {
                 let state = snapshot(conn.as_mut(), &names, dialect).await;
-                probes.push(("reopened", probe_indexes(conn.as_mut(), &state, dialect).await));
+                probes.push((
+                    "reopened",
+                    probe_indexes(conn.as_mut(), &state, dialect).await,
+                ));
                 Some(state)
             }
             None => None,
@@ -549,11 +680,17 @@ async fn observe_target(
 
 fn lines(columns: &[Descriptor], rows: &[Vec<Cell>], dialect: Dialect) -> Vec<String> {
     let families: Vec<Family> = columns.iter().map(|c| c.family).collect();
-    rows.iter().map(|r| render_row(r, &families, dialect)).collect()
+    rows.iter()
+        .map(|r| render_row(r, &families, dialect))
+        .collect()
 }
 
 fn show(rows: &[String]) -> String {
-    let mut text: String = rows.iter().take(8).map(|r| format!("\n        {r}")).collect();
+    let mut text: String = rows
+        .iter()
+        .take(8)
+        .map(|r| format!("\n        {r}"))
+        .collect();
     if rows.len() > 8 {
         text.push_str(&format!("\n        … {} rows in all", rows.len()));
     }
@@ -585,7 +722,11 @@ pub fn check_expectation(case: &Case, seen: &Observed, dialect: Dialect) -> Vec<
     };
     let ordered = case.is_ordered();
     let typed = |o: &Outcome| match o {
-        Outcome::Rows { rows, .. } => rows.iter().map(|r| show_row(r)).collect::<Vec<_>>().join("\n"),
+        Outcome::Rows { rows, .. } => rows
+            .iter()
+            .map(|r| show_row(r))
+            .collect::<Vec<_>>()
+            .join("\n"),
         other => format!("{other:?}"),
     };
     let fail = |want: String| {
@@ -610,11 +751,16 @@ pub fn check_expectation(case: &Case, seen: &Observed, dialect: Dialect) -> Vec<
             let families: Vec<Family> = columns.iter().map(|c| c.family).collect();
             let same = want.len() == rows.len()
                 && if ordered {
-                    rows.iter().zip(want).all(|(r, w)| legacy_row_matches(r, &families, dialect, w))
+                    rows.iter()
+                        .zip(want)
+                        .all(|(r, w)| legacy_row_matches(r, &families, dialect, w))
                 } else {
                     let mut spare: Vec<&Vec<Cell>> = rows.iter().collect();
                     want.iter().all(|w| {
-                        match spare.iter().position(|r| legacy_row_matches(r, &families, dialect, w)) {
+                        match spare
+                            .iter()
+                            .position(|r| legacy_row_matches(r, &families, dialect, w))
+                        {
                             Some(i) => {
                                 spare.swap_remove(i);
                                 true
@@ -628,10 +774,12 @@ pub fn check_expectation(case: &Case, seen: &Observed, dialect: Dialect) -> Vec<
             }
         }
         (Expect::Rows(want), _) => out = fail(format!("rows:{}", show(want))),
-        (Expect::RowRegex(pattern), Outcome::Rows { columns, rows }) => match regex::Regex::new(pattern) {
-            Ok(re) if re.is_match(&lines(columns, rows, dialect).join("\n")) => {}
-            _ => out = fail(format!("a row matching `{pattern}`")),
-        },
+        (Expect::RowRegex(pattern), Outcome::Rows { columns, rows }) => {
+            match regex::Regex::new(pattern) {
+                Ok(re) if re.is_match(&lines(columns, rows, dialect).join("\n")) => {}
+                _ => out = fail(format!("a row matching `{pattern}`")),
+            }
+        }
         (Expect::RowRegex(pattern), _) => out = fail(format!("a row matching `{pattern}`")),
         (Expect::RowsExactly(n), Outcome::Rows { rows, .. }) if rows.len() == *n => {}
         (Expect::RowsExactly(n), _) => out = fail(format!("{n} rows")),
@@ -647,7 +795,9 @@ pub fn check_expectation(case: &Case, seen: &Observed, dialect: Dialect) -> Vec<
                 .and_then(|d| d.parse::<u32>().ok())
             {
                 Some(want) => want == *code,
-                None => message.to_ascii_lowercase().contains(&token.to_ascii_lowercase()),
+                None => message
+                    .to_ascii_lowercase()
+                    .contains(&token.to_ascii_lowercase()),
             };
             if !matched {
                 out = fail(format!("error {token}"));
@@ -659,7 +809,8 @@ pub fn check_expectation(case: &Case, seen: &Observed, dialect: Dialect) -> Vec<
         let ok = match got {
             Outcome::Rows { columns, rows } => {
                 let families: Vec<Family> = columns.iter().map(|c| c.family).collect();
-                rows.first().is_some_and(|r| legacy_row_matches(r, &families, dialect, want))
+                rows.first()
+                    .is_some_and(|r| legacy_row_matches(r, &families, dialect, want))
             }
             _ => false,
         };
@@ -667,9 +818,14 @@ pub fn check_expectation(case: &Case, seen: &Observed, dialect: Dialect) -> Vec<
             out.push(Mismatch::new(
                 Stage::Execute,
                 "verify-differs",
-                format!("verify expected {want}; got {}", describe_legacy(got, dialect)),
+                format!(
+                    "verify expected {want}; got {}",
+                    describe_legacy(got, dialect)
+                ),
                 match got {
-                    Outcome::Rows { rows, .. } => rows.first().map(|r| show_row(r)).unwrap_or_default(),
+                    Outcome::Rows { rows, .. } => {
+                        rows.first().map(|r| show_row(r)).unwrap_or_default()
+                    }
                     other => outcome_canon(other),
                 },
             ));
@@ -728,7 +884,9 @@ fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
                 out.push(Mismatch::new(
                     Stage::Execute,
                     "state-error",
-                    format!("snapshot `{what}` failed with code {code} though the case removes no table"),
+                    format!(
+                        "snapshot `{what}` failed with code {code} though the case removes no table"
+                    ),
                     format!("{what}:{code}"),
                 ));
             }
@@ -739,13 +897,21 @@ fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
             out.push(Mismatch::new(
                 Stage::Describe,
                 "bad-order-key",
-                format!("-- order-keys names column {bad} but the result has {} column(s)", columns.len()),
+                format!(
+                    "-- order-keys names column {bad} but the result has {} column(s)",
+                    columns.len()
+                ),
                 format!("{bad}/{}", columns.len()),
             ));
         }
         for (view, probe) in &pass.probes {
             for e in &probe.errors {
-                out.push(Mismatch::new(Stage::Execute, "index-probe", format!("index probe ({view}): {e}"), format!("{view}:{e}")));
+                out.push(Mismatch::new(
+                    Stage::Execute,
+                    "index-probe",
+                    format!("index probe ({view}): {e}"),
+                    format!("{view}:{e}"),
+                ));
             }
         }
         if let Some((sql, message)) = &pass.setup_error {
@@ -757,7 +923,12 @@ fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
             ));
         }
         for e in &pass.relation_errors {
-            out.push(Mismatch::new(Stage::Execute, "clock-relation", format!("clock relation: {e}"), e.clone()));
+            out.push(Mismatch::new(
+                Stage::Execute,
+                "clock-relation",
+                format!("clock relation: {e}"),
+                e.clone(),
+            ));
         }
         let usable = matches!(
             &pass.reuse,
@@ -767,7 +938,10 @@ fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
             out.push(Mismatch::new(
                 Stage::Reuse,
                 "session-not-reusable",
-                format!("session not reusable: {}", describe(&pass.reuse, |c| format!("code {c}"))),
+                format!(
+                    "session not reusable: {}",
+                    describe(&pass.reuse, |c| format!("code {c}"))
+                ),
                 outcome_canon(&pass.reuse),
             ));
         }
@@ -778,7 +952,8 @@ fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
                     out.push(Mismatch::new(
                         Stage::Rollback,
                         "rollback-leaves-state",
-                        "state after ROLLBACK differs from what an independent session saw".to_string(),
+                        "state after ROLLBACK differs from what an independent session saw"
+                            .to_string(),
                         "after-rollback".to_string(),
                     ));
                 }
@@ -826,8 +1001,14 @@ pub fn diff(
     let mut out = compare_outcomes(
         &case.order(),
         dialect,
-        OutcomeSide { outcome: &want.rollback.outcome, caps: &want.rollback.caps },
-        OutcomeSide { outcome: &got.rollback.outcome, caps: &got.rollback.caps },
+        OutcomeSide {
+            outcome: &want.rollback.outcome,
+            caps: &want.rollback.caps,
+        },
+        OutcomeSide {
+            outcome: &got.rollback.outcome,
+            caps: &got.rollback.caps,
+        },
         strict,
         used,
         &label,
@@ -836,29 +1017,62 @@ pub fn diff(
     out.extend(compare_outcomes(
         &Order::Ordered,
         dialect,
-        OutcomeSide { outcome: &w.closing, caps: &w.caps },
-        OutcomeSide { outcome: &g.closing, caps: &g.caps },
+        OutcomeSide {
+            outcome: &w.closing,
+            caps: &w.caps,
+        },
+        OutcomeSide {
+            outcome: &g.closing,
+            caps: &g.caps,
+        },
         false,
         used,
         &label,
     ));
     for (kind, stage, a, b) in [
         ("state-own", Stage::Execute, &w.own, &g.own),
-        ("state-independent", Stage::Execute, &w.independent, &g.independent),
-        ("state-after-rollback", Stage::Rollback, &w.after_close, &g.after_close),
+        (
+            "state-independent",
+            Stage::Execute,
+            &w.independent,
+            &g.independent,
+        ),
+        (
+            "state-after-rollback",
+            Stage::Rollback,
+            &w.after_close,
+            &g.after_close,
+        ),
     ] {
-        out.extend(compare_state(kind, stage, dialect, a, b, expected, used, &label));
+        out.extend(compare_state(
+            kind, stage, dialect, a, b, expected, used, &label,
+        ));
     }
     if let (Some(a), Some(b)) = (&w.reopened, &g.reopened) {
-        out.extend(compare_state("state-reopened", Stage::Rollback, dialect, a, b, expected, used, &label));
+        out.extend(compare_state(
+            "state-reopened",
+            Stage::Rollback,
+            dialect,
+            a,
+            b,
+            expected,
+            used,
+            &label,
+        ));
     }
     if let (Some(a), Some(b)) = (&w.verify, &g.verify) {
         out.extend(
             compare_outcomes(
                 &Order::Ordered,
                 dialect,
-                OutcomeSide { outcome: a, caps: &w.caps },
-                OutcomeSide { outcome: b, caps: &g.caps },
+                OutcomeSide {
+                    outcome: a,
+                    caps: &w.caps,
+                },
+                OutcomeSide {
+                    outcome: b,
+                    caps: &g.caps,
+                },
                 false,
                 used,
                 &label,
@@ -875,15 +1089,39 @@ pub fn diff(
         out.extend(compare_outcomes(
             &Order::Ordered,
             dialect,
-            OutcomeSide { outcome: &wc.closing, caps: &wc.caps },
-            OutcomeSide { outcome: &gc.closing, caps: &gc.caps },
+            OutcomeSide {
+                outcome: &wc.closing,
+                caps: &wc.caps,
+            },
+            OutcomeSide {
+                outcome: &gc.closing,
+                caps: &gc.caps,
+            },
             false,
             used,
             &label,
         ));
-        out.extend(compare_state("state-published", Stage::Commit, dialect, &wc.after_close, &gc.after_close, expected, used, &label));
+        out.extend(compare_state(
+            "state-published",
+            Stage::Commit,
+            dialect,
+            &wc.after_close,
+            &gc.after_close,
+            expected,
+            used,
+            &label,
+        ));
         if let (Some(a), Some(b)) = (&wc.reopened, &gc.reopened) {
-            out.extend(compare_state("state-reopened", Stage::Commit, dialect, a, b, expected, used, &label));
+            out.extend(compare_state(
+                "state-reopened",
+                Stage::Commit,
+                dialect,
+                a,
+                b,
+                expected,
+                used,
+                &label,
+            ));
         }
     }
     out
@@ -903,10 +1141,21 @@ pub struct Failure {
 
 impl Failure {
     fn new(target: &str, m: Mismatch) -> Self {
-        Self { target: target.into(), stage: m.stage, signature: m.signature(), detail: m.detail.clone() }
+        Self {
+            target: target.into(),
+            stage: m.stage,
+            signature: m.signature(),
+            detail: m.detail.clone(),
+        }
     }
     pub fn line(&self) -> String {
-        format!("[{}] {}: {}  <{}>", self.target, self.stage.label(), self.detail, self.signature)
+        format!(
+            "[{}] {}: {}  <{}>",
+            self.target,
+            self.stage.label(),
+            self.detail,
+            self.signature
+        )
     }
 }
 
@@ -934,7 +1183,8 @@ pub struct CaseReport {
 
 /// Stages a pass actually observed, given what its driver exposes.
 fn observed_stages(obs: &Observation) -> BTreeSet<Stage> {
-    let mut stages: BTreeSet<Stage> = [Stage::Setup, Stage::Execute, Stage::Reuse, Stage::Rollback].into();
+    let mut stages: BTreeSet<Stage> =
+        [Stage::Setup, Stage::Execute, Stage::Reuse, Stage::Rollback].into();
     let caps = &obs.rollback.caps;
     if caps.prepare {
         stages.insert(Stage::Prepare);
@@ -949,14 +1199,23 @@ fn observed_stages(obs: &Observation) -> BTreeSet<Stage> {
                 stages.insert(Stage::LaterFetch);
             }
         }
-        Outcome::Error { stage: Stage::Prepare, .. } => {
+        Outcome::Error {
+            stage: Stage::Prepare,
+            ..
+        } => {
             stages.remove(&Stage::Execute);
         }
-        Outcome::Error { stage: Stage::FirstFetch, .. } => {
+        Outcome::Error {
+            stage: Stage::FirstFetch,
+            ..
+        } => {
             stages.insert(Stage::Describe);
             stages.insert(Stage::FirstFetch);
         }
-        Outcome::Error { stage: Stage::LaterFetch, .. } => {
+        Outcome::Error {
+            stage: Stage::LaterFetch,
+            ..
+        } => {
             stages.extend([Stage::Describe, Stage::FirstFetch, Stage::LaterFetch]);
         }
         _ => {}
@@ -1006,19 +1265,37 @@ pub async fn run_group(
         for (target, unseeded) in targets.iter_mut().zip(&unseeded) {
             let name = target.name().to_string();
             if let Some(e) = unseeded {
-                report.skipped.push((name.clone(), format!("fixture failed: {e}")));
+                report
+                    .skipped
+                    .push((name.clone(), format!("fixture failed: {e}")));
                 report.failures.push(Failure::new(
                     &name,
-                    Mismatch::new(Stage::Setup, "fixture-failed", format!("fixture failed: {e}"), format!("fixture:{}", group.name)),
+                    Mismatch::new(
+                        Stage::Setup,
+                        "fixture-failed",
+                        format!("fixture failed: {e}"),
+                        format!("fixture:{}", group.name),
+                    ),
                 ));
                 report.observed.insert((name, Stage::Setup));
                 continue;
             }
             let reference = target.is_reference();
             let seen = async {
-                let rollback = observe_target(target.as_mut(), group, case, dialect, Close::Rollback, dirty).await?;
+                let rollback = observe_target(
+                    target.as_mut(),
+                    group,
+                    case,
+                    dialect,
+                    Close::Rollback,
+                    dirty,
+                )
+                .await?;
                 let commit = if case.mutates() {
-                    Some(observe_target(target.as_mut(), group, case, dialect, Close::Commit, true).await?)
+                    Some(
+                        observe_target(target.as_mut(), group, case, dialect, Close::Commit, true)
+                            .await?,
+                    )
                 } else {
                     None
                 };
@@ -1031,7 +1308,12 @@ pub async fn run_group(
                     report.skipped.push((name.clone(), e.clone()));
                     report.failures.push(Failure::new(
                         &name,
-                        Mismatch::new(Stage::Setup, "target-skipped", format!("target did not run the case: {e}"), e.clone()),
+                        Mismatch::new(
+                            Stage::Setup,
+                            "target-skipped",
+                            format!("target did not run the case: {e}"),
+                            e.clone(),
+                        ),
                     ));
                     report.observed.insert((name, Stage::Setup));
                     continue;
@@ -1076,18 +1358,28 @@ pub async fn run_group(
             match &first {
                 // Without a reference the authored golden judges every
                 // target; TrixDB is never the source of a golden.
-                Some((_, true, want)) => found.extend(diff(case, dialect, want, &seen, true, &mut used)),
+                Some((_, true, want)) => {
+                    found.extend(diff(case, dialect, want, &seen, true, &mut used))
+                }
                 Some((from, false, want)) => {
                     found.extend(check_expectation(case, &seen.rollback, dialect));
-                    found.extend(diff(case, dialect, want, &seen, false, &mut used).into_iter().map(|mut m| {
-                        m.detail = format!("vs {from}: {}", m.detail);
-                        m
-                    }));
+                    found.extend(
+                        diff(case, dialect, want, &seen, false, &mut used)
+                            .into_iter()
+                            .map(|mut m| {
+                                m.detail = format!("vs {from}: {}", m.detail);
+                                m
+                            }),
+                    );
                 }
-                None if reference => found.extend(check_expectation(case, &seen.rollback, dialect).into_iter().map(|mut m| {
-                    m.detail = format!("corpus disagrees with the reference: {}", m.detail);
-                    m
-                })),
+                None if reference => found.extend(
+                    check_expectation(case, &seen.rollback, dialect)
+                        .into_iter()
+                        .map(|mut m| {
+                            m.detail = format!("corpus disagrees with the reference: {}", m.detail);
+                            m
+                        }),
+                ),
                 None => found.extend(check_expectation(case, &seen.rollback, dialect)),
             }
             for conv in used {
@@ -1111,6 +1403,10 @@ pub async fn run_group(
 
 /// Test hook: the clock check of one result column 0 against `now`.
 #[cfg(test)]
-pub(crate) fn check_clock_for_test(outcome: &mut Outcome, now: chrono::NaiveDateTime, errors: &mut Vec<String>) {
+pub(crate) fn check_clock_for_test(
+    outcome: &mut Outcome,
+    now: chrono::NaiveDateTime,
+    errors: &mut Vec<String>,
+) {
     check_clock(outcome, ColumnRef::Index(0), now, "result", errors);
 }

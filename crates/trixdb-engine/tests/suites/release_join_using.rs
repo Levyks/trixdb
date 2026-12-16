@@ -203,12 +203,9 @@ fn multi_key_using_coalesces_each_key() {
         .unwrap();
     s.execute("CREATE TABLE y(k1 INTEGER, k2 INTEGER, yv INTEGER)", &[])
         .unwrap();
-    s.execute("INSERT INTO x VALUES(1, 1, 10)", &[])
-        .unwrap();
-    s.execute("INSERT INTO y VALUES(1, 1, 20)", &[])
-        .unwrap();
-    s.execute("INSERT INTO y VALUES(2, 2, 40)", &[])
-        .unwrap();
+    s.execute("INSERT INTO x VALUES(1, 1, 10)", &[]).unwrap();
+    s.execute("INSERT INTO y VALUES(1, 1, 20)", &[]).unwrap();
+    s.execute("INSERT INTO y VALUES(2, 2, 40)", &[]).unwrap();
     s.execute("COMMIT", &[]).unwrap();
     let result = rows(
         s.execute(

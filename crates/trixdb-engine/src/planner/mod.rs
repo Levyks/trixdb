@@ -34,19 +34,19 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use trixdb_frontend_support::CatalogScope;
 use crate::config::LanguageState;
-use crate::dialect::{object_name_parts, resolve_schema_name};
 use crate::dialect::normalize_ident;
+use crate::dialect::{object_name_parts, resolve_schema_name};
 use trixdb_executor::operators::collect;
 use trixdb_executor::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalQuery, PlannedQuery,
     build_query_executor,
 };
+use trixdb_frontend_support::CatalogScope;
 use trixdb_planner::logical::{self, PlanPayload};
 
-use trixdb_ir::expr::map_bound_children;
 pub(crate) use program::QueryProgram;
+use trixdb_ir::expr::map_bound_children;
 
 /// What this frontend plans after binding: captured subquery syntax, the
 /// language state a view body was bound under, and the bodies evaluated while
@@ -488,7 +488,10 @@ pub(crate) fn analyze_query_column_usage(
 /// Hidden key columns of function-based indexes are always read, because the
 /// lowering that points expressions at them runs after usage analysis.
 fn is_function_index_column(column: &crate::catalog::ColumnDef) -> bool {
-    column.hidden && column.name.starts_with(trixdb_catalog::FUNCTION_INDEX_PREFIX)
+    column.hidden
+        && column
+            .name
+            .starts_with(trixdb_catalog::FUNCTION_INDEX_PREFIX)
 }
 
 pub(crate) fn output_reachability_for_table(

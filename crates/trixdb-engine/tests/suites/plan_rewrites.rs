@@ -47,7 +47,11 @@ fn where_on_the_extended_side_keeps_only_matched_rows() {
         "r.id IN (7, 8)",
         "r.id = 7 OR r.k = 10",
     ] {
-        assert_eq!(count(&mut session, &format!("{from} WHERE {filter}")), 1, "{filter}");
+        assert_eq!(
+            count(&mut session, &format!("{from} WHERE {filter}")),
+            1,
+            "{filter}"
+        );
     }
     // Predicates that hold over NULL keep the unmatched rows.
     for (filter, expected) in [
@@ -84,7 +88,10 @@ fn distinct_over_grouping_columns_returns_each_group_once() {
     let engine = Engine::new(Storage::in_memory().unwrap()).unwrap();
     let mut session = seeded(&engine);
     assert_eq!(
-        count(&mut session, "SELECT DISTINCT k, COUNT(*) FROM l GROUP BY k"),
+        count(
+            &mut session,
+            "SELECT DISTINCT k, COUNT(*) FROM l GROUP BY k"
+        ),
         3
     );
     assert_eq!(count(&mut session, "SELECT DISTINCT COUNT(*) FROM l"), 1);

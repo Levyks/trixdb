@@ -6,7 +6,7 @@
 use serde_json::Value as Json;
 use trixdb_core::{DbError, FunctionFault, Row, Value};
 
-use super::{ExprList, ExprRef, ExprKind};
+use super::{ExprKind, ExprList, ExprRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonFunc {
@@ -106,7 +106,10 @@ fn parse_steps<'t>(mut rest: &'t str, path: &'t str) -> Result<(Vec<Step>, &'t s
             });
             rest = after;
         } else if let Some(after) = rest.strip_prefix('?') {
-            let after = after.trim_start().strip_prefix('(').ok_or_else(|| invalid_path(path))?;
+            let after = after
+                .trim_start()
+                .strip_prefix('(')
+                .ok_or_else(|| invalid_path(path))?;
             let mut parser = CondParser { rest: after, path };
             let cond = parser.or()?;
             rest = parser
@@ -214,12 +217,16 @@ impl<'t> CondParser<'t> {
             return Ok(Operand::Path(steps));
         }
         if let Some(after) = trimmed.strip_prefix('"') {
-            let (text, rest) = after.split_once('"').ok_or_else(|| invalid_path(self.path))?;
+            let (text, rest) = after
+                .split_once('"')
+                .ok_or_else(|| invalid_path(self.path))?;
             self.rest = rest;
             return Ok(Operand::Lit(Json::String(text.to_string())));
         }
         if let Some(after) = trimmed.strip_prefix('\'') {
-            let (text, rest) = after.split_once('\'').ok_or_else(|| invalid_path(self.path))?;
+            let (text, rest) = after
+                .split_once('\'')
+                .ok_or_else(|| invalid_path(self.path))?;
             self.rest = rest;
             return Ok(Operand::Lit(Json::String(text.to_string())));
         }
@@ -272,10 +279,10 @@ fn compare_json(left: &Json, op: CmpOp, right: &Json) -> bool {
         _ => None,
     };
     match (ordering, op) {
-        (None, CmpOp::Ne) => !matches!(
-            (left, right),
-            (Json::Number(_), Json::Number(_))
-        ) && std::mem::discriminant(left) != std::mem::discriminant(right),
+        (None, CmpOp::Ne) => {
+            !matches!((left, right), (Json::Number(_), Json::Number(_)))
+                && std::mem::discriminant(left) != std::mem::discriminant(right)
+        }
         (None, _) => false,
         (Some(o), CmpOp::Eq) => o == Ordering::Equal,
         (Some(o), CmpOp::Ne) => o != Ordering::Equal,
@@ -373,8 +380,12 @@ fn eval_spec(
         return Ok(None);
     };
     let mut defaults = args.range(3..).iter();
-    let default_empty = (on_empty == Act::Default).then(|| defaults.next()).flatten();
-    let default_error = (on_error == Act::Default).then(|| defaults.next()).flatten();
+    let default_empty = (on_empty == Act::Default)
+        .then(|| defaults.next())
+        .flatten();
+    let default_error = (on_error == Act::Default)
+        .then(|| defaults.next())
+        .flatten();
     let name = match func {
         JsonFunc::Value => "JSON_VALUE",
         JsonFunc::Query => "JSON_QUERY",
@@ -412,7 +423,12 @@ fn eval_spec(
     }
     let steps = parse_path(&texts[1])?;
     let Ok(doc) = serde_json::from_str::<Json>(&texts[0]) else {
-        return fail(on_error, default_error, DbError::Function(FunctionFault::JsonSyntax)).map(Some);
+        return fail(
+            on_error,
+            default_error,
+            DbError::Function(FunctionFault::JsonSyntax),
+        )
+        .map(Some);
     };
     let matches = select(&doc, &steps);
     let value = match func {
@@ -440,7 +456,9 @@ fn eval_spec(
         },
         JsonFunc::Query => {
             let wrap = |items: &[&Json]| {
-                Value::Varchar(Json::Array(items.iter().map(|item| (*item).clone()).collect()).to_string())
+                Value::Varchar(
+                    Json::Array(items.iter().map(|item| (*item).clone()).collect()).to_string(),
+                )
             };
             match (wrapper, matches.as_slice()) {
                 (Wrapper::Unconditional, items) => wrap(items),
@@ -539,7 +557,10 @@ pub(super) fn eval(
                 if values.len() == 2 && !wildcard {
                     spaced(matches[0], &mut out);
                 } else {
-                    spaced(&Json::Array(matches.into_iter().cloned().collect()), &mut out);
+                    spaced(
+                        &Json::Array(matches.into_iter().cloned().collect()),
+                        &mut out,
+                    );
                 }
                 text(out)
             }

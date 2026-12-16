@@ -406,14 +406,9 @@ impl DataType {
             .transpose()?;
         let scale = scale
             .map(|s| {
-                i8::try_from(s)
-                    .ok()
-                    .filter(|s| *s >= -84)
-                    .ok_or_else(|| {
-                        DbError::TypeMismatch(format!(
-                            "numeric scale {s} is out of range (-84 to 127)"
-                        ))
-                    })
+                i8::try_from(s).ok().filter(|s| *s >= -84).ok_or_else(|| {
+                    DbError::TypeMismatch(format!("numeric scale {s} is out of range (-84 to 127)"))
+                })
             })
             .transpose()?;
         Ok(Self::Decimal { precision, scale })

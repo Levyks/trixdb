@@ -61,7 +61,12 @@ const QUERIES: [&str; 4] = [
 ];
 
 fn binds() -> [Value; 4] {
-    [Value::Int64(1), Value::Int64(3), Value::Int64(19), Value::Null]
+    [
+        Value::Int64(1),
+        Value::Int64(3),
+        Value::Int64(19),
+        Value::Null,
+    ]
 }
 
 #[test]
@@ -253,7 +258,10 @@ fn distinct_over_a_unique_key_returns_every_row_once() {
     for (sql, expected) in [
         ("SELECT DISTINCT id, grp FROM a WHERE grp >= ?", 40),
         ("SELECT DISTINCT grp FROM a WHERE grp >= ?", 4),
-        ("SELECT DISTINCT id FROM b WHERE aid >= ? ORDER BY id DESC", 40),
+        (
+            "SELECT DISTINCT id FROM b WHERE aid >= ? ORDER BY id DESC",
+            40,
+        ),
         ("SELECT DISTINCT aid FROM b WHERE aid >= ? ORDER BY aid", 20),
     ] {
         assert_eq!(
@@ -324,15 +332,22 @@ fn recursive_and_lateral_queries_compile_once_and_see_later_rows() {
     session
         .execute("INSERT INTO a VALUES(41, 1, 'late')", &[])
         .unwrap();
-    assert_eq!(rows(&mut session, lateral, &[Value::Int64(0)]).len(), before.len() + 1);
+    assert_eq!(
+        rows(&mut session, lateral, &[Value::Int64(0)]).len(),
+        before.len() + 1
+    );
 }
 
 #[test]
 fn compiled_write_access_holds_and_fails_its_guards() {
     let engine = Engine::in_memory().unwrap();
     let mut session = seed(&engine);
-    let update = session.prepare("UPDATE a SET grp = grp + 100 WHERE id = ?").unwrap();
-    let delete = session.prepare("DELETE FROM b WHERE aid >= ? AND aid <= ?").unwrap();
+    let update = session
+        .prepare("UPDATE a SET grp = grp + 100 WHERE id = ?")
+        .unwrap();
+    let delete = session
+        .prepare("DELETE FROM b WHERE aid >= ? AND aid <= ?")
+        .unwrap();
     // A key, a value no row holds, NULL and an inexact value that both fail
     // the key guard, then a key again.
     for value in [
@@ -392,9 +407,18 @@ fn direct_plans_match_the_generic_program() {
     });
     let cases: [(&str, Vec<Value>); 6] = [
         ("SELECT name FROM a WHERE id = ?", vec![Value::Int64(7)]),
-        ("SELECT name, grp AS g FROM a WHERE id = ? AND grp > -1", vec![Value::Int64(7)]),
-        ("SELECT a.name FROM a WHERE ? = a.id AND name <> 'n1'", vec![Value::Int64(1)]),
-        ("SELECT id FROM b WHERE aid = ? ORDER BY aid", vec![Value::Int64(3)]),
+        (
+            "SELECT name, grp AS g FROM a WHERE id = ? AND grp > -1",
+            vec![Value::Int64(7)],
+        ),
+        (
+            "SELECT a.name FROM a WHERE ? = a.id AND name <> 'n1'",
+            vec![Value::Int64(1)],
+        ),
+        (
+            "SELECT id FROM b WHERE aid = ? ORDER BY aid",
+            vec![Value::Int64(3)],
+        ),
         ("SELECT id, id FROM a WHERE id = ?", vec![Value::Int64(9)]),
         ("SELECT name FROM a WHERE id = ?", vec![Value::Null]),
     ];
@@ -410,7 +434,8 @@ fn direct_plans_match_the_generic_program() {
         assert_eq!(direct.plan_stats().simple_selects, 2, "{sql}");
     }
     // A correlated body names its outer column without a qualifier.
-    let sql = "SELECT id, (SELECT COUNT(*) FROM b WHERE aid = grp) FROM a WHERE id <= ? ORDER BY id";
+    let sql =
+        "SELECT id, (SELECT COUNT(*) FROM b WHERE aid = grp) FROM a WHERE id <= ? ORDER BY id";
     assert_eq!(
         rows(&mut direct, sql, &[Value::Int64(6)]),
         rows(&mut generic, sql, &[Value::Int64(6)]),

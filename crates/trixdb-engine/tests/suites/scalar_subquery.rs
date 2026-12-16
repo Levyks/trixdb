@@ -8,10 +8,16 @@ fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
-        .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, owner VARCHAR2(30), kind VARCHAR2(30))", &[])
+        .execute(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, owner VARCHAR2(30), kind VARCHAR2(30))",
+            &[],
+        )
         .unwrap();
     session
-        .execute("CREATE TABLE kinds(name VARCHAR2(30) PRIMARY KEY, label VARCHAR2(30))", &[])
+        .execute(
+            "CREATE TABLE kinds(name VARCHAR2(30) PRIMARY KEY, label VARCHAR2(30))",
+            &[],
+        )
         .unwrap();
     for sql in [
         "INSERT INTO items VALUES(1, 'SCOTT', 'alpha')",
@@ -48,9 +54,21 @@ fn correlated_scalar_subquery_per_row() {
          FROM items i ORDER BY i.id",
     );
     assert_eq!(result.len(), 3);
-    assert!(matches!(&result[0][1], Value::Varchar(v) if v.as_str() == "first-kind"), "row 1 correlated: {:?}", result[0]);
-    assert!(matches!(&result[1][1], Value::Varchar(v) if v.as_str() == "second-kind"), "row 2 correlated: {:?}", result[1]);
-    assert!(matches!(&result[2][1], Value::Null), "no match yields NULL, not an error: {:?}", result[2]);
+    assert!(
+        matches!(&result[0][1], Value::Varchar(v) if v.as_str() == "first-kind"),
+        "row 1 correlated: {:?}",
+        result[0]
+    );
+    assert!(
+        matches!(&result[1][1], Value::Varchar(v) if v.as_str() == "second-kind"),
+        "row 2 correlated: {:?}",
+        result[1]
+    );
+    assert!(
+        matches!(&result[2][1], Value::Null),
+        "no match yields NULL, not an error: {:?}",
+        result[2]
+    );
 }
 
 #[test]
@@ -62,22 +80,35 @@ fn uncorrelated_scalar_subquery_executes_once() {
     );
     assert_eq!(result.len(), 3);
     for row in &result {
-        assert!(matches!(row[1], Value::Int64(2) | Value::Decimal(_)), "count cached per row: {row:?}");
+        assert!(
+            matches!(row[1], Value::Int64(2) | Value::Decimal(_)),
+            "count cached per row: {row:?}"
+        );
     }
 }
 
 #[test]
 fn multirow_subquery_is_ora_01427() {
     let mut s = fixture();
-    let err = s
-        .execute("SELECT i.id, (SELECT k.label FROM kinds k) FROM items i", &[]);
+    let err = s.execute(
+        "SELECT i.id, (SELECT k.label FROM kinds k) FROM items i",
+        &[],
+    );
     let check = |e: &trixdb_core::DbError| {
         assert!(
             matches!(e, trixdb_core::DbError::SingleRowSubqueryMultiRow),
             "structured SingleRowSubqueryMultiRow expected, got {e:?}"
         );
-        assert_eq!(trixdb_engine::dialect::oracle::code(e), 1427, "exact Oracle vendor code");
-        assert_eq!(trixdb_engine::dialect::mysql::code(e), 1242, "MySQL analogue");
+        assert_eq!(
+            trixdb_engine::dialect::oracle::code(e),
+            1427,
+            "exact Oracle vendor code"
+        );
+        assert_eq!(
+            trixdb_engine::dialect::mysql::code(e),
+            1242,
+            "MySQL analogue"
+        );
     };
     match err {
         Err(e) => check(&e),
@@ -96,8 +127,10 @@ fn multirow_subquery_is_ora_01427() {
 #[test]
 fn multi_column_subquery_rejected_at_plan_time() {
     let mut s = fixture();
-    let err = s
-        .execute("SELECT i.id, (SELECT k.name, k.label FROM kinds k WHERE k.name = i.kind) FROM items i", &[]);
+    let err = s.execute(
+        "SELECT i.id, (SELECT k.name, k.label FROM kinds k WHERE k.name = i.kind) FROM items i",
+        &[],
+    );
     let e = match err {
         Err(e) => e,
         Ok(execution) => {
@@ -114,7 +147,11 @@ fn multi_column_subquery_rejected_at_plan_time() {
         matches!(e, trixdb_core::DbError::SubqueryTooManyColumns { found: 2 }),
         "structured SubqueryTooManyColumns, got {e:?}"
     );
-    assert_eq!(trixdb_engine::dialect::oracle::code(&e), 913, "exact Oracle vendor code");
+    assert_eq!(
+        trixdb_engine::dialect::oracle::code(&e),
+        913,
+        "exact Oracle vendor code"
+    );
 }
 
 #[test]
@@ -122,8 +159,11 @@ fn driver_decode_scalar_shape() {
     // The exact getColumns idiom: correlated subquery feeding a DECODE
     // cascade over an empty type relation falls to the generic fallback.
     let mut s = fixture();
-    s.execute("CREATE TABLE types_tab(type_name VARCHAR2(30), typecode VARCHAR2(30))", &[])
-        .unwrap();
+    s.execute(
+        "CREATE TABLE types_tab(type_name VARCHAR2(30), typecode VARCHAR2(30))",
+        &[],
+    )
+    .unwrap();
     s.commit().unwrap();
     let result = rows(
         &mut s,
@@ -133,7 +173,10 @@ fn driver_decode_scalar_shape() {
     );
     assert_eq!(result.len(), 3);
     for row in &result {
-        assert!(matches!(row[0], Value::Int64(1111)), "empty type relation falls back: {row:?}");
+        assert!(
+            matches!(row[0], Value::Int64(1111)),
+            "empty type relation falls back: {row:?}"
+        );
     }
 }
 
@@ -141,14 +184,16 @@ fn driver_decode_scalar_shape() {
 fn scalar_subquery_in_where_filters_correctly() {
     let mut s = fixture();
     // Uncorrelated scalar in WHERE: rows matching the single subquery value.
-    let rows = rows(&mut s, "SELECT i.id FROM items i WHERE i.id = (SELECT 1 FROM dual)");
+    let rows = rows(
+        &mut s,
+        "SELECT i.id FROM items i WHERE i.id = (SELECT 1 FROM dual)",
+    );
     assert_eq!(rows.len(), 1, "exactly one row has id 1, got {rows:?}");
     // Correlated scalar in WHERE rides the same capture pipeline.
-    let execution = s
-        .execute(
-            "SELECT i.id FROM items i WHERE i.id = (SELECT MAX(d.id) FROM dual d WHERE 1 = 1)",
-            &[],
-        );
+    let execution = s.execute(
+        "SELECT i.id FROM items i WHERE i.id = (SELECT MAX(d.id) FROM dual d WHERE 1 = 1)",
+        &[],
+    );
     // Shape validity matters less than honesty: either correct rows or a
     // honest unsupported Ã¢â‚¬â€ never silent wrong rows.
     if let Ok(execution) = execution {
@@ -207,10 +252,26 @@ fn correlated_fast_path_matches_unindexed_and_covers_nulls_composite_binds() {
              ORDER BY o.id",
         );
         assert_eq!(composite.len(), 4, "indexed={indexed}");
-        assert_eq!(composite[0], vec![Value::Int64(1), Value::Varchar("match-10-x".into()), Value::Int64(1)]);
-        assert_eq!(composite[1], vec![Value::Int64(2), Value::Null, Value::Int64(0)]);
-        assert_eq!(composite[2], vec![Value::Int64(3), Value::Null, Value::Int64(0)]);
-        assert_eq!(composite[3], vec![Value::Int64(4), Value::Null, Value::Int64(0)]);
+        assert_eq!(
+            composite[0],
+            vec![
+                Value::Int64(1),
+                Value::Varchar("match-10-x".into()),
+                Value::Int64(1)
+            ]
+        );
+        assert_eq!(
+            composite[1],
+            vec![Value::Int64(2), Value::Null, Value::Int64(0)]
+        );
+        assert_eq!(
+            composite[2],
+            vec![Value::Int64(3), Value::Null, Value::Int64(0)]
+        );
+        assert_eq!(
+            composite[3],
+            vec![Value::Int64(4), Value::Null, Value::Int64(0)]
+        );
 
         // EXISTS / NOT EXISTS with binds mixed with outer references.
         let exec = s
@@ -224,8 +285,17 @@ fn correlated_fast_path_matches_unindexed_and_covers_nulls_composite_binds() {
         let Outcome::Rows(cursor) = exec.outcome else {
             panic!("expected rows");
         };
-        let exists_rows: Vec<Vec<Value>> = cursor.into_rows().unwrap().into_iter().map(|r| r.values).collect();
-        assert_eq!(exists_rows, vec![vec![Value::Int64(5)]], "indexed={indexed}");
+        let exists_rows: Vec<Vec<Value>> = cursor
+            .into_rows()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(
+            exists_rows,
+            vec![vec![Value::Int64(5)]],
+            "indexed={indexed}"
+        );
 
         // Short-circuit skips multi-row row 5, while selected multi-row row 5 raises ORA-01427.
         let safe = rows(
@@ -254,8 +324,10 @@ fn correlated_fast_path_matches_unindexed_and_covers_nulls_composite_binds() {
                 cursor.into_rows().unwrap_err()
             }
         };
-        assert_eq!(trixdb_engine::dialect::oracle::code(&err), 1427, "indexed={indexed}: {err:?}");
+        assert_eq!(
+            trixdb_engine::dialect::oracle::code(&err),
+            1427,
+            "indexed={indexed}: {err:?}"
+        );
     }
 }
-
-

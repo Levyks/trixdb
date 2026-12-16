@@ -2,8 +2,8 @@
 //! Production operators in this crate and the remaining scan/filter/sort
 //! adapters in `trixdb-sql` both use these types.
 
-use trixdb_core::numeric::{NumericDomain, coerce_key_value};
 use std::sync::Arc;
+use trixdb_core::numeric::{NumericDomain, coerce_key_value};
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
@@ -305,17 +305,11 @@ impl OperatorLimits {
     /// Account one input row that IS the retention — build-side hash join
     /// rows and sort buffer rows are kept whole, so their estimated bytes
     /// are the workspace charge. Cancellation polls at the same cadence.
-    pub fn account_row(
-        &mut self,
-        examined: u64,
-        row: &Row,
-        operator: &str,
-    ) -> Result<(), DbError> {
+    pub fn account_row(&mut self, examined: u64, row: &Row, operator: &str) -> Result<(), DbError> {
         self.poll_cancel(examined)?;
         self.charge_workspace(estimate_row_bytes(row), operator)
     }
 }
-
 
 /// Per-position comparison domains plus the key operations built on them.
 /// Grouping, distinct and join keys share these so every operation compares,
@@ -433,4 +427,3 @@ pub fn key_rows_equal(a: &[Value], b: &[Value], domains: &[Option<NumericDomain>
             .zip(domains.iter().copied())
             .all(|((a, b), domain)| key_position_eq(a, b, domain))
 }
-

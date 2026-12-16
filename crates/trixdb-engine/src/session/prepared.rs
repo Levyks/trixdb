@@ -8,15 +8,14 @@ use sqlparser::ast::{Expr, Statement, visit_expressions, visit_relations, visit_
 use trixdb_core::{DbError, Value};
 use trixdb_ir::{ObjectKind, ObjectVersion, Validity};
 
+use super::*;
 use crate::config::LanguageState;
 use crate::parser::{ParsedStatement, parse_statement};
-use trixdb_frontend_support::script::ProceduralEntry;
-use crate::planner::{
-    QueryProgram, QueryColumnUsage, ReadContext, analyze_query_column_usage,
-    plan_query,
-};
 use crate::planner::direct::{self, DirectPlan};
-use super::*;
+use crate::planner::{
+    QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, plan_query,
+};
+use trixdb_frontend_support::script::ProceduralEntry;
 
 pub(crate) type ExactProbeHit = (Arc<ParsedStatement>, Arc<str>, Option<Arc<[Value]>>);
 
@@ -43,11 +42,7 @@ pub(crate) struct TextCacheEntry {
     /// formats, time zone, package context, language epoch and collation).
     /// `None` inside records that the statement has no direct path.
     simple_plan: Option<(u64, trixdb_ir::BindKey, Option<Arc<DirectPlan>>)>,
-    query_program: Option<(
-        u64,
-        trixdb_ir::BindKey,
-        Option<Arc<QueryProgram>>,
-    )>,
+    query_program: Option<(u64, trixdb_ir::BindKey, Option<Arc<QueryProgram>>)>,
     tick: u64,
     /// Entry-owned bytes: cache key, entry header and normalized bind values.
     /// Shared parse trees, text, usage and plans are accounted separately by
@@ -130,10 +125,8 @@ impl TextCache {
 
     fn usage_cost(usage: &QueryColumnUsage) -> usize {
         Self::USAGE_BASE
-            + (usage.unqualified.len() + usage.output_unqualified.len())
-                .saturating_mul(16)
-            + (usage.qualified.len() + usage.output_qualified.len())
-                .saturating_mul(48)
+            + (usage.unqualified.len() + usage.output_unqualified.len()).saturating_mul(16)
+            + (usage.qualified.len() + usage.output_qualified.len()).saturating_mul(48)
     }
 
     fn base_bytes(key: &str, norm_binds: Option<&Arc<[Value]>>) -> usize {
@@ -199,10 +192,10 @@ impl TextCache {
     }
 
     fn charge_backing(&mut self, kind: BackingKind, ptr: usize, bytes: usize) {
-        let charge = self.backing.entry((kind, ptr)).or_insert(BackingCharge {
-            refs: 0,
-            bytes,
-        });
+        let charge = self
+            .backing
+            .entry((kind, ptr))
+            .or_insert(BackingCharge { refs: 0, bytes });
         charge.refs += 1;
         if charge.refs == 1 {
             charge.bytes = bytes;
@@ -327,7 +320,10 @@ impl TextCache {
         let mut expected_bytes = 0usize;
         let mut refs: HashMap<(BackingKind, usize), (usize, usize)> = HashMap::new();
         for (key, entry) in self.entries.iter().chain(self.norm_entries.iter()) {
-            assert_eq!(entry.base_bytes, Self::base_bytes(key, entry.norm_binds.as_ref()));
+            assert_eq!(
+                entry.base_bytes,
+                Self::base_bytes(key, entry.norm_binds.as_ref())
+            );
             expected_entries += 1;
             expected_bytes += entry.base_bytes;
             for (kind, ptr, bytes) in Self::entry_backings(entry) {
@@ -662,7 +658,8 @@ impl Session {
         let parsed = Arc::new(parse_statement(sql, self.language.dialect)?);
         // Account statements can carry a password; keep no copy of their text.
         if parsed.account.is_none() {
-            self.text_cache.insert(key, language, Arc::from(sql), &parsed);
+            self.text_cache
+                .insert(key, language, Arc::from(sql), &parsed);
         }
         Ok(parsed)
     }
@@ -818,7 +815,9 @@ impl Session {
                             quoted: *quoted,
                         }
                     }
-                    trixdb_frontend_support::bind::BindLabel::Anonymous => crate::prepared::BindKind::Positional,
+                    trixdb_frontend_support::bind::BindLabel::Anonymous => {
+                        crate::prepared::BindKind::Positional
+                    }
                 };
             }
         }
@@ -1353,8 +1352,8 @@ fn declared_types(params: &[crate::prepared::BoundParam]) -> Vec<Option<trixdb_c
 
 /// The wire type that carries a typed NULL of `domain`.
 fn domain_data_type(domain: &trixdb_core::Domain) -> trixdb_core::DataType {
-    use trixdb_core::domain::{Domain, IntervalSpec, ZonePolicy};
     use trixdb_core::DataType;
+    use trixdb_core::domain::{Domain, IntervalSpec, ZonePolicy};
     match domain {
         Domain::Signed { .. } | Domain::Year { .. } => DataType::Int64,
         Domain::Unsigned { bits } => DataType::Unsigned { bits: *bits },
@@ -1433,7 +1432,12 @@ fn declared_value(param: &crate::prepared::BoundParam) -> Result<Value, DbError>
             DataType::Timestamp { precision } | DataType::TimestampLtz { precision },
             Value::Timestamp(micros),
         )
-        | (DataType::TimestampTz { precision }, Value::TimestampTz { utc_micros: micros, .. })
+        | (
+            DataType::TimestampTz { precision },
+            Value::TimestampTz {
+                utc_micros: micros, ..
+            },
+        )
         | (DataType::Time { precision }, Value::Time(micros)) => micros % step(*precision) == 0,
         (
             DataType::IntervalDs {
@@ -1461,7 +1465,10 @@ fn value_matches_declared_type(value: &Value, data_type: &trixdb_core::DataType)
                 Value::Int64(_),
                 DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. }
             )
-            | (Value::Decimal(_), DataType::Decimal { .. } | DataType::Unsigned { .. })
+            | (
+                Value::Decimal(_),
+                DataType::Decimal { .. } | DataType::Unsigned { .. }
+            )
             | (Value::Float64(_), DataType::Float64)
             | (
                 Value::Varchar(_),
@@ -1498,7 +1505,10 @@ pub(super) fn collect_object_versions(
             && let Some(with) = &query.with
         {
             for cte in &with.cte_tables {
-                local_ctes.insert(crate::dialect::normalize_ident(&cte.alias.name, config.dialect));
+                local_ctes.insert(crate::dialect::normalize_ident(
+                    &cte.alias.name,
+                    config.dialect,
+                ));
             }
         }
         ControlFlow::<()>::Continue(())
@@ -1542,10 +1552,9 @@ pub(super) fn collect_object_versions(
                       name: String,
                       object_id: Option<u32>,
                       definition_version: u64| {
-        if !versions
-            .iter()
-            .any(|existing| existing.kind == kind && existing.schema == schema && existing.name == name)
-        {
+        if !versions.iter().any(|existing| {
+            existing.kind == kind && existing.schema == schema && existing.name == name
+        }) {
             versions.push(ObjectVersion {
                 kind,
                 schema,
@@ -1632,9 +1641,9 @@ pub(super) fn object_version_matches(
                     .sequence(&object.schema, &object.name)
                     .is_some_and(|sequence| sequence.id == id),
                 ObjectKind::Synonym => catalog.synonym(&object.schema, &object.name).is_some(),
-                ObjectKind::ProgramUnit => catalog.program_units().any(|unit| {
-                    unit.schema == object.schema && unit.name == object.name
-                }),
+                ObjectKind::ProgramUnit => catalog
+                    .program_units()
+                    .any(|unit| unit.schema == object.schema && unit.name == object.name),
             };
             present
                 && (object.definition_version == 0
@@ -1682,7 +1691,9 @@ pub(super) fn try_normalize_literals(
     while i < n && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
-    if n - i < 7 || !bytes[i..i + 6].eq_ignore_ascii_case(b"SELECT") || !bytes[i + 6].is_ascii_whitespace()
+    if n - i < 7
+        || !bytes[i..i + 6].eq_ignore_ascii_case(b"SELECT")
+        || !bytes[i + 6].is_ascii_whitespace()
     {
         return None;
     }
@@ -1822,8 +1833,8 @@ pub(super) fn try_normalize_literals(
             while i < n && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            let integer_only = i == n
-                || (!matches!(bytes[i], b'.' | b'e' | b'E') && !is_word_cont(bytes[i]));
+            let integer_only =
+                i == n || (!matches!(bytes[i], b'.' | b'e' | b'E') && !is_word_cont(bytes[i]));
             if expect_rhs_literal
                 && in_where
                 && integer_only
@@ -1861,13 +1872,12 @@ pub(super) fn try_normalize_literals(
                     }
                 }
                 "WHERE" => in_where = true,
-                "ORDER" | "GROUP" | "LIMIT" | "OFFSET" | "FETCH" | "HAVING" | "WITH"
-                | "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" | "CONNECT" | "START"
-                | "PIVOT" | "UNPIVOT" | "FOR" | "INTO" | "CASE" | "CAST" | "INTERVAL"
-                | "DATE" | "TIMESTAMP" | "TIME" | "ROWNUM" | "ROWID" | "LEVEL"
-                | "NEXTVAL" | "CURRVAL" | "SYSDATE" | "SYSTIMESTAMP" | "NOW"
-                | "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" | "OVER" | "LIKE" | "ILIKE"
-                | "ESCAPE" | "IN" | "BETWEEN" | "NOT" | "EXISTS" => return None,
+                "ORDER" | "GROUP" | "LIMIT" | "OFFSET" | "FETCH" | "HAVING" | "WITH" | "UNION"
+                | "INTERSECT" | "EXCEPT" | "MINUS" | "CONNECT" | "START" | "PIVOT" | "UNPIVOT"
+                | "FOR" | "INTO" | "CASE" | "CAST" | "INTERVAL" | "DATE" | "TIMESTAMP" | "TIME"
+                | "ROWNUM" | "ROWID" | "LEVEL" | "NEXTVAL" | "CURRVAL" | "SYSDATE"
+                | "SYSTIMESTAMP" | "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" | "OVER"
+                | "LIKE" | "ILIKE" | "ESCAPE" | "IN" | "BETWEEN" | "NOT" | "EXISTS" => return None,
                 _ => {}
             }
             out.push_str(word);
@@ -1893,9 +1903,8 @@ mod tests {
     fn text_cache_accounting_bounds_shared_backing_and_large_entries() {
         let mut cache = TextCache::new();
         let language = (Dialect::Oracle, false);
-        let parsed = Arc::new(
-            parse_statement("SELECT id FROM t WHERE id = :1", Dialect::Oracle).unwrap(),
-        );
+        let parsed =
+            Arc::new(parse_statement("SELECT id FROM t WHERE id = :1", Dialect::Oracle).unwrap());
         let norm = "SELECT id FROM t WHERE id = :1";
         let text = cache.insert_norm(norm, language, &parsed);
         cache.assert_accounted();
@@ -1918,8 +1927,10 @@ mod tests {
                 "SELECT id FROM t WHERE id = {index} /* {} */",
                 "x".repeat(1024)
             );
-            let binds: Arc<[Value]> =
-                Arc::from(vec![Value::Varchar(format!("value-{index}-{}", "y".repeat(1024)))]);
+            let binds: Arc<[Value]> = Arc::from(vec![Value::Varchar(format!(
+                "value-{index}-{}",
+                "y".repeat(1024)
+            ))]);
             cache.insert_normalized_exact(&sql, language, Arc::clone(&text), &parsed, binds);
             cache.assert_accounted();
             assert!(cache.entry_count <= TextCache::MAX_ENTRIES);
@@ -1939,7 +1950,10 @@ mod tests {
             oversized,
         );
         fresh.assert_accounted();
-        assert_eq!(fresh.entry_count, 0, "an entry larger than the byte cap is not retained");
+        assert_eq!(
+            fresh.entry_count, 0,
+            "an entry larger than the byte cap is not retained"
+        );
     }
 
     #[test]

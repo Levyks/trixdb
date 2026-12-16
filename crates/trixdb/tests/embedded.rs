@@ -1,4 +1,4 @@
-use trixdb::{Outcome, Database, DbError, Execution, Row, Session, Value};
+use trixdb::{Database, DbError, Execution, Outcome, Row, Session, Value};
 
 fn collect_rows(result: Execution) -> Result<Vec<Row>, DbError> {
     let Outcome::Rows(mut rows) = result.outcome else {
@@ -237,8 +237,7 @@ fn concurrent_sessions_snapshot_isolation_and_occ() {
 
     let mut a = db.session().unwrap();
     let mut b = db.session().unwrap();
-    b
-        .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
+    b.execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
         .unwrap();
     // Open b's snapshot before a commits.
     assert_eq!(
@@ -256,10 +255,7 @@ fn concurrent_sessions_snapshot_isolation_and_occ() {
     );
     b.execute("UPDATE occ_accounts SET balance = 30 WHERE id = 1", &[])
         .unwrap();
-    assert!(matches!(
-        b.commit(),
-        Err(DbError::SerializationConflict)
-    ));
+    assert!(matches!(b.commit(), Err(DbError::SerializationConflict)));
 
     let mut c = db.session().unwrap();
     assert_eq!(

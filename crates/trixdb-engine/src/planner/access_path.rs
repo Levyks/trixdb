@@ -6,21 +6,21 @@
 
 use std::sync::Arc;
 
-use trixdb_frontend_support::CatalogScope;
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{DataType, DbError, Domain};
 use trixdb_executor::UniqueKey;
+use trixdb_frontend_support::CatalogScope;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::Scope;
-use trixdb_ir::expr::{ExprKind, BoundExpr, ExprRef, SortKey};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, SortKey};
 use trixdb_ir::spec::JoinType;
 use trixdb_planner::access::{AccessTemplate, ScanOrderKey, equality_key_ordering, probe_shapes};
 use trixdb_planner::logical::{LogicalRightJoinCandidate, LogicalTableScan};
 
 use super::compiled::{
     CompiledQuery, CompiledSort, GeneralJoin, IndexedSpec, JoinNode, JoinStrategy, LateralNode,
-    LookupSpec, MergeSpec, Node, Reorder, ScanNode, SelectionNode, collect_conjuncts,
-    combine_and, mentions_rownum, view_context,
+    LookupSpec, MergeSpec, Node, Reorder, ScanNode, SelectionNode, collect_conjuncts, combine_and,
+    mentions_rownum, view_context,
 };
 use super::{LogicalPlan, LogicalQuery, LogicalSubqueryBatch, ReadContext};
 use crate::catalog::TableDef;
@@ -63,14 +63,18 @@ fn compile_block(
         let keys = logical.order_by.clone().unwrap_or_default();
         let elide = if logical.window.is_some() {
             None
-        } else if body.scan_ordering.as_ref().is_some_and(|(ordering, scan_desc)| {
-            keys.len() <= ordering.len()
-                && keys.iter().enumerate().all(|(position, key)| {
-                    key.desc == *scan_desc
-                        && resolve_scan_position(&key.expr, &logical.projection, output_width)
-                            == Some(ordering[position])
-                })
-        }) {
+        } else if body
+            .scan_ordering
+            .as_ref()
+            .is_some_and(|(ordering, scan_desc)| {
+                keys.len() <= ordering.len()
+                    && keys.iter().enumerate().all(|(position, key)| {
+                        key.desc == *scan_desc
+                            && resolve_scan_position(&key.expr, &logical.projection, output_width)
+                                == Some(ordering[position])
+                    })
+            })
+        {
             Some(None)
         } else {
             order_from_scan(
@@ -86,7 +90,9 @@ fn compile_block(
         Some(CompiledSort {
             keys,
             window: logical.window,
-            top: logical.limit.map(|limit| limit.saturating_add(logical.offset)),
+            top: logical
+                .limit
+                .map(|limit| limit.saturating_add(logical.offset)),
             elide,
         })
     } else {
@@ -670,7 +676,12 @@ fn check_unique_lookup(
     };
     let pairs_for = |columns: Vec<usize>| {
         (!columns.is_empty())
-            .then(|| columns.into_iter().map(pair_for).collect::<Option<Vec<_>>>())
+            .then(|| {
+                columns
+                    .into_iter()
+                    .map(pair_for)
+                    .collect::<Option<Vec<_>>>()
+            })
             .flatten()
     };
     let (key, pairs) = match pairs_for(table.primary_key.clone()) {
@@ -686,7 +697,19 @@ fn check_unique_lookup(
     // Equalities the key does not use still have to hold.
     for (pair, (left, right)) in left_keys.iter().zip(&right_keys).enumerate() {
         if !pairs.contains(&pair) {
-            let equality = BoundExpr::binary(BoundExpr::column(*left, left_scope.columns[*left].data_type.clone(), left_scope.columns[*left].declared.clone()), BinaryOp::Eq, BoundExpr::column(left_width + right, table.columns[*right].data_type.clone(), table.columns[*right].declared.clone()));
+            let equality = BoundExpr::binary(
+                BoundExpr::column(
+                    *left,
+                    left_scope.columns[*left].data_type.clone(),
+                    left_scope.columns[*left].declared.clone(),
+                ),
+                BinaryOp::Eq,
+                BoundExpr::column(
+                    left_width + right,
+                    table.columns[*right].data_type.clone(),
+                    table.columns[*right].declared.clone(),
+                ),
+            );
             residual = combine_and(residual, Some(equality));
         }
     }
@@ -768,7 +791,10 @@ pub(super) fn lookup_types_exactly_compatible(left: &DataType, right: &DataType)
             | (DataType::Date, DataType::Date)
             | (DataType::Timestamp { .. }, DataType::Date)
             | (DataType::Date, DataType::Timestamp { .. })
-            | (DataType::Bytes | DataType::Blob, DataType::Bytes | DataType::Blob)
+            | (
+                DataType::Bytes | DataType::Blob,
+                DataType::Bytes | DataType::Blob
+            )
             | (DataType::Bool, DataType::Bool)
     )
 }
@@ -789,11 +815,11 @@ enum JoinColumnSide {
     Right(usize),
 }
 
-fn join_column_side(
-    expr: ExprRef<'_>,
-    left_width: usize,
-) -> Option<(JoinColumnSide, &DataType)> {
-    let ExprKind::Column { index, data_type, .. } = expr.node() else {
+fn join_column_side(expr: ExprRef<'_>, left_width: usize) -> Option<(JoinColumnSide, &DataType)> {
+    let ExprKind::Column {
+        index, data_type, ..
+    } = expr.node()
+    else {
         return None;
     };
     if *index < left_width {
@@ -820,7 +846,10 @@ pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> b
             | (DataType::Date, DataType::Date)
             | (DataType::Timestamp { .. }, DataType::Date)
             | (DataType::Date, DataType::Timestamp { .. })
-            | (DataType::Bytes | DataType::Blob, DataType::Bytes | DataType::Blob)
+            | (
+                DataType::Bytes | DataType::Blob,
+                DataType::Bytes | DataType::Blob
+            )
             | (DataType::Bool, DataType::Bool)
     )
 }

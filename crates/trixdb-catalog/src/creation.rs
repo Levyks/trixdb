@@ -116,15 +116,36 @@ impl RightsPolicy {
 /// What one entry of a [`DefinitionCache`] was compiled from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DefinitionKey {
-    View { id: u32, version: u64 },
-    Default { table: u32, version: u64, column: usize },
+    View {
+        id: u32,
+        version: u64,
+    },
+    Default {
+        table: u32,
+        version: u64,
+        column: usize,
+    },
     /// The bound forms of one column default, per caller setting.
-    BoundDefault { table: u32, version: u64, column: usize },
-    Generated { table: u32, version: u64, column: usize },
+    BoundDefault {
+        table: u32,
+        version: u64,
+        column: usize,
+    },
+    Generated {
+        table: u32,
+        version: u64,
+        column: usize,
+    },
     /// The bound CHECK predicates of one table version.
-    BoundChecks { table: u32, version: u64 },
+    BoundChecks {
+        table: u32,
+        version: u64,
+    },
     /// The bound generated columns of one table version.
-    BoundGenerated { table: u32, version: u64 },
+    BoundGenerated {
+        table: u32,
+        version: u64,
+    },
 }
 
 /// Compiled forms of the stored text of one set of table and view
@@ -262,4 +283,3 @@ pub fn bound_table_expressions<T: Send + Sync + 'static>(
     }
     Ok(Arc::new(build()?))
 }
-

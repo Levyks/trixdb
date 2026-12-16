@@ -450,10 +450,15 @@ fn parse_alter_sequence(tokens: &[TokenWithSpan]) -> Result<OracleDdlCommand, Db
             break;
         }
         if parser.parse_keyword(Keyword::START) {
-            return Err(DbError::Sequence { name: name.to_string(), fault: SequenceFault::StartNotAlterable });
+            return Err(DbError::Sequence {
+                name: name.to_string(),
+                fault: SequenceFault::StartNotAlterable,
+            });
         } else if parser.parse_keyword(Keyword::INCREMENT) {
             let _ = parser.parse_keyword(Keyword::BY);
-            options.push(AlterSequenceOption::IncrementBy(parse_signed_i64(&mut parser)?));
+            options.push(AlterSequenceOption::IncrementBy(parse_signed_i64(
+                &mut parser,
+            )?));
         } else if parser.parse_keyword(Keyword::MINVALUE) {
             options.push(AlterSequenceOption::MinValue(Some(parse_signed_i64(
                 &mut parser,
@@ -482,7 +487,9 @@ fn parse_alter_sequence(tokens: &[TokenWithSpan]) -> Result<OracleDdlCommand, Db
             } else if parser.parse_keyword(Keyword::ORDER) {
                 options.push(AlterSequenceOption::Order(false));
             } else {
-                return Err(DbError::Syntax("unexpected keyword after NO in ALTER SEQUENCE".into()));
+                return Err(DbError::Syntax(
+                    "unexpected keyword after NO in ALTER SEQUENCE".into(),
+                ));
             }
         } else {
             let tok = parser.next_token();
@@ -505,7 +512,9 @@ fn parse_alter_sequence(tokens: &[TokenWithSpan]) -> Result<OracleDdlCommand, Db
         }
     }
     if options.is_empty() {
-        return Err(DbError::Syntax("ALTER SEQUENCE requires at least one option".into()));
+        return Err(DbError::Syntax(
+            "ALTER SEQUENCE requires at least one option".into(),
+        ));
     }
     Ok(OracleDdlCommand::AlterSequence { name, options })
 }
@@ -513,7 +522,9 @@ fn parse_alter_sequence(tokens: &[TokenWithSpan]) -> Result<OracleDdlCommand, Db
 /// Filter out Oracle `ON NULL` after `DEFAULT` and constraint-state `ENABLE`/`VALIDATE`
 /// inside a column-definition token slice, returning whether `DEFAULT ON NULL` was
 /// present. Rejects enforcement-changing states (`DISABLE`/`NOVALIDATE`/etc.).
-fn strip_oracle_col_modifiers(tokens: Vec<TokenWithSpan>) -> Result<(Vec<TokenWithSpan>, bool), DbError> {
+fn strip_oracle_col_modifiers(
+    tokens: Vec<TokenWithSpan>,
+) -> Result<(Vec<TokenWithSpan>, bool), DbError> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut default_on_null = false;
     let mut has_constraint_anchor = false;
@@ -621,9 +632,11 @@ fn parse_lock_table(tokens: &[TokenWithSpan]) -> Result<OracleDdlCommand, DbErro
     parser
         .expect_keyword(Keyword::TABLE)
         .map_err(|e| DbError::Syntax(e.to_string()))?;
-    let mut tables = vec![parser
-        .parse_object_name(false)
-        .map_err(|e| DbError::Syntax(e.to_string()))?];
+    let mut tables = vec![
+        parser
+            .parse_object_name(false)
+            .map_err(|e| DbError::Syntax(e.to_string()))?,
+    ];
     while parser.consume_token(&Token::Comma) {
         tables.push(
             parser
@@ -717,7 +730,8 @@ fn parse_oracle_alter_table(tokens: &[TokenWithSpan]) -> Result<Option<OracleDdl
     }
 
     // Check which Oracle-specific ALTER TABLE form this is:
-    if tok_is_kw(rest.first(), Keyword::ADD) && matches!(rest.get(1).map(|t| &t.token), Some(Token::LParen))
+    if tok_is_kw(rest.first(), Keyword::ADD)
+        && matches!(rest.get(1).map(|t| &t.token), Some(Token::LParen))
     {
         let (inner, after) = extract_parenthesized_slice(rest, 1)?;
         if after != rest.len() {
@@ -754,7 +768,9 @@ fn parse_oracle_alter_table(tokens: &[TokenWithSpan]) -> Result<Option<OracleDdl
         let items = if matches!(rest.get(1).map(|t| &t.token), Some(Token::LParen)) {
             let (inner, after) = extract_parenthesized_slice(rest, 1)?;
             if after != rest.len() {
-                return Err(DbError::Syntax("unexpected tokens after MODIFY (...)".into()));
+                return Err(DbError::Syntax(
+                    "unexpected tokens after MODIFY (...)".into(),
+                ));
             }
             split_top_level_comma_tokens(&inner)
         } else {
@@ -816,7 +832,8 @@ fn parse_oracle_alter_table(tokens: &[TokenWithSpan]) -> Result<Option<OracleDdl
         })));
     }
 
-    if tok_is_kw(rest.first(), Keyword::DROP) && matches!(rest.get(1).map(|t| &t.token), Some(Token::LParen))
+    if tok_is_kw(rest.first(), Keyword::DROP)
+        && matches!(rest.get(1).map(|t| &t.token), Some(Token::LParen))
     {
         let (inner, after) = extract_parenthesized_slice(rest, 1)?;
         let mut columns = Vec::new();
@@ -829,7 +846,9 @@ fn parse_oracle_alter_table(tokens: &[TokenWithSpan]) -> Result<Option<OracleDdl
             columns.push(ident);
         }
         if columns.is_empty() {
-            return Err(DbError::Syntax("DROP (...) requires at least one column".into()));
+            return Err(DbError::Syntax(
+                "DROP (...) requires at least one column".into(),
+            ));
         }
         let cascade = match rest.get(after..) {
             Some([]) => false,
@@ -869,7 +888,9 @@ fn parse_oracle_alter_table(tokens: &[TokenWithSpan]) -> Result<Option<OracleDdl
         }
         idx += 1;
         let Some(name_tok) = rest.get(idx) else {
-            return Err(DbError::Syntax("expected constraint name after CONSTRAINT".into()));
+            return Err(DbError::Syntax(
+                "expected constraint name after CONSTRAINT".into(),
+            ));
         };
         let mut name_parser = new_oracle_parser(vec![name_tok.clone()]);
         let name = name_parser
@@ -911,7 +932,9 @@ fn parse_oracle_alter_table(tokens: &[TokenWithSpan]) -> Result<Option<OracleDdl
             (cols, after)
         } else if tok_is_kw(rest.get(2), Keyword::COLUMN) {
             let Some(col_tok) = rest.get(3) else {
-                return Err(DbError::Syntax("expected column name after SET UNUSED COLUMN".into()));
+                return Err(DbError::Syntax(
+                    "expected column name after SET UNUSED COLUMN".into(),
+                ));
             };
             let mut col_parser = new_oracle_parser(vec![col_tok.clone()]);
             let ident = col_parser
@@ -1156,7 +1179,9 @@ fn collect_constraint_state_hints(
                     started = Some((OracleConstraintKind::Unique, 1usize, true));
                 } else if w.upper == "CHECK" {
                     started = Some((OracleConstraintKind::Check, 1usize, true));
-                } else if w.upper == "FOREIGN" && next.is_some_and(|n| !n.quoted && n.upper == "KEY") {
+                } else if w.upper == "FOREIGN"
+                    && next.is_some_and(|n| !n.quoted && n.upper == "KEY")
+                {
                     started = Some((OracleConstraintKind::ForeignKey, 2usize, true));
                 } else if w.upper == "REFERENCES" {
                     started = Some((OracleConstraintKind::ForeignKey, 1usize, true));
@@ -1335,25 +1360,24 @@ pub fn preprocess_oracle_ddl(sql: &str) -> Result<Option<PreprocessedOracleDdl>,
                 current_col = Some(w.upper.clone());
             }
         }
-        if depth == 1 && !w.quoted && w.upper == "DEFAULT" && kw(i + 1, "ON") && kw(i + 2, "NULL")
-        {
-                // Distinguish `GENERATED BY DEFAULT ON NULL AS IDENTITY` from `DEFAULT ON NULL <expr>`.
-                let is_identity = i >= 2 && kw(i - 2, "GENERATED") && kw(i - 1, "BY");
-                let span_start = words[i + 1].start;
-                let span_end = words[i + 2].end;
-                for b in &mut bytes[span_start..span_end] {
-                    *b = b' ';
+        if depth == 1 && !w.quoted && w.upper == "DEFAULT" && kw(i + 1, "ON") && kw(i + 2, "NULL") {
+            // Distinguish `GENERATED BY DEFAULT ON NULL AS IDENTITY` from `DEFAULT ON NULL <expr>`.
+            let is_identity = i >= 2 && kw(i - 2, "GENERATED") && kw(i - 1, "BY");
+            let span_start = words[i + 1].start;
+            let span_end = words[i + 2].end;
+            for b in &mut bytes[span_start..span_end] {
+                *b = b' ';
+            }
+            changed = true;
+            if let Some(col) = &current_col {
+                if is_identity {
+                    hints.identity_on_null_columns.push(col.clone());
+                } else {
+                    hints.default_on_null_columns.push(col.clone());
                 }
-                changed = true;
-                if let Some(col) = &current_col {
-                    if is_identity {
-                        hints.identity_on_null_columns.push(col.clone());
-                    } else {
-                        hints.default_on_null_columns.push(col.clone());
-                    }
-                }
-                i += 3;
-                continue;
+            }
+            i += 3;
+            continue;
         }
         i += 1;
     }
@@ -1421,9 +1445,7 @@ pub fn preprocess_oracle_ddl(sql: &str) -> Result<Option<PreprocessedOracleDdl>,
                     }
                 }
                 "SEGMENT" => {
-                    if kw(j + 1, "CREATION")
-                        && (kw(j + 2, "IMMEDIATE") || kw(j + 2, "DEFERRED"))
-                    {
+                    if kw(j + 1, "CREATION") && (kw(j + 2, "IMMEDIATE") || kw(j + 2, "DEFERRED")) {
                         blank_span(&mut bytes, j, j + 2);
                         changed = true;
                         j += 3;

@@ -368,9 +368,8 @@ pub fn encode_row_into(values: &[Value], out: &mut Vec<u8>) -> Result<(), DbErro
     out[0] = ROW_FORMAT_V2;
     out[1..3].copy_from_slice(&(col_count as u16).to_le_bytes());
     for (i, val) in values.iter().enumerate() {
-        let rel = u32::try_from(out.len() - header_len).map_err(|_| {
-            DbError::Storage("encoded row exceeds u32 column offset limit".into())
-        })?;
+        let rel = u32::try_from(out.len() - header_len)
+            .map_err(|_| DbError::Storage("encoded row exceeds u32 column offset limit".into()))?;
         let slot = 3 + i * 4;
         out[slot..slot + 4].copy_from_slice(&rel.to_le_bytes());
         encode_value_into(val, out);
@@ -446,7 +445,8 @@ fn encode_value_into(val: &Value, out: &mut Vec<u8>) {
             } else {
                 let mut ov = String::with_capacity(self.len + bytes.len());
                 // Safety invariant: everything written so far came from valid UTF-8 `s`.
-                let prefix = std::str::from_utf8(&self.buf[..self.len]).map_err(|_| std::fmt::Error)?;
+                let prefix =
+                    std::str::from_utf8(&self.buf[..self.len]).map_err(|_| std::fmt::Error)?;
                 ov.push_str(prefix);
                 ov.push_str(s);
                 self.overflow = Some(ov);
@@ -1714,12 +1714,28 @@ mod tests {
     #[test]
     fn reused_slot_decode_matches_fresh_decode_across_rows() {
         let rows = [
-            vec![Value::Int64(1), Value::Varchar("long text value".into()), Value::Null],
-            vec![Value::Null, Value::Varchar("ab".into()), Value::Varchar("x".into())],
+            vec![
+                Value::Int64(1),
+                Value::Varchar("long text value".into()),
+                Value::Null,
+            ],
+            vec![
+                Value::Null,
+                Value::Varchar("ab".into()),
+                Value::Varchar("x".into()),
+            ],
             vec![Value::Int64(3), Value::Null, Value::Bytes(vec![1, 2])],
-            vec![Value::Int64(4), Value::Varchar("again".into()), Value::Bool(true)],
+            vec![
+                Value::Int64(4),
+                Value::Varchar("again".into()),
+                Value::Bool(true),
+            ],
         ];
-        for needed in [[true, true, true], [false, true, false], [true, false, true]] {
+        for needed in [
+            [true, true, true],
+            [false, true, false],
+            [true, false, true],
+        ] {
             let mut reused = Vec::new();
             for row in &rows {
                 let encoded = encode_row(row).unwrap();
@@ -1800,5 +1816,4 @@ mod tests {
         assert_eq!(projected[0], Value::Int64(42));
         assert_eq!(projected[2], Value::Null);
     }
-
 }

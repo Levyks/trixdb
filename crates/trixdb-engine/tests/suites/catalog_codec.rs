@@ -4,11 +4,11 @@
 
 use trixdb_core::{DataType, IntervalUnit, PartitionMeta, PartitionSpec};
 use trixdb_engine::catalog::{ColumnDef, IndexColumnDef, IndexDef, TableDef};
-use trixdb_engine::config::CreationContextExt as _;
 use trixdb_engine::catalog_codec::{
     decode_partition_meta, decode_sequence, decode_table, decode_view, encode_partition_meta,
     encode_sequence, encode_table, encode_view,
 };
+use trixdb_engine::config::CreationContextExt as _;
 
 fn fixture_table() -> TableDef {
     TableDef {
@@ -45,7 +45,9 @@ fn fixture_table() -> TableDef {
             state: trixdb_core::ConstraintState::ENABLED_VALIDATED,
         }],
         partition: None,
-        creation: trixdb_engine::config::CreationContext::capture(&trixdb_engine::LanguageState::oracle()),
+        creation: trixdb_engine::config::CreationContext::capture(
+            &trixdb_engine::LanguageState::oracle(),
+        ),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         definition_version: 1,
@@ -162,7 +164,9 @@ fn sequence_and_view_roundtrips() {
         name: "V".into(),
         spelling: String::new(),
         query_sql: "SELECT 1 FROM DUAL".into(),
-        creation: trixdb_engine::config::CreationContext::capture(&trixdb_engine::LanguageState::oracle()),
+        creation: trixdb_engine::config::CreationContext::capture(
+            &trixdb_engine::LanguageState::oracle(),
+        ),
         columns: vec![ColumnDef::visible("X", DataType::Bool, true).unwrap()],
         definition_version: 1,
     };
@@ -304,7 +308,12 @@ fn temporal_column_types_round_trip() {
     session
         .execute("CREATE TABLE seed (id INTEGER PRIMARY KEY)", &[])
         .unwrap();
-    let mut table = engine.catalog().table("DEFAULT", "SEED").unwrap().as_ref().clone();
+    let mut table = engine
+        .catalog()
+        .table("DEFAULT", "SEED")
+        .unwrap()
+        .as_ref()
+        .clone();
     for (ordinal, data_type) in types.iter().enumerate() {
         table
             .columns
@@ -349,7 +358,9 @@ fn legacy_column_without_typed_domain_migrates_once_from_stored_declaration() {
 
 #[test]
 fn typed_domain_codec_roundtrips_every_variant_and_rejects_unknown_tag() {
-    use trixdb_core::domain::{CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy};
+    use trixdb_core::domain::{
+        CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy,
+    };
     use trixdb_core::{Domain, LengthUnit};
     use trixdb_engine::catalog_codec::{decode_domain, encode_domain};
     let domains = vec![
@@ -422,8 +433,8 @@ fn table_version_and_dependency_list_roundtrip() {
 
 #[test]
 fn catalog_header_codec_and_compatibility_checks() {
-    use trixdb_engine::catalog_codec::CATALOG_FORMAT_VERSION;
     use trixdb_core::DomainProvenance;
+    use trixdb_engine::catalog_codec::CATALOG_FORMAT_VERSION;
     use trixdb_engine::upgrade::{CATALOG_MAJOR, CatalogHeader, FeatureBits, tag_registry};
     assert_eq!(CATALOG_FORMAT_VERSION, 1);
     let header = CatalogHeader::default();
@@ -439,7 +450,11 @@ fn catalog_header_codec_and_compatibility_checks() {
 
     let mut seen = std::collections::BTreeSet::new();
     for entry in tag_registry::METADATA_KEYS {
-        assert!(seen.insert(entry.tag), "duplicate metadata key tag 0x{:02x}", entry.tag);
+        assert!(
+            seen.insert(entry.tag),
+            "duplicate metadata key tag 0x{:02x}",
+            entry.tag
+        );
     }
     for expected in [
         tag_registry::META_COUNTER,

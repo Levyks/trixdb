@@ -15,15 +15,14 @@ use trixdb_core::DbError;
 use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
-use crate::dialect::normalize_ident;
 use crate::config::CreationContext;
+use crate::dialect::normalize_ident;
 use trixdb_catalog::ObjectRef;
 pub use trixdb_catalog::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
     PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
-    builtin_role_id, decode_grant_key, decode_grant_value, decode_principal,
-    encode_grant_value, encode_principal, grant_key,
-    principal_key,
+    builtin_role_id, decode_grant_key, decode_grant_value, decode_principal, encode_grant_value,
+    encode_principal, grant_key, principal_key,
 };
 
 /// Remove every grant on a dropped object.
@@ -331,7 +330,8 @@ impl<'a> Access<'a> {
         if depth > 32 {
             return Err(denied());
         }
-        let parsed = crate::parser::parse_statement(&definition.query_sql, definition.creation.dialect)?;
+        let parsed =
+            crate::parser::parse_statement(&definition.query_sql, definition.creation.dialect)?;
         for (schema, name) in relations(&parsed.statement, &definition.creation) {
             let Some(base) = self.catalog.relation_ref(&schema, &name) else {
                 continue;
@@ -427,8 +427,11 @@ pub(crate) fn authorize(
     context: &CreationContext,
 ) -> Result<(), DbError> {
     let user = who.name;
-    let access = Access::of_subject(catalog, who)
-        .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: user.to_string() }))?;
+    let access = Access::of_subject(catalog, who).ok_or_else(|| {
+        DbError::Identity(trixdb_core::IdentityFault::PrincipalGone {
+            user: user.to_string(),
+        })
+    })?;
     // Sources need SELECT; `target`, named once among them, needs `action`.
     let data = |target: Option<(&ObjectName, Action)>| -> Result<(), DbError> {
         let resolve =
@@ -629,7 +632,11 @@ pub(crate) fn authorize(
         // CREATE` its definition: any privilege on it for the first, `SELECT`
         // for the second. An object the user cannot see does not exist for them.
         Statement::ShowColumns { show_options, .. } => {
-            match show_options.show_in.as_ref().and_then(|show| show.parent_name.as_ref()) {
+            match show_options
+                .show_in
+                .as_ref()
+                .and_then(|show| show.parent_name.as_ref())
+            {
                 Some(name) => {
                     let (schema, table) = qualified(name, context);
                     let (schema, table) = catalog.resolve_object_name(&schema, &table);
@@ -663,11 +670,14 @@ pub(crate) fn authorize_extension(
     sql: &str,
     context: &CreationContext,
 ) -> Result<(), DbError> {
-    use trixdb_dialect_oracle::ddl::OracleDdlCommand;
     use crate::parser::StatementExtension;
+    use trixdb_dialect_oracle::ddl::OracleDdlCommand;
     let user = who.name;
-    let access = Access::of_subject(catalog, who)
-        .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: user.to_string() }))?;
+    let access = Access::of_subject(catalog, who).ok_or_else(|| {
+        DbError::Identity(trixdb_core::IdentityFault::PrincipalGone {
+            user: user.to_string(),
+        })
+    })?;
     let system = |privilege: &str| {
         if access.has_system(privilege) {
             Ok(())
@@ -684,18 +694,14 @@ pub(crate) fn authorize_extension(
     };
     match extension {
         StatementExtension::Ddl(command) => match command {
-            OracleDdlCommand::CommentOnTable { target, .. } => {
-                own_or(target, "COMMENT ANY TABLE")
-            }
+            OracleDdlCommand::CommentOnTable { target, .. } => own_or(target, "COMMENT ANY TABLE"),
             OracleDdlCommand::CommentOnColumn { target, .. } => {
                 // The last part names the column.
                 let mut table = target.clone();
                 table.0.pop();
                 own_or(&table, "COMMENT ANY TABLE")
             }
-            OracleDdlCommand::CreateSynonym { public: true, .. } => {
-                system("CREATE PUBLIC SYNONYM")
-            }
+            OracleDdlCommand::CreateSynonym { public: true, .. } => system("CREATE PUBLIC SYNONYM"),
             OracleDdlCommand::CreateSynonym { name, .. } => {
                 if qualified(name, context).0 == user {
                     system("CREATE SYNONYM")
@@ -707,10 +713,7 @@ pub(crate) fn authorize_extension(
             OracleDdlCommand::DropSynonym { name, .. } => own_or(name, "DROP ANY SYNONYM"),
             OracleDdlCommand::AlterSequence { name, .. } => own_or(name, "ALTER ANY SEQUENCE"),
             OracleDdlCommand::CreateProgramUnit {
-                kind,
-                name,
-                source,
-                ..
+                kind, name, source, ..
             } => {
                 let (own, any, _) = program_unit_privileges(*kind);
                 let schema = qualified(name, context).0;
@@ -784,11 +787,21 @@ fn program_unit_privileges(
 ) -> (&'static str, &'static str, &'static str) {
     use crate::catalog::ProgramUnitKind as Kind;
     match kind {
-        Kind::Procedure => ("CREATE PROCEDURE", "CREATE ANY PROCEDURE", "DROP ANY PROCEDURE"),
-        Kind::Function => ("CREATE PROCEDURE", "CREATE ANY PROCEDURE", "DROP ANY PROCEDURE"),
-        Kind::PackageSpec | Kind::PackageBody => {
-            ("CREATE PROCEDURE", "CREATE ANY PROCEDURE", "DROP ANY PROCEDURE")
-        }
+        Kind::Procedure => (
+            "CREATE PROCEDURE",
+            "CREATE ANY PROCEDURE",
+            "DROP ANY PROCEDURE",
+        ),
+        Kind::Function => (
+            "CREATE PROCEDURE",
+            "CREATE ANY PROCEDURE",
+            "DROP ANY PROCEDURE",
+        ),
+        Kind::PackageSpec | Kind::PackageBody => (
+            "CREATE PROCEDURE",
+            "CREATE ANY PROCEDURE",
+            "DROP ANY PROCEDURE",
+        ),
         Kind::Trigger => ("CREATE TRIGGER", "CREATE ANY TRIGGER", "DROP ANY TRIGGER"),
     }
 }
@@ -809,7 +822,9 @@ mod tests {
         future[17] = 99;
         let error = decode_grant_key(&future).unwrap_err();
         assert!(
-            error.to_string().contains("unknown privilege tag 99, written by a newer version"),
+            error
+                .to_string()
+                .contains("unknown privilege tag 99, written by a newer version"),
             "{error}"
         );
         // A damaged key (too short) is still corruption.

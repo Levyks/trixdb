@@ -24,7 +24,10 @@ fn fixture() -> (Engine, trixdb_engine::Session) {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
-        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name VARCHAR2(30), grp INTEGER)", &[])
+        .execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, name VARCHAR2(30), grp INTEGER)",
+            &[],
+        )
         .unwrap();
     for (id, name, grp) in [
         (1, "ada", 10),
@@ -46,7 +49,10 @@ fn fixture() -> (Engine, trixdb_engine::Session) {
 #[test]
 fn simple_derived_table_scans() {
     let (_e, mut s) = fixture();
-    let rows = rows(&mut s, "SELECT d.id, d.name FROM (SELECT id, name FROM t) d ORDER BY d.id");
+    let rows = rows(
+        &mut s,
+        "SELECT d.id, d.name FROM (SELECT id, name FROM t) d ORDER BY d.id",
+    );
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[0][0], Value::Int64(1));
     assert_eq!(rows[0][1], Value::Varchar("ada".into()));
@@ -102,7 +108,10 @@ fn aliasless_derived_table_is_oracle_legal() {
     // Oracle permits `SELECT * FROM (SELECT ...)` with no alias Ã¢â‚¬â€ columns
     // resolve unqualified. (SQL Server is the dialect that requires one.)
     let (_e, mut s) = fixture();
-    let rows = rows(&mut s, "SELECT * FROM (SELECT id, name FROM t WHERE id = 3)");
+    let rows = rows(
+        &mut s,
+        "SELECT * FROM (SELECT id, name FROM t WHERE id = 3)",
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], Value::Int64(3));
 }

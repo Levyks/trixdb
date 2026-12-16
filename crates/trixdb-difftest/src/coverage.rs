@@ -32,13 +32,22 @@ pub fn parse_index(md: &str) -> Vec<Section> {
     let mut out: Vec<Section> = Vec::new();
     for line in md.lines() {
         if let Some(c) = heading.captures(line) {
-            out.push(Section { title: c[1].to_string(), declared: c[2].parse().unwrap_or(0), entries: Vec::new() });
+            out.push(Section {
+                title: c[1].to_string(),
+                declared: c[2].parse().unwrap_or(0),
+                entries: Vec::new(),
+            });
         } else if let (Some(c), Some(section)) = (row.captures(line), out.last_mut()) {
             let (id, target) = match c[1].split_once('@') {
                 Some((id, t)) => (id.to_string(), Some(t.to_string())),
                 None => (c[1].to_string(), None),
             };
-            section.entries.push(Entry { id, target, file: c[2].to_string(), line: c[3].parse().unwrap_or(0) });
+            section.entries.push(Entry {
+                id,
+                target,
+                file: c[2].to_string(),
+                line: c[3].parse().unwrap_or(0),
+            });
         }
     }
     out
@@ -66,7 +75,8 @@ pub fn load_corpus(dir: &Path, relative_to: &str) -> Result<Corpus, String> {
     let mut out = Corpus::new();
     for group in groups {
         let path = dir.join(format!("{}.sql", group.name));
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let lines: BTreeMap<&str, usize> = text
             .lines()
             .enumerate()
@@ -131,19 +141,35 @@ pub struct Report {
 }
 
 /// `valid_targets` are the labels an `@target` suffix may use.
-pub fn analyze(sections: &[Section], corpus: &Corpus, ledgers: &[BTreeSet<(String, Option<String>)>], valid_targets: &[&str]) -> Report {
-    let mut report = Report { live_cases: corpus.len(), ..Default::default() };
+pub fn analyze(
+    sections: &[Section],
+    corpus: &Corpus,
+    ledgers: &[BTreeSet<(String, Option<String>)>],
+    valid_targets: &[&str],
+) -> Report {
+    let mut report = Report {
+        live_cases: corpus.len(),
+        ..Default::default()
+    };
     for live in corpus.values() {
         *report.live_files.entry(live.file.clone()).or_default() += 1;
         report.live_skipped += usize::from(live.skip);
     }
-    let by_print: BTreeMap<&str, Vec<&str>> = corpus.iter().fold(BTreeMap::new(), |mut m, (id, l)| {
-        m.entry(l.fingerprint.as_str()).or_default().push(id.as_str());
-        m
-    });
+    let by_print: BTreeMap<&str, Vec<&str>> =
+        corpus.iter().fold(BTreeMap::new(), |mut m, (id, l)| {
+            m.entry(l.fingerprint.as_str())
+                .or_default()
+                .push(id.as_str());
+            m
+        });
     let mut named: BTreeSet<&str> = BTreeSet::new();
     for section in sections {
-        let mut r = SectionReport { title: section.title.clone(), declared: section.declared, listed: section.entries.len(), ..Default::default() };
+        let mut r = SectionReport {
+            title: section.title.clone(),
+            declared: section.declared,
+            listed: section.entries.len(),
+            ..Default::default()
+        };
         let mut seen = BTreeSet::new();
         for e in &section.entries {
             if let Some(t) = &e.target {
@@ -182,7 +208,9 @@ pub fn analyze(sections: &[Section], corpus: &Corpus, ledgers: &[BTreeSet<(Strin
         let mut still = Vec::new();
         for old in std::mem::take(&mut r.removed) {
             let name = old.split_once("::").map_or(old.as_str(), |x| x.1);
-            let hit = corpus.keys().find(|id| id.split_once("::").is_some_and(|(_, n)| n == name) && !named.contains(id.as_str()));
+            let hit = corpus.keys().find(|id| {
+                id.split_once("::").is_some_and(|(_, n)| n == name) && !named.contains(id.as_str())
+            });
             match hit {
                 Some(new) => r.renamed.push((old, new.clone())),
                 None => still.push(old),
@@ -193,10 +221,17 @@ pub fn analyze(sections: &[Section], corpus: &Corpus, ledgers: &[BTreeSet<(Strin
     let _ = by_print;
     for (id, live) in corpus {
         if !named.contains(id.as_str()) {
-            report.added.entry(live.file.clone()).or_default().push(id.clone());
+            report
+                .added
+                .entry(live.file.clone())
+                .or_default()
+                .push(id.clone());
         }
     }
-    let indexed: BTreeSet<&str> = sections.iter().flat_map(|s| s.entries.iter().map(|e| e.id.as_str())).collect();
+    let indexed: BTreeSet<&str> = sections
+        .iter()
+        .flat_map(|s| s.entries.iter().map(|e| e.id.as_str()))
+        .collect();
     for ledger in ledgers {
         for (id, _) in ledger {
             if !indexed.contains(id.as_str()) {
@@ -231,7 +266,10 @@ impl Report {
                 r.skipped.len()
             ));
             if r.declared != r.listed {
-                out.push(format!("    the heading says {} but the table lists {}", r.declared, r.listed));
+                out.push(format!(
+                    "    the heading says {} but the table lists {}",
+                    r.declared, r.listed
+                ));
             }
             for id in &r.removed {
                 out.push(format!("    removed: {id}"));
@@ -250,12 +288,17 @@ impl Report {
             }
         }
         let added: usize = self.added.values().map(Vec::len).sum();
-        out.push(format!("added since the index (live cases no section names): {added}"));
+        out.push(format!(
+            "added since the index (live cases no section names): {added}"
+        ));
         for (file, ids) in &self.added {
             out.push(format!("    {file}: {} case(s)", ids.len()));
         }
         if !self.ledger_only.is_empty() {
-            out.push(format!("historical ledger entries the index does not list: {}", self.ledger_only.join(", ")));
+            out.push(format!(
+                "historical ledger entries the index does not list: {}",
+                self.ledger_only.join(", ")
+            ));
         }
         out
     }
@@ -272,7 +315,12 @@ mod tests {
         ## Second (1)\n| [`b::old_name`](../../c/corpus/b.sql#L1) | [G33](G33.md) | x |\n";
 
     fn live(file: &str, line: usize) -> Live {
-        Live { file: file.into(), line, skip: false, fingerprint: String::new() }
+        Live {
+            file: file.into(),
+            line,
+            skip: false,
+            fingerprint: String::new(),
+        }
     }
 
     #[test]
@@ -280,7 +328,15 @@ mod tests {
         let s = parse_index(MD);
         assert_eq!(s.len(), 2);
         assert_eq!((s[0].declared, s[0].entries.len()), (3, 3));
-        assert_eq!(s[0].entries[2], Entry { id: "a::two".into(), target: Some("tns".into()), file: "../../c/corpus/a.sql".into(), line: 12 });
+        assert_eq!(
+            s[0].entries[2],
+            Entry {
+                id: "a::two".into(),
+                target: Some("tns".into()),
+                file: "../../c/corpus/a.sql".into(),
+                line: 12
+            }
+        );
     }
 
     #[test]
@@ -291,19 +347,34 @@ mod tests {
         corpus.insert("a::two".into(), live("corpus/a.sql", 12));
         corpus.insert("c::old_name".into(), live("corpus/c.sql", 2)); // b::old_name now lives in c
         corpus.insert("a::fresh".into(), live("corpus/a.sql", 20)); // added
-        let ledger: BTreeSet<_> = [("a::one".to_string(), None), ("z::unlisted".to_string(), None)].into();
+        let ledger: BTreeSet<_> = [
+            ("a::one".to_string(), None),
+            ("z::unlisted".to_string(), None),
+        ]
+        .into();
         let r = analyze(&sections, &corpus, &[ledger], &["memory", "tns"]);
         assert_eq!(r.sections[0].removed, ["a::gone"]);
         assert_eq!(r.sections[0].moved, [("a::one".to_string(), 3, 5)]);
         assert_eq!(r.sections[0].target_specific, ["a::two@tns"]);
         assert!(r.sections[0].bad_targets.is_empty());
-        assert_eq!(r.sections[1].renamed, [("b::old_name".to_string(), "c::old_name".to_string())]);
+        assert_eq!(
+            r.sections[1].renamed,
+            [("b::old_name".to_string(), "c::old_name".to_string())]
+        );
         assert!(r.sections[1].removed.is_empty());
         assert_eq!(r.added["corpus/a.sql"], ["a::fresh"]);
         assert_eq!(r.ledger_only, ["z::unlisted"]);
         let text = r.lines().join("\n");
-        assert!(text.contains("removed: a::gone") && text.contains("renamed: b::old_name -> c::old_name"), "{text}");
-        assert!(text.contains("moved: a::one line 3 -> 5") && text.contains("target-specific: a::two@tns"), "{text}");
+        assert!(
+            text.contains("removed: a::gone")
+                && text.contains("renamed: b::old_name -> c::old_name"),
+            "{text}"
+        );
+        assert!(
+            text.contains("moved: a::one line 3 -> 5")
+                && text.contains("target-specific: a::two@tns"),
+            "{text}"
+        );
         // A bad target label is flagged.
         let r = analyze(&sections, &corpus, &[], &["memory"]);
         assert_eq!(r.sections[0].bad_targets, ["a::two@tns"]);
@@ -312,7 +383,10 @@ mod tests {
     #[test]
     fn historical_ledgers_name_cases_with_optional_targets() {
         let ids = ledger_ids("# comment\na::x  # why\nb::y@tns\n\n");
-        assert!(ids.contains(&("a::x".into(), None)) && ids.contains(&("b::y".into(), Some("tns".into()))));
+        assert!(
+            ids.contains(&("a::x".into(), None))
+                && ids.contains(&("b::y".into(), Some("tns".into())))
+        );
         assert_eq!(ids.len(), 2);
     }
 }

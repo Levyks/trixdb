@@ -125,7 +125,11 @@ mod tests {
                 "select '-- text' from dual"
             ]
         );
-        assert!(split_statements("-- nothing\n/* here */").unwrap().is_empty());
+        assert!(
+            split_statements("-- nothing\n/* here */")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

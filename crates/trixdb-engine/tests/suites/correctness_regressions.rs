@@ -1,5 +1,5 @@
 use trixdb_core::{DataType, DbError, Value};
-use trixdb_engine::{Execution, Engine, EngineOptions, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, EngineOptions, Execution, SessionConfig, prepared::Outcome};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -13,7 +13,11 @@ fn rows(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(rows) = result.outcome else {
         panic!("expected rows")
     };
-    rows.into_rows().unwrap().into_iter().map(|row| row.values).collect()
+    rows.into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values)
+        .collect()
 }
 
 fn int_rows(result: Execution) -> Vec<i64> {
@@ -41,11 +45,7 @@ fn nextval_survives_rollback_and_statement_failure() {
     session.rollback().unwrap();
     assert!(rows(session.execute("SELECT * FROM seq_t", &[]).unwrap()).is_empty());
     assert_eq!(
-        int_rows(
-            session
-                .execute("SELECT s.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        int_rows(session.execute("SELECT s.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![2]
     );
 
@@ -61,11 +61,7 @@ fn nextval_survives_rollback_and_statement_failure() {
         .unwrap_err();
     assert!(matches!(error, DbError::UniqueViolation(_)));
     assert_eq!(
-        int_rows(
-            session
-                .execute("SELECT s.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        int_rows(session.execute("SELECT s.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![4]
     );
 }
@@ -78,24 +74,12 @@ fn currval_is_session_local() {
     first.execute("CREATE SEQUENCE sc", &[]).unwrap();
 
     assert_eq!(
-        int_rows(
-            first
-                .execute("SELECT sc.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        int_rows(first.execute("SELECT sc.NEXTVAL FROM DUAL", &[]).unwrap()),
         vec![1]
     );
-    assert!(
-        second
-            .execute("SELECT sc.CURRVAL FROM DUAL", &[])
-            .is_err()
-    );
+    assert!(second.execute("SELECT sc.CURRVAL FROM DUAL", &[]).is_err());
     assert_eq!(
-        int_rows(
-            first
-                .execute("SELECT sc.CURRVAL FROM DUAL", &[])
-                .unwrap()
-        ),
+        int_rows(first.execute("SELECT sc.CURRVAL FROM DUAL", &[]).unwrap()),
         vec![1]
     );
 }
@@ -170,8 +154,7 @@ fn concurrent_hidden_rowid_inserts_do_not_conflict_on_counter() {
         let engine = engine.clone();
         tasks.push(std::thread::spawn(move || {
             let mut session = engine.session(SessionConfig::oracle());
-            session
-                .execute(&format!("INSERT INTO rowid_t VALUES ({i})"), &[])?;
+            session.execute(&format!("INSERT INTO rowid_t VALUES ({i})"), &[])?;
             session.commit()
         }));
     }
@@ -196,11 +179,10 @@ fn concurrent_independent_ddl_and_partition_allocation_do_not_conflict() {
         let engine = engine.clone();
         tasks.push(std::thread::spawn(move || {
             let mut session = engine.session(SessionConfig::oracle());
-            session
-                .execute(
-                    &format!("CREATE TABLE concurrent_ddl_{i} (id INTEGER PRIMARY KEY)"),
-                    &[],
-                )
+            session.execute(
+                &format!("CREATE TABLE concurrent_ddl_{i} (id INTEGER PRIMARY KEY)"),
+                &[],
+            )
         }));
     }
     for task in tasks {
@@ -308,13 +290,12 @@ fn concurrent_partitioned_primary_key_collision_cannot_write_both_rows() {
         let engine = engine.clone();
         tasks.push(std::thread::spawn(move || {
             let mut session = engine.session(SessionConfig::oracle());
-            let result = session
-                .execute(
-                    &format!(
-                        "INSERT INTO pk_part_race VALUES (1, TIMESTAMP '2024-{month:02}-15 00:00:00')"
-                    ),
-                    &[],
-                );
+            let result = session.execute(
+                &format!(
+                    "INSERT INTO pk_part_race VALUES (1, TIMESTAMP '2024-{month:02}-15 00:00:00')"
+                ),
+                &[],
+            );
             if result.is_ok() {
                 session.commit()?;
             }
@@ -389,9 +370,7 @@ fn committed_allocation_counters_and_sequence_state_survive_reopen() {
         session
             .execute("INSERT INTO durable_rows VALUES (10)", &[])
             .unwrap();
-        session
-            .execute("CREATE SEQUENCE durable_seq", &[])
-            .unwrap();
+        session.execute("CREATE SEQUENCE durable_seq", &[]).unwrap();
         assert_eq!(
             int_rows(
                 session
@@ -485,11 +464,7 @@ fn sequence_rewrite_preserves_unicode_sql_text() {
         .execute("INSERT INTO unicode_t VALUES (1, 'cafÃ© ðŸš€')", &[])
         .unwrap();
     assert_eq!(
-        rows(
-            session
-                .execute("SELECT s FROM unicode_t", &[])
-                .unwrap()
-        ),
+        rows(session.execute("SELECT s FROM unicode_t", &[]).unwrap()),
         vec![vec![Value::Varchar("cafÃ© ðŸš€".into())]]
     );
 }
@@ -515,7 +490,10 @@ fn number_precision_accounts_for_scale_and_negative_scale_rounds() {
         assert!(
             matches!(
                 error,
-                DbError::OutOfRange { domain: trixdb_core::RangeDomain::Decimal { .. }, .. }
+                DbError::OutOfRange {
+                    domain: trixdb_core::RangeDomain::Decimal { .. },
+                    ..
+                }
             ) && trixdb_engine::dialect::oracle::code(&error) == 1438,
             "{sql}: {error}"
         );
@@ -931,11 +909,7 @@ fn cached_simple_selects_rebind_predicates_and_invalidate_on_ddl() {
 
     let point_sql = "SELECT id, branch, name FROM fast_t WHERE id = $1";
     assert_eq!(
-        rows(
-            session
-                .execute(point_sql, &[Value::Int64(1)])
-                .unwrap()
-        ),
+        rows(session.execute(point_sql, &[Value::Int64(1)]).unwrap()),
         vec![vec![
             Value::Int64(1),
             Value::Int64(10),
@@ -943,11 +917,7 @@ fn cached_simple_selects_rebind_predicates_and_invalidate_on_ddl() {
         ]]
     );
     assert_eq!(
-        rows(
-            session
-                .execute(point_sql, &[Value::Int64(2)])
-                .unwrap()
-        ),
+        rows(session.execute(point_sql, &[Value::Int64(2)]).unwrap()),
         vec![vec![
             Value::Int64(2),
             Value::Int64(20),
@@ -1014,11 +984,7 @@ fn cached_simple_selects_rebind_predicates_and_invalidate_on_ddl() {
         .unwrap();
     session.commit().unwrap();
     assert_eq!(
-        rows(
-            session
-                .execute(point_sql, &[Value::Int64(4)])
-                .unwrap()
-        ),
+        rows(session.execute(point_sql, &[Value::Int64(4)]).unwrap()),
         vec![vec![
             Value::Int64(4),
             Value::Int64(30),

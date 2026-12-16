@@ -7,8 +7,8 @@
 use trixdb_core::{Row, Value};
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{
-    ExprKind,
-    BoundExpr, Evaluation, ExprRef, NullBehavior, ScalarFunc, is_discardable, map_bound_children,
+    BoundExpr, Evaluation, ExprKind, ExprRef, NullBehavior, ScalarFunc, is_discardable,
+    map_bound_children,
 };
 
 use crate::logical::{LogicalPlan, LogicalQuery, PlanPayload};
@@ -21,12 +21,9 @@ pub fn optimize_logical<P: PlanPayload>(mut query: LogicalQuery<P>) -> LogicalQu
     if query.locks.is_none() {
         query.body = Box::new(drop_redundant_distinct(*query.body));
     }
-    query.deferred_projection = query.deferred_projection.map(|exprs| {
-        exprs
-            .into_iter()
-            .map(fold_constants)
-            .collect()
-    });
+    query.deferred_projection = query
+        .deferred_projection
+        .map(|exprs| exprs.into_iter().map(fold_constants).collect());
     query
 }
 
@@ -146,7 +143,8 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             for c in &mut post_conjuncts {
                 c.expr = fold_constants(c.expr.clone());
             }
-            post_conjuncts.retain(|c| !matches!(c.expr.node(), ExprKind::Literal(Value::Bool(true))));
+            post_conjuncts
+                .retain(|c| !matches!(c.expr.node(), ExprKind::Literal(Value::Bool(true))));
             // Every filter here applies above the joins of `input`. A row number
             // is appended after their columns and counts only surviving rows.
             let filters: Vec<&BoundExpr> = direct_filter
@@ -334,9 +332,10 @@ fn fold_call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
         return BoundExpr::cast(BoundExpr::literal(Value::Null), data_type);
     }
     if admitted
-        && args.iter().all(|arg| matches!(arg.node(), ExprKind::Literal(_)))
-        && let Ok(value @ (Value::Int64(_) | Value::Varchar(_))) =
-            call.eval(&Row::new(Vec::new()))
+        && args
+            .iter()
+            .all(|arg| matches!(arg.node(), ExprKind::Literal(_)))
+        && let Ok(value @ (Value::Int64(_) | Value::Varchar(_))) = call.eval(&Row::new(Vec::new()))
     {
         let literal = BoundExpr::literal(value);
         // The description of the call is the description of the result.

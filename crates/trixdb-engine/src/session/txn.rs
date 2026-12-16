@@ -110,10 +110,12 @@ impl Session {
 
     pub(super) fn enter_implicit_scope(&mut self) {
         self.scope_seq = self.scope_seq.wrapping_add(1);
-        let _ = self.txn_scope.apply_event(trixdb_core::TxnEvent::BeginImplicit {
-            scope_id: trixdb_core::ScopeId(self.scope_seq),
-            isolation: self.effective_isolation(),
-        });
+        let _ = self
+            .txn_scope
+            .apply_event(trixdb_core::TxnEvent::BeginImplicit {
+                scope_id: trixdb_core::ScopeId(self.scope_seq),
+                isolation: self.effective_isolation(),
+            });
     }
 
     pub(super) fn enter_explicit_scope(&mut self) -> Result<(), DbError> {
@@ -212,7 +214,6 @@ impl Session {
         Ok(())
     }
 
-
     pub(super) fn start_transaction(
         &mut self,
         modes: &[sqlparser::ast::TransactionMode],
@@ -249,7 +250,10 @@ impl Session {
     /// active transaction first and flips the configured flag only when the
     /// commit succeeds; switching to 0 changes the session setting without
     /// opening an eager transaction.
-    pub(super) fn apply_autocommit_values(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
+    pub(super) fn apply_autocommit_values(
+        &mut self,
+        values: &[sqlparser::ast::Expr],
+    ) -> Result<(), DbError> {
         if !self.language.semantics().explicit_transactions {
             return Err(DbError::Unsupported(
                 "SET autocommit is MySQL syntax".into(),
@@ -462,11 +466,7 @@ impl Session {
         // caller's future can never shorten the exclusion window (E1
         // ownership rule) â€” it is held by the coordinator until the commit
         // publishes or terminally fails.
-        let read_admission = self
-            .engine
-            .inner
-            .schema_admission
-            .read_owned();
+        let read_admission = self.engine.inner.schema_admission.read_owned();
         // Decided against the cut this commit is validated under: DROP USER
         // publishes inside exclusive admission, so with the shared guard held
         // the principal is either gone for good or the drop waits for this
@@ -534,7 +534,11 @@ impl Session {
             return Ok(());
         }
         let _admission = self.engine.inner.schema_admission.read_owned();
-        if self.identity_is_live() { Ok(()) } else { Err(()) }
+        if self.identity_is_live() {
+            Ok(())
+        } else {
+            Err(())
+        }
     }
 
     pub fn rollback(&mut self) -> Result<(), DbError> {

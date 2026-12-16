@@ -32,9 +32,14 @@ fn seed_database(path: &Path) {
     let db = Database::open(path).unwrap();
     let mut session = db.session().unwrap();
     session
-        .execute("CREATE TABLE t (id NUMBER PRIMARY KEY, v VARCHAR2(8) UNIQUE)", &[])
+        .execute(
+            "CREATE TABLE t (id NUMBER PRIMARY KEY, v VARCHAR2(8) UNIQUE)",
+            &[],
+        )
         .unwrap();
-    session.execute("INSERT INTO t VALUES (1, 'a')", &[]).unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 'a')", &[])
+        .unwrap();
     session.execute("COMMIT", &[]).unwrap();
 }
 
@@ -50,7 +55,11 @@ fn upgrade_publishes_a_verified_copy_and_keeps_the_source() {
     // An existing destination is never written over.
     assert!(Database::upgrade_catalog(&source, &dest).is_err());
     assert_eq!(Database::inspect_catalog(&source).unwrap().table_count, 1);
-    assert_eq!(directory_bytes(&source), before, "upgrade must leave the source byte-identical");
+    assert_eq!(
+        directory_bytes(&source),
+        before,
+        "upgrade must leave the source byte-identical"
+    );
     for path in [&dest, &source] {
         let db = Database::open(path).unwrap();
         let mut session = db.session().unwrap();
@@ -73,7 +82,11 @@ fn inspection_is_non_mutating_and_aliases_are_rejected() {
 
     let report = Database::inspect_catalog(&source).unwrap();
     assert_eq!(report.table_count, 1);
-    assert_eq!(directory_bytes(&source), before, "inspection must not modify the source");
+    assert_eq!(
+        directory_bytes(&source),
+        before,
+        "inspection must not modify the source"
+    );
 
     // Opening the source directly would run orphan cleanup over the partition
     // directory; inspection must pin and copy that directory instead.
@@ -81,7 +94,11 @@ fn inspection_is_non_mutating_and_aliases_are_rejected() {
     std::fs::write(&orphan, b"orphan partition bytes").unwrap();
     let with_orphan = directory_bytes(&source);
     assert_eq!(Database::inspect_catalog(&source).unwrap().table_count, 1);
-    assert_eq!(directory_bytes(&source), with_orphan, "inspection must preserve orphan partition files");
+    assert_eq!(
+        directory_bytes(&source),
+        with_orphan,
+        "inspection must preserve orphan partition files"
+    );
     std::fs::remove_file(&orphan).unwrap();
     assert_eq!(directory_bytes(&source), before);
 
@@ -102,7 +119,12 @@ fn inspection_is_non_mutating_and_aliases_are_rejected() {
     // An empty existing directory is a valid target.
     let empty = root.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
-    assert_eq!(Database::upgrade_catalog(&source, &empty).unwrap().table_count, 1);
+    assert_eq!(
+        Database::upgrade_catalog(&source, &empty)
+            .unwrap()
+            .table_count,
+        1
+    );
     assert_eq!(directory_bytes(&source), before);
 
     // A leftover interrupted staging directory is reported and not reused.
@@ -136,5 +158,9 @@ fn upgrade_rejects_destination_only_partition_data() {
     let dest_before = directory_bytes(&dest);
     assert!(Database::upgrade_catalog(&source, &dest).is_err());
     assert_eq!(directory_bytes(&source), before);
-    assert_eq!(directory_bytes(&dest), dest_before, "a rejected destination is untouched");
+    assert_eq!(
+        directory_bytes(&dest),
+        dest_before,
+        "a rejected destination is untouched"
+    );
 }

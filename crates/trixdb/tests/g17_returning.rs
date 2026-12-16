@@ -13,7 +13,8 @@ fn clients_receive_returning_rows() {
     let mut s = db.session().unwrap();
     s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY, v NUMBER)", &[])
         .unwrap();
-    s.execute("CREATE TABLE src (id NUMBER PRIMARY KEY)", &[]).unwrap();
+    s.execute("CREATE TABLE src (id NUMBER PRIMARY KEY)", &[])
+        .unwrap();
     s.execute("INSERT INTO src VALUES (7)", &[]).unwrap();
     s.execute(
         "CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW \
@@ -29,8 +30,12 @@ fn clients_receive_returning_rows() {
     )
     .unwrap();
     assert_eq!(first(&rows), [Value::Int64(10)]);
-    let rows =
-        execute_returning(&mut s, "INSERT INTO t (id) SELECT id FROM src RETURNING v", ()).unwrap();
+    let rows = execute_returning(
+        &mut s,
+        "INSERT INTO t (id) SELECT id FROM src RETURNING v",
+        (),
+    )
+    .unwrap();
     assert_eq!(first(&rows), [Value::Int64(70)]);
     let rows = execute_returning(
         &mut s,
@@ -48,7 +53,8 @@ fn clients_receive_returning_rows() {
 fn oracle_checks_keys_at_statement_end_and_mysql_per_row() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session().unwrap();
-    s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY)", &[]).unwrap();
+    s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY)", &[])
+        .unwrap();
     for id in 1..=3 {
         s.execute("INSERT INTO t VALUES (:1)", &[Value::Int64(id)])
             .unwrap();

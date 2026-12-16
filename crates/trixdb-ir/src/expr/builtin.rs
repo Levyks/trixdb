@@ -6,8 +6,8 @@
 use trixdb_core::DataType;
 
 use super::{
-    ExprRef, ExprKind,    AggregateFunc, ConcatMode, ExtremumNullMode, MySqlFunc, OracleFunc, ScalarFunc,
-    TrimSide, WindowFunc,
+    AggregateFunc, ConcatMode, ExprKind, ExprRef, ExtremumNullMode, MySqlFunc, OracleFunc,
+    ScalarFunc, TrimSide, WindowFunc,
 };
 
 /// The values a parameter takes without a conversion that can fail. NULL is

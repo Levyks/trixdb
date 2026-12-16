@@ -89,7 +89,9 @@ impl RelationHost for Host<'_, '_> {
     }
 
     fn sees(&self, object: &ObjectRef) -> bool {
-        self.access.as_ref().is_none_or(|access| access.sees(object))
+        self.access
+            .as_ref()
+            .is_none_or(|access| access.sees(object))
     }
 
     fn view_is_valid(&self, view: &ViewDef) -> bool {
@@ -130,8 +132,10 @@ impl RelationHost for Host<'_, '_> {
 
     fn check_columns(&self, table: &TableDef, check: &CheckDef) -> Vec<String> {
         let creation = check.creation.as_ref().unwrap_or(&table.creation);
-        let Ok(expr) =
-            creation.binding_config().frontend().parse_scalar_expression(&check.expr_sql)
+        let Ok(expr) = creation
+            .binding_config()
+            .frontend()
+            .parse_scalar_expression(&check.expr_sql)
         else {
             return Vec::new();
         };

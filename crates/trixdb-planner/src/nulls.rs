@@ -56,10 +56,7 @@ fn null_result<'a>(expr: impl Into<ExprRef<'a>>, is_null: &dyn Fn(usize) -> bool
 }
 
 /// Whether `expr` cannot be TRUE while every column `is_null` names is NULL.
-pub fn rejects_nulls<'a>(
-    expr: impl Into<ExprRef<'a>>,
-    is_null: &dyn Fn(usize) -> bool,
-) -> bool {
+pub fn rejects_nulls<'a>(expr: impl Into<ExprRef<'a>>, is_null: &dyn Fn(usize) -> bool) -> bool {
     let expr = expr.into();
     if null_result(expr, is_null) {
         return true;
@@ -93,11 +90,7 @@ pub fn rejects_nulls<'a>(
             negated: false,
             low,
             high,
-        } => {
-            null_result(expr, is_null)
-                || null_result(low, is_null)
-                || null_result(high, is_null)
-        }
+        } => null_result(expr, is_null) || null_result(low, is_null) || null_result(high, is_null),
         _ => false,
     }
 }
@@ -182,10 +175,7 @@ mod tests {
             &BoundExpr::is_null(column(1), false),
             &second
         ));
-        assert!(rejects_nulls(
-            &BoundExpr::is_null(column(1), true),
-            &second
-        ));
+        assert!(rejects_nulls(&BoundExpr::is_null(column(1), true), &second));
         let either = binary(
             Box::new(equals.clone()),
             BinaryOp::Or,
@@ -193,11 +183,14 @@ mod tests {
         );
         assert!(!rejects_nulls(&either, &second));
         // NOT over an OR that may be FALSE for NULL inputs proves nothing.
-        let negated = BoundExpr::unary(UnaryOp::Not, binary(
+        let negated = BoundExpr::unary(
+            UnaryOp::Not,
+            binary(
                 Box::new(equals),
                 BinaryOp::And,
                 Box::new(binary(column(0), BinaryOp::Eq, one())),
-            ));
+            ),
+        );
         assert!(!rejects_nulls(&negated, &second));
     }
 
@@ -214,12 +207,7 @@ mod tests {
         let value_null = BoundExpr::between(column(1), true, column(0), one());
         assert!(rejects_nulls(&value_null, &second));
         // Both bounds NULL also yields NULL through AND.
-        let bounds_null = BoundExpr::between(
-            column(0),
-            true,
-            column(1),
-            column(1),
-        );
+        let bounds_null = BoundExpr::between(column(0), true, column(1), column(1));
         assert!(rejects_nulls(&bounds_null, &second));
         // Non-negated BETWEEN with either bound NULL cannot be TRUE.
         let high_null = BoundExpr::between(column(0), false, one(), column(1));

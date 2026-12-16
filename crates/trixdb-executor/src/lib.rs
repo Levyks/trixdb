@@ -12,12 +12,12 @@ use trixdb_storage::Transaction;
 
 mod index_range;
 mod inl;
+pub mod operators;
 mod physical;
 mod scan;
 pub mod seqproj;
 pub mod spill;
 pub mod statistics;
-pub mod operators;
 pub mod volcano;
 
 pub use inl::ScanInlAccess;
@@ -32,9 +32,7 @@ pub use scan::{
 
 pub use spill::{SpillPolicy, SpillScope};
 
-pub use index_range::{
-    IndexRangeExec, IndexWalk, RangeBinding, RowDecoder, collect_index_range,
-};
+pub use index_range::{IndexRangeExec, IndexWalk, RangeBinding, RowDecoder, collect_index_range};
 
 /// Where a point lookup reads. Unpartitioned production plans use partition 0.
 #[derive(Clone, Copy)]
@@ -145,23 +143,22 @@ pub fn unique_index_row_key(
     let mut row_key = None;
     let mut failure = None;
     {
-        let mut visitor =
-            |key: &[u8], _value: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
-                match trixdb_rowstore::keyutil::index_key_pk_suffix_slice(
-                    key,
-                    table.id,
-                    index.id,
-                    &index_columns,
-                ) {
-                    Ok(suffix) => {
-                        row_key = Some(trixdb_rowstore::keyutil::row_key_for_pk_suffix(
-                            table.id, suffix,
-                        ));
-                    }
-                    Err(error) => failure = Some(error),
+        let mut visitor = |key: &[u8], _value: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
+            match trixdb_rowstore::keyutil::index_key_pk_suffix_slice(
+                key,
+                table.id,
+                index.id,
+                &index_columns,
+            ) {
+                Ok(suffix) => {
+                    row_key = Some(trixdb_rowstore::keyutil::row_key_for_pk_suffix(
+                        table.id, suffix,
+                    ));
                 }
-                Ok(trixdb_storage::Visit::Stop)
-            };
+                Err(error) => failure = Some(error),
+            }
+            Ok(trixdb_storage::Visit::Stop)
+        };
         source.scan_visit(0, &start, &end, &mut visitor)?;
     }
     match failure {

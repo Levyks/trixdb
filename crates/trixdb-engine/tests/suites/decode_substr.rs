@@ -22,30 +22,54 @@ fn scalar(session: &mut trixdb_engine::Session, sql: &str) -> Value {
 #[test]
 fn decode_basic_and_default() {
     let mut s = session();
-    let v = scalar(&mut s, "SELECT DECODE('NUMBER', 'CHAR', 1, 'NUMBER', 2, 99) FROM dual");
+    let v = scalar(
+        &mut s,
+        "SELECT DECODE('NUMBER', 'CHAR', 1, 'NUMBER', 2, 99) FROM dual",
+    );
     assert!(matches!(v, Value::Int64(2)), "got {v:?}");
-    let v = scalar(&mut s, "SELECT DECODE('X', 'CHAR', 1, 'NUMBER', 2, 99) FROM dual");
+    let v = scalar(
+        &mut s,
+        "SELECT DECODE('X', 'CHAR', 1, 'NUMBER', 2, 99) FROM dual",
+    );
     assert!(matches!(v, Value::Int64(99)), "default fires, got {v:?}");
-    let v = scalar(&mut s, "SELECT DECODE('X', 'CHAR', 1, 'NUMBER', 2) FROM dual");
-    assert!(matches!(v, Value::Null), "no default yields null, got {v:?}");
+    let v = scalar(
+        &mut s,
+        "SELECT DECODE('X', 'CHAR', 1, 'NUMBER', 2) FROM dual",
+    );
+    assert!(
+        matches!(v, Value::Null),
+        "no default yields null, got {v:?}"
+    );
 }
 
 #[test]
 fn decode_null_equals_null() {
     let mut s = session();
     let v = scalar(&mut s, "SELECT DECODE(NULL, NULL, 'hit', 'miss') FROM dual");
-    assert!(matches!(v, Value::Varchar(ref t) if t.as_str() == "hit"), "oracle null-equality, got {v:?}");
+    assert!(
+        matches!(v, Value::Varchar(ref t) if t.as_str() == "hit"),
+        "oracle null-equality, got {v:?}"
+    );
 }
 
 #[test]
 fn substr_oracle_semantics() {
     let mut s = session();
     let v = scalar(&mut s, "SELECT SUBSTR('TIMESTAMP(6)', 1, 9) FROM dual");
-    assert!(matches!(v, Value::Varchar(ref t) if t.as_str() == "TIMESTAMP"), "got {v:?}");
+    assert!(
+        matches!(v, Value::Varchar(ref t) if t.as_str() == "TIMESTAMP"),
+        "got {v:?}"
+    );
     let v = scalar(&mut s, "SELECT SUBSTR('abcdef', -2) FROM dual");
-    assert!(matches!(v, Value::Varchar(ref t) if t.as_str() == "ef"), "negative position, got {v:?}");
+    assert!(
+        matches!(v, Value::Varchar(ref t) if t.as_str() == "ef"),
+        "negative position, got {v:?}"
+    );
     let v = scalar(&mut s, "SELECT SUBSTR('abcdef', 2, 3) FROM dual");
-    assert!(matches!(v, Value::Varchar(ref t) if t.as_str() == "bcd"), "got {v:?}");
+    assert!(
+        matches!(v, Value::Varchar(ref t) if t.as_str() == "bcd"),
+        "got {v:?}"
+    );
 }
 
 #[test]
@@ -57,5 +81,8 @@ fn decode_nested_in_driver_shape() {
         "SELECT DECODE(substr('NUMBER', 1, 9), 'TIMESTAMP', -1, 'INTERVAL ', -2,
            DECODE('NUMBER', 'NUMBER', 2, 'VARCHAR2', 12, 1111)) FROM dual",
     );
-    assert!(matches!(v, Value::Int64(2)), "NUMBER decodes to jdbc type 2, got {v:?}");
+    assert!(
+        matches!(v, Value::Int64(2)),
+        "NUMBER decodes to jdbc type 2, got {v:?}"
+    );
 }

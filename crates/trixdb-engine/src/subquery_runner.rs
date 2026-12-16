@@ -19,12 +19,12 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_dialect_oracle::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode, UnitIdentity};
 use trixdb_dialect_oracle::routine::{GET_DDL, resolve_callable};
 
-use crate::expr::ScalarSubqueryCapture;
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
-use crate::planner::{ReadContext, analyze_query_column_usage};
-use trixdb_storage::{FrozenReadView, Storage, Transaction};
 use crate::config::LanguageState;
+use crate::expr::ScalarSubqueryCapture;
+use crate::planner::{ReadContext, analyze_query_column_usage};
 use trixdb_ir::SubqueryRunner;
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
+use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
 /// Runtime materials a scalar-subquery evaluation needs to re-plan its
 /// captured query per row. Everything is Arc-shared or cheap-cloned from the
@@ -106,7 +106,10 @@ pub(crate) struct AstSubqueryRunner {
 }
 
 impl AstSubqueryRunner {
-    pub(crate) fn new(specs: Vec<std::sync::Arc<ScalarSubquerySpec>>, runtime: ScalarSubqueryRuntime) -> Self {
+    pub(crate) fn new(
+        specs: Vec<std::sync::Arc<ScalarSubquerySpec>>,
+        runtime: ScalarSubqueryRuntime,
+    ) -> Self {
         Self {
             specs,
             runtime,
@@ -205,7 +208,14 @@ impl SubqueryRunner for AstSubqueryRunner {
             return match rows.len() {
                 0 => Ok(Value::Null),
                 1 if spec.first_row_only => Ok(Value::Int64(1)),
-                1 => Ok(rows.into_iter().next().unwrap().values.into_iter().next().unwrap_or(Value::Null)),
+                1 => Ok(rows
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .values
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Null)),
                 _ if spec.first_row_only => Ok(Value::Int64(1)),
                 _ => Err(DbError::SingleRowSubqueryMultiRow),
             };
@@ -281,27 +291,33 @@ impl ScalarSubqueryRuntime {
         let mut host = ReadOnlyHost {
             runtime,
             txn,
-        output: DbmsOutputBuffer::new(),
-        frames: crate::rights::Frames::new(runtime.rights.sql_call()?),
-    };
-    if qualified == GET_DDL {
-        let text = |index: usize| -> Option<String> {
-            match args.get(index) {
-            Some(Value::Null) | None => None,
-            Some(Value::Varchar(text)) => Some(text.clone()),
-            Some(other) => Some(format!("{other:?}")),
-            }
+            output: DbmsOutputBuffer::new(),
+            frames: crate::rights::Frames::new(runtime.rights.sql_call()?),
         };
-        let (Some(kind), Some(name)) = (text(0), text(1)) else {
-            return Ok(Value::Null);
-        };
-        let ddl = trixdb_dialect_oracle::plsql::try_dbms_metadata_get_ddl(&mut host, &kind, &name, text(2).as_deref())?;
-        return Ok(Value::Varchar(ddl));
-    }
-    let result = trixdb_dialect_oracle::plsql::call_function_with_host(&mut host, qualified, args);
-    // Lines a function wrote stay even when it failed.
-    runtime.rights.output.deliver(host.output);
-    result
+        if qualified == GET_DDL {
+            let text = |index: usize| -> Option<String> {
+                match args.get(index) {
+                    Some(Value::Null) | None => None,
+                    Some(Value::Varchar(text)) => Some(text.clone()),
+                    Some(other) => Some(format!("{other:?}")),
+                }
+            };
+            let (Some(kind), Some(name)) = (text(0), text(1)) else {
+                return Ok(Value::Null);
+            };
+            let ddl = trixdb_dialect_oracle::plsql::try_dbms_metadata_get_ddl(
+                &mut host,
+                &kind,
+                &name,
+                text(2).as_deref(),
+            )?;
+            return Ok(Value::Varchar(ddl));
+        }
+        let result =
+            trixdb_dialect_oracle::plsql::call_function_with_host(&mut host, qualified, args);
+        // Lines a function wrote stay even when it failed.
+        runtime.rights.output.deliver(host.output);
+        result
     }
 }
 
@@ -525,12 +541,14 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 slots: None,
             };
             let usage = analyze_query_column_usage(effective_query, config.dialect);
-            let probe_logical = crate::planner::bind::bind_query(effective_query, &probe_ctx, &usage)?;
+            let probe_logical =
+                crate::planner::bind::bind_query(effective_query, &probe_ctx, &usage)?;
             // The probe already reported any bind error.
-            let program = crate::planner::QueryProgram::compile_body(effective_query, &probe_ctx, &usage)
-                .ok()
-                .flatten()
-                .map(std::sync::Arc::new);
+            let program =
+                crate::planner::QueryProgram::compile_body(effective_query, &probe_ctx, &usage)
+                    .ok()
+                    .flatten()
+                    .map(std::sync::Arc::new);
             let probe_schema = probe_logical.output_schema;
             if routine.is_none() && !capture.first_row_only && probe_schema.len() != 1 {
                 return Err(DbError::SubqueryTooManyColumns {
@@ -538,7 +556,9 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 });
             }
             let data_type = match &routine_name {
-                Some(name) => trixdb_dialect_oracle::routine::return_type(catalog, &config.schema, name)?,
+                Some(name) => {
+                    trixdb_dialect_oracle::routine::return_type(catalog, &config.schema, name)?
+                }
                 None => probe_schema[0].data_type.clone(),
             };
             let correlated =
@@ -583,12 +603,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         })
     }
 
-    fn eval_scalar(
-        &mut self,
-        txn: &Transaction,
-        slot: usize,
-        row: &Row,
-    ) -> Result<Value, DbError> {
+    fn eval_scalar(&mut self, txn: &Transaction, slot: usize, row: &Row) -> Result<Value, DbError> {
         let spec = &self.specs[slot];
         if !spec.correlated
             && let Some(cached) = &self.scalar_cache[slot]
@@ -764,7 +779,10 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         let mut values = Vec::new();
         while let Some(r) = exec.next_row()? {
             limits.poll_cancel(values.len() as u64)?;
-            limits.charge_workspace(trixdb_executor::operators::estimate_row_bytes(&r), "IN subquery")?;
+            limits.charge_workspace(
+                trixdb_executor::operators::estimate_row_bytes(&r),
+                "IN subquery",
+            )?;
             values.push(r.values.into_iter().next().unwrap_or(Value::Null));
         }
         if !self.specs[slot].correlated {
@@ -857,9 +875,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 conditions,
                 else_result,
             } => {
-                let lhs = operand
-                    .map(|op| self.eval(txn, op, row))
-                    .transpose()?;
+                let lhs = operand.map(|op| self.eval(txn, op, row)).transpose()?;
                 for (cond, res) in conditions.iter() {
                     let matched = match &lhs {
                         Some(l) => {
@@ -921,4 +937,3 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         }
     }
 }
-

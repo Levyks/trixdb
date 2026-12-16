@@ -130,8 +130,7 @@ fn signed_zero_unique_index_build_fails() {
     let engine = fresh_engine();
     seed_signed_zeros(&engine, true);
     let mut session = engine.session(SessionConfig::oracle());
-    let result = session
-        .execute("CREATE UNIQUE INDEX zprobe_ux ON zprobe(x)", &[]);
+    let result = session.execute("CREATE UNIQUE INDEX zprobe_ux ON zprobe(x)", &[]);
     assert!(
         result.is_err(),
         "unique index over signed-zero duplicates must fail: {result:?}"
@@ -274,13 +273,11 @@ fn non_finite_bind_values_are_rejected() {
         .execute("CREATE TABLE nf(x BINARY_DOUBLE)", &[])
         .unwrap();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let result = session
-            .execute("INSERT INTO nf VALUES (:1)", &[Value::Float64(bad)]);
+        let result = session.execute("INSERT INTO nf VALUES (:1)", &[Value::Float64(bad)]);
         assert!(result.is_err(), "non-finite bind must be rejected: {bad}");
     }
     // And a plain SELECT with a non-finite bind must not silently pass.
-    let result = session
-        .execute("SELECT :1 FROM DUAL", &[Value::Float64(f64::NAN)]);
+    let result = session.execute("SELECT :1 FROM DUAL", &[Value::Float64(f64::NAN)]);
     assert!(
         result.is_err(),
         "non-finite bind in select must be rejected"
@@ -320,8 +317,8 @@ fn non_finite_arithmetic_results_are_rejected() {
 /// decimals, trailing-zero scales, signed zeros, 2^53Ã‚Â±1, i64 extrema and
 /// tiny finite floats, plus non-numeric types for the total-order fallback.
 fn algebra_corpus() -> Vec<Value> {
-    use trixdb_core::Decimal;
     use std::str::FromStr;
+    use trixdb_core::Decimal;
     vec![
         Value::Null,
         Value::Bool(false),
@@ -411,8 +408,8 @@ fn cmp_sort_is_a_total_order() {
 
 #[test]
 fn numeric_domain_equal_values_share_hashes() {
-    use trixdb_core::Decimal;
     use std::str::FromStr;
+    use trixdb_core::Decimal;
     use trixdb_core::numeric::{NumericDomain, coerce_numeric, domain_value_eq, domain_value_hash};
     let corpus = algebra_corpus();
     for domain in [
@@ -473,9 +470,7 @@ fn fixed_scale_probe_matrix_no_false_positives() {
             .execute("INSERT INTO pm VALUES (-1.23)", &[])
             .unwrap();
         if with_index {
-            session
-                .execute("CREATE INDEX pm_v ON pm(v)", &[])
-                .unwrap();
+            session.execute("CREATE INDEX pm_v ON pm(v)", &[]).unwrap();
         }
         session.commit().unwrap();
 
@@ -513,12 +508,8 @@ fn fixed_scale_probe_matrix_no_false_positives() {
 fn integral_decimal_probes_match_across_scale() {
     let engine = fresh_engine();
     let mut session = engine.session(SessionConfig::oracle());
-    session
-        .execute("CREATE TABLE ii(v INTEGER)", &[])
-        .unwrap();
-    session
-        .execute("INSERT INTO ii VALUES (2)", &[])
-        .unwrap();
+    session.execute("CREATE TABLE ii(v INTEGER)", &[]).unwrap();
+    session.execute("INSERT INTO ii VALUES (2)", &[]).unwrap();
     session.commit().unwrap();
     for sql in [
         "SELECT COUNT(*) FROM ii WHERE v = 2.0",
@@ -636,19 +627,11 @@ fn composite_prefix_matrix_matches_unindexed_scan() {
 fn mixed_representation_number_column_probes_are_safe() {
     let engine = fresh_engine();
     let mut session = engine.session(SessionConfig::oracle());
-    session
-        .execute("CREATE TABLE mr(v NUMBER)", &[])
-        .unwrap();
+    session.execute("CREATE TABLE mr(v NUMBER)", &[]).unwrap();
     // Integer input keeps the Int64 fast path; decimal input stores Decimal.
-    session
-        .execute("INSERT INTO mr VALUES (5)", &[])
-        .unwrap();
-    session
-        .execute("INSERT INTO mr VALUES (5.0)", &[])
-        .unwrap();
-    session
-        .execute("CREATE INDEX mr_v ON mr(v)", &[])
-        .unwrap();
+    session.execute("INSERT INTO mr VALUES (5)", &[]).unwrap();
+    session.execute("INSERT INTO mr VALUES (5.0)", &[]).unwrap();
+    session.execute("CREATE INDEX mr_v ON mr(v)", &[]).unwrap();
     session.commit().unwrap();
     for sql in [
         "SELECT COUNT(*) FROM mr WHERE v = 5",
@@ -675,9 +658,7 @@ fn mixed_representation_uniqueness_is_logical() {
     session
         .execute("CREATE TABLE mru(v NUMBER PRIMARY KEY)", &[])
         .unwrap();
-    session
-        .execute("INSERT INTO mru VALUES (7)", &[])
-        .unwrap();
+    session.execute("INSERT INTO mru VALUES (7)", &[]).unwrap();
     // Same numeric value in the other representation must violate the key.
     let duplicate = session.execute("INSERT INTO mru VALUES (7.0)", &[]);
     assert!(

@@ -1,7 +1,7 @@
 //! F1 memory template integration tests.
 use std::sync::Arc;
 use std::sync::Barrier;
-use trixdb::{Database, DbError, EngineOptions, Outcome, MemoryTemplate, Value};
+use trixdb::{Database, DbError, EngineOptions, MemoryTemplate, Outcome, Value};
 
 fn empty_db() -> Result<Database, DbError> {
     Database::in_memory_with_options(EngineOptions {
@@ -172,10 +172,7 @@ fn template_has_only_commits() -> Result<(), DbError> {
     // A fresh child session has no CURRVAL for the sequence even though the
     // committed sequence state itself travels with the image.
     let mut s = child.session().unwrap();
-    assert!(
-        s.execute("SELECT tick.CURRVAL FROM dual", &[])
-            .is_err()
-    );
+    assert!(s.execute("SELECT tick.CURRVAL FROM dual", &[]).is_err());
     // The child's own first NEXTVAL continues the committed sequence state.
     assert_eq!(
         scalar(&child, "SELECT tick.NEXTVAL FROM dual")?,
@@ -185,8 +182,7 @@ fn template_has_only_commits() -> Result<(), DbError> {
     let sibling = image.fork()?;
     for db in [&child, &sibling] {
         let mut writer = db.session().unwrap();
-        writer
-            .execute("INSERT INTO items VALUES (2,'mine')", &[])?;
+        writer.execute("INSERT INTO items VALUES (2,'mine')", &[])?;
         writer.commit()?;
     }
     check_count(&child, 2)?;
@@ -238,8 +234,7 @@ fn schema_objects_survive_in_children() -> Result<(), DbError> {
     );
     // Uniqueness still enforced inside a child.
     let mut writer = sibling.session().unwrap();
-    writer
-        .execute("INSERT INTO rich VALUES (3, 'alpha', 0)", &[])?;
+    writer.execute("INSERT INTO rich VALUES (3, 'alpha', 0)", &[])?;
     assert!(
         writer.commit().is_err() || {
             // unique index on label is non-unique here; only PK uniqueness is enforced
@@ -334,8 +329,7 @@ fn oncecell_child_a_writes_without_dirtying_b() -> Result<(), DbError> {
 fn oncecell_child_b_can_insert_same_key() -> Result<(), DbError> {
     let b = shared_test_db()?;
     let mut other = b.session().unwrap();
-    other
-        .execute("INSERT INTO shared_items VALUES (2)", &[])?;
+    other.execute("INSERT INTO shared_items VALUES (2)", &[])?;
     other.commit()
 }
 
@@ -434,8 +428,7 @@ fn templated_catalog_matches_reload_and_isolates_children() {
     // exactly what a storage reload would decode. (Reload equivalence at
     // the storage layer is covered by the trixdb-sql catalog tests.)
     for index in 0..50 {
-        let result = child_session
-            .execute(&format!("SELECT COUNT(*) FROM m23_t{index}"), &[]);
+        let result = child_session.execute(&format!("SELECT COUNT(*) FROM m23_t{index}"), &[]);
         assert!(result.is_ok(), "m23_t{index} resolves in child");
     }
 

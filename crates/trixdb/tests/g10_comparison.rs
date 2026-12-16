@@ -76,7 +76,9 @@ fn every_admitted_domain_agrees_across_comparison_order_hash_and_keys() {
         ),
         (
             Domain::date_time(6, ZonePolicy::Local).unwrap(),
-            [-86_400_000_000i64, -1, 0, 1].map(Value::Timestamp).to_vec(),
+            [-86_400_000_000i64, -1, 0, 1]
+                .map(Value::Timestamp)
+                .to_vec(),
         ),
     ];
     for (domain, values) in cases {
@@ -84,13 +86,21 @@ fn every_admitted_domain_agrees_across_comparison_order_hash_and_keys() {
             for b in &values {
                 let ordering = domain.compare_sql(a, b).unwrap().unwrap();
                 assert_eq!(ordering, a.cmp_sql(b).unwrap(), "{domain:?} {a:?} {b:?}");
-                assert_eq!(ordering, domain.cmp_sort(a, b, true), "{domain:?} {a:?} {b:?}");
+                assert_eq!(
+                    ordering,
+                    domain.cmp_sort(a, b, true),
+                    "{domain:?} {a:?} {b:?}"
+                );
                 assert_eq!(
                     ordering,
                     key(&domain, a).cmp(&key(&domain, b)),
                     "{domain:?} {a:?} {b:?}"
                 );
-                assert_eq!(ordering.is_eq(), domain.eq_grouped(a, b), "{domain:?} {a:?} {b:?}");
+                assert_eq!(
+                    ordering.is_eq(),
+                    domain.eq_grouped(a, b),
+                    "{domain:?} {a:?} {b:?}"
+                );
                 if ordering.is_eq() {
                     assert_eq!(domain.hash_grouped(a), domain.hash_grouped(b));
                 }
@@ -104,17 +114,35 @@ fn every_admitted_domain_agrees_across_comparison_order_hash_and_keys() {
 fn semi_join_and_order_by_use_the_column_domain() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session_with(SessionConfig::mysql()).unwrap();
-    run(&mut s, "CREATE TABLE p (id INT PRIMARY KEY, f FLOAT, d DECIMAL(6,2))");
-    run(&mut s, "CREATE TABLE c (id INT PRIMARY KEY, f DOUBLE, d DECIMAL(10,3))");
-    run(&mut s, "INSERT INTO p VALUES (1, 0.1, 1.50), (2, 0.5, 2.00)");
-    run(&mut s, "INSERT INTO c VALUES (1, 0.1, 1.500), (2, 0.5, 2.001)");
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY, f FLOAT, d DECIMAL(6,2))",
+    );
+    run(
+        &mut s,
+        "CREATE TABLE c (id INT PRIMARY KEY, f DOUBLE, d DECIMAL(10,3))",
+    );
+    run(
+        &mut s,
+        "INSERT INTO p VALUES (1, 0.1, 1.50), (2, 0.5, 2.00)",
+    );
+    run(
+        &mut s,
+        "INSERT INTO c VALUES (1, 0.1, 1.500), (2, 0.5, 2.001)",
+    );
     // FLOAT(0.1) is not DOUBLE(0.1): the probe is compared, never narrowed.
     assert_eq!(
-        column(&mut s, "SELECT c.id FROM c WHERE EXISTS (SELECT 1 FROM p WHERE p.f = c.f) ORDER BY c.id"),
+        column(
+            &mut s,
+            "SELECT c.id FROM c WHERE EXISTS (SELECT 1 FROM p WHERE p.f = c.f) ORDER BY c.id"
+        ),
         vec![Value::Int64(2)]
     );
     assert_eq!(
-        column(&mut s, "SELECT c.id FROM c WHERE c.d IN (SELECT d FROM p) ORDER BY c.id"),
+        column(
+            &mut s,
+            "SELECT c.id FROM c WHERE c.d IN (SELECT d FROM p) ORDER BY c.id"
+        ),
         vec![Value::Int64(1)]
     );
     assert_eq!(
@@ -127,7 +155,10 @@ fn semi_join_and_order_by_use_the_column_domain() {
 fn every_assignment_path_enforces_the_declared_bounds() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session_with(SessionConfig::mysql()).unwrap();
-    run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, n TINYINT, s TINYTEXT)");
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n TINYINT, s TINYTEXT)",
+    );
     // Literal and bind: below, at and above both bounds.
     for (id, value, ok) in [
         (1, -129i64, false),
@@ -137,7 +168,10 @@ fn every_assignment_path_enforces_the_declared_bounds() {
         (5, 127, true),
         (6, 128, false),
     ] {
-        let literal = s.execute(&format!("INSERT INTO t (id, n) VALUES ({id}, {value})"), &[]);
+        let literal = s.execute(
+            &format!("INSERT INTO t (id, n) VALUES ({id}, {value})"),
+            &[],
+        );
         assert_eq!(literal.is_ok(), ok, "literal {value}");
         let bound = s.execute(
             "INSERT INTO t (id, n) VALUES (?, ?)",
@@ -160,7 +194,10 @@ fn every_assignment_path_enforces_the_declared_bounds() {
         .is_err()
     );
     // UPDATE, upsert, default, generated column, CTAS source, backfill, ALTER.
-    assert!(s.execute("UPDATE t SET n = n + 1 WHERE id = 5", &[]).is_err());
+    assert!(
+        s.execute("UPDATE t SET n = n + 1 WHERE id = 5", &[])
+            .is_err()
+    );
     assert!(
         s.execute(
             "INSERT INTO t (id, n) VALUES (5, 1) ON DUPLICATE KEY UPDATE n = 128",
@@ -168,19 +205,38 @@ fn every_assignment_path_enforces_the_declared_bounds() {
         )
         .is_err()
     );
-    run(&mut s, "CREATE TABLE d (id INT PRIMARY KEY, n TINYINT DEFAULT 128)");
+    run(
+        &mut s,
+        "CREATE TABLE d (id INT PRIMARY KEY, n TINYINT DEFAULT 128)",
+    );
     assert!(s.execute("INSERT INTO d (id) VALUES (1)", &[]).is_err());
-    run(&mut s, "CREATE TABLE g (id INT PRIMARY KEY, a INT, n TINYINT AS (a) VIRTUAL)");
-    assert!(s.execute("INSERT INTO g (id, a) VALUES (1, 128)", &[]).is_err());
+    run(
+        &mut s,
+        "CREATE TABLE g (id INT PRIMARY KEY, a INT, n TINYINT AS (a) VIRTUAL)",
+    );
+    assert!(
+        s.execute("INSERT INTO g (id, a) VALUES (1, 128)", &[])
+            .is_err()
+    );
     run(&mut s, "INSERT INTO g (id, a) VALUES (1, 127)");
-    assert!(s.execute("ALTER TABLE d ADD COLUMN m TINYINT DEFAULT -129", &[]).is_err()
-        || s.execute("INSERT INTO d (id, n) VALUES (2, 1)", &[]).is_err());
+    assert!(
+        s.execute("ALTER TABLE d ADD COLUMN m TINYINT DEFAULT -129", &[])
+            .is_err()
+            || s.execute("INSERT INTO d (id, n) VALUES (2, 1)", &[])
+                .is_err()
+    );
     run(&mut s, "CREATE TABLE w (id INT PRIMARY KEY, n INT)");
     run(&mut s, "INSERT INTO w VALUES (1, 128)");
-    assert!(s.execute("ALTER TABLE w MODIFY COLUMN n TINYINT", &[]).is_err());
+    assert!(
+        s.execute("ALTER TABLE w MODIFY COLUMN n TINYINT", &[])
+            .is_err()
+    );
     // A session setting never weakens the stored domain.
     run(&mut s, "SET sql_mode = ''");
-    assert!(s.execute("INSERT INTO t (id, n) VALUES (300, 128)", &[]).is_err());
+    assert!(
+        s.execute("INSERT INTO t (id, n) VALUES (300, 128)", &[])
+            .is_err()
+    );
 }
 
 #[test]
@@ -195,7 +251,10 @@ fn trigger_new_and_referential_actions_enforce_domains() {
     run(&mut s, "INSERT INTO p VALUES (1)");
     run(&mut s, "INSERT INTO c VALUES (1, 1)");
     assert!(s.execute("DELETE FROM p WHERE id = 1", &[]).is_err());
-    run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY, n NUMBER(2))");
+    run(
+        &mut s,
+        "CREATE TABLE t (id NUMBER PRIMARY KEY, n NUMBER(2))",
+    );
     run(
         &mut s,
         "CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW BEGIN :NEW.n := :NEW.n + 1; END;",

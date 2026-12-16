@@ -45,7 +45,10 @@ fn ungrouped_aggregate_over_empty_input_exists() {
     let mut s = fixture();
     // The audit case: COUNT over empty input is one row, so EXISTS is true.
     assert!(exists_scalar(&mut s, "SELECT COUNT(*) FROM a WHERE id = 0"));
-    assert!(!exists_scalar(&mut s, "SELECT COUNT(*) FROM a WHERE id = 0 HAVING COUNT(*) > 5"));
+    assert!(!exists_scalar(
+        &mut s,
+        "SELECT COUNT(*) FROM a WHERE id = 0 HAVING COUNT(*) > 5"
+    ));
     // MAX over empty input produces a row whose value is NULL Ã¢â‚¬â€ presence
     // must not depend on the value's nullness.
     assert!(exists_scalar(&mut s, "SELECT MAX(id) FROM a WHERE id = 0"));
@@ -58,24 +61,43 @@ fn not_exists_inverts_aggregate_cardinality() {
         &mut s,
         "SELECT 1 FROM dual WHERE NOT EXISTS(SELECT COUNT(*) FROM a WHERE id = 0)",
     );
-    assert!(rows.is_empty(), "NOT EXISTS over an aggregate row must be false");
+    assert!(
+        rows.is_empty(),
+        "NOT EXISTS over an aggregate row must be false"
+    );
     let rows = rows_of(
         &mut s,
         "SELECT 1 FROM dual WHERE NOT EXISTS(SELECT id FROM a WHERE id = 0)",
     );
-    assert_eq!(rows.len(), 1, "NOT EXISTS over truly empty input must be true");
+    assert_eq!(
+        rows.len(),
+        1,
+        "NOT EXISTS over truly empty input must be true"
+    );
 }
 
 #[test]
 fn group_by_and_having_cardinality() {
     let mut s = fixture();
     // GROUP BY over empty input: no groups, no rows Ã¢â‚¬â€ false.
-    assert!(!exists_scalar(&mut s, "SELECT k, COUNT(*) FROM a WHERE id = 0 GROUP BY k"));
+    assert!(!exists_scalar(
+        &mut s,
+        "SELECT k, COUNT(*) FROM a WHERE id = 0 GROUP BY k"
+    ));
     // GROUP BY over nonempty input: groups exist Ã¢â‚¬â€ true.
-    assert!(exists_scalar(&mut s, "SELECT k, COUNT(*) FROM a GROUP BY k"));
+    assert!(exists_scalar(
+        &mut s,
+        "SELECT k, COUNT(*) FROM a GROUP BY k"
+    ));
     // HAVING can filter all groups away.
-    assert!(!exists_scalar(&mut s, "SELECT k, COUNT(*) FROM a GROUP BY k HAVING COUNT(*) > 100"));
-    assert!(exists_scalar(&mut s, "SELECT k, COUNT(*) FROM a GROUP BY k HAVING COUNT(*) >= 1"));
+    assert!(!exists_scalar(
+        &mut s,
+        "SELECT k, COUNT(*) FROM a GROUP BY k HAVING COUNT(*) > 100"
+    ));
+    assert!(exists_scalar(
+        &mut s,
+        "SELECT k, COUNT(*) FROM a GROUP BY k HAVING COUNT(*) >= 1"
+    ));
 }
 
 #[test]
@@ -83,11 +105,17 @@ fn distinct_and_null_projection_preserve_presence() {
     let mut s = fixture();
     // DISTINCT collapses duplicates but never creates or destroys presence.
     assert!(exists_scalar(&mut s, "SELECT DISTINCT k FROM a"));
-    assert!(!exists_scalar(&mut s, "SELECT DISTINCT k FROM a WHERE id = 0"));
+    assert!(!exists_scalar(
+        &mut s,
+        "SELECT DISTINCT k FROM a WHERE id = 0"
+    ));
     // NULL-projection rows exist Ã¢â‚¬â€ presence is not nullness.
     assert!(exists_scalar(&mut s, "SELECT NULL FROM a"));
     // LIMIT preserves presence of at least one row.
-    assert!(exists_scalar(&mut s, "SELECT id FROM a FETCH FIRST 1 ROW ONLY"));
+    assert!(exists_scalar(
+        &mut s,
+        "SELECT id FROM a FETCH FIRST 1 ROW ONLY"
+    ));
 }
 
 #[test]
@@ -113,14 +141,15 @@ fn exists_over_set_operation() {
     let mut s = fixture();
     // Set operations are a documented unsupported boundary; whatever the
     // outcome it must be explicit, never a wrong answer.
-    let result = s
-        .execute(
-            "SELECT 1 FROM dual WHERE EXISTS(SELECT id FROM a UNION ALL SELECT id FROM a)",
-            &[],
-        );
+    let result = s.execute(
+        "SELECT 1 FROM dual WHERE EXISTS(SELECT id FROM a UNION ALL SELECT id FROM a)",
+        &[],
+    );
     match result {
         Ok(execution) => {
-            let Outcome::Rows(rows) = execution.outcome else { panic!() };
+            let Outcome::Rows(rows) = execution.outcome else {
+                panic!()
+            };
             assert!(
                 !rows.into_rows().unwrap().is_empty(),
                 "UNION ALL of nonempty inputs exists"

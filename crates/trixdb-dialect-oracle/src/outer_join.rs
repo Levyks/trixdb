@@ -105,7 +105,15 @@ fn split_and(expr: &Expr, out: &mut Vec<Expr>) {
             split_and(left, out);
             split_and(right, out);
         }
-        Expr::Nested(inner) if matches!(**inner, Expr::BinaryOp { op: BinaryOperator::And, .. }) => {
+        Expr::Nested(inner)
+            if matches!(
+                **inner,
+                Expr::BinaryOp {
+                    op: BinaryOperator::And,
+                    ..
+                }
+            ) =>
+        {
             split_and(inner, out);
         }
         other => out.push(other.clone()),
@@ -263,9 +271,7 @@ fn lower_outer_joins(select: &mut Select, shapes: &impl RelationShapes) -> Resul
         .map(|item| {
             let name = match &item.relation {
                 TableFactor::Table {
-                    name,
-                    alias: None,
-                    ..
+                    name, alias: None, ..
                 } => name
                     .0
                     .last()
@@ -317,7 +323,10 @@ fn lower_outer_joins(select: &mut Select, shapes: &impl RelationShapes) -> Resul
 
     // A single table has nothing to be preserved against.
     if factors.len() == 1 {
-        let all = on.into_iter().flatten().chain(rest.into_iter().map(|r| r.0));
+        let all = on
+            .into_iter()
+            .flatten()
+            .chain(rest.into_iter().map(|r| r.0));
         select.selection = conjoin(all.collect());
         return Ok(());
     }
@@ -352,9 +361,12 @@ fn lower_outer_joins(select: &mut Select, shapes: &impl RelationShapes) -> Resul
         } else {
             // Inner predicates that are complete here join the two inner
             // tables directly instead of filtering a cross product.
-            let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut rest)
-                .into_iter()
-                .partition(|(_, refs)| refs.contains(&i) && refs.len() > 1 && refs.is_subset(&placed));
+            let (ready, later): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut rest)
+                    .into_iter()
+                    .partition(|(_, refs)| {
+                        refs.contains(&i) && refs.len() > 1 && refs.is_subset(&placed)
+                    });
             rest = later;
             match conjoin(ready.into_iter().map(|r| r.0).collect()) {
                 Some(predicate) => JoinOperator::Inner(JoinConstraint::On(predicate)),

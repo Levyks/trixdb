@@ -11,15 +11,14 @@ pub mod upgrade;
 
 pub use catalog::*;
 pub use creation::{
-    bound_table_expressions,
     BindSettings, CompiledSlot, CreationContext, DefinitionCache, DefinitionKey, RightsPolicy,
+    bound_table_expressions,
 };
 pub use principal::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
-    ObjectRef, PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
-    builtin_role_id, decode_grant_key, decode_grant_value, decode_principal,
-    encode_grant_value, encode_principal, grant_key,
-    principal_key,
+    ObjectRef, PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID,
+    SYSTEM_PRIVILEGES, builtin_role_id, decode_grant_key, decode_grant_value, decode_principal,
+    encode_grant_value, encode_principal, grant_key, principal_key,
 };
 pub use relation::{
     BoundRequest, ColumnFilter, RelationCursor, RelationHost, RelationRequest, RelationSubject,
@@ -30,6 +29,6 @@ pub use statistics::{
     StatisticsStore, TableStats,
 };
 pub use upgrade::{
-    CATALOG_MAJOR, CATALOG_MINOR, CatalogHeader, CatalogInspection, FeatureBits, inspect_catalog,
-    tag_registry, upgrade_catalog_copy, UpgradeWriter,
+    CATALOG_MAJOR, CATALOG_MINOR, CatalogHeader, CatalogInspection, FeatureBits, UpgradeWriter,
+    inspect_catalog, tag_registry, upgrade_catalog_copy,
 };

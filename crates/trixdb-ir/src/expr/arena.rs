@@ -678,9 +678,9 @@ impl BoundExpr {
         let at = nodes.len();
         let mut roots = roots.into_iter();
         op.for_each_child(|offset| {
-            *offset = roots
-                .next()
-                .map_or(0, |root| u32::try_from(at - root).expect("expression too large"));
+            *offset = roots.next().map_or(0, |root| {
+                u32::try_from(at - root).expect("expression too large")
+            });
         });
         let size = u32::try_from(at + 1).expect("expression too large");
         nodes.push(ExprNode { op, size });

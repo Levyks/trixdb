@@ -5,7 +5,7 @@ use trixdb_core::{DataType, DbError, Decimal, Domain, Value};
 use trixdb_core::datetime::{parse_timestamp, parse_timestamp_tz};
 use trixdb_core::numeric::parse_exact_decimal;
 
-use super::{ExprList, ExprRef, ExprKind};
+use super::{ExprKind, ExprList, ExprRef};
 
 /// The domain a column operand is ordered in. ENUM compares by its text, so it
 /// resolves none (and building its domain would copy the member list per row).
@@ -207,7 +207,9 @@ pub(super) fn parse_oracle_number(text: &str, format: Option<&str>) -> Result<Va
     let fmt_upper = format.trim().to_uppercase();
     let fmt_body = fmt_upper.strip_prefix("FM").unwrap_or(&fmt_upper);
     if fmt_body.is_empty() {
-        return Err(DbError::TypeMismatch("TO_NUMBER format cannot be empty".into()));
+        return Err(DbError::TypeMismatch(
+            "TO_NUMBER format cannot be empty".into(),
+        ));
     }
 
     if fmt_body.bytes().all(|b| b == b'X') {

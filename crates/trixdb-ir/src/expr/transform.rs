@@ -2,7 +2,7 @@
 
 use trixdb_core::{DataType, DbError};
 
-use super::{BoundExpr, ExprRef, ExprKind, SubqueryHandle};
+use super::{BoundExpr, ExprKind, ExprRef, SubqueryHandle};
 
 /// Rebuild a node with every direct child transformed. Aggregate arguments are
 /// left in place.

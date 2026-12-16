@@ -23,9 +23,9 @@ use opensrv_mysql::{
 use rand::RngCore;
 use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
-use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_engine::{
     Engine, FetchLimits, MutationResult, Outcome, Prepared, Session, SessionConfig, SessionStatus,
 };
@@ -331,7 +331,9 @@ impl ActiveWorkerGuard {
 
 impl Drop for ActiveWorkerGuard {
     fn drop(&mut self) {
-        self.accounting.active_workers.fetch_sub(1, Ordering::AcqRel);
+        self.accounting
+            .active_workers
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -407,9 +409,9 @@ impl TrixdbShim {
         if let Some(session) = &self.session {
             return Ok(Arc::clone(session));
         }
-        let identity = lock(&self.authenticated)
-            .clone()
-            .ok_or(DbError::Identity(trixdb_core::IdentityFault::Unauthenticated))?;
+        let identity = lock(&self.authenticated).clone().ok_or(DbError::Identity(
+            trixdb_core::IdentityFault::Unauthenticated,
+        ))?;
         // The initial database is applied by `on_init` through `USE`, which
         // validates it; a refused name never becomes the session's schema.
         let config = SessionConfig::mysql();
@@ -425,7 +427,9 @@ impl TrixdbShim {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn statement_cost(text: &str, prepared: &Prepared) -> usize {
@@ -638,8 +642,8 @@ async fn stream_outcome(
             let credits = CreditGate::new(STREAM_MAX_PENDING_BATCHES);
             let consumer = CreditConsumer(Arc::clone(&credits));
             let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_CHANNEL_CAPACITY);
-            let batch_rows = std::num::NonZeroUsize::new(fetch_rows.max(1))
-                .expect("nonzero fetch rows");
+            let batch_rows =
+                std::num::NonZeroUsize::new(fetch_rows.max(1)).expect("nonzero fetch rows");
             let mut limits = FetchLimits::new(batch_rows, max_batch_bytes.max(1024));
             // `opensrv-mysql` splits at U24_MAX without the empty terminator a
             // payload of exactly that multiple needs, so stay strictly below.
@@ -680,7 +684,8 @@ async fn stream_outcome(
                                         match result {
                                             Ok(cells) => encoded.push(cells),
                                             Err(error) => {
-                                                let _ = tx.blocking_send(StreamEvent::Failed(error));
+                                                let _ =
+                                                    tx.blocking_send(StreamEvent::Failed(error));
                                                 let _ = cursor.close();
                                                 return;
                                             }
@@ -855,11 +860,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 .map(trixdb_engine::AuthenticatedIdentity::Catalog),
             Ok(None) => match &self.options.auth {
                 trixdb_engine::ListenerAuth::CatalogOnly => None,
-                trixdb_engine::ListenerAuth::DevelopmentLoopback(dev) => dev
-                    .verify_mysql_native(salt, auth_data)
-                    .then_some(trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback {
-                        user: key,
-                    }),
+                trixdb_engine::ListenerAuth::DevelopmentLoopback(dev) => {
+                    dev.verify_mysql_native(salt, auth_data).then_some(
+                        trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback { user: key },
+                    )
+                }
             },
             Err(error) => {
                 tracing::warn!(user = %key, %error, "failed to read login ticket");
@@ -906,8 +911,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let accounting = Arc::clone(&self.accounting);
         let sql = query.to_string();
         let text = sql.clone();
-        let prepared = run_worker(&limiter, &accounting, &token, session, move |s| s.prepare(&sql))
-            .await;
+        let prepared = run_worker(&limiter, &accounting, &token, session, move |s| {
+            s.prepare(&sql)
+        })
+        .await;
         claim.finish();
         match prepared {
             Ok(prepared) => {
@@ -922,24 +929,21 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                     }
                 };
                 let columns: Vec<Column> = encoded.columns().to_vec();
-                let params: Vec<Column> = description
-                    .parameters
-                    .iter()
-                    .map(|p| match &p.data_type {
-                        Some(data_type) => {
-                            crate::convert::column(&trixdb_core::ColumnMeta::new(
+                let params: Vec<Column> =
+                    description
+                        .parameters
+                        .iter()
+                        .map(|p| match &p.data_type {
+                            Some(data_type) => crate::convert::column(
+                                &trixdb_core::ColumnMeta::new("?", data_type.clone(), true),
+                            ),
+                            None => crate::convert::column(&trixdb_core::ColumnMeta::new(
                                 "?",
-                                data_type.clone(),
+                                trixdb_core::DataType::Varchar { max_len: None },
                                 true,
-                            ))
-                        }
-                        None => crate::convert::column(&trixdb_core::ColumnMeta::new(
-                            "?",
-                            trixdb_core::DataType::Varchar { max_len: None },
-                            true,
-                        )),
-                    })
-                    .collect();
+                            )),
+                        })
+                        .collect();
                 let cost = statement_cost(&text, &prepared);
                 if self.prepared_bytes.saturating_add(cost) > self.options.max_statement_bytes {
                     return info
@@ -972,7 +976,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
     ) -> io::Result<()> {
         let Some((sql, prepared)) = self.prepared.get(&id).cloned() else {
             return results
-                .error(ErrorKind::ER_UNKNOWN_STMT_HANDLER, b"Unknown prepared statement handler")
+                .error(
+                    ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                    b"Unknown prepared statement handler",
+                )
                 .await;
         };
         let max_packet_bytes = self.options.max_packet_bytes;
@@ -1007,22 +1014,16 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 Err(unlocated(error))
             }
             Ok(binds) => {
-                let executed = run_worker(
-                    &limiter,
-                    &accounting,
-                    &token,
-                    session,
-                    move |s| {
-                        let (execution, refreshed) = execute_current(s, &sql, &prepared, &binds)?;
-                        Ok((
-                            Executed {
-                                outcome: execution.outcome,
-                                status: execution.status,
-                            },
-                            refreshed,
-                        ))
-                    },
-                )
+                let executed = run_worker(&limiter, &accounting, &token, session, move |s| {
+                    let (execution, refreshed) = execute_current(s, &sql, &prepared, &binds)?;
+                    Ok((
+                        Executed {
+                            outcome: execution.outcome,
+                            status: execution.status,
+                        },
+                        refreshed,
+                    ))
+                })
                 .await;
                 match executed {
                     Ok((executed, refreshed)) => {
@@ -1136,7 +1137,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         send(results, reply).await
     }
 
-    async fn on_init<'a>(&'a mut self, database: &'a str, writer: InitWriter<'a, W>) -> io::Result<()> {
+    async fn on_init<'a>(
+        &'a mut self,
+        database: &'a str,
+        writer: InitWriter<'a, W>,
+    ) -> io::Result<()> {
         let session = match self.session() {
             Ok(session) => session,
             Err(error) => {
@@ -1157,7 +1162,9 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         match switched {
             Ok(status) => {
                 self.last_status = status;
-                writer.ok_with(ok_response(status, None, self.found_rows)).await
+                writer
+                    .ok_with(ok_response(status, None, self.found_rows))
+                    .await
             }
             Err(fault) => {
                 let (kind, text) = wire_fault(&fault);
@@ -1188,7 +1195,10 @@ mod tests {
     }
 
     fn shim(engine: &Engine, auth: ListenerAuth) -> TrixdbShim {
-        let options = crate::MysqlOptions { auth, ..crate::MysqlOptions::default() };
+        let options = crate::MysqlOptions {
+            auth,
+            ..crate::MysqlOptions::default()
+        };
         TrixdbShim::new(
             engine.clone(),
             Arc::new(options),
@@ -1218,7 +1228,10 @@ mod tests {
     }
 
     fn admin(engine: &Engine, sql: &str) {
-        engine.session(SessionConfig::oracle()).execute(sql, &[]).unwrap();
+        engine
+            .session(SessionConfig::oracle())
+            .execute(sql, &[])
+            .unwrap();
     }
 
     fn engine_with_alice() -> Engine {
@@ -1235,10 +1248,19 @@ mod tests {
 
     #[test]
     fn only_settlement_statements_skip_the_worker_bound() {
-        for sql in ["COMMIT", " /* c */ rollback", "SET autocommit=1", "set @@session.autocommit = 0"] {
+        for sql in [
+            "COMMIT",
+            " /* c */ rollback",
+            "SET autocommit=1",
+            "set @@session.autocommit = 0",
+        ] {
             assert!(settles_transaction(sql), "{sql}");
         }
-        for sql in ["SELECT 'commit'", "UPDATE t SET autocommit = 1", "SET @a = 1, autocommit = 1"] {
+        for sql in [
+            "SELECT 'commit'",
+            "UPDATE t SET autocommit = 1",
+            "SET @a = 1, autocommit = 1",
+        ] {
             assert!(!settles_transaction(sql), "{sql}");
         }
     }
@@ -1258,7 +1280,10 @@ mod tests {
         let catalog_only = shim(&engine, ListenerAuth::CatalogOnly);
         assert!(login(&catalog_only, "alice", "secret1"));
         assert!(!login(&catalog_only, "alice", "wrong"));
-        assert!(!login(&catalog_only, "zed", "dev-pw"), "no development credential");
+        assert!(
+            !login(&catalog_only, "zed", "dev-pw"),
+            "no development credential"
+        );
         // The development password never opens a catalog user.
         let with_dev = shim(&engine, dev());
         assert!(!login(&with_dev, "alice", "dev-pw"));
@@ -1275,7 +1300,10 @@ mod tests {
         let mut now = shim(&engine, ListenerAuth::CatalogOnly);
         assert!(login(&now, "alice", "secret1"));
         assert_eq!(lock(&now.session().unwrap()).user(), "ALICE");
-        assert!(!runs(&mut now, "CREATE TABLE t (id INT)"), "restricted to ALICE's rights");
+        assert!(
+            !runs(&mut now, "CREATE TABLE t (id INT)"),
+            "restricted to ALICE's rights"
+        );
 
         for auth in [ListenerAuth::CatalogOnly, dev()] {
             // Dropped between handshake and first use: refused, in particular
@@ -1310,7 +1338,10 @@ mod tests {
         let engine = engine_with_alice();
         let mut zed = shim(&engine, dev());
         assert!(login(&zed, "zed", "dev-pw"));
-        assert!(runs(&mut zed, "CREATE TABLE mine (id INT)"), "unrestricted development owner");
+        assert!(
+            runs(&mut zed, "CREATE TABLE mine (id INT)"),
+            "unrestricted development owner"
+        );
 
         let mut yan = shim(&engine, dev());
         assert!(login(&yan, "yan", "dev-pw"));
@@ -1333,9 +1364,15 @@ mod tests {
         claims.cancel_active();
         assert!(token.is_cancelled());
         let mut second = claims.begin();
-        assert!(!second.token().is_cancelled(), "a new claim must not inherit old cancellation");
+        assert!(
+            !second.token().is_cancelled(),
+            "a new claim must not inherit old cancellation"
+        );
         first.cancel();
-        assert!(!second.token().is_cancelled(), "stale drop must not cancel a newer claim");
+        assert!(
+            !second.token().is_cancelled(),
+            "stale drop must not cancel a newer claim"
+        );
         second.finish();
     }
 
@@ -1354,8 +1391,14 @@ mod tests {
             outputs: Vec::new(),
         };
         let ok = ok_response(status, Some(&mutation), false);
-        assert_eq!(ok.status_flags & StatusFlags::SERVER_STATUS_IN_TRANS, StatusFlags::SERVER_STATUS_IN_TRANS);
-        assert_eq!(ok.status_flags & StatusFlags::SERVER_STATUS_AUTOCOMMIT, StatusFlags::empty());
+        assert_eq!(
+            ok.status_flags & StatusFlags::SERVER_STATUS_IN_TRANS,
+            StatusFlags::SERVER_STATUS_IN_TRANS
+        );
+        assert_eq!(
+            ok.status_flags & StatusFlags::SERVER_STATUS_AUTOCOMMIT,
+            StatusFlags::empty()
+        );
         assert_eq!(ok.affected_rows, 5);
         assert_eq!(ok.last_insert_id, 42);
         assert_eq!(ok.warnings, 4);
@@ -1371,8 +1414,14 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(independent.status_flags & StatusFlags::SERVER_STATUS_IN_TRANS, StatusFlags::empty());
-        assert_eq!(independent.status_flags & StatusFlags::SERVER_STATUS_AUTOCOMMIT, StatusFlags::SERVER_STATUS_AUTOCOMMIT);
+        assert_eq!(
+            independent.status_flags & StatusFlags::SERVER_STATUS_IN_TRANS,
+            StatusFlags::empty()
+        );
+        assert_eq!(
+            independent.status_flags & StatusFlags::SERVER_STATUS_AUTOCOMMIT,
+            StatusFlags::SERVER_STATUS_AUTOCOMMIT
+        );
     }
 
     #[test]

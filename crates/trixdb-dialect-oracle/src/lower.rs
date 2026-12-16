@@ -5,13 +5,12 @@
 use sqlparser::ast::{BinaryOperator, DataType as AstDataType, Expr, Function, Ident};
 use trixdb_core::{DataType, DbError, Value};
 use trixdb_frontend_support::lower::{
-    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call,
-    reject_json_clauses, string_literal,
+    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call, reject_json_clauses,
+    string_literal,
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
-    ExprKind,
-    AggregateFunc, AggregateSpec, BoundExpr, KeepInner, OracleFunc, OrderedAggregate,
+    AggregateFunc, AggregateSpec, BoundExpr, ExprKind, KeepInner, OracleFunc, OrderedAggregate,
     ScalarFunc, WindowOrderKey,
 };
 
@@ -60,7 +59,10 @@ pub fn expression<H: LowerHost>(
         Expr::AtTimeZone {
             timestamp,
             time_zone,
-        } => Ok(Some(BoundExpr::scalar(ScalarFunc::Oracle(OracleFunc::AtTimeZone), vec![host.bind(timestamp, scope)?, host.bind(time_zone, scope)?]))),
+        } => Ok(Some(BoundExpr::scalar(
+            ScalarFunc::Oracle(OracleFunc::AtTimeZone),
+            vec![host.bind(timestamp, scope)?, host.bind(time_zone, scope)?],
+        ))),
         _ => Ok(None),
     }
 }
@@ -190,9 +192,7 @@ fn sys_context<H: LowerHost>(
         )));
     }
     match key.as_str() {
-        "CURRENT_SCHEMA" | "SESSION_SCHEMA" => {
-            Ok(host.session_value(SessionValue::CurrentSchema))
-        }
+        "CURRENT_SCHEMA" | "SESSION_SCHEMA" => Ok(host.session_value(SessionValue::CurrentSchema)),
         "SESSION_USER" | "CURRENT_USER" | "AUTHENTICATED_IDENTITY" => {
             Ok(host.session_value(SessionValue::UserName))
         }
@@ -322,7 +322,13 @@ pub fn ordered_aggregate<H: LowerHost>(
                     ));
                 }
             };
-            (AggregateFunc::ListAgg, args.swap_remove(0), separator, 0.0, keys)
+            (
+                AggregateFunc::ListAgg,
+                args.swap_remove(0),
+                separator,
+                0.0,
+                keys,
+            )
         }
         "MEDIAN" => {
             if args.len() != 1 || !keys.is_empty() {

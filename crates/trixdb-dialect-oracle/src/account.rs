@@ -17,7 +17,10 @@ pub enum AccountStatement {
         name: String,
         password: Password,
     },
-    DropUser { name: String, cascade: bool },
+    DropUser {
+        name: String,
+        cascade: bool,
+    },
     CreateRole(String),
     DropRole(String),
     /// System privileges and roles.
@@ -61,7 +64,10 @@ pub enum AccountStatement {
     /// catalog transaction, unless it already exists. Never produced by the
     /// parser, so it cannot be written in SQL text: only the engine's
     /// bootstrap builds it, for the owner.
-    BootstrapAdmin { name: String, password: Password },
+    BootstrapAdmin {
+        name: String,
+        password: Password,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,10 +210,7 @@ pub fn parse(sql: &str) -> Option<Result<AccountStatement, DbError>> {
     let mut words = Vec::new();
     let mut written = Vec::new();
     for token in tokens {
-        if matches!(
-            token,
-            Token::Whitespace(_) | Token::SemiColon | Token::EOF
-        ) {
+        if matches!(token, Token::Whitespace(_) | Token::SemiColon | Token::EOF) {
             continue;
         }
         written.push(match &token {
@@ -455,7 +458,9 @@ mod tests {
 
     #[test]
     fn account_grammar_keeps_the_password_as_written() {
-        let parsed = parse("CREATE USER Bob IDENTIFIED BY MixedCase").unwrap().unwrap();
+        let parsed = parse("CREATE USER Bob IDENTIFIED BY MixedCase")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             parsed,
             AccountStatement::CreateUser {

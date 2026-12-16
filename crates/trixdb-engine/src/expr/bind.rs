@@ -7,31 +7,32 @@ use sqlparser::ast::{
 };
 use trixdb_core::{DataType, DbError, Value};
 
+use crate::dialect::BindConfig;
+use crate::dialect::normalize_ident;
 use trixdb_core::Dialect;
 use trixdb_core::datetime::{
     local_micros, now_micros, parse_interval_ds, parse_interval_ym, parse_timestamp,
     parse_timestamp_tz,
 };
-use crate::dialect::BindConfig;
-use crate::dialect::normalize_ident;
 use trixdb_ir::value::{coerce_value, hex_decode};
 
 use super::ScalarSubqueryCapture;
 use trixdb_frontend_support::lower::{LowerHost, SessionValue};
-use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 use trixdb_ir::expr::{
-    ExprKind,
-    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExtractField, FrameBound, ScalarFunc,
-    SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey, WindowSpec,
+    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExprKind, ExtractField, FrameBound,
+    ScalarFunc, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey, WindowSpec,
     shift_bound_columns, value_to_i64,
 };
+use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 
 /// A bind value under the type its caller declared, when the value alone would
 /// be read as another type.
 pub(crate) fn typed_bind(value: Value, declared: Option<&DataType>) -> BoundExpr {
     let literal = BoundExpr::literal(value);
     match declared {
-        Some(data_type) if literal.data_type() != *data_type => BoundExpr::cast(literal, data_type.clone()),
+        Some(data_type) if literal.data_type() != *data_type => {
+            BoundExpr::cast(literal, data_type.clone())
+        }
         _ => literal,
     }
 }
@@ -242,7 +243,10 @@ impl<'a> Binder<'a> {
     /// every row of the executing statement (D3.3).
     fn statement_timestamp(&mut self) -> BoundExpr {
         if self.capture_bind_slots {
-            return BoundExpr::runtime_slot(trixdb_ir::RuntimeSlot::ClockMicros, DataType::timestamp());
+            return BoundExpr::runtime_slot(
+                trixdb_ir::RuntimeSlot::ClockMicros,
+                DataType::timestamp(),
+            );
         }
         self.template_uncacheable = true;
         BoundExpr::literal(Value::Timestamp(self.statement_instant))
@@ -262,13 +266,16 @@ impl<'a> Binder<'a> {
     /// instant (`CURRENT_TIMESTAMP`), or UTC (`SYSTIMESTAMP`).
     fn zoned_timestamp(&mut self, session_zone: bool) -> BoundExpr {
         if self.capture_bind_slots {
-            return BoundExpr::runtime_slot(if session_zone {
+            return BoundExpr::runtime_slot(
+                if session_zone {
                     trixdb_ir::RuntimeSlot::ClockSessionZoned
                 } else {
                     trixdb_ir::RuntimeSlot::ClockUtcZoned
-                }, DataType::TimestampTz {
+                },
+                DataType::TimestampTz {
                     precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
-                });
+                },
+            );
         }
         self.template_uncacheable = true;
         BoundExpr::literal(Value::TimestampTz {
@@ -307,7 +314,10 @@ impl<'a> Binder<'a> {
                 });
                 // Type is refined by the planner's probe-plan rewrite before
                 // any consumer can observe it.
-                Ok(BoundExpr::scalar_subquery(slot, DataType::Varchar { max_len: None }))
+                Ok(BoundExpr::scalar_subquery(
+                    slot,
+                    DataType::Varchar { max_len: None },
+                ))
             }
             Expr::InSubquery {
                 expr,
@@ -316,8 +326,7 @@ impl<'a> Binder<'a> {
             } => {
                 if !self.allow_scalar_subqueries {
                     return Err(DbError::Unsupported(
-                        "IN subqueries are only supported in projection and WHERE positions"
-                            .into(),
+                        "IN subqueries are only supported in projection and WHERE positions".into(),
                     ));
                 }
                 if matches!(expr.as_ref(), Expr::Tuple(_)) {
@@ -334,7 +343,11 @@ impl<'a> Binder<'a> {
                     list: true,
                     compiled: Default::default(),
                 });
-                Ok(BoundExpr::in_subquery(needle, BoundExpr::scalar_subquery(slot, DataType::Varchar { max_len: None }), *negated))
+                Ok(BoundExpr::in_subquery(
+                    needle,
+                    BoundExpr::scalar_subquery(slot, DataType::Varchar { max_len: None }),
+                    *negated,
+                ))
             }
             Expr::Exists { subquery, negated } => {
                 if !self.allow_scalar_subqueries {
@@ -375,12 +388,12 @@ impl<'a> Binder<'a> {
                         _ => false,
                     });
                 if flat_projection {
-                    select.projection = vec![sqlparser::ast::SelectItem::UnnamedExpr(
-                        Expr::Value(sqlparser::ast::ValueWithSpan {
+                    select.projection = vec![sqlparser::ast::SelectItem::UnnamedExpr(Expr::Value(
+                        sqlparser::ast::ValueWithSpan {
                             value: sqlparser::ast::Value::Number("1".into(), false),
                             span: sqlparser::tokenizer::Span::empty(),
-                        }),
-                    )];
+                        },
+                    ))];
                 }
                 let slot = self.scalar_subqueries.len();
                 self.scalar_subqueries.push(ScalarSubqueryCapture {
@@ -392,7 +405,10 @@ impl<'a> Binder<'a> {
                 });
                 // EXISTS == the rewritten scalar IS NOT NULL; NOT EXISTS
                 // inverts. Both ride the ordinary IsNull machinery.
-                Ok(BoundExpr::is_null(BoundExpr::scalar_subquery(slot, DataType::Int64), !*negated))
+                Ok(BoundExpr::is_null(
+                    BoundExpr::scalar_subquery(slot, DataType::Int64),
+                    !*negated,
+                ))
             }
             Expr::Value(value) => self.bind_literal(value),
             Expr::TypedString(typed) => {
@@ -405,10 +421,7 @@ impl<'a> Binder<'a> {
                 match typed.data_type {
                     AstDataType::Date | AstDataType::TimestampNtz(_) => {
                         let literal = BoundExpr::literal(Value::Timestamp(parse_timestamp(&raw)?));
-                        Ok(self.oracle_date(
-                            literal,
-                            matches!(typed.data_type, AstDataType::Date),
-                        ))
+                        Ok(self.oracle_date(literal, matches!(typed.data_type, AstDataType::Date)))
                     }
                     // A literal carrying an offset is zone-aware.
                     AstDataType::Timestamp(_, _) => {
@@ -432,7 +445,9 @@ impl<'a> Binder<'a> {
                 }
             }
             Expr::Interval(interval) => interval_literal(interval).map(BoundExpr::literal),
-            Expr::UnaryOp { op, expr } => Ok(BoundExpr::unary(ir_unary_op(op)?, self.bind(expr, scope)?)),
+            Expr::UnaryOp { op, expr } => {
+                Ok(BoundExpr::unary(ir_unary_op(op)?, self.bind(expr, scope)?))
+            }
             Expr::IsUnknown(inner) => Ok(BoundExpr::is_null(self.bind(inner, scope)?, false)),
             Expr::IsNotUnknown(inner) => Ok(BoundExpr::is_null(self.bind(inner, scope)?, true)),
             Expr::BinaryOp { left, op, right } => {
@@ -448,7 +463,10 @@ impl<'a> Binder<'a> {
                     Err(operands) => operands,
                 };
                 let open = |side: &BoundExpr| {
-                    matches!(side.node(), ExprKind::BindSlot { .. } | ExprKind::Outer { .. })
+                    matches!(
+                        side.node(),
+                        ExprKind::BindSlot { .. } | ExprKind::Outer { .. }
+                    )
                 };
                 if self.defer_binds
                     && (open(&bound_left) || open(&bound_right))
@@ -475,14 +493,20 @@ impl<'a> Binder<'a> {
                     normalize_literal(&bound_left, &mut bound_right);
                     normalize_literal(&bound_right, &mut bound_left);
                 }
-                Ok(BoundExpr::binary(bound_left, ir_binary_op(op)?, bound_right))
+                Ok(BoundExpr::binary(
+                    bound_left,
+                    ir_binary_op(op)?,
+                    bound_right,
+                ))
             }
             Expr::IsNull(inner) => Ok(BoundExpr::is_null(self.bind(inner, scope)?, false)),
             Expr::IsNotNull(inner) => Ok(BoundExpr::is_null(self.bind(inner, scope)?, true)),
             Expr::IsTrue(inner) => Ok(BoundExpr::is_bool(self.bind(inner, scope)?, true, false)),
             Expr::IsNotTrue(inner) => Ok(BoundExpr::is_bool(self.bind(inner, scope)?, true, true)),
             Expr::IsFalse(inner) => Ok(BoundExpr::is_bool(self.bind(inner, scope)?, false, false)),
-            Expr::IsNotFalse(inner) => Ok(BoundExpr::is_bool(self.bind(inner, scope)?, false, true)),
+            Expr::IsNotFalse(inner) => {
+                Ok(BoundExpr::is_bool(self.bind(inner, scope)?, false, true))
+            }
             Expr::Between {
                 expr: inner,
                 negated,
@@ -518,14 +542,26 @@ impl<'a> Binder<'a> {
                 pattern,
                 escape_char,
                 ..
-            } => Ok(BoundExpr::like(self.bind(inner, scope)?, *negated, self.bind(pattern, scope)?, false, bind_like_escape_char(escape_char.as_ref())?)),
+            } => Ok(BoundExpr::like(
+                self.bind(inner, scope)?,
+                *negated,
+                self.bind(pattern, scope)?,
+                false,
+                bind_like_escape_char(escape_char.as_ref())?,
+            )),
             Expr::ILike {
                 negated,
                 expr: inner,
                 pattern,
                 escape_char,
                 ..
-            } => Ok(BoundExpr::like(self.bind(inner, scope)?, *negated, self.bind(pattern, scope)?, true, bind_like_escape_char(escape_char.as_ref())?)),
+            } => Ok(BoundExpr::like(
+                self.bind(inner, scope)?,
+                *negated,
+                self.bind(pattern, scope)?,
+                true,
+                bind_like_escape_char(escape_char.as_ref())?,
+            )),
             Expr::Function(function) => self.bind_function(function, scope),
             Expr::Cast {
                 kind,
@@ -536,7 +572,10 @@ impl<'a> Binder<'a> {
                 if matches!(kind, CastKind::TryCast | CastKind::SafeCast) {
                     return Err(DbError::Unsupported("TRY_CAST is not supported".into()));
                 }
-                Ok(BoundExpr::cast(self.bind(inner, scope)?, self.frontend.data_type(data_type)?))
+                Ok(BoundExpr::cast(
+                    self.bind(inner, scope)?,
+                    self.frontend.data_type(data_type)?,
+                ))
             }
             Expr::Case {
                 operand,
@@ -553,10 +592,14 @@ impl<'a> Binder<'a> {
                     bound_conditions
                         .push((self.bind(condition, scope)?, self.bind(result, scope)?));
                 }
-                Ok(BoundExpr::case(operand, bound_conditions, else_result
+                Ok(BoundExpr::case(
+                    operand,
+                    bound_conditions,
+                    else_result
                         .as_ref()
                         .map(|expr| self.bind(expr, scope).map(Box::new))
-                        .transpose()?))
+                        .transpose()?,
+                ))
             }
             Expr::Substring {
                 expr: inner,
@@ -608,26 +651,44 @@ impl<'a> Binder<'a> {
                 }
                 Ok(BoundExpr::scalar(ScalarFunc::Trim(side), args))
             }
-            Expr::Position { expr: needle, r#in } => Ok(BoundExpr::scalar(ScalarFunc::Instr, vec![self.bind(r#in, scope)?, self.bind(needle, scope)?])),
+            Expr::Position { expr: needle, r#in } => Ok(BoundExpr::scalar(
+                ScalarFunc::Instr,
+                vec![self.bind(r#in, scope)?, self.bind(needle, scope)?],
+            )),
             Expr::Extract { field, expr, .. } => {
                 let extract_field = bind_extract_field(field)?;
-                Ok(BoundExpr::scalar(ScalarFunc::Extract(extract_field), vec![self.bind(expr, scope)?]))
+                Ok(BoundExpr::scalar(
+                    ScalarFunc::Extract(extract_field),
+                    vec![self.bind(expr, scope)?],
+                ))
             }
             Expr::Ceil { expr, field } => {
-                if !matches!(field, CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)) {
+                if !matches!(
+                    field,
+                    CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)
+                ) {
                     return Err(DbError::Unsupported(
                         "CEIL with datetime field or scale is not supported".into(),
                     ));
                 }
-                Ok(BoundExpr::scalar(ScalarFunc::Ceil, vec![self.bind(expr, scope)?]))
+                Ok(BoundExpr::scalar(
+                    ScalarFunc::Ceil,
+                    vec![self.bind(expr, scope)?],
+                ))
             }
             Expr::Floor { expr, field } => {
-                if !matches!(field, CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)) {
+                if !matches!(
+                    field,
+                    CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)
+                ) {
                     return Err(DbError::Unsupported(
                         "FLOOR with datetime field or scale is not supported".into(),
                     ));
                 }
-                Ok(BoundExpr::scalar(ScalarFunc::Floor, vec![self.bind(expr, scope)?]))
+                Ok(BoundExpr::scalar(
+                    ScalarFunc::Floor,
+                    vec![self.bind(expr, scope)?],
+                ))
             }
             other => Err(DbError::Unsupported(format!(
                 "unsupported expression `{other}`"
@@ -641,7 +702,9 @@ impl<'a> Binder<'a> {
         let column = BoundExpr::column(index, column.data_type.clone(), column.declared.clone());
         let minutes = self.config.time_zone_minutes();
         match column.data_type() {
-            DataType::TimestampLtz { .. } if minutes != 0 => BoundExpr::scalar(ScalarFunc::LocalTimestamp(minutes), vec![column]),
+            DataType::TimestampLtz { .. } if minutes != 0 => {
+                BoundExpr::scalar(ScalarFunc::LocalTimestamp(minutes), vec![column])
+            }
             _ => column,
         }
     }
@@ -709,7 +772,10 @@ impl<'a> Binder<'a> {
         // A program template records the correlation; its values arrive when
         // the program is opened for an outer row.
         if self.capture_bind_slots && self.outer_values.is_none() {
-            return Ok(Some(BoundExpr::outer(index, outer.columns[index].data_type.clone())));
+            return Ok(Some(BoundExpr::outer(
+                index,
+                outer.columns[index].data_type.clone(),
+            )));
         }
         let value = self
             .outer_values
@@ -749,11 +815,16 @@ impl<'a> Binder<'a> {
         // The catalog lookup requires planner context the binder does not
         // carry; resolution happens in a dedicated pass over the bound tree
         // (resolve_sequence_refs) before execution.
-        Ok(BoundExpr::sequence_ref(None, schema, name, if terminal == "NEXTVAL" {
+        Ok(BoundExpr::sequence_ref(
+            None,
+            schema,
+            name,
+            if terminal == "NEXTVAL" {
                 SequenceOp::Next
             } else {
                 SequenceOp::Current
-            }))
+            },
+        ))
     }
 
     fn bind_compound_identifier(
@@ -870,11 +941,12 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_placeholder_slot(&self, text: &str) -> Result<BoundExpr, DbError> {
-        let id = trixdb_frontend_support::bind::BindLayout::decode_internal(text).ok_or_else(|| {
-            DbError::Internal(format!(
-                "placeholder `{text}` was not assigned a lexical occurrence at parse time"
-            ))
-        })?;
+        let id =
+            trixdb_frontend_support::bind::BindLayout::decode_internal(text).ok_or_else(|| {
+                DbError::Internal(format!(
+                    "placeholder `{text}` was not assigned a lexical occurrence at parse time"
+                ))
+            })?;
         let occurrence = self.layout.occurrence(id).ok_or_else(|| {
             DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
         })?;
@@ -888,11 +960,12 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {
-        let id = trixdb_frontend_support::bind::BindLayout::decode_internal(text).ok_or_else(|| {
-            DbError::Internal(format!(
-                "placeholder `{text}` was not assigned a lexical occurrence at parse time"
-            ))
-        })?;
+        let id =
+            trixdb_frontend_support::bind::BindLayout::decode_internal(text).ok_or_else(|| {
+                DbError::Internal(format!(
+                    "placeholder `{text}` was not assigned a lexical occurrence at parse time"
+                ))
+            })?;
         let occurrence = self.layout.occurrence(id).ok_or_else(|| {
             DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
         })?;
@@ -900,7 +973,9 @@ impl<'a> Binder<'a> {
         let Some(value) = self.binds.get(index) else {
             let label = match &occurrence.label {
                 trixdb_frontend_support::bind::BindLabel::Numbered(number) => format!(":{number}"),
-                trixdb_frontend_support::bind::BindLabel::Named { spelling, .. } => spelling.clone(),
+                trixdb_frontend_support::bind::BindLabel::Named { spelling, .. } => {
+                    spelling.clone()
+                }
                 trixdb_frontend_support::bind::BindLabel::Anonymous => "?".to_string(),
             };
             return Err(DbError::TypeMismatch(format!(
@@ -916,8 +991,14 @@ impl<'a> Binder<'a> {
 
     /// `wrap_connect_by` adds a hidden column named by each path expression.
     fn hierarchy_column(&self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
-        let index = scope.resolve(None, &expr.to_string()).map_err(|_| DbError::Rule(trixdb_core::Rule::HierarchyFunctionWithoutConnectBy))?;
-        Ok(BoundExpr::column(index, scope.columns[index].data_type.clone(), scope.columns[index].declared.clone()))
+        let index = scope
+            .resolve(None, &expr.to_string())
+            .map_err(|_| DbError::Rule(trixdb_core::Rule::HierarchyFunctionWithoutConnectBy))?;
+        Ok(BoundExpr::column(
+            index,
+            scope.columns[index].data_type.clone(),
+            scope.columns[index].declared.clone(),
+        ))
     }
 
     fn is_ordered_aggregate(&self, name: &str) -> bool {
@@ -949,7 +1030,9 @@ impl<'a> Binder<'a> {
             return Err(DbError::Rule(trixdb_core::Rule::WindowNotAllowed));
         };
         let WindowType::WindowSpec(spec) = over else {
-            return Err(DbError::Unsupported("named windows are not supported".into()));
+            return Err(DbError::Unsupported(
+                "named windows are not supported".into(),
+            ));
         };
         if function.null_treatment.is_some()
             || function.filter.is_some()
@@ -999,7 +1082,8 @@ impl<'a> Binder<'a> {
             })
             .collect::<Result<Vec<_>, DbError>>()?;
 
-        let invalid = |message: &str| DbError::Rule(trixdb_core::Rule::WindowFrame(message.to_string()));
+        let invalid =
+            |message: &str| DbError::Rule(trixdb_core::Rule::WindowFrame(message.to_string()));
         let frame = match &spec.window_frame {
             None => None,
             Some(_) if order.is_empty() => return Err(invalid("a window frame requires ORDER BY")),
@@ -1008,7 +1092,9 @@ impl<'a> Binder<'a> {
                     WindowFrameUnits::Rows => true,
                     WindowFrameUnits::Range => false,
                     WindowFrameUnits::Groups => {
-                        return Err(DbError::Unsupported("GROUPS frames are not supported".into()));
+                        return Err(DbError::Unsupported(
+                            "GROUPS frames are not supported".into(),
+                        ));
                     }
                 };
                 let mut bound = |b: &WindowFrameBound| -> Result<FrameBound, DbError> {
@@ -1062,7 +1148,9 @@ impl<'a> Binder<'a> {
             if accepted {
                 Ok(())
             } else {
-                Err(DbError::Rule(trixdb_core::Rule::FunctionArgumentCount(name.to_string())))
+                Err(DbError::Rule(trixdb_core::Rule::FunctionArgumentCount(
+                    name.to_string(),
+                )))
             }
         };
         let def = self.frontend.builtin(name);
@@ -1085,7 +1173,10 @@ impl<'a> Binder<'a> {
                         name.to_string(),
                     )));
                 }
-                (kind.func(), kind.data_type(args.first().map(BoundExpr::data_type)))
+                (
+                    kind.func(),
+                    kind.data_type(args.first().map(BoundExpr::data_type)),
+                )
             }
             _ => {
                 return Err(DbError::Unsupported(format!(
@@ -1186,21 +1277,25 @@ impl<'a> Binder<'a> {
                 let target = iter.next().expect("arity checked");
                 let if_not_null = iter.next().expect("arity checked");
                 let if_null = iter.next().expect("arity checked");
-                Ok(BoundExpr::case(None, vec![(
-                        BoundExpr::is_null(target, true),
-                        if_not_null,
-                    )], Some(Box::new(if_null))))
+                Ok(BoundExpr::case(
+                    None,
+                    vec![(BoundExpr::is_null(target, true), if_not_null)],
+                    Some(Box::new(if_null)),
+                ))
             }
             Builtin::If => {
                 let mut iter = args.into_iter();
                 let cond = iter.next().expect("arity checked");
                 let then_expr = iter.next().expect("arity checked");
                 let else_expr = iter.next().expect("arity checked");
-                Ok(BoundExpr::case(None, vec![(cond, then_expr)], Some(Box::new(else_expr))))
+                Ok(BoundExpr::case(
+                    None,
+                    vec![(cond, then_expr)],
+                    Some(Box::new(else_expr)),
+                ))
             }
         }
     }
-
 }
 
 impl LowerHost for Binder<'_> {
@@ -1354,12 +1449,8 @@ fn interval_literal(interval: &sqlparser::ast::Interval) -> Result<Value, DbErro
             .map_err(|_| DbError::TypeMismatch("interval out of range".into()))
     };
     match (&interval.leading_field, &interval.last_field) {
-        (Some(Field::Year), Some(Field::Month)) => {
-            parse_interval_ym(&text).map(Value::IntervalYm)
-        }
-        (Some(Field::Day), Some(Field::Second)) => {
-            parse_interval_ds(&text).map(Value::IntervalDs)
-        }
+        (Some(Field::Year), Some(Field::Month)) => parse_interval_ym(&text).map(Value::IntervalYm),
+        (Some(Field::Day), Some(Field::Second)) => parse_interval_ds(&text).map(Value::IntervalDs),
         (Some(Field::Year), None) => months(12),
         (Some(Field::Month), None) => months(1),
         (Some(Field::Day), None) => count(86_400_000_000).map(Value::IntervalDs),
@@ -1383,7 +1474,7 @@ fn ir_unary_op(op: &sqlparser::ast::UnaryOperator) -> Result<UnaryOp, DbError> {
         _ => {
             return Err(DbError::Unsupported(format!(
                 "unsupported unary operator `{op}`"
-            )))
+            )));
         }
     })
 }
@@ -1410,22 +1501,22 @@ fn ir_binary_op(op: &BinaryOperator) -> Result<BinaryOp, DbError> {
         _ => {
             return Err(DbError::Unsupported(format!(
                 "unsupported binary operator `{op}`"
-            )))
+            )));
         }
     })
 }
 
 #[cfg(test)]
 mod builtin_tests {
-    use crate::expr::Binder;
-    use trixdb_core::{DbError, Decimal, Row, Value};
-    use trixdb_ir::Scope;
-    use trixdb_frontend_support::bind::BindLayout;
-    use trixdb_core::Dialect;
     use crate::LanguageState;
+    use crate::expr::Binder;
     use sqlparser::ast::{SelectItem, SetExpr, Statement};
     use sqlparser::dialect::{MySqlDialect, OracleDialect};
     use sqlparser::parser::Parser;
+    use trixdb_core::Dialect;
+    use trixdb_core::{DbError, Decimal, Row, Value};
+    use trixdb_frontend_support::bind::BindLayout;
+    use trixdb_ir::Scope;
 
     fn eval_sql(dialect: Dialect, sql: &str) -> Result<Value, DbError> {
         let config = match dialect {
@@ -1703,11 +1794,7 @@ mod builtin_tests {
             .unwrap()
         );
         assert_eq!(
-            eval_sql(
-                Dialect::MySql,
-                "SELECT LAST_DAY('2024-02-10 15:30:00')"
-            )
-            .unwrap(),
+            eval_sql(Dialect::MySql, "SELECT LAST_DAY('2024-02-10 15:30:00')").unwrap(),
             eval_sql(Dialect::MySql, "SELECT DATE '2024-02-29'").unwrap()
         );
         assert_eq!(
@@ -1727,11 +1814,7 @@ mod builtin_tests {
             Value::Int64(7)
         );
         assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT DATE '2024-01-01' + 0.5 FROM dual"
-            )
-            .unwrap(),
+            eval_sql(Dialect::Oracle, "SELECT DATE '2024-01-01' + 0.5 FROM dual").unwrap(),
             eval_sql(
                 Dialect::Oracle,
                 "SELECT TIMESTAMP '2024-01-01 12:00:00' FROM dual"

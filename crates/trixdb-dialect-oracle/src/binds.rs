@@ -132,8 +132,7 @@ mod tests {
 
     #[test]
     fn question_marks_in_strings_and_comments_are_not_binds() {
-        let scanned = scan("SELECT '?' AS s, ? FROM items /* ? */ WHERE id = ?")
-        .unwrap();
+        let scanned = scan("SELECT '?' AS s, ? FROM items /* ? */ WHERE id = ?").unwrap();
         assert_eq!(scanned.layout.arity, 2);
     }
 

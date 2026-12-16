@@ -70,7 +70,11 @@ impl Decimal {
         {
             return Err(bad());
         }
-        Ok(Self::new(negative, &format!("{int}{frac}"), frac.len() as i32 - exp))
+        Ok(Self::new(
+            negative,
+            &format!("{int}{frac}"),
+            frac.len() as i32 - exp,
+        ))
     }
 
     /// The same value with trailing fraction zeros removed (scale >= 0 only
@@ -101,7 +105,11 @@ impl Decimal {
         }
         let scale = self.scale as usize;
         let padded = if self.digits.len() <= scale {
-            format!("{}{}", "0".repeat(scale + 1 - self.digits.len()), self.digits)
+            format!(
+                "{}{}",
+                "0".repeat(scale + 1 - self.digits.len()),
+                self.digits
+            )
         } else {
             self.digits.clone()
         };
@@ -120,10 +128,16 @@ pub struct Float {
 
 impl Float {
     pub fn f64(v: f64) -> Self {
-        Self { bits: v.to_bits(), single: false }
+        Self {
+            bits: v.to_bits(),
+            single: false,
+        }
     }
     pub fn f32(v: f32) -> Self {
-        Self { bits: u64::from(v.to_bits()), single: true }
+        Self {
+            bits: u64::from(v.to_bits()),
+            single: true,
+        }
     }
     pub fn value(&self) -> f64 {
         if self.single {
@@ -180,7 +194,9 @@ pub enum Cell {
     /// A zone-less or zone-carrying timestamp with a fraction.
     Timestamp(TimeParts),
     /// MySQL TIME: signed nanoseconds, may exceed 24 hours.
-    Time { nanos: i128 },
+    Time {
+        nanos: i128,
+    },
     Interval(IntervalParts),
     Bool(bool),
     /// A projected clock value that satisfied its case's clock relation (see
@@ -225,13 +241,23 @@ impl fmt::Display for Cell {
                     d.year, d.month, d.day, d.hour, d.minute, d.second, t.nanos
                 )?;
                 match t.offset_minutes {
-                    Some(o) => write!(f, " {}{:02}:{:02}", if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60),
+                    Some(o) => write!(
+                        f,
+                        " {}{:02}:{:02}",
+                        if o < 0 { '-' } else { '+' },
+                        o.abs() / 60,
+                        o.abs() % 60
+                    ),
                     None => Ok(()),
                 }
             }
             Cell::Time { nanos } => write!(f, "time:{nanos}ns"),
-            Cell::Interval(IntervalParts::YearMonth { months }) => write!(f, "interval-ym:{months}mo"),
-            Cell::Interval(IntervalParts::DaySecond { nanos }) => write!(f, "interval-ds:{nanos}ns"),
+            Cell::Interval(IntervalParts::YearMonth { months }) => {
+                write!(f, "interval-ym:{months}mo")
+            }
+            Cell::Interval(IntervalParts::DaySecond { nanos }) => {
+                write!(f, "interval-ds:{nanos}ns")
+            }
             Cell::Bool(b) => write!(f, "bool:{b}"),
             Cell::ClockChecked(kind) => write!(f, "clock(checked {kind:?})"),
         }
@@ -395,7 +421,12 @@ pub struct Caps {
 
 impl Caps {
     /// A driver that returns the first rows with execute and cannot say more.
-    pub const MERGED: Caps = Caps { prepare: false, first_fetch: false, later_fetch: false, fetch_rows: None };
+    pub const MERGED: Caps = Caps {
+        prepare: false,
+        first_fetch: false,
+        later_fetch: false,
+        fetch_rows: None,
+    };
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -417,14 +448,20 @@ pub enum Outcome {
     /// A failure of the harness or its driver (timeout, panic, undecodable
     /// cell, bridge exception, a non-server error). It is never a statement
     /// outcome: it equals nothing, is always a failure and cannot be ledgered.
-    Fault { stage: Stage, message: String },
+    Fault {
+        stage: Stage,
+        message: String,
+    },
 }
 
 impl Outcome {
     /// A failure of the harness or driver while reading a result. Never cell
     /// text: the whole observation fails.
     pub fn failure(stage: Stage, message: impl Into<String>) -> Self {
-        Outcome::Fault { stage, message: message.into() }
+        Outcome::Fault {
+            stage,
+            message: message.into(),
+        }
     }
 
     pub fn is_fault(&self) -> bool {
@@ -486,7 +523,10 @@ impl Profile {
             Dialect::Mysql => Self {
                 dialect,
                 driver: "mysql_async 0.36".into(),
-                sql_modes: crate::mysql::SQL_MODES.iter().map(|s| s.to_string()).collect(),
+                sql_modes: crate::mysql::SQL_MODES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
                 charset: "utf8mb4 (client default)".into(),
                 zone: "+00:00".into(),
                 nls: Vec::new(),
@@ -518,7 +558,14 @@ impl Profile {
         modes.sort();
         let mut nls = self.nls.clone();
         nls.sort();
-        let text = format!("{}|{}|{}|{}|{:?}", self.driver, modes.join(","), self.charset, self.zone, nls);
+        let text = format!(
+            "{}|{}|{}|{}|{:?}",
+            self.driver,
+            modes.join(","),
+            self.charset,
+            self.zone,
+            nls
+        );
         // FNV-1a, 32 bits: a label, not a security boundary.
         let mut h: u32 = 0x811c_9dc5;
         for b in text.bytes() {
@@ -533,7 +580,14 @@ impl Profile {
     pub fn id(&self) -> String {
         match &self.build {
             Some(b) => format!("{}~{}", b.id(), self.fingerprint()),
-            None => format!("golden-{}", if self.dialect.is_mysql() { "mysql" } else { "oracle" }),
+            None => format!(
+                "golden-{}",
+                if self.dialect.is_mysql() {
+                    "mysql"
+                } else {
+                    "oracle"
+                }
+            ),
         }
     }
 
@@ -557,18 +611,32 @@ impl Profile {
                     b.image_digest.as_deref().unwrap_or("not a managed image"),
                 ));
             }
-            None => out.push(format!("profile: {} (no reference server; settings are configured, not observed)", self.id())),
+            None => out.push(format!(
+                "profile: {} (no reference server; settings are configured, not observed)",
+                self.id()
+            )),
         }
         out.push(format!(
             "  driver {}; charset {}; zone {}{}{}",
             self.driver,
             self.charset,
             self.zone,
-            if self.sql_modes.is_empty() { String::new() } else { format!("; sql_mode {}", self.sql_modes.join(",")) },
+            if self.sql_modes.is_empty() {
+                String::new()
+            } else {
+                format!("; sql_mode {}", self.sql_modes.join(","))
+            },
             if self.nls.is_empty() {
                 String::new()
             } else {
-                format!("; {}", self.nls.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
+                format!(
+                    "; {}",
+                    self.nls
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
             },
         ));
         out
@@ -590,7 +658,13 @@ impl ServerBuild {
     pub fn id(&self) -> String {
         let clean = |s: &str| {
             s.chars()
-                .map(|c| if c.is_whitespace() || c == '#' { '_' } else { c })
+                .map(|c| {
+                    if c.is_whitespace() || c == '#' {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
                 .collect::<String>()
         };
         let digest = match &self.image_digest {
@@ -611,7 +685,14 @@ pub struct CaseKey {
 
 impl fmt::Display for CaseKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {} {} {}", self.profile, self.case, self.target, self.stage.label())
+        write!(
+            f,
+            "{} {} {} {}",
+            self.profile,
+            self.case,
+            self.target,
+            self.stage.label()
+        )
     }
 }
 
@@ -625,7 +706,10 @@ mod tests {
         assert_eq!((d.negative, d.digits.as_str(), d.scale), (true, "1500", 3));
         assert_eq!(d.plain(), "-1.500");
         assert_eq!(d.minimal().plain(), "-1.5");
-        assert_ne!(Decimal::parse("1.5").unwrap(), Decimal::parse("1.50").unwrap());
+        assert_ne!(
+            Decimal::parse("1.5").unwrap(),
+            Decimal::parse("1.50").unwrap()
+        );
         assert!(!Decimal::parse("-0.00").unwrap().negative);
         assert_eq!(Decimal::parse("1E+2").unwrap().minimal().plain(), "100");
         assert_eq!(Decimal::parse("0.05").unwrap().plain(), "0.05");

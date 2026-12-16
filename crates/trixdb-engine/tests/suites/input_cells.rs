@@ -2,7 +2,7 @@
 //! defaults; supplied NULL stays NULL even when a default exists.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn scalar(session: &mut trixdb_engine::Session, sql: &str) -> Value {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -64,8 +64,7 @@ fn not_null_rejects_supplied_null_even_with_default_semantics() {
     session
         .execute("CREATE TABLE nn(id INTEGER, v INTEGER NOT NULL)", &[])
         .unwrap();
-    let supplied = session
-        .execute("INSERT INTO nn VALUES (1, NULL)", &[]);
+    let supplied = session.execute("INSERT INTO nn VALUES (1, NULL)", &[]);
     assert!(supplied.is_err(), "supplied NULL must violate NOT NULL");
 }
 

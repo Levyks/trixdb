@@ -19,22 +19,18 @@ pub use values::*;
 
 pub use crate::scan::ScanExec;
 pub use crate::volcano::{
-    Executor, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup,
-    UsingCoalesceExec, collect, compare_keys_for_sort, compare_values_for_sort, sort_domain, estimate_row_bytes,
-    coerce_key_row,
-    hash_key_position, hash_key_row, key_domains_for_types, key_position_eq, key_rows_equal,
-    FxHashMap, FxHasher,
+    Executor, FxHashMap, FxHasher, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup,
+    UsingCoalesceExec, coerce_key_row, collect, compare_keys_for_sort, compare_values_for_sort,
+    estimate_row_bytes, hash_key_position, hash_key_row, key_domains_for_types, key_position_eq,
+    key_rows_equal, sort_domain,
 };
 
 pub type JoinExec = crate::volcano::JoinExec<trixdb_ir::expr::BoundExpr>;
 pub type MergeJoinExec = crate::volcano::MergeJoinExec<trixdb_ir::expr::BoundExpr>;
 pub type HashJoinExec = crate::volcano::HashJoinExec<trixdb_ir::expr::BoundExpr>;
-pub type IndexedNestedLoopExec =
-    crate::volcano::IndexedNestedLoopExec<trixdb_ir::expr::BoundExpr>;
-pub type LookupJoinExec = crate::volcano::LookupJoinExec<
-    trixdb_ir::expr::BoundExpr,
-    crate::UniqueProbe,
->;
+pub type IndexedNestedLoopExec = crate::volcano::IndexedNestedLoopExec<trixdb_ir::expr::BoundExpr>;
+pub type LookupJoinExec =
+    crate::volcano::LookupJoinExec<trixdb_ir::expr::BoundExpr, crate::UniqueProbe>;
 pub type HashAggregateExec = crate::volcano::HashAggregateExec<trixdb_ir::expr::BoundExpr>;
 pub type WindowExec = crate::volcano::WindowExec<trixdb_ir::expr::BoundExpr>;
 pub type ConnectByExec = crate::volcano::ConnectByExec<trixdb_ir::expr::BoundExpr>;

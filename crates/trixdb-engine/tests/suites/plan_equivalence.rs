@@ -58,10 +58,8 @@ fn seed_lr(engine: &Engine, extra: &str) {
         .unwrap();
     s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
         .unwrap();
-    s.execute("INSERT INTO lft VALUES (1,10)", &[])
-        .unwrap();
-    s.execute("INSERT INTO rgt VALUES (1,11)", &[])
-        .unwrap();
+    s.execute("INSERT INTO lft VALUES (1,10)", &[]).unwrap();
+    s.execute("INSERT INTO rgt VALUES (1,11)", &[]).unwrap();
     if !extra.is_empty() {
         s.execute(extra, &[]).unwrap();
     }
@@ -166,14 +164,10 @@ fn using_null_keys_never_match() {
         .unwrap();
     s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
         .unwrap();
-    s.execute("INSERT INTO lft VALUES (NULL,10)", &[])
-        .unwrap();
-    s.execute("INSERT INTO rgt VALUES (NULL,11)", &[])
-        .unwrap();
-    s.execute("INSERT INTO lft VALUES (1,1)", &[])
-        .unwrap();
-    s.execute("INSERT INTO rgt VALUES (1,2)", &[])
-        .unwrap();
+    s.execute("INSERT INTO lft VALUES (NULL,10)", &[]).unwrap();
+    s.execute("INSERT INTO rgt VALUES (NULL,11)", &[]).unwrap();
+    s.execute("INSERT INTO lft VALUES (1,1)", &[]).unwrap();
+    s.execute("INSERT INTO rgt VALUES (1,2)", &[]).unwrap();
     s.commit().unwrap();
     assert_modes(
         &engine,
@@ -218,8 +212,7 @@ fn using_with_empty_side_produces_no_rows() {
         .unwrap();
     s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
         .unwrap();
-    s.execute("INSERT INTO lft VALUES (1,10)", &[])
-        .unwrap();
+    s.execute("INSERT INTO lft VALUES (1,10)", &[]).unwrap();
     s.commit().unwrap();
     assert_modes(&engine, "SELECT x,y FROM lft JOIN rgt USING(k)", vec![]);
 }
@@ -255,10 +248,8 @@ fn same_name_non_key_columns_both_survive_qualified() {
         .unwrap();
     s.execute("CREATE TABLE rgt(k INTEGER, v INTEGER)", &[])
         .unwrap();
-    s.execute("INSERT INTO lft VALUES (1,10)", &[])
-        .unwrap();
-    s.execute("INSERT INTO rgt VALUES (1,11)", &[])
-        .unwrap();
+    s.execute("INSERT INTO lft VALUES (1,10)", &[]).unwrap();
+    s.execute("INSERT INTO rgt VALUES (1,11)", &[]).unwrap();
     s.commit().unwrap();
     assert_modes(
         &engine,
@@ -286,12 +277,9 @@ fn left_outer_using_keeps_unmatched_left_rows() {
         .unwrap();
     s.execute("CREATE TABLE rgt(k INTEGER, y INTEGER)", &[])
         .unwrap();
-    s.execute("INSERT INTO lft VALUES (1,10)", &[])
-        .unwrap();
-    s.execute("INSERT INTO lft VALUES (2,20)", &[])
-        .unwrap();
-    s.execute("INSERT INTO rgt VALUES (1,11)", &[])
-        .unwrap();
+    s.execute("INSERT INTO lft VALUES (1,10)", &[]).unwrap();
+    s.execute("INSERT INTO lft VALUES (2,20)", &[]).unwrap();
+    s.execute("INSERT INTO rgt VALUES (1,11)", &[]).unwrap();
     s.commit().unwrap();
     let mut got = {
         let mut session = engine.session(SessionConfig::oracle());
@@ -331,9 +319,11 @@ fn self_equality_join_pair_count_matches_review() {
 #[test]
 fn file_backend_implicit_joins_agree_with_memory() {
     let dir = tempfile::tempdir().unwrap();
-    let engine =
-        Engine::open_with_options(dir.path().join("db"), trixdb_engine::EngineOptions::default())
-            .unwrap();
+    let engine = Engine::open_with_options(
+        dir.path().join("db"),
+        trixdb_engine::EngineOptions::default(),
+    )
+    .unwrap();
     let _keep = dir;
     seed_lr(&engine, "");
     let expected = vec![vec![Value::Int64(10), Value::Int64(11)]];

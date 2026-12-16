@@ -3,7 +3,7 @@
 //! positions, same mixed-type coercion order, same NULL handling.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
@@ -37,10 +37,7 @@ fn scalar(result: Execution) -> Result<Value, trixdb_core::DbError> {
     Ok(rows.into_rows()?[0].values[0].clone())
 }
 
-fn sum_of(
-    session: &mut trixdb_engine::Session,
-    expr: &str,
-) -> Result<Value, trixdb_core::DbError> {
+fn sum_of(session: &mut trixdb_engine::Session, expr: &str) -> Result<Value, trixdb_core::DbError> {
     scalar(session.execute(&format!("SELECT SUM({expr}) FROM t"), &[])?)
 }
 
@@ -173,7 +170,8 @@ fn grouped_aggregation_still_correct() {
     session.execute("COMMIT", &[]).unwrap();
     let Outcome::Rows(rows) = session
         .execute("SELECT k, SUM(v) FROM g GROUP BY k ORDER BY k", &[])
-        .unwrap().outcome
+        .unwrap()
+        .outcome
     else {
         panic!()
     };

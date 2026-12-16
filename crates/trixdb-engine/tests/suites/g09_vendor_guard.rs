@@ -32,7 +32,10 @@ const RAISE_USERS: &[(&str, usize)] = &[
 ];
 
 fn crates_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -62,7 +65,11 @@ fn all_sources() -> Vec<(String, String)> {
     files
         .into_iter()
         .map(|path| {
-            let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             (rel, std::fs::read_to_string(&path).unwrap())
         })
         .collect()
@@ -172,13 +179,17 @@ fn shared_modules_do_not_depend_on_the_frontend_raise_constructors() {
         if let Some((_, cap)) = RAISE_USERS.iter().find(|(file, _)| *file == path) {
             let used = text.matches("raise::").count();
             if used > *cap {
-                failures.push(format!("{path}: {used} raise:: call sites, at most {cap} allowed"));
+                failures.push(format!(
+                    "{path}: {used} raise:: call sites, at most {cap} allowed"
+                ));
             }
             continue;
         }
         for needle in ["oracle::raise", "mysql::raise", "raise::"] {
             if text.contains(needle) {
-                failures.push(format!("{path} uses a frontend raise constructor ({needle})"));
+                failures.push(format!(
+                    "{path} uses a frontend raise constructor ({needle})"
+                ));
             }
         }
     }
@@ -190,8 +201,14 @@ fn no_vendor_number_table_remains_in_core() {
     assert!(!crates_dir().join("trixdb-core/src/codes.rs").exists());
     for (path, text) in all_sources() {
         let text = code(&text);
-        assert!(!text.contains("codes::oracle"), "{path} uses the removed Oracle table");
-        assert!(!text.contains("codes::mysql"), "{path} uses the removed MySQL table");
+        assert!(
+            !text.contains("codes::oracle"),
+            "{path} uses the removed Oracle table"
+        );
+        assert!(
+            !text.contains("codes::mysql"),
+            "{path} uses the removed MySQL table"
+        );
     }
 }
 
@@ -234,7 +251,11 @@ fn no_string_matching_selects_a_protocol_error() {
     }
     for path in files {
         let text = code(&std::fs::read_to_string(&path).unwrap());
-        for needle in [".to_string().contains(", ".message.contains(", "format!(\"{error}\").contains("] {
+        for needle in [
+            ".to_string().contains(",
+            ".message.contains(",
+            "format!(\"{error}\").contains(",
+        ] {
             assert!(
                 !text.contains(needle),
                 "{} selects behavior by matching error text: {needle}",

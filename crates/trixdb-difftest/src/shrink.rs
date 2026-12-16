@@ -23,7 +23,11 @@ pub struct Failing {
 
 impl Failing {
     pub fn from_signature(target: &str, stage: Stage, signature: &str) -> Self {
-        Self { target: target.into(), stage, kind: signature.split(':').next().unwrap_or("").into() }
+        Self {
+            target: target.into(),
+            stage,
+            kind: signature.split(':').next().unwrap_or("").into(),
+        }
     }
 }
 
@@ -59,8 +63,14 @@ fn top_level_words(sql: &str) -> Vec<(usize, String)> {
                 b'\'' | b'"' | b'`' => quote = Some(b),
                 b'(' => depth += 1,
                 b')' => depth -= 1,
-                _ if depth == 0 && b.is_ascii_alphabetic() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) => {
-                    let end = (i..bytes.len()).find(|j| !(bytes[*j].is_ascii_alphanumeric() || bytes[*j] == b'_')).unwrap_or(bytes.len());
+                _ if depth == 0
+                    && b.is_ascii_alphabetic()
+                    && (i == 0
+                        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
+                {
+                    let end = (i..bytes.len())
+                        .find(|j| !(bytes[*j].is_ascii_alphanumeric() || bytes[*j] == b'_'))
+                        .unwrap_or(bytes.len());
                     out.push((i, sql[i..end].to_ascii_uppercase()));
                     i = end;
                     continue;
@@ -125,14 +135,26 @@ pub fn reductions(sql: &str) -> Vec<String> {
     let clause_end = |from: usize| {
         words
             .iter()
-            .find(|(p, w)| *p > from && (CLAUSES.contains(&w.as_str()) || ["UNION", "INTERSECT", "MINUS", "EXCEPT", "FOR"].contains(&w.as_str())))
+            .find(|(p, w)| {
+                *p > from
+                    && (CLAUSES.contains(&w.as_str())
+                        || ["UNION", "INTERSECT", "MINUS", "EXCEPT", "FOR"].contains(&w.as_str()))
+            })
             .map_or(sql.len(), |(p, _)| *p)
     };
     // A set operation: each side alone.
     for (p, w) in &words {
         if ["UNION", "INTERSECT", "MINUS", "EXCEPT"].contains(&w.as_str()) {
-            let right_start = if w == "UNION" && sql[*p + 5..].trim_start().to_ascii_uppercase().starts_with("ALL") {
-                sql[*p + 5..].to_ascii_uppercase().find("ALL").map_or(*p + 5, |a| *p + 5 + a + 3)
+            let right_start = if w == "UNION"
+                && sql[*p + 5..]
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("ALL")
+            {
+                sql[*p + 5..]
+                    .to_ascii_uppercase()
+                    .find("ALL")
+                    .map_or(*p + 5, |a| *p + 5 + a + 3)
             } else {
                 *p + w.len()
             };
@@ -148,32 +170,79 @@ pub fn reductions(sql: &str) -> Vec<String> {
             let parts = split_top(body, sep);
             if parts.len() > 1 {
                 for part in &parts {
-                    out.push(format!("{} WHERE {part} {}", sql[..w].trim_end(), sql[end..].trim_start()).trim().to_string());
+                    out.push(
+                        format!(
+                            "{} WHERE {part} {}",
+                            sql[..w].trim_end(),
+                            sql[end..].trim_start()
+                        )
+                        .trim()
+                        .to_string(),
+                    );
                 }
             }
         }
-        out.push(format!("{} {}", sql[..w].trim_end(), sql[end..].trim_start()).trim().to_string());
+        out.push(
+            format!("{} {}", sql[..w].trim_end(), sql[end..].trim_start())
+                .trim()
+                .to_string(),
+        );
     }
     // HAVING, GROUP BY, ORDER BY, row limits.
     for name in ["HAVING", "GROUP", "ORDER", "LIMIT", "FETCH"] {
         if let Some(p) = at(name) {
-            let end = if name == "ORDER" || name == "LIMIT" || name == "FETCH" { sql.len() } else { clause_end(p) };
-            out.push(format!("{} {}", sql[..p].trim_end(), sql[end..].trim_start()).trim().to_string());
+            let end = if name == "ORDER" || name == "LIMIT" || name == "FETCH" {
+                sql.len()
+            } else {
+                clause_end(p)
+            };
+            out.push(
+                format!("{} {}", sql[..p].trim_end(), sql[end..].trim_start())
+                    .trim()
+                    .to_string(),
+            );
         }
     }
     if let Some(p) = at("DISTINCT") {
-        out.push(format!("{}{}", &sql[..p], &sql[p + 8..]).split_whitespace().collect::<Vec<_>>().join(" "));
+        out.push(
+            format!("{}{}", &sql[..p], &sql[p + 8..])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
     }
     // The select list, one expression fewer.
     if let (Some(s), Some(f)) = (at("SELECT"), at("FROM")) {
         let head = &sql[s + 6..f];
-        let lead = if head.trim_start().to_ascii_uppercase().starts_with("DISTINCT") { "DISTINCT " } else { "" };
-        let list = head.trim_start().strip_prefix(lead.trim_end()).unwrap_or(head).trim();
+        let lead = if head
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("DISTINCT")
+        {
+            "DISTINCT "
+        } else {
+            ""
+        };
+        let list = head
+            .trim_start()
+            .strip_prefix(lead.trim_end())
+            .unwrap_or(head)
+            .trim();
         let items = split_top(list, ",");
         if items.len() > 1 {
             for skip in 0..items.len() {
-                let kept: Vec<&str> = items.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, x)| x.as_str()).collect();
-                out.push(format!("{} {lead}{} {}", sql[..s + 6].trim_end(), kept.join(", "), sql[f..].trim_start()));
+                let kept: Vec<&str> = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != skip)
+                    .map(|(_, x)| x.as_str())
+                    .collect();
+                out.push(format!(
+                    "{} {lead}{} {}",
+                    sql[..s + 6].trim_end(),
+                    kept.join(", "),
+                    sql[f..].trim_start()
+                ));
             }
         }
     }
@@ -190,9 +259,17 @@ pub fn reductions(sql: &str) -> Vec<String> {
                 }
             }
             None if matches!(b, b'\'' | b'"' | b'`') => quote = Some(b),
-            None if b.is_ascii_digit() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.' | b':'))) => {
-                let end = (i..bytes.len()).find(|j| !bytes[*j].is_ascii_digit()).unwrap_or(bytes.len());
-                let followed_by_name = bytes.get(end).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c == b'.');
+            None if b.is_ascii_digit()
+                && (i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'_' | b'.' | b':'))) =>
+            {
+                let end = (i..bytes.len())
+                    .find(|j| !bytes[*j].is_ascii_digit())
+                    .unwrap_or(bytes.len());
+                let followed_by_name = bytes
+                    .get(end)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c == b'.');
                 let literal = &sql[i..end];
                 if !followed_by_name && literal != "0" && literal != "1" {
                     for to in ["0", "1"] {
@@ -226,7 +303,11 @@ fn ddmin<T: Clone>(items: Vec<T>, keeps: &mut dyn FnMut(&[T]) -> bool) -> Vec<T>
         let mut start = 0;
         while start < items.len() {
             let end = (start + chunk).min(items.len());
-            let trial: Vec<T> = items[..start].iter().chain(&items[end..]).cloned().collect();
+            let trial: Vec<T> = items[..start]
+                .iter()
+                .chain(&items[end..])
+                .cloned()
+                .collect();
             if keeps(&trial) {
                 items = trial;
                 changed = true;
@@ -283,7 +364,13 @@ pub async fn minimize(
     want: &Failing,
     budget: usize,
 ) -> Result<Shrunk, String> {
-    let mut search = Search { targets, profile, want, runs: 0, budget };
+    let mut search = Search {
+        targets,
+        profile,
+        want,
+        runs: 0,
+        budget,
+    };
     if !search.fails(group, case).await {
         return Err(format!(
             "{}::{} does not fail with {} {} {} on a re-run; nothing to shrink",
@@ -338,7 +425,12 @@ pub async fn minimize(
         }
     }
     let exhausted = search.runs >= search.budget;
-    Ok(Shrunk { group, case, runs: search.runs, exhausted })
+    Ok(Shrunk {
+        group,
+        case,
+        runs: search.runs,
+        exhausted,
+    })
 }
 
 /// Drive a future to completion from inside `ddmin`'s synchronous predicate.
@@ -349,7 +441,12 @@ fn futures_block<F: std::future::Future<Output = bool>>(f: F) -> bool {
 
 /// The report of a shrunk failure: the seed that produced it and the
 /// minimized case in corpus format.
-pub fn render(seed_note: Option<&str>, original: (&Group, &Case), want: &Failing, shrunk: &Shrunk) -> String {
+pub fn render(
+    seed_note: Option<&str>,
+    original: (&Group, &Case),
+    want: &Failing,
+    shrunk: &Shrunk,
+) -> String {
     let mut out = format!(
         "SHRUNK {}::{} ({} {} {}) in {} comparison(s){}\n",
         original.0.name,
@@ -358,7 +455,11 @@ pub fn render(seed_note: Option<&str>, original: (&Group, &Case), want: &Failing
         want.stage.label(),
         want.kind,
         shrunk.runs,
-        if shrunk.exhausted { ", budget exhausted before a fixed point" } else { "" }
+        if shrunk.exhausted {
+            ", budget exhausted before a fixed point"
+        } else {
+            ""
+        }
     );
     if let Some(note) = seed_note {
         out.push_str(&format!("reproduce the original: {note}\n"));
@@ -390,14 +491,29 @@ mod tests {
         let r = reductions(sql);
         assert_eq!(r, reductions(sql));
         // Each clause can go.
-        assert!(r.iter().any(|c| !c.contains("ORDER BY") && c.contains("HAVING")));
-        assert!(r.iter().any(|c| !c.contains("HAVING") && c.contains("GROUP BY")));
-        assert!(r.iter().any(|c| !c.contains("WHERE") && c.contains("GROUP BY")));
+        assert!(
+            r.iter()
+                .any(|c| !c.contains("ORDER BY") && c.contains("HAVING"))
+        );
+        assert!(
+            r.iter()
+                .any(|c| !c.contains("HAVING") && c.contains("GROUP BY"))
+        );
+        assert!(
+            r.iter()
+                .any(|c| !c.contains("WHERE") && c.contains("GROUP BY"))
+        );
         assert!(r.iter().any(|c| !c.contains("DISTINCT")));
         // A single disjunct, a single conjunct, and BETWEEN..AND stays whole.
         assert!(r.iter().any(|c| c.contains("WHERE c IS NULL ")));
-        assert!(r.iter().any(|c| c.contains("WHERE a > 5 AND b BETWEEN 1 AND 9 ")));
-        assert!(!r.iter().any(|c| c.contains("WHERE b BETWEEN 1 ") && !c.contains("AND 9")));
+        assert!(
+            r.iter()
+                .any(|c| c.contains("WHERE a > 5 AND b BETWEEN 1 AND 9 "))
+        );
+        assert!(
+            !r.iter()
+                .any(|c| c.contains("WHERE b BETWEEN 1 ") && !c.contains("AND 9"))
+        );
         // A shorter select list, a smaller literal.
         assert!(r.iter().any(|c| c.starts_with("SELECT DISTINCT a, b FROM")));
         assert!(r.iter().any(|c| c.contains("a > 0")));
@@ -408,10 +524,17 @@ mod tests {
     #[test]
     fn set_operations_reduce_to_either_side_and_quotes_are_respected() {
         let r = reductions("SELECT k FROM f UNION ALL SELECT k FROM d");
-        assert!(r.contains(&"SELECT k FROM f".to_string()) && r.contains(&"SELECT k FROM d".to_string()), "{r:?}");
+        assert!(
+            r.contains(&"SELECT k FROM f".to_string())
+                && r.contains(&"SELECT k FROM d".to_string()),
+            "{r:?}"
+        );
         let r = reductions("SELECT 'a WHERE b' FROM t");
         assert!(r.iter().all(|c| c.contains("'a WHERE b'")), "{r:?}");
-        assert_eq!(split_top("a, f(b, c), 'x,y'", ","), ["a", "f(b, c)", "'x,y'"]);
+        assert_eq!(
+            split_top("a, f(b, c), 'x,y'", ","),
+            ["a", "f(b, c)", "'x,y'"]
+        );
     }
 
     #[test]

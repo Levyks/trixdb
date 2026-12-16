@@ -67,8 +67,8 @@ fn utf8_len(first: u8) -> usize {
 
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
 pub use staged::{
-    call_function_with_host, compile_package_body, compile_subprogram, parse_trigger, run_trigger, stored_return_type,
-    unit_invoker_rights, validate_package_body, with_definition_cause,
+    call_function_with_host, compile_package_body, compile_subprogram, parse_trigger, run_trigger,
+    stored_return_type, unit_invoker_rights, validate_package_body, with_definition_cause,
 };
 
 /// Who owns a stored program unit and whose rights it runs with.
@@ -181,16 +181,14 @@ pub struct PlsqlOutBind<C = Box<dyn HostCursor>> {
     pub value: VarValue<C>,
 }
 
-pub use staged::{
-    DbmsOutputBuffer, PlsqlHost, execute_block_with_host, try_dbms_metadata_get_ddl,
-};
+pub use staged::{DbmsOutputBuffer, PlsqlHost, execute_block_with_host, try_dbms_metadata_get_ddl};
 
 mod staged {
     use std::collections::{HashMap, HashSet, VecDeque};
 
     use sqlparser::ast::{
-        Expr as AstExpr, SelectItem, SetExpr, Statement as AstStatement,
-        TableFactor, Value as AstValue, visit_expressions,
+        Expr as AstExpr, SelectItem, SetExpr, Statement as AstStatement, TableFactor,
+        Value as AstValue, visit_expressions,
     };
     use sqlparser::dialect::OracleDialect;
     use sqlparser::parser::Parser as SqlParser;
@@ -363,11 +361,7 @@ mod staged {
 
         /// Run DML that has a `RETURNING` clause and return one row per row
         /// written, as stored after triggers.
-        fn execute_returning(
-            &mut self,
-            _sql: &str,
-            _binds: &[Value],
-        ) -> Result<Vec<Row>, DbError> {
+        fn execute_returning(&mut self, _sql: &str, _binds: &[Value]) -> Result<Vec<Row>, DbError> {
             Err(DbError::Unsupported("RETURNING ... INTO".into()))
         }
 
@@ -467,7 +461,11 @@ mod staged {
                     ],
                 )?;
                 if rows.is_empty() {
-                    return Err(crate::raise::metadata_object_not_found("TABLE", &target_schema, &target_name));
+                    return Err(crate::raise::metadata_object_not_found(
+                        "TABLE",
+                        &target_schema,
+                        &target_name,
+                    ));
                 }
                 let mut col_defs = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -507,7 +505,11 @@ mod staged {
                     ],
                 )?;
                 let Some(row) = rows.first() else {
-                    return Err(crate::raise::metadata_object_not_found("VIEW", &target_schema, &target_name));
+                    return Err(crate::raise::metadata_object_not_found(
+                        "VIEW",
+                        &target_schema,
+                        &target_name,
+                    ));
                 };
                 let text = value_to_plain_string(&row.values[0]).unwrap_or_default();
                 Ok(format!(
@@ -524,7 +526,11 @@ mod staged {
                     ],
                 )?;
                 let Some(row) = rows.first() else {
-                    return Err(crate::raise::metadata_object_not_found("SEQUENCE", &target_schema, &target_name));
+                    return Err(crate::raise::metadata_object_not_found(
+                        "SEQUENCE",
+                        &target_schema,
+                        &target_name,
+                    ));
                 };
                 let min_v = value_to_plain_string(&row.values[0]).unwrap_or_else(|| "1".into());
                 let max_v = value_to_plain_string(&row.values[1])
@@ -624,9 +630,7 @@ mod staged {
                     }
                 }
                 // Oracle Q-quote string literal: q'<delim>...<close_delim>'
-                b'q' | b'Q'
-                    if i + 2 < bytes.len() && bytes[i + 1] == b'\'' =>
-                {
+                b'q' | b'Q' if i + 2 < bytes.len() && bytes[i + 1] == b'\'' => {
                     let start = i;
                     let delim = bytes[i + 2];
                     let closer = q_quote_closer(delim);
@@ -1540,8 +1544,11 @@ mod staged {
             if is_function {
                 self.expect_word("RETURN")?;
                 let start = self.pos;
-                while !self.is_word("IS") && !self.is_word("AS") && !self.is_word("DETERMINISTIC")
-                    && !self.is_word("PIPELINED") && !self.is_word("RESULT_CACHE")
+                while !self.is_word("IS")
+                    && !self.is_word("AS")
+                    && !self.is_word("DETERMINISTIC")
+                    && !self.is_word("PIPELINED")
+                    && !self.is_word("RESULT_CACHE")
                     && !self.is_word("AUTHID")
                 {
                     if self.peek().is_none() {
@@ -1661,16 +1668,17 @@ mod staged {
                                 ));
                             }
                             self.pos += 1;
-                            let neg = if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Minus))
-                            {
-                                self.pos += 1;
-                                true
-                            } else {
-                                if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Plus)) {
+                            let neg =
+                                if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Minus)) {
                                     self.pos += 1;
-                                }
-                                false
-                            };
+                                    true
+                                } else {
+                                    if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Plus))
+                                    {
+                                        self.pos += 1;
+                                    }
+                                    false
+                                };
                             let num_str = match self.peek().map(|t| &t.kind) {
                                 Some(STokKind::Number(n)) => {
                                     let s = n.clone();
@@ -1733,16 +1741,15 @@ mod staged {
                                     self.pos += 1;
                                 }
                             }
-                            let default = if matches!(
-                                self.peek().map(|t| &t.kind),
-                                Some(STokKind::Assign)
-                            ) || self.is_word("DEFAULT")
-                            {
-                                self.pos += 1;
-                                Some(self.parse_expr()?)
-                            } else {
-                                None
-                            };
+                            let default =
+                                if matches!(self.peek().map(|t| &t.kind), Some(STokKind::Assign))
+                                    || self.is_word("DEFAULT")
+                                {
+                                    self.pos += 1;
+                                    Some(self.parse_expr()?)
+                                } else {
+                                    None
+                                };
                             params.push(CursorParam {
                                 name: p_name,
                                 default,
@@ -1891,12 +1898,13 @@ mod staged {
             while let Some(tok) = self.peek() {
                 if depth == 0 {
                     match &tok.kind {
-                        STokKind::Assign | STokKind::Semicolon | STokKind::Comma | STokKind::RParen => {
+                        STokKind::Assign
+                        | STokKind::Semicolon
+                        | STokKind::Comma
+                        | STokKind::RParen => {
                             break;
                         }
-                        STokKind::Word { upper, .. }
-                            if upper == "DEFAULT" || upper == "NOT" =>
-                        {
+                        STokKind::Word { upper, .. } if upper == "DEFAULT" || upper == "NOT" => {
                             break;
                         }
                         _ => {}
@@ -1916,7 +1924,9 @@ mod staged {
                 self.pos += 1;
             }
             if self.pos == start {
-                return Err(DbError::Syntax("expected type specification in DECLARE".into()));
+                return Err(DbError::Syntax(
+                    "expected type specification in DECLARE".into(),
+                ));
             }
             if is_refcursor || (words.len() >= 2 && words[0] == "REF" && words[1] == "CURSOR") {
                 return Ok(StagedType::RefCursor);
@@ -1964,7 +1974,9 @@ mod staged {
                 }
                 self.pos += 1;
             }
-            Err(DbError::Syntax(format!("unterminated {ctx} in PL/SQL block")))
+            Err(DbError::Syntax(format!(
+                "unterminated {ctx} in PL/SQL block"
+            )))
         }
 
         fn parse_stmt_list(&mut self, terminators: &[&str]) -> Result<Vec<StagedStmt>, DbError> {
@@ -2501,7 +2513,10 @@ mod staged {
             let inner_start = p + 1;
             // Skip extra opening parens to check leading SELECT/WITH
             let mut probe = inner_start;
-            while matches!(self.tokens.get(probe).map(|t| &t.kind), Some(STokKind::LParen)) {
+            while matches!(
+                self.tokens.get(probe).map(|t| &t.kind),
+                Some(STokKind::LParen)
+            ) {
                 probe += 1;
             }
             let is_query = matches!(
@@ -2591,7 +2606,18 @@ mod staged {
                         } else if into_tok.is_some()
                             && matches!(
                                 upper.as_str(),
-                                "FROM" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "UNION" | "INTERSECT" | "MINUS" | "EXCEPT" | "CONNECT" | "START" | "FOR"
+                                "FROM"
+                                    | "WHERE"
+                                    | "GROUP"
+                                    | "HAVING"
+                                    | "ORDER"
+                                    | "UNION"
+                                    | "INTERSECT"
+                                    | "MINUS"
+                                    | "EXCEPT"
+                                    | "CONNECT"
+                                    | "START"
+                                    | "FOR"
                             )
                         {
                             after_into_tok = Some(i);
@@ -2802,17 +2828,18 @@ mod staged {
                 return Ok(args);
             }
             loop {
-                let arg_name = if matches!(
-                    self.peek().map(|t| &t.kind),
-                    Some(STokKind::Word { .. } | STokKind::QuotedIdent(_))
-                ) && matches!(self.peek_at(1).map(|t| &t.kind), Some(STokKind::Arrow))
-                {
-                    let n = self.next_ident()?;
-                    self.pos += 1; // `=>`
-                    Some(n)
-                } else {
-                    None
-                };
+                let arg_name =
+                    if matches!(
+                        self.peek().map(|t| &t.kind),
+                        Some(STokKind::Word { .. } | STokKind::QuotedIdent(_))
+                    ) && matches!(self.peek_at(1).map(|t| &t.kind), Some(STokKind::Arrow))
+                    {
+                        let n = self.next_ident()?;
+                        self.pos += 1; // `=>`
+                        Some(n)
+                    } else {
+                        None
+                    };
                 let expr = self.parse_expr()?;
                 args.push(CallArg {
                     name: arg_name,
@@ -2825,7 +2852,9 @@ mod staged {
                 }
             }
             if !matches!(self.peek().map(|t| &t.kind), Some(STokKind::RParen)) {
-                return Err(DbError::Syntax("expected `)` closing procedure call".into()));
+                return Err(DbError::Syntax(
+                    "expected `)` closing procedure call".into(),
+                ));
             }
             self.pos += 1;
             Ok(args)
@@ -3068,9 +3097,10 @@ mod staged {
 
         fn parse_primary(&mut self) -> Result<PlsqlExpr, DbError> {
             let start = self.pos;
-            let tok = self.peek().cloned().ok_or_else(|| {
-                DbError::Syntax("unexpected end of PL/SQL expression".into())
-            })?;
+            let tok = self
+                .peek()
+                .cloned()
+                .ok_or_else(|| DbError::Syntax("unexpected end of PL/SQL expression".into()))?;
             match &tok.kind {
                 STokKind::LParen => {
                     // Subquery `(SELECT ...)` / `(WITH ...)` -> SQL fallback
@@ -3432,9 +3462,7 @@ mod staged {
                     }
                 }
                 StagedStmt::Case {
-                    whens,
-                    else_branch,
-                    ..
+                    whens, else_branch, ..
                 } => {
                     for (_, b) in whens {
                         collect_wco_cursors(b, out);
@@ -3623,9 +3651,7 @@ mod staged {
                 DbError::PlsqlCompile(_)
                 | DbError::Syntax(_)
                 | DbError::Unsupported(_)
-                | DbError::Cancelled => {
-                    ExecSignal::CompileErr(err)
-                }
+                | DbError::Cancelled => ExecSignal::CompileErr(err),
                 other => ExecSignal::RuntimeErr(ActiveException {
                     error: other,
                     user_exc_id: None,
@@ -4021,9 +4047,7 @@ mod staged {
             .get_or_try_init(|| parse_package_body(&definition.source, "").map(|(_, subs)| subs))
     }
 
-    pub fn compile_subprogram(
-        definition: &trixdb_catalog::ProgramUnitDef,
-    ) -> Result<(), DbError> {
+    pub fn compile_subprogram(definition: &trixdb_catalog::ProgramUnitDef) -> Result<(), DbError> {
         parsed_subprogram(definition).map(|_| ())
     }
 
@@ -4034,10 +4058,7 @@ mod staged {
     }
 
     /// The `RETURN` type text of the function `name` of `code`.
-    pub fn stored_return_type(
-        code: &super::StoredCode,
-        name: &str,
-    ) -> Result<String, DbError> {
+    pub fn stored_return_type(code: &super::StoredCode, name: &str) -> Result<String, DbError> {
         let return_type = match code {
             super::StoredCode::Sub { definition, .. } => {
                 parsed_subprogram(definition)?.return_type.clone()
@@ -4111,7 +4132,9 @@ mod staged {
                         forward = true;
                         break;
                     }
-                    STokKind::Word { upper, .. } if depth == 0 && (upper == "IS" || upper == "AS") => {
+                    STokKind::Word { upper, .. }
+                        if depth == 0 && (upper == "IS" || upper == "AS") =>
+                    {
                         break;
                     }
                     _ => {}
@@ -4666,7 +4689,8 @@ mod staged {
                         },
                     );
                     self.scopes.push(frame);
-                    let loop_res = self.run_numeric_for(label.as_deref(), var, *reverse, lo, hi, body);
+                    let loop_res =
+                        self.run_numeric_for(label.as_deref(), var, *reverse, lo, hi, body);
                     self.scopes.pop();
                     loop_res
                 }
@@ -4833,7 +4857,9 @@ mod staged {
                 {
                     let Some(rc_state) = opt_rc.take() else {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::raise::invalid_cursor(format!("cursor variable `{var_name}` is not open")),
+                            error: crate::raise::invalid_cursor(format!(
+                                "cursor variable `{var_name}` is not open"
+                            )),
                             user_exc_id: None,
                         }));
                     };
@@ -5032,7 +5058,9 @@ mod staged {
                 let dyn_sql_val = self.eval_expr(&expr)?;
                 let dyn_sql = value_to_plain_string(&dyn_sql_val).ok_or_else(|| {
                     ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::raise::plsql_null_dynamic_sql("dynamic SQL string in OPEN FOR"),
+                        error: crate::raise::plsql_null_dynamic_sql(
+                            "dynamic SQL string in OPEN FOR",
+                        ),
                         user_exc_id: None,
                     })
                 })?;
@@ -5059,11 +5087,7 @@ mod staged {
             Ok(())
         }
 
-        fn exec_open_cursor(
-            &mut self,
-            name: &str,
-            args: &[PlsqlExpr],
-        ) -> Result<(), ExecSignal> {
+        fn exec_open_cursor(&mut self, name: &str, args: &[PlsqlExpr]) -> Result<(), ExecSignal> {
             let (params, select_sql, for_update, is_open) = {
                 let Some(c) = self.lookup_cursor(name) else {
                     return Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
@@ -5079,7 +5103,9 @@ mod staged {
             };
             if is_open {
                 return Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::raise::cursor_already_open(format!("PL/SQL: cursor `{name}` already open")),
+                    error: crate::raise::cursor_already_open(format!(
+                        "PL/SQL: cursor `{name}` already open"
+                    )),
                     user_exc_id: None,
                 }));
             }
@@ -5155,7 +5181,10 @@ mod staged {
             Ok((schema, rows, LocatorPlan::None))
         }
 
-        fn try_augment_cursor_for_locator(&mut self, select_sql: &str) -> Option<(String, LocatorPlan)> {
+        fn try_augment_cursor_for_locator(
+            &mut self,
+            select_sql: &str,
+        ) -> Option<(String, LocatorPlan)> {
             let pre = preprocess_rowid_word(select_sql);
             let stmts = SqlParser::parse_sql(&OracleDialect {}, &pre).ok()?;
             if stmts.len() != 1 {
@@ -5183,7 +5212,10 @@ mod staged {
             // 1. Probe hidden `_ROWID`
             if self
                 .host
-                .query_rows(&format!("SELECT \"_ROWID\" FROM {table_sql} WHERE 1 = 0"), &[])
+                .query_rows(
+                    &format!("SELECT \"_ROWID\" FROM {table_sql} WHERE 1 = 0"),
+                    &[],
+                )
                 .is_ok()
             {
                 let item = format!("{qualifier}.\"_ROWID\" AS \"__PLSQL_ROWID\"");
@@ -5210,7 +5242,10 @@ mod staged {
             }
 
             // 2. Fall back to Primary Key columns from USER_CONS_COLUMNS
-            let raw_tbl = name.0.last().map(|p| p.to_string().replace('"', "").to_uppercase())?;
+            let raw_tbl = name
+                .0
+                .last()
+                .map(|p| p.to_string().replace('"', "").to_uppercase())?;
             if let Ok((_, pk_rows)) = self.host.query_rows(
                 "SELECT cols.column_name \
                  FROM user_constraints c \
@@ -5223,7 +5258,10 @@ mod staged {
                 let mut key_cols = Vec::with_capacity(pk_rows.len());
                 let mut visible_len = base_col_count;
                 let mut star = None;
-                if select.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(_)))
+                if select
+                    .projection
+                    .iter()
+                    .any(|p| matches!(p, SelectItem::Wildcard(_)))
                     && let Ok((w_schema, _)) = self
                         .host
                         .query_rows(&format!("SELECT * FROM {table_sql} WHERE 1 = 0"), &[])
@@ -5257,7 +5295,9 @@ mod staged {
                     let c = self.lookup_cursor_mut(cursor_name).expect("cursor present");
                     if !c.is_open {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                            error: crate::raise::invalid_cursor(format!(
+                                "invalid cursor `{cursor_name}`"
+                            )),
                             user_exc_id: None,
                         }));
                     }
@@ -5290,7 +5330,9 @@ mod staged {
             {
                 let Some(rc) = opt_rc.as_mut() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                        error: crate::raise::invalid_cursor(format!(
+                            "invalid cursor `{cursor_name}`"
+                        )),
                         user_exc_id: None,
                     }));
                 };
@@ -5318,7 +5360,9 @@ mod staged {
             if let Some(c) = self.lookup_cursor_mut(cursor_name) {
                 if !c.is_open {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                        error: crate::raise::invalid_cursor(format!(
+                            "invalid cursor `{cursor_name}`"
+                        )),
                         user_exc_id: None,
                     }));
                 }
@@ -5333,7 +5377,9 @@ mod staged {
                 // Closing a result set is releasing it.
                 let Some(_released) = opt_rc.take() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                        error: crate::raise::invalid_cursor(format!(
+                            "invalid cursor `{cursor_name}`"
+                        )),
                         user_exc_id: None,
                     }));
                 };
@@ -5435,9 +5481,7 @@ mod staged {
         ) -> Result<ExecFlow, ExecSignal> {
             loop {
                 let next = {
-                    let c = self
-                        .lookup_cursor_mut(cursor_name)
-                        .expect("cursor present");
+                    let c = self.lookup_cursor_mut(cursor_name).expect("cursor present");
                     match c.rows.pop_front() {
                         Some(mut full_row) => {
                             let loc = extract_locator(&c.locator_plan, &full_row);
@@ -5511,7 +5555,9 @@ mod staged {
                     };
                     if !c.is_open {
                         return Err(ExecSignal::RuntimeErr(ActiveException {
-                            error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
+                            error: crate::raise::invalid_cursor(format!(
+                                "invalid cursor `{cursor_name}`"
+                            )),
                             user_exc_id: None,
                         }));
                     }
@@ -5612,7 +5658,7 @@ mod staged {
 
             if let Some(decl) = self.lookup_exception(exc_name) {
                 let error = if let Some(code) = decl.init_code {
-crate::raise::user_exception_with_code(code, exc_name)
+                    crate::raise::user_exception_with_code(code, exc_name)
                 } else {
                     crate::raise::unhandled_user_exception(exc_name)
                 };
@@ -5629,7 +5675,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                 "ZERO_DIVIDE" => DbError::DivisionByZero,
                 "VALUE_ERROR" => crate::raise::plsql_value_error(""),
                 "INVALID_NUMBER" => crate::raise::invalid_number_exception(),
-                "CURSOR_ALREADY_OPEN" => crate::raise::cursor_already_open("PL/SQL: cursor already open"),
+                "CURSOR_ALREADY_OPEN" => {
+                    crate::raise::cursor_already_open("PL/SQL: cursor already open")
+                }
                 "INVALID_CURSOR" => crate::raise::invalid_cursor("invalid cursor"),
                 "CASE_NOT_FOUND" => crate::raise::case_not_found(),
                 other => {
@@ -5845,7 +5893,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                             span: None,
                         });
                         ExecSignal::CompileErr(with_definition_cause(
-                            error, &unit.owner, &unit.name,
+                            error,
+                            &unit.owner,
+                            &unit.name,
                         ))
                     })?;
                     let mut sub = StoredSub::clone(&parsed);
@@ -5865,7 +5915,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                                 span: None,
                             });
                             ExecSignal::CompileErr(with_definition_cause(
-                                error, &unit.owner, &unit.name,
+                                error,
+                                &unit.owner,
+                                &unit.name,
                             ))
                         })?;
                         let subs: Vec<_> = parsed
@@ -5904,14 +5956,23 @@ crate::raise::user_exception_with_code(code, exc_name)
                 return Ok(None);
             };
             if sub.is_function != want_value {
-                return Err(ExecSignal::CompileErr(crate::raise::pls_error(format!( "PLS-00221: '{}' is not a {}", sub.name, if want_value { "function" } else { "procedure" } ))));
+                return Err(ExecSignal::CompileErr(crate::raise::pls_error(format!(
+                    "PLS-00221: '{}' is not a {}",
+                    sub.name,
+                    if want_value { "function" } else { "procedure" }
+                ))));
             }
             if self.call_depth >= 64 {
-                return Err(ExecSignal::CompileErr(crate::raise::subprogram_nesting_depth()));
+                return Err(ExecSignal::CompileErr(
+                    crate::raise::subprogram_nesting_depth(),
+                ));
             }
             // Bind arguments: positional first, then by name.
             let wrong_args = || {
-                ExecSignal::CompileErr(crate::raise::pls_error(format!( "PLS-00306: wrong number or types of arguments in call to '{}'", sub.name )))
+                ExecSignal::CompileErr(crate::raise::pls_error(format!(
+                    "PLS-00306: wrong number or types of arguments in call to '{}'",
+                    sub.name
+                )))
             };
             let mut supplied: Vec<Option<&PlsqlExpr>> = vec![None; sub.params.len()];
             let mut positional = 0usize;
@@ -5949,7 +6010,10 @@ crate::raise::user_exception_with_code(code, exc_name)
                         }
                         Some(PlsqlExpr::Bind(label)) => StagedTarget::Bind(label.clone()),
                         _ => {
-                            return Err(ExecSignal::CompileErr(crate::raise::pls_error(format!( "PLS-00363: expression is not a valid target for the OUT parameter `{}`", param.name ))));
+                            return Err(ExecSignal::CompileErr(crate::raise::pls_error(format!(
+                                "PLS-00363: expression is not a valid target for the OUT parameter `{}`",
+                                param.name
+                            ))));
                         }
                     };
                     copy_back.push((param.name.clone(), target));
@@ -6001,13 +6065,15 @@ crate::raise::user_exception_with_code(code, exc_name)
             self.current_package = saved_package;
             let outs: Vec<Value> = copy_back
                 .iter()
-                .map(|(param, _)| match self.scopes.first().and_then(|f| f.vars.get(param)) {
-                    Some(VarSlot {
-                        val: RuntimeVal::Scalar(v),
-                        ..
-                    }) => v.clone(),
-                    _ => Value::Null,
-                })
+                .map(
+                    |(param, _)| match self.scopes.first().and_then(|f| f.vars.get(param)) {
+                        Some(VarSlot {
+                            val: RuntimeVal::Scalar(v),
+                            ..
+                        }) => v.clone(),
+                        _ => Value::Null,
+                    },
+                )
                 .collect();
             let returned = std::mem::replace(&mut self.return_value, saved_return);
             self.scopes = saved_scopes;
@@ -6052,7 +6118,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                     }
                 }
                 PlsqlExpr::NumLit(n) => parse_plsql_number(n).map_err(ExecSignal::CompileErr),
-                PlsqlExpr::Bind(label) => eval_bind_value(label, self.binds).map_err(ExecSignal::from),
+                PlsqlExpr::Bind(label) => {
+                    eval_bind_value(label, self.binds).map_err(ExecSignal::from)
+                }
                 PlsqlExpr::Var(name) => {
                     let Some(slot) = self.lookup_var(name) else {
                         if let Some(value) = self.call_stored(name, &[], true)? {
@@ -6064,11 +6132,11 @@ crate::raise::user_exception_with_code(code, exc_name)
                     };
                     match &slot.val {
                         RuntimeVal::Scalar(v) => Ok(v.clone()),
-                        RuntimeVal::Record(_) | RuntimeVal::RefCursor(_) => Err(
-                            ExecSignal::CompileErr(DbError::Unsupported(format!(
+                        RuntimeVal::Record(_) | RuntimeVal::RefCursor(_) => {
+                            Err(ExecSignal::CompileErr(DbError::Unsupported(format!(
                                 "composite/cursor variable `{name}` cannot be read as a scalar value"
-                            ))),
-                        ),
+                            ))))
+                        }
                     }
                 }
                 PlsqlExpr::Field(rec_name, col_name) => {
@@ -6230,11 +6298,7 @@ crate::raise::user_exception_with_code(code, exc_name)
                 return 0;
             };
             let code = crate::code(&active.error);
-            if code == 1403 {
-                100
-            } else {
-                -(code as i64)
-            }
+            if code == 1403 { 100 } else { -(code as i64) }
         }
 
         fn current_sqlerrm(&self) -> String {
@@ -6526,10 +6590,10 @@ crate::raise::user_exception_with_code(code, exc_name)
                     Ok(Value::Int64(0))
                 }
                 "DBMS_METADATA.GET_DDL" if (2..=3).contains(&args.len()) => {
-                    let obj_type = value_to_plain_string(&self.eval_expr(&args[0])?)
-                        .unwrap_or_default();
-                    let obj_name = value_to_plain_string(&self.eval_expr(&args[1])?)
-                        .unwrap_or_default();
+                    let obj_type =
+                        value_to_plain_string(&self.eval_expr(&args[0])?).unwrap_or_default();
+                    let obj_name =
+                        value_to_plain_string(&self.eval_expr(&args[1])?).unwrap_or_default();
                     let schema = if let Some(s_expr) = args.get(2) {
                         value_to_plain_string(&self.eval_expr(s_expr)?)
                     } else {
@@ -6727,10 +6791,11 @@ crate::raise::user_exception_with_code(code, exc_name)
                                 };
                                 match rec.get(&col_key) {
                                     Ok(v) => {
-                                        let range = offset(idents[0].span.start).and_then(|start| {
-                                            let field = offset(idents[1].span.start)?;
-                                            Some((start, written_name_end(&pre, field)?))
-                                        });
+                                        let range =
+                                            offset(idents[0].span.start).and_then(|start| {
+                                                let field = offset(idents[1].span.start)?;
+                                                Some((start, written_name_end(&pre, field)?))
+                                            });
                                         Some((v.clone(), range))
                                     }
                                     Err(e) => {
@@ -6823,7 +6888,10 @@ crate::raise::user_exception_with_code(code, exc_name)
             }
         }
 
-        fn prepare_sql_token_fallback(&self, sql: &str) -> Result<(String, Vec<Value>), ExecSignal> {
+        fn prepare_sql_token_fallback(
+            &self,
+            sql: &str,
+        ) -> Result<(String, Vec<Value>), ExecSignal> {
             let tokens = s_lex(sql).map_err(ExecSignal::CompileErr)?;
             let mut out = String::new();
             let mut sql_binds = Vec::new();
@@ -6860,8 +6928,7 @@ crate::raise::user_exception_with_code(code, exc_name)
                                 continue;
                             }
                         }
-                        let preceded_by_dot =
-                            i > 0 && matches!(tokens[i - 1].kind, STokKind::Dot);
+                        let preceded_by_dot = i > 0 && matches!(tokens[i - 1].kind, STokKind::Dot);
                         let followed_by_paren_or_dot = i + 1 < tokens.len()
                             && matches!(tokens[i + 1].kind, STokKind::LParen | STokKind::Dot);
                         if !preceded_by_dot
@@ -7103,7 +7170,9 @@ crate::raise::user_exception_with_code(code, exc_name)
         match code {
             0 => "ORA-0000: normal, successful completion".to_string(),
             100 | -1403 => "ORA-01403: no data found".to_string(),
-            -1422 => "ORA-01422: exact fetch returns more than requested number of rows".to_string(),
+            -1422 => {
+                "ORA-01422: exact fetch returns more than requested number of rows".to_string()
+            }
             -1 => "ORA-00001: unique constraint violated".to_string(),
             -1476 => "ORA-01476: divisor is equal to zero".to_string(),
             -6502 => "ORA-06502: PL/SQL: numeric or value error".to_string(),
@@ -7134,7 +7203,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                     Ok(PlsqlNum::Dec(d))
                 } else {
                     Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::raise::plsql_value_error(format!(": character to number conversion error (`{s}`)")),
+                        error: crate::raise::plsql_value_error(format!(
+                            ": character to number conversion error (`{s}`)"
+                        )),
                         user_exc_id: None,
                     }))
                 }
@@ -7149,12 +7220,18 @@ crate::raise::user_exception_with_code(code, exc_name)
     fn value_to_plsql_i64(v: &Value) -> Result<i64, ExecSignal> {
         match to_plsql_num(v)? {
             PlsqlNum::Int(i) => Ok(i),
-            PlsqlNum::Dec(d) => d.to_i64().or_else(|| d.round_dp_with_strategy(0, trixdb_core::RoundingStrategy::MidpointAwayFromZero).to_i64()).ok_or_else(|| {
-                ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::raise::plsql_value_error(": integer overflow"),
-                    user_exc_id: None,
+            PlsqlNum::Dec(d) => d
+                .to_i64()
+                .or_else(|| {
+                    d.round_dp_with_strategy(0, trixdb_core::RoundingStrategy::MidpointAwayFromZero)
+                        .to_i64()
                 })
-            }),
+                .ok_or_else(|| {
+                    ExecSignal::RuntimeErr(ActiveException {
+                        error: crate::raise::plsql_value_error(": integer overflow"),
+                        user_exc_id: None,
+                    })
+                }),
             PlsqlNum::Float(f) if f.is_finite() => Ok(f.round() as i64),
             PlsqlNum::Float(_) => Err(ExecSignal::RuntimeErr(ActiveException {
                 error: crate::raise::plsql_value_error(""),
@@ -7188,17 +7265,29 @@ crate::raise::user_exception_with_code(code, exc_name)
                 BinOp::Add => Ok(x
                     .checked_add(y)
                     .map(Value::Int64)
-                    .or_else(|| Decimal::from(x).checked_add(Decimal::from(y)).map(Value::Decimal))
+                    .or_else(|| {
+                        Decimal::from(x)
+                            .checked_add(Decimal::from(y))
+                            .map(Value::Decimal)
+                    })
                     .ok_or_else(numeric_overflow)?),
                 BinOp::Sub => Ok(x
                     .checked_sub(y)
                     .map(Value::Int64)
-                    .or_else(|| Decimal::from(x).checked_sub(Decimal::from(y)).map(Value::Decimal))
+                    .or_else(|| {
+                        Decimal::from(x)
+                            .checked_sub(Decimal::from(y))
+                            .map(Value::Decimal)
+                    })
                     .ok_or_else(numeric_overflow)?),
                 BinOp::Mul => Ok(x
                     .checked_mul(y)
                     .map(Value::Int64)
-                    .or_else(|| Decimal::from(x).checked_mul(Decimal::from(y)).map(Value::Decimal))
+                    .or_else(|| {
+                        Decimal::from(x)
+                            .checked_mul(Decimal::from(y))
+                            .map(Value::Decimal)
+                    })
                     .ok_or_else(numeric_overflow)?),
                 BinOp::Div => {
                     if y == 0 {
@@ -7274,20 +7363,33 @@ crate::raise::user_exception_with_code(code, exc_name)
                     PlsqlNum::Float(_) => unreachable!(),
                 };
                 match op {
-                    BinOp::Add => da.checked_add(db).map(Value::Decimal).ok_or_else(numeric_overflow),
-                    BinOp::Sub => da.checked_sub(db).map(Value::Decimal).ok_or_else(numeric_overflow),
-                    BinOp::Mul => da.checked_mul(db).map(Value::Decimal).ok_or_else(numeric_overflow),
+                    BinOp::Add => da
+                        .checked_add(db)
+                        .map(Value::Decimal)
+                        .ok_or_else(numeric_overflow),
+                    BinOp::Sub => da
+                        .checked_sub(db)
+                        .map(Value::Decimal)
+                        .ok_or_else(numeric_overflow),
+                    BinOp::Mul => da
+                        .checked_mul(db)
+                        .map(Value::Decimal)
+                        .ok_or_else(numeric_overflow),
                     BinOp::Div => {
                         if db.is_zero() {
                             return Err(zero_divide());
                         }
-                        da.checked_div(db).map(Value::Decimal).ok_or_else(numeric_overflow)
+                        da.checked_div(db)
+                            .map(Value::Decimal)
+                            .ok_or_else(numeric_overflow)
                     }
                     BinOp::Mod => {
                         if db.is_zero() {
                             return Ok(Value::Decimal(da));
                         }
-                        da.checked_rem(db).map(Value::Decimal).ok_or_else(numeric_overflow)
+                        da.checked_rem(db)
+                            .map(Value::Decimal)
+                            .ok_or_else(numeric_overflow)
                     }
                     BinOp::Pow => Ok(Value::Float64(da.to_f64().powf(db.to_f64()))),
                     _ => unreachable!(),
@@ -7305,7 +7407,9 @@ crate::raise::user_exception_with_code(code, exc_name)
 
     fn numeric_overflow() -> ExecSignal {
         ExecSignal::RuntimeErr(ActiveException {
-            error: DbError::NumericOverflow { operation: "PL/SQL arithmetic".into() },
+            error: DbError::NumericOverflow {
+                operation: "PL/SQL arithmetic".into(),
+            },
             user_exc_id: None,
         })
     }
@@ -7482,7 +7586,10 @@ crate::raise::user_exception_with_code(code, exc_name)
                         vec![Row::new(vec![Value::Int64(self.people.len() as i64)])],
                     ));
                 }
-                if up.contains("FROM PEOPLE") && up.contains("SELECT *") && up.contains("WHERE ID =") {
+                if up.contains("FROM PEOPLE")
+                    && up.contains("SELECT *")
+                    && up.contains("WHERE ID =")
+                {
                     let target_id = binds.first().and_then(|v| v.as_i64_lossless()).unwrap_or(1);
                     let rows = self
                         .people
@@ -7505,12 +7612,19 @@ crate::raise::user_exception_with_code(code, exc_name)
                         .map(|p| Row::new(vec![Value::Varchar(p.1.clone())]))
                         .collect();
                     return Ok((
-                        vec![ColumnMeta::new("NAME", DataType::Varchar { max_len: None }, true)],
+                        vec![ColumnMeta::new(
+                            "NAME",
+                            DataType::Varchar { max_len: None },
+                            true,
+                        )],
                         rows,
                     ));
                 }
                 if up.contains("FROM PEOPLE") && up.contains("SELECT ID") {
-                    let max_id = binds.first().and_then(|v| v.as_i64_lossless()).unwrap_or(99);
+                    let max_id = binds
+                        .first()
+                        .and_then(|v| v.as_i64_lossless())
+                        .unwrap_or(99);
                     let rows = self
                         .people
                         .iter()
@@ -7538,8 +7652,14 @@ crate::raise::user_exception_with_code(code, exc_name)
                     ])];
                     return Ok((cols, rows));
                 }
-                if up.contains("FROM PLQ_WCO") && up.contains("\"_ROWID\"") && up.contains("WHERE 1 = 0") {
-                    return Ok((vec![ColumnMeta::new("_ROWID", DataType::Int64, false)], vec![]));
+                if up.contains("FROM PLQ_WCO")
+                    && up.contains("\"_ROWID\"")
+                    && up.contains("WHERE 1 = 0")
+                {
+                    return Ok((
+                        vec![ColumnMeta::new("_ROWID", DataType::Int64, false)],
+                        vec![],
+                    ));
                 }
                 if up.contains("FROM PLQ_WCO") {
                     let schema = vec![
@@ -7558,7 +7678,10 @@ crate::raise::user_exception_with_code(code, exc_name)
                 if up.contains("FROM MULTI_TBL") {
                     return Ok((
                         vec![ColumnMeta::new("V", DataType::Int64, true)],
-                        vec![Row::new(vec![Value::Int64(1)]), Row::new(vec![Value::Int64(2)])],
+                        vec![
+                            Row::new(vec![Value::Int64(1)]),
+                            Row::new(vec![Value::Int64(2)]),
+                        ],
                     ));
                 }
                 Ok((vec![], vec![]))
@@ -7605,7 +7728,8 @@ crate::raise::user_exception_with_code(code, exc_name)
                     :1 := v;
                     :2 := s;
                 END;";
-            let out = execute_block_with_host(&mut host, block, &[Value::Null, Value::Null]).unwrap();
+            let out =
+                execute_block_with_host(&mut host, block, &[Value::Null, Value::Null]).unwrap();
             assert_eq!(out.len(), 2);
             assert!(matches!(out[0].value, VarValue::Scalar(Value::Int64(7))));
             assert!(matches!(&out[1].value, VarValue::Scalar(Value::Varchar(s)) if s == "seven"));
@@ -7639,12 +7763,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                     :2 := sum_while;
                     :3 := sum_loop;
                 END;";
-            let out = execute_block_with_host(
-                &mut host,
-                block,
-                &[Value::Null, Value::Null, Value::Null],
-            )
-            .unwrap();
+            let out =
+                execute_block_with_host(&mut host, block, &[Value::Null, Value::Null, Value::Null])
+                    .unwrap();
             // 4 + 3 + 1 = 8
             assert!(matches!(out[0].value, VarValue::Scalar(Value::Int64(8))));
             assert!(matches!(out[1].value, VarValue::Scalar(Value::Int64(6))));
@@ -7668,7 +7789,9 @@ crate::raise::user_exception_with_code(code, exc_name)
             assert!(matches!(&out[0].value, VarValue::Scalar(Value::Varchar(s)) if s == "two"));
 
             let err_block = "DECLARE n INT := 9; BEGIN CASE n WHEN 1 THEN NULL; END CASE; END;";
-            let err = execute_block_with_host(&mut host, err_block, &[]).err().unwrap();
+            let err = execute_block_with_host(&mut host, err_block, &[])
+                .err()
+                .unwrap();
             assert_eq!(crate::code(&err), 6592);
         }
 
@@ -7690,7 +7813,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                 END;";
             let out = execute_block_with_host(&mut host, ndf, &[Value::Null, Value::Null]).unwrap();
             assert!(matches!(out[0].value, VarValue::Scalar(Value::Int64(100))));
-            assert!(matches!(&out[1].value, VarValue::Scalar(Value::Varchar(m)) if m.contains("01403")));
+            assert!(
+                matches!(&out[1].value, VarValue::Scalar(Value::Varchar(m)) if m.contains("01403"))
+            );
 
             let tmr = "
                 DECLARE x INT;
@@ -7700,7 +7825,10 @@ crate::raise::user_exception_with_code(code, exc_name)
                     WHEN TOO_MANY_ROWS THEN :1 := SQLCODE;
                 END;";
             let out = execute_block_with_host(&mut host, tmr, &[Value::Null]).unwrap();
-            assert!(matches!(out[0].value, VarValue::Scalar(Value::Int64(-1422))));
+            assert!(matches!(
+                out[0].value,
+                VarValue::Scalar(Value::Int64(-1422))
+            ));
         }
 
         #[test]
@@ -7722,12 +7850,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                     :2 := nm;
                     :3 := cnt;
                 END;";
-            let out = execute_block_with_host(
-                &mut host,
-                block,
-                &[Value::Null, Value::Null, Value::Null],
-            )
-            .unwrap();
+            let out =
+                execute_block_with_host(&mut host, block, &[Value::Null, Value::Null, Value::Null])
+                    .unwrap();
             assert!(matches!(&out[0].value, VarValue::Scalar(Value::Varchar(s)) if s == "Ada"));
             assert!(matches!(&out[1].value, VarValue::Scalar(Value::Varchar(s)) if s == "Ada"));
             assert!(matches!(out[2].value, VarValue::Scalar(Value::Int64(1))));
@@ -7753,9 +7878,13 @@ crate::raise::user_exception_with_code(code, exc_name)
                             :2 := SQLCODE;
                     END;
                 END;";
-            let out = execute_block_with_host(&mut host, block, &[Value::Null, Value::Null]).unwrap();
+            let out =
+                execute_block_with_host(&mut host, block, &[Value::Null, Value::Null]).unwrap();
             assert!(matches!(out[0].value, VarValue::Scalar(Value::Int64(11))));
-            assert!(matches!(out[1].value, VarValue::Scalar(Value::Int64(-20055))));
+            assert!(matches!(
+                out[1].value,
+                VarValue::Scalar(Value::Int64(-20055))
+            ));
         }
 
         #[test]
@@ -7769,7 +7898,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                         :1 := 'caught_dup';
                 END;";
             let out = execute_block_with_host(&mut host, block, &[Value::Null]).unwrap();
-            assert!(matches!(&out[0].value, VarValue::Scalar(Value::Varchar(s)) if s == "caught_dup"));
+            assert!(
+                matches!(&out[0].value, VarValue::Scalar(Value::Varchar(s)) if s == "caught_dup")
+            );
 
             let div0 = "
                 DECLARE a NUMBER := 10; b NUMBER := 0; c NUMBER;
@@ -7783,7 +7914,9 @@ crate::raise::user_exception_with_code(code, exc_name)
                     WHEN ZERO_DIVIDE THEN :1 := 'outer_div0';
                 END;";
             let out2 = execute_block_with_host(&mut host, div0, &[Value::Null]).unwrap();
-            assert!(matches!(&out2[0].value, VarValue::Scalar(Value::Varchar(s)) if s == "outer_div0"));
+            assert!(
+                matches!(&out2[0].value, VarValue::Scalar(Value::Varchar(s)) if s == "outer_div0")
+            );
         }
 
         #[test]
@@ -7817,12 +7950,21 @@ crate::raise::user_exception_with_code(code, exc_name)
             let out = execute_block_with_host(
                 &mut host,
                 block,
-                &[Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null],
+                &[
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
             )
             .unwrap();
             assert!(matches!(&out[0].value, VarValue::Scalar(Value::Varchar(s)) if s == "hello"));
             assert!(matches!(out[1].value, VarValue::Scalar(Value::Int64(0))));
-            assert!(matches!(&out[2].value, VarValue::Scalar(Value::Varchar(s)) if s.contains("\"CORPUS\".\"DDL_PROBE\"")));
+            assert!(
+                matches!(&out[2].value, VarValue::Scalar(Value::Varchar(s)) if s.contains("\"CORPUS\".\"DDL_PROBE\""))
+            );
             assert!(matches!(out[3].value, VarValue::Scalar(Value::Int64(11))));
             assert!(matches!(&out[4].value, VarValue::Scalar(Value::Varchar(s)) if s == "bcd"));
             assert!(matches!(out[5].value, VarValue::Scalar(Value::Int64(8))));

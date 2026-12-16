@@ -2,7 +2,6 @@
 //! enforced WHERE conjuncts drop out of the post-join filter, but every
 //! conjunct the scan does not exactly enforce must still filter.
 
-
 use trixdb_core::Value;
 use trixdb_engine::{Engine, SessionConfig};
 
@@ -31,14 +30,26 @@ fn fixture() -> trixdb_engine::Session {
         .prepare("INSERT INTO enf_accounts VALUES(?, ?, ?)")
         .unwrap();
     let rows: Vec<Vec<Value>> = (1..=100i64)
-        .map(|i| vec![Value::Int64(i), Value::Int64((i - 1) % 10 + 1), Value::Int64(i * 3)])
+        .map(|i| {
+            vec![
+                Value::Int64(i),
+                Value::Int64((i - 1) % 10 + 1),
+                Value::Int64(i * 3),
+            ]
+        })
         .collect();
     session.execute_many(&insert, &rows).unwrap();
     let insert = session
         .prepare("INSERT INTO enf_audit VALUES(?, ?, ?)")
         .unwrap();
     let rows: Vec<Vec<Value>> = (1..=40i64)
-        .map(|i| vec![Value::Int64(i), Value::Int64((i - 1) % 100 + 1), Value::Int64(i)])
+        .map(|i| {
+            vec![
+                Value::Int64(i),
+                Value::Int64((i - 1) % 100 + 1),
+                Value::Int64(i),
+            ]
+        })
         .collect();
     session.execute_many(&insert, &rows).unwrap();
     session.execute("COMMIT", &[]).unwrap();
@@ -117,7 +128,12 @@ fn eliminated_filter_still_correct_under_projection() {
     let trixdb_engine::Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    let ids: Vec<Value> = rows.into_rows().unwrap().iter().map(|row| row.values[0].clone()).collect();
+    let ids: Vec<Value> = rows
+        .into_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row.values[0].clone())
+        .collect();
     assert_eq!(
         ids,
         vec![

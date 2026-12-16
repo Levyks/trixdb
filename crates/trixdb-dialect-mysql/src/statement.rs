@@ -61,9 +61,7 @@ pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
             .parse_statements()
             .map(|statements| (statements, scanned.layout))
             // Positions name the text the client sent, not the rewritten one.
-            .map_err(|error| {
-                DbError::Syntax(relocate_message(error.to_string(), text, sql))
-            })
+            .map_err(|error| DbError::Syntax(relocate_message(error.to_string(), text, sql)))
     })?;
     if statements.len() != 1 {
         return Err(DbError::Syntax(format!(

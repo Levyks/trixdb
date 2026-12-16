@@ -7,8 +7,8 @@
 //! constraint declared by one language, violated by a client of the other.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, ObjectKind, Phase, RangeDomain,
-    Retry, StaleReason, TemporalFault, Vendor,
+    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, ObjectKind, Phase,
+    RangeDomain, Retry, StaleReason, TemporalFault, Vendor,
 };
 use trixdb_engine::dialect::{mysql, oracle};
 use trixdb_engine::{Engine, Session, SessionConfig, prepared::Outcome};
@@ -201,10 +201,7 @@ const CASES: &[Case] = &[
     },
     Case {
         family: "invalid bucket count",
-        setup: &[
-            "CREATE TABLE b (id NUMBER)",
-            "INSERT INTO b VALUES (1)",
-        ],
+        setup: &["CREATE TABLE b (id NUMBER)", "INSERT INTO b VALUES (1)"],
         sql: "SELECT NTILE(0) OVER (ORDER BY id) FROM b",
         oracle_code: 30483,
         mysql_code: 1105,
@@ -223,7 +220,10 @@ fn every_family_renders_independently_for_both_dialects() {
         let from_oracle = provoke(&mut both.oracle, case.sql);
         let from_mysql = provoke(&mut both.mysql, case.sql);
         let context = FaultContext::in_phase(Phase::Execute);
-        for (who, error) in [("oracle session", &from_oracle), ("mysql session", &from_mysql)] {
+        for (who, error) in [
+            ("oracle session", &from_oracle),
+            ("mysql session", &from_mysql),
+        ] {
             let family = case.family;
             let mut check = |ok: bool, what: String| {
                 if !ok {
@@ -237,20 +237,41 @@ fn every_family_renders_independently_for_both_dialects() {
             );
             let ora = oracle_diag(error, &context);
             check(ora.vendor == Vendor::Oracle, "oracle vendor".into());
-            check(ora.code == case.oracle_code, format!("oracle code {} for {error:?}", ora.code));
+            check(
+                ora.code == case.oracle_code,
+                format!("oracle code {} for {error:?}", ora.code),
+            );
             check(ora.state.is_none(), "Oracle carries no SQLSTATE".into());
-            check(ora.text.contains(case.oracle_text), format!("oracle text {:?}", ora.text));
+            check(
+                ora.text.contains(case.oracle_text),
+                format!("oracle text {:?}", ora.text),
+            );
 
             let my = mysql_diag(error, &context);
             check(my.vendor == Vendor::Mysql, "mysql vendor".into());
-            check(my.code == case.mysql_code, format!("mysql code {} for {error:?}", my.code));
-            check(my.state == Some(case.mysql_state), format!("mysql state {:?}", my.state));
-            check(my.text.contains(case.mysql_text), format!("mysql text {:?}", my.text));
+            check(
+                my.code == case.mysql_code,
+                format!("mysql code {} for {error:?}", my.code),
+            );
+            check(
+                my.state == Some(case.mysql_state),
+                format!("mysql state {:?}", my.state),
+            );
+            check(
+                my.text.contains(case.mysql_text),
+                format!("mysql text {:?}", my.text),
+            );
             check(
                 !my.text.contains("ORA-"),
-                format!("MySQL client text must not carry Oracle wording: {:?}", my.text),
+                format!(
+                    "MySQL client text must not carry Oracle wording: {:?}",
+                    my.text
+                ),
             );
-            check(error.retry() == case.retry, format!("retry {:?}", error.retry()));
+            check(
+                error.retry() == case.retry,
+                format!("retry {:?}", error.retry()),
+            );
             check(!error.outcome_unknown(), "outcome unknown".into());
         }
     }
@@ -269,13 +290,20 @@ fn mysql_declared_narrow_integer_rejects_through_the_oracle_dialect() {
         assert!(
             matches!(
                 error,
-                DbError::OutOfRange { domain: RangeDomain::DeclaredType { .. }, column: Some(_) }
+                DbError::OutOfRange {
+                    domain: RangeDomain::DeclaredType { .. },
+                    column: Some(_)
+                }
             ),
             "{error:?}"
         );
         let my = mysql_diag(error, &FaultContext::default());
         assert_eq!((my.code, my.state), (1264, Some("22003")));
-        assert!(my.text.contains("Out of range value for column"), "{}", my.text);
+        assert!(
+            my.text.contains("Out of range value for column"),
+            "{}",
+            my.text
+        );
         // No Oracle type backs a tinyint; the NUMBER precision error is the
         // nearest vendor condition (needs reference evidence).
         assert_eq!(oracle_diag(error, &FaultContext::default()).code, 1438);
@@ -286,10 +314,19 @@ fn mysql_declared_narrow_integer_rejects_through_the_oracle_dialect() {
 fn aggregate_output_overflow_is_not_a_column_length_error() {
     let mut both = pair(&["CREATE TABLE g (c VARCHAR2(40))"]);
     for i in 0..200 {
-        run(&mut both.oracle, &format!("INSERT INTO g VALUES ('{:030}')", i));
+        run(
+            &mut both.oracle,
+            &format!("INSERT INTO g VALUES ('{:030}')", i),
+        );
     }
-    let error = provoke(&mut both.oracle, "SELECT LISTAGG(c, ',') WITHIN GROUP (ORDER BY c) FROM g");
-    assert!(matches!(error, DbError::AggregateOutputTooLong { .. }), "{error:?}");
+    let error = provoke(
+        &mut both.oracle,
+        "SELECT LISTAGG(c, ',') WITHIN GROUP (ORDER BY c) FROM g",
+    );
+    assert!(
+        matches!(error, DbError::AggregateOutputTooLong { .. }),
+        "{error:?}"
+    );
     let ora = oracle_diag(&error, &FaultContext::default());
     assert_eq!(ora.code, 1489);
     assert!(!matches!(error, DbError::ValueTooLong { .. }));
@@ -309,14 +346,19 @@ fn stale_and_foreign_handles_are_semantic_conditions() {
         let mut elsewhere = other.session(config);
         let suffix = if mysql_session { "my" } else { "ora" };
         run(&mut session, &format!("CREATE TABLE s1{suffix} (id int)"));
-        let stmt = session.prepare(&format!("SELECT id FROM s1{suffix}")).unwrap();
+        let stmt = session
+            .prepare(&format!("SELECT id FROM s1{suffix}"))
+            .unwrap();
         let foreign = elsewhere.execute_prepared(&stmt, &[]).unwrap_err();
         assert!(matches!(foreign, DbError::WrongEngine(_)), "{foreign:?}");
         assert!(foreign.to_string().contains("different engine"));
         run(&mut ddl, &format!("CREATE TABLE s2{suffix} (id int)"));
         let stale = session.execute_prepared(&stmt, &[]).unwrap_err();
         assert!(
-            matches!(stale, DbError::StaleStatement(StaleReason::CatalogChanged { .. })),
+            matches!(
+                stale,
+                DbError::StaleStatement(StaleReason::CatalogChanged { .. })
+            ),
             "{stale:?}"
         );
         assert_eq!(stale.retry(), Retry::Reprepare);
@@ -330,7 +372,9 @@ fn stale_and_foreign_handles_are_semantic_conditions() {
         let wrong = mysql_diag(&foreign, &FaultContext::default());
         assert_eq!(wrong.code, 1105);
         // Re-preparing recovers.
-        let again = session.prepare(&format!("SELECT id FROM s1{suffix}")).unwrap();
+        let again = session
+            .prepare(&format!("SELECT id FROM s1{suffix}"))
+            .unwrap();
         session.execute_prepared(&again, &[]).unwrap();
     }
 }
@@ -368,14 +412,24 @@ fn batch_row_offsets_are_zero_based_internally_and_converted_at_rendering() {
         );
         let rendered_for_oracle = oracle::render(&fault, &Default::default());
         assert_eq!(rendered_for_oracle.code, 12899);
-        assert!(!rendered_for_oracle.text.contains("row"), "{}", rendered_for_oracle.text);
+        assert!(
+            !rendered_for_oracle.text.contains("row"),
+            "{}",
+            rendered_for_oracle.text
+        );
     }
 }
 
 #[test]
 fn raw_frontend_errors_never_cross_by_number() {
-    let oracle_only = DbError::Oracle { code: 20001, message: "application error".into() };
-    let mysql_only = DbError::Mysql { code: 1193, message: "Unknown system variable 'x'".into() };
+    let oracle_only = DbError::Oracle {
+        code: 20001,
+        message: "application error".into(),
+    };
+    let mysql_only = DbError::Mysql {
+        code: 1193,
+        message: "Unknown system variable 'x'".into(),
+    };
     let ctx = FaultContext::default();
     // Same-dialect clients see the number the language raised.
     assert_eq!(oracle_diag(&oracle_only, &ctx).code, 20001);
@@ -383,14 +437,29 @@ fn raw_frontend_errors_never_cross_by_number() {
     // The other dialect gets a defined generic error with the cause text.
     let crossing = mysql_diag(&oracle_only, &ctx);
     assert_eq!((crossing.code, crossing.state), (1105, Some("HY000")));
-    assert!(crossing.text.contains("ORA-20001: application error"), "{}", crossing.text);
+    assert!(
+        crossing.text.contains("ORA-20001: application error"),
+        "{}",
+        crossing.text
+    );
     let crossing = oracle_diag(&mysql_only, &ctx);
     assert_eq!(crossing.code, 600);
-    assert!(crossing.text.contains("Unknown system variable 'x'"), "{}", crossing.text);
+    assert!(
+        crossing.text.contains("Unknown system variable 'x'"),
+        "{}",
+        crossing.text
+    );
     // A raw Oracle code that used to be reverse-mapped is no longer.
     for code in [2291, 2292, 12899, 1438, 1476, 1722, 2290, 1858] {
-        let raw = DbError::Oracle { code, message: "raw".into() };
-        assert_eq!(mysql_diag(&raw, &ctx).code, 1105, "ORA-{code} must not be translated");
+        let raw = DbError::Oracle {
+            code,
+            message: "raw".into(),
+        };
+        assert_eq!(
+            mysql_diag(&raw, &ctx).code,
+            1105,
+            "ORA-{code} must not be translated"
+        );
     }
 }
 
@@ -408,21 +477,43 @@ fn distinct_conditions_stay_distinct() {
     });
     let all = [
         DbError::TableNotFound("T".into()),
-        DbError::DropTargetMissing { kind: ObjectKind::Table, name: "T".into() },
+        DbError::DropTargetMissing {
+            kind: ObjectKind::Table,
+            name: "T".into(),
+        },
         DbError::ForeignKeyParentMissing(fk.clone()),
         DbError::ForeignKeyChildExists(fk),
         DbError::InvalidBucketCount { requested: 0 },
-        DbError::ValueTooLong { column: None, actual: 4, limit: 3, unit: LengthUnit::Characters },
+        DbError::ValueTooLong {
+            column: None,
+            actual: 4,
+            limit: 3,
+            unit: LengthUnit::Characters,
+        },
         DbError::InvalidNumber { text: "x".into() },
-        DbError::InvalidTemporal { fault: TemporalFault::NonNumeric, text: "x".into() },
-        DbError::OutOfRange { domain: RangeDomain::Unsigned, column: None },
-        DbError::NumericOverflow { operation: "add".into() },
-        DbError::AggregateOutputTooLong { function: "LISTAGG".into(), limit: 4000 },
+        DbError::InvalidTemporal {
+            fault: TemporalFault::NonNumeric,
+            text: "x".into(),
+        },
+        DbError::OutOfRange {
+            domain: RangeDomain::Unsigned,
+            column: None,
+        },
+        DbError::NumericOverflow {
+            operation: "add".into(),
+        },
+        DbError::AggregateOutputTooLong {
+            function: "LISTAGG".into(),
+            limit: 4000,
+        },
         DbError::DivisionByZero,
     ];
     // Oracle: DROP of a missing table keeps ORA-00942 (as the engine does
     // today); MySQL tells SELECT (1146) from DROP (1051).
-    assert_eq!(oracle_diag(&all[0], &ctx).code, oracle_diag(&all[1], &ctx).code);
+    assert_eq!(
+        oracle_diag(&all[0], &ctx).code,
+        oracle_diag(&all[1], &ctx).code
+    );
     assert_eq!(mysql_diag(&all[0], &ctx).code, 1146);
     assert_eq!(mysql_diag(&all[1], &ctx).code, 1051);
     // Every other pair differs in at least one vendor's number.
@@ -442,7 +533,10 @@ fn distinct_conditions_stay_distinct() {
 
 #[test]
 fn outcome_unknown_and_retry_are_semantic_for_ambiguous_commits() {
-    let unknown = DbError::CommitOutcomeUnknown { batch_id: Some(3), detail: "x".into() };
+    let unknown = DbError::CommitOutcomeUnknown {
+        batch_id: Some(3),
+        detail: "x".into(),
+    };
     assert!(unknown.outcome_unknown());
     assert_eq!(unknown.retry(), Retry::OutcomeUnknown);
     assert_eq!(DbError::SerializationConflict.retry(), Retry::Transaction);
@@ -475,18 +569,36 @@ fn ddl_and_binding_conditions_are_structured_for_both_renderers() {
         (&[T], "DROP VIEW nope", 942, 1051),
         (&[T], "DROP SEQUENCE nope", 2289, 1105),
         (&[T], "DROP INDEX nope", 1418, 1091),
-        (&[T], "ALTER TABLE t ADD CONSTRAINT pk2 PRIMARY KEY (c)", 2260, 1068),
+        (
+            &[T],
+            "ALTER TABLE t ADD CONSTRAINT pk2 PRIMARY KEY (c)",
+            2260,
+            1068,
+        ),
         (&[T], "ALTER TABLE t ADD (id NUMBER)", 957, 1060),
         (&[T], "ALTER TABLE t DROP (id, c)", 12983, 1090),
-        (&[T, "CREATE INDEX ix ON t (c)"], "CREATE INDEX ix ON t (c)", 955, 1061),
+        (
+            &[T, "CREATE INDEX ix ON t (c)"],
+            "CREATE INDEX ix ON t (c)",
+            955,
+            1061,
+        ),
         (&[T], "CREATE SEQUENCE s INCREMENT BY 0", 4002, 1105),
         (
-            &[T, "CREATE TABLE ch (id NUMBER, pid NUMBER REFERENCES t (id))"],
+            &[
+                T,
+                "CREATE TABLE ch (id NUMBER, pid NUMBER REFERENCES t (id))",
+            ],
             "DROP TABLE t",
             2449,
             3730,
         ),
-        (&["CREATE TABLE np (a NUMBER)"], "ALTER TABLE np DROP PRIMARY KEY", 2441, 1091),
+        (
+            &["CREATE TABLE np (a NUMBER)"],
+            "ALTER TABLE np DROP PRIMARY KEY",
+            2441,
+            1091,
+        ),
         (
             &["CREATE TABLE a1 (id NUMBER)", "CREATE TABLE b1 (id NUMBER)"],
             "SELECT id FROM a1, b1",
@@ -500,15 +612,23 @@ fn ddl_and_binding_conditions_are_structured_for_both_renderers() {
         let error = provoke(&mut both.oracle, sql);
         let ctx = FaultContext::default();
         if matches!(error, DbError::Oracle { .. } | DbError::Mysql { .. }) {
-            failures.push(format!("`{sql}` raised a raw or catch-all error: {error:?}"));
+            failures.push(format!(
+                "`{sql}` raised a raw or catch-all error: {error:?}"
+            ));
             continue;
         }
         let (o, m) = (oracle_diag(&error, &ctx), mysql_diag(&error, &ctx));
         if o.code != *ora_code || m.code != *my_code {
-            failures.push(format!("`{sql}`: oracle {} mysql {} for {error:?}", o.code, m.code));
+            failures.push(format!(
+                "`{sql}`: oracle {} mysql {} for {error:?}",
+                o.code, m.code
+            ));
         }
         if m.text.contains("ORA-") {
-            failures.push(format!("`{sql}`: MySQL text carries Oracle wording: {}", m.text));
+            failures.push(format!(
+                "`{sql}`: MySQL text carries Oracle wording: {}",
+                m.text
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -550,9 +670,15 @@ fn private_detail_never_reaches_client_text() {
     let secrets = [
         DbError::Storage("/secret/db/file".into()),
         DbError::Internal("secret internal state".into()),
-        DbError::CommitOutcomeUnknown { batch_id: Some(7), detail: "secret wal frame".into() },
+        DbError::CommitOutcomeUnknown {
+            batch_id: Some(7),
+            detail: "secret wal frame".into(),
+        },
         DbError::RecoveryRequired("secret segment".into()),
-        DbError::SessionInvalidated { batch_id: Some(7), cause: "secret cause".into() },
+        DbError::SessionInvalidated {
+            batch_id: Some(7),
+            cause: "secret cause".into(),
+        },
     ];
     for error in &secrets {
         for text in [oracle_diag(error, &ctx).text, mysql_diag(error, &ctx).text] {
@@ -566,10 +692,19 @@ fn private_detail_never_reaches_client_text() {
 
 #[test]
 fn invalidated_session_is_distinct_from_an_ambiguous_commit() {
-    let ambiguous = DbError::CommitOutcomeUnknown { batch_id: Some(9), detail: "x".into() };
-    let later = DbError::SessionInvalidated { batch_id: Some(9), cause: "x".into() };
+    let ambiguous = DbError::CommitOutcomeUnknown {
+        batch_id: Some(9),
+        detail: "x".into(),
+    };
+    let later = DbError::SessionInvalidated {
+        batch_id: Some(9),
+        cause: "x".into(),
+    };
     assert!(ambiguous.outcome_unknown());
-    assert!(!later.outcome_unknown(), "a statement that never ran has no unknown outcome");
+    assert!(
+        !later.outcome_unknown(),
+        "a statement that never ran has no unknown outcome"
+    );
     assert_eq!(later.retry(), Retry::ReopenSession);
     assert_ne!(later.retry(), Retry::OutcomeUnknown);
     let ctx = FaultContext::default();
@@ -584,9 +719,16 @@ fn multi_row_failures_report_the_failing_row_per_session() {
     let mut second = engine.session(SessionConfig::mysql());
     run(&mut ora, "CREATE TABLE mr (c VARCHAR2(3))");
     run(&mut ora, "COMMIT");
-    let error = provoke(&mut first, "INSERT INTO mr VALUES ('a'), ('b'), ('too long')");
+    let error = provoke(
+        &mut first,
+        "INSERT INTO mr VALUES ('a'), ('b'), ('too long')",
+    );
     let context = first.last_fault_context();
-    assert_eq!(context.row, Some(2), "zero-based row of the failing VALUES tuple");
+    assert_eq!(
+        context.row,
+        Some(2),
+        "zero-based row of the failing VALUES tuple"
+    );
     assert!(mysql_diag(&error, &context).text.ends_with("at row 3"));
     // Another session failing on one row does not touch the first one's.
     provoke(&mut second, "INSERT INTO mr VALUES ('too long')");
@@ -607,7 +749,10 @@ fn multi_row_failures_report_the_failing_row_per_session() {
     assert_eq!(first.last_fault_context().row, None);
     // UPDATE reports the visited row.
     run(&mut first, "INSERT INTO mr VALUES ('a'), ('b')");
-    provoke(&mut first, "UPDATE mr SET c = CASE WHEN c = 'b' THEN 'too long' ELSE c END");
+    provoke(
+        &mut first,
+        "UPDATE mr SET c = CASE WHEN c = 'b' THEN 'too long' ELSE c END",
+    );
     assert_eq!(first.last_fault_context().row, Some(1));
     // A statement that succeeds leaves no row behind.
     run(&mut first, "SELECT 1");
@@ -636,8 +781,19 @@ fn date_arithmetic_and_month_shift_conditions_are_temporal() {
 fn mysql_text_for_range_and_length_without_a_column_carries_no_oracle_wording() {
     let ctx = FaultContext::default();
     for error in [
-        DbError::OutOfRange { domain: RangeDomain::Decimal { precision: 5, scale: None }, column: None },
-        DbError::ValueTooLong { column: None, actual: 9, limit: 3, unit: LengthUnit::Characters },
+        DbError::OutOfRange {
+            domain: RangeDomain::Decimal {
+                precision: 5,
+                scale: None,
+            },
+            column: None,
+        },
+        DbError::ValueTooLong {
+            column: None,
+            actual: 9,
+            limit: 3,
+            unit: LengthUnit::Characters,
+        },
     ] {
         let text = mysql_diag(&error, &ctx).text;
         assert!(!text.contains("NUMBER") && !text.contains("ORA-"), "{text}");
@@ -647,5 +803,11 @@ fn mysql_text_for_range_and_length_without_a_column_carries_no_oracle_wording() 
         row: Some(u64::MAX),
         ..FaultContext::default()
     };
-    let _ = mysql_diag(&DbError::ColumnCountMismatch { found: 1, expected: 2 }, &context);
+    let _ = mysql_diag(
+        &DbError::ColumnCountMismatch {
+            found: 1,
+            expected: 2,
+        },
+        &context,
+    );
 }

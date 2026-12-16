@@ -1,6 +1,6 @@
 //! Memory template fixture example: seed once, fork an isolated database per
 //! test. Run with `cargo run --example memory_template_fixture`.
-use trixdb::{Database, DbError, EngineOptions, Outcome, MemoryTemplate, Value};
+use trixdb::{Database, DbError, EngineOptions, MemoryTemplate, Outcome, Value};
 
 fn seed() -> Result<MemoryTemplate, DbError> {
     let db = Database::in_memory_with_options(EngineOptions {

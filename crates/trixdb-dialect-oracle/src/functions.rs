@@ -2,9 +2,8 @@
 //! reachable here, so a foreign function fails at bind time.
 
 use trixdb_ir::expr::{
-    JsonFunc,
-    Builtin, BuiltinDef, ConcatMode, Determinism, ModZeroMode, OracleFunc, ReplaceMode, ScalarFunc,
-    SqrtNegativeMode, WindowKind, common_builtin,
+    Builtin, BuiltinDef, ConcatMode, Determinism, JsonFunc, ModZeroMode, OracleFunc, ReplaceMode,
+    ScalarFunc, SqrtNegativeMode, WindowKind, common_builtin,
 };
 
 /// Names read without parentheses whose value belongs to the statement or the
@@ -69,8 +68,9 @@ fn oracle_only(name: &str) -> Option<BuiltinDef> {
         // search-equality switching, an Oracle-only idiom with no
         // MySQL analogue.
         "DECODE" => Some(scalar(ScalarFunc::Decode, 3, usize::MAX)),
-        "SYSDATE" | "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" | "CURRENT_DATE"
-        | "LOCALTIMESTAMP" => Some(clock()),
+        "SYSDATE" | "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "LOCALTIMESTAMP" => {
+            Some(clock())
+        }
         "MONTHS_BETWEEN" => Some(scalar(ScalarFunc::Oracle(OracleFunc::MonthsBetween), 2, 2)),
         "NEXT_DAY" => Some(scalar(ScalarFunc::Oracle(OracleFunc::NextDay), 2, 2)),
         "TRANSLATE" => Some(scalar(ScalarFunc::Oracle(OracleFunc::Translate), 3, 3)),

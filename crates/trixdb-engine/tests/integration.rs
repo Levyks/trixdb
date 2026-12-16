@@ -3,10 +3,8 @@
 
 mod support;
 
-#[path = "suites/dialect_types.rs"]
-mod dialect_types;
-#[path = "suites/leading_comments.rs"]
-mod leading_comments;
+#[path = "suites/accounts.rs"]
+mod accounts;
 #[path = "suites/analyze_stats.rs"]
 mod analyze_stats;
 #[path = "suites/audit_correctness.rs"]
@@ -27,8 +25,6 @@ mod catalog_pinning;
 mod comparison_domain;
 #[path = "suites/concurrency.rs"]
 mod concurrency;
-#[path = "suites/plan_rewrites.rs"]
-mod plan_rewrites;
 #[path = "suites/connect_by.rs"]
 mod connect_by;
 #[path = "suites/constraint_provenance.rs"]
@@ -37,14 +33,10 @@ mod constraint_provenance;
 mod core;
 #[path = "suites/correctness_regressions.rs"]
 mod correctness_regressions;
-#[path = "suites/fuzz_qualification.rs"]
-mod fuzz_qualification;
 #[path = "suites/count_sink.rs"]
 mod count_sink;
 #[path = "suites/creation_context.rs"]
 mod creation_context;
-#[path = "suites/definition_language.rs"]
-mod definition_language;
 #[path = "suites/date_keys.rs"]
 mod date_keys;
 #[path = "suites/ddl_cancellation.rs"]
@@ -55,6 +47,8 @@ mod ddl_dml_race;
 mod ddl_exit_matrix;
 #[path = "suites/decode_substr.rs"]
 mod decode_substr;
+#[path = "suites/definition_language.rs"]
+mod definition_language;
 #[path = "suites/delete_covering.rs"]
 mod delete_covering;
 #[path = "suites/derived_tables.rs"]
@@ -65,10 +59,8 @@ mod dialect_dispatch;
 mod dialect_matrix;
 #[path = "suites/dialect_semantics.rs"]
 mod dialect_semantics;
-#[path = "suites/accounts.rs"]
-mod accounts;
-#[path = "suites/exact_types.rs"]
-mod exact_types;
+#[path = "suites/dialect_types.rs"]
+mod dialect_types;
 #[path = "suites/dictionary.rs"]
 mod dictionary;
 #[path = "suites/distinct_order_by.rs"]
@@ -81,36 +73,42 @@ mod e5_resources;
 mod e9b_grouping;
 #[path = "suites/e9d_batch.rs"]
 mod e9d_batch;
+#[path = "suites/exact_types.rs"]
+mod exact_types;
 #[path = "suites/exists_cardinality.rs"]
 mod exists_cardinality;
 #[path = "suites/exists_probe.rs"]
 mod exists_probe;
 #[path = "suites/fake_frontend.rs"]
 mod fake_frontend;
-#[path = "suites/identifier_policy.rs"]
-mod identifier_policy;
-#[path = "suites/independent.rs"]
-mod independent;
-#[path = "suites/input_cells.rs"]
-mod input_cells;
+#[path = "suites/fuzz_qualification.rs"]
+mod fuzz_qualification;
 #[path = "suites/g02_namespace.rs"]
 mod g02_namespace;
 #[path = "suites/g03_admission.rs"]
 mod g03_admission;
 #[path = "suites/g04_auth.rs"]
 mod g04_auth;
-#[path = "suites/g09_vendor_guard.rs"]
-mod g09_vendor_guard;
-#[path = "suites/g09_diagnostics.rs"]
-mod g09_diagnostics;
-#[path = "suites/g14_frontends.rs"]
-mod g14_frontends;
 #[path = "suites/g05_validity.rs"]
 mod g05_validity;
+#[path = "suites/g09_diagnostics.rs"]
+mod g09_diagnostics;
+#[path = "suites/g09_vendor_guard.rs"]
+mod g09_vendor_guard;
 #[path = "suites/g10_g16_access.rs"]
 mod g10_g16_access;
+#[path = "suites/g14_frontends.rs"]
+mod g14_frontends;
 #[path = "suites/g15_g17_integration.rs"]
 mod g15_g17_integration;
+#[path = "suites/identifier_policy.rs"]
+mod identifier_policy;
+#[path = "suites/independent.rs"]
+mod independent;
+#[path = "suites/input_cells.rs"]
+mod input_cells;
+#[path = "suites/leading_comments.rs"]
+mod leading_comments;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]
@@ -145,6 +143,8 @@ mod p3_scan;
 mod p3_typed_agg;
 #[path = "suites/partition_utils.rs"]
 mod partition_utils;
+#[path = "suites/plan_rewrites.rs"]
+mod plan_rewrites;
 #[path = "suites/planner_smoke.rs"]
 mod planner_smoke;
 #[path = "suites/plsql.rs"]
@@ -173,6 +173,8 @@ mod scalar_subquery;
 mod sequence_pseudocolumns;
 #[path = "suites/setops.rs"]
 mod setops;
+#[path = "suites/spill.rs"]
+mod spill;
 #[path = "suites/sql_semantics.rs"]
 mod sql_semantics;
 #[path = "suites/stable_user_ids.rs"]
@@ -183,8 +185,6 @@ mod statement_undo;
 mod subquery_shortcircuit;
 #[path = "suites/sysrel_cross.rs"]
 mod sysrel_cross;
-#[path = "suites/spill.rs"]
-mod spill;
 #[path = "suites/table_id_bounds.rs"]
 mod table_id_bounds;
 #[path = "suites/to_char.rs"]

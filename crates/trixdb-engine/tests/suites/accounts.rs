@@ -106,7 +106,9 @@ fn prepared_and_batched_statements_are_checked_on_every_execution() {
     run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");
     let mut bob = engine.login(config("BOB")).unwrap();
     let select = bob.prepare("SELECT sal FROM scott.emp").unwrap();
-    let insert = bob.prepare("INSERT INTO scott.emp VALUES (:1, :2)").unwrap();
+    let insert = bob
+        .prepare("INSERT INTO scott.emp VALUES (:1, :2)")
+        .unwrap();
     bob.execute_prepared(&select, &[]).unwrap();
     bob.execute_many(&insert, &[vec![Value::Int64(2), Value::Int64(1)]])
         .unwrap();
@@ -357,7 +359,10 @@ fn passwords_are_verified_without_being_stored() {
         let engine = Engine::open(&path).unwrap();
         let mut owner = engine.session(config("SCOTT"));
         run(&mut owner, "CREATE USER bob IDENTIFIED BY Sekrit_Phrase");
-        run(&mut owner, "CREATE USER carol IDENTIFIED BY \"with space!\"");
+        run(
+            &mut owner,
+            "CREATE USER carol IDENTIFIED BY \"with space!\"",
+        );
         run(&mut owner, "CREATE USER nobody");
         run(&mut owner, "CREATE ROLE readers");
     }
@@ -409,7 +414,8 @@ fn missing_create_session_maps_to_ora_01045() {
     let engine = Engine::in_memory().unwrap();
     let mut owner = engine.session(config("SCOTT"));
     run(&mut owner, "CREATE USER locked_user IDENTIFIED BY secret");
-    let Err(err) = support::login_as(&engine, "LOCKED_USER", "secret", config("LOCKED_USER")) else {
+    let Err(err) = support::login_as(&engine, "LOCKED_USER", "secret", config("LOCKED_USER"))
+    else {
         panic!("expected CreateSessionDenied");
     };
     assert!(

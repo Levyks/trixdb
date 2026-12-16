@@ -86,8 +86,7 @@ fn normal_unique_conflicts_still_report_cleanly() {
         .unwrap();
     session.commit().unwrap();
     // A live owner produces the ordinary constraint error.
-    let dup = session
-        .execute("INSERT INTO og2 VALUES (2, 100)", &[]);
+    let dup = session.execute("INSERT INTO og2 VALUES (2, 100)", &[]);
     assert!(dup.is_err(), "live owner must violate");
     assert!(
         dup.unwrap_err().to_string().contains("unique index"),

@@ -5,9 +5,9 @@ use crate::security::CatalogPrivileges as _;
 use trixdb_core::DbError;
 
 use super::*;
-use trixdb_dialect_oracle::account::{AccountStatement, IsolationSetting, SessionSetting};
 use crate::password::{PasswordVerifiers, decode_verifiers, password_key};
 use crate::security::{Access, PrincipalKind, Subject};
+use trixdb_dialect_oracle::account::{AccountStatement, IsolationSetting, SessionSetting};
 
 impl Engine {
     /// The password verifiers of a user made with `CREATE USER ... IDENTIFIED
@@ -153,9 +153,11 @@ impl Engine {
             .get(0, &password_key(lease.id))?
             .map(|record| crate::password::credential_version(&record));
         if current != Some(lease.credential_version) {
-            return Err(DbError::Identity(trixdb_core::IdentityFault::CredentialsChanged {
-                user: lease.name.clone(),
-            }));
+            return Err(DbError::Identity(
+                trixdb_core::IdentityFault::CredentialsChanged {
+                    user: lease.name.clone(),
+                },
+            ));
         }
         if !access.has_system("CREATE SESSION") {
             return Err(DbError::CreateSessionDenied(lease.name.clone()));
@@ -178,9 +180,11 @@ impl Engine {
         let name = crate::dialect::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         let _admission = self.inner.schema_admission.clone().read_owned();
         if self.catalog().pin().grantee_id(&name).is_some() {
-            return Err(DbError::Identity(trixdb_core::IdentityFault::DevelopmentRefused(
-                trixdb_core::DevelopmentRefusal::CatalogPrincipal { user: name },
-            )));
+            return Err(DbError::Identity(
+                trixdb_core::IdentityFault::DevelopmentRefused(
+                    trixdb_core::DevelopmentRefusal::CatalogPrincipal { user: name },
+                ),
+            ));
         }
         config.user = name;
         let mut session = self.session(config);
@@ -342,7 +346,8 @@ impl Session {
                 // schema than the one the statement was authorized on.
                 if !self.definer_frames.is_empty() {
                     return Err(DbError::Unsupported(
-                        "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit".into(),
+                        "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit"
+                            .into(),
                     ));
                 }
                 // SYS owns the data dictionary, which this engine serves as

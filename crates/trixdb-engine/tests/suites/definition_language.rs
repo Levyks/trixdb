@@ -5,10 +5,7 @@
 //! settings of stored defaults and frontend source fidelity.
 
 use trixdb_core::{Dialect, Value};
-use trixdb_engine::{
-    Engine, SessionConfig,
-    prepared::Outcome,
-};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut cursor) = session.execute(sql, &[]).unwrap().outcome else {
@@ -22,7 +19,9 @@ fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
 }
 
 fn exec(session: &mut trixdb_engine::Session, sql: &str) {
-    session.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    session
+        .execute(sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 #[test]
@@ -32,8 +31,14 @@ fn oracle_trigger_context_persists_reopens_and_fires_from_mysql() {
     {
         let engine = Engine::open(&dir).unwrap();
         let mut oracle = engine.session(SessionConfig::oracle());
-        exec(&mut oracle, "CREATE TABLE tgt(id INTEGER PRIMARY KEY, v VARCHAR2(20))");
-        exec(&mut oracle, "CREATE TABLE log_t(id INTEGER PRIMARY KEY, label VARCHAR2(20))");
+        exec(
+            &mut oracle,
+            "CREATE TABLE tgt(id INTEGER PRIMARY KEY, v VARCHAR2(20))",
+        );
+        exec(
+            &mut oracle,
+            "CREATE TABLE log_t(id INTEGER PRIMARY KEY, label VARCHAR2(20))",
+        );
         exec(
             &mut oracle,
             "CREATE OR REPLACE TRIGGER trg_ctx AFTER INSERT ON tgt FOR EACH ROW \
@@ -58,8 +63,14 @@ fn oracle_trigger_context_persists_reopens_and_fires_from_mysql() {
 fn a_replaced_or_recreated_trigger_never_runs_its_old_text() {
     let engine = Engine::in_memory().unwrap();
     let mut oracle = engine.session(SessionConfig::oracle());
-    exec(&mut oracle, "CREATE TABLE ct(id INTEGER PRIMARY KEY, n INTEGER)");
-    exec(&mut oracle, "CREATE TABLE clog(id INTEGER PRIMARY KEY, n INTEGER)");
+    exec(
+        &mut oracle,
+        "CREATE TABLE ct(id INTEGER PRIMARY KEY, n INTEGER)",
+    );
+    exec(
+        &mut oracle,
+        "CREATE TABLE clog(id INTEGER PRIMARY KEY, n INTEGER)",
+    );
     let trigger = |verb: &str, n: i64| {
         format!(
             "{verb} TRIGGER trg_rev AFTER INSERT ON ct FOR EACH ROW \
@@ -70,7 +81,10 @@ fn a_replaced_or_recreated_trigger_never_runs_its_old_text() {
     for (id, statements) in [
         (1, vec![trigger("CREATE", 1)]),
         (2, vec![trigger("CREATE OR REPLACE", 2)]),
-        (3, vec!["DROP TRIGGER trg_rev".to_string(), trigger("CREATE", 3)]),
+        (
+            3,
+            vec!["DROP TRIGGER trg_rev".to_string(), trigger("CREATE", 3)],
+        ),
     ] {
         for sql in &statements {
             exec(&mut oracle, sql);
@@ -88,10 +102,16 @@ fn a_replaced_or_recreated_trigger_never_runs_its_old_text() {
 fn a_view_recompiles_against_a_recreated_table_and_reports_an_incompatible_one() {
     let engine = Engine::in_memory().unwrap();
     let mut oracle = engine.session(SessionConfig::oracle());
-    exec(&mut oracle, "CREATE TABLE base(id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(
+        &mut oracle,
+        "CREATE TABLE base(id INTEGER PRIMARY KEY, v INTEGER)",
+    );
     exec(&mut oracle, "CREATE VIEW v_base AS SELECT id, v FROM base");
     exec(&mut oracle, "DROP TABLE base");
-    exec(&mut oracle, "CREATE TABLE base(id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(
+        &mut oracle,
+        "CREATE TABLE base(id INTEGER PRIMARY KEY, v INTEGER)",
+    );
     exec(&mut oracle, "INSERT INTO base VALUES (1, 10)");
     assert_eq!(
         rows(&mut oracle, "SELECT v FROM v_base"),
@@ -110,9 +130,15 @@ fn a_view_recompiles_against_a_recreated_table_and_reports_an_incompatible_one()
 fn alter_added_default_keeps_its_own_creation_language() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
-    exec(&mut mysql, "CREATE TABLE ad(id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(
+        &mut mysql,
+        "CREATE TABLE ad(id INTEGER PRIMARY KEY, v INTEGER)",
+    );
     let mut oracle = engine.session(SessionConfig::oracle());
-    exec(&mut oracle, "ALTER TABLE ad ADD (w INTEGER DEFAULT NVL(NULL, 5))");
+    exec(
+        &mut oracle,
+        "ALTER TABLE ad ADD (w INTEGER DEFAULT NVL(NULL, 5))",
+    );
     let mut mysql = engine.session(SessionConfig::mysql());
     exec(&mut mysql, "INSERT INTO ad(id) VALUES (1)");
     let result = rows(&mut mysql, "SELECT w FROM ad WHERE id = 1");
@@ -127,7 +153,10 @@ fn a_default_uses_the_inserting_sessions_date_format() {
         &mut oracle,
         "CREATE TABLE df(id INTEGER PRIMARY KEY, d DATE DEFAULT TO_DATE('04|03|2026'))",
     );
-    exec(&mut oracle, "ALTER SESSION SET NLS_DATE_FORMAT = 'DD|MM|YYYY'");
+    exec(
+        &mut oracle,
+        "ALTER SESSION SET NLS_DATE_FORMAT = 'DD|MM|YYYY'",
+    );
     exec(&mut oracle, "INSERT INTO df(id) VALUES (1)");
     assert_eq!(
         rows(&mut oracle, "SELECT EXTRACT(MONTH FROM d) FROM df").len(),
@@ -252,11 +281,17 @@ fn stored_expressions_refuse_the_frontends_nondeterministic_builtins() {
     ] {
         assert!(oracle.execute(sql, &[]).is_err(), "{sql}");
     }
-    exec(&mut oracle, "CREATE TABLE c4 (v VARCHAR2(10), CHECK (v = UPPER(v)))");
+    exec(
+        &mut oracle,
+        "CREATE TABLE c4 (v VARCHAR2(10), CHECK (v = UPPER(v)))",
+    );
     let mut mysql = engine.session(SessionConfig::mysql());
     assert!(
         mysql
-            .execute("CREATE TABLE c5 (id VARCHAR(36), CHECK (id <> UUID()))", &[])
+            .execute(
+                "CREATE TABLE c5 (id VARCHAR(36), CHECK (id <> UUID()))",
+                &[]
+            )
             .is_err()
     );
 }

@@ -306,10 +306,9 @@ pub fn opaque_key_eq(a: &Value, b: &Value) -> bool {
         (Value::Float64(x), Value::Float64(y)) => x == y,
         (Value::Varchar(x), Value::Varchar(y)) => x == y,
         (Value::Timestamp(x), Value::Timestamp(y)) => x == y,
-        (
-            Value::TimestampTz { utc_micros: x, .. },
-            Value::TimestampTz { utc_micros: y, .. },
-        ) => x == y,
+        (Value::TimestampTz { utc_micros: x, .. }, Value::TimestampTz { utc_micros: y, .. }) => {
+            x == y
+        }
         (Value::Time(x), Value::Time(y)) => x == y,
         (Value::IntervalYm(x), Value::IntervalYm(y)) => x == y,
         (Value::IntervalDs(x), Value::IntervalDs(y)) => x == y,

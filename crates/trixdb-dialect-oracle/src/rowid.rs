@@ -62,7 +62,9 @@ impl RelationShapes for NoShapes {
     }
 
     fn output_columns(&self, _: &Query) -> Result<Vec<String>, DbError> {
-        Err(DbError::Internal("no relation shapes in DML rowid lowering".into()))
+        Err(DbError::Internal(
+            "no relation shapes in DML rowid lowering".into(),
+        ))
     }
 }
 
@@ -198,9 +200,7 @@ impl<S: RelationShapes> Lowering<'_, S> {
     fn rowid_frame(&self, expr: &Expr) -> Option<&Frame> {
         let frames = self.frames.last()?;
         match expr {
-            Expr::Identifier(ident) if is_rowid(ident) => {
-                (frames.len() == 1).then(|| &frames[0])
-            }
+            Expr::Identifier(ident) if is_rowid(ident) => (frames.len() == 1).then(|| &frames[0]),
             Expr::CompoundIdentifier(parts) if parts.len() == 2 && is_rowid(&parts[1]) => {
                 let q = normalize_ident(&parts[0]);
                 frames.iter().find(|frame| frame.qualifiers.contains(&q))
@@ -252,7 +252,12 @@ impl<S: RelationShapes> VisitorMut for Lowering<'_, S> {
                 .filter(|ch| !ch.is_whitespace())
                 .flat_map(char::to_uppercase)
                 .collect();
-            if let Some((_, column)) = frame.address.indexed.iter().find(|(wanted, _)| *wanted == text) {
+            if let Some((_, column)) = frame
+                .address
+                .indexed
+                .iter()
+                .find(|(wanted, _)| *wanted == text)
+            {
                 *expr = Expr::Identifier(Ident::with_quote('"', column.clone()));
                 return ControlFlow::Continue(());
             }

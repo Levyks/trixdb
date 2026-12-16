@@ -56,11 +56,10 @@ fn delete_through_covering_index_removes_row_and_commits() {
     s.execute("COMMIT", &[]).unwrap();
     assert_eq!(count(&mut s, "SELECT COUNT(*) FROM t"), 1);
     let execution = s.execute("SELECT id FROM t", &[]).unwrap();
-    let Outcome::Rows(rows) = execution.outcome else { panic!() };
-    assert_eq!(
-        rows.into_rows().unwrap()[0].values,
-        vec![Value::Int64(1)]
-    );
+    let Outcome::Rows(rows) = execution.outcome else {
+        panic!()
+    };
+    assert_eq!(rows.into_rows().unwrap()[0].values, vec![Value::Int64(1)]);
 }
 
 #[test]
@@ -91,19 +90,13 @@ fn update_through_covering_index() {
     s.execute("COMMIT", &[]).unwrap();
     // In-place update (v unchanged in key terms Ã¢â‚¬â€ the predicate column is
     // indexed, so the scan engages covering reconstruction).
-    assert_eq!(
-        affected(&mut s, "UPDATE t SET v = 250 WHERE v = 200"),
-        1
-    );
+    assert_eq!(affected(&mut s, "UPDATE t SET v = 250 WHERE v = 200"), 1);
     assert_eq!(count(&mut s, "SELECT COUNT(*) FROM t WHERE v = 250"), 1);
     assert_eq!(count(&mut s, "SELECT COUNT(*) FROM t WHERE v = 200"), 0);
     s.execute("COMMIT", &[]).unwrap();
     assert_eq!(count(&mut s, "SELECT COUNT(*) FROM t WHERE v = 250"), 1);
     // Key-changing update exercises the delete+rewrite branch.
-    assert_eq!(
-        affected(&mut s, "UPDATE t SET id = 3 WHERE v = 250"),
-        1
-    );
+    assert_eq!(affected(&mut s, "UPDATE t SET id = 3 WHERE v = 250"), 1);
     s.execute("COMMIT", &[]).unwrap();
     assert_eq!(count(&mut s, "SELECT COUNT(*) FROM t WHERE id = 3"), 1);
     assert_eq!(count(&mut s, "SELECT COUNT(*) FROM t"), 2);
@@ -117,7 +110,7 @@ fn delete_all_rows_through_covering_index() {
         .unwrap();
     s.execute("CREATE INDEX tv ON t(v)", &[]).unwrap();
     for i in 1..=50 {
-        s.execute(&format!("INSERT INTO t VALUES ({i}, {i})", ), &[])
+        s.execute(&format!("INSERT INTO t VALUES ({i}, {i})",), &[])
             .unwrap();
     }
     s.execute("COMMIT", &[]).unwrap();

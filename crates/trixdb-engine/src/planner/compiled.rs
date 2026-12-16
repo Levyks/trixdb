@@ -19,11 +19,11 @@ use trixdb_executor::{
 use trixdb_ir::BinaryOp;
 use trixdb_ir::Scope;
 use trixdb_ir::access::{AccessPath, ProbeShape};
-use trixdb_ir::expr::{ExprKind, AggregateSpec, BoundExpr, ExprRef, HierarchyExtras, SortKey, WindowSpec, child_exprs};
-use trixdb_ir::spec::{FetchWindow, JoinType, SetOperator};
-use trixdb_planner::access::{
-    AccessTemplate, choose_access, exactly_enforced, partition_bounds,
+use trixdb_ir::expr::{
+    AggregateSpec, BoundExpr, ExprKind, ExprRef, HierarchyExtras, SortKey, WindowSpec, child_exprs,
 };
+use trixdb_ir::spec::{FetchWindow, JoinType, SetOperator};
+use trixdb_planner::access::{AccessTemplate, choose_access, exactly_enforced, partition_bounds};
 use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockSpec, RowLockWait};
 
 use super::program::Frame;
@@ -489,7 +489,11 @@ fn open_node(
                 exprs = exprs
                     .iter()
                     .map(|expr| {
-                        trixdb_ir::expr::rewrite_scalar_subqueries_lazy(expr, &slot_types, &evaluator)
+                        trixdb_ir::expr::rewrite_scalar_subqueries_lazy(
+                            expr,
+                            &slot_types,
+                            &evaluator,
+                        )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
             }
@@ -671,7 +675,12 @@ fn open_scan(
     let (path, bounds, exact, keys) = match bound {
         Some(bound) => {
             let ordered = reorder.map(|(walk, reverse)| (bound.keyed(walk), *reverse));
-            (bound.path, bound.partition_bounds, scan.access.exact, ordered)
+            (
+                bound.path,
+                bound.partition_bounds,
+                scan.access.exact,
+                ordered,
+            )
         }
         None => {
             // The guard failed: decide from the values of this execution.
@@ -755,8 +764,7 @@ fn open_selection(
 ) -> Result<Opened, DbError> {
     let child = open_node(&selection.input, ctx, frame, reorder)?;
     // A filter the frame's values made trivially true is no filter.
-    let is_true =
-        |expr: &BoundExpr| matches!(expr.node(), ExprKind::Literal(Value::Bool(true)));
+    let is_true = |expr: &BoundExpr| matches!(expr.node(), ExprKind::Literal(Value::Bool(true)));
     let direct_filter = frame
         .option(&selection.direct_filter)?
         .filter(|expr| !is_true(expr));
@@ -822,8 +830,7 @@ fn open_selection(
         .unwrap_or((None, None));
 
     let mut plan = child.plan;
-    let ordinary_predicate =
-        ordinary_predicate.and_then(|pred| push_into_joins(&mut plan, pred));
+    let ordinary_predicate = ordinary_predicate.and_then(|pred| push_into_joins(&mut plan, pred));
     if let Some(pred) = ordinary_predicate {
         let schema = plan.output_schema().to_vec();
         plan = PhysicalPlan::Filter {
@@ -842,7 +849,11 @@ fn open_selection(
             negated: semi.negated,
             needle: semi.needle,
             fallback,
-            eager: if semi.indexed { SEMI_JOIN_EAGER_ROWS } else { 0 },
+            eager: if semi.indexed {
+                SEMI_JOIN_EAGER_ROWS
+            } else {
+                0
+            },
             output_schema,
         };
     }
@@ -1080,10 +1091,7 @@ fn is_single_scan_chain(plan: &PhysicalPlan) -> bool {
     }
 }
 
-fn attach_for_update(
-    plan: PhysicalPlan,
-    spec: LogicalLockSpec,
-) -> Result<PhysicalPlan, DbError> {
+fn attach_for_update(plan: PhysicalPlan, spec: LogicalLockSpec) -> Result<PhysicalPlan, DbError> {
     match plan {
         PhysicalPlan::Project {
             input,
@@ -1143,9 +1151,8 @@ fn push_into_joins(plan: &mut PhysicalPlan, predicate: BoundExpr) -> Option<Boun
 /// Whether evaluating a predicate on rows the join would have discarded can
 /// never raise: comparisons of same-typed columns and literals only.
 fn cannot_fail(expr: ExprRef<'_>) -> bool {
-    let operand = |expr: ExprRef<'_>| {
-        matches!(expr.node(), ExprKind::Column { .. } | ExprKind::Literal(_))
-    };
+    let operand =
+        |expr: ExprRef<'_>| matches!(expr.node(), ExprKind::Column { .. } | ExprKind::Literal(_));
     let comparable = |a: ExprRef<'_>, b: ExprRef<'_>| {
         operand(a)
             && operand(b)
@@ -1176,10 +1183,8 @@ fn cannot_fail(expr: ExprRef<'_>) -> bool {
 fn push_conjunct(plan: &mut PhysicalPlan, conjunct: ExprRef<'_>) -> bool {
     let mut columns = Vec::new();
     trixdb_ir::expr::collect_expr_columns(conjunct, &mut columns);
-    let (Some(first), Some(last)) = (
-        columns.iter().copied().min(),
-        columns.iter().copied().max(),
-    ) else {
+    let (Some(first), Some(last)) = (columns.iter().copied().min(), columns.iter().copied().max())
+    else {
         return false;
     };
     match plan {
@@ -1254,10 +1259,7 @@ fn push_into_input(plan: &mut PhysicalPlan, conjunct: BoundExpr) {
         return;
     }
     let output_schema = plan.output_schema().to_vec();
-    let input = std::mem::replace(
-        plan,
-        PhysicalPlan::EmptyVec { schema: Vec::new() },
-    );
+    let input = std::mem::replace(plan, PhysicalPlan::EmptyVec { schema: Vec::new() });
     *plan = PhysicalPlan::Filter {
         input: Box::new(input),
         predicate: conjunct,
@@ -1286,10 +1288,7 @@ fn unshift_columns(expr: BoundExpr, width: usize) -> Option<BoundExpr> {
     .ok()
 }
 
-pub(super) fn collect_conjuncts<'a>(
-    expr: impl Into<ExprRef<'a>>,
-    out: &mut Vec<ExprRef<'a>>,
-) {
+pub(super) fn collect_conjuncts<'a>(expr: impl Into<ExprRef<'a>>, out: &mut Vec<ExprRef<'a>>) {
     let expr = expr.into();
     if let ExprKind::Binary {
         left,
@@ -1337,7 +1336,10 @@ pub(super) fn mentions_rownum<'a>(expr: impl Into<ExprRef<'a>>, scope: &Scope) -
     }
 }
 
-fn split_rownum_predicate(expr: BoundExpr, scope: &Scope) -> (Option<BoundExpr>, Option<BoundExpr>) {
+fn split_rownum_predicate(
+    expr: BoundExpr,
+    scope: &Scope,
+) -> (Option<BoundExpr>, Option<BoundExpr>) {
     if !mentions_rownum(&expr, scope) {
         return (Some(expr), None);
     }

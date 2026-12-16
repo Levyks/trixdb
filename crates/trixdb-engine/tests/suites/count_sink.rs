@@ -3,7 +3,7 @@
 //! deletes and rollback Ã¢â‚¬â€ and must never engage when a residual filters.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn row_list(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {
@@ -28,13 +28,22 @@ fn fixture() -> trixdb_engine::Session {
         )
         .unwrap();
     session
-        .execute("CREATE INDEX idx_cs_accounts_branch ON cs_accounts(branch)", &[])
+        .execute(
+            "CREATE INDEX idx_cs_accounts_branch ON cs_accounts(branch)",
+            &[],
+        )
         .unwrap();
     session
-        .execute("CREATE TABLE cs_audit(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[])
+        .execute(
+            "CREATE TABLE cs_audit(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)",
+            &[],
+        )
         .unwrap();
     session
-        .execute("CREATE INDEX idx_cs_audit_account ON cs_audit(account_id)", &[])
+        .execute(
+            "CREATE INDEX idx_cs_audit_account ON cs_audit(account_id)",
+            &[],
+        )
         .unwrap();
     session
 }

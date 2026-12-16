@@ -229,13 +229,7 @@ fn v(text: impl Into<String>) -> Value {
     Value::Varchar(text.into())
 }
 
-fn can_see(
-    host: &dyn RelationHost,
-    class: ObjectClass,
-    id: u32,
-    owner: &str,
-    name: &str,
-) -> bool {
+fn can_see(host: &dyn RelationHost, class: ObjectClass, id: u32, owner: &str, name: &str) -> bool {
     owner == host.user()
         || host.sees(&ObjectRef {
             class,
@@ -245,10 +239,7 @@ fn can_see(
         })
 }
 
-fn visible_tables(
-    catalog: &CatalogState,
-    host: &dyn RelationHost,
-) -> Vec<Arc<TableDef>> {
+fn visible_tables(catalog: &CatalogState, host: &dyn RelationHost) -> Vec<Arc<TableDef>> {
     catalog
         .tables()
         .filter(|t| can_see(host, ObjectClass::Table, t.id, &t.schema, &t.name))
@@ -256,10 +247,7 @@ fn visible_tables(
         .collect()
 }
 
-fn visible_views(
-    catalog: &CatalogState,
-    host: &dyn RelationHost,
-) -> Vec<Arc<ViewDef>> {
+fn visible_views(catalog: &CatalogState, host: &dyn RelationHost) -> Vec<Arc<ViewDef>> {
     catalog
         .views()
         .filter(|v| can_see(host, ObjectClass::View, v.id, &v.schema, &v.name))
@@ -286,13 +274,8 @@ fn visible_schemas(
         }
     }
     for view in catalog.views() {
-        if can_see(
-            host,
-            ObjectClass::View,
-            view.id,
-            &view.schema,
-            &view.name,
-        ) && !schemas.contains(&view.schema)
+        if can_see(host, ObjectClass::View, view.id, &view.schema, &view.name)
+            && !schemas.contains(&view.schema)
         {
             schemas.push(view.schema.clone());
         }
@@ -760,7 +743,9 @@ impl VirtualRelation for IsRelation {
         request: RelationRequest,
     ) -> Result<Box<dyn RelationCursor>, DbError> {
         let request = request.bind(&schema(self.table));
-        Ok(Box::new(MysqlCursor::open(self.table, catalog, host, request)?))
+        Ok(Box::new(MysqlCursor::open(
+            self.table, catalog, host, request,
+        )?))
     }
 }
 
@@ -783,9 +768,7 @@ fn like_matches(pattern: &str, text: &str) -> bool {
     let text: Vec<char> = text.to_uppercase().chars().collect();
     fn inner(p: &[char], t: &[char]) -> bool {
         match (p.first(), t.first()) {
-            (Some('%'), _) => {
-                inner(&p[1..], t) || (!t.is_empty() && inner(p, &t[1..]))
-            }
+            (Some('%'), _) => inner(&p[1..], t) || (!t.is_empty() && inner(p, &t[1..])),
             (Some('_'), Some(_)) => inner(&p[1..], &t[1..]),
             (Some(pc), Some(tc)) => pc == tc && inner(&p[1..], &t[1..]),
             (None, None) => true,
@@ -796,9 +779,7 @@ fn like_matches(pattern: &str, text: &str) -> bool {
     inner(&pattern, &text)
 }
 
-fn like_filter(
-    options: &sqlparser::ast::ShowStatementOptions,
-) -> Result<Option<String>, DbError> {
+fn like_filter(options: &sqlparser::ast::ShowStatementOptions) -> Result<Option<String>, DbError> {
     use sqlparser::ast::{ShowStatementFilter, ShowStatementFilterPosition};
     let filter = match &options.filter_position {
         None => return Ok(None),
@@ -924,16 +905,18 @@ pub fn execute_show(
                 meta("Extra", varchar()),
             ];
             let mut rows = Vec::new();
-            let visible_table = catalog
-                .table(session_schema, &table_key)
-                .filter(|table| {
-                    can_see(host, ObjectClass::Table, table.id, &table.schema, &table.name)
-                });
+            let visible_table = catalog.table(session_schema, &table_key).filter(|table| {
+                can_see(
+                    host,
+                    ObjectClass::Table,
+                    table.id,
+                    &table.schema,
+                    &table.name,
+                )
+            });
             let visible_view = catalog
                 .view(session_schema, &table_key)
-                .filter(|view| {
-                    can_see(host, ObjectClass::View, view.id, &view.schema, &view.name)
-                });
+                .filter(|view| can_see(host, ObjectClass::View, view.id, &view.schema, &view.name));
             if let Some(table) = visible_table {
                 for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
                     if let Some(pattern) = &filter
@@ -941,15 +924,16 @@ pub fn execute_show(
                     {
                         continue;
                     }
-                    let key = if table.primary_key.contains(&idx) {
-                        "PRI"
-                    } else if table.indexes.iter().any(|i| {
-                        i.unique && i.columns.len() == 1 && i.columns[0].column_idx == idx
-                    }) {
-                        "UNI"
-                    } else {
-                        ""
-                    };
+                    let key =
+                        if table.primary_key.contains(&idx) {
+                            "PRI"
+                        } else if table.indexes.iter().any(|i| {
+                            i.unique && i.columns.len() == 1 && i.columns[0].column_idx == idx
+                        }) {
+                            "UNI"
+                        } else {
+                            ""
+                        };
                     rows.push(Row::new(vec![
                         v(column.display_spelling()),
                         v(column_type_of(column)),
@@ -998,7 +982,13 @@ pub fn execute_show(
             let table = catalog
                 .table(session_schema, &table_key)
                 .filter(|table| {
-                    can_see(host, ObjectClass::Table, table.id, &table.schema, &table.name)
+                    can_see(
+                        host,
+                        ObjectClass::Table,
+                        table.id,
+                        &table.schema,
+                        &table.name,
+                    )
                 })
                 .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{table_key}")))?;
             let columns = vec![meta("Table", varchar()), meta("Create Table", varchar())];
@@ -1095,7 +1085,10 @@ pub fn execute_show(
                 lines.push(line);
             }
             for check in &table.checks {
-                lines.push(format!("  CONSTRAINT `{}` CHECK ({})", check.name, check.expr_sql));
+                lines.push(format!(
+                    "  CONSTRAINT `{}` CHECK ({})",
+                    check.name, check.expr_sql
+                ));
             }
             ddl.push_str(&lines.join(",\n"));
             ddl.push_str("\n) ENGINE=TrixDB");

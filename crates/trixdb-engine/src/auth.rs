@@ -118,9 +118,11 @@ impl LoginTicket {
         if self.verifiers.matches(password) {
             Ok(self.lease())
         } else {
-            Err(DbError::Identity(trixdb_core::IdentityFault::InvalidCredentials {
-                user: self.name.clone(),
-            }))
+            Err(DbError::Identity(
+                trixdb_core::IdentityFault::InvalidCredentials {
+                    user: self.name.clone(),
+                },
+            ))
         }
     }
 
@@ -133,9 +135,11 @@ impl LoginTicket {
         if self.verifiers.matches_mysql_native(salt, scramble) {
             Ok(self.lease())
         } else {
-            Err(DbError::Identity(trixdb_core::IdentityFault::InvalidCredentials {
-                user: self.name.clone(),
-            }))
+            Err(DbError::Identity(
+                trixdb_core::IdentityFault::InvalidCredentials {
+                    user: self.name.clone(),
+                },
+            ))
         }
     }
 
@@ -266,9 +270,13 @@ impl ListenerAuth {
 /// dual-stack socket would reach from outside) are refused.
 pub fn validate_listener_bind(addr: SocketAddr, auth: &ListenerAuth) -> Result<(), DbError> {
     if matches!(auth, ListenerAuth::DevelopmentLoopback(_)) && !is_literal_loopback(addr.ip()) {
-        return Err(DbError::Identity(trixdb_core::IdentityFault::DevelopmentRefused(
-            trixdb_core::DevelopmentRefusal::NonLoopbackBind { addr: addr.to_string() },
-        )));
+        return Err(DbError::Identity(
+            trixdb_core::IdentityFault::DevelopmentRefused(
+                trixdb_core::DevelopmentRefusal::NonLoopbackBind {
+                    addr: addr.to_string(),
+                },
+            ),
+        ));
     }
     Ok(())
 }

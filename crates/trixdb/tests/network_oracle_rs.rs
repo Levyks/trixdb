@@ -340,9 +340,12 @@ async fn oracle_rs_reads_lobs_through_locators_in_chunks() {
     let db = facade::developer_database();
     let listener = db.serve_tns("127.0.0.1:0").await.unwrap();
     let conn = connect(listener.local_addr().port()).await;
-    conn.execute("CREATE TABLE docs (id NUMBER PRIMARY KEY, c CLOB, b BLOB)", &[])
-        .await
-        .unwrap();
+    conn.execute(
+        "CREATE TABLE docs (id NUMBER PRIMARY KEY, c CLOB, b BLOB)",
+        &[],
+    )
+    .await
+    .unwrap();
     let text = "abc\u{e9}".repeat(1000);
     for id in 1..=3 {
         conn.execute(
@@ -354,7 +357,10 @@ async fn oracle_rs_reads_lobs_through_locators_in_chunks() {
     }
     conn.commit().await.unwrap();
 
-    let result = conn.query("SELECT c, b FROM docs ORDER BY id", &[]).await.unwrap();
+    let result = conn
+        .query("SELECT c, b FROM docs ORDER BY id", &[])
+        .await
+        .unwrap();
     assert_eq!(result.columns[0].oracle_type, OracleType::Clob);
     assert_eq!(result.columns[1].oracle_type, OracleType::Blob);
     let row = &result.rows[0];

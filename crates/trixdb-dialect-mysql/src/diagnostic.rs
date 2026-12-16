@@ -7,8 +7,8 @@
 //! carries the nested cause text, never a guessed number.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, ObjectKind, RangeDomain,
-    ReferencedTarget, Rule, StaleReason, Vendor,
+    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, ObjectKind,
+    RangeDomain, ReferencedTarget, Rule, StaleReason, Vendor,
 };
 
 /// Mode inputs of the MySQL renderer. Empty today: strict-versus-warning
@@ -45,16 +45,18 @@ pub fn code(error: &DbError) -> u16 {
 /// `raise.rs`) can emit. A server maps each to its wire representation; a test
 /// keeps this list and the renderer in step.
 pub const EMITTED_CODES: &[u16] = &[
-    1007, 1008, 1010, 1037, 1045, 1048, 1049, 1050, 1051, 1052, 1054, 1055, 1060, 1061, 1062,
-    1064, 1068, 1090, 1091, 1105, 1110, 1136, 1138, 1171, 1422, 1141, 1142, 1146, 1193, 1205, 1213, 1222,
-    1235, 1241, 1242, 1264, 1292, 1298, 1305, 1317, 1356, 1360, 1365, 1366, 1396, 1406, 1451,
-    1452, 1526, 1553, 1582, 1615, 1690, 1701, 1792, 1829, 3105, 3730, 3819,
+    1007, 1008, 1010, 1037, 1045, 1048, 1049, 1050, 1051, 1052, 1054, 1055, 1060, 1061, 1062, 1064,
+    1068, 1090, 1091, 1105, 1110, 1136, 1138, 1171, 1422, 1141, 1142, 1146, 1193, 1205, 1213, 1222,
+    1235, 1241, 1242, 1264, 1292, 1298, 1305, 1317, 1356, 1360, 1365, 1366, 1396, 1406, 1451, 1452,
+    1526, 1553, 1582, 1615, 1690, 1701, 1792, 1829, 3105, 3730, 3819,
 ];
 
 /// SQLSTATE of each number this renderer can emit.
 pub fn sqlstate(code: u16) -> &'static str {
     match code {
-        1064 | 1142 | 1141 | 1235 | 1049 | 1110 | 1091 | 1305 | 1068 | 1090 | 1061 | 1701 => "42000",
+        1064 | 1142 | 1141 | 1235 | 1049 | 1110 | 1091 | 1305 | 1068 | 1090 | 1061 | 1701 => {
+            "42000"
+        }
         1060 => "42S21",
         1052 => "23000",
         1055 | 1582 | 1171 => "42000",
@@ -84,7 +86,11 @@ fn quote(name: &str) -> String {
 }
 
 fn quote_list(names: &[String]) -> String {
-    names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ")
+    names
+        .iter()
+        .map(|n| quote(n))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn fk_detail(fk: &ForeignKeyRef) -> String {

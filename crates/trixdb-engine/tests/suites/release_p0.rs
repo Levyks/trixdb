@@ -32,13 +32,10 @@ fn finding_a(backend: Backend) {
         .unwrap();
     a.execute("INSERT INTO t VALUES(1,10)", &[]).unwrap();
     a.execute("COMMIT", &[]).unwrap();
-    let error = a
-        .execute("CREATE TABLE t(id INTEGER)", &[])
-        .unwrap_err();
+    let error = a.execute("CREATE TABLE t(id INTEGER)", &[]).unwrap_err();
     assert_eq!(error_category(&error), "table_already_exists");
     a.execute("INSERT INTO t VALUES(2,20)", &[]).unwrap();
-    b.execute("CREATE UNIQUE INDEX uk ON t(k)", &[])
-        .unwrap();
+    b.execute("CREATE UNIQUE INDEX uk ON t(k)", &[]).unwrap();
 
     // A's transaction started before the destructive index build: the writer
     // is stale and the commit must be rejected. If it is not rejected, row 2
@@ -54,10 +51,7 @@ fn finding_a(backend: Backend) {
 
     // Row 2 never committed: both access paths must agree it is absent.
     let indexed = rows(b.execute("SELECT id FROM t WHERE k=20", &[]).unwrap());
-    let forced_base = rows(
-        b.execute("SELECT id FROM t WHERE k+0=20", &[])
-            .unwrap(),
-    );
+    let forced_base = rows(b.execute("SELECT id FROM t WHERE k+0=20", &[]).unwrap());
     assert_eq!(
         indexed,
         Vec::<Vec<Value>>::new(),
@@ -77,10 +71,7 @@ fn finding_a(backend: Backend) {
     // autocommit is off): end it so the retry commit becomes visible.
     b.execute("COMMIT", &[]).unwrap();
     let indexed = rows(b.execute("SELECT id FROM t WHERE k=20", &[]).unwrap());
-    let forced_base = rows(
-        b.execute("SELECT id FROM t WHERE k+0=20", &[])
-            .unwrap(),
-    );
+    let forced_base = rows(b.execute("SELECT id FROM t WHERE k+0=20", &[]).unwrap());
     assert_eq!(indexed, vec![vec![Value::Int64(2)]]);
     assert_eq!(indexed, forced_base, "access paths disagree after retry");
 
@@ -225,8 +216,7 @@ fn finding_b_split_snapshot() {
     kv.mode.store(1, Ordering::SeqCst);
     let a_thread = std::thread::spawn(move || {
         a.savepoint("start").unwrap();
-        a.execute("INSERT INTO items VALUES(1,11)", &[])
-            .unwrap();
+        a.execute("INSERT INTO items VALUES(1,11)", &[]).unwrap();
         let outcome = a.execute("COMMIT", &[]);
         outcome.err().map(|e| error_category(&e).to_string())
     });
@@ -253,14 +243,8 @@ fn finding_b_split_snapshot() {
     let mut b = b_thread.join().expect("B thread finishes");
 
     // Exactly one of two consistent outcomes is acceptable.
-    let indexed = rows(
-        b.execute("SELECT id FROM items WHERE k=11", &[])
-            .unwrap(),
-    );
-    let forced_base = rows(
-        b.execute("SELECT id FROM items WHERE k+0=11", &[])
-            .unwrap(),
-    );
+    let indexed = rows(b.execute("SELECT id FROM items WHERE k=11", &[]).unwrap());
+    let forced_base = rows(b.execute("SELECT id FROM items WHERE k+0=11", &[]).unwrap());
     assert_eq!(
         indexed, forced_base,
         "access paths disagree: indexed {indexed:?} vs base {forced_base:?} \
@@ -371,10 +355,7 @@ fn finding_c_cancelled_batch_mid_batch() {
     // nothing — not even the row whose insert had completed.
     m.execute("COMMIT", &[]).unwrap();
     seed.execute("COMMIT", &[]).unwrap();
-    let visible = rows(
-        seed.execute("SELECT id FROM ev ORDER BY id", &[])
-            .unwrap(),
-    );
+    let visible = rows(seed.execute("SELECT id FROM ev ORDER BY id", &[]).unwrap());
     assert_eq!(
         visible,
         vec![vec![Value::Int64(1)]],
@@ -403,10 +384,7 @@ fn finding_c_commit_drop_settles_not_invalidates() {
     );
     // The session must remain usable after a failed batch commit.
     m.execute("INSERT INTO ev VALUES(4)", &[]).unwrap();
-    let visible = rows(
-        m.execute("SELECT id FROM ev ORDER BY id", &[])
-            .unwrap(),
-    );
+    let visible = rows(m.execute("SELECT id FROM ev ORDER BY id", &[]).unwrap());
     // Batch committed whole or not at all â€” never partially. With the pause
     // released before settlement the coordinator applies the batch, so the
     // expected outcome is the committed whole batch plus the follow-up row.

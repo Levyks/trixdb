@@ -218,8 +218,7 @@ fn writers(backend: &str, txns: i64) {
             let actual = scalar(&mut session, "SELECT SUM(balance) FROM acct");
             let expected = before + updates;
             assert!(
-                actual == Value::Int64(expected)
-                    || actual == Value::Decimal(expected.into()),
+                actual == Value::Int64(expected) || actual == Value::Decimal(expected.into()),
                 "lost update: {actual:?} vs {expected}"
             );
         }
@@ -240,10 +239,19 @@ fn directory_bytes(path: &std::path::Path) -> u64 {
 fn resident_mib() -> u64 {
     let pid = std::process::id();
     std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &format!("(Get-Process -Id {pid}).WorkingSet64")])
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("(Get-Process -Id {pid}).WorkingSet64"),
+        ])
         .output()
         .ok()
-        .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok())
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
         .map_or(0, |bytes| bytes >> 20)
 }
 

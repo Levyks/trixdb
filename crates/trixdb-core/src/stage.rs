@@ -127,8 +127,8 @@ pub fn counters() -> Vec<(Counter, u64)> {
         Counter::ALL
             .iter()
             .map(|counter| {
-                let total = totals::COUNTS[*counter as usize]
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                let total =
+                    totals::COUNTS[*counter as usize].load(std::sync::atomic::Ordering::Relaxed);
                 (*counter, total)
             })
             .collect()
@@ -164,7 +164,11 @@ mod tests {
         count(Counter::KeyBytes, 3);
         assert_eq!(stages().is_empty(), !ENABLED);
         if ENABLED {
-            assert!(counters().iter().any(|(c, n)| *c == Counter::KeyBytes && *n >= 3));
+            assert!(
+                counters()
+                    .iter()
+                    .any(|(c, n)| *c == Counter::KeyBytes && *n >= 3)
+            );
         } else {
             assert_eq!(std::mem::size_of::<Span>(), 0);
         }

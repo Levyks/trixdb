@@ -111,32 +111,31 @@ pub mod typed;
 #[cfg(feature = "redb")]
 use std::path::Path;
 
-#[cfg(feature = "mysql")]
-pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 /// Approved semantic error and diagnostic exports (G09, G18).
 /// Internal dialect renderer modules are NOT re-exported on the public facade.
 pub use trixdb_core::{
     ColumnMeta, DataType, DbError, Decimal, DefinitionFrame, Diagnostic, Dialect, Domain, Fault,
     FaultContext, OwnedBind, Phase, Retry, Row, Value, Vendor,
 };
+pub use trixdb_engine::Durability;
+#[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
+pub use trixdb_engine::ListenerAuth;
+pub use trixdb_engine::{
+    AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam,
+    Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection, Description,
+    EngineOptions, FetchLimits, FetchedBatch, LanguageState, MutationResult, Outcome, OwnedRowIter,
+    ParameterMeta, Prepared, PrincipalLease, QueryCursor, ResultColumn, ScopeId, Session,
+    SessionConfig, SessionStatus, SpillPolicy, StatementExecution as Execution, StatementKind,
+    StatementRef, SweepReport, TxnState, validate_bound_params,
+};
+#[cfg(feature = "mysql")]
+pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
 pub use trixdb_server_tns::{AsyncRuntime, TnsError, TnsHandle, TnsOptions};
 #[cfg(feature = "tns-smol")]
 pub use trixdb_server_tns::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
-pub use trixdb_engine::{
-    BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam, Cancel, CancelHandle,
-    CancelSignal, CatalogHeader, CatalogInspection, Description, EngineOptions, FetchLimits,
-    FetchedBatch, LanguageState, MutationResult, Outcome, OwnedRowIter,
-    ParameterMeta, Prepared, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig,
-    SessionStatus, SpillPolicy, StatementExecution as Execution, StatementKind, StatementRef, SweepReport,
-    TxnState,
-    AuthenticatedIdentity, PrincipalLease, validate_bound_params,
-};
-#[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
-pub use trixdb_engine::ListenerAuth;
-pub use trixdb_engine::Durability;
 pub use typed::{
     BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,
     execute_returning, query_one, query_optional, query_optional_scalar, query_scalar,
@@ -261,10 +260,7 @@ impl DatabaseBuilder {
 
     /// Explicit background maintenance interval. `None` disables the
     /// automatic retention janitor; `run_retention_now` remains available.
-    pub fn retention_janitor_interval(
-        mut self,
-        interval: Option<std::time::Duration>,
-    ) -> Self {
+    pub fn retention_janitor_interval(mut self, interval: Option<std::time::Duration>) -> Self {
         self.options.retention_janitor_interval = interval;
         self
     }
@@ -358,11 +354,7 @@ impl<'s> TransactionGuard<'s> {
         self.scope_id
     }
 
-    pub fn execute(
-        &mut self,
-        sql: &str,
-        params: impl BindParams,
-    ) -> Result<Outcome, DbError> {
+    pub fn execute(&mut self, sql: &str, params: impl BindParams) -> Result<Outcome, DbError> {
         trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
         let binds = params.into_bound_params();
         Ok(self
@@ -371,11 +363,7 @@ impl<'s> TransactionGuard<'s> {
             .outcome)
     }
 
-    pub fn query(
-        &mut self,
-        sql: &str,
-        params: impl BindParams,
-    ) -> Result<QueryCursor, DbError> {
+    pub fn query(&mut self, sql: &str, params: impl BindParams) -> Result<QueryCursor, DbError> {
         trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
         let binds = params.into_bound_params();
         self.session
@@ -393,11 +381,7 @@ impl<'s> TransactionGuard<'s> {
     }
 
     /// Typed cardinality helpers scoped to this guarded transaction (G19.C).
-    pub fn query_one(
-        &mut self,
-        sql: &str,
-        params: impl BindParams,
-    ) -> Result<OwnedRow, DbError> {
+    pub fn query_one(&mut self, sql: &str, params: impl BindParams) -> Result<OwnedRow, DbError> {
         trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
         query_one(self.session, sql, params)
     }
@@ -489,11 +473,7 @@ impl<'t> SavepointGuard<'t> {
         SavepointGuard::new(self.session, name, self.depth + 1)
     }
 
-    pub fn execute(
-        &mut self,
-        sql: &str,
-        params: impl BindParams,
-    ) -> Result<Outcome, DbError> {
+    pub fn execute(&mut self, sql: &str, params: impl BindParams) -> Result<Outcome, DbError> {
         trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
         let binds = params.into_bound_params();
         Ok(self
@@ -502,11 +482,7 @@ impl<'t> SavepointGuard<'t> {
             .outcome)
     }
 
-    pub fn query(
-        &mut self,
-        sql: &str,
-        params: impl BindParams,
-    ) -> Result<QueryCursor, DbError> {
+    pub fn query(&mut self, sql: &str, params: impl BindParams) -> Result<QueryCursor, DbError> {
         trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
         let binds = params.into_bound_params();
         self.session
@@ -615,10 +591,7 @@ impl Database {
     }
 
     #[cfg(feature = "redb")]
-    fn open_with_options_validated(
-        path: &Path,
-        options: EngineOptions,
-    ) -> Result<Self, DbError> {
+    fn open_with_options_validated(path: &Path, options: EngineOptions) -> Result<Self, DbError> {
         Ok(Self {
             engine: Engine::open_with_options(path, options)?,
         })

@@ -267,9 +267,7 @@ fn cursor_close_and_drop_release_without_error() {
     let _ = cursor.fetch(5, 1 << 20).unwrap();
     drop(cursor);
     // Session remains fully usable.
-    let result = session
-        .execute("SELECT COUNT(*) FROM s", &[])
-        .unwrap();
+    let result = session.execute("SELECT COUNT(*) FROM s", &[]).unwrap();
     let trixdb_engine::Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
@@ -283,7 +281,8 @@ fn streaming_matches_one_shot_execution_content() {
     // be identical to the streaming cursor's.
     let trixdb_engine::Outcome::Rows(rows) = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
-        .unwrap().outcome
+        .unwrap()
+        .outcome
     else {
         panic!()
     };
@@ -298,9 +297,7 @@ fn cursor_survives_rollback_of_later_work() {
     let first = cursor.fetch(10, 1 << 20).unwrap();
     assert_eq!(int_rows(first), expected_rows()[..10]);
     // Mutate and roll back Ã¢â‚¬â€ the cursor's frozen position is unaffected.
-    session
-        .execute("DELETE FROM s WHERE id > 10", &[])
-        .unwrap();
+    session.execute("DELETE FROM s WHERE id > 10", &[]).unwrap();
     session.execute("ROLLBACK", &[]).unwrap();
     let mut rest = Vec::new();
     loop {
@@ -314,7 +311,8 @@ fn cursor_survives_rollback_of_later_work() {
     // The table itself must be intact after the rollback too.
     let trixdb_engine::Outcome::Rows(rows) = session
         .execute("SELECT COUNT(*) FROM s", &[])
-        .unwrap().outcome
+        .unwrap()
+        .outcome
     else {
         panic!()
     };

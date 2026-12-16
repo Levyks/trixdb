@@ -9,10 +9,10 @@
 use crate::support;
 
 use support::rows;
+use trixdb_core::Dialect;
 use trixdb_core::{DbError, Value};
 use trixdb_engine::controls::PlanControls;
-use trixdb_core::Dialect;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 use trixdb_storage::Storage;
 
 fn engine_with_items() -> Engine {
@@ -306,7 +306,9 @@ fn extra_binds_are_rejected_at_the_embedded_boundary() {
         "extras must be a structured arity error, got {err:?}"
     );
     // The session stays usable after the rejection.
-    let mut cursor = session.query("SELECT ? FROM dual", &[Value::Int64(1)]).unwrap();
+    let mut cursor = session
+        .query("SELECT ? FROM dual", &[Value::Int64(1)])
+        .unwrap();
     assert!(cursor.next_row().unwrap().is_some());
 }
 
@@ -320,8 +322,7 @@ fn null_first_execution_then_integer_and_decimal() {
         vec![Value::Decimal("2.5".parse().unwrap()), Value::Int64(2)],
     ] {
         // Must never panic or cache-corrupt across typed re-execution.
-        let _ = session
-            .execute("SELECT ? + 0 FROM items WHERE id = ?", &binds);
+        let _ = session.execute("SELECT ? + 0 FROM items WHERE id = ?", &binds);
     }
 }
 

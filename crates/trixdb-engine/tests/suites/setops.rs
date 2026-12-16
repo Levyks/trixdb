@@ -9,10 +9,16 @@ fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
     session
-        .execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v VARCHAR2(30))", &[])
+        .execute(
+            "CREATE TABLE a(id INTEGER PRIMARY KEY, v VARCHAR2(30))",
+            &[],
+        )
         .unwrap();
     session
-        .execute("CREATE TABLE b(id INTEGER PRIMARY KEY, v VARCHAR2(30))", &[])
+        .execute(
+            "CREATE TABLE b(id INTEGER PRIMARY KEY, v VARCHAR2(30))",
+            &[],
+        )
         .unwrap();
     for sql in [
         "INSERT INTO a VALUES(1, 'x')",
@@ -40,10 +46,16 @@ fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
 #[test]
 fn union_distinct_collapses_duplicates() {
     let mut session = fixture();
-    let result = rows(&mut session, "SELECT id FROM a UNION SELECT id FROM b ORDER BY id");
+    let result = rows(
+        &mut session,
+        "SELECT id FROM a UNION SELECT id FROM b ORDER BY id",
+    );
     let ids: Vec<i64> = result
         .iter()
-        .map(|r| match r[0] { Value::Int64(v) => v, ref other => panic!("{other:?}") })
+        .map(|r| match r[0] {
+            Value::Int64(v) => v,
+            ref other => panic!("{other:?}"),
+        })
         .collect();
     assert_eq!(ids, vec![1, 2, 3, 4], "union is distinct-valued");
 }
@@ -51,7 +63,10 @@ fn union_distinct_collapses_duplicates() {
 #[test]
 fn union_all_keeps_duplicates() {
     let mut session = fixture();
-    let result = rows(&mut session, "SELECT id FROM a UNION ALL SELECT id FROM b ORDER BY id");
+    let result = rows(
+        &mut session,
+        "SELECT id FROM a UNION ALL SELECT id FROM b ORDER BY id",
+    );
     assert_eq!(result.len(), 6, "union all preserves multiplicity");
 }
 
@@ -65,25 +80,42 @@ fn union_literals_over_dual_ordered() {
     );
     let types: Vec<&str> = result
         .iter()
-        .map(|r| match &r[0] { Value::Varchar(v) => v.as_str(), other => panic!("{other:?}") })
+        .map(|r| match &r[0] {
+            Value::Varchar(v) => v.as_str(),
+            other => panic!("{other:?}"),
+        })
         .collect();
     assert_eq!(types, vec!["SYNONYM", "TABLE", "VIEW"]);
     // First-branch naming: the output column is table_type.
     let execution = session
-        .execute("select 'TABLE' as table_type from dual union select 'VIEW' as x from dual", &[])
+        .execute(
+            "select 'TABLE' as table_type from dual union select 'VIEW' as x from dual",
+            &[],
+        )
         .unwrap();
-    let Outcome::Rows(cursor) = execution.outcome else { panic!() };
+    let Outcome::Rows(cursor) = execution.outcome else {
+        panic!()
+    };
     assert_eq!(cursor.schema()[0].name, "TABLE_TYPE");
 }
 
 #[test]
 fn intersect_and_minus() {
     let mut session = fixture();
-    let result = rows(&mut session, "SELECT id FROM a INTERSECT SELECT id FROM b ORDER BY id");
+    let result = rows(
+        &mut session,
+        "SELECT id FROM a INTERSECT SELECT id FROM b ORDER BY id",
+    );
     assert_eq!(result.len(), 2, "intersect: ids 2,3");
-    let result = rows(&mut session, "SELECT id FROM a MINUS SELECT id FROM b ORDER BY id");
+    let result = rows(
+        &mut session,
+        "SELECT id FROM a MINUS SELECT id FROM b ORDER BY id",
+    );
     assert_eq!(result.len(), 1, "minus: id 1 only");
-    let result = rows(&mut session, "SELECT id FROM a EXCEPT SELECT id FROM b ORDER BY id");
+    let result = rows(
+        &mut session,
+        "SELECT id FROM a EXCEPT SELECT id FROM b ORDER BY id",
+    );
     assert_eq!(result.len(), 1, "except behaves as minus");
 }
 
@@ -116,12 +148,21 @@ fn column_count_mismatch_is_rejected() {
 #[test]
 fn numeric_widening_across_branches() {
     let mut session = fixture();
-    let result = rows(&mut session, "SELECT 1 AS n FROM dual UNION SELECT 2.5 FROM dual");
+    let result = rows(
+        &mut session,
+        "SELECT 1 AS n FROM dual UNION SELECT 2.5 FROM dual",
+    );
     assert_eq!(result.len(), 2);
     // Both rows coerce to the decimal domain without loss.
     let texts: Vec<String> = result.iter().map(|r| format!("{:?}", r[0])).collect();
-    assert!(texts.iter().any(|t| t == "Decimal(1)"), "integer literal widened without loss: {texts:?}");
-    assert!(texts.iter().any(|t| t.contains("2.5")), "decimal literal preserved: {texts:?}");
+    assert!(
+        texts.iter().any(|t| t == "Decimal(1)"),
+        "integer literal widened without loss: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("2.5")),
+        "decimal literal preserved: {texts:?}"
+    );
 }
 
 #[test]

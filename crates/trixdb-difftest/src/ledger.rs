@@ -39,7 +39,9 @@ fn valid_signature(text: &str) -> bool {
             !kind.is_empty()
                 && kind.chars().all(|c| c.is_ascii_lowercase() || c == '-')
                 && digest.len() == 16
-                && digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                && digest
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         }
         None => false,
     }
@@ -79,7 +81,9 @@ pub fn parse(text: &str, source: &str) -> Result<Ledger, String> {
             )
         })?;
         if !valid_signature(signature) {
-            return Err(format!("{source}:{line}: malformed signature `{signature}`"));
+            return Err(format!(
+                "{source}:{line}: malformed signature `{signature}`"
+            ));
         }
         if crate::compare::is_infrastructure(signature) {
             return Err(format!(
@@ -88,7 +92,9 @@ pub fn parse(text: &str, source: &str) -> Result<Ledger, String> {
             ));
         }
         if !case.contains("::") {
-            return Err(format!("{source}:{line}: case id `{case}` is not group::name"));
+            return Err(format!(
+                "{source}:{line}: case id `{case}` is not group::name"
+            ));
         }
         let entry = Entry {
             key: CaseKey {
@@ -153,7 +159,10 @@ pub fn judge(
     let mut j = Judgement::default();
     for e in &ledger.entries {
         if crate::compare::is_infrastructure(&e.signature) {
-            j.rejected.push(format!("line {}: infrastructure signature `{}` cannot be ledgered", e.line, e.signature));
+            j.rejected.push(format!(
+                "line {}: infrastructure signature `{}` cannot be ledgered",
+                e.line, e.signature
+            ));
         }
         if e.key.profile != run.profile {
             j.rejected.push(format!(
@@ -170,7 +179,10 @@ pub fn judge(
             ));
         }
         if !corpus_cases.contains(&e.key.case) {
-            j.rejected.push(format!("line {}: stale entry, no case `{}` in the corpus", e.line, e.key.case));
+            j.rejected.push(format!(
+                "line {}: stale entry, no case `{}` in the corpus",
+                e.line, e.key.case
+            ));
         }
     }
     if !j.rejected.is_empty() {
@@ -188,12 +200,19 @@ pub fn judge(
                 continue;
             }
             if pinned.is_empty() {
-                j.problems.push(format!("new failure: {case} {target} {} {sig}", stage.label()));
+                j.problems.push(format!(
+                    "new failure: {case} {target} {} {sig}",
+                    stage.label()
+                ));
             } else {
                 j.problems.push(format!(
                     "changed signature: {case} {target} {}: expected {}, got {sig}",
                     stage.label(),
-                    pinned.iter().map(|e| e.signature.as_str()).collect::<Vec<_>>().join(" or ")
+                    pinned
+                        .iter()
+                        .map(|e| e.signature.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" or ")
                 ));
             }
         }
@@ -201,8 +220,14 @@ pub fn judge(
     // Entries the run did not reproduce.
     for e in &ledger.entries {
         let key = (e.key.case.clone(), e.key.target.clone(), e.key.stage);
-        let ran = run.executed.contains(&(e.key.case.clone(), e.key.target.clone()));
-        if run.failures.get(&key).is_some_and(|s| s.contains(&e.signature)) {
+        let ran = run
+            .executed
+            .contains(&(e.key.case.clone(), e.key.target.clone()));
+        if run
+            .failures
+            .get(&key)
+            .is_some_and(|s| s.contains(&e.signature))
+        {
             j.known += 1;
         } else if !ran {
             j.unexercised += 1;
@@ -210,7 +235,12 @@ pub fn judge(
             // The key still fails, with other signatures only. Reported as
             // changed above when unpinned; a pinned sibling must not hide
             // that this entry no longer reproduces.
-            let still_pinned = seen.iter().all(|sig| ledger.entries.iter().any(|o| o.key == e.key && o.signature == *sig));
+            let still_pinned = seen.iter().all(|sig| {
+                ledger
+                    .entries
+                    .iter()
+                    .any(|o| o.key == e.key && o.signature == *sig)
+            });
             if still_pinned {
                 j.problems.push(format!(
                     "stale signature: {} {} {} no longer reproduces {} (run saw {})",
@@ -242,7 +272,10 @@ pub fn judge(
 
 /// The text `--write-ledger` produces: a review artifact for the current
 /// failures, never applied to the ledger a run is judged by.
-pub fn render(run: &RunRecord, notes: &BTreeMap<(String, String, Stage, String), String>) -> String {
+pub fn render(
+    run: &RunRecord,
+    notes: &BTreeMap<(String, String, Stage, String), String>,
+) -> String {
     let mut out = format!("{HEADER}\n# profile {}\n", run.profile);
     let mut infra = 0;
     for ((case, target, stage), sigs) in &run.failures {
@@ -255,7 +288,11 @@ pub fn render(run: &RunRecord, notes: &BTreeMap<(String, String, Stage, String),
                 .get(&(case.clone(), target.clone(), *stage, sig.clone()))
                 .map(|n| n.replace('\n', " "))
                 .unwrap_or_default();
-            out.push_str(&format!("{} {case} {target} {} {sig}  # {note}\n", run.profile, stage.label()));
+            out.push_str(&format!(
+                "{} {case} {target} {} {sig}  # {note}\n",
+                run.profile,
+                stage.label()
+            ));
         }
     }
     if infra > 0 {
@@ -273,9 +310,15 @@ mod tests {
         format!("{HEADER}\n{body}")
     }
     fn run(failing: &[(&str, &str, Stage, &str)], clean: &[(&str, &str, Stage)]) -> RunRecord {
-        let mut r = RunRecord { profile: "p".into(), ..Default::default() };
+        let mut r = RunRecord {
+            profile: "p".into(),
+            ..Default::default()
+        };
         for (c, t, s, sig) in failing {
-            r.failures.entry((c.to_string(), t.to_string(), *s)).or_default().insert(sig.to_string());
+            r.failures
+                .entry((c.to_string(), t.to_string(), *s))
+                .or_default()
+                .insert(sig.to_string());
             r.observed.insert((c.to_string(), t.to_string(), *s));
             r.executed.insert((c.to_string(), t.to_string()));
         }
@@ -292,12 +335,29 @@ mod tests {
 
     #[test]
     fn legacy_and_malformed_ledgers_are_refused() {
-        assert!(parse("g::a\ng::b@tns  # x\n", "f").unwrap_err().contains("historical"));
-        assert!(parse(&text("p g::a memory nowhere rows-differ:0123456789abcdef\n"), "f").is_err());
+        assert!(
+            parse("g::a\ng::b@tns  # x\n", "f")
+                .unwrap_err()
+                .contains("historical")
+        );
+        assert!(
+            parse(
+                &text("p g::a memory nowhere rows-differ:0123456789abcdef\n"),
+                "f"
+            )
+            .is_err()
+        );
         assert!(parse(&text("p g::a memory execute rows-differ\n"), "f").is_err());
-        assert!(parse(&text(&format!("p g::a memory execute {SIG}\np g::a memory execute {SIG}\n")), "f")
+        assert!(
+            parse(
+                &text(&format!(
+                    "p g::a memory execute {SIG}\np g::a memory execute {SIG}\n"
+                )),
+                "f"
+            )
             .unwrap_err()
-            .contains("duplicate"));
+            .contains("duplicate")
+        );
     }
 
     #[test]
@@ -308,15 +368,40 @@ mod tests {
         let j = judge(&l, &r, &cases(), TARGETS);
         assert!(j.clean() && j.known == 1, "{j:?}");
         // New failing target in a known case.
-        let r = run(&[("g::a", "tns", Stage::Execute, SIG), ("g::a", "memory", Stage::Execute, SIG)], &[]);
+        let r = run(
+            &[
+                ("g::a", "tns", Stage::Execute, SIG),
+                ("g::a", "memory", Stage::Execute, SIG),
+            ],
+            &[],
+        );
         assert!(judge(&l, &r, &cases(), TARGETS).problems[0].starts_with("new failure"));
         // Different stage is new, not covered.
-        let r = run(&[("g::a", "tns", Stage::Describe, SIG), ("g::a", "tns", Stage::Execute, SIG)], &[]);
+        let r = run(
+            &[
+                ("g::a", "tns", Stage::Describe, SIG),
+                ("g::a", "tns", Stage::Execute, SIG),
+            ],
+            &[],
+        );
         assert!(judge(&l, &r, &cases(), TARGETS).problems[0].contains("new failure"));
         // Changed signature.
-        let r = run(&[("g::a", "tns", Stage::Execute, "rows-differ:ffffffffffffffff")], &[]);
+        let r = run(
+            &[(
+                "g::a",
+                "tns",
+                Stage::Execute,
+                "rows-differ:ffffffffffffffff",
+            )],
+            &[],
+        );
         let j = judge(&l, &r, &cases(), TARGETS);
-        assert!(j.problems.iter().any(|p| p.starts_with("changed signature")), "{j:?}");
+        assert!(
+            j.problems
+                .iter()
+                .any(|p| p.starts_with("changed signature")),
+            "{j:?}"
+        );
         // Fixed needs an observation of that exact key.
         let r = run(&[], &[("g::a", "tns", Stage::Execute)]);
         assert!(judge(&l, &r, &cases(), TARGETS).problems[0].contains("unexpected pass"));

@@ -7,17 +7,16 @@ use std::sync::Arc;
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 use super::agg::AggState;
-use trixdb_ir::expr::{BoundExpr, SortKey};
-use trixdb_ir::spec::{AggregateSpec, FrameBound, WindowFunc, WindowSpec};
-use crate::operators::{
-    SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs,
-    compare_rows_for_sort,
-};
-use crate::spill::SpillScope;
 use super::{
     Executor, OperatorLimits, RowBuf, VolcanoExpr, compare_keys_for_sort, estimate_row_bytes,
     sort_domain,
 };
+use crate::operators::{
+    SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
+};
+use crate::spill::SpillScope;
+use trixdb_ir::expr::{BoundExpr, SortKey};
+use trixdb_ir::spec::{AggregateSpec, FrameBound, WindowFunc, WindowSpec};
 
 pub struct WindowExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
@@ -32,7 +31,7 @@ pub struct WindowExec<E: VolcanoExpr> {
     spilled_index_domains: Vec<Option<Domain>>,
 }
 
-impl<E: VolcanoExpr> WindowExec::<E> {
+impl<E: VolcanoExpr> WindowExec<E> {
     pub fn new(
         input: Box<dyn Executor>,
         specs: Vec<WindowSpec<E>>,
@@ -80,7 +79,7 @@ impl<E: VolcanoExpr> WindowExec::<E> {
     }
 }
 
-impl<E: VolcanoExpr> WindowExec::<E> {
+impl<E: VolcanoExpr> WindowExec<E> {
     fn flush_window_sorted(
         scope: &Arc<SpillScope>,
         rows: &mut Vec<Row>,
@@ -127,10 +126,7 @@ impl<E: VolcanoExpr> WindowExec::<E> {
             values.push(value);
             writer.push(&Row::new(values))?;
         }
-        let released: u64 = partition_rows
-            .iter()
-            .map(estimate_row_bytes)
-            .sum();
+        let released: u64 = partition_rows.iter().map(estimate_row_bytes).sum();
         self.limits.release_workspace(released);
         partition_rows.clear();
         Ok(())
@@ -277,8 +273,7 @@ impl<E: VolcanoExpr> WindowExec::<E> {
                         });
                         continue;
                     }
-                    self.limits
-                        .charge_workspace(bytes, "window")?;
+                    self.limits.charge_workspace(bytes, "window")?;
                     tuple_rows.push(tuple_row);
                 }
             }
@@ -428,22 +423,14 @@ fn sort_window_rows(
     error.map_or(Ok(()), Err)
 }
 
-fn partition_values_equal(
-    left: &[Value],
-    right: &[Value],
-    domains: &[Option<Domain>],
-) -> bool {
+fn partition_values_equal(left: &[Value], right: &[Value], domains: &[Option<Domain>]) -> bool {
     left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .zip(domains)
-            .all(|((a, b), domain)| {
-                compare_keys_for_sort(domain.as_ref(), a, b, false, false) == Ordering::Equal
-            })
+        && left.iter().zip(right).zip(domains).all(|((a, b), domain)| {
+            compare_keys_for_sort(domain.as_ref(), a, b, false, false) == Ordering::Equal
+        })
 }
 
-impl<E: VolcanoExpr> Executor for WindowExec::<E> {
+impl<E: VolcanoExpr> Executor for WindowExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -518,8 +505,7 @@ fn compare_order<E: VolcanoExpr>(
 ) -> Ordering {
     for (i, (key, domain)) in spec.order.iter().zip(&domains.order).enumerate() {
         let (x, y) = (&a.order[i], &b.order[i]);
-        let ordering =
-            compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first);
+        let ordering = compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first);
         if ordering.is_ne() {
             return ordering;
         }
@@ -527,7 +513,11 @@ fn compare_order<E: VolcanoExpr>(
     Ordering::Equal
 }
 
-fn evaluate<E: VolcanoExpr>(spec: &WindowSpec<E>, rows: &[Row], limits: &mut OperatorLimits) -> Result<Vec<Value>, DbError> {
+fn evaluate<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    rows: &[Row],
+    limits: &mut OperatorLimits,
+) -> Result<Vec<Value>, DbError> {
     let mut keys = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let eval = |e: &E| e.eval_row(row);
@@ -570,13 +560,22 @@ fn evaluate<E: VolcanoExpr>(spec: &WindowSpec<E>, rows: &[Row], limits: &mut Ope
         let mut peers = vec![(0, 0); partition.len()];
         let mut first = 0;
         for i in 1..=partition.len() {
-            if i == partition.len() || compare_order(spec, &domains, &partition[first], &partition[i]).is_ne()
+            if i == partition.len()
+                || compare_order(spec, &domains, &partition[first], &partition[i]).is_ne()
             {
                 peers[first..i].fill((first, i));
                 first = i;
             }
         }
-        partition_values(spec, rows, partition, &peers, &mut out, &mut *limits, &mut work)?;
+        partition_values(
+            spec,
+            rows,
+            partition,
+            &peers,
+            &mut out,
+            &mut *limits,
+            &mut work,
+        )?;
         start = end;
     }
     Ok(out)
@@ -736,16 +735,17 @@ fn partition_values<E: VolcanoExpr>(
                 tick(1)?;
                 let value = argument(spec, 0, &rows[key.index])?;
                 if !value.is_null() && total != 0.0 {
-                    out[key.index] = Value::Float64(
-                        E::value_to_f64(&value, "RATIO_TO_REPORT")? / total,
-                    );
+                    out[key.index] =
+                        Value::Float64(E::value_to_f64(&value, "RATIO_TO_REPORT")? / total);
                 }
             }
         }
         WindowFunc::<E>::Aggregate(aggregate) => {
             let aggregate: &AggregateSpec<E> = aggregate;
             // Frames that only grow reuse one running state.
-            let growing = spec.frame.is_none_or(|f| f.start == FrameBound::UnboundedPreceding);
+            let growing = spec
+                .frame
+                .is_none_or(|f| f.start == FrameBound::UnboundedPreceding);
             let mut state = AggState::<E>::new(aggregate);
             let mut filled = 0;
             for i in 0..n {

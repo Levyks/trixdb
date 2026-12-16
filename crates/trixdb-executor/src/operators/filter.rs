@@ -1,11 +1,10 @@
 //! Filtering, projection, scalar subqueries, ROWNUM, coercion, and limit operators.
 
-
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
-use trixdb_ir::expr::{ExprKind, BoundExpr, SubqueryValues};
-use trixdb_ir::SubqueryRunner;
 use crate::volcano::{Executor, OperatorLimits, RowBuf, estimate_row_bytes};
+use trixdb_ir::SubqueryRunner;
+use trixdb_ir::expr::{BoundExpr, ExprKind, SubqueryValues};
 
 pub struct FilterExec {
     input: Box<dyn Executor>,
@@ -522,7 +521,6 @@ impl Executor for RownumFilterExec {
     }
 }
 
-
 pub struct CoerceExec {
     input: Box<dyn Executor>,
     targets: Vec<DataType>,
@@ -531,7 +529,11 @@ pub struct CoerceExec {
 
 impl CoerceExec {
     pub fn new(input: Box<dyn Executor>, targets: Vec<DataType>, schema: Vec<ColumnMeta>) -> Self {
-        Self { input, targets, schema }
+        Self {
+            input,
+            targets,
+            schema,
+        }
     }
 
     fn coerce(value: &Value, target: &DataType) -> Result<Value, DbError> {
@@ -541,9 +543,7 @@ impl CoerceExec {
                 Ok(Value::Decimal(trixdb_core::Decimal::from(*v)))
             }
             (Value::Int64(v), DataType::Float64) => Ok(Value::Float64(*v as f64)),
-            (Value::Decimal(v), DataType::Float64) => Ok(Value::Float64(
-                v.to_f64(),
-            )),
+            (Value::Decimal(v), DataType::Float64) => Ok(Value::Float64(v.to_f64())),
             // Identity: the planner unifies only when the value already
             // inhabits the target domain.
             (value, _) => Ok(value.clone()),
@@ -687,11 +687,9 @@ impl Executor for ForUpdateExec {
                     DbError::Internal("FOR UPDATE missing underlying base row location".into())
                 })?;
             let (partition, row_key, prior_raw) = loc;
-            let acquired = self.lock_handle.lock_key(
-                (partition, row_key.clone()),
-                self.mode,
-                self.wait,
-            )?;
+            let acquired =
+                self.lock_handle
+                    .lock_key((partition, row_key.clone()), self.mode, self.wait)?;
             if !acquired {
                 // SKIP LOCKED skipped this row cleanly.
                 continue;

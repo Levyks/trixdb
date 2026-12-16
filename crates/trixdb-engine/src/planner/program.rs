@@ -16,17 +16,16 @@ use trixdb_planner::simplify;
 
 use crate::catalog::TableDef;
 use crate::config::LanguageState;
-use trixdb_ir::expr::{ExprRef, 
-    ExprKind,
-    AggregateSpec, BoundExpr, HierarchyExtras, HierarchyPath, SortKey, WindowFunc, WindowSpec,
-    child_exprs,
+use trixdb_ir::expr::{
+    AggregateSpec, BoundExpr, ExprKind, ExprRef, HierarchyExtras, HierarchyPath, SortKey,
+    WindowFunc, WindowSpec, child_exprs,
 };
 
 use super::compiled::{CompiledQuery, open_query};
 use super::direct::DirectPlan;
 use super::{
-    LogicalQuery, QueryColumnUsage, ReadContext, access_path, bind,
-    build_operators, map_bound_children,
+    LogicalQuery, QueryColumnUsage, ReadContext, access_path, bind, build_operators,
+    map_bound_children,
 };
 
 pub(crate) struct QueryProgram {
@@ -135,10 +134,7 @@ impl QueryProgram {
     /// The result columns of an execution in `ctx`, taken from its physical
     /// plan. No operator is built. A scalar subquery column is typed by the
     /// plan, not by the logical tree.
-    pub(crate) fn describe(
-        &self,
-        ctx: &ReadContext<'_, '_>,
-    ) -> Result<Vec<ColumnMeta>, DbError> {
+    pub(crate) fn describe(&self, ctx: &ReadContext<'_, '_>) -> Result<Vec<ColumnMeta>, DbError> {
         let physical = self.lower(ctx, &Frame::new(ctx))?;
         Ok(if physical.deferred_projection.is_some() {
             physical.output_schema
@@ -317,11 +313,7 @@ impl<'a> Frame<'a> {
     }
 
     fn fill(&self, expr: BoundExpr) -> Result<BoundExpr, DbError> {
-        if let ExprKind::BindSlot {
-            index,
-            data_type,
-        } = expr.node()
-        {
+        if let ExprKind::BindSlot { index, data_type } = expr.node() {
             let Some(raw) = self.binds.get(*index) else {
                 return Err(DbError::TypeMismatch(format!(
                     "bind requires value at index {index}, but only {} values were supplied",
@@ -335,13 +327,15 @@ impl<'a> Frame<'a> {
                 other => other.clone(),
             };
             // A slot carries a type only when the caller declared one.
-            let declared = (*data_type != (trixdb_core::DataType::Varchar { max_len: None })).then_some(data_type);
+            let declared = (*data_type != (trixdb_core::DataType::Varchar { max_len: None }))
+                .then_some(data_type);
             return Ok(crate::expr::typed_bind(normalized, declared));
         }
         if let ExprKind::Outer { index, .. } = expr.node() {
-            let value = self.outer.get(*index).cloned().ok_or_else(|| {
-                DbError::Internal(format!("outer column {index} has no value"))
-            })?;
+            let value =
+                self.outer.get(*index).cloned().ok_or_else(|| {
+                    DbError::Internal(format!("outer column {index} has no value"))
+                })?;
             return Ok(BoundExpr::literal(value));
         }
         if let ExprKind::RuntimeSlot { slot, .. } = expr.node() {

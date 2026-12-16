@@ -8,30 +8,30 @@ pub use trixdb_ir as ir;
 pub use trixdb_ir::controls;
 pub use trixdb_rowstore::keyutil;
 
-pub mod classify;
-mod db_upgrade;
-pub mod auth;
 pub mod account;
-pub mod password;
+pub mod auth;
+pub mod classify;
 pub mod config;
 pub mod constraints;
+mod db_upgrade;
 pub mod ddl;
+mod definitions;
 pub mod dialect;
 pub mod dml;
 pub mod expr;
 mod mutation_program;
-mod definitions;
 pub mod parser;
+pub mod password;
 pub mod planner;
 pub mod prepared;
+pub mod rights;
 pub mod rowstore;
+pub mod security;
 pub mod session;
 pub mod subquery_runner;
-pub mod rights;
+pub mod sysrel;
 pub(crate) mod trigger;
 mod upsert;
-pub mod security;
-pub mod sysrel;
 
 use trixdb_core::DbError;
 use trixdb_storage::Storage;
@@ -40,35 +40,35 @@ pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
 pub use trixdb_core::{Scope, ScopeId, TxnState};
 
 // Re-export the engine runtime types owned by the engine layer.
-pub use trixdb_catalog::{
-    CatalogHeader, CatalogInspection, CatalogState, CreationContext, FeatureBits, RightsPolicy,
-    inspect_catalog,
-};
-pub use db_upgrade::upgrade_database_catalog;
-#[cfg(feature = "redb")]
-pub use db_upgrade::{inspect_database_directory, upgrade_database_directory};
-pub use controls::{PlanControls, PlanInstrumentation, PlanStats, PlanStatsSnapshot};
-pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
 pub use auth::{
     AuthenticatedIdentity, DevCredentials, ListenerAuth, LoginTicket, PrincipalLease,
     is_literal_loopback, validate_listener_bind,
 };
+pub use controls::{PlanControls, PlanInstrumentation, PlanStats, PlanStatsSnapshot};
+pub use db_upgrade::upgrade_database_catalog;
+#[cfg(feature = "redb")]
+pub use db_upgrade::{inspect_database_directory, upgrade_database_directory};
 pub use dialect::fold_unquoted;
-pub use trixdb_dialect_oracle::script::{is_plsql_block, is_program_unit_ddl, split_statements};
 pub use parser::parse_statement;
+pub use trixdb_catalog::{
+    CatalogHeader, CatalogInspection, CatalogState, CreationContext, FeatureBits, RightsPolicy,
+    inspect_catalog,
+};
+pub use trixdb_dialect_oracle::script::{is_plsql_block, is_program_unit_ddl, split_statements};
+pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
 /// One OUT value of a procedural block, with the session's cursor type.
 pub type VarValue = trixdb_dialect_oracle::plsql::VarValue<prepared::QueryCursor>;
+pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
 pub use prepared::{
     BatchFailure, BatchMode, BindKind, BoundParam, Description, Execution,
     Execution as StatementExecution, FetchLimits, FetchedBatch, MutationResult, Outcome,
-    OwnedRowIter, ParameterMeta, Prepared, QueryCursor, ResultColumn, SessionStatus,
-    StatementKind, StatementRef, value_cost,
+    OwnedRowIter, ParameterMeta, Prepared, QueryCursor, ResultColumn, SessionStatus, StatementKind,
+    StatementRef, value_cost,
 };
-pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
 pub use session::prepared::validate_bound_params;
-pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
-pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
 pub use session::{Engine, IsolationLevel, Session, SweepReport};
+pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
+pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
 pub use trixdb_storage::{MemoryImage, RedbDurability as Durability};
 
 /// Oracle client rendering of semantic conditions, for protocol adapters.

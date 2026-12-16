@@ -58,8 +58,13 @@ pub enum ZonePolicy {
 /// Interval specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IntervalSpec {
-    YearToMonth { year_precision: u8 },
-    DayToSecond { day_precision: u8, frac_precision: u8 },
+    YearToMonth {
+        year_precision: u8,
+    },
+    DayToSecond {
+        day_precision: u8,
+        frac_precision: u8,
+    },
 }
 
 /// Canonical logical domain of a column or expression (G10.A).
@@ -264,11 +269,9 @@ impl Domain {
             IntervalSpec::DayToSecond {
                 day_precision,
                 frac_precision,
-            } if day_precision > 9 || frac_precision > 9 => {
-                Err(DbError::TypeMismatch(format!(
-                    "interval precision out of range: day={day_precision}, fraction={frac_precision}"
-                )))
-            }
+            } if day_precision > 9 || frac_precision > 9 => Err(DbError::TypeMismatch(format!(
+                "interval precision out of range: day={day_precision}, fraction={frac_precision}"
+            ))),
             spec => Ok(Self::Interval(spec)),
         }
     }
@@ -278,9 +281,7 @@ impl Domain {
         match self {
             Self::Signed { bits } => Self::signed(*bits).map(|_| ()),
             Self::Unsigned { bits } => Self::unsigned(*bits).map(|_| ()),
-            Self::Decimal { precision, scale } => {
-                Self::decimal(*precision, *scale).map(|_| ())
-            }
+            Self::Decimal { precision, scale } => Self::decimal(*precision, *scale).map(|_| ()),
             Self::BinaryFloat { .. } => Ok(()),
             Self::Text {
                 limit,
@@ -290,9 +291,7 @@ impl Domain {
             } => Self::text(*limit, *unit, *padding, *collation).map(|_| ()),
             Self::Binary { limit, padding } => Self::binary(*limit, *padding).map(|_| ()),
             Self::CalendarDate | Self::Json | Self::Uuid | Self::Bool => Ok(()),
-            Self::DateTime { precision, zone } => {
-                Self::date_time(*precision, *zone).map(|_| ())
-            }
+            Self::DateTime { precision, zone } => Self::date_time(*precision, *zone).map(|_| ()),
             Self::Time { precision } => Self::time(*precision).map(|_| ()),
             Self::Year { min, max, zero } => Self::year(*min, *max, *zero).map(|_| ()),
             Self::Enum(members) => Self::enum_domain(members.clone()).map(|_| ()),
@@ -349,9 +348,7 @@ impl Domain {
             // Oracle DATE is whole-second precision. MySQL DATE maps to the
             // distinct CalendarDate domain.
             DataType::Date => Self::date_time(0, ZonePolicy::Local),
-            DataType::Timestamp { precision } => {
-                Self::date_time(*precision, ZonePolicy::Local)
-            }
+            DataType::Timestamp { precision } => Self::date_time(*precision, ZonePolicy::Local),
             DataType::DateOnly => Ok(Self::calendar_date()),
             DataType::TimestampTz { precision } => {
                 Self::date_time(*precision, ZonePolicy::StoredOffset)
@@ -360,11 +357,9 @@ impl Domain {
                 Self::date_time(*precision, ZonePolicy::Instant)
             }
             DataType::Time { precision } => Self::time(*precision),
-            DataType::IntervalYm { precision } => {
-                Self::interval(IntervalSpec::YearToMonth {
-                    year_precision: *precision,
-                })
-            }
+            DataType::IntervalYm { precision } => Self::interval(IntervalSpec::YearToMonth {
+                year_precision: *precision,
+            }),
             DataType::IntervalDs {
                 day_precision,
                 fraction_precision,
@@ -408,10 +403,7 @@ impl Domain {
             "mediumint" => int_width(24),
             "int" | "integer" => int_width(32),
             "bigint" => int_width(64),
-            "float" => Ok(Self::binary_float(
-                FloatWidth::F32,
-                SpecialPolicy::Reject,
-            )),
+            "float" => Ok(Self::binary_float(FloatWidth::F32, SpecialPolicy::Reject)),
             "double" | "real" => Ok(Self::binary_float(
                 FloatWidth::F64,
                 SpecialPolicy::AllowIeee,
@@ -426,8 +418,8 @@ impl Domain {
                     Self::decimal(precision, scale)
                 }
             },
-            "date" | "datetime" | "timestamp" | "time" | "json" | "uuid" | "enum"
-            | "boolean" | "bool" => {
+            "date" | "datetime" | "timestamp" | "time" | "json" | "uuid" | "enum" | "boolean"
+            | "bool" => {
                 if base == "bool" || base == "boolean" {
                     Ok(Self::Bool)
                 } else {
@@ -457,16 +449,20 @@ impl Domain {
                 ),
                 _ => {
                     let limit = parse_declared_u32(&lower).or(Some(1));
-                    Self::text(limit, LengthUnit::Characters, Pad::None, CollationId::Binary)
+                    Self::text(
+                        limit,
+                        LengthUnit::Characters,
+                        Pad::None,
+                        CollationId::Binary,
+                    )
                 }
             },
             // `BINARY(n)` / `VARBINARY(n)` limits are byte counts and are
             // enforced on assignment. A shorter `BINARY(n)` value is stored
             // zero-filled to `n` bytes.
-            "binary" if *data_type == DataType::Bytes => Self::binary(
-                parse_declared_u32(&lower).or(Some(1)),
-                Pad::ZeroRight,
-            ),
+            "binary" if *data_type == DataType::Bytes => {
+                Self::binary(parse_declared_u32(&lower).or(Some(1)), Pad::ZeroRight)
+            }
             "varbinary" if *data_type == DataType::Bytes => {
                 Self::binary(parse_declared_u32(&lower), Pad::None)
             }
@@ -488,7 +484,10 @@ impl Domain {
                 let resolved = Self::from_data_type_and_declared(data_type, declared)?;
                 Ok((resolved, DomainProvenance::Declaration))
             }
-            None => Ok((Self::from_data_type(data_type)?, DomainProvenance::LegacyUnknown)),
+            None => Ok((
+                Self::from_data_type(data_type)?,
+                DomainProvenance::LegacyUnknown,
+            )),
         }
     }
 
@@ -530,10 +529,9 @@ impl Domain {
             return Ok(Value::Null);
         }
         let normalized = match (self, value) {
-            (
-                Self::Signed { .. } | Self::Unsigned { .. },
-                Value::Bool(flag),
-            ) => Value::Int64(i64::from(flag)),
+            (Self::Signed { .. } | Self::Unsigned { .. }, Value::Bool(flag)) => {
+                Value::Int64(i64::from(flag))
+            }
             (Self::Year { .. }, Value::Decimal(v)) => {
                 if !v.is_integer() {
                     return Err(self.out_of_range(column));
@@ -598,9 +596,7 @@ impl Domain {
                 Ok(value)
             }
             (Self::Unsigned { bits }, Value::Int64(v)) => {
-                if *v < 0
-                    || Self::unsigned_max(*bits).is_none_or(|max| (*v as u128) > max)
-                {
+                if *v < 0 || Self::unsigned_max(*bits).is_none_or(|max| (*v as u128) > max) {
                     return Err(self.out_of_range(column));
                 }
                 Ok(value)
@@ -610,32 +606,17 @@ impl Domain {
                     return Err(self.out_of_range(column));
                 };
                 let max_decimal = Decimal::from(max as u64);
-                if !number.is_integer()
-                    || number.is_sign_negative()
-                    || *number > max_decimal
-                {
+                if !number.is_integer() || number.is_sign_negative() || *number > max_decimal {
                     return Err(self.out_of_range(column));
                 }
                 Ok(value)
             }
-            (
-                Self::Decimal {
-                    precision,
-                    scale,
-                },
-                Value::Int64(v),
-            ) => {
+            (Self::Decimal { precision, scale }, Value::Int64(v)) => {
                 let number = Decimal::from(*v);
                 self.validate_decimal(column, *precision, *scale, number)?;
                 Ok(value)
             }
-            (
-                Self::Decimal {
-                    precision,
-                    scale,
-                },
-                Value::Decimal(number),
-            ) => {
+            (Self::Decimal { precision, scale }, Value::Decimal(number)) => {
                 self.validate_decimal(column, *precision, *scale, *number)?;
                 Ok(value)
             }
@@ -704,8 +685,7 @@ impl Domain {
             (Self::Text { limit: None, .. }, Value::Varchar(_)) => Ok(value),
             (
                 Self::Binary {
-                    limit: Some(limit),
-                    ..
+                    limit: Some(limit), ..
                 },
                 Value::Bytes(bytes),
             ) => {
@@ -792,7 +772,10 @@ impl Domain {
                     declared: "decimal".into(),
                 },
             },
-            Self::BinaryFloat { width: FloatWidth::F32, .. } => RangeDomain::DeclaredType {
+            Self::BinaryFloat {
+                width: FloatWidth::F32,
+                ..
+            } => RangeDomain::DeclaredType {
                 declared: "float".into(),
             },
             Self::Year { .. } => RangeDomain::DeclaredType {
@@ -848,9 +831,7 @@ impl Domain {
             )
             | (Self::Time { .. }, Value::Time(_))
             | (Self::Interval(IntervalSpec::YearToMonth { .. }), Value::IntervalYm(_))
-            | (Self::Interval(IntervalSpec::DayToSecond { .. }), Value::IntervalDs(_)) => {
-                Ok(value)
-            }
+            | (Self::Interval(IntervalSpec::DayToSecond { .. }), Value::IntervalDs(_)) => Ok(value),
             (Self::Json, Value::Varchar(_)) => Ok(value),
             (
                 Self::Text {
@@ -878,11 +859,9 @@ impl Domain {
             return Ok(None);
         }
         match (self, left, right) {
-            (
-                Self::Text { collation, .. },
-                Value::Varchar(a),
-                Value::Varchar(b),
-            ) => Ok(Some(collation_cmp(*collation, a, b))),
+            (Self::Text { collation, .. }, Value::Varchar(a), Value::Varchar(b)) => {
+                Ok(Some(collation_cmp(*collation, a, b)))
+            }
             (
                 Self::Signed { .. }
                 | Self::Unsigned { .. }
@@ -1099,9 +1078,7 @@ fn parse_declared_decimal(lower: &str) -> (Option<u8>, Option<i16>) {
     };
     let body = &lower[open + 1..open + 1 + close];
     let mut parts = body.split(',');
-    let precision = parts
-        .next()
-        .and_then(|text| text.trim().parse::<u8>().ok());
+    let precision = parts.next().and_then(|text| text.trim().parse::<u8>().ok());
     let scale = parts
         .next()
         .and_then(|text| text.trim().parse::<i16>().ok());
@@ -1375,10 +1352,16 @@ mod domain_tests {
 
     #[test]
     fn bounds_do_not_shift_by_width() {
-        assert_eq!(Domain::signed_bounds(64), Some((i64::MIN as i128, i64::MAX as i128)));
+        assert_eq!(
+            Domain::signed_bounds(64),
+            Some((i64::MIN as i128, i64::MAX as i128))
+        );
         assert_eq!(Domain::unsigned_max(64), Some(u64::MAX as u128));
         assert_eq!(Domain::unsigned_max(24), Some((1 << 24) - 1));
-        assert_eq!(Domain::signed_bounds(24), Some((-(1i128 << 23), (1i128 << 23) - 1)));
+        assert_eq!(
+            Domain::signed_bounds(24),
+            Some((-(1i128 << 23), (1i128 << 23) - 1))
+        );
     }
 
     #[test]
@@ -1397,8 +1380,14 @@ mod domain_tests {
             Value::Int64(2001)
         );
         assert!(domain.enforce("yr", Value::Int64(99)).is_err());
-        assert_eq!(domain.enforce("yr", Value::Int64(1999)).unwrap(), Value::Int64(1999));
-        assert_eq!(domain.enforce("yr", Value::Int64(0)).unwrap(), Value::Int64(0));
+        assert_eq!(
+            domain.enforce("yr", Value::Int64(1999)).unwrap(),
+            Value::Int64(1999)
+        );
+        assert_eq!(
+            domain.enforce("yr", Value::Int64(0)).unwrap(),
+            Value::Int64(0)
+        );
     }
 
     #[test]
@@ -1414,8 +1403,15 @@ mod domain_tests {
     #[test]
     fn decimal_integral_int64_retains_metadata_and_check_after_rounding() {
         let domain = Domain::decimal(Some(5), Some(2)).unwrap();
-        assert_eq!(domain.enforce("n", Value::Int64(12)).unwrap(), Value::Int64(12));
-        assert!(domain.enforce("n", Value::Varchar("1.234".parse().unwrap())).is_err());
+        assert_eq!(
+            domain.enforce("n", Value::Int64(12)).unwrap(),
+            Value::Int64(12)
+        );
+        assert!(
+            domain
+                .enforce("n", Value::Varchar("1.234".parse().unwrap()))
+                .is_err()
+        );
         let over = Value::Decimal("1000".parse().unwrap());
         assert!(domain.enforce("n", over).is_err());
     }
@@ -1433,8 +1429,7 @@ mod domain_tests {
 
     #[test]
     fn declared_binary_width_is_a_byte_limit() {
-        let domain =
-            Domain::from_data_type_and_declared(&DataType::Bytes, "varbinary(2)").unwrap();
+        let domain = Domain::from_data_type_and_declared(&DataType::Bytes, "varbinary(2)").unwrap();
         assert!(domain.enforce("b", Value::Bytes(vec![0, 1])).is_ok());
         assert!(domain.enforce("b", Value::Bytes(vec![0, 1, 2])).is_err());
         assert!(Domain::binary(None, Pad::SpaceRight).is_err());
@@ -1454,7 +1449,11 @@ mod domain_tests {
             domain.normalize_input("b", Value::Bytes(vec![7])).unwrap(),
             Value::Bytes(vec![7, 0, 0, 0])
         );
-        assert!(domain.normalize_input("b", Value::Bytes(vec![0; 5])).is_err());
+        assert!(
+            domain
+                .normalize_input("b", Value::Bytes(vec![0; 5]))
+                .is_err()
+        );
         assert_eq!(
             probe_domain_key(&DataType::Bytes, &domain, &Value::Bytes(vec![7])),
             None
@@ -1477,8 +1476,16 @@ mod domain_tests {
         // Bytes, not characters.
         assert!(tiny.enforce("t", Value::Varchar("é".repeat(128))).is_err());
         let plain = text("text");
-        assert!(plain.enforce("t", Value::Varchar("x".repeat(65_535))).is_ok());
-        assert!(plain.enforce("t", Value::Varchar("x".repeat(65_536))).is_err());
+        assert!(
+            plain
+                .enforce("t", Value::Varchar("x".repeat(65_535)))
+                .is_ok()
+        );
+        assert!(
+            plain
+                .enforce("t", Value::Varchar("x".repeat(65_536)))
+                .is_err()
+        );
         let blob = Domain::from_data_type_and_declared(&DataType::Bytes, "tinyblob").unwrap();
         assert!(blob.enforce("b", Value::Bytes(vec![0; 255])).is_ok());
         assert!(blob.enforce("b", Value::Bytes(vec![0; 256])).is_err());

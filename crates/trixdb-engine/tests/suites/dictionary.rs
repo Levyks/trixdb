@@ -53,9 +53,7 @@ fn all_users_contains_session_user_with_stable_id() {
     assert!(!result.is_empty());
     let schema = session_schema(&mut session);
     assert!(
-        result
-            .iter()
-            .any(|row| varchar(&row[0]) == schema),
+        result.iter().any(|row| varchar(&row[0]) == schema),
         "session user {schema} missing from ALL_USERS: {result:?}"
     );
     // Sorted-ordinal ids: unique and positive.
@@ -122,7 +120,11 @@ fn all_objects_joins_with_all_tables_through_normal_planner() {
         "SELECT o.OBJECT_TYPE FROM ALL_OBJECTS o JOIN ALL_TABLES t \
          ON o.OBJECT_NAME = t.TABLE_NAME WHERE o.OBJECT_NAME = 'ITEMS'",
     );
-    assert_eq!(result.len(), 1, "join must produce exactly one row: {result:?}");
+    assert_eq!(
+        result.len(),
+        1,
+        "join must produce exactly one row: {result:?}"
+    );
     assert_eq!(varchar(&result[0][0]), "TABLE");
 }
 
@@ -290,7 +292,11 @@ fn constraints_cover_check_not_null_and_foreign_key_with_columns() {
         .find(|r| varchar(&r[0]) == "CHK_EMP_SAL")
         .expect("CHK_EMP_SAL missing");
     assert_eq!(varchar(&chk[1]), "C");
-    assert!(varchar(&chk[2]).contains("salary > 0"), "check sql: {:?}", chk[2]);
+    assert!(
+        varchar(&chk[2]).contains("salary > 0"),
+        "check sql: {:?}",
+        chk[2]
+    );
     assert_eq!(varchar(&chk[6]), "USER NAME");
     assert!(matches!(chk[7], Value::Null));
 
@@ -327,7 +333,9 @@ fn constraints_cover_check_not_null_and_foreign_key_with_columns() {
     assert!(has_col("FK_EMP_DEPT", "DEPT_ID", Some(1)), "{cons_cols:?}");
     assert!(has_col("CHK_EMP_SAL", "SALARY", None), "{cons_cols:?}");
     assert!(
-        cons_cols.iter().any(|r| varchar(&r[1]) == "EMAIL" && matches!(r[2], Value::Null)),
+        cons_cols
+            .iter()
+            .any(|r| varchar(&r[1]) == "EMAIL" && matches!(r[2], Value::Null)),
         "NOT NULL column missing in USER_CONS_COLUMNS: {cons_cols:?}"
     );
 }
@@ -390,7 +398,9 @@ fn privilege_filtering_gates_user_all_and_dba_views() {
     assert!(all_seqs.is_empty(), "ungranted seq hidden: {all_seqs:?}");
     let all_objs = rows(&mut bob, "SELECT OBJECT_NAME FROM ALL_OBJECTS");
     assert!(
-        all_objs.iter().all(|r| varchar(&r[0]).starts_with("BOB_OWN") || varchar(&r[0]).starts_with("SYS_C")),
+        all_objs
+            .iter()
+            .all(|r| varchar(&r[0]).starts_with("BOB_OWN") || varchar(&r[0]).starts_with("SYS_C")),
         "ungranted SCOTT objects leaked into ALL_OBJECTS: {all_objs:?}"
     );
     let all_cons = rows(&mut bob, "SELECT TABLE_NAME FROM ALL_CONSTRAINTS");
@@ -434,7 +444,10 @@ fn privilege_filtering_gates_user_all_and_dba_views() {
     assert_eq!(
         all_tabs,
         vec![
-            vec![Value::Varchar("BOB".into()), Value::Varchar("BOB_OWN".into())],
+            vec![
+                Value::Varchar("BOB".into()),
+                Value::Varchar("BOB_OWN".into())
+            ],
             vec![Value::Varchar("SCOTT".into()), Value::Varchar("EMP".into())],
         ]
     );
@@ -446,7 +459,10 @@ fn privilege_filtering_gates_user_all_and_dba_views() {
             Value::Varchar("EMP_V".into())
         ]]
     );
-    let all_seqs = rows(&mut bob, "SELECT SEQUENCE_OWNER, SEQUENCE_NAME FROM ALL_SEQUENCES");
+    let all_seqs = rows(
+        &mut bob,
+        "SELECT SEQUENCE_OWNER, SEQUENCE_NAME FROM ALL_SEQUENCES",
+    );
     assert_eq!(
         all_seqs,
         vec![vec![
@@ -487,15 +503,21 @@ fn privilege_filtering_gates_user_all_and_dba_views() {
     );
 
     // ALTER SESSION SET CURRENT_SCHEMA changes resolution, NOT USER_* ownership.
-    bob.execute("ALTER SESSION SET CURRENT_SCHEMA = scott", &[]).unwrap();
+    bob.execute("ALTER SESSION SET CURRENT_SCHEMA = scott", &[])
+        .unwrap();
     let user_tabs_after = rows(&mut bob, "SELECT TABLE_NAME FROM USER_TABLES");
-    assert_eq!(user_tabs_after, vec![vec![Value::Varchar("BOB_OWN".into())]]);
+    assert_eq!(
+        user_tabs_after,
+        vec![vec![Value::Varchar("BOB_OWN".into())]]
+    );
     let user_u_after = rows(&mut bob, "SELECT USERNAME FROM USER_USERS");
     assert_eq!(user_u_after, vec![vec![Value::Varchar("BOB".into())]]);
 
     // Revoking removes visibility from ALL_*.
     admin.execute("REVOKE SELECT ON emp FROM bob", &[]).unwrap();
-    admin.execute("REVOKE SELECT ON emp_v FROM PUBLIC", &[]).unwrap();
+    admin
+        .execute("REVOKE SELECT ON emp_v FROM PUBLIC", &[])
+        .unwrap();
     bob.commit().unwrap();
     let all_tabs_after = rows(&mut bob, "SELECT TABLE_NAME FROM ALL_TABLES");
     assert_eq!(all_tabs_after, vec![vec![Value::Varchar("BOB_OWN".into())]]);
@@ -504,15 +526,26 @@ fn privilege_filtering_gates_user_all_and_dba_views() {
     // Granting DBA unlocks DBA_* across all schemas.
     admin.execute("GRANT DBA TO bob", &[]).unwrap();
     bob.commit().unwrap();
-    let dba_tabs = rows(&mut bob, "SELECT OWNER, TABLE_NAME FROM DBA_TABLES ORDER BY OWNER, TABLE_NAME");
+    let dba_tabs = rows(
+        &mut bob,
+        "SELECT OWNER, TABLE_NAME FROM DBA_TABLES ORDER BY OWNER, TABLE_NAME",
+    );
     assert_eq!(dba_tabs.len(), 2, "DBA sees BOB_OWN + EMP: {dba_tabs:?}");
-    let dba_users = rows(&mut bob, "SELECT USERNAME, ACCOUNT_STATUS FROM DBA_USERS ORDER BY USERNAME");
+    let dba_users = rows(
+        &mut bob,
+        "SELECT USERNAME, ACCOUNT_STATUS FROM DBA_USERS ORDER BY USERNAME",
+    );
     assert!(
-        dba_users.iter().any(|r| varchar(&r[0]) == "CAROL" && varchar(&r[1]) == "OPEN"),
+        dba_users
+            .iter()
+            .any(|r| varchar(&r[0]) == "CAROL" && varchar(&r[1]) == "OPEN"),
         "DBA_USERS must list CAROL: {dba_users:?}"
     );
     // Unrestricted embedded owner can also query DBA_* directly.
-    let admin_dba = rows(&mut admin, "SELECT TABLE_NAME FROM DBA_TABLES ORDER BY TABLE_NAME");
+    let admin_dba = rows(
+        &mut admin,
+        "SELECT TABLE_NAME FROM DBA_TABLES ORDER BY TABLE_NAME",
+    );
     assert_eq!(admin_dba.len(), 2);
 }
 
@@ -599,7 +632,9 @@ fn lazy_dictionary_streaming_supports_early_close_on_large_catalog() {
     for i in 0..50 {
         session
             .execute(
-                &format!("CREATE TABLE lazy_t_{i:02} (id NUMBER PRIMARY KEY, a NUMBER, b VARCHAR2(10))"),
+                &format!(
+                    "CREATE TABLE lazy_t_{i:02} (id NUMBER PRIMARY KEY, a NUMBER, b VARCHAR2(10))"
+                ),
                 &[],
             )
             .unwrap();

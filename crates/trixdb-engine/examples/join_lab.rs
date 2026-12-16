@@ -175,7 +175,10 @@ fn shapes(session: &mut Session, rounds: usize) {
         disable_join_lookup: true,
         ..PlanControls::default()
     };
-    for (label, filter) in [("one-branch", "a.branch = 7"), ("all-outer", "a.branch >= 0")] {
+    for (label, filter) in [
+        ("one-branch", "a.branch = 7"),
+        ("all-outer", "a.branch >= 0"),
+    ] {
         for (kind, select) in [("count", "COUNT(*)"), ("project", "a.id, t.amount_cents")] {
             let sql = format!(
                 "SELECT {select} FROM bench_accounts a JOIN bench_audit t \

@@ -120,10 +120,12 @@ async fn bootstrap_admin_creates_once_and_preserves_rotated_password_across_reop
 async fn db_verifiers_and_privileges_and_rotation_work_over_tns() {
     let db = Database::in_memory().unwrap();
     {
-        let mut owner = db.session_with(SessionConfig {
-            schema: "APP".into(),
-            ..SessionConfig::oracle()
-        }).unwrap();
+        let mut owner = db
+            .session_with(SessionConfig {
+                schema: "APP".into(),
+                ..SessionConfig::oracle()
+            })
+            .unwrap();
         owner
             .execute(
                 "CREATE TABLE sim_data (id NUMBER PRIMARY KEY, val VARCHAR2(50))",
@@ -260,12 +262,17 @@ async fn db_verifiers_and_privileges_and_rotation_work_over_tns() {
 async fn read_only_listener_blocks_mutations_even_for_dba_admin() {
     let db = Database::in_memory().unwrap();
     {
-        let mut s = db.session_with(SessionConfig {
-            schema: "APP".into(),
-            ..SessionConfig::oracle()
-        }).unwrap();
-        s.execute("CREATE TABLE sim_tbl (id NUMBER PRIMARY KEY, n NUMBER)", &[])
+        let mut s = db
+            .session_with(SessionConfig {
+                schema: "APP".into(),
+                ..SessionConfig::oracle()
+            })
             .unwrap();
+        s.execute(
+            "CREATE TABLE sim_tbl (id NUMBER PRIMARY KEY, n NUMBER)",
+            &[],
+        )
+        .unwrap();
         s.execute("INSERT INTO sim_tbl VALUES (1, 42)", &[])
             .unwrap();
         s.execute("CREATE VIEW sim_view AS SELECT id, n FROM sim_tbl", &[])
@@ -339,10 +346,12 @@ fn database_ensure_bootstrap_admin_is_idempotent() {
     db.ensure_bootstrap_admin("admin", "pw_one").unwrap();
     // Second call does not overwrite or error.
     db.ensure_bootstrap_admin("ADMIN", "pw_two").unwrap();
-    let mut s = db.session_with(SessionConfig {
-        schema: "APP".into(),
-        ..SessionConfig::oracle()
-    }).unwrap();
+    let mut s = db
+        .session_with(SessionConfig {
+            schema: "APP".into(),
+            ..SessionConfig::oracle()
+        })
+        .unwrap();
     s.execute("CREATE TABLE check_tbl (id NUMBER)", &[])
         .unwrap();
     s.commit().unwrap();

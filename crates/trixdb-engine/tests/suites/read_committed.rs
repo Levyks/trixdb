@@ -189,10 +189,7 @@ fn for_update_nowait_wait_skip_locked_and_release() {
     s1.commit().unwrap();
 
     let mut s3 = engine.session(SessionConfig::oracle());
-    let all = all_i64(
-        &mut s3,
-        "SELECT id FROM rc_t ORDER BY id FOR UPDATE NOWAIT",
-    );
+    let all = all_i64(&mut s3, "SELECT id FROM rc_t ORDER BY id FOR UPDATE NOWAIT");
     assert_eq!(all, vec![1, 2, 3]);
 
     // Test savepoint rollback releases locks acquired after savepoint.
@@ -215,7 +212,10 @@ fn for_update_nowait_wait_skip_locked_and_release() {
     s3.rollback_to_savepoint("sp1").unwrap();
     // Row 2 released by ROLLBACK TO sp1, row 1 still locked!
     assert_eq!(
-        all_i64(&mut s4, "SELECT id FROM rc_t WHERE id = 2 FOR UPDATE NOWAIT"),
+        all_i64(
+            &mut s4,
+            "SELECT id FROM rc_t WHERE id = 2 FOR UPDATE NOWAIT"
+        ),
         vec![2]
     );
     assert!(
@@ -289,7 +289,10 @@ fn for_update_partial_failure_does_not_leak_first_row_lock() {
     blocker.commit().unwrap();
     let mut s3 = engine.session(SessionConfig::oracle());
     assert_eq!(
-        all_i64(&mut s3, "SELECT id FROM rc_t WHERE id = 1 FOR UPDATE NOWAIT"),
+        all_i64(
+            &mut s3,
+            "SELECT id FROM rc_t WHERE id = 1 FOR UPDATE NOWAIT"
+        ),
         vec![1]
     );
     s3.rollback().unwrap();
@@ -300,19 +303,22 @@ fn for_update_partial_failure_does_not_leak_first_row_lock() {
 fn an_open_cursor_keeps_its_snapshot_across_later_statements() {
     let engine = setup_rows(&[(1, 10), (2, 20), (3, 30)]);
     let mut reader = engine.session(SessionConfig::oracle());
-    reader.execute("INSERT INTO rc_t VALUES (4, 40)", &[]).unwrap();
-    let Outcome::Rows(mut cursor) = reader
-        .execute("SELECT v FROM rc_t", &[])
-        .unwrap()
-        .outcome
+    reader
+        .execute("INSERT INTO rc_t VALUES (4, 40)", &[])
+        .unwrap();
+    let Outcome::Rows(mut cursor) = reader.execute("SELECT v FROM rc_t", &[]).unwrap().outcome
     else {
         panic!("expected rows");
     };
     let mut seen = vec![cursor.next_row().unwrap().unwrap().values[0].clone()];
 
     let mut writer = engine.session(SessionConfig::oracle());
-    writer.execute("UPDATE rc_t SET v = v + 1 WHERE id < 4", &[]).unwrap();
-    writer.execute("INSERT INTO rc_t VALUES (5, 50)", &[]).unwrap();
+    writer
+        .execute("UPDATE rc_t SET v = v + 1 WHERE id < 4", &[])
+        .unwrap();
+    writer
+        .execute("INSERT INTO rc_t VALUES (5, 50)", &[])
+        .unwrap();
     writer.commit().unwrap();
 
     // A new statement reads the new commit and refreshes the transaction.
@@ -328,7 +334,11 @@ fn an_open_cursor_keeps_its_snapshot_across_later_statements() {
 fn a_concurrent_unique_value_is_refused_not_duplicated() {
     let engine = setup_rows(&[(1, 10)]);
     let mut setup = engine.session(SessionConfig::oracle());
-    setup.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE)", &[])
+    setup
+        .execute(
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE)",
+            &[],
+        )
         .unwrap();
     let mut first = engine.session(SessionConfig::oracle());
     first.execute("INSERT INTO u VALUES (1, 7)", &[]).unwrap();
@@ -336,7 +346,9 @@ fn a_concurrent_unique_value_is_refused_not_duplicated() {
     let second = std::thread::spawn(move || {
         let mut second = other.session(SessionConfig::oracle());
         // Waits for the first writer's lock on the unique value.
-        let result = second.execute("INSERT INTO u VALUES (2, 7)", &[]).map(|_| ());
+        let result = second
+            .execute("INSERT INTO u VALUES (2, 7)", &[])
+            .map(|_| ());
         let _ = second.commit();
         result
     });

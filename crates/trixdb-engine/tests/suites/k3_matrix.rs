@@ -2,10 +2,9 @@
 //! error category, the row set, and a clean physical consistency report â€”
 //! not just visible results.
 
-
 use trixdb_core::{DbError, Value};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 use trixdb_rowstore::consistency::check_table_consistency;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -76,15 +75,13 @@ fn composite_null_permutations_are_consistent() {
     }
     session.commit().unwrap();
     // (1, NULL) again: same remaining values as id 1 â€” violation.
-    let dup = session
-        .execute("INSERT INTO cn VALUES (6, 1, NULL)", &[]);
+    let dup = session.execute("INSERT INTO cn VALUES (6, 1, NULL)", &[]);
     assert!(
         matches!(dup, Err(DbError::UniqueViolation(_))),
         "partially-null composite repeat must violate: {dup:?}"
     );
     // (NULL, 1) again: same remaining values as id 2 â€” violation.
-    let dup = session
-        .execute("INSERT INTO cn VALUES (7, NULL, 1)", &[]);
+    let dup = session.execute("INSERT INTO cn VALUES (7, NULL, 1)", &[]);
     assert!(
         matches!(dup, Err(DbError::UniqueViolation(_))),
         "partially-null composite repeat must violate: {dup:?}"
@@ -118,32 +115,27 @@ fn repeated_pk_values_across_partitions_are_rejected() {
         .unwrap();
     session.commit().unwrap();
     // Same PK in a different partition: violation, exact category.
-    let dup = session
-        .execute(
-            "INSERT INTO rp VALUES (1, TIMESTAMP '2024-02-15 00:00:00', 20)",
-            &[],
-        );
+    let dup = session.execute(
+        "INSERT INTO rp VALUES (1, TIMESTAMP '2024-02-15 00:00:00', 20)",
+        &[],
+    );
     assert!(
         matches!(dup, Err(DbError::UniqueViolation(_))),
         "cross-partition PK repeat must violate: {dup:?}"
     );
     // Same unique value in a different partition: violation through the
     // global guard.
-    let dup = session
-        .execute(
-            "INSERT INTO rp VALUES (2, TIMESTAMP '2024-02-15 00:00:00', 10)",
-            &[],
-        );
+    let dup = session.execute(
+        "INSERT INTO rp VALUES (2, TIMESTAMP '2024-02-15 00:00:00', 10)",
+        &[],
+    );
     assert!(
         matches!(dup, Err(DbError::UniqueViolation(_))),
         "cross-partition unique repeat must violate: {dup:?}"
     );
     session.rollback().ok();
     let mut fresh = engine.session(SessionConfig::oracle());
-    assert_eq!(
-        ids(&mut fresh, "SELECT id FROM rp ORDER BY id"),
-        vec![1]
-    );
+    assert_eq!(ids(&mut fresh, "SELECT id FROM rp ORDER BY id"), vec![1]);
     assert_consistent(&engine, "RP");
 }
 
@@ -157,11 +149,10 @@ fn duplicate_inside_one_multirow_insert_is_atomic() {
             &[],
         )
         .unwrap();
-    let result = session
-        .execute(
-            "INSERT INTO dm SELECT 1, 10 FROM DUAL UNION ALL SELECT 2, 10 FROM DUAL",
-            &[],
-        );
+    let result = session.execute(
+        "INSERT INTO dm SELECT 1, 10 FROM DUAL UNION ALL SELECT 2, 10 FROM DUAL",
+        &[],
+    );
     assert!(
         result.is_err(),
         "duplicate unique value inside one insert must fail"
@@ -169,8 +160,7 @@ fn duplicate_inside_one_multirow_insert_is_atomic() {
     session.rollback().ok();
     let mut fresh = engine.session(SessionConfig::oracle());
     assert!(
-        ids(&mut fresh, "SELECT id FROM dm ORDER BY id")
-            .is_empty(),
+        ids(&mut fresh, "SELECT id FROM dm ORDER BY id").is_empty(),
         "atomic statement: no partial rows survive"
     );
     assert_consistent(&engine, "DM");
@@ -193,18 +183,14 @@ fn update_collision_category_and_consistency() {
         .execute("INSERT INTO uc VALUES (2, 20)", &[])
         .unwrap();
     session.commit().unwrap();
-    let collision = session
-        .execute("UPDATE uc SET u = 10 WHERE id = 2", &[]);
+    let collision = session.execute("UPDATE uc SET u = 10 WHERE id = 2", &[]);
     assert!(
         matches!(collision, Err(DbError::UniqueViolation(_))),
         "update collision must be a unique violation: {collision:?}"
     );
     // Statement atomicity: the update attempt leaves no residue.
     let mut fresh = engine.session(SessionConfig::oracle());
-    assert_eq!(
-        ids(&mut fresh, "SELECT id FROM uc ORDER BY id"),
-        vec![1, 2]
-    );
+    assert_eq!(ids(&mut fresh, "SELECT id FROM uc ORDER BY id"), vec![1, 2]);
     assert_consistent(&engine, "UC");
 }
 
@@ -234,10 +220,7 @@ fn savepoint_rollback_restores_guard_state_exactly() {
         .unwrap();
     session.commit().unwrap();
     let mut fresh = engine.session(SessionConfig::oracle());
-    assert_eq!(
-        ids(&mut fresh, "SELECT id FROM sp ORDER BY id"),
-        vec![1, 3]
-    );
+    assert_eq!(ids(&mut fresh, "SELECT id FROM sp ORDER BY id"), vec![1, 3]);
     assert_consistent(&engine, "SP");
 }
 
@@ -285,10 +268,7 @@ fn simultaneous_same_guard_commits_have_exactly_one_winner() {
         "exactly one same-guard writer may win: {outcomes:?}"
     );
     let mut fresh = engine.session(SessionConfig::oracle());
-    assert_eq!(
-        ids(&mut fresh, "SELECT id FROM sg ORDER BY id").len(),
-        1
-    );
+    assert_eq!(ids(&mut fresh, "SELECT id FROM sg ORDER BY id").len(), 1);
     assert_consistent(&engine, "SG");
 }
 
@@ -312,8 +292,7 @@ fn drop_and_recreate_index_rebuilds_guards_exactly() {
     session
         .execute("INSERT INTO drc VALUES (2, 10)", &[])
         .unwrap();
-    let rebuild = session
-        .execute("CREATE UNIQUE INDEX drc_u ON drc(u)", &[]);
+    let rebuild = session.execute("CREATE UNIQUE INDEX drc_u ON drc(u)", &[]);
     assert!(
         rebuild.is_err(),
         "rebuild over duplicates must fail: {rebuild:?}"

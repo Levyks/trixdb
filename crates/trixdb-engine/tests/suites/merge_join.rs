@@ -4,8 +4,8 @@
 //! forced-but-ineligible shape must report its rejection.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
 use trixdb_engine::controls::PlanControls;
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {
@@ -24,7 +24,10 @@ fn fixture() -> trixdb_engine::Session {
         )
         .unwrap();
     session
-        .execute("CREATE INDEX idx_mj_accounts_branch ON mj_accounts(branch)", &[])
+        .execute(
+            "CREATE INDEX idx_mj_accounts_branch ON mj_accounts(branch)",
+            &[],
+        )
         .unwrap();
     session
         .execute(
@@ -33,7 +36,10 @@ fn fixture() -> trixdb_engine::Session {
         )
         .unwrap();
     session
-        .execute("CREATE INDEX idx_mj_audit_account ON mj_audit(account_id)", &[])
+        .execute(
+            "CREATE INDEX idx_mj_audit_account ON mj_audit(account_id)",
+            &[],
+        )
         .unwrap();
     session
 }
@@ -48,15 +54,7 @@ fn force_merge(session: &mut trixdb_engine::Session) {
 fn seed(session: &mut trixdb_engine::Session) {
     // Accounts: ids interleaved across branches so branch=7 yields an
     // ascending id subset Ã¢â‚¬â€ exactly the motivating-query ordering shape.
-    for (id, branch) in [
-        (1i64, 7i64),
-        (2, 8),
-        (3, 7),
-        (4, 8),
-        (5, 7),
-        (6, 9),
-        (7, 7),
-    ] {
+    for (id, branch) in [(1i64, 7i64), (2, 8), (3, 7), (4, 8), (5, 7), (6, 9), (7, 7)] {
         session
             .execute(
                 "INSERT INTO mj_accounts VALUES(?, ?)",
@@ -78,23 +76,23 @@ fn seed(session: &mut trixdb_engine::Session) {
         session
             .execute(
                 "INSERT INTO mj_audit VALUES(?, ?, ?)",
-                &[Value::Int64(id), Value::Int64(account), Value::Int64(amount)],
+                &[
+                    Value::Int64(id),
+                    Value::Int64(account),
+                    Value::Int64(amount),
+                ],
             )
             .unwrap();
     }
     session.execute("COMMIT", &[]).unwrap();
 }
 
-const JOIN_SQL: &str =
-    "SELECT a.id, t.amount FROM mj_accounts a JOIN mj_audit t ON t.account_id = a.id WHERE a.branch = 7";
+const JOIN_SQL: &str = "SELECT a.id, t.amount FROM mj_accounts a JOIN mj_audit t ON t.account_id = a.id WHERE a.branch = 7";
 const COUNT_SQL: &str =
     "SELECT COUNT(*) FROM mj_accounts a JOIN mj_audit t ON t.account_id = a.id WHERE a.branch = 7";
 
 fn sorted_rows(result: Execution) -> Vec<Vec<Value>> {
-    let mut rows: Vec<Vec<Value>> = rows_of(result)
-        .into_iter()
-        .map(|row| row.values)
-        .collect();
+    let mut rows: Vec<Vec<Value>> = rows_of(result).into_iter().map(|row| row.values).collect();
     rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     rows
 }
@@ -159,7 +157,11 @@ fn forced_merge_own_writes_and_rollback() {
         .execute("INSERT INTO mj_audit VALUES(2, 1, 6)", &[])
         .unwrap();
     let count = rows_of(session.execute(COUNT_SQL, &[]).unwrap())[0].values[0].clone();
-    assert_eq!(count, Value::Int64(2), "uncommitted own writes must be visible");
+    assert_eq!(
+        count,
+        Value::Int64(2),
+        "uncommitted own writes must be visible"
+    );
     session
         .execute("DELETE FROM mj_audit WHERE id = 2", &[])
         .unwrap();
@@ -237,14 +239,25 @@ fn forced_merge_large_interleaved_correctness() {
         .prepare("INSERT INTO mj_accounts VALUES(?, ?)")
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=500i64)
-        .map(|i| vec![Value::Int64(i), Value::Int64(if i % 3 == 0 { 7 } else { 8 })])
+        .map(|i| {
+            vec![
+                Value::Int64(i),
+                Value::Int64(if i % 3 == 0 { 7 } else { 8 }),
+            ]
+        })
         .collect();
     session.execute_many(&insert, &batch).unwrap();
     let insert = session
         .prepare("INSERT INTO mj_audit VALUES(?, ?, ?)")
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=700i64)
-        .map(|i| vec![Value::Int64(i), Value::Int64((i * 7) % 500 + 1), Value::Int64(i)])
+        .map(|i| {
+            vec![
+                Value::Int64(i),
+                Value::Int64((i * 7) % 500 + 1),
+                Value::Int64(i),
+            ]
+        })
         .collect();
     session.execute_many(&insert, &batch).unwrap();
     session.execute("COMMIT", &[]).unwrap();
@@ -256,5 +269,11 @@ fn forced_merge_large_interleaved_correctness() {
     // Cross-check the count arithmetically: audit rows whose account is a
     // multiple of 3 (branch 7) in range.
     let rows = rows_of(session.execute(JOIN_SQL, &[]).unwrap());
-    assert_eq!(rows.len() as i64, match merged { Value::Int64(v) => v, _ => panic!() });
+    assert_eq!(
+        rows.len() as i64,
+        match merged {
+            Value::Int64(v) => v,
+            _ => panic!(),
+        }
+    );
 }

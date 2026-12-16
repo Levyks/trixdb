@@ -12,11 +12,11 @@ use std::sync::{Arc, OnceLock};
 
 use trixdb_core::DbError;
 
-use crate::catalog::CatalogState;
-use trixdb_frontend_support::classify::Effects;
-use crate::parser::ParsedStatement;
 use super::SessionIdentity;
+use crate::catalog::CatalogState;
+use crate::parser::ParsedStatement;
 use crate::rights::{EffectiveRights, NameScope, RightsContext, RightsSubject};
+use trixdb_frontend_support::classify::Effects;
 
 #[cfg(feature = "test-support")]
 use std::sync::Mutex;
@@ -201,7 +201,9 @@ impl<'cut> Authorized<'cut> {
         let effects = parsed.effects();
         frame.rights.check_restrictions(effects)?;
         crate::rights::refuse_in_trigger(parsed)?;
-        frame.rights.check_statement(&frame.security, parsed, config)?;
+        frame
+            .rights
+            .check_statement(&frame.security, parsed, config)?;
         let context = OnceLock::new();
         let _ = context.set(Arc::clone(frame));
         Ok(Self {
@@ -215,7 +217,6 @@ impl<'cut> Authorized<'cut> {
         })
     }
 }
-
 
 use crate::rights::{read_only_session_error, read_only_transaction_error};
 
@@ -261,9 +262,9 @@ impl super::Session {
                 .pin()
                 .grantee_id(&self.language.user)
                 .is_none(),
-            SessionIdentity::Principal(_) => self.subject().is_some_and(|who| {
-                who.principal(&self.engine.inner.catalog.pin()).is_some()
-            }),
+            SessionIdentity::Principal(_) => self
+                .subject()
+                .is_some_and(|who| who.principal(&self.engine.inner.catalog.pin()).is_some()),
         }
     }
 
@@ -312,7 +313,8 @@ impl super::Session {
         if let Some(scope) = rights.scope_change(&self.language) {
             scope.apply(&mut self.language);
         }
-        self.definer_frames.push(super::DefinerFrame { rights, outer });
+        self.definer_frames
+            .push(super::DefinerFrame { rights, outer });
     }
 
     /// The innermost stored unit ended.
@@ -536,7 +538,9 @@ impl super::Session {
     /// session. For a restricted user callers reach it only after the
     /// statement was authorized, so a refused statement leaves no trace.
     pub(super) fn register_namespace(&mut self, _permit: &Permit) -> Result<(), DbError> {
-        if self.read_only || self.namespace_ensured.as_deref() == Some(self.language.schema.as_str()) {
+        if self.read_only
+            || self.namespace_ensured.as_deref() == Some(self.language.schema.as_str())
+        {
             return Ok(());
         }
         if self

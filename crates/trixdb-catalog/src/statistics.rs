@@ -67,14 +67,8 @@ impl ColumnStats {
         if let Some((_, count)) = self.common.iter().find(|(common, _)| common == key) {
             return *count;
         }
-        if self
-            .min
-            .as_deref()
-            .is_some_and(|min| key < min)
-            || self
-                .max
-                .as_deref()
-                .is_some_and(|max| key > max)
+        if self.min.as_deref().is_some_and(|min| key < min)
+            || self.max.as_deref().is_some_and(|max| key > max)
         {
             return 0;
         }
@@ -107,22 +101,18 @@ impl ColumnStats {
         let mut total = 0u64;
         for bucket in &self.histogram {
             let excluded = lower.is_some_and(|(low, inclusive)| {
-                bucket.upper.as_slice() < low
-                    || (bucket.upper.as_slice() == low && !inclusive)
+                bucket.upper.as_slice() < low || (bucket.upper.as_slice() == low && !inclusive)
             }) || upper.is_some_and(|(high, inclusive)| {
-                bucket.lower.as_slice() > high
-                    || (bucket.lower.as_slice() == high && !inclusive)
+                bucket.lower.as_slice() > high || (bucket.lower.as_slice() == high && !inclusive)
             });
             if excluded {
                 continue;
             }
             let inside_lower = lower.is_none_or(|(low, inclusive)| {
-                bucket.lower.as_slice() > low
-                    || (bucket.lower.as_slice() == low && inclusive)
+                bucket.lower.as_slice() > low || (bucket.lower.as_slice() == low && inclusive)
             });
             let inside_upper = upper.is_none_or(|(high, inclusive)| {
-                bucket.upper.as_slice() < high
-                    || (bucket.upper.as_slice() == high && inclusive)
+                bucket.upper.as_slice() < high || (bucket.upper.as_slice() == high && inclusive)
             });
             if inside_lower && inside_upper {
                 total = total.saturating_add(bucket.rows);
@@ -213,7 +203,11 @@ impl StatisticsStore {
         if !self.any.load(Ordering::Acquire) {
             return Self::default();
         }
-        let tables = self.tables.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let tables = self
+            .tables
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Self {
             any: AtomicBool::new(!tables.is_empty()),
             tables: RwLock::new(tables),

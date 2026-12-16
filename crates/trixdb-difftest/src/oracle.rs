@@ -26,7 +26,10 @@ use crate::variant::Claim;
 pub const SESSION_NLS: [(&str, &str); 4] = [
     ("NLS_DATE_FORMAT", "YYYY-MM-DD HH24:MI:SS"),
     ("NLS_TIMESTAMP_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF"),
-    ("NLS_TIMESTAMP_TZ_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF TZH:TZM"),
+    (
+        "NLS_TIMESTAMP_TZ_FORMAT",
+        "YYYY-MM-DD HH24:MI:SS.FF TZH:TZM",
+    ),
     ("NLS_NUMERIC_CHARACTERS", ".,"),
 ];
 const SESSION_ZONE: &str = "+00:00";
@@ -87,7 +90,10 @@ impl Pipe {
             // Server messages and month names follow the client locale.
             .args(["-Duser.language=en", "-Duser.country=US", "-cp"])
             .arg(jar.path())
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/java/OracleBridge.java"))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/java/OracleBridge.java"
+            ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -135,7 +141,10 @@ fn text(encoded: &str) -> Result<String, String> {
 fn ints<const N: usize>(payload: &str) -> Result<[i64; N], String> {
     let parts: Vec<i64> = payload
         .split(',')
-        .map(|p| p.parse().map_err(|_| format!("bad bridge integer in {payload:?}")))
+        .map(|p| {
+            p.parse()
+                .map_err(|_| format!("bad bridge integer in {payload:?}"))
+        })
         .collect::<Result<_, _>>()?;
     parts
         .try_into()
@@ -160,27 +169,55 @@ fn cell(encoded: &str) -> Result<Cell, String> {
                 scale.parse().map_err(|_| bad("number scale"))?,
             ))
         }
-        "F" => Cell::Float(Float { bits: u64::from_str_radix(value, 16).map_err(|_| bad("float"))?, single: true }),
-        "D" => Cell::Float(Float { bits: u64::from_str_radix(value, 16).map_err(|_| bad("double"))?, single: false }),
+        "F" => Cell::Float(Float {
+            bits: u64::from_str_radix(value, 16).map_err(|_| bad("float"))?,
+            single: true,
+        }),
+        "D" => Cell::Float(Float {
+            bits: u64::from_str_radix(value, 16).map_err(|_| bad("double"))?,
+            single: false,
+        }),
         "a" | "s" => {
             let [y, mo, d, h, mi, s, nanos] = ints::<7>(value)?;
-            let date = DateParts { year: y as i32, month: mo as u8, day: d as u8, hour: h as u8, minute: mi as u8, second: s as u8 };
+            let date = DateParts {
+                year: y as i32,
+                month: mo as u8,
+                day: d as u8,
+                hour: h as u8,
+                minute: mi as u8,
+                second: s as u8,
+            };
             if tag == "a" && nanos == 0 {
                 Cell::Date(date)
             } else {
-                Cell::Timestamp(TimeParts { date, nanos: nanos as u32, offset_minutes: None })
+                Cell::Timestamp(TimeParts {
+                    date,
+                    nanos: nanos as u32,
+                    offset_minutes: None,
+                })
             }
         }
         "z" => {
             let [y, mo, d, h, mi, s, nanos, off] = ints::<8>(value)?;
             Cell::Timestamp(TimeParts {
-                date: DateParts { year: y as i32, month: mo as u8, day: d as u8, hour: h as u8, minute: mi as u8, second: s as u8 },
+                date: DateParts {
+                    year: y as i32,
+                    month: mo as u8,
+                    day: d as u8,
+                    hour: h as u8,
+                    minute: mi as u8,
+                    second: s as u8,
+                },
                 nanos: nanos as u32,
                 offset_minutes: Some(off as i16),
             })
         }
-        "y" => Cell::Interval(IntervalParts::YearMonth { months: value.parse().map_err(|_| bad("interval"))? }),
-        "i" => Cell::Interval(IntervalParts::DaySecond { nanos: value.parse().map_err(|_| bad("interval"))? }),
+        "y" => Cell::Interval(IntervalParts::YearMonth {
+            months: value.parse().map_err(|_| bad("interval"))?,
+        }),
+        "i" => Cell::Interval(IntervalParts::DaySecond {
+            nanos: value.parse().map_err(|_| bad("interval"))?,
+        }),
         "b" => Cell::Bytes(unhex(value)?),
         "B" => Cell::Bool(match value {
             "1" => true,
@@ -236,11 +273,16 @@ fn column(spec: &str) -> Result<Descriptor, String> {
     };
     let kind = text(kind)?;
     let class = class(&kind);
-    let mut d = Descriptor::new(&text(name)?, crate::target::class_family(class), &kind).with_class(class);
+    let mut d =
+        Descriptor::new(&text(name)?, crate::target::class_family(class), &kind).with_class(class);
     // Only a constrained NUMBER reports a precision and scale (JDBC says 0
     // and -127 for an unconstrained one).
-    let precision: i32 = precision.parse().map_err(|_| format!("bad precision in {spec:?}"))?;
-    let scale: i32 = scale.parse().map_err(|_| format!("bad scale in {spec:?}"))?;
+    let precision: i32 = precision
+        .parse()
+        .map_err(|_| format!("bad precision in {spec:?}"))?;
+    let scale: i32 = scale
+        .parse()
+        .map_err(|_| format!("bad scale in {spec:?}"))?;
     if class == "NUMBER" && precision > 0 {
         d.precision = Some(precision);
         d.scale = Some(scale);
@@ -262,14 +304,28 @@ fn outcome(reply: &[String]) -> Outcome {
         let stage = stage_of(fields.get(2).copied().unwrap_or("E"), delivered);
         let message = match fields.get(3).map(|m| text(m)) {
             Some(Ok(m)) => m,
-            Some(Err(e)) => return Outcome::failure(stage, format!("undecodable bridge error: {e}")),
+            Some(Err(e)) => {
+                return Outcome::failure(stage, format!("undecodable bridge error: {e}"));
+            }
             None => String::new(),
         };
         // A vendor code of zero or none is a bridge or driver exception, not
         // a statement outcome.
-        return match fields.get(1).and_then(|c| c.parse::<u32>().ok()).filter(|c| *c > 0) {
-            Some(code) => Outcome::Error { code, message, stage, rows_before: delivered },
-            None => Outcome::failure(stage, format!("bridge exception without an ORA code: {message}")),
+        return match fields
+            .get(1)
+            .and_then(|c| c.parse::<u32>().ok())
+            .filter(|c| *c > 0)
+        {
+            Some(code) => Outcome::Error {
+                code,
+                message,
+                stage,
+                rows_before: delivered,
+            },
+            None => Outcome::failure(
+                stage,
+                format!("bridge exception without an ORA code: {message}"),
+            ),
         };
     }
     let Some(head) = reply.first() else {
@@ -296,7 +352,11 @@ fn outcome(reply: &[String]) -> Outcome {
                     Ok(c) => {
                         return Outcome::failure(
                             Stage::FirstFetch,
-                            format!("row {n} has {} cells for {} columns", c.len(), columns.len()),
+                            format!(
+                                "row {n} has {} cells for {} columns",
+                                c.len(),
+                                columns.len()
+                            ),
                         );
                     }
                     Err(e) => return Outcome::failure(Stage::FirstFetch, format!("row {n}: {e}")),
@@ -355,7 +415,13 @@ struct Session {
 }
 
 impl Session {
-    fn open(bridge: &Bridge, url: &str, user: &str, password: &str, prefetch: Option<usize>) -> Result<Self, String> {
+    fn open(
+        bridge: &Bridge,
+        url: &str,
+        user: &str,
+        password: &str,
+        prefetch: Option<usize>,
+    ) -> Result<Self, String> {
         let mut pipe = bridge.lock().unwrap_or_else(|e| e.into_inner());
         pipe.connections += 1;
         let id = pipe.connections;
@@ -367,13 +433,23 @@ impl Session {
             prefetch.map(|n| n.to_string()).unwrap_or_default(),
         ))?;
         match outcome(&reply) {
-            Outcome::Error { message, .. } | Outcome::Fault { message, .. } => Err(format!("connect: {message}")),
+            Outcome::Error { message, .. } | Outcome::Fault { message, .. } => {
+                Err(format!("connect: {message}"))
+            }
             _ => {
                 let server = reply.first().and_then(|head| {
                     let mut f = head.split('\t').skip(1);
-                    Some((text(f.next()?).ok()?, text(f.next()?).ok()?, text(f.next()?).ok()?))
+                    Some((
+                        text(f.next()?).ok()?,
+                        text(f.next()?).ok()?,
+                        text(f.next()?).ok()?,
+                    ))
                 });
-                Ok(Self { bridge: Arc::clone(bridge), id, server })
+                Ok(Self {
+                    bridge: Arc::clone(bridge),
+                    id,
+                    server,
+                })
             }
         }
     }
@@ -431,7 +507,12 @@ impl Conn for Session {
         // JDBC separates prepare and execute; the driver prefetches rows
         // with the execute and hides fetch boundaries (failures carry the
         // count of rows delivered, which is all the harness can know).
-        Caps { prepare: true, first_fetch: false, later_fetch: false, fetch_rows: None }
+        Caps {
+            prepare: true,
+            first_fetch: false,
+            later_fetch: false,
+            fetch_rows: None,
+        }
     }
     async fn run(&mut self, sql: &str, binds: &[Bind]) -> Outcome {
         self.execute(sql, binds)
@@ -440,7 +521,12 @@ impl Conn for Session {
 
 /// Run administrative operations on an owned instance, as SYSTEM with the
 /// run's generated password, over JDBC. Called by the container backend only.
-pub fn admin(jar: &JdbcJar, at: &Endpoint, root: &Secret, ops: &[AdminOp]) -> Result<Vec<Vec<String>>, String> {
+pub fn admin(
+    jar: &JdbcJar,
+    at: &Endpoint,
+    root: &Secret,
+    ops: &[AdminOp],
+) -> Result<Vec<Vec<String>>, String> {
     let bridge: Bridge = Arc::new(Mutex::new(Pipe::start(jar)?));
     let url = format!("127.0.0.1:{}/{}", at.port, at.service);
     let mut session = Session::open(&bridge, &url, "SYSTEM", root.expose(), None)?;
@@ -458,9 +544,15 @@ pub fn admin(jar: &JdbcJar, at: &Endpoint, root: &Secret, ops: &[AdminOp]) -> Re
                         break;
                     }
                     // ORA-01918: no such user, dropping what this run never created.
-                    Outcome::Error { code: 1918, .. } if matches!(op, AdminOp::OracleDropCorpus) => break,
+                    Outcome::Error { code: 1918, .. }
+                        if matches!(op, AdminOp::OracleDropCorpus) =>
+                    {
+                        break;
+                    }
                     // ORA-01940: a closed session the server has yet to reap.
-                    Outcome::Error { code: 1940, .. } if matches!(op, AdminOp::OracleDropCorpus) && attempt < 100 => {
+                    Outcome::Error { code: 1940, .. }
+                        if matches!(op, AdminOp::OracleDropCorpus) && attempt < 100 =>
+                    {
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
                     Outcome::Error { message, .. } | Outcome::Fault { message, .. } => {
@@ -489,12 +581,19 @@ fn build_of(banner: &str, digest: Option<String>) -> ServerBuild {
         .split_once("Release ")
         .and_then(|(_, rest)| rest.split_whitespace().next())
         .unwrap_or("unknown");
-    ServerBuild { product: product.into(), version: version.into(), image_digest: digest, detail: banner.to_string() }
+    ServerBuild {
+        product: product.into(),
+        version: version.into(),
+        image_digest: digest,
+        detail: banner.to_string(),
+    }
 }
 
 fn exec_ok(session: &mut Session, sql: &str) -> Result<(), String> {
     match session.execute(sql, &[]) {
-        Outcome::Error { message, .. } | Outcome::Fault { message, .. } => Err(format!("oracle `{sql}`: {message}")),
+        Outcome::Error { message, .. } | Outcome::Fault { message, .. } => {
+            Err(format!("oracle `{sql}`: {message}"))
+        }
         _ => Ok(()),
     }
 }
@@ -506,8 +605,15 @@ fn configure(session: &mut Session) -> Result<Settings, String> {
     for (key, value) in SESSION_NLS {
         exec_ok(session, &format!("ALTER SESSION SET {key} = '{value}'"))?;
     }
-    exec_ok(session, &format!("ALTER SESSION SET TIME_ZONE = '{SESSION_ZONE}'"))?;
-    let keys = SESSION_NLS.iter().map(|(k, _)| format!("'{k}'")).collect::<Vec<_>>().join(", ");
+    exec_ok(
+        session,
+        &format!("ALTER SESSION SET TIME_ZONE = '{SESSION_ZONE}'"),
+    )?;
+    let keys = SESSION_NLS
+        .iter()
+        .map(|(k, _)| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let rows = match session.execute(
         &format!("SELECT parameter, value FROM nls_session_parameters WHERE parameter IN ({keys}) ORDER BY parameter"),
         &[],
@@ -529,17 +635,30 @@ fn configure(session: &mut Session) -> Result<Settings, String> {
     for (key, want) in SESSION_NLS {
         match nls.iter().find(|(k, _)| k == key) {
             Some((_, got)) if got == want => {}
-            other => return Err(format!("the server did not take {key} = {want:?}: it reports {other:?}")),
+            other => {
+                return Err(format!(
+                    "the server did not take {key} = {want:?}: it reports {other:?}"
+                ));
+            }
         }
     }
-    let zone = session.first_column("SELECT SESSIONTIMEZONE FROM dual")?.into_iter().next().unwrap_or_default();
+    let zone = session
+        .first_column("SELECT SESSIONTIMEZONE FROM dual")?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     if zone != SESSION_ZONE {
-        return Err(format!("the server did not take TIME_ZONE {SESSION_ZONE}: it reports {zone:?}"));
+        return Err(format!(
+            "the server did not take TIME_ZONE {SESSION_ZONE}: it reports {zone:?}"
+        ));
     }
     let charsets = session.first_column(
         "SELECT value FROM nls_database_parameters WHERE parameter IN ('NLS_CHARACTERSET', 'NLS_NCHAR_CHARACTERSET') ORDER BY parameter",
     )?;
-    let driver = session.server.as_ref().map_or("unknown".to_string(), |(_, _, d)| d.clone());
+    let driver = session
+        .server
+        .as_ref()
+        .map_or("unknown".to_string(), |(_, _, d)| d.clone());
     Ok(Settings {
         driver: format!("ojdbc {driver} (JDBC thin)"),
         sql_modes: Vec::new(),
@@ -552,9 +671,14 @@ fn configure(session: &mut Session) -> Result<Settings, String> {
 /// Who may have `CORPUS` dropped and recreated.
 enum Authority {
     /// A container this run created, labelled and inspected.
-    Owned { server: Arc<tokio::sync::Mutex<OwnedServer>> },
+    Owned {
+        server: Arc<tokio::sync::Mutex<OwnedServer>>,
+    },
     /// An external server whose operator marked it disposable.
-    Disposable { url: String, admin: (String, String) },
+    Disposable {
+        url: String,
+        admin: (String, String),
+    },
 }
 
 const DISPOSABLE_PASSWORD: &str = "Difftest1";
@@ -576,7 +700,12 @@ impl Oracle {
     /// An external server. `CORPUS` is dropped and recreated on it, so it must
     /// be explicitly marked disposable; nothing is started or contacted
     /// before that is checked.
-    pub fn external(url: &str, admin: &str, disposable: bool, jar: &JdbcJar) -> Result<Self, String> {
+    pub fn external(
+        url: &str,
+        admin: &str,
+        disposable: bool,
+        jar: &JdbcJar,
+    ) -> Result<Self, String> {
         if !disposable {
             return Err(
                 "an external Oracle server has its CORPUS user dropped and recreated; mark it disposable \
@@ -586,22 +715,36 @@ impl Oracle {
         }
         let (user, pass) = admin.split_once('/').ok_or("oracle admin: user/password")?;
         let bridge: Bridge = Arc::new(Mutex::new(Pipe::start(jar)?));
-        let authority = Authority::Disposable { url: url.into(), admin: (user.into(), pass.into()) };
+        let authority = Authority::Disposable {
+            url: url.into(),
+            admin: (user.into(), pass.into()),
+        };
         Self::probed(authority, bridge, None)
     }
 
     /// A reference this run owns: launch, inspect and label a container.
-    pub async fn launch(backend: Box<dyn Backend>, image: Image, jar: &JdbcJar) -> Result<(Self, Lessee), String> {
+    pub async fn launch(
+        backend: Box<dyn Backend>,
+        image: Image,
+        jar: &JdbcJar,
+    ) -> Result<(Self, Lessee), String> {
         let owned = OwnedServer::launch(backend, image.clone(), image.timing()).await?;
         let digest = Some(owned.image_id.clone());
         let server = Arc::new(tokio::sync::Mutex::new(owned));
         let connections = Arc::new(AtomicUsize::new(0));
-        let lessee = Lessee { server: server.clone(), connections: connections.clone() };
+        let lessee = Lessee {
+            server: server.clone(),
+            connections: connections.clone(),
+        };
         // From here the lessee owns the container: on any failure it is
         // removed through it and both outcomes are reported.
-        let probed = Pipe::start(jar).map(|p| Arc::new(Mutex::new(p))).and_then(|bridge| {
-            tokio::task::block_in_place(|| Self::probed(Authority::Owned { server }, bridge, digest))
-        });
+        let probed = Pipe::start(jar)
+            .map(|p| Arc::new(Mutex::new(p)))
+            .and_then(|bridge| {
+                tokio::task::block_in_place(|| {
+                    Self::probed(Authority::Owned { server }, bridge, digest)
+                })
+            });
         match probed {
             Ok(mut oracle) => {
                 oracle.connections = connections;
@@ -616,7 +759,11 @@ impl Oracle {
 
     /// Build the corpus account once and read the server's identity and
     /// session settings, before any case runs.
-    fn probed(authority: Authority, bridge: Bridge, digest: Option<String>) -> Result<Self, String> {
+    fn probed(
+        authority: Authority,
+        bridge: Bridge,
+        digest: Option<String>,
+    ) -> Result<Self, String> {
         let mut oracle = Self {
             authority,
             bridge,
@@ -635,7 +782,11 @@ impl Oracle {
         };
         let (url, password) = oracle.reset()?;
         let mut session = Session::open(&oracle.bridge, &url, SCHEMA, &password, None)?;
-        let banner = session.server.as_ref().map(|(_, v, _)| v.clone()).ok_or("the server reported no version")?;
+        let banner = session
+            .server
+            .as_ref()
+            .map(|(_, v, _)| v.clone())
+            .ok_or("the server reported no version")?;
         oracle.build = build_of(&banner, digest);
         oracle.settings = configure(&mut session)?;
         Ok(oracle)
@@ -652,7 +803,11 @@ impl Oracle {
                     handle.block_on(async {
                         let mut s = server.lock().await;
                         let port = s.reset_case_state().await?;
-                        Ok::<_, String>((port, s.runner_password().expose().to_string(), s.service()))
+                        Ok::<_, String>((
+                            port,
+                            s.runner_password().expose().to_string(),
+                            s.service(),
+                        ))
                     })
                 })?;
                 Ok((format!("127.0.0.1:{port}/{service}"), password))
@@ -679,7 +834,10 @@ impl Oracle {
                         "CREATE USER {SCHEMA} IDENTIFIED BY {DISPOSABLE_PASSWORD} DEFAULT TABLESPACE USERS QUOTA UNLIMITED ON USERS"
                     ),
                 )?;
-                exec_ok(&mut session, &format!("GRANT {} TO {SCHEMA}", CORPUS_GRANTS.join(", ")))?;
+                exec_ok(
+                    &mut session,
+                    &format!("GRANT {} TO {SCHEMA}", CORPUS_GRANTS.join(", ")),
+                )?;
                 Ok((url.clone(), DISPOSABLE_PASSWORD.to_string()))
             }
         }
@@ -751,12 +909,20 @@ impl Target for Oracle {
                 Authority::Disposable { url, .. } => (url.clone(), DISPOSABLE_PASSWORD.to_string()),
                 Authority::Owned { server } => {
                     let s = server.lock().await;
-                    (format!("127.0.0.1:{}/{}", s.port(), s.service()), s.runner_password().expose().to_string())
+                    (
+                        format!("127.0.0.1:{}/{}", s.port(), s.service()),
+                        s.runner_password().expose().to_string(),
+                    )
                 }
             }
         };
-        self.connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Box::new(Server { bridge: Arc::clone(&self.bridge), url, password }))
+        self.connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Box::new(Server {
+            bridge: Arc::clone(&self.bridge),
+            url,
+            password,
+        }))
     }
 }
 
@@ -774,7 +940,12 @@ pub struct TnsJdbc {
 }
 
 impl TnsJdbc {
-    pub fn new(name: &str, prefetch: Option<usize>, profile: Arc<Profile>, jar: &JdbcJar) -> Result<Self, String> {
+    pub fn new(
+        name: &str,
+        prefetch: Option<usize>,
+        profile: Arc<Profile>,
+        jar: &JdbcJar,
+    ) -> Result<Self, String> {
         Ok(Self {
             name: name.into(),
             bridge: Arc::new(Mutex::new(Pipe::start(jar)?)),
@@ -853,27 +1024,55 @@ mod tests {
         // A jar that does not exist: the refusal must come before the bridge
         // process or any connection is attempted.
         let jar = JdbcJar(PathBuf::from("/definitely/not/a/jar.jar"));
-        let err = Oracle::external("db.example:1521/PROD", "system/secret", false, &jar).err().unwrap();
-        assert!(err.contains("disposable") && err.contains("--managed-oracle"), "{err}");
+        let err = Oracle::external("db.example:1521/PROD", "system/secret", false, &jar)
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("disposable") && err.contains("--managed-oracle"),
+            "{err}"
+        );
     }
 
     #[test]
     fn the_jdbc_jar_needs_an_absolute_existing_path() {
-        assert!(JdbcJar::parse("relative/ojdbc11.jar").unwrap_err().contains("absolute"));
+        assert!(
+            JdbcJar::parse("relative/ojdbc11.jar")
+                .unwrap_err()
+                .contains("absolute")
+        );
         let missing = std::env::temp_dir().join("no-such-ojdbc.jar");
-        assert!(JdbcJar::parse(&missing.display().to_string()).unwrap_err().contains("not a file"));
+        assert!(
+            JdbcJar::parse(&missing.display().to_string())
+                .unwrap_err()
+                .contains("not a file")
+        );
         let real = std::env::temp_dir().join(format!("difftest-jar-{}.jar", std::process::id()));
         std::fs::write(&real, b"x").unwrap();
-        assert_eq!(JdbcJar::parse(&real.display().to_string()).unwrap().path(), real);
+        assert_eq!(
+            JdbcJar::parse(&real.display().to_string()).unwrap().path(),
+            real
+        );
         std::fs::remove_file(real).unwrap();
     }
 
     #[test]
     fn builds_are_named_from_the_banner() {
-        let free = build_of("Oracle Database 23ai Free Release 23.0.0.0.0 - Develop, Learn, and Run for Free", Some("sha256:ab".into()));
-        assert_eq!((free.product.as_str(), free.version.as_str()), ("oracle-free", "23.0.0.0.0"));
-        let xe = build_of("Oracle Database 11g Express Edition Release 11.2.0.2.0 - 64bit Production", None);
-        assert_eq!((xe.product.as_str(), xe.version.as_str()), ("oracle-xe", "11.2.0.2.0"));
+        let free = build_of(
+            "Oracle Database 23ai Free Release 23.0.0.0.0 - Develop, Learn, and Run for Free",
+            Some("sha256:ab".into()),
+        );
+        assert_eq!(
+            (free.product.as_str(), free.version.as_str()),
+            ("oracle-free", "23.0.0.0.0")
+        );
+        let xe = build_of(
+            "Oracle Database 11g Express Edition Release 11.2.0.2.0 - 64bit Production",
+            None,
+        );
+        assert_eq!(
+            (xe.product.as_str(), xe.version.as_str()),
+            ("oracle-xe", "11.2.0.2.0")
+        );
         assert_ne!(free.id(), xe.id());
     }
 
@@ -882,21 +1081,33 @@ mod tests {
         let err = |code: &str| vec![format!("ERR\t{code}\tE\t{}\t0", hex(b"boom"))];
         assert!(outcome(&err("0")).is_fault());
         assert!(outcome(&err("x")).is_fault());
-        assert!(matches!(outcome(&err("942")), Outcome::Error { code: 942, .. }));
+        assert!(matches!(
+            outcome(&err("942")),
+            Outcome::Error { code: 942, .. }
+        ));
         // An undecodable message is a fault too, never an empty error.
         assert!(outcome(&["ERR\t942\tE\tzz\t0".to_string()]).is_fault());
         // A malformed row is a fault.
-        let bad = vec![format!("ROWS\t{}:{}:0:0:1", hex(b"c"), hex(b"NUMBER")), "R\tqq".to_string()];
+        let bad = vec![
+            format!("ROWS\t{}:{}:0:0:1", hex(b"c"), hex(b"NUMBER")),
+            "R\tqq".to_string(),
+        ];
         assert!(outcome(&bad).is_fault());
     }
 
     #[test]
     fn columns_carry_class_precision_and_nullability() {
         let c = column(&format!("{}:{}:10:2:0", hex(b"AMT"), hex(b"NUMBER"))).unwrap();
-        assert_eq!((c.class.as_str(), c.precision, c.scale, c.nullable), ("NUMBER", Some(10), Some(2), Some(false)));
+        assert_eq!(
+            (c.class.as_str(), c.precision, c.scale, c.nullable),
+            ("NUMBER", Some(10), Some(2), Some(false))
+        );
         // Unconstrained NUMBER, unknown nullability, an unmodelled type.
         let c = column(&format!("{}:{}:0:-127:2", hex(b"N"), hex(b"FLOAT"))).unwrap();
-        assert_eq!((c.class.as_str(), c.precision, c.nullable), ("NUMBER", None, None));
+        assert_eq!(
+            (c.class.as_str(), c.precision, c.nullable),
+            ("NUMBER", None, None)
+        );
         let c = column(&format!("{}:{}:0:0:1", hex(b"X"), hex(b"SDO_GEOMETRY"))).unwrap();
         assert_eq!((c.class.as_str(), c.family), ("", Family::Other));
         assert_ne!(class("BINARY_DOUBLE"), class("NUMBER"));

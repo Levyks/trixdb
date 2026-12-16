@@ -22,9 +22,8 @@ fn prepared_point_read_rejects_text_null_for_numeric_key() {
     let prepared = session
         .prepare("SELECT name FROM items WHERE id = :1")
         .unwrap();
-    let text_null = OwnedBind::null(
-        Domain::from_data_type(&DataType::Varchar { max_len: None }).unwrap(),
-    );
+    let text_null =
+        OwnedBind::null(Domain::from_data_type(&DataType::Varchar { max_len: None }).unwrap());
     let rejected = session.execute_prepared_typed(&prepared, &[text_null]);
     assert!(
         rejected.is_err(),
@@ -75,7 +74,10 @@ fn declared_types_type_expressions_set_operations_and_returning() {
             panic!("a query returns a cursor");
         };
         assert!(
-            matches!(cursor.columns()[0].data_type, DataType::Timestamp { .. } | DataType::Date),
+            matches!(
+                cursor.columns()[0].data_type,
+                DataType::Timestamp { .. } | DataType::Date
+            ),
             "{sql}: {:?}",
             cursor.columns()[0].data_type
         );

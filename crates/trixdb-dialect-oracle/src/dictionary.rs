@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use trixdb_catalog::{
     BoundRequest, CatalogState, ConstraintProvenance, DeleteRule, ForeignKeyDef, ObjectClass,
-    ObjectRef, PUBLIC_ID, Privilege, ProgramUnitDef, ProgramUnitKind, RelationCursor,
-    RelationHost, RelationRequest, SYS_ID, SequenceDef, SynonymDef, TableDef, ViewDef,
-    VirtualRelation, builtin_role_id,
+    ObjectRef, PUBLIC_ID, Privilege, ProgramUnitDef, ProgramUnitKind, RelationCursor, RelationHost,
+    RelationRequest, SYS_ID, SequenceDef, SynonymDef, TableDef, ViewDef, VirtualRelation,
+    builtin_role_id,
 };
 use trixdb_core::datetime::timestamp_to_string;
 use trixdb_core::{ColumnMeta, ConstraintState, DataType, DbError, PartitionMeta, Row, Value};
@@ -344,18 +344,14 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
         VirtualTable::GlobalName => vec![meta("GLOBAL_NAME", varchar())],
         VirtualTable::UserTabComments
         | VirtualTable::AllTabComments
-        | VirtualTable::DbaTabComments => owned_columns(
-            all,
-            "OWNER",
-            &["TABLE_NAME", "TABLE_TYPE", "COMMENTS"],
-        ),
+        | VirtualTable::DbaTabComments => {
+            owned_columns(all, "OWNER", &["TABLE_NAME", "TABLE_TYPE", "COMMENTS"])
+        }
         VirtualTable::UserColComments
         | VirtualTable::AllColComments
-        | VirtualTable::DbaColComments => owned_columns(
-            all,
-            "OWNER",
-            &["TABLE_NAME", "COLUMN_NAME", "COMMENTS"],
-        ),
+        | VirtualTable::DbaColComments => {
+            owned_columns(all, "OWNER", &["TABLE_NAME", "COLUMN_NAME", "COMMENTS"])
+        }
         VirtualTable::UserSynonyms | VirtualTable::AllSynonyms | VirtualTable::DbaSynonyms => {
             owned_columns(
                 all,
@@ -783,16 +779,7 @@ fn visible_sequences(
 ) -> Vec<Arc<SequenceDef>> {
     catalog
         .sequences_list()
-        .filter(|s| {
-            can_see_object(
-                scope,
-                host,
-                ObjectClass::Sequence,
-                s.id,
-                &s.schema,
-                &s.name,
-            )
-        })
+        .filter(|s| can_see_object(scope, host, ObjectClass::Sequence, s.id, &s.schema, &s.name))
         .cloned()
         .collect()
 }
@@ -822,7 +809,11 @@ fn dependency_rows(
     };
     let mut rows = Vec::new();
     for table in tables {
-        for edge in table.dependencies.iter().filter(|edge| edge.kind.is_external()) {
+        for edge in table
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind.is_external())
+        {
             let (kind, qualified) = match edge.kind {
                 trixdb_catalog::DependencyKind::View => ("VIEW", edge.name.as_str()),
                 trixdb_catalog::DependencyKind::Trigger => ("TRIGGER", edge.name.as_str()),
@@ -984,7 +975,10 @@ fn build_tab_col_row(
     let data_len = oracle_data_length(&column.data_type);
     let char_len = oracle_char_length(&column.data_type);
     let (default_len, default_text) = match &column.default_sql {
-        Some(text) => (Value::Int64(text.len() as i64), Value::Varchar(text.clone())),
+        Some(text) => (
+            Value::Int64(text.len() as i64),
+            Value::Varchar(text.clone()),
+        ),
         None => (Value::Null, Value::Null),
     };
     let nullable = if column.nullable { "Y" } else { "N" };
@@ -1081,11 +1075,14 @@ fn build_constraint_row(
         Value::Varchar(if state.enabled { "ENABLED" } else { "DISABLED" }.into()),
         Value::Varchar("NOT DEFERRABLE".into()),
         Value::Varchar("IMMEDIATE".into()),
-        Value::Varchar(if state.enabled && state.validated {
-            "VALIDATED"
-        } else {
-            "NOT VALIDATED"
-        }.into()),
+        Value::Varchar(
+            if state.enabled && state.validated {
+                "VALIDATED"
+            } else {
+                "NOT VALIDATED"
+            }
+            .into(),
+        ),
         Value::Varchar(generated.into()),
         index_name,
     ]);
@@ -1143,9 +1140,7 @@ fn non_pk_not_null_columns(table_def: &TableDef) -> Vec<(usize, String)> {
         .columns
         .iter()
         .enumerate()
-        .filter(|(idx, col)| {
-            !col.hidden && !col.nullable && !table_def.primary_key.contains(idx)
-        })
+        .filter(|(idx, col)| !col.hidden && !col.nullable && !table_def.primary_key.contains(idx))
         .map(|(idx, col)| (idx, col.name.clone()))
         .collect()
 }
@@ -1231,9 +1226,7 @@ impl OracleCursor {
         let user = host.user();
         let subject = host.subject();
         let scope = table.scope();
-        if scope == ViewScope::Dba
-            && subject.is_some_and(|subject| !subject.is_dba)
-        {
+        if scope == ViewScope::Dba && subject.is_some_and(|subject| !subject.is_dba) {
             return Err(DbError::InsufficientPrivileges(
                 "DBA privilege required to query DBA_ dictionary views".into(),
             ));
@@ -1261,8 +1254,14 @@ impl OracleCursor {
                         "NLS_DATE_FORMAT",
                         host.date_format().unwrap_or("YYYY-MM-DD HH24:MI:SS"),
                     ),
-                    ("NLS_LANGUAGE", session_param(host, "NLS_LANGUAGE", "AMERICAN")),
-                    ("NLS_TERRITORY", session_param(host, "NLS_TERRITORY", "AMERICA")),
+                    (
+                        "NLS_LANGUAGE",
+                        session_param(host, "NLS_LANGUAGE", "AMERICAN"),
+                    ),
+                    (
+                        "NLS_TERRITORY",
+                        session_param(host, "NLS_TERRITORY", "AMERICA"),
+                    ),
                     ("NLS_CURRENCY", session_param(host, "NLS_CURRENCY", "$")),
                     (
                         "NLS_NUMERIC_CHARACTERS",
@@ -1270,7 +1269,10 @@ impl OracleCursor {
                     ),
                     ("NLS_SORT", session_param(host, "NLS_SORT", "BINARY")),
                     ("NLS_COMP", session_param(host, "NLS_COMP", "BINARY")),
-                    ("NLS_CALENDAR", session_param(host, "NLS_CALENDAR", "GREGORIAN")),
+                    (
+                        "NLS_CALENDAR",
+                        session_param(host, "NLS_CALENDAR", "GREGORIAN"),
+                    ),
                     (
                         "NLS_LENGTH_SEMANTICS",
                         session_param(host, "NLS_LENGTH_SEMANTICS", "BYTE"),
@@ -1389,9 +1391,8 @@ impl OracleCursor {
                         }
                         ViewScope::User => {
                             owner == user
-                                || user_id.is_some_and(|id| {
-                                    grant.grantee == id || grant.grantor == id
-                                })
+                                || user_id
+                                    .is_some_and(|id| grant.grantee == id || grant.grantor == id)
                         }
                     };
                     if !visible {
@@ -1407,17 +1408,14 @@ impl OracleCursor {
                     ]));
                 }
             }
-            VirtualTable::AllTypes
-            | VirtualTable::AllTriggerCols
-            | VirtualTable::AllArguments => {}
+            VirtualTable::AllTypes | VirtualTable::AllTriggerCols | VirtualTable::AllArguments => {}
             VirtualTable::AllProcedures => {
                 for (index, unit) in visible_program_units(catalog, scope, user)
                     .iter()
                     .filter(|unit| {
                         matches!(
                             unit.kind,
-                            ProgramUnitKind::Procedure
-                                | ProgramUnitKind::Function
+                            ProgramUnitKind::Procedure | ProgramUnitKind::Function
                         )
                     })
                     .enumerate()
@@ -1502,7 +1500,11 @@ impl OracleCursor {
                         }
                         // The stored text is the full `CREATE` statement; the
                         // dictionary shows it without the `CREATE [OR REPLACE]`.
-                        let text = if index == 0 { strip_create(line) } else { line.to_string() };
+                        let text = if index == 0 {
+                            strip_create(line)
+                        } else {
+                            line.to_string()
+                        };
                         values.extend([
                             Value::Varchar(unit.name.clone()),
                             Value::Varchar(unit.kind.object_type().into()),
@@ -1563,9 +1565,7 @@ impl OracleCursor {
                     }
                 }
             }
-            VirtualTable::UserSynonyms
-            | VirtualTable::AllSynonyms
-            | VirtualTable::DbaSynonyms => {
+            VirtualTable::UserSynonyms | VirtualTable::AllSynonyms | VirtualTable::DbaSynonyms => {
                 let all = table.includes_owner();
                 for synonym in visible_synonyms(catalog, scope, host) {
                     let mut row = owned_row(
@@ -1627,10 +1627,7 @@ impl OracleCursor {
                 );
                 // Emitted after the other object kinds.
                 let all = table.includes_owner();
-                for (index, synonym) in visible_synonyms(catalog, scope, host)
-                    .iter()
-                    .enumerate()
-                {
+                for (index, synonym) in visible_synonyms(catalog, scope, host).iter().enumerate() {
                     static_rows.push(build_object_row(
                         all,
                         &synonym.schema,
@@ -1847,7 +1844,9 @@ impl OracleCursor {
                         values.extend([
                             Value::Varchar(index.name.clone()),
                             Value::Varchar(t.name.clone()),
-                            Value::Varchar(if index.unique { "UNIQUE" } else { "NONUNIQUE" }.into()),
+                            Value::Varchar(
+                                if index.unique { "UNIQUE" } else { "NONUNIQUE" }.into(),
+                            ),
                             Value::Varchar(t.schema.clone()),
                             Value::Null,
                             Value::Null,
@@ -1865,48 +1864,46 @@ impl OracleCursor {
             }
             VirtualTable::UserIndColumns
             | VirtualTable::AllIndColumns
-            | VirtualTable::DbaIndColumns => {
-                loop {
-                    let t = self.tables.get(self.idx)?;
-                    let Some(index) = t.indexes.get(self.sub_idx) else {
-                        self.idx += 1;
-                        self.sub_idx = 0;
-                        self.sub_sub_idx = 0;
-                        continue;
-                    };
-                    let Some(index_column) = index.columns.get(self.sub_sub_idx) else {
-                        self.sub_idx += 1;
-                        self.sub_sub_idx = 0;
-                        continue;
-                    };
-                    let pos = self.sub_sub_idx as i64 + 1;
-                    self.sub_sub_idx += 1;
-                    let Some(column) = t.columns.get(index_column.column_idx) else {
-                        continue;
-                    };
-                    let data_len = oracle_data_length(&column.data_type);
-                    let mut values = Vec::with_capacity(if all { 9 } else { 7 });
-                    if all {
-                        values.push(Value::Varchar(t.schema.clone()));
-                    }
-                    values.push(Value::Varchar(index.name.clone()));
-                    if all {
-                        values.push(Value::Varchar(t.schema.clone()));
-                    }
-                    values.extend([
-                        Value::Varchar(t.name.clone()),
-                        Value::Varchar(column.name.clone()),
-                        Value::Int64(pos),
-                        Value::Int64(data_len),
-                        Value::Int64(match column.data_type {
-                            DataType::Varchar { .. } => data_len,
-                            _ => 0,
-                        }),
-                        Value::Varchar(if index_column.desc { "DESC" } else { "ASC" }.into()),
-                    ]);
-                    return Some(Row::new(values));
+            | VirtualTable::DbaIndColumns => loop {
+                let t = self.tables.get(self.idx)?;
+                let Some(index) = t.indexes.get(self.sub_idx) else {
+                    self.idx += 1;
+                    self.sub_idx = 0;
+                    self.sub_sub_idx = 0;
+                    continue;
+                };
+                let Some(index_column) = index.columns.get(self.sub_sub_idx) else {
+                    self.sub_idx += 1;
+                    self.sub_sub_idx = 0;
+                    continue;
+                };
+                let pos = self.sub_sub_idx as i64 + 1;
+                self.sub_sub_idx += 1;
+                let Some(column) = t.columns.get(index_column.column_idx) else {
+                    continue;
+                };
+                let data_len = oracle_data_length(&column.data_type);
+                let mut values = Vec::with_capacity(if all { 9 } else { 7 });
+                if all {
+                    values.push(Value::Varchar(t.schema.clone()));
                 }
-            }
+                values.push(Value::Varchar(index.name.clone()));
+                if all {
+                    values.push(Value::Varchar(t.schema.clone()));
+                }
+                values.extend([
+                    Value::Varchar(t.name.clone()),
+                    Value::Varchar(column.name.clone()),
+                    Value::Int64(pos),
+                    Value::Int64(data_len),
+                    Value::Int64(match column.data_type {
+                        DataType::Varchar { .. } => data_len,
+                        _ => 0,
+                    }),
+                    Value::Varchar(if index_column.desc { "DESC" } else { "ASC" }.into()),
+                ]);
+                return Some(Row::new(values));
+            },
             VirtualTable::UserObjects | VirtualTable::AllObjects | VirtualTable::DbaObjects => {
                 self.next_object(all)
             }
@@ -1939,29 +1936,27 @@ impl OracleCursor {
             | VirtualTable::DbaConsColumns => self.next_cons_column(all),
             VirtualTable::UserTabPartitions
             | VirtualTable::AllTabPartitions
-            | VirtualTable::DbaTabPartitions => {
-                loop {
-                    let (owner, table_name, parts) = self.partitions.get(self.idx)?;
-                    let Some(part) = parts.get(self.sub_idx) else {
-                        self.idx += 1;
-                        self.sub_idx = 0;
-                        continue;
-                    };
-                    let pos = self.sub_idx as i64 + 1;
-                    self.sub_idx += 1;
-                    let mut values = Vec::with_capacity(if all { 5 } else { 4 });
-                    if all {
-                        values.push(Value::Varchar(owner.clone()));
-                    }
-                    values.extend([
-                        Value::Varchar(table_name.clone()),
-                        Value::Varchar(part.name.clone()),
-                        Value::Int64(pos),
-                        Value::Varchar(timestamp_to_string(part.high_bound)),
-                    ]);
-                    return Some(Row::new(values));
+            | VirtualTable::DbaTabPartitions => loop {
+                let (owner, table_name, parts) = self.partitions.get(self.idx)?;
+                let Some(part) = parts.get(self.sub_idx) else {
+                    self.idx += 1;
+                    self.sub_idx = 0;
+                    continue;
+                };
+                let pos = self.sub_idx as i64 + 1;
+                self.sub_idx += 1;
+                let mut values = Vec::with_capacity(if all { 5 } else { 4 });
+                if all {
+                    values.push(Value::Varchar(owner.clone()));
                 }
-            }
+                values.extend([
+                    Value::Varchar(table_name.clone()),
+                    Value::Varchar(part.name.clone()),
+                    Value::Int64(pos),
+                    Value::Varchar(timestamp_to_string(part.high_bound)),
+                ]);
+                return Some(Row::new(values));
+            },
         }?;
         Some(row)
     }
@@ -1997,13 +1992,7 @@ impl OracleCursor {
             if let Some(col) = v.columns.get(self.sub_idx) {
                 let col_id = self.sub_idx as i64 + 1;
                 self.sub_idx += 1;
-                return Some(build_tab_column_row(
-                    all,
-                    &v.schema,
-                    &v.name,
-                    col,
-                    col_id,
-                ));
+                return Some(build_tab_column_row(all, &v.schema, &v.name, col, col_id));
             }
             self.idx += 1;
             self.sub_idx = 0;
@@ -2052,7 +2041,9 @@ impl OracleCursor {
                     domain_provenance: col.domain_provenance,
                     default_creation: col.default_creation.clone(),
                 };
-                return Some(build_tab_col_row(all, &v.schema, &v.name, &synthetic, col_id));
+                return Some(build_tab_col_row(
+                    all, &v.schema, &v.name, &synthetic, col_id,
+                ));
             }
             self.idx += 1;
             self.sub_idx = 0;
@@ -2370,7 +2361,9 @@ impl VirtualRelation for OracleRelation {
         request: RelationRequest,
     ) -> Result<Box<dyn RelationCursor>, DbError> {
         let request = request.bind(&virtual_schema(self.table));
-        Ok(Box::new(OracleCursor::open(self.table, catalog, host, request)?))
+        Ok(Box::new(OracleCursor::open(
+            self.table, catalog, host, request,
+        )?))
     }
 }
 
@@ -2384,10 +2377,6 @@ pub fn relation(parts: &[String]) -> Option<Box<dyn VirtualRelation>> {
 }
 
 /// The recorded value of an `ALTER SESSION SET` parameter, else its default.
-fn session_param<'a>(
-    host: &'a dyn RelationHost,
-    name: &str,
-    default: &'a str,
-) -> &'a str {
+fn session_param<'a>(host: &'a dyn RelationHost, name: &str, default: &'a str) -> &'a str {
     host.display_parameter(name).unwrap_or(default)
 }

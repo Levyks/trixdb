@@ -97,7 +97,11 @@ pub fn declared_type(ast: &Ast) -> Option<String> {
         ),
         Set(members) => format!(
             "set({})",
-            members.iter().map(|m| quote(m)).collect::<Vec<_>>().join(",")
+            members
+                .iter()
+                .map(|m| quote(m))
+                .collect::<Vec<_>>()
+                .join(",")
         ),
         Bit(n) => format!("bit({})", n.unwrap_or(1)),
         Custom(name, modifiers) => {

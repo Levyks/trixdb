@@ -1,9 +1,9 @@
 use trixdb_core::{IntervalUnit, PartitionMeta};
 use trixdb_ir::CompareOp;
 use trixdb_rowstore::partition_runtime::{
-    MICROS_PER_DAY, MICROS_PER_HOUR, TimestampComparison, add_interval,
-    anchored_bucket_bounds, bounds_from_comparisons, bucket_bounds, expired_partitions,
-    partition_name, prune_partitions, retention_cutoff, subtract_interval,
+    MICROS_PER_DAY, MICROS_PER_HOUR, TimestampComparison, add_interval, anchored_bucket_bounds,
+    bounds_from_comparisons, bucket_bounds, expired_partitions, partition_name, prune_partitions,
+    retention_cutoff, subtract_interval,
 };
 
 fn micros(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {

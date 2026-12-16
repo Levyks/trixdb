@@ -124,8 +124,7 @@ fn check_ordering(session: &mut Session, items: &[Item], context: &str) {
     // `a` is indexed, `b` is indexed together with `a`, `c` mirrors `b`
     // without an index so it always sorts.
     type Key = fn(&Item) -> Option<i64>;
-    let columns: [(&str, Key); 3] =
-        [("a", |i| i.a), ("b", |i| i.b), ("c", |i| i.b)];
+    let columns: [(&str, Key); 3] = [("a", |i| i.a), ("b", |i| i.b), ("c", |i| i.b)];
     for (column, key) in columns {
         // (ORDER BY suffix, descending, NULLs first); Oracle's default puts
         // NULLs last ascending and first descending.
@@ -142,7 +141,11 @@ fn check_ordering(session: &mut Session, items: &[Item], context: &str) {
                 );
                 assert_eq!(
                     ids(session, &sql),
-                    page(sorted(items, key, desc, nulls_first, |_| true), offset, limit),
+                    page(
+                        sorted(items, key, desc, nulls_first, |_| true),
+                        offset,
+                        limit
+                    ),
                     "{context}: {sql}"
                 );
                 let sql = format!(
@@ -278,13 +281,7 @@ fn join_fixture(session: &mut Session) -> (Vec<Order>, Vec<Customer>) {
     }
     // Some customers are NULL, some do not exist.
     let orders: Vec<Order> = (0..300)
-        .map(|id| {
-            (
-                id,
-                (id % 13 != 5).then_some((id * 7) % 55),
-                (id * 31) % 101,
-            )
-        })
+        .map(|id| (id, (id % 13 != 5).then_some((id * 7) % 55), (id * 31) % 101))
         .collect();
     for (id, cust, amount) in &orders {
         run(
@@ -312,15 +309,16 @@ fn joins_inside_views_and_subqueries_keep_their_columns() {
             );
             let expected = query(
                 &mut session,
-                &format!(
-                    "SELECT o.id, c.region FROM ord o {join} cust c ON {on} ORDER BY o.id"
-                ),
+                &format!("SELECT o.id, c.region FROM ord o {join} cust c ON {on} ORDER BY o.id"),
             );
             assert!(
                 expected.iter().any(|row| row[1] != "NULL"),
                 "{join} {on}: the fixture must match something"
             );
-            run(&mut session, &format!("CREATE OR REPLACE VIEW order_area AS {body}"));
+            run(
+                &mut session,
+                &format!("CREATE OR REPLACE VIEW order_area AS {body}"),
+            );
             for wrapped in [
                 "SELECT order_id, area FROM order_area ORDER BY order_id".to_string(),
                 format!("SELECT order_id, area FROM ({body}) ORDER BY order_id"),
@@ -395,8 +393,7 @@ fn unique_lookup_joins_match_a_nested_loop() {
             .iter()
             .filter_map(|o| {
                 let matched = region_of(o.1).filter(|r| *r > 0 && o.2 < 40);
-                (keep_unmatched || matched.is_some())
-                    .then(|| vec![o.0.to_string(), cell(matched)])
+                (keep_unmatched || matched.is_some()).then(|| vec![o.0.to_string(), cell(matched)])
             })
             .collect();
         assert_eq!(got, expected, "{join} with residual");
@@ -495,7 +492,11 @@ fn semi_joins_match_per_row_evaluation() {
     }
 
     // Uncorrelated IN / NOT IN with NULLs on the needle side.
-    let in_set: HashSet<i64> = orders.iter().filter(|o| o.2 > 80).filter_map(|o| o.1).collect();
+    let in_set: HashSet<i64> = orders
+        .iter()
+        .filter(|o| o.2 > 80)
+        .filter_map(|o| o.1)
+        .collect();
     for (negated, word) in [(false, "IN"), (true, "NOT IN")] {
         let got = ids(
             &mut session,
@@ -583,13 +584,22 @@ fn prepared_statements_run_subqueries() {
 fn function_based_index_is_maintained_and_enforces_uniqueness() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE TABLE fbi_t (id NUMBER PRIMARY KEY, email VARCHAR2(40))");
+    run(
+        &mut session,
+        "CREATE TABLE fbi_t (id NUMBER PRIMARY KEY, email VARCHAR2(40))",
+    );
     run(&mut session, "INSERT INTO fbi_t VALUES (1, 'Ada@X.com')");
     run(&mut session, "INSERT INTO fbi_t VALUES (2, 'Bob@X.com')");
-    run(&mut session, "CREATE UNIQUE INDEX fbi_email ON fbi_t (LOWER(email))");
+    run(
+        &mut session,
+        "CREATE UNIQUE INDEX fbi_email ON fbi_t (LOWER(email))",
+    );
     run(&mut session, "INSERT INTO fbi_t VALUES (3, 'Cy@X.com')");
     assert_eq!(
-        query(&mut session, "SELECT id FROM fbi_t WHERE LOWER(email) = 'cy@x.com'"),
+        query(
+            &mut session,
+            "SELECT id FROM fbi_t WHERE LOWER(email) = 'cy@x.com'"
+        ),
         vec![vec!["3".to_string()]]
     );
     assert!(
@@ -598,13 +608,23 @@ fn function_based_index_is_maintained_and_enforces_uniqueness() {
             .is_err(),
         "a case-variant duplicate must violate the unique function-based index"
     );
-    run(&mut session, "UPDATE fbi_t SET email = 'Zed@X.com' WHERE id = 1");
+    run(
+        &mut session,
+        "UPDATE fbi_t SET email = 'Zed@X.com' WHERE id = 1",
+    );
     assert_eq!(
-        query(&mut session, "SELECT id FROM fbi_t WHERE LOWER(email) = 'zed@x.com'"),
+        query(
+            &mut session,
+            "SELECT id FROM fbi_t WHERE LOWER(email) = 'zed@x.com'"
+        ),
         vec![vec!["1".to_string()]]
     );
     assert!(
-        query(&mut session, "SELECT id FROM fbi_t WHERE LOWER(email) = 'ada@x.com'").is_empty()
+        query(
+            &mut session,
+            "SELECT id FROM fbi_t WHERE LOWER(email) = 'ada@x.com'"
+        )
+        .is_empty()
     );
     run(&mut session, "INSERT INTO fbi_t VALUES (4, 'ADA@x.com')");
 }
@@ -618,7 +638,10 @@ fn disabled_not_null_is_not_enforced() {
         &mut session,
         "CREATE TABLE nn_t (id NUMBER, a VARCHAR2(8) NOT NULL ENABLE, b VARCHAR2(8) NOT NULL DISABLE)",
     );
-    run(&mut session, "INSERT INTO nn_t (id, a, b) VALUES (1, 'x', NULL)");
+    run(
+        &mut session,
+        "INSERT INTO nn_t (id, a, b) VALUES (1, 'x', NULL)",
+    );
     assert!(
         session
             .execute("INSERT INTO nn_t (id, a, b) VALUES (2, NULL, 'y')", &[])
@@ -631,7 +654,10 @@ fn disabled_not_null_is_not_enforced() {
 fn session_time_zone_accepts_named_regions() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'");
+    run(
+        &mut session,
+        "ALTER SESSION SET TIME_ZONE = 'America/Sao_Paulo'",
+    );
     assert_eq!(
         query(&mut session, "SELECT SESSIONTIMEZONE FROM DUAL"),
         vec![vec!["Varchar(\"America/Sao_Paulo\")".to_string()]]
@@ -660,7 +686,10 @@ fn session_time_zone_accepts_named_regions() {
 fn keep_dense_rank_aggregates() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE TABLE kp (g NUMBER, d NUMBER, v NUMBER, s VARCHAR2(8))");
+    run(
+        &mut session,
+        "CREATE TABLE kp (g NUMBER, d NUMBER, v NUMBER, s VARCHAR2(8))",
+    );
     for row in [
         "(1, 1, 10, 'a')",
         "(1, 1, 20, 'b')",
@@ -678,8 +707,14 @@ fn keep_dense_rank_aggregates() {
          FROM kp GROUP BY g ORDER BY g",
     );
     assert_eq!(rows.len(), 2);
-    assert!(rows[0][1].contains("30"), "first rank of g=1 sums 10+20: {rows:?}");
-    assert!(rows[0][2].contains("\"c\""), "last rank of g=1 is d=2: {rows:?}");
+    assert!(
+        rows[0][1].contains("30"),
+        "first rank of g=1 sums 10+20: {rows:?}"
+    );
+    assert!(
+        rows[0][2].contains("\"c\""),
+        "last rank of g=1 is d=2: {rows:?}"
+    );
     assert!(rows[0][3].contains('1'), "{rows:?}");
     assert!(rows[1][1].contains('9'), "{rows:?}");
 }
@@ -690,8 +725,14 @@ fn keep_dense_rank_aggregates() {
 fn lateral_joins_correlate_per_row() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE TABLE lt_c (id NUMBER PRIMARY KEY, name VARCHAR2(8))");
-    run(&mut session, "CREATE TABLE lt_o (id NUMBER PRIMARY KEY, c NUMBER, amt NUMBER)");
+    run(
+        &mut session,
+        "CREATE TABLE lt_c (id NUMBER PRIMARY KEY, name VARCHAR2(8))",
+    );
+    run(
+        &mut session,
+        "CREATE TABLE lt_o (id NUMBER PRIMARY KEY, c NUMBER, amt NUMBER)",
+    );
     for row in ["(1, 'ann')", "(2, 'bob')", "(3, 'cy')"] {
         run(&mut session, &format!("INSERT INTO lt_c VALUES {row}"));
     }
@@ -718,7 +759,11 @@ fn lateral_joins_correlate_per_row() {
         "SELECT c.name FROM lt_c c LEFT JOIN LATERAL \
          (SELECT amt FROM lt_o o WHERE o.c = c.id) x ON x.amt > 6 ORDER BY c.name",
     );
-    assert_eq!(filtered.len(), 4, "ann x2, bob padded, cy padded: {filtered:?}");
+    assert_eq!(
+        filtered.len(),
+        4,
+        "ann x2, bob padded, cy padded: {filtered:?}"
+    );
 }
 
 /// A materialized view holds a snapshot until `DBMS_MVIEW.REFRESH` rebuilds
@@ -727,14 +772,26 @@ fn lateral_joins_correlate_per_row() {
 fn materialized_view_snapshot_and_refresh() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE TABLE mv_src (id NUMBER PRIMARY KEY, n VARCHAR2(8), k NUMBER)");
+    run(
+        &mut session,
+        "CREATE TABLE mv_src (id NUMBER PRIMARY KEY, n VARCHAR2(8), k NUMBER)",
+    );
     run(&mut session, "INSERT INTO mv_src VALUES (1, 'a', 1)");
     run(&mut session, "INSERT INTO mv_src VALUES (2, 'b', 2)");
-    run(&mut session, "CREATE MATERIALIZED VIEW mv_k1 AS SELECT id, n FROM mv_src WHERE k = 1");
+    run(
+        &mut session,
+        "CREATE MATERIALIZED VIEW mv_k1 AS SELECT id, n FROM mv_src WHERE k = 1",
+    );
     run(&mut session, "INSERT INTO mv_src VALUES (3, 'c', 1)");
-    assert_eq!(query(&mut session, "SELECT id FROM mv_k1 ORDER BY id").len(), 1);
+    assert_eq!(
+        query(&mut session, "SELECT id FROM mv_k1 ORDER BY id").len(),
+        1
+    );
     run(&mut session, "BEGIN DBMS_MVIEW.REFRESH('MV_K1'); END;");
-    assert_eq!(query(&mut session, "SELECT id FROM mv_k1 ORDER BY id").len(), 2);
+    assert_eq!(
+        query(&mut session, "SELECT id FROM mv_k1 ORDER BY id").len(),
+        2
+    );
     run(&mut session, "DROP MATERIALIZED VIEW mv_k1");
     assert!(session.execute("SELECT id FROM mv_k1", &[]).is_err());
 }
@@ -793,7 +850,10 @@ fn stored_procedures_and_functions_run_from_blocks() {
 fn stored_functions_are_callable_from_sql() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE TABLE sf_t (id NUMBER PRIMARY KEY, name VARCHAR2(20))");
+    run(
+        &mut session,
+        "CREATE TABLE sf_t (id NUMBER PRIMARY KEY, name VARCHAR2(20))",
+    );
     run(&mut session, "INSERT INTO sf_t VALUES (1, 'ada')");
     run(&mut session, "INSERT INTO sf_t VALUES (2, 'grace')");
     run(
@@ -810,12 +870,21 @@ fn stored_functions_are_callable_from_sql() {
         "CREATE OR REPLACE FUNCTION sf_bad(p NUMBER) RETURN NUMBER IS BEGIN \
          INSERT INTO sf_t VALUES (99, 'x'); RETURN p; END;",
     );
-    assert_eq!(query(&mut session, "SELECT sf_add_one(41) FROM DUAL")[0][0], "42");
-    let rows = query(&mut session, "SELECT id, sf_name(id), sf_add_one(id) FROM sf_t ORDER BY id");
+    assert_eq!(
+        query(&mut session, "SELECT sf_add_one(41) FROM DUAL")[0][0],
+        "42"
+    );
+    let rows = query(
+        &mut session,
+        "SELECT id, sf_name(id), sf_add_one(id) FROM sf_t ORDER BY id",
+    );
     assert_eq!(rows[1][1], "Varchar(\"GRACE\")");
     assert_eq!(rows[1][2], "3");
     // Usable in a predicate.
-    assert_eq!(query(&mut session, "SELECT id FROM sf_t WHERE sf_add_one(id) = 3").len(), 1);
+    assert_eq!(
+        query(&mut session, "SELECT id FROM sf_t WHERE sf_add_one(id) = 3").len(),
+        1
+    );
     // DML inside a function called from a query is refused.
     let error = session
         .execute("SELECT sf_bad(1) FROM DUAL", &[])
@@ -837,7 +906,10 @@ fn stored_functions_are_callable_from_sql() {
 fn row_triggers_fire_in_the_statement() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE TABLE tg_people (id NUMBER(10), name VARCHAR2(50), team_id NUMBER(10))");
+    run(
+        &mut session,
+        "CREATE TABLE tg_people (id NUMBER(10), name VARCHAR2(50), team_id NUMBER(10))",
+    );
     run(&mut session, "CREATE TABLE tg_audit (op VARCHAR2(50))");
     run(
         &mut session,
@@ -861,23 +933,65 @@ fn row_triggers_fire_in_the_statement() {
         "CREATE OR REPLACE TRIGGER tg_no_del BEFORE DELETE ON tg_people FOR EACH ROW \
          WHEN (OLD.id = 4) BEGIN RAISE_APPLICATION_ERROR(-20001, 'deletes disabled'); END;",
     );
-    run(&mut session, "INSERT INTO tg_people (id, name) VALUES (1, 'alice')");
-    run(&mut session, "INSERT INTO tg_people (id, name, team_id) VALUES (3, 'carl', 7)");
-    run(&mut session, "INSERT INTO tg_people (id, name) VALUES (4, 'dora')");
-    assert_eq!(query(&mut session, "SELECT name, team_id FROM tg_people WHERE id = 1")[0], ["Varchar(\"ALICE\")", "0"]);
-    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM tg_audit")[0][0], "3");
-    run(&mut session, "UPDATE tg_people SET team_id = 99 WHERE id IN (1, 3)");
-    assert_eq!(query(&mut session, "SELECT team_id FROM tg_people WHERE id = 1")[0][0], "99");
-    assert_eq!(query(&mut session, "SELECT team_id FROM tg_people WHERE id = 3")[0][0], "7");
+    run(
+        &mut session,
+        "INSERT INTO tg_people (id, name) VALUES (1, 'alice')",
+    );
+    run(
+        &mut session,
+        "INSERT INTO tg_people (id, name, team_id) VALUES (3, 'carl', 7)",
+    );
+    run(
+        &mut session,
+        "INSERT INTO tg_people (id, name) VALUES (4, 'dora')",
+    );
+    assert_eq!(
+        query(
+            &mut session,
+            "SELECT name, team_id FROM tg_people WHERE id = 1"
+        )[0],
+        ["Varchar(\"ALICE\")", "0"]
+    );
+    assert_eq!(
+        query(&mut session, "SELECT COUNT(*) FROM tg_audit")[0][0],
+        "3"
+    );
+    run(
+        &mut session,
+        "UPDATE tg_people SET team_id = 99 WHERE id IN (1, 3)",
+    );
+    assert_eq!(
+        query(&mut session, "SELECT team_id FROM tg_people WHERE id = 1")[0][0],
+        "99"
+    );
+    assert_eq!(
+        query(&mut session, "SELECT team_id FROM tg_people WHERE id = 3")[0][0],
+        "7"
+    );
     // A raised error fails the statement and keeps the row.
     let error = session.execute("DELETE FROM tg_people WHERE id IN (1, 4)", &[]);
     assert!(error.is_err());
-    assert!(format!("{error:?}").contains("deletes disabled"), "{error:?}");
-    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM tg_people")[0][0], "3");
+    assert!(
+        format!("{error:?}").contains("deletes disabled"),
+        "{error:?}"
+    );
+    assert_eq!(
+        query(&mut session, "SELECT COUNT(*) FROM tg_people")[0][0],
+        "3"
+    );
     run(&mut session, "DROP TRIGGER tg_no_del");
     run(&mut session, "DELETE FROM tg_people WHERE id = 4");
-    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM tg_people")[0][0], "2");
-    assert_eq!(query(&mut session, "SELECT op FROM tg_audit WHERE op LIKE 'deleted%'")[0][0], "Varchar(\"deleted 4\")");
+    assert_eq!(
+        query(&mut session, "SELECT COUNT(*) FROM tg_people")[0][0],
+        "2"
+    );
+    assert_eq!(
+        query(
+            &mut session,
+            "SELECT op FROM tg_audit WHERE op LIKE 'deleted%'"
+        )[0][0],
+        "Varchar(\"deleted 4\")"
+    );
 }
 
 /// An INSTEAD OF INSERT trigger turns an insert into a view into whatever its
@@ -886,33 +1000,64 @@ fn row_triggers_fire_in_the_statement() {
 fn instead_of_trigger_and_dictionary_views() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE TABLE io_base (id NUMBER, name VARCHAR2(30))");
-    run(&mut session, "CREATE VIEW io_v AS SELECT id, name FROM io_base");
+    run(
+        &mut session,
+        "CREATE TABLE io_base (id NUMBER, name VARCHAR2(30))",
+    );
+    run(
+        &mut session,
+        "CREATE VIEW io_v AS SELECT id, name FROM io_base",
+    );
     run(
         &mut session,
         "CREATE OR REPLACE TRIGGER io_trg INSTEAD OF INSERT ON io_v FOR EACH ROW \
          BEGIN INSERT INTO io_base (id, name) VALUES (:NEW.id, UPPER(:NEW.name)); END;",
     );
-    run(&mut session, "INSERT INTO io_v (id, name) VALUES (1, 'ada')");
-    assert_eq!(query(&mut session, "SELECT name FROM io_base WHERE id = 1")[0][0], "Varchar(\"ADA\")");
-    run(&mut session, "CREATE OR REPLACE FUNCTION io_f RETURN NUMBER IS BEGIN RETURN 1; END;");
+    run(
+        &mut session,
+        "INSERT INTO io_v (id, name) VALUES (1, 'ada')",
+    );
+    assert_eq!(
+        query(&mut session, "SELECT name FROM io_base WHERE id = 1")[0][0],
+        "Varchar(\"ADA\")"
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE FUNCTION io_f RETURN NUMBER IS BEGIN RETURN 1; END;",
+    );
     let triggers = query(
         &mut session,
         "SELECT trigger_name, trigger_type, triggering_event, table_name, status FROM user_triggers",
     );
     assert_eq!(
         triggers,
-        [["Varchar(\"IO_TRG\")", "Varchar(\"INSTEAD OF\")", "Varchar(\"INSERT\")", "Varchar(\"IO_V\")", "Varchar(\"ENABLED\")"]]
+        [[
+            "Varchar(\"IO_TRG\")",
+            "Varchar(\"INSTEAD OF\")",
+            "Varchar(\"INSERT\")",
+            "Varchar(\"IO_V\")",
+            "Varchar(\"ENABLED\")"
+        ]]
     );
     let objects = query(
         &mut session,
         "SELECT object_name, object_type FROM user_objects WHERE object_type IN ('FUNCTION', 'TRIGGER') ORDER BY 1",
     );
     assert_eq!(objects.len(), 2);
-    assert!(!query(&mut session, "SELECT text FROM user_source WHERE name = 'IO_F'").is_empty());
+    assert!(
+        !query(
+            &mut session,
+            "SELECT text FROM user_source WHERE name = 'IO_F'"
+        )
+        .is_empty()
+    );
     // Dropping the table drops its triggers; a view's trigger goes with DROP TRIGGER.
     run(&mut session, "DROP TRIGGER io_trg");
-    assert!(session.execute("INSERT INTO io_v (id, name) VALUES (2, 'x')", &[]).is_err());
+    assert!(
+        session
+            .execute("INSERT INTO io_v (id, name) VALUES (2, 'x')", &[])
+            .is_err()
+    );
 }
 
 /// Packages: members are callable from blocks and SQL, siblings call each
@@ -939,9 +1084,15 @@ fn packages_expose_procedures_and_functions() {
     );
     run(&mut session, "BEGIN pk.log_it(21); END;");
     assert_eq!(query(&mut session, "SELECT n FROM pk_log")[0][0], "42");
-    assert_eq!(query(&mut session, "SELECT pk.twice(4) FROM DUAL")[0][0], "8");
+    assert_eq!(
+        query(&mut session, "SELECT pk.twice(4) FROM DUAL")[0][0],
+        "8"
+    );
     run(&mut session, "CALL pk.log_it(1)");
-    assert_eq!(query(&mut session, "SELECT COUNT(*) FROM pk_log")[0][0], "2");
+    assert_eq!(
+        query(&mut session, "SELECT COUNT(*) FROM pk_log")[0][0],
+        "2"
+    );
     run(&mut session, "DROP PACKAGE pk");
     assert!(session.execute("BEGIN pk.log_it(1); END;", &[]).is_err());
 }
@@ -950,32 +1101,62 @@ fn packages_expose_procedures_and_functions() {
 fn zero_argument_package_function() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    run(&mut session, "CREATE OR REPLACE PACKAGE dbsaci_pkg AS FUNCTION answer RETURN NUMBER; END;");
-    run(&mut session, "CREATE OR REPLACE PACKAGE BODY dbsaci_pkg AS FUNCTION answer RETURN NUMBER AS BEGIN RETURN 42; END; END;");
-    assert_eq!(query(&mut session, "SELECT dbsaci_pkg.answer() FROM DUAL")[0][0], "42");
+    run(
+        &mut session,
+        "CREATE OR REPLACE PACKAGE dbsaci_pkg AS FUNCTION answer RETURN NUMBER; END;",
+    );
+    run(
+        &mut session,
+        "CREATE OR REPLACE PACKAGE BODY dbsaci_pkg AS FUNCTION answer RETURN NUMBER AS BEGIN RETURN 42; END; END;",
+    );
+    assert_eq!(
+        query(&mut session, "SELECT dbsaci_pkg.answer() FROM DUAL")[0][0],
+        "42"
+    );
 }
 
 #[test]
 fn source_headings_keep_comments_and_q_literals() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    let heading = |session: &mut trixdb_engine::Session, sql: &str| match session.execute(sql, &[]).unwrap().outcome {
+    let heading = |session: &mut trixdb_engine::Session, sql: &str| match session
+        .execute(sql, &[])
+        .unwrap()
+        .outcome
+    {
         Outcome::Rows(cursor) => cursor.schema()[0].name.clone(),
         _ => panic!("rows expected"),
     };
-    assert_eq!(heading(&mut session, "SELECT q'[x]' AS \"AB\" FROM DUAL"), "AB");
-    assert_eq!(heading(&mut session, "SELECT q'[O'Reilly]' FROM DUAL"), "Q'[O'REILLY]'");
-    assert_eq!(heading(&mut session, "SELECT 1 /* it's */ FROM DUAL"), "1/*IT'S*/");
+    assert_eq!(
+        heading(&mut session, "SELECT q'[x]' AS \"AB\" FROM DUAL"),
+        "AB"
+    );
+    assert_eq!(
+        heading(&mut session, "SELECT q'[O'Reilly]' FROM DUAL"),
+        "Q'[O'REILLY]'"
+    );
+    assert_eq!(
+        heading(&mut session, "SELECT 1 /* it's */ FROM DUAL"),
+        "1/*IT'S*/"
+    );
 }
 
 #[test]
 fn oracle_date_expressions_describe_as_date() {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());
-    for sql in ["SELECT CURRENT_DATE FROM DUAL", "SELECT SYSDATE FROM DUAL", "SELECT DATE '2024-01-02' FROM DUAL"] {
+    for sql in [
+        "SELECT CURRENT_DATE FROM DUAL",
+        "SELECT SYSDATE FROM DUAL",
+        "SELECT DATE '2024-01-02' FROM DUAL",
+    ] {
         let Outcome::Rows(cursor) = session.execute(sql, &[]).unwrap().outcome else {
             panic!("rows expected");
         };
-        assert_eq!(cursor.schema()[0].data_type, trixdb_core::DataType::Date, "{sql}");
+        assert_eq!(
+            cursor.schema()[0].data_type,
+            trixdb_core::DataType::Date,
+            "{sql}"
+        );
     }
 }

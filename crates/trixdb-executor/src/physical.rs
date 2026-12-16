@@ -10,7 +10,7 @@ use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, PartitionMeta, Row};
 use trixdb_ir::access::{AccessPath, ProbeShape};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_ir::expr::{ExprKind, AggregateSpec, BoundExpr, ExprRef, SortKey, map_bound_children};
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, ExprKind, ExprRef, SortKey, map_bound_children};
 use trixdb_ir::spec::{JoinType, SetOperator};
 use trixdb_storage::FrozenReadView;
 
@@ -372,8 +372,10 @@ fn build_node(
             let child = build_node(*input, ctx, row_loc_tracker)?;
             let inner = build_node(*inner, ctx, None)?;
             Box::new(
-                SemiJoinExec::new(child, inner, probes, types, negated, needle, fallback, eager)
-                    .with_limits(limits()),
+                SemiJoinExec::new(
+                    child, inner, probes, types, negated, needle, fallback, eager,
+                )
+                .with_limits(limits()),
             )
         }
         PhysicalPlan::Rownum { input, .. } => {
@@ -522,7 +524,9 @@ fn build_node(
         } => {
             let left_exec = build_node(*left, ctx, None)?;
             let right_exec = build_node(*right, ctx, None)?;
-            Box::new(JoinExec::new(left_exec, right_exec, join_type, predicate).with_limits(limits()))
+            Box::new(
+                JoinExec::new(left_exec, right_exec, join_type, predicate).with_limits(limits()),
+            )
         }
         PhysicalPlan::UsingCoalesce {
             input,
@@ -563,11 +567,19 @@ fn build_node(
                 agg.with_limits(limits())
             })
         }
-        PhysicalPlan::Project { input, exprs, schema } => {
+        PhysicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => {
             let child = build_node(*input, ctx, row_loc_tracker)?;
             Box::new(ProjectExec::new(child, exprs, schema))
         }
-        PhysicalPlan::ProjectWithInputCarry { input, exprs, schema } => {
+        PhysicalPlan::ProjectWithInputCarry {
+            input,
+            exprs,
+            schema,
+        } => {
             let child = build_node(*input, ctx, row_loc_tracker)?;
             Box::new(ProjectExec::new_with_input_carry(child, exprs, schema))
         }
@@ -577,12 +589,7 @@ fn build_node(
             output_schema,
         } => {
             let child = build_node(*input, ctx, None)?;
-            Box::new(WindowExec::new(
-                child,
-                specs,
-                output_schema,
-                limits(),
-            ))
+            Box::new(WindowExec::new(child, specs, output_schema, limits()))
         }
         PhysicalPlan::Distinct { input, width, .. } => {
             let child = build_node(*input, ctx, None)?;
@@ -650,8 +657,7 @@ fn build_node(
             input, mode, wait, ..
         } => {
             if let Some(fu) = ctx.for_update {
-                let tracker =
-                    std::sync::Arc::new(std::sync::Mutex::new(None));
+                let tracker = std::sync::Arc::new(std::sync::Mutex::new(None));
                 let child = build_node(*input, ctx, Some(&tracker))?;
                 Box::new(ForUpdateExec::new(
                     child,
@@ -683,7 +689,9 @@ pub fn is_row_local<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
             | ExprKind::InSubquery { .. }
             | ExprKind::Aggregate(_)
             | ExprKind::AggregateRef(_)
-    ) && trixdb_ir::expr::child_exprs(expr).into_iter().all(is_row_local)
+    ) && trixdb_ir::expr::child_exprs(expr)
+        .into_iter()
+        .all(is_row_local)
 }
 
 fn resolve_sequence_identities(
@@ -702,7 +710,12 @@ fn resolve_sequence_identities(
                 let sequence = catalog
                     .sequence(&schema, &name)
                     .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
-                Ok(BoundExpr::sequence_ref(Some(sequence.id), schema, name, *op))
+                Ok(BoundExpr::sequence_ref(
+                    Some(sequence.id),
+                    schema,
+                    name,
+                    *op,
+                ))
             }
             _ => map_bound_children(&expr, |child| resolve(child.to_expr(), catalog)),
         }

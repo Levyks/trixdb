@@ -5,7 +5,7 @@
 //! transaction.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn count(session: &mut trixdb_engine::Session, sql: &str) -> i64 {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -44,8 +44,7 @@ fn pinned_transaction_does_not_adopt_concurrent_index() {
     assert_eq!(count(&mut reader, "SELECT COUNT(*) FROM pin_t"), 10);
 
     let mut ddl = engine.session(SessionConfig::oracle());
-    ddl.execute("CREATE INDEX pin_v ON pin_t(v)", &[])
-        .unwrap();
+    ddl.execute("CREATE INDEX pin_v ON pin_t(v)", &[]).unwrap();
 
     // Same-transaction reads stay correct regardless of access path.
     assert_eq!(count(&mut reader, "SELECT COUNT(*) FROM pin_t"), 10);

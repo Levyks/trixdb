@@ -25,9 +25,7 @@ fn fixture(config: SessionConfig, rows: i64) -> Session {
             &[],
         )
         .unwrap();
-    let insert = session
-        .prepare("INSERT INTO items VALUES (?, ?)")
-        .unwrap();
+    let insert = session.prepare("INSERT INTO items VALUES (?, ?)").unwrap();
     let batch: Vec<Vec<Value>> = (0..rows)
         .map(|id| {
             vec![
@@ -100,7 +98,9 @@ fn external_sort_spills_bounded_runs_and_cleans_up() {
     session.commit().unwrap();
     let mut expected: Vec<(i64, i64)> = (0..48).map(|id| (id % 5, id)).collect();
     expected.sort();
-    let mut cursor = session.query("SELECT k, id FROM t ORDER BY k", &[]).unwrap();
+    let mut cursor = session
+        .query("SELECT k, id FROM t ORDER BY k", &[])
+        .unwrap();
     let mut got = Vec::new();
     while let Some(row) = cursor.next_row().unwrap() {
         match (&row.values[0], &row.values[1]) {
@@ -131,7 +131,10 @@ fn spill_quota_failure_cleans_up_all_files() {
     let error = execution
         .into_rows()
         .expect_err("spill byte quota must fail the query");
-    assert!(matches!(error, DbError::ResourceExceeded(_)), "got {error:?}");
+    assert!(
+        matches!(error, DbError::ResourceExceeded(_)),
+        "got {error:?}"
+    );
     assert!(
         root_entries(temp.path()).is_empty(),
         "failed spill must remove every owned file: {:?}",
@@ -157,7 +160,10 @@ fn spill_file_quota_and_unavailable_directory_fail_predictably() {
     let error = execution
         .into_rows()
         .expect_err("file quota must fail the query");
-    assert!(matches!(error, DbError::ResourceExceeded(_)), "got {error:?}");
+    assert!(
+        matches!(error, DbError::ResourceExceeded(_)),
+        "got {error:?}"
+    );
     assert!(root_entries(temp.path()).is_empty());
 
     let temp = tempfile::tempdir().unwrap();
@@ -178,9 +184,11 @@ fn spill_file_quota_and_unavailable_directory_fail_predictably() {
     let error = execution
         .into_rows()
         .expect_err("unavailable spill directory must fail the query");
-    assert!(matches!(error, DbError::ResourceExceeded(_)), "got {error:?}");
+    assert!(
+        matches!(error, DbError::ResourceExceeded(_)),
+        "got {error:?}"
+    );
 }
-
 
 #[test]
 fn invalid_spill_policy_is_rejected_at_session_boundary() {
@@ -191,7 +199,6 @@ fn invalid_spill_policy_is_rejected_at_session_boundary() {
         .expect_err("empty spill directory must fail validation");
     assert!(matches!(error, DbError::TypeMismatch(_)), "got {error:?}");
 }
-
 
 #[test]
 fn competing_spill_queries_use_private_directories_and_clean_up() {
@@ -251,7 +258,6 @@ fn competing_spill_queries_use_private_directories_and_clean_up() {
         root_entries(temp.path())
     );
 }
-
 
 #[test]
 fn spilled_sort_applies_top_window_and_ties() {
@@ -344,17 +350,13 @@ fn spilled_sort_applies_top_window_and_ties() {
             _ => panic!("expected integer"),
         })
         .collect();
-    assert_eq!(
-        ids,
-        vec![0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 1, 6]
-    );
+    assert_eq!(ids, vec![0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 1, 6]);
     assert!(
         root_entries(temp.path()).is_empty(),
         "spilled window output must clean up: {:?}",
         root_entries(temp.path())
     );
 }
-
 
 #[test]
 fn spilled_distinct_deduplicates_null_and_numeric_keys() {
@@ -407,7 +409,6 @@ fn spilled_distinct_deduplicates_null_and_numeric_keys() {
         root_entries(temp.path())
     );
 }
-
 
 #[test]
 fn spilled_hash_aggregate_groups_sorted_runs() {
@@ -481,7 +482,6 @@ fn spilled_hash_aggregate_groups_sorted_runs() {
     );
 }
 
-
 #[test]
 fn spilled_window_partitions_and_frames_preserve_rows() {
     let temp = tempfile::tempdir().unwrap();
@@ -496,13 +496,7 @@ fn spilled_window_partitions_and_frames_preserve_rows() {
         .unwrap();
     let insert = session.prepare("INSERT INTO t VALUES (?, ?, ?)").unwrap();
     let batch: Vec<Vec<Value>> = (0..96)
-        .map(|id| {
-            vec![
-                Value::Int64(id),
-                Value::Int64(id % 32),
-                Value::Int64(id),
-            ]
-        })
+        .map(|id| vec![Value::Int64(id), Value::Int64(id % 32), Value::Int64(id)])
         .collect();
     session.execute_many(&insert, &batch).unwrap();
     session.commit().unwrap();
@@ -538,7 +532,6 @@ fn spilled_window_partitions_and_frames_preserve_rows() {
     );
 }
 
-
 #[test]
 fn spilled_hash_join_partitions_inner_and_outer_rows() {
     let temp = tempfile::tempdir().unwrap();
@@ -559,29 +552,13 @@ fn spilled_hash_join_partitions_inner_and_outer_rows() {
         .unwrap();
     let insert_l = session.prepare("INSERT INTO l VALUES (?, ?, ?)").unwrap();
     let mut left_batch: Vec<Vec<Value>> = (0..32)
-        .map(|id| {
-            vec![
-                Value::Int64(id),
-                Value::Int64(id % 8),
-                Value::Int64(id),
-            ]
-        })
+        .map(|id| vec![Value::Int64(id), Value::Int64(id % 8), Value::Int64(id)])
         .collect();
-    left_batch.push(vec![
-        Value::Int64(99),
-        Value::Int64(99),
-        Value::Int64(99),
-    ]);
+    left_batch.push(vec![Value::Int64(99), Value::Int64(99), Value::Int64(99)]);
     session.execute_many(&insert_l, &left_batch).unwrap();
     let insert_r = session.prepare("INSERT INTO r VALUES (?, ?, ?)").unwrap();
     let mut right_batch: Vec<Vec<Value>> = (0..40)
-        .map(|id| {
-            vec![
-                Value::Int64(id),
-                Value::Int64(id % 8),
-                Value::Int64(id),
-            ]
-        })
+        .map(|id| vec![Value::Int64(id), Value::Int64(id % 8), Value::Int64(id)])
         .collect();
     right_batch.push(vec![
         Value::Int64(100),
@@ -599,10 +576,7 @@ fn spilled_hash_join_partitions_inner_and_outer_rows() {
         }
     };
     assert_eq!(
-        count(
-            &mut session,
-            "SELECT COUNT(*) FROM l JOIN r ON r.k = l.k"
-        ),
+        count(&mut session, "SELECT COUNT(*) FROM l JOIN r ON r.k = l.k"),
         160
     );
     assert_eq!(
@@ -641,10 +615,7 @@ fn spilled_hash_join_partitions_inner_and_outer_rows() {
         .unwrap()
         .into_rows()
         .unwrap();
-    assert_eq!(
-        unmatched[0].values,
-        vec![Value::Int64(99), Value::Null]
-    );
+    assert_eq!(unmatched[0].values, vec![Value::Int64(99), Value::Null]);
     assert!(
         root_entries(temp.path()).is_empty(),
         "join spill must clean up: {:?}",

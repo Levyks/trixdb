@@ -1,36 +1,31 @@
 //! AST-to-`LogicalQuery` binder (name resolution, dialect rules, view expansion,
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
-use trixdb_frontend_support::CatalogScope;
 use crate::config::CreationContextExt as _;
-use trixdb_ir::expr::{ExprRef, ExprKind, ScalarFunc, HierarchyPath, WindowOrderKey};
-use trixdb_ir::expr::HierarchyExtras;
-use trixdb_ir::spec::{FetchCount, FetchWindow};
-use trixdb_core::Decimal;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use trixdb_core::Decimal;
+use trixdb_frontend_support::CatalogScope;
+use trixdb_ir::expr::HierarchyExtras;
+use trixdb_ir::expr::{ExprKind, ExprRef, HierarchyPath, ScalarFunc, WindowOrderKey};
+use trixdb_ir::spec::{FetchCount, FetchWindow};
 
 use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator,
-    LimitClause, OrderByKind, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableFactor,
-    Value as AstValue, visit_expressions,
+    LimitClause, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetOperator, SetQuantifier, TableFactor, Value as AstValue, visit_expressions,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::{TableDef, ViewDef};
+use crate::dialect::normalize_ident;
+use crate::expr::Binder;
 use trixdb_core::Dialect;
 use trixdb_ir::BinaryOp;
-use trixdb_ir::spec::JoinType;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
-use crate::expr::Binder;
+use trixdb_ir::spec::JoinType;
 use trixdb_ir::{Scope, ScopeColumn};
-use crate::dialect::normalize_ident;
 
-use trixdb_planner::logical::{
-    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate,
-    LogicalSysRelScan, LogicalTableScan, RowLockWait,
-};
 use super::map_bound_children;
 use super::subquery::expr_has_subquery_syntax;
 use super::{
@@ -39,6 +34,10 @@ use super::{
     output_reachability_for_table,
 };
 use crate::dialect::{object_name_parts, object_name_parts_for_dialect, resolve_schema_name};
+use trixdb_planner::logical::{
+    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate, LogicalSysRelScan,
+    LogicalTableScan, RowLockWait,
+};
 
 struct BoundRelation {
     plan: LogicalPlan,
@@ -82,7 +81,9 @@ fn bind_preserving(
     let mut trial = binder.clone();
     let bound = trial.bind(expr, scope)?;
     binder.used_outer |= trial.used_outer;
-    binder.scalar_subqueries.append(&mut trial.scalar_subqueries);
+    binder
+        .scalar_subqueries
+        .append(&mut trial.scalar_subqueries);
     Ok(bound)
 }
 
@@ -154,9 +155,8 @@ fn bind_query_typed<'t>(
         && query.with.is_none()
         && locks.is_none()
     {
-        let outer_bare = query.order_by.is_none()
-            && query.limit_clause.is_none()
-            && query.fetch.is_none();
+        let outer_bare =
+            query.order_by.is_none() && query.limit_clause.is_none() && query.fetch.is_none();
         if outer_bare {
             return bind_query_typed(inner, ctx, column_usage, defer_binds);
         }
@@ -183,8 +183,12 @@ fn bind_query_typed<'t>(
         }
         let mut body = query.clone();
         body.with = None;
-        let Some((mut bound, null_columns)) =
-            bind_query_typed(&body, &ctx.with_cte_rows(&tables), column_usage, defer_binds)?
+        let Some((mut bound, null_columns)) = bind_query_typed(
+            &body,
+            &ctx.with_cte_rows(&tables),
+            column_usage,
+            defer_binds,
+        )?
         else {
             return Ok(None);
         };
@@ -328,20 +332,23 @@ fn bind_query_typed<'t>(
         used_outer_store(used_out, binder.used_outer);
     }
     let untyped_null_columns = bound.untyped_null_columns;
-    Ok(Some((LogicalQuery {
-        recursion: Vec::new(),
-        body: Box::new(bound.plan),
-        order_by,
-        carry_input_for_order: carry_input_for_order && deferred_exprs.is_none(),
-        output_schema: bound.output_schema,
-        projection: bound.projection,
-        limit,
-        offset,
-        window,
-        deferred_projection: bound.deferred_projection,
-        used_outer: binder.used_outer,
-        locks,
-    }, untyped_null_columns)))
+    Ok(Some((
+        LogicalQuery {
+            recursion: Vec::new(),
+            body: Box::new(bound.plan),
+            order_by,
+            carry_input_for_order: carry_input_for_order && deferred_exprs.is_none(),
+            output_schema: bound.output_schema,
+            projection: bound.projection,
+            limit,
+            offset,
+            window,
+            deferred_projection: bound.deferred_projection,
+            used_outer: binder.used_outer,
+            locks,
+        },
+        untyped_null_columns,
+    )))
 }
 
 fn rebase_order_key(
@@ -408,7 +415,11 @@ fn bind_order_expr(
             .columns
             .get(index)
             .ok_or_else(|| DbError::ColumnNotFound(format!("ORDER BY position {}", index + 1)))?;
-        return Ok(BoundExpr::column(index, column.data_type.clone(), column.declared.clone()));
+        return Ok(BoundExpr::column(
+            index,
+            column.data_type.clone(),
+            column.declared.clone(),
+        ));
     }
     let mut output_binder = binder.clone();
     match output_binder.bind(expr, output_scope) {
@@ -424,7 +435,11 @@ fn bind_order_expr(
                     && index < output_scope.columns.len()
                 {
                     *binder = trial;
-                    return Ok(BoundExpr::column(index, output_scope.columns[index].data_type.clone(), output_scope.columns[index].declared.clone()));
+                    return Ok(BoundExpr::column(
+                        index,
+                        output_scope.columns[index].data_type.clone(),
+                        output_scope.columns[index].declared.clone(),
+                    ));
                 }
                 return Err(DbError::DistinctOrderByNotSelected(format!("{expr}")));
             }
@@ -983,7 +998,10 @@ fn bind_select<'t>(
     binder.allow_scalar_subqueries = true;
     binder.windows = Some((input_width, Vec::new()));
     let raw_projection = expand_projection(&select.projection, &input_scope, binder);
-    let windows = binder.windows.take().map_or_else(Vec::new, |(_, specs)| specs);
+    let windows = binder
+        .windows
+        .take()
+        .map_or_else(Vec::new, |(_, specs)| specs);
     binder.allow_sequence_refs = false;
     binder.allow_scalar_subqueries = false;
     let raw_projection = raw_projection?;
@@ -997,7 +1015,9 @@ fn bind_select<'t>(
         .iter()
         .map(|expr| matches!(expr.node(), ExprKind::Literal(Value::Null)))
         .collect();
-    let projection_has_sequences = output_exprs.iter().any(trixdb_ir::expr::contains_sequence_ref);
+    let projection_has_sequences = output_exprs
+        .iter()
+        .any(trixdb_ir::expr::contains_sequence_ref);
 
     let proj_subqueries = if !binder.scalar_subqueries.is_empty() {
         if ctx.subquery_outer.is_some() {
@@ -1195,10 +1215,7 @@ fn aggregate_aware_type(expr: &BoundExpr, specs: &[AggregateSpec]) -> DataType {
     expr.data_type()
 }
 
-fn grouped_expression_valid<'a>(
-    expr: impl Into<ExprRef<'a>>,
-    group_exprs: &[BoundExpr],
-) -> bool {
+fn grouped_expression_valid<'a>(expr: impl Into<ExprRef<'a>>, group_exprs: &[BoundExpr]) -> bool {
     let expr = expr.into();
     if group_exprs.iter().any(|group| group.as_ref() == expr) {
         return true;
@@ -1454,7 +1471,10 @@ fn bind_path(
 /// Take the `ORDER SIBLINGS BY` keys off a query (see the parser's marker).
 fn split_sibling_order(
     query: &Query,
-) -> (std::borrow::Cow<'_, Query>, Option<Vec<sqlparser::ast::OrderByExpr>>) {
+) -> (
+    std::borrow::Cow<'_, Query>,
+    Option<Vec<sqlparser::ast::OrderByExpr>>,
+) {
     use std::borrow::Cow;
     if let Some(OrderByKind::Expressions(keys)) = query.order_by.as_ref().map(|o| &o.kind)
         && let Some(Expr::Identifier(first)) = keys.first().map(|k| &k.expr)
@@ -1543,10 +1563,7 @@ fn join_order_operand(
     }
 }
 
-fn join_order_factor(
-    factor: &TableFactor,
-    ctx: &ReadContext<'_, '_>,
-) -> Option<JoinOrderFactor> {
+fn join_order_factor(factor: &TableFactor, ctx: &ReadContext<'_, '_>) -> Option<JoinOrderFactor> {
     let TableFactor::Table {
         name,
         alias,
@@ -1563,15 +1580,15 @@ fn join_order_factor(
         || !with_hints.is_empty()
         || !partitions.is_empty()
         || !index_hints.is_empty()
-        || alias.as_ref().is_some_and(|alias| !alias.columns.is_empty())
+        || alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty())
     {
         return None;
     }
     let parts = object_name_parts(name, ctx.config).ok()?;
     let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
-    if parts.len() == 1
-        && ctx.cte_rows.iter().rev().any(|cte| cte.name == table_name)
-    {
+    if parts.len() == 1 && ctx.cte_rows.iter().rev().any(|cte| cte.name == table_name) {
         return None;
     }
     let (object_schema, object) = ctx.catalog.resolve_object_name(&schema, &table_name);
@@ -1580,10 +1597,11 @@ fn join_order_factor(
         .pending_stat_churn
         .and_then(|map| map.get(&table.id).copied())
         .unwrap_or(0);
-    let stats = ctx
-        .catalog
-        .statistics()
-        .get_with_pending_churn(table.id, table.definition_version, extra)?;
+    let stats = ctx.catalog.statistics().get_with_pending_churn(
+        table.id,
+        table.definition_version,
+        extra,
+    )?;
     let qualifier = alias
         .as_ref()
         .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
@@ -1676,14 +1694,10 @@ fn join_order_plan<'a>(
                 return None;
             }
             let distinct = |factor: usize, column: usize| -> u128 {
-                factors[factor]
-                    .stats
-                    .columns
-                    .get(&column)
-                    .map_or_else(
-                        || u128::from(factors[factor].stats.rows.max(1)),
-                        |stats| u128::from(stats.distinct.max(1)),
-                    )
+                factors[factor].stats.columns.get(&column).map_or_else(
+                    || u128::from(factors[factor].stats.rows.max(1)),
+                    |stats| u128::from(stats.distinct.max(1)),
+                )
             };
             let piece = if *op == BinaryOperator::Eq {
                 match (&left, &right) {
@@ -1807,10 +1821,14 @@ fn join_order_plan<'a>(
                     }
                     let has_edge = predicates.iter().any(|predicate| {
                         predicate.factors.contains(&component[next])
-                            && predicate
-                                .factors
-                                .iter()
-                                .any(|factor| mask & (1 << component.iter().position(|member| member == factor).unwrap()) != 0)
+                            && predicate.factors.iter().any(|factor| {
+                                mask & (1
+                                    << component
+                                        .iter()
+                                        .position(|member| member == factor)
+                                        .unwrap())
+                                    != 0
+                            })
                     });
                     if !has_edge {
                         continue;
@@ -1833,7 +1851,11 @@ fn join_order_plan<'a>(
                     }
                 }
             }
-            let mut chosen = dp[count - 1].as_ref().expect("connected component reached").1.clone();
+            let mut chosen = dp[count - 1]
+                .as_ref()
+                .expect("connected component reached")
+                .1
+                .clone();
             for entry in &mut chosen {
                 *entry = component[*entry];
             }
@@ -1845,12 +1867,19 @@ fn join_order_plan<'a>(
                 .iter()
                 .copied()
                 .min_by_key(|&factor| {
-                    let bit = component.iter().position(|member| *member == factor).unwrap();
+                    let bit = component
+                        .iter()
+                        .position(|member| *member == factor)
+                        .unwrap();
                     (estimate(1 << bit, &component, &local_predicates), factor)
                 })
                 .expect("component nonempty");
             order.push(start);
-            mask |= 1 << component.iter().position(|member| *member == start).unwrap();
+            mask |= 1
+                << component
+                    .iter()
+                    .position(|member| *member == start)
+                    .unwrap();
             remaining.retain(|&factor| factor != start);
             while !remaining.is_empty() {
                 let next = remaining
@@ -1889,7 +1918,11 @@ fn join_order_plan<'a>(
         };
         order.extend(local_order);
     }
-    if order.iter().enumerate().all(|(index, factor)| index == *factor) {
+    if order
+        .iter()
+        .enumerate()
+        .all(|(index, factor)| index == *factor)
+    {
         return None;
     }
     Some(JoinOrderPlan { order, predicates })
@@ -1923,14 +1956,8 @@ fn bind_table_with_joins_ordered<'t>(
     for (position, &factor_index) in plan.order.iter().enumerate() {
         let factor = factor_asts[factor_index];
         if position == 0 {
-            let Some(bound) = bind_table_factor(
-                factor,
-                ctx,
-                binder,
-                scan_selection,
-                mode,
-                column_usage,
-            )?
+            let Some(bound) =
+                bind_table_factor(factor, ctx, binder, scan_selection, mode, column_usage)?
             else {
                 return Ok(None);
             };
@@ -2223,8 +2250,15 @@ fn bind_table_with_joins<'t>(
             ..
         } = &join.relation
         {
-            let Some(joined) =
-                bind_lateral_join(left, subquery, alias.as_ref(), join_type, constraint, ctx, binder)?
+            let Some(joined) = bind_lateral_join(
+                left,
+                subquery,
+                alias.as_ref(),
+                join_type,
+                constraint,
+                ctx,
+                binder,
+            )?
             else {
                 return Ok(None);
             };
@@ -2324,8 +2358,7 @@ fn bind_table_with_joins<'t>(
         if !coalesce_pairs.is_empty() {
             let insert_before: BTreeMap<usize, (usize, usize)> =
                 coalesce_pairs.iter().map(|(l, r)| (*l, (*l, *r))).collect();
-            let mut columns =
-                Vec::with_capacity(merged_scope.columns.len() + coalesce_pairs.len());
+            let mut columns = Vec::with_capacity(merged_scope.columns.len() + coalesce_pairs.len());
             for index in 0..merged_scope.columns.len() {
                 if let Some((left_index, _)) = insert_before.get(&index) {
                     let mut common = merged_scope.columns[*left_index].clone();
@@ -2387,7 +2420,10 @@ fn bind_lateral_join<'t>(
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
 ) -> Result<Option<BoundRelation>, DbError> {
-    if !matches!(join_type, JoinType::Inner | JoinType::Cross | JoinType::Left) {
+    if !matches!(
+        join_type,
+        JoinType::Inner | JoinType::Cross | JoinType::Left
+    ) {
         return Err(DbError::Unsupported(
             "LATERAL supports only INNER, CROSS and LEFT joins".into(),
         ));
@@ -2470,7 +2506,19 @@ fn build_using_predicate(
     for name in columns {
         let l = left.resolve(None, name)?;
         let r = right.resolve(None, name)? + left_width;
-        let equality = BoundExpr::binary(BoundExpr::column(l, left.columns[l].data_type.clone(), left.columns[l].declared.clone()), trixdb_ir::BinaryOp::Eq, BoundExpr::column(r, right.columns[r - left_width].data_type.clone(), right.columns[r - left_width].declared.clone()));
+        let equality = BoundExpr::binary(
+            BoundExpr::column(
+                l,
+                left.columns[l].data_type.clone(),
+                left.columns[l].declared.clone(),
+            ),
+            trixdb_ir::BinaryOp::Eq,
+            BoundExpr::column(
+                r,
+                right.columns[r - left_width].data_type.clone(),
+                right.columns[r - left_width].declared.clone(),
+            ),
+        );
         predicate = Some(match predicate {
             None => equality,
             Some(existing) => BoundExpr::binary(existing, trixdb_ir::BinaryOp::And, equality),
@@ -2522,7 +2570,11 @@ pub(crate) fn collect_ast_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>)
     }
 }
 
-fn ast_column_belongs_to_qualifier(expr: &Expr, qualifier: &str, dialect: trixdb_core::Dialect) -> bool {
+fn ast_column_belongs_to_qualifier(
+    expr: &Expr,
+    qualifier: &str,
+    dialect: trixdb_core::Dialect,
+) -> bool {
     let Expr::CompoundIdentifier(parts) = expr else {
         return false;
     };
@@ -2546,7 +2598,11 @@ fn constant_ast_expr(expr: &Expr) -> bool {
     }
 }
 
-fn simple_local_scan_predicate(expr: &Expr, qualifier: &str, dialect: trixdb_core::Dialect) -> bool {
+fn simple_local_scan_predicate(
+    expr: &Expr,
+    qualifier: &str,
+    dialect: trixdb_core::Dialect,
+) -> bool {
     match expr {
         Expr::BinaryOp {
             left,
@@ -3133,10 +3189,12 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
     }
     let mentions_rowid = sqlparser::ast::visit_expressions(query, |expr| {
         let is_rowid = match expr {
-            Expr::Identifier(ident) => ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID"),
-            Expr::CompoundIdentifier(parts) => parts
-                .last()
-                .is_some_and(|ident| ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID")),
+            Expr::Identifier(ident) => {
+                ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID")
+            }
+            Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|ident| {
+                ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID")
+            }),
             _ => false,
         };
         if is_rowid {

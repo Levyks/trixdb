@@ -26,9 +26,6 @@ mod tests {
     #[test]
     fn unquoted_folds_and_double_quoted_preserves_exact() {
         assert_eq!(normalize_ident(&Ident::new("mixed")), "MIXED");
-        assert_eq!(
-            normalize_ident(&Ident::with_quote('"', "Mixed")),
-            "Mixed"
-        );
+        assert_eq!(normalize_ident(&Ident::with_quote('"', "Mixed")), "Mixed");
     }
 }

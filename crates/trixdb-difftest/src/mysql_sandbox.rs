@@ -129,11 +129,19 @@ impl Image {
         }
     }
     fn endpoint(&self, port: u16) -> Endpoint {
-        Endpoint { port, product: self.product, service: self.service() }
+        Endpoint {
+            port,
+            product: self.product,
+            service: self.service(),
+        }
     }
     /// An Oracle instance needs minutes, not seconds, to open its database.
     pub fn timing(&self) -> Timing {
-        if self.product.is_oracle() { Timing::REAL_ORACLE } else { Timing::REAL }
+        if self.product.is_oracle() {
+            Timing::REAL_ORACLE
+        } else {
+            Timing::REAL
+        }
     }
 }
 
@@ -235,7 +243,10 @@ impl AdminOp {
             Self::Version => vec!["SELECT VERSION()".into()],
             Self::ListDatabases => vec!["SHOW DATABASES".into()],
             Self::CreateRunner(secret) => {
-                assert!(secret.0.bytes().all(|b| b.is_ascii_hexdigit()), "secret is hex by construction");
+                assert!(
+                    secret.0.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "secret is hex by construction"
+                );
                 let mut sql = vec![format!(
                     "CREATE USER '{RUNNER_USER}'@'%' IDENTIFIED BY '{}'",
                     secret.expose()
@@ -246,15 +257,22 @@ impl AdminOp {
                 // semantics (observed in the first smoke). Safe because the
                 // instance is owned, fresh and ephemeral; the case connection
                 // still never holds the administrator credential.
-                sql.push(format!("GRANT ALL PRIVILEGES ON *.* TO '{RUNNER_USER}'@'%'"));
+                sql.push(format!(
+                    "GRANT ALL PRIVILEGES ON *.* TO '{RUNNER_USER}'@'%'"
+                ));
                 sql
             }
             Self::CreateFixture(db) => vec![format!("CREATE DATABASE `{}`", db.name())],
             Self::DropFixture(db) => vec![format!("DROP DATABASE IF EXISTS `{}`", db.name())],
             Self::OracleBanner => vec!["SELECT banner FROM v$version WHERE ROWNUM = 1".into()],
-            Self::OracleCorpusUsers => vec!["SELECT username FROM all_users WHERE username = 'CORPUS'".into()],
+            Self::OracleCorpusUsers => {
+                vec!["SELECT username FROM all_users WHERE username = 'CORPUS'".into()]
+            }
             Self::OracleCreateCorpus(secret) => {
-                assert!(secret.0.bytes().all(|b| b.is_ascii_hexdigit()), "secret is hex by construction");
+                assert!(
+                    secret.0.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "secret is hex by construction"
+                );
                 vec![
                     format!(
                         "CREATE USER CORPUS IDENTIFIED BY \"{}\" DEFAULT TABLESPACE USERS QUOTA UNLIMITED ON USERS",
@@ -301,7 +319,12 @@ pub trait Backend: Send {
     fn remove(&mut self, id: &ContainerId) -> Result<(), String>;
     /// Run the operations on one fresh administrator connection to the
     /// loopback endpoint. Returns, per operation, the first column of every row.
-    async fn admin(&mut self, at: &Endpoint, root: &Secret, ops: &[AdminOp]) -> Result<Vec<Vec<String>>, String>;
+    async fn admin(
+        &mut self,
+        at: &Endpoint,
+        root: &Secret,
+        ops: &[AdminOp],
+    ) -> Result<Vec<Vec<String>>, String>;
 }
 
 /// What the local image store says about an image.
@@ -327,8 +350,14 @@ pub struct Timing {
 }
 
 impl Timing {
-    pub const REAL: Self = Self { ready_within: Duration::from_secs(120), poll: Duration::from_millis(500) };
-    pub const REAL_ORACLE: Self = Self { ready_within: Duration::from_secs(420), poll: Duration::from_secs(3) };
+    pub const REAL: Self = Self {
+        ready_within: Duration::from_secs(120),
+        poll: Duration::from_millis(500),
+    };
+    pub const REAL_ORACLE: Self = Self {
+        ready_within: Duration::from_secs(420),
+        poll: Duration::from_secs(3),
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -369,12 +398,25 @@ impl OwnedServer {
     /// Create, start, inspect and prepare a fresh instance. On any failure
     /// after the create the exact owned container is removed again, and both
     /// the failure and the cleanup outcome are reported.
-    pub async fn launch(mut backend: Box<dyn Backend>, image: Image, timing: Timing) -> Result<Self, String> {
+    pub async fn launch(
+        mut backend: Box<dyn Backend>,
+        image: Image,
+        timing: Timing,
+    ) -> Result<Self, String> {
         backend.require_local_runtime()?;
         let image_id = backend.local_image(&image)?.identity();
-        let (root, runner, nonce) = (Secret::generate()?, Secret::generate()?, RunNonce::generate()?);
-        let raw = backend.create(&CreateSpec { image: &image, nonce: &nonce, root: &root })?;
-        let id = ContainerId::parse(&raw).map_err(|e| format!("{e}; a container may have been created"))?;
+        let (root, runner, nonce) = (
+            Secret::generate()?,
+            Secret::generate()?,
+            RunNonce::generate()?,
+        );
+        let raw = backend.create(&CreateSpec {
+            image: &image,
+            nonce: &nonce,
+            root: &root,
+        })?;
+        let id = ContainerId::parse(&raw)
+            .map_err(|e| format!("{e}; a container may have been created"))?;
         // Immediately visible in run evidence: a kill can bypass destructors.
         eprintln!("difftest: owned reference container {}", id.as_str());
         let mut server = Self {
@@ -411,13 +453,18 @@ impl OwnedServer {
             // fresh instance must not already have one.
             let listed = self.admin(&[AdminOp::OracleCorpusUsers]).await?;
             if !listed[0].is_empty() {
-                return Err("a fresh instance already holds a CORPUS user; refusing to continue".into());
+                return Err(
+                    "a fresh instance already holds a CORPUS user; refusing to continue".into(),
+                );
             }
             return Ok(());
         }
         let ops = [AdminOp::ListDatabases];
         let listed = self.admin(&ops).await?;
-        let extra: Vec<&String> = listed[0].iter().filter(|n| !SYSTEM_DATABASES.contains(&n.as_str())).collect();
+        let extra: Vec<&String> = listed[0]
+            .iter()
+            .filter(|n| !SYSTEM_DATABASES.contains(&n.as_str()))
+            .collect();
         if !extra.is_empty() {
             return Err(format!(
                 "a fresh instance already holds {} user database(s); refusing to continue",
@@ -439,7 +486,9 @@ impl OwnedServer {
         match product {
             Product::MariaDb => lower.contains("mariadb"),
             Product::MySql => !lower.contains("mariadb"),
-            Product::Oracle11 => lower.contains("oracle") && (lower.contains("11g") || lower.contains("release 11.")),
+            Product::Oracle11 => {
+                lower.contains("oracle") && (lower.contains("11g") || lower.contains("release 11."))
+            }
             Product::OracleFree => lower.contains("oracle") && lower.contains("free"),
         }
     }
@@ -448,21 +497,42 @@ impl OwnedServer {
         let started = Instant::now();
         let mut last: String;
         loop {
-            let probe = if self.image.product.is_oracle() { AdminOp::OracleBanner } else { AdminOp::Version };
-            match self.backend.admin(&self.endpoint(), &self.root, &[probe]).await {
+            let probe = if self.image.product.is_oracle() {
+                AdminOp::OracleBanner
+            } else {
+                AdminOp::Version
+            };
+            match self
+                .backend
+                .admin(&self.endpoint(), &self.root, &[probe])
+                .await
+            {
                 Ok(rows) => {
-                    let version = rows.first().and_then(|r| r.first()).cloned().unwrap_or_default();
-                    return if !version.is_empty() && Self::product_matches(self.image.product, &version) {
+                    let version = rows
+                        .first()
+                        .and_then(|r| r.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    return if !version.is_empty()
+                        && Self::product_matches(self.image.product, &version)
+                    {
                         self.version = version;
                         Ok(())
                     } else {
-                        Err(format!("server reports `{version}`, not the product of image {}", self.image.reference))
+                        Err(format!(
+                            "server reports `{version}`, not the product of image {}",
+                            self.image.reference
+                        ))
                     };
                 }
                 Err(e) => last = e,
             }
             if started.elapsed() >= timing.ready_within {
-                return Err(format!("not ready within {:?}: {}", timing.ready_within, self.redact(&last)));
+                return Err(format!(
+                    "not ready within {:?}: {}",
+                    timing.ready_within,
+                    self.redact(&last)
+                ));
             }
             tokio::time::sleep(timing.poll).await;
         }
@@ -481,9 +551,15 @@ impl OwnedServer {
 
     fn check_ownership(&mut self) -> Result<u16, String> {
         if self.lease != Lease::Held {
-            return Err(format!("ownership of container {} is lost or released", self.id.as_str()));
+            return Err(format!(
+                "ownership of container {} is lost or released",
+                self.id.as_str()
+            ));
         }
-        let info = self.backend.inspect(&self.id).map_err(|e| format!("cannot confirm ownership: {e}"))?;
+        let info = self
+            .backend
+            .inspect(&self.id)
+            .map_err(|e| format!("cannot confirm ownership: {e}"))?;
         if info.id != self.id.0 {
             return Err("inspected container ID differs from the created ID".into());
         }
@@ -568,7 +644,8 @@ impl OwnedServer {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        text.replace(self.root.expose(), "<redacted>").replace(self.runner.expose(), "<redacted>")
+        text.replace(self.root.expose(), "<redacted>")
+            .replace(self.runner.expose(), "<redacted>")
     }
 
     /// Remove exactly the container this process created, only after
@@ -578,7 +655,11 @@ impl OwnedServer {
             return Ok(());
         }
         let info = self.backend.inspect(&self.id).map_err(|e| {
-            format!("ownership of container {} not confirmed, left in place: {}", self.id.as_str(), self.redact(&e))
+            format!(
+                "ownership of container {} not confirmed, left in place: {}",
+                self.id.as_str(),
+                self.redact(&e)
+            )
         })?;
         if info.id != self.id.0 || info.label.as_deref() != Some(self.nonce.as_str()) {
             return Err(format!(
@@ -586,9 +667,13 @@ impl OwnedServer {
                 self.id.as_str()
             ));
         }
-        self.backend
-            .remove(&self.id)
-            .map_err(|e| format!("removing container {} failed: {}", self.id.as_str(), self.redact(&e)))?;
+        self.backend.remove(&self.id).map_err(|e| {
+            format!(
+                "removing container {} failed: {}",
+                self.id.as_str(),
+                self.redact(&e)
+            )
+        })?;
         self.lease = Lease::Released;
         Ok(())
     }
@@ -635,7 +720,11 @@ pub fn combine(run: Result<bool, String>, cleanup: Result<(), String>) -> Result
         (run, Ok(())) => run,
         (Ok(ok), Err(c)) => Err(format!(
             "cleanup failed after {}: {c}",
-            if ok { "a clean comparison" } else { "reported mismatches (see above)" }
+            if ok {
+                "a clean comparison"
+            } else {
+                "reported mismatches (see above)"
+            }
         )),
         (Err(r), Err(c)) => Err(format!("{r}; additionally cleanup failed: {c}")),
     }
@@ -662,11 +751,17 @@ const DOCKER_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn docker(args: &[&str], env: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
     let mut command = Command::new("docker");
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().map_err(|e| format!("cannot run docker: {e}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run docker: {e}"))?;
     let started = Instant::now();
     loop {
         match child.try_wait().map_err(|e| e.to_string())? {
@@ -697,7 +792,12 @@ impl Backend for DockerBackend {
         let host = match std::env::var("DOCKER_HOST") {
             Ok(host) if !host.is_empty() => host,
             _ => docker(
-                &["context", "inspect", "--format", "{{(index .Endpoints \"docker\").Host}}"],
+                &[
+                    "context",
+                    "inspect",
+                    "--format",
+                    "{{(index .Endpoints \"docker\").Host}}",
+                ],
                 &[],
                 DOCKER_TIMEOUT,
             )?,
@@ -705,28 +805,58 @@ impl Backend for DockerBackend {
         if host.starts_with("npipe://") || host.starts_with("unix://") {
             Ok(())
         } else {
-            Err(format!("container runtime endpoint `{host}` is not a local socket or pipe"))
+            Err(format!(
+                "container runtime endpoint `{host}` is not a local socket or pipe"
+            ))
         }
     }
 
     fn local_image(&mut self, image: &Image) -> Result<LocalImage, String> {
         let text = docker(
-            &["image", "inspect", "--format", "{{.Id}}|{{range .RepoDigests}}{{.}};{{end}}", image.reference],
+            &[
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}|{{range .RepoDigests}}{{.}};{{end}}",
+                image.reference,
+            ],
             &[],
             DOCKER_TIMEOUT,
         )
-        .map_err(|e| format!("image {} is not available locally (no pull is attempted): {e}", image.reference))?;
-        let (id, digests) = text.split_once('|').ok_or("unexpected image inspect output")?;
-        let repo_digest = digests.split(';').find(|d| !d.is_empty()).map(str::to_string);
-        Ok(LocalImage { id: id.to_string(), repo_digest })
+        .map_err(|e| {
+            format!(
+                "image {} is not available locally (no pull is attempted): {e}",
+                image.reference
+            )
+        })?;
+        let (id, digests) = text
+            .split_once('|')
+            .ok_or("unexpected image inspect output")?;
+        let repo_digest = digests
+            .split(';')
+            .find(|d| !d.is_empty())
+            .map(str::to_string);
+        Ok(LocalImage {
+            id: id.to_string(),
+            repo_digest,
+        })
     }
 
     fn create(&mut self, spec: &CreateSpec<'_>) -> Result<String, String> {
         let label = format!("{LABEL_KEY}={}", spec.nonce.as_str());
         let port = format!("127.0.0.1::{}", spec.image.product.container_port());
         // The secret travels in the child's environment, never on a command line.
-        let mut args: Vec<&str> =
-            vec!["create", "--pull", "never", "--label", "trixdb.difftest=1", "--label", &label, "-p", &port];
+        let mut args: Vec<&str> = vec![
+            "create",
+            "--pull",
+            "never",
+            "--label",
+            "trixdb.difftest=1",
+            "--label",
+            &label,
+            "-p",
+            &port,
+        ];
         let secret = spec.root.expose();
         let env: Vec<(&str, &str)> = if spec.image.product.is_oracle() {
             // No host path and no named volume: the image's anonymous data
@@ -746,7 +876,10 @@ impl Backend for DockerBackend {
                 "-e",
                 "MYSQL_ROOT_HOST=%",
             ]);
-            vec![("MARIADB_ROOT_PASSWORD", secret), ("MYSQL_ROOT_PASSWORD", secret)]
+            vec![
+                ("MARIADB_ROOT_PASSWORD", secret),
+                ("MYSQL_ROOT_PASSWORD", secret),
+            ]
         };
         args.push(spec.image.reference);
         docker(&args, &env, DOCKER_TIMEOUT)
@@ -761,7 +894,18 @@ impl Backend for DockerBackend {
             "{{{{.Id}}}}|{{{{index .Config.Labels \"{LABEL_KEY}\"}}}}|{{{{.State.Running}}}}|{{{{.Config.Image}}}}|\
              {{{{range $p, $b := .NetworkSettings.Ports}}}}{{{{range $b}}}}{{{{.HostIp}}}}:{{{{.HostPort}}}};{{{{end}}}}{{{{end}}}}"
         );
-        let text = docker(&["inspect", "--type", "container", "--format", &format, id.as_str()], &[], DOCKER_TIMEOUT)?;
+        let text = docker(
+            &[
+                "inspect",
+                "--type",
+                "container",
+                "--format",
+                &format,
+                id.as_str(),
+            ],
+            &[],
+            DOCKER_TIMEOUT,
+        )?;
         let fields: Vec<&str> = text.split('|').collect();
         let [found, label, running, image, bindings] = fields.as_slice() else {
             return Err("unexpected inspect output".into());
@@ -771,7 +915,10 @@ impl Backend for DockerBackend {
             .filter(|b| !b.is_empty())
             .map(|b| {
                 let (ip, port) = b.rsplit_once(':').ok_or("bad port binding")?;
-                Ok((ip.to_string(), port.parse::<u16>().map_err(|_| "bad port number")?))
+                Ok((
+                    ip.to_string(),
+                    port.parse::<u16>().map_err(|_| "bad port number")?,
+                ))
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(Inspect {
@@ -784,16 +931,31 @@ impl Backend for DockerBackend {
     }
 
     fn remove(&mut self, id: &ContainerId) -> Result<(), String> {
-        docker(&["rm", "--force", "--volumes", id.as_str()], &[], DOCKER_TIMEOUT).map(|_| ())
+        docker(
+            &["rm", "--force", "--volumes", id.as_str()],
+            &[],
+            DOCKER_TIMEOUT,
+        )
+        .map(|_| ())
     }
 
-    async fn admin(&mut self, at: &Endpoint, root: &Secret, ops: &[AdminOp]) -> Result<Vec<Vec<String>>, String> {
+    async fn admin(
+        &mut self,
+        at: &Endpoint,
+        root: &Secret,
+        ops: &[AdminOp],
+    ) -> Result<Vec<Vec<String>>, String> {
         if at.product.is_oracle() {
-            let jar = self.jar.clone().ok_or("Oracle administration needs --ojdbc-jar")?;
+            let jar = self
+                .jar
+                .clone()
+                .ok_or("Oracle administration needs --ojdbc-jar")?;
             let (at, root, ops) = (*at, root.clone(), ops.to_vec());
-            return tokio::task::spawn_blocking(move || crate::oracle::admin(&jar, &at, &root, &ops))
-                .await
-                .map_err(|e| format!("admin task: {e}"))?;
+            return tokio::task::spawn_blocking(move || {
+                crate::oracle::admin(&jar, &at, &root, &ops)
+            })
+            .await
+            .map_err(|e| format!("admin task: {e}"))?;
         }
         let port = at.port;
         let options = OptsBuilder::default()
@@ -898,7 +1060,11 @@ pub(crate) mod fake {
 
     fn maybe(script: &mut Script, point: &'static str) -> Result<(), String> {
         script.transcript.push(point.into());
-        if script.fail.contains(&point) { Err(format!("injected {point} failure")) } else { Ok(()) }
+        if script.fail.contains(&point) {
+            Err(format!("injected {point} failure"))
+        } else {
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -908,7 +1074,10 @@ pub(crate) mod fake {
         }
         fn local_image(&mut self, _: &Image) -> Result<LocalImage, String> {
             self.with(|s| {
-                maybe(s, "image").map(|()| LocalImage { id: "sha256:fake".into(), repo_digest: Some("repo@sha256:feed".into()) })
+                maybe(s, "image").map(|()| LocalImage {
+                    id: "sha256:fake".into(),
+                    repo_digest: Some("repo@sha256:feed".into()),
+                })
             })
         }
         fn create(&mut self, spec: &CreateSpec<'_>) -> Result<String, String> {
@@ -949,9 +1118,18 @@ pub(crate) mod fake {
                 Ok(())
             })
         }
-        async fn admin(&mut self, _: &Endpoint, root: &Secret, ops: &[AdminOp]) -> Result<Vec<Vec<String>>, String> {
+        async fn admin(
+            &mut self,
+            _: &Endpoint,
+            root: &Secret,
+            ops: &[AdminOp],
+        ) -> Result<Vec<Vec<String>>, String> {
             self.with(|s| {
-                assert_eq!(Some(root), s.root.as_ref(), "admin must use the generated root secret");
+                assert_eq!(
+                    Some(root),
+                    s.root.as_ref(),
+                    "admin must use the generated root secret"
+                );
                 let mut out = Vec::new();
                 for op in ops {
                     s.admin_ops.push(op.clone());
@@ -967,7 +1145,11 @@ pub(crate) mod fake {
                         AdminOp::OracleDropCorpus => "admin:drop",
                     };
                     if s.fail.contains(&point) {
-                        let secret = s.root.as_ref().map(|r| r.expose().to_string()).unwrap_or_default();
+                        let secret = s
+                            .root
+                            .as_ref()
+                            .map(|r| r.expose().to_string())
+                            .unwrap_or_default();
                         return Err(if s.secret_in_error {
                             format!("injected {point} failure for password {secret}")
                         } else {
@@ -978,7 +1160,8 @@ pub(crate) mod fake {
                         AdminOp::Version | AdminOp::OracleBanner => vec![s.version.clone()],
                         AdminOp::OracleCorpusUsers => s.corpus_users.clone(),
                         AdminOp::ListDatabases => {
-                            let mut all: Vec<String> = SYSTEM_DATABASES.iter().map(|d| d.to_string()).collect();
+                            let mut all: Vec<String> =
+                                SYSTEM_DATABASES.iter().map(|d| d.to_string()).collect();
                             all.extend(s.databases.clone());
                             all
                         }
@@ -996,14 +1179,19 @@ mod tests {
     use super::fake::*;
     use super::*;
 
-    const TIMING: Timing = Timing { ready_within: Duration::from_millis(30), poll: Duration::from_millis(5) };
+    const TIMING: Timing = Timing {
+        ready_within: Duration::from_millis(30),
+        poll: Duration::from_millis(5),
+    };
 
     fn image() -> Image {
         Image::parse("mariadb:11.8").unwrap()
     }
 
     async fn launched(fake: &Fake) -> OwnedServer {
-        OwnedServer::launch(Box::new(fake.clone()), image(), TIMING).await.expect("launch")
+        OwnedServer::launch(Box::new(fake.clone()), image(), TIMING)
+            .await
+            .expect("launch")
     }
 
     /// The finite allowlist of administrative transcripts.
@@ -1027,7 +1215,9 @@ mod tests {
     }
 
     async fn launched_oracle(fake: &Fake, image: &str) -> OwnedServer {
-        OwnedServer::launch(Box::new(fake.clone()), oracle_image(image), TIMING).await.expect("launch oracle")
+        OwnedServer::launch(Box::new(fake.clone()), oracle_image(image), TIMING)
+            .await
+            .expect("launch oracle")
     }
 
     #[test]
@@ -1044,9 +1234,16 @@ mod tests {
         ];
         for sql in all.iter().flat_map(AdminOp::statements) {
             let upper = sql.to_ascii_uppercase();
-            assert!(!upper.contains("CUSTOMER") && !upper.contains("BACKUP"), "{sql}");
+            assert!(
+                !upper.contains("CUSTOMER") && !upper.contains("BACKUP"),
+                "{sql}"
+            );
             if upper.starts_with("DROP") {
-                assert!(sql == "DROP DATABASE IF EXISTS `corpus`" || sql == "DROP DATABASE IF EXISTS `extra`", "{sql}");
+                assert!(
+                    sql == "DROP DATABASE IF EXISTS `corpus`"
+                        || sql == "DROP DATABASE IF EXISTS `extra`",
+                    "{sql}"
+                );
             }
         }
     }
@@ -1055,21 +1252,43 @@ mod tests {
     async fn catalog_strings_never_reach_sql() {
         let fake = Fake::new(ID_A, 40001);
         fake.with(|s| s.databases = vec!["customer".into(), "corpus_backup".into()]);
-        let err = OwnedServer::launch(Box::new(fake.clone()), image(), TIMING).await.unwrap_err();
+        let err = OwnedServer::launch(Box::new(fake.clone()), image(), TIMING)
+            .await
+            .unwrap_err();
         assert!(err.contains("user database"), "{err}");
         // No drop and no create ran; the hostile names were only read.
-        assert!(fake.ops().iter().all(|op| matches!(op, AdminOp::Version | AdminOp::ListDatabases)), "{:?}", fake.ops());
+        assert!(
+            fake.ops()
+                .iter()
+                .all(|op| matches!(op, AdminOp::Version | AdminOp::ListDatabases)),
+            "{:?}",
+            fake.ops()
+        );
         // The pre-existing databases were never targeted and the owned box is gone.
         assert_eq!(fake.with(|s| s.removed.clone()), vec![ID_A.to_string()]);
     }
 
     #[tokio::test]
     async fn mixed_case_and_strange_catalog_names_abort_without_drop() {
-        for name in ["Customer", "we`ird", "corpus", "extra", "a b;DROP DATABASE mysql"] {
+        for name in [
+            "Customer",
+            "we`ird",
+            "corpus",
+            "extra",
+            "a b;DROP DATABASE mysql",
+        ] {
             let fake = Fake::new(ID_A, 40001);
             fake.with(|s| s.databases = vec![name.into()]);
-            assert!(OwnedServer::launch(Box::new(fake.clone()), image(), TIMING).await.is_err());
-            assert!(fake.ops().iter().all(|op| !matches!(op, AdminOp::DropFixture(_) | AdminOp::CreateFixture(_))));
+            assert!(
+                OwnedServer::launch(Box::new(fake.clone()), image(), TIMING)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                fake.ops()
+                    .iter()
+                    .all(|op| !matches!(op, AdminOp::DropFixture(_) | AdminOp::CreateFixture(_)))
+            );
         }
     }
 
@@ -1087,30 +1306,52 @@ mod tests {
         assert_eq!(
             ops,
             vec![
-                CreateFixture(Corpus), DropFixture(Extra),
-                DropFixture(Corpus), CreateFixture(Corpus), DropFixture(Extra),
-                DropFixture(Corpus), CreateFixture(Corpus), DropFixture(Extra),
+                CreateFixture(Corpus),
+                DropFixture(Extra),
+                DropFixture(Corpus),
+                CreateFixture(Corpus),
+                DropFixture(Extra),
+                DropFixture(Corpus),
+                CreateFixture(Corpus),
+                DropFixture(Extra),
             ]
         );
-        assert!(!ops.iter().any(|op| matches!(op, ListDatabases)), "no enumeration after launch");
+        assert!(
+            !ops.iter().any(|op| matches!(op, ListDatabases)),
+            "no enumeration after launch"
+        );
         assert!(fake.ops().iter().all(allowed));
         // Complete launch transcript: version probe, one listing, runner.
-        assert!(matches!(&fake.ops()[..3], [Version, ListDatabases, CreateRunner(_)]));
+        assert!(matches!(
+            &fake.ops()[..3],
+            [Version, ListDatabases, CreateRunner(_)]
+        ));
     }
 
     #[tokio::test]
     async fn launch_requires_clean_instance_before_any_drop() {
         let fake = Fake::new(ID_A, 40001);
         fake.with(|s| s.databases = vec!["corpus".into()]);
-        assert!(OwnedServer::launch(Box::new(fake.clone()), image(), TIMING).await.is_err());
-        assert!(!fake.ops().iter().any(|op| matches!(op, AdminOp::DropFixture(_))));
+        assert!(
+            OwnedServer::launch(Box::new(fake.clone()), image(), TIMING)
+                .await
+                .is_err()
+        );
+        assert!(
+            !fake
+                .ops()
+                .iter()
+                .any(|op| matches!(op, AdminOp::DropFixture(_)))
+        );
     }
 
     #[tokio::test]
     async fn lost_ownership_blocks_every_destructive_action() {
         type Mutate = fn(&mut Script);
         let cases: [(&str, Mutate); 6] = [
-            ("wrong label", |s| s.inspect_label = Some(Some("someone-else".into()))),
+            ("wrong label", |s| {
+                s.inspect_label = Some(Some("someone-else".into()))
+            }),
             ("no label", |s| s.inspect_label = Some(None)),
             ("changed id", |s| s.inspect_id = Some(ID_B.into())),
             ("port mismatch", |s| s.inspect_port = Some(40999)),
@@ -1124,7 +1365,11 @@ mod tests {
             fake.with(mutate);
             let err = server.reset_case_state().await.unwrap_err();
             assert!(!err.is_empty(), "{label}");
-            assert_eq!(fake.ops().len(), ops_before, "{label}: admin action after ownership loss");
+            assert_eq!(
+                fake.ops().len(),
+                ops_before,
+                "{label}: admin action after ownership loss"
+            );
             // A later reset stays refused even if the container looks right again.
             fake.with(|s| {
                 s.inspect_label = None;
@@ -1133,12 +1378,19 @@ mod tests {
                 s.inspect_ip = None;
                 s.inspect_running = true;
             });
-            assert!(server.reset_case_state().await.is_err(), "{label}: lease must stay lost");
+            assert!(
+                server.reset_case_state().await.is_err(),
+                "{label}: lease must stay lost"
+            );
             assert_eq!(fake.ops().len(), ops_before, "{label}");
             // Cleanup removes only on an exact ID and label match; the state
             // was restored above, so the owned container is confirmable again.
             server.cleanup().unwrap();
-            assert_eq!(fake.with(|s| s.removed.clone()), vec![ID_A.to_string()], "{label}");
+            assert_eq!(
+                fake.with(|s| s.removed.clone()),
+                vec![ID_A.to_string()],
+                "{label}"
+            );
         }
         // And with a wrong label at cleanup time nothing is removed.
         for bad in [Some(None), Some(Some("someone-else".to_string()))] {
@@ -1173,16 +1425,44 @@ mod tests {
 
     #[tokio::test]
     async fn failures_at_each_stage_are_classified_and_only_owned_resources_are_removed() {
-        for point in ["runtime", "image", "create", "start", "admin:version", "admin:list", "admin:runner"] {
+        for point in [
+            "runtime",
+            "image",
+            "create",
+            "start",
+            "admin:version",
+            "admin:list",
+            "admin:runner",
+        ] {
             let fake = Fake::new(ID_A, 40001);
             fake.with(|s| s.fail = vec![point]);
-            let err = OwnedServer::launch(Box::new(fake.clone()), image(), TIMING).await.unwrap_err();
-            assert!(err.contains(point.trim_start_matches("admin:")) || err.contains("not ready"), "{point}: {err}");
+            let err = OwnedServer::launch(Box::new(fake.clone()), image(), TIMING)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains(point.trim_start_matches("admin:")) || err.contains("not ready"),
+                "{point}: {err}"
+            );
             let removed = fake.with(|s| s.removed.clone());
-            let created = fake.with(|s| s.transcript.iter().any(|t| t == "create")) && point != "create";
+            let created =
+                fake.with(|s| s.transcript.iter().any(|t| t == "create")) && point != "create";
             // Only after a successful create, and only the exact returned ID.
-            assert_eq!(removed, if created { vec![ID_A.to_string()] } else { vec![] }, "{point}");
-            assert!(!fake.ops().iter().any(|op| matches!(op, AdminOp::DropFixture(_) | AdminOp::CreateFixture(_))), "{point}");
+            assert_eq!(
+                removed,
+                if created {
+                    vec![ID_A.to_string()]
+                } else {
+                    vec![]
+                },
+                "{point}"
+            );
+            assert!(
+                !fake
+                    .ops()
+                    .iter()
+                    .any(|op| matches!(op, AdminOp::DropFixture(_) | AdminOp::CreateFixture(_))),
+                "{point}"
+            );
         }
     }
 
@@ -1195,7 +1475,10 @@ mod tests {
             assert!(server.reset_case_state().await.is_err());
             fake.with(|s| s.fail.clear());
             let before = fake.ops().len();
-            assert!(server.reset_case_state().await.is_err(), "{point}: uncertain result must stop admin");
+            assert!(
+                server.reset_case_state().await.is_err(),
+                "{point}: uncertain result must stop admin"
+            );
             assert_eq!(fake.ops().len(), before);
             // The exact owned container is still removable.
             server.cleanup().unwrap();
@@ -1207,7 +1490,9 @@ mod tests {
     async fn wrong_product_is_refused() {
         let fake = Fake::new(ID_A, 40001);
         fake.with(|s| s.version = "8.4.0".into());
-        let err = OwnedServer::launch(Box::new(fake), image(), TIMING).await.unwrap_err();
+        let err = OwnedServer::launch(Box::new(fake), image(), TIMING)
+            .await
+            .unwrap_err();
         assert!(err.contains("not the product"), "{err}");
     }
 
@@ -1249,7 +1534,10 @@ mod tests {
             s.secret_in_error = true;
         });
         let err = server.reset_case_state().await.unwrap_err();
-        assert!(!err.contains(root.expose()) && err.contains("<redacted>"), "{err}");
+        assert!(
+            !err.contains(root.expose()) && err.contains("<redacted>"),
+            "{err}"
+        );
         assert!(!format!("{root:?}").contains(root.expose()));
         assert!(!format!("{server:?}").contains(root.expose()));
         let leaked = fake.with(|s| s.removed.clone());
@@ -1260,7 +1548,9 @@ mod tests {
             s.fail = vec!["admin:runner"];
             s.secret_in_error = true;
         });
-        let err = OwnedServer::launch(Box::new(fake.clone()), image(), TIMING).await.unwrap_err();
+        let err = OwnedServer::launch(Box::new(fake.clone()), image(), TIMING)
+            .await
+            .unwrap_err();
         let root = fake.with(|s| s.root.clone().unwrap());
         assert!(!err.contains(root.expose()), "{err}");
     }
@@ -1277,24 +1567,48 @@ mod tests {
 
     #[test]
     fn image_list_is_explicit() {
-        for bad in ["mariadb:latest", "mariadb", "mysql:8.4; rm -rf /", "evil/mariadb:11.8", "mariadb:11.8@sha256:00", ""] {
+        for bad in [
+            "mariadb:latest",
+            "mariadb",
+            "mysql:8.4; rm -rf /",
+            "evil/mariadb:11.8",
+            "mariadb:11.8@sha256:00",
+            "",
+        ] {
             assert!(Image::parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(Image::parse("mysql:8.4").unwrap().target_name(), "mysql-reference");
-        assert_eq!(Image::parse("mariadb:12.3").unwrap().target_name(), "mariadb");
+        assert_eq!(
+            Image::parse("mysql:8.4").unwrap().target_name(),
+            "mysql-reference"
+        );
+        assert_eq!(
+            Image::parse("mariadb:12.3").unwrap().target_name(),
+            "mariadb"
+        );
     }
 
     #[test]
     fn container_id_must_be_full_hex() {
         assert!(ContainerId::parse(ID_A).is_ok());
-        for bad in ["", "abc", "my-container", &ID_A[..63], &ID_A.to_uppercase(), "mysql"] {
+        for bad in [
+            "",
+            "abc",
+            "my-container",
+            &ID_A[..63],
+            &ID_A.to_uppercase(),
+            "mysql",
+        ] {
             assert!(ContainerId::parse(bad).is_err(), "{bad}");
         }
     }
 
     // -- Oracle lifecycle, offline: same ownership rules, Oracle vocabulary --
 
-    const ORACLE_IMAGES: [&str; 3] = ["gvenzl/oracle-xe:11", "gvenzl/oracle-free:23", "gvenzl/oracle-free:23-slim"];
+    const ORACLE_IMAGES: [&str; 3] = [
+        "gvenzl/oracle-xe:11",
+        "gvenzl/oracle-free:23",
+        "gvenzl/oracle-free:23-slim",
+    ];
 
     #[test]
     fn oracle_statements_are_constant_and_never_name_server_objects() {
@@ -1326,7 +1640,11 @@ mod tests {
             let mut server = launched_oracle(&fake, image).await;
             use AdminOp::*;
             // Banner probe, one listing of CORPUS users; nothing created yet.
-            assert!(matches!(&fake.ops()[..], [OracleBanner, OracleCorpusUsers]), "{image}: {:?}", fake.ops());
+            assert!(
+                matches!(&fake.ops()[..], [OracleBanner, OracleCorpusUsers]),
+                "{image}: {:?}",
+                fake.ops()
+            );
             let before = fake.ops().len();
             server.reset_case_state().await.unwrap();
             server.reset_case_state().await.unwrap();
@@ -1336,11 +1654,18 @@ mod tests {
                 "{image}: first reset creates, later resets drop only what this run created: {ops:?}"
             );
             assert!(fake.ops().iter().all(allowed));
-            assert!(!fake.ops().iter().any(|op| matches!(op, ListDatabases | CreateRunner(_) | CreateFixture(_) | DropFixture(_))));
+            assert!(!fake.ops().iter().any(|op| matches!(
+                op,
+                ListDatabases | CreateRunner(_) | CreateFixture(_) | DropFixture(_)
+            )));
             assert!(server.product().is_oracle());
             assert!(server.version.to_ascii_lowercase().contains("oracle"));
             server.cleanup().unwrap();
-            assert_eq!(fake.with(|s| s.removed.clone()), vec![ID_A.to_string()], "{image}");
+            assert_eq!(
+                fake.with(|s| s.removed.clone()),
+                vec![ID_A.to_string()],
+                "{image}"
+            );
         }
     }
 
@@ -1348,11 +1673,19 @@ mod tests {
     async fn oracle_preexisting_corpus_user_aborts_before_any_drop() {
         let fake = Fake::oracle(ID_A, 40001, "gvenzl/oracle-free:23");
         fake.with(|s| s.corpus_users = vec!["CORPUS".into()]);
-        let err = OwnedServer::launch(Box::new(fake.clone()), oracle_image("gvenzl/oracle-free:23"), TIMING)
-            .await
-            .unwrap_err();
+        let err = OwnedServer::launch(
+            Box::new(fake.clone()),
+            oracle_image("gvenzl/oracle-free:23"),
+            TIMING,
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("CORPUS user"), "{err}");
-        assert!(fake.ops().iter().all(|op| matches!(op, AdminOp::OracleBanner | AdminOp::OracleCorpusUsers)));
+        assert!(
+            fake.ops()
+                .iter()
+                .all(|op| matches!(op, AdminOp::OracleBanner | AdminOp::OracleCorpusUsers))
+        );
         assert_eq!(fake.with(|s| s.removed.clone()), vec![ID_A.to_string()]);
     }
 
@@ -1361,27 +1694,49 @@ mod tests {
         // An Oracle banner under a MySQL image, MariaDB under MySQL, MySQL
         // under Oracle, and 11g under a Free image are all refused.
         let cases = [
-            ("mariadb:11.8", "Oracle Database 23ai Free Release 23.0.0.0.0"),
+            (
+                "mariadb:11.8",
+                "Oracle Database 23ai Free Release 23.0.0.0.0",
+            ),
             ("mysql:8.4", "11.8.9-MariaDB-ubu2404"),
             ("mariadb:11.8", "8.4.0"),
             ("gvenzl/oracle-free:23", "8.4.0"),
-            ("gvenzl/oracle-free:23", "Oracle Database 11g Express Edition Release 11.2.0.2.0 - 64bit Production"),
-            ("gvenzl/oracle-xe:11", "Oracle Database 23ai Free Release 23.0.0.0.0 - Develop, Learn, and Run for Free"),
+            (
+                "gvenzl/oracle-free:23",
+                "Oracle Database 11g Express Edition Release 11.2.0.2.0 - 64bit Production",
+            ),
+            (
+                "gvenzl/oracle-xe:11",
+                "Oracle Database 23ai Free Release 23.0.0.0.0 - Develop, Learn, and Run for Free",
+            ),
         ];
         for (image, banner) in cases {
             let fake = Fake::oracle(ID_A, 40001, image);
             fake.with(|s| s.version = banner.into());
-            let err = OwnedServer::launch(Box::new(fake.clone()), Image::parse(image).unwrap(), TIMING).await.unwrap_err();
-            assert!(err.contains("not the product"), "{image} vs {banner}: {err}");
-            assert_eq!(fake.with(|s| s.removed.clone()), vec![ID_A.to_string()], "{image}: owned box removed");
+            let err =
+                OwnedServer::launch(Box::new(fake.clone()), Image::parse(image).unwrap(), TIMING)
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.contains("not the product"),
+                "{image} vs {banner}: {err}"
+            );
+            assert_eq!(
+                fake.with(|s| s.removed.clone()),
+                vec![ID_A.to_string()],
+                "{image}: owned box removed"
+            );
         }
     }
 
     #[tokio::test]
-    async fn oracle_lost_ownership_blocks_the_drop_and_stage_failures_remove_only_the_owned_container() {
+    async fn oracle_lost_ownership_blocks_the_drop_and_stage_failures_remove_only_the_owned_container()
+     {
         type Mutate = fn(&mut Script);
         let cases: [(&str, Mutate); 4] = [
-            ("wrong label", |s| s.inspect_label = Some(Some("someone-else".into()))),
+            ("wrong label", |s| {
+                s.inspect_label = Some(Some("someone-else".into()))
+            }),
             ("changed id", |s| s.inspect_id = Some(ID_B.into())),
             ("not loopback", |s| s.inspect_ip = Some("0.0.0.0".into())),
             ("stopped", |s| s.inspect_running = false),
@@ -1393,19 +1748,52 @@ mod tests {
             let before = fake.ops().len();
             fake.with(mutate);
             assert!(server.reset_case_state().await.is_err(), "{label}");
-            assert_eq!(fake.ops().len(), before, "{label}: DROP USER after ownership loss");
-            assert!(fake.with(|s| s.removed.is_empty()) || label == "stopped", "{label}");
+            assert_eq!(
+                fake.ops().len(),
+                before,
+                "{label}: DROP USER after ownership loss"
+            );
+            assert!(
+                fake.with(|s| s.removed.is_empty()) || label == "stopped",
+                "{label}"
+            );
         }
-        for point in ["runtime", "image", "create", "start", "admin:version", "admin:list"] {
+        for point in [
+            "runtime",
+            "image",
+            "create",
+            "start",
+            "admin:version",
+            "admin:list",
+        ] {
             let fake = Fake::oracle(ID_A, 40001, "gvenzl/oracle-xe:11");
             fake.with(|s| s.fail = vec![point]);
-            let err = OwnedServer::launch(Box::new(fake.clone()), oracle_image("gvenzl/oracle-xe:11"), TIMING)
-                .await
-                .unwrap_err();
+            let err = OwnedServer::launch(
+                Box::new(fake.clone()),
+                oracle_image("gvenzl/oracle-xe:11"),
+                TIMING,
+            )
+            .await
+            .unwrap_err();
             assert!(!err.is_empty(), "{point}");
-            let created = fake.with(|s| s.transcript.iter().any(|t| t == "create")) && point != "create";
-            assert_eq!(fake.with(|s| s.removed.clone()), if created { vec![ID_A.to_string()] } else { vec![] }, "{point}");
-            assert!(!fake.ops().iter().any(|op| matches!(op, AdminOp::OracleDropCorpus | AdminOp::OracleCreateCorpus(_))), "{point}");
+            let created =
+                fake.with(|s| s.transcript.iter().any(|t| t == "create")) && point != "create";
+            assert_eq!(
+                fake.with(|s| s.removed.clone()),
+                if created {
+                    vec![ID_A.to_string()]
+                } else {
+                    vec![]
+                },
+                "{point}"
+            );
+            assert!(
+                !fake.ops().iter().any(|op| matches!(
+                    op,
+                    AdminOp::OracleDropCorpus | AdminOp::OracleCreateCorpus(_)
+                )),
+                "{point}"
+            );
         }
         // A failed drop or create poisons the lease.
         for point in ["admin:create", "admin:drop"] {
@@ -1424,8 +1812,14 @@ mod tests {
 
     #[tokio::test]
     async fn oracle_two_runs_are_disjoint_and_secrets_are_redacted() {
-        let (a, b) = (Fake::oracle(ID_A, 40001, "gvenzl/oracle-free:23"), Fake::oracle(ID_B, 40002, "gvenzl/oracle-free:23"));
-        let (sa, sb) = (launched_oracle(&a, "gvenzl/oracle-free:23").await, launched_oracle(&b, "gvenzl/oracle-free:23").await);
+        let (a, b) = (
+            Fake::oracle(ID_A, 40001, "gvenzl/oracle-free:23"),
+            Fake::oracle(ID_B, 40002, "gvenzl/oracle-free:23"),
+        );
+        let (sa, sb) = (
+            launched_oracle(&a, "gvenzl/oracle-free:23").await,
+            launched_oracle(&b, "gvenzl/oracle-free:23").await,
+        );
         assert_ne!(sa.id(), sb.id());
         assert_ne!(a.with(|s| s.nonce.clone()), b.with(|s| s.nonce.clone()));
         assert_ne!(sa.runner_password(), sb.runner_password());
@@ -1438,7 +1832,10 @@ mod tests {
             s.secret_in_error = true;
         });
         let err = server.reset_case_state().await.unwrap_err();
-        assert!(!err.contains(root.expose()) && err.contains("<redacted>"), "{err}");
+        assert!(
+            !err.contains(root.expose()) && err.contains("<redacted>"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1447,20 +1844,49 @@ mod tests {
             let parsed = Image::parse(image).unwrap();
             assert_eq!(parsed.target_name(), "oracle");
             assert!(parsed.product().is_oracle());
-            assert_eq!(parsed.endpoint(1).service, if image.contains("xe") { "XE" } else { "FREEPDB1" });
-            assert_eq!(parsed.timing().ready_within, Timing::REAL_ORACLE.ready_within);
+            assert_eq!(
+                parsed.endpoint(1).service,
+                if image.contains("xe") {
+                    "XE"
+                } else {
+                    "FREEPDB1"
+                }
+            );
+            assert_eq!(
+                parsed.timing().ready_within,
+                Timing::REAL_ORACLE.ready_within
+            );
         }
-        for bad in ["gvenzl/oracle-free:latest", "gvenzl/oracle-free", "gvenzl/oracle-xe:21", "oracle/database:23", "gvenzl/oracle-free:23@sha256:00"] {
+        for bad in [
+            "gvenzl/oracle-free:latest",
+            "gvenzl/oracle-free",
+            "gvenzl/oracle-xe:21",
+            "oracle/database:23",
+            "gvenzl/oracle-free:23@sha256:00",
+        ] {
             assert!(Image::parse(bad).is_err(), "{bad}");
         }
         assert_eq!(Image::parse("mysql:8.4").unwrap().product(), Product::MySql);
-        assert_eq!(Image::parse("mariadb:11.8").unwrap().product(), Product::MariaDb);
+        assert_eq!(
+            Image::parse("mariadb:11.8").unwrap().product(),
+            Product::MariaDb
+        );
     }
 
     #[test]
     fn local_image_prefers_the_registry_digest() {
-        let both = LocalImage { id: "sha256:id".into(), repo_digest: Some("r@sha256:dig".into()) };
+        let both = LocalImage {
+            id: "sha256:id".into(),
+            repo_digest: Some("r@sha256:dig".into()),
+        };
         assert_eq!(both.identity(), "r@sha256:dig");
-        assert_eq!(LocalImage { id: "sha256:id".into(), repo_digest: None }.identity(), "sha256:id");
+        assert_eq!(
+            LocalImage {
+                id: "sha256:id".into(),
+                repo_digest: None
+            }
+            .identity(),
+            "sha256:id"
+        );
     }
 }

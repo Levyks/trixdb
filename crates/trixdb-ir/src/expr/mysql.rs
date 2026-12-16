@@ -36,7 +36,10 @@ impl TimeUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MySqlFunc {
     /// (date, count): `sign * count` units later.
-    DateAdd { unit: TimeUnit, sign: i64 },
+    DateAdd {
+        unit: TimeUnit,
+        sign: i64,
+    },
     DateDiff,
     TimestampDiff(TimeUnit),
     DateFormat,
@@ -274,7 +277,9 @@ pub(super) fn eval(
                 return Err(DbError::TypeMismatch("BIN_TO_UUID requires bytes".into()));
             };
             if bytes.len() != 16 {
-                return Err(DbError::TypeMismatch("BIN_TO_UUID requires 16 bytes".into()));
+                return Err(DbError::TypeMismatch(
+                    "BIN_TO_UUID requires 16 bytes".into(),
+                ));
             }
             Value::Varchar(uuid_text(&if swap(1)? {
                 swap_time(bytes, false)

@@ -16,7 +16,11 @@ fn q(s: &mut Session, sql: &str) {
     })();
     match res {
         Ok(v) => println!("{sql} => {v}"),
-        Err(e) => println!("{sql} => ERR {:?} code={}", e, trixdb_engine::dialect::oracle::code(&e)),
+        Err(e) => println!(
+            "{sql} => ERR {:?} code={}",
+            e,
+            trixdb_engine::dialect::oracle::code(&e)
+        ),
     }
 }
 fn run(e: &Engine) {

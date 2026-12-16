@@ -4,7 +4,7 @@
 //! failure without state change, and observer visibility rules.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -181,8 +181,7 @@ fn failed_autocommit_statement_leaves_no_residue() {
         .unwrap();
     // Autocommit mode: the failing statement rolls its whole transaction
     // back. The session stays usable with no residue.
-    let failure = session
-        .execute("INSERT INTO txs VALUES (10, 101)", &[]);
+    let failure = session.execute("INSERT INTO txs VALUES (10, 101)", &[]);
     assert!(failure.is_err());
     let own = rows(&mut session, "SELECT v FROM txs WHERE id = 10");
     assert_eq!(own, vec![vec![Value::Int64(100)]]);
@@ -198,13 +197,10 @@ fn failed_ddl_in_autocommit_publishes_nothing() {
     session
         .execute("CREATE TABLE ddx(id INTEGER PRIMARY KEY)", &[])
         .unwrap();
-    let failure = session
-        .execute("CREATE TABLE ddx(id INTEGER PRIMARY KEY)", &[]);
+    let failure = session.execute("CREATE TABLE ddx(id INTEGER PRIMARY KEY)", &[]);
     assert!(failure.is_err(), "duplicate table must fail");
     // Session remains usable and the first table is intact.
-    session
-        .execute("INSERT INTO ddx VALUES (1)", &[])
-        .unwrap();
+    session.execute("INSERT INTO ddx VALUES (1)", &[]).unwrap();
     let seen = observed(&engine, "SELECT id FROM ddx");
     assert_eq!(seen, vec![vec![Value::Int64(1)]]);
 }
@@ -216,17 +212,19 @@ fn set_transaction_accepts_only_the_supported_model() {
         let engine_dialect = config.dialect;
         let mut session = engine.session(config);
         // The default access mode describes the engine's one behavior.
-        session
-            .execute("SET TRANSACTION READ WRITE", &[])
-            .unwrap();
+        session.execute("SET TRANSACTION READ WRITE", &[]).unwrap();
         // Oracle SERIALIZABLE is the engine's snapshot isolation. MySQL's
         // also locks what it reads, which the engine does not do.
-        let serializable =
-            session.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[]);
+        let serializable = session.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[]);
         if engine_dialect == trixdb_core::Dialect::Oracle {
             serializable.unwrap();
         } else {
-            assert!(serializable.unwrap_err().to_string().contains("not supported"));
+            assert!(
+                serializable
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not supported")
+            );
         }
         let err = session
             .execute("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", &[])

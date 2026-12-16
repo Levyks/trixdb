@@ -2,7 +2,7 @@
 //! order. Every case compares against the semantically required order.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
@@ -37,7 +37,8 @@ fn ids(result: Execution) -> Vec<i64> {
     let Outcome::Rows(rows) = result.outcome else {
         panic!()
     };
-    rows.into_rows().unwrap()
+    rows.into_rows()
+        .unwrap()
         .iter()
         .map(|row| match row.values[0] {
             Value::Int64(v) => v,
@@ -93,8 +94,7 @@ fn non_pk_ordering_correct() {
 fn expression_ordering_correct() {
     let mut session = fixture();
     // Ordering by an expression must never be eliminated.
-    let result = session
-        .execute("SELECT id FROM items ORDER BY 0 - id", &[]);
+    let result = session.execute("SELECT id FROM items ORDER BY 0 - id", &[]);
     match result {
         Ok(rows) => {
             assert_eq!(ids(rows), vec![91, 88, 67, 50, 40, 22, 13, 7, 3, 1]);
@@ -134,7 +134,8 @@ fn composite_pk_prefix_and_suffix() {
         panic!()
     };
     let pairs: Vec<(i64, i64)> = rows
-        .into_rows().unwrap()
+        .into_rows()
+        .unwrap()
         .iter()
         .map(|row| match (&row.values[0], &row.values[1]) {
             (Value::Int64(a), Value::Int64(b)) => (*a, *b),
@@ -169,7 +170,8 @@ fn composite_pk_prefix_and_suffix() {
         panic!()
     };
     let bs: Vec<i64> = rows
-        .into_rows().unwrap()
+        .into_rows()
+        .unwrap()
         .iter()
         .map(|row| match row.values[1] {
             Value::Int64(v) => v,
@@ -345,7 +347,8 @@ fn rownum_numbering_unaffected_by_desc_order() {
         panic!()
     };
     let pairs: Vec<(i64, i64)> = rows_out
-        .into_rows().unwrap()
+        .into_rows()
+        .unwrap()
         .iter()
         .map(|row| match (&row.values[0], &row.values[1]) {
             (Value::Int64(id), Value::Int64(rn)) => (*id, *rn),
@@ -374,7 +377,8 @@ fn mixed_direction_keys_keep_correct_order() {
         panic!()
     };
     let got: Vec<i64> = rows_out
-        .into_rows().unwrap()
+        .into_rows()
+        .unwrap()
         .iter()
         .map(|row| match row.values[0] {
             Value::Int64(v) => v,

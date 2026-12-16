@@ -9,12 +9,13 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_ir::spec::JoinType;
 use trixdb_storage::profile::{Phase, timed};
 
+use super::{
+    Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr,
+    VolcanoShape, coerce_key_row, estimate_row_bytes, hash_key_row, key_domains_for_types,
+    key_rows_equal,
+};
 use crate::operators::{SpillRun, SpillRunReader, SpillRunWriter};
 use crate::spill::{SpillFile, SpillFileReader};
-use super::{
-    Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr, VolcanoShape,
-    coerce_key_row, estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal,
-};
 
 /// Correctness-first nested-loop join. The right input is buffered once, while
 /// the left input is consumed incrementally; output rows always use
@@ -140,7 +141,7 @@ pub struct JoinExec<E: VolcanoExpr> {
     examined: u64,
 }
 
-impl<E: VolcanoExpr> JoinExec::<E> {
+impl<E: VolcanoExpr> JoinExec<E> {
     pub fn new(
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
@@ -231,7 +232,7 @@ impl<E: VolcanoExpr> JoinExec::<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for JoinExec::<E> {
+impl<E: VolcanoExpr> Executor for JoinExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -340,14 +341,13 @@ pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     examined: u64,
 }
 
-
 const JOIN_CHUNK_ROWS: usize = 256;
 const JOIN_CHUNK_BYTES: usize = 256 * 1024;
 /// Unwanted index entries the count sweep may pass per chunk key before it
 /// stops and seeks. A skipped entry costs a few percent of a seek.
 pub(crate) const SWEEP_SKIPS_PER_KEY: u64 = 4;
 
-impl<E: VolcanoExpr> IndexedNestedLoopExec::<E> {
+impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
     pub fn new(
         left: Box<dyn Executor + 'static>,
         access: Box<dyn InlAccess>,
@@ -378,7 +378,6 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec::<E> {
             examined: 0,
         }
     }
-
 
     #[allow(clippy::too_many_arguments)]
     pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
@@ -427,8 +426,8 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec::<E> {
             // grouped aggregate): a typed map replaces per-row key vectors,
             // coercion passes and Value hashing — grouping cost collapses to
             // one integer lookup per outer row.
-            let single_int_key = self.left_keys.len() == 1
-                && self.key_domains[0] == Some(NumericDomain::Int);
+            let single_int_key =
+                self.left_keys.len() == 1 && self.key_domains[0] == Some(NumericDomain::Int);
             if single_int_key {
                 let key_index = self.left_keys[0];
                 let mut int_map: FxHashMap<i64, usize> = FxHashMap::default();
@@ -439,7 +438,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec::<E> {
                         other => {
                             return Err(DbError::TypeMismatch(format!(
                                 "comparison domain integer input got {other:?}"
-                            )))
+                            )));
                         }
                     };
                     match int_map.get(&key) {
@@ -535,7 +534,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec::<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec::<E> {
+impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -551,7 +550,8 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec::<E> {
                 };
                 self.active_positions = positions;
                 self.active_coerced = coerced;
-                self.active_scan = Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
+                self.active_scan =
+                    Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
                 self.active_right = None;
                 self.active_pos_index = 0;
             }
@@ -567,7 +567,9 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec::<E> {
                     }
                 }
                 let right = self.active_right.take().expect("right row present");
-                if !timed(Phase::KeyCheck, || self.key_matches(&right, &self.active_coerced))? {
+                if !timed(Phase::KeyCheck, || {
+                    self.key_matches(&right, &self.active_coerced)
+                })? {
                     continue;
                 }
                 while self.active_pos_index < self.active_positions.len() {
@@ -585,7 +587,9 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec::<E> {
                     }
                 }
             }
-            if let Some(scan) = self.active_scan.take() { self.access.recycle(scan); }
+            if let Some(scan) = self.active_scan.take() {
+                self.access.recycle(scan);
+            }
         }
     }
 
@@ -608,15 +612,20 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec::<E> {
                     if !self.refill_chunk()? {
                         break;
                     }
-                    let counted = self.access.count_index_groups(&mut self.groups, &self.limits.cancel)?;
-                    total = total.checked_add(counted).ok_or_else(|| {
-                        DbError::NumericOverflow { operation: "integer arithmetic".into() }
-                    })?;
+                    let counted = self
+                        .access
+                        .count_index_groups(&mut self.groups, &self.limits.cancel)?;
+                    total = total
+                        .checked_add(counted)
+                        .ok_or_else(|| DbError::NumericOverflow {
+                            operation: "integer arithmetic".into(),
+                        })?;
                     continue;
                 };
                 self.active_positions = positions;
                 self.active_coerced = coerced;
-                self.active_scan = Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
+                self.active_scan =
+                    Some(timed(Phase::ProbeSetup, || self.access.open(&key_values))?);
             }
             let mut right_count: u64 = 0;
             let scan = self.active_scan.as_mut().expect("active scan");
@@ -626,13 +635,20 @@ impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec::<E> {
                     self.limits.cancel.check()?;
                 }
                 if timed(Phase::KeyCheck, || {
-                    Self::key_matches_in(&self.right_keys, &self.key_domains, &right, &self.active_coerced)
+                    Self::key_matches_in(
+                        &self.right_keys,
+                        &self.key_domains,
+                        &right,
+                        &self.active_coerced,
+                    )
                 })? {
                     right_count += 1;
                 }
             }
             total = add_matches(total, self.active_positions.len(), right_count)?;
-            if let Some(scan) = self.active_scan.take() { self.access.recycle(scan); }
+            if let Some(scan) = self.active_scan.take() {
+                self.access.recycle(scan);
+            }
         }
         Ok(Some(total))
     }
@@ -643,7 +659,9 @@ pub fn add_matches(total: u64, multiplicity: usize, matches: u64) -> Result<u64,
     (multiplicity as u64)
         .checked_mul(matches)
         .and_then(|delta| total.checked_add(delta))
-        .ok_or_else(|| DbError::NumericOverflow { operation: "integer arithmetic".into() })
+        .ok_or_else(|| DbError::NumericOverflow {
+            operation: "integer arithmetic".into(),
+        })
 }
 
 /// Streaming forward-only merge join (J3): two inputs physically ordered
@@ -674,7 +692,7 @@ pub struct MergeJoinExec<E: VolcanoExpr> {
     examined: u64,
 }
 
-impl<E: VolcanoExpr> MergeJoinExec::<E> {
+impl<E: VolcanoExpr> MergeJoinExec<E> {
     pub fn new(
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
@@ -736,7 +754,9 @@ impl<E: VolcanoExpr> MergeJoinExec::<E> {
                 self.limits.cancel.check()?;
             }
             if !row.values[self.left_key].is_null() {
-                if let Some(previous) = self.last_left_key.replace(row.values[self.left_key].clone())
+                if let Some(previous) = self
+                    .last_left_key
+                    .replace(row.values[self.left_key].clone())
                     && self.key_ordering(&row.values[self.left_key], &previous)?
                         != std::cmp::Ordering::Greater
                 {
@@ -761,7 +781,9 @@ impl<E: VolcanoExpr> MergeJoinExec::<E> {
         }
         while let Some(row) = self.right.next_row()? {
             if !row.values[self.right_key].is_null() {
-                if let Some(previous) = self.last_right_key.replace(row.values[self.right_key].clone())
+                if let Some(previous) = self
+                    .last_right_key
+                    .replace(row.values[self.right_key].clone())
                     && self.key_ordering(&row.values[self.right_key], &previous)?
                         == std::cmp::Ordering::Less
                 {
@@ -791,7 +813,7 @@ impl<E: VolcanoExpr> MergeJoinExec::<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for MergeJoinExec::<E> {
+impl<E: VolcanoExpr> Executor for MergeJoinExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -858,9 +880,11 @@ impl<E: VolcanoExpr> Executor for MergeJoinExec::<E> {
                     right = self.next_valid_right()?;
                 }
                 std::cmp::Ordering::Equal => {
-                    total = total.checked_add(1).ok_or_else(|| {
-                        DbError::NumericOverflow { operation: "integer arithmetic".into() }
-                    })?;
+                    total = total
+                        .checked_add(1)
+                        .ok_or_else(|| DbError::NumericOverflow {
+                            operation: "integer arithmetic".into(),
+                        })?;
                     right = self.next_valid_right()?;
                 }
             }
@@ -893,7 +917,11 @@ enum SplitTruth {
 }
 
 #[inline]
-fn push_bucket(span_opt: Option<&mut BucketSpan>, next: &mut [u32], row_u32: u32) -> Option<BucketSpan> {
+fn push_bucket(
+    span_opt: Option<&mut BucketSpan>,
+    next: &mut [u32],
+    row_u32: u32,
+) -> Option<BucketSpan> {
     if let Some(span) = span_opt {
         next[span.tail as usize] = row_u32;
         span.tail = row_u32;
@@ -905,7 +933,6 @@ fn push_bucket(span_opt: Option<&mut BucketSpan>, next: &mut [u32], row_u32: u32
         })
     }
 }
-
 
 fn split_col_or_lit<'e: 'a, 'a, S: VolcanoShape<'e>>(
     expr: S,
@@ -1202,12 +1229,7 @@ impl<E: VolcanoExpr> SpillNestedJoinExec<E> {
         }
     }
 
-    fn output_pair(
-        &self,
-        left: &Row,
-        right: &Row,
-        out: &mut RowBuf,
-    ) {
+    fn output_pair(&self, left: &Row, right: &Row, out: &mut RowBuf) {
         let values = out.values_mut();
         values.clear();
         values.extend_from_slice(&left.values);
@@ -1372,7 +1394,7 @@ pub struct HashJoinExec<E: VolcanoExpr> {
     spilled_current: Option<SpilledPartition<E>>,
 }
 
-impl<E: VolcanoExpr> HashJoinExec::<E> {
+impl<E: VolcanoExpr> HashJoinExec<E> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         left: Box<dyn Executor>,
@@ -1414,8 +1436,14 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
             JoinHashIndex::Int(FxHashMap::default())
         } else if left_keys.len() == 1
             && key_domains[0].is_none()
-            && matches!(left.schema()[left_keys[0]].data_type, DataType::Varchar { .. })
-            && matches!(right.schema()[right_keys[0]].data_type, DataType::Varchar { .. })
+            && matches!(
+                left.schema()[left_keys[0]].data_type,
+                DataType::Varchar { .. }
+            )
+            && matches!(
+                right.schema()[right_keys[0]].data_type,
+                DataType::Varchar { .. }
+            )
         {
             JoinHashIndex::Str(FxHashMap::default())
         } else {
@@ -1476,11 +1504,7 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
         while right.next_into(&mut buf)? {
             let row_bytes = estimate_row_bytes(buf.as_row());
             if self.limits.spill_scope().is_some()
-                && self
-                    .limits
-                    .charged_bytes()
-                    .saturating_add(row_bytes)
-                    > self.limits.budget_bytes
+                && self.limits.charged_bytes().saturating_add(row_bytes) > self.limits.budget_bytes
             {
                 let seed = std::mem::take(&mut self.right_rows);
                 let charged: u64 = seed.iter().map(estimate_row_bytes).sum();
@@ -1509,7 +1533,9 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
                     let col = self.right_keys[0];
                     match &buf.values()[col] {
                         Value::Int64(k) => {
-                            if let Some(span) = push_bucket(int_map.get_mut(k), &mut self.next_build_row, row_u32) {
+                            if let Some(span) =
+                                push_bucket(int_map.get_mut(k), &mut self.next_build_row, row_u32)
+                            {
                                 int_map.insert(*k, span);
                             }
                         }
@@ -1517,14 +1543,18 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
                         other => {
                             return Err(DbError::TypeMismatch(format!(
                                 "comparison domain integer input got {other:?}"
-                            )))
+                            )));
                         }
                     }
                 }
                 JoinHashIndex::Str(str_map) => {
                     let col = self.right_keys[0];
                     if let Value::Varchar(s) = &buf.values()[col]
-                        && let Some(span) = push_bucket(str_map.get_mut(s.as_str()), &mut self.next_build_row, row_u32)
+                        && let Some(span) = push_bucket(
+                            str_map.get_mut(s.as_str()),
+                            &mut self.next_build_row,
+                            row_u32,
+                        )
                     {
                         str_map.insert(s.clone(), span);
                     }
@@ -1539,7 +1569,11 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
                     let has_null_key = coerced.iter().any(Value::is_null);
                     if !has_null_key {
                         let hash = hash_key_row(&coerced, &self.key_domains);
-                        if let Some(span) = push_bucket(hash_table.get_mut(&hash), &mut self.next_build_row, row_u32) {
+                        if let Some(span) = push_bucket(
+                            hash_table.get_mut(&hash),
+                            &mut self.next_build_row,
+                            row_u32,
+                        ) {
                             hash_table.insert(hash, span);
                         }
                     }
@@ -1592,9 +1626,8 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
             .checked_div(target)
             .unwrap_or(1)
             .max(1);
-        let needed = usize::try_from(needed_u64).map_err(|_| {
-            DbError::ResourceExceeded("spill join partition count overflow".into())
-        })?;
+        let needed = usize::try_from(needed_u64)
+            .map_err(|_| DbError::ResourceExceeded("spill join partition count overflow".into()))?;
         let partitions = needed.max(2).checked_next_power_of_two().ok_or_else(|| {
             DbError::ResourceExceeded("spill join partition count overflow".into())
         })?;
@@ -1614,8 +1647,8 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
             self.limits.cancel.check()?;
             let partition =
                 partition_index(&row.values, &self.right_keys, &self.key_domains, partitions)?;
-            right_estimated[partition] = right_estimated[partition]
-                .saturating_add(estimate_row_bytes(&row));
+            right_estimated[partition] =
+                right_estimated[partition].saturating_add(estimate_row_bytes(&row));
             right_writers[partition].push(&row)?;
         }
         drop(reader);
@@ -1626,7 +1659,9 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
             });
         }
         let Some(mut left_exec) = self.left.take() else {
-            return Err(DbError::Internal("hash join left input already consumed".into()));
+            return Err(DbError::Internal(
+                "hash join left input already consumed".into(),
+            ));
         };
         let mut left_writers: Vec<SpillRunWriter> = (0..partitions)
             .map(|_| SpillRunWriter::new(std::sync::Arc::clone(&scope)))
@@ -1723,8 +1758,7 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
                 self.right_width,
                 right_schema,
             )?);
-            let limits =
-                OperatorLimits::new(self.limits.cancel.clone(), self.limits.budget_bytes);
+            let limits = OperatorLimits::new(self.limits.cancel.clone(), self.limits.budget_bytes);
             let nested = HashJoinExec::new(
                 left_exec,
                 right_exec,
@@ -1809,7 +1843,9 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
             JoinHashIndex::Str(str_map) => {
                 let col = left_keys[0];
                 Ok(if let Value::Varchar(s) = &left[col] {
-                    str_map.get(s.as_str()).map_or(EMPTY_BUCKET, |span| span.head)
+                    str_map
+                        .get(s.as_str())
+                        .map_or(EMPTY_BUCKET, |span| span.head)
                 } else {
                     EMPTY_BUCKET
                 })
@@ -1842,7 +1878,7 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
+impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -1914,7 +1950,11 @@ impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
                     return Ok(true);
                 }
                 Some(pred) => {
-                    match eval_split_truth::<E>(pred.shape(), self.left_scratch.values(), &right.values)? {
+                    match eval_split_truth::<E>(
+                        pred.shape(),
+                        self.left_scratch.values(),
+                        &right.values,
+                    )? {
                         SplitTruth::Bool(false) | SplitTruth::Null => continue,
                         SplitTruth::Bool(true) => {
                             Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
@@ -1976,82 +2016,84 @@ impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
             .as_mut()
             .expect("hash join left active")
             .drain(&mut |left_row| {
-            let mut cursor = Self::probe_row(
-                hash_index,
-                left_keys,
-                key_domains,
-                &left_row.values,
-                &mut probe_key_values,
-            )?;
-            let mut left_matched = false;
-            let mut left_loaded = false;
-            while cursor != EMPTY_BUCKET {
-                let right_index = cursor as usize;
-                cursor = next_build_row[right_index];
-                if !Self::key_matches_with(
-                    exact_bucket_match,
-                    probe_key_values.as_deref(),
-                    right_keys_coerced,
+                let mut cursor = Self::probe_row(
+                    hash_index,
+                    left_keys,
                     key_domains,
-                    right_index,
-                ) {
-                    continue;
-                }
-                let right = &right_rows[right_index];
-                let accept = match residual {
-                    None => true,
-                    Some(pred) => match eval_split_truth::<E>(pred.shape(), &left_row.values, &right.values)? {
-                        SplitTruth::Bool(b) => b,
-                        SplitTruth::Null => false,
-                        SplitTruth::Fallback => {
-                            let vals = out.values_mut();
-                            if !left_loaded {
-                                vals.clear();
-                                vals.extend_from_slice(&left_row.values);
-                                left_loaded = true;
-                            } else {
-                                vals.truncate(left_width);
-                            }
-                            vals.extend_from_slice(&right.values);
-                            let matched = pred.eval_row(out.as_row())?.truthy() == Some(true);
-                            if matched {
-                                left_matched = true;
-                                matched_right[right_index] = true;
-                                sink(out.as_row_mut())?;
-                            }
-                            continue;
-                        }
-                    },
-                };
-                if accept {
-                    let vals = out.values_mut();
-                    if !left_loaded {
-                        vals.clear();
-                        vals.extend_from_slice(&left_row.values);
-                        left_loaded = true;
-                    } else {
-                        vals.truncate(left_width);
+                    &left_row.values,
+                    &mut probe_key_values,
+                )?;
+                let mut left_matched = false;
+                let mut left_loaded = false;
+                while cursor != EMPTY_BUCKET {
+                    let right_index = cursor as usize;
+                    cursor = next_build_row[right_index];
+                    if !Self::key_matches_with(
+                        exact_bucket_match,
+                        probe_key_values.as_deref(),
+                        right_keys_coerced,
+                        key_domains,
+                        right_index,
+                    ) {
+                        continue;
                     }
-                    vals.extend_from_slice(&right.values);
-                    left_matched = true;
-                    matched_right[right_index] = true;
+                    let right = &right_rows[right_index];
+                    let accept = match residual {
+                        None => true,
+                        Some(pred) => match eval_split_truth::<E>(
+                            pred.shape(),
+                            &left_row.values,
+                            &right.values,
+                        )? {
+                            SplitTruth::Bool(b) => b,
+                            SplitTruth::Null => false,
+                            SplitTruth::Fallback => {
+                                let vals = out.values_mut();
+                                if !left_loaded {
+                                    vals.clear();
+                                    vals.extend_from_slice(&left_row.values);
+                                    left_loaded = true;
+                                } else {
+                                    vals.truncate(left_width);
+                                }
+                                vals.extend_from_slice(&right.values);
+                                let matched = pred.eval_row(out.as_row())?.truthy() == Some(true);
+                                if matched {
+                                    left_matched = true;
+                                    matched_right[right_index] = true;
+                                    sink(out.as_row_mut())?;
+                                }
+                                continue;
+                            }
+                        },
+                    };
+                    if accept {
+                        let vals = out.values_mut();
+                        if !left_loaded {
+                            vals.clear();
+                            vals.extend_from_slice(&left_row.values);
+                            left_loaded = true;
+                        } else {
+                            vals.truncate(left_width);
+                        }
+                        vals.extend_from_slice(&right.values);
+                        left_matched = true;
+                        matched_right[right_index] = true;
+                        sink(out.as_row_mut())?;
+                    }
+                }
+                if !left_matched && matches!(join_type, JoinType::Left | JoinType::Full) {
+                    let vals = out.values_mut();
+                    vals.clear();
+                    vals.reserve(left_width + right_width);
+                    vals.extend_from_slice(&left_row.values);
+                    vals.extend(std::iter::repeat_n(Value::Null, right_width));
                     sink(out.as_row_mut())?;
                 }
-            }
-            if !left_matched && matches!(join_type, JoinType::Left | JoinType::Full) {
-                let vals = out.values_mut();
-                vals.clear();
-                vals.reserve(left_width + right_width);
-                vals.extend_from_slice(&left_row.values);
-                vals.extend(std::iter::repeat_n(Value::Null, right_width));
-                sink(out.as_row_mut())?;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
 
-        if matches!(join_type, JoinType::Right | JoinType::Full)
-            && !self.emitted_unmatched_right
-        {
+        if matches!(join_type, JoinType::Right | JoinType::Full) && !self.emitted_unmatched_right {
             self.emitted_unmatched_right = true;
             for (index, right) in right_rows.iter().enumerate() {
                 if !matched_right[index] {
@@ -2067,7 +2109,6 @@ impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
         Ok(())
     }
 }
-
 
 /// Join against at most one inner row per outer row, found by primary key or
 /// unique index. Outer rows are consumed one at a time and emitted in their
@@ -2102,7 +2143,11 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
     /// Probe the inner table/cache for the outer values in `values`, checking
     /// any pre-combine residual predicate BEFORE extending `values` with cloned
     /// inner strings. Returns `true` when both match & residual succeed.
-    fn probe_and_match(&mut self, values: &mut Vec<Value>, cache_limit: u64) -> Result<bool, DbError> {
+    fn probe_and_match(
+        &mut self,
+        values: &mut Vec<Value>,
+        cache_limit: u64,
+    ) -> Result<bool, DbError> {
         let outer_width = values.len();
         let mut keys = [&Value::Null; 4];
         let spilled;
@@ -2122,32 +2167,34 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
         if !self.probe.encode_key(keys, &mut self.key) {
             return Ok(false);
         }
-        let check_and_append =
-            |residual: Option<&E>, values: &mut Vec<Value>, inner: &[Value]| -> Result<bool, DbError> {
-                match residual {
-                    None => {
+        let check_and_append = |residual: Option<&E>,
+                                values: &mut Vec<Value>,
+                                inner: &[Value]|
+         -> Result<bool, DbError> {
+            match residual {
+                None => {
+                    values.extend_from_slice(inner);
+                    Ok(true)
+                }
+                Some(pred) => match eval_split_truth::<E>(pred.shape(), values, inner)? {
+                    SplitTruth::Bool(false) | SplitTruth::Null => Ok(false),
+                    SplitTruth::Bool(true) => {
                         values.extend_from_slice(inner);
                         Ok(true)
                     }
-                    Some(pred) => match eval_split_truth::<E>(pred.shape(), values, inner)? {
-                        SplitTruth::Bool(false) | SplitTruth::Null => Ok(false),
-                        SplitTruth::Bool(true) => {
-                            values.extend_from_slice(inner);
-                            Ok(true)
+                    SplitTruth::Fallback => {
+                        values.extend_from_slice(inner);
+                        let row = Row::new(std::mem::take(values));
+                        let ok = pred.eval_row(&row)?.truthy() == Some(true);
+                        *values = row.values;
+                        if !ok {
+                            values.truncate(outer_width);
                         }
-                        SplitTruth::Fallback => {
-                            values.extend_from_slice(inner);
-                            let row = Row::new(std::mem::take(values));
-                            let ok = pred.eval_row(&row)?.truthy() == Some(true);
-                            *values = row.values;
-                            if !ok {
-                                values.truncate(outer_width);
-                            }
-                            Ok(ok)
-                        }
-                    },
-                }
-            };
+                        Ok(ok)
+                    }
+                },
+            }
+        };
 
         if let Some(cached) = self.cache.get(&self.key) {
             return match cached {
@@ -2163,8 +2210,7 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
         };
         if self.cache_bytes < cache_limit {
             let row = found.then(|| Row::new(std::mem::take(&mut self.inner)));
-            self.cache_bytes +=
-                self.key.len() as u64 + row.as_ref().map_or(8, estimate_row_bytes);
+            self.cache_bytes += self.key.len() as u64 + row.as_ref().map_or(8, estimate_row_bytes);
             self.cache.insert(
                 self.key.clone(),
                 row.map(|row| row.values.into_boxed_slice()),

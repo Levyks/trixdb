@@ -135,7 +135,10 @@ impl<'a> TableTriggers<'a> {
         }))
     }
 
-    pub(crate) fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
+    pub(crate) fn observe_sequences(
+        &self,
+        currval: &mut trixdb_executor::seqproj::SequenceCurrval,
+    ) {
         let allocated = currval.take_fresh();
         if !allocated.is_empty() {
             self.driver.observe_sequences(allocated);

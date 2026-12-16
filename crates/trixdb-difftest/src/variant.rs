@@ -26,7 +26,12 @@ pub const FETCH_DEFAULT: usize = 1024;
 /// The `large` fetch size: far above any corpus result.
 pub const FETCH_LARGE: usize = 1_000_000;
 /// Fetch sizes every fetch variant runs.
-pub const FETCH_SIZES: [(&str, usize); 4] = [("fetch1", 1), ("fetch2", 2), ("fetch17", 17), ("fetchlarge", FETCH_LARGE)];
+pub const FETCH_SIZES: [(&str, usize); 4] = [
+    ("fetch1", 1),
+    ("fetch2", 2),
+    ("fetch17", 17),
+    ("fetchlarge", FETCH_LARGE),
+];
 
 // Counter names. `PlanStats` fields keep their own names.
 pub const SIMPLE_SELECTS: &str = "simple_selects";
@@ -114,9 +119,30 @@ impl Claim {
             Claim::Index => "index".into(),
             Claim::NoJoinLookup => "no-join-lookup".into(),
             Claim::NoPruning => "no-pruning".into(),
-            Claim::Fetch(n) => format!("fetch-{}", if n >= FETCH_LARGE { "large".to_string() } else { n.to_string() }),
-            Claim::WireFetch(n) => format!("wire-fetch-{}", if n >= FETCH_LARGE { "large".to_string() } else { n.to_string() }),
-            Claim::HiddenFetch(n) => format!("driver-fetch-{}", if n >= FETCH_LARGE { "large".to_string() } else { n.to_string() }),
+            Claim::Fetch(n) => format!(
+                "fetch-{}",
+                if n >= FETCH_LARGE {
+                    "large".to_string()
+                } else {
+                    n.to_string()
+                }
+            ),
+            Claim::WireFetch(n) => format!(
+                "wire-fetch-{}",
+                if n >= FETCH_LARGE {
+                    "large".to_string()
+                } else {
+                    n.to_string()
+                }
+            ),
+            Claim::HiddenFetch(n) => format!(
+                "driver-fetch-{}",
+                if n >= FETCH_LARGE {
+                    "large".to_string()
+                } else {
+                    n.to_string()
+                }
+            ),
             Claim::Reopen => "reopen".into(),
             Claim::WireText => "wire-text".into(),
             Claim::WirePrepared => "wire-prepared".into(),
@@ -144,7 +170,13 @@ pub enum Verdict {
 }
 
 fn scans(c: &PathCounts) -> u64 {
-    c.sum(&[POINT_SCANS, INDEX_SCANS, COVERING_SCANS, FULL_SCANS, JOIN_LOOKUPS])
+    c.sum(&[
+        POINT_SCANS,
+        INDEX_SCANS,
+        COVERING_SCANS,
+        FULL_SCANS,
+        JOIN_LOOKUPS,
+    ])
 }
 fn indexed(c: &PathCounts) -> u64 {
     c.sum(&[POINT_SCANS, INDEX_SCANS, COVERING_SCANS, JOIN_LOOKUPS])
@@ -157,7 +189,10 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
     match claim {
         Claim::Text => {
             if c.get(PREPARED_RUNS) > 0 {
-                Violated(format!("{} prepared execution(s) in a text variant", c.get(PREPARED_RUNS)))
+                Violated(format!(
+                    "{} prepared execution(s) in a text variant",
+                    c.get(PREPARED_RUNS)
+                ))
             } else if c.get(TEXT_RUNS) > 0 {
                 Exercised
             } else {
@@ -175,7 +210,10 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
         }
         Claim::GenericOnly => {
             if c.get(SIMPLE_SELECTS) > 0 || c.get(PLAN_HITS) > 0 {
-                Violated(format!("simple-select fast path taken {} time(s)", c.get(SIMPLE_SELECTS)))
+                Violated(format!(
+                    "simple-select fast path taken {} time(s)",
+                    c.get(SIMPLE_SELECTS)
+                ))
             } else if c.get(GENERIC_SELECTS) > 0 {
                 Exercised
             } else {
@@ -184,7 +222,10 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
         }
         Claim::CacheOff => {
             if c.sum(&[PARSE_HITS, PLAN_HITS]) > 0 {
-                Violated(format!("{} cache hit(s) with the caches bypassed", c.sum(&[PARSE_HITS, PLAN_HITS])))
+                Violated(format!(
+                    "{} cache hit(s) with the caches bypassed",
+                    c.sum(&[PARSE_HITS, PLAN_HITS])
+                ))
             } else if ctx.query && c.sum(&[TEXT_RUNS, PREPARED_RUNS]) > 0 {
                 // Absence of hits, a query that could have hit one ran.
                 Exercised
@@ -194,7 +235,10 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
         }
         Claim::ForcedBaseScan => {
             if indexed(c) > 0 {
-                Violated(format!("{} point/index/covering/lookup scan(s) with base scans forced", indexed(c)))
+                Violated(format!(
+                    "{} point/index/covering/lookup scan(s) with base scans forced",
+                    indexed(c)
+                ))
             } else if c.get(FULL_SCANS) > 0 {
                 Exercised
             } else {
@@ -234,7 +278,10 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
         }
         Claim::NoJoinLookup => {
             if c.get(JOIN_LOOKUPS) > 0 {
-                Violated(format!("{} indexed join lookup(s) with the rewrite disabled", c.get(JOIN_LOOKUPS)))
+                Violated(format!(
+                    "{} indexed join lookup(s) with the rewrite disabled",
+                    c.get(JOIN_LOOKUPS)
+                ))
             } else if scans(c) > 0 {
                 Exercised
             } else {
@@ -243,7 +290,10 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
         }
         Claim::NoPruning => {
             if c.get(PRUNED) > 0 {
-                Violated(format!("{} partition(s) pruned with pruning disabled", c.get(PRUNED)))
+                Violated(format!(
+                    "{} partition(s) pruned with pruning disabled",
+                    c.get(PRUNED)
+                ))
             } else if scans(c) > 0 {
                 Exercised
             } else {
@@ -258,7 +308,10 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
             } else if c.get(FETCH_CALLS) >= 2 {
                 Exercised
             } else {
-                none(&format!("the result ({} row(s)) fit in one fetch of {n}", ctx.rows))
+                none(&format!(
+                    "the result ({} row(s)) fit in one fetch of {n}",
+                    ctx.rows
+                ))
             }
         }
         Claim::WireFetch(n) => {
@@ -267,7 +320,10 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
             } else if c.get(FETCH_CALLS) >= 1 {
                 Exercised
             } else {
-                none(&format!("the result ({} row(s)) fit in the driver's first batch; no later fetch", ctx.rows))
+                none(&format!(
+                    "the result ({} row(s)) fit in the driver's first batch; no later fetch",
+                    ctx.rows
+                ))
             }
         }
         Claim::HiddenFetch(n) => NotObservable(format!(
@@ -302,7 +358,9 @@ pub fn evaluate(claim: Claim, ctx: &CaseCtx, c: &PathCounts) -> Verdict {
             if c.get(PREPARED_RUNS) > 0 {
                 Exercised
             } else if c.get(PREPARE_FALLBACKS) > 0 {
-                none("the server does not allow this statement in the binary protocol (1295); it ran as text")
+                none(
+                    "the server does not allow this statement in the binary protocol (1295); it ran as text",
+                )
             } else {
                 none("no statement reached the engine")
             }
@@ -322,15 +380,32 @@ pub struct Spec {
 
 impl Spec {
     pub fn text() -> Self {
-        Self { controls: PlanControls::default(), prepared: false, fetch: FETCH_DEFAULT, claims: vec![Claim::Text] }
+        Self {
+            controls: PlanControls::default(),
+            prepared: false,
+            fetch: FETCH_DEFAULT,
+            claims: vec![Claim::Text],
+        }
     }
 }
 
 /// The embedded variants by suffix: `suffix` appended to `memory-` (Oracle) or
 /// `mysql-` (MySQL). Each control is set on its own.
 pub const EMBEDDED_SUFFIXES: &[&str] = &[
-    "prepared", "nocache", "generic", "fullscan", "fulldecode", "poison", "index", "nojoin", "noprune", "unopt", "fetch1",
-    "fetch2", "fetch17", "fetchlarge",
+    "prepared",
+    "nocache",
+    "generic",
+    "fullscan",
+    "fulldecode",
+    "poison",
+    "index",
+    "nojoin",
+    "noprune",
+    "unopt",
+    "fetch1",
+    "fetch2",
+    "fetch17",
+    "fetchlarge",
 ];
 
 pub fn embedded_spec(suffix: &str) -> Option<Spec> {
@@ -418,14 +493,29 @@ fn embedded_group(suffix: &str) -> &'static str {
 /// Every variant of a dialect, with why one is unavailable. `jdbc` says the
 /// JDBC jar was given.
 pub fn catalog(dialect: Dialect, jdbc: bool) -> Vec<Info> {
-    let ok = |name: &str, group| Info { name: name.to_string(), group, available: Ok(()) };
+    let ok = |name: &str, group| Info {
+        name: name.to_string(),
+        group,
+        available: Ok(()),
+    };
     let mut out = Vec::new();
-    let base = if dialect.is_mysql() { "mysql" } else { "memory" };
+    let base = if dialect.is_mysql() {
+        "mysql"
+    } else {
+        "memory"
+    };
     out.push(ok(base, "text"));
     for suffix in EMBEDDED_SUFFIXES {
         out.push(ok(&format!("{base}-{suffix}"), embedded_group(suffix)));
     }
-    out.push(ok(if dialect.is_mysql() { "mysql-redb" } else { "redb" }, "reopen"));
+    out.push(ok(
+        if dialect.is_mysql() {
+            "mysql-redb"
+        } else {
+            "redb"
+        },
+        "reopen",
+    ));
     if dialect.is_mysql() {
         out.push(ok("mysql-wire", "wire"));
         out.push(ok("mysql-wire-prepared", "wire"));
@@ -446,7 +536,11 @@ pub fn catalog(dialect: Dialect, jdbc: bool) -> Vec<Info> {
         let need_jar = |name: String, group| Info {
             name,
             group,
-            available: if jdbc { Ok(()) } else { Err("needs --ojdbc-jar".into()) },
+            available: if jdbc {
+                Ok(())
+            } else {
+                Err("needs --ojdbc-jar".into())
+            },
         };
         out.push(need_jar("tns-jdbc".into(), "wire"));
         for (suffix, _) in FETCH_SIZES {
@@ -459,7 +553,11 @@ pub fn catalog(dialect: Dialect, jdbc: bool) -> Vec<Info> {
 /// Expand `--variants` items (names, or `all` / a group name) into target
 /// names. Unknown names are an error; unavailable ones are returned apart so
 /// the run can report them instead of passing them.
-pub fn select(dialect: Dialect, jdbc: bool, items: &[String]) -> Result<(Vec<String>, Vec<Info>), String> {
+pub fn select(
+    dialect: Dialect,
+    jdbc: bool,
+    items: &[String],
+) -> Result<(Vec<String>, Vec<Info>), String> {
     let all = catalog(dialect, jdbc);
     let mut names = Vec::new();
     let mut unavailable = Vec::new();
@@ -471,7 +569,10 @@ pub fn select(dialect: Dialect, jdbc: bool, items: &[String]) -> Result<(Vec<Str
         if picked.is_empty() {
             return Err(format!(
                 "unknown variant `{item}`; names: {}; groups: all, text, plan, fetch, reopen, wire",
-                all.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(", ")
+                all.iter()
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         for info in picked {
@@ -485,7 +586,11 @@ pub fn select(dialect: Dialect, jdbc: bool, items: &[String]) -> Result<(Vec<Str
                     // A group or `all` reports what it cannot run; naming an
                     // unavailable variant outright is a usage error.
                     if item == &info.name {
-                        return Err(format!("variant {} is unavailable: {}", info.name, info.available.clone().unwrap_err()));
+                        return Err(format!(
+                            "variant {} is unavailable: {}",
+                            info.name,
+                            info.available.clone().unwrap_err()
+                        ));
                     }
                     if !unavailable.iter().any(|u: &Info| u.name == info.name) {
                         unavailable.push(info.clone());
@@ -513,7 +618,9 @@ pub struct ClaimTally {
 pub type Matrix = BTreeMap<(String, String), ClaimTally>;
 
 pub fn record(matrix: &mut Matrix, target: &str, claim: Claim, verdict: &Verdict) {
-    let t = matrix.entry((target.to_string(), claim.label())).or_default();
+    let t = matrix
+        .entry((target.to_string(), claim.label()))
+        .or_default();
     match verdict {
         Verdict::Exercised => t.exercised += 1,
         Verdict::Violated(_) => t.violated += 1,
@@ -525,7 +632,10 @@ pub fn record(matrix: &mut Matrix, target: &str, claim: Claim, verdict: &Verdict
 /// The variant matrix as report lines: executed count per claim, and every
 /// reason a claim was not exercised or not observable.
 pub fn report(matrix: &Matrix, unavailable: &[Info]) -> Vec<String> {
-    let mut out = vec!["variants (target / claim: exercised, violated, not exercised, not observable):".to_string()];
+    let mut out = vec![
+        "variants (target / claim: exercised, violated, not exercised, not observable):"
+            .to_string(),
+    ];
     for ((target, claim), t) in matrix {
         let ne: usize = t.not_exercised.values().sum();
         let no: usize = t.not_observable.values().sum();
@@ -538,7 +648,11 @@ pub fn report(matrix: &Matrix, unavailable: &[Info]) -> Vec<String> {
         }
     }
     for u in unavailable {
-        out.push(format!("  {}: UNAVAILABLE ({})", u.name, u.available.clone().unwrap_err()));
+        out.push(format!(
+            "  {}: UNAVAILABLE ({})",
+            u.name,
+            u.available.clone().unwrap_err()
+        ));
     }
     out
 }
@@ -559,22 +673,79 @@ mod tests {
     fn each_control_is_set_on_its_own() {
         let d = PlanControls::default();
         for (suffix, field) in [
-            ("nocache", PlanControls { disable_cache: true, ..d }),
-            ("generic", PlanControls { generic_only: true, ..d }),
-            ("fullscan", PlanControls { force_base_scan: true, ..d }),
-            ("fulldecode", PlanControls { full_decode: true, ..d }),
-            ("poison", PlanControls { poison_decode: true, ..d }),
-            ("nojoin", PlanControls { disable_join_lookup: true, ..d }),
-            ("noprune", PlanControls { disable_pruning: true, ..d }),
+            (
+                "nocache",
+                PlanControls {
+                    disable_cache: true,
+                    ..d
+                },
+            ),
+            (
+                "generic",
+                PlanControls {
+                    generic_only: true,
+                    ..d
+                },
+            ),
+            (
+                "fullscan",
+                PlanControls {
+                    force_base_scan: true,
+                    ..d
+                },
+            ),
+            (
+                "fulldecode",
+                PlanControls {
+                    full_decode: true,
+                    ..d
+                },
+            ),
+            (
+                "poison",
+                PlanControls {
+                    poison_decode: true,
+                    ..d
+                },
+            ),
+            (
+                "nojoin",
+                PlanControls {
+                    disable_join_lookup: true,
+                    ..d
+                },
+            ),
+            (
+                "noprune",
+                PlanControls {
+                    disable_pruning: true,
+                    ..d
+                },
+            ),
         ] {
             assert_eq!(embedded_spec(suffix).unwrap().controls, field, "{suffix}");
         }
-        for suffix in ["", "prepared", "index", "fetch1", "fetch2", "fetch17", "fetchlarge"] {
-            assert_eq!(embedded_spec(suffix).unwrap().controls, d, "{suffix} sets no plan control");
+        for suffix in [
+            "",
+            "prepared",
+            "index",
+            "fetch1",
+            "fetch2",
+            "fetch17",
+            "fetchlarge",
+        ] {
+            assert_eq!(
+                embedded_spec(suffix).unwrap().controls,
+                d,
+                "{suffix} sets no plan control"
+            );
         }
         assert!(embedded_spec("nonsense").is_none());
         // Prepared and fetch variants do not smuggle in another variant.
-        assert!(embedded_spec("prepared").unwrap().prepared && !embedded_spec("fetch1").unwrap().prepared);
+        assert!(
+            embedded_spec("prepared").unwrap().prepared
+                && !embedded_spec("fetch1").unwrap().prepared
+        );
         assert_eq!(embedded_spec("fetch17").unwrap().fetch, 17);
         assert_eq!(embedded_spec("prepared").unwrap().fetch, FETCH_DEFAULT);
     }
@@ -588,66 +759,208 @@ mod tests {
 
     #[test]
     fn violations_are_failures_and_absent_work_is_not_a_pass() {
-        let ctx = CaseCtx { query: true, rows: 5, ..Default::default() };
+        let ctx = CaseCtx {
+            query: true,
+            rows: 5,
+            ..Default::default()
+        };
         // generic-only variant that took the fast path
-        assert!(matches!(evaluate(Claim::GenericOnly, &ctx, &counts(&[(SIMPLE_SELECTS, 1)])), Verdict::Violated(_)));
-        assert_eq!(evaluate(Claim::GenericOnly, &ctx, &counts(&[(GENERIC_SELECTS, 1)])), Verdict::Exercised);
-        assert!(matches!(evaluate(Claim::GenericOnly, &ctx, &counts(&[])), Verdict::NotExercised(_)));
+        assert!(matches!(
+            evaluate(Claim::GenericOnly, &ctx, &counts(&[(SIMPLE_SELECTS, 1)])),
+            Verdict::Violated(_)
+        ));
+        assert_eq!(
+            evaluate(Claim::GenericOnly, &ctx, &counts(&[(GENERIC_SELECTS, 1)])),
+            Verdict::Exercised
+        );
+        assert!(matches!(
+            evaluate(Claim::GenericOnly, &ctx, &counts(&[])),
+            Verdict::NotExercised(_)
+        ));
         // base scans forced but an index scan happened
-        assert!(matches!(evaluate(Claim::ForcedBaseScan, &ctx, &counts(&[(INDEX_SCANS, 1), (FULL_SCANS, 1)])), Verdict::Violated(_)));
-        assert_eq!(evaluate(Claim::ForcedBaseScan, &ctx, &counts(&[(FULL_SCANS, 2)])), Verdict::Exercised);
+        assert!(matches!(
+            evaluate(
+                Claim::ForcedBaseScan,
+                &ctx,
+                &counts(&[(INDEX_SCANS, 1), (FULL_SCANS, 1)])
+            ),
+            Verdict::Violated(_)
+        ));
+        assert_eq!(
+            evaluate(Claim::ForcedBaseScan, &ctx, &counts(&[(FULL_SCANS, 2)])),
+            Verdict::Exercised
+        );
         // full decode with a projected decode
-        assert!(matches!(evaluate(Claim::FullDecode, &ctx, &counts(&[(PROJECTED_DECODES, 1)])), Verdict::Violated(_)));
-        assert!(matches!(evaluate(Claim::FullDecode, &ctx, &counts(&[])), Verdict::NotExercised(_)));
+        assert!(matches!(
+            evaluate(Claim::FullDecode, &ctx, &counts(&[(PROJECTED_DECODES, 1)])),
+            Verdict::Violated(_)
+        ));
+        assert!(matches!(
+            evaluate(Claim::FullDecode, &ctx, &counts(&[])),
+            Verdict::NotExercised(_)
+        ));
         // poison needs a projected decode to have any slot to fill
-        assert_eq!(evaluate(Claim::PoisonDecode, &ctx, &counts(&[(PROJECTED_DECODES, 3)])), Verdict::Exercised);
-        assert!(matches!(evaluate(Claim::PoisonDecode, &ctx, &counts(&[(FULL_DECODES, 3)])), Verdict::NotExercised(_)));
+        assert_eq!(
+            evaluate(
+                Claim::PoisonDecode,
+                &ctx,
+                &counts(&[(PROJECTED_DECODES, 3)])
+            ),
+            Verdict::Exercised
+        );
+        assert!(matches!(
+            evaluate(Claim::PoisonDecode, &ctx, &counts(&[(FULL_DECODES, 3)])),
+            Verdict::NotExercised(_)
+        ));
         // index only when one was chosen
-        assert_eq!(evaluate(Claim::Index, &ctx, &counts(&[(POINT_SCANS, 1)])), Verdict::Exercised);
-        assert!(matches!(evaluate(Claim::Index, &ctx, &counts(&[(FULL_SCANS, 1)])), Verdict::NotExercised(_)));
+        assert_eq!(
+            evaluate(Claim::Index, &ctx, &counts(&[(POINT_SCANS, 1)])),
+            Verdict::Exercised
+        );
+        assert!(matches!(
+            evaluate(Claim::Index, &ctx, &counts(&[(FULL_SCANS, 1)])),
+            Verdict::NotExercised(_)
+        ));
         // cache off with a hit
-        assert!(matches!(evaluate(Claim::CacheOff, &ctx, &counts(&[(PARSE_HITS, 1)])), Verdict::Violated(_)));
-        assert!(matches!(evaluate(Claim::CacheOff, &ctx, &counts(&[])), Verdict::NotExercised(_)));
-        assert_eq!(evaluate(Claim::CacheOff, &ctx, &counts(&[(TEXT_RUNS, 1)])), Verdict::Exercised);
-        assert!(matches!(evaluate(Claim::CacheOff, &CaseCtx::default(), &counts(&[(TEXT_RUNS, 1)])), Verdict::NotExercised(_)));
+        assert!(matches!(
+            evaluate(Claim::CacheOff, &ctx, &counts(&[(PARSE_HITS, 1)])),
+            Verdict::Violated(_)
+        ));
+        assert!(matches!(
+            evaluate(Claim::CacheOff, &ctx, &counts(&[])),
+            Verdict::NotExercised(_)
+        ));
+        assert_eq!(
+            evaluate(Claim::CacheOff, &ctx, &counts(&[(TEXT_RUNS, 1)])),
+            Verdict::Exercised
+        );
+        assert!(matches!(
+            evaluate(
+                Claim::CacheOff,
+                &CaseCtx::default(),
+                &counts(&[(TEXT_RUNS, 1)])
+            ),
+            Verdict::NotExercised(_)
+        ));
         // text variant that prepared; prepared variant that fell back
-        assert!(matches!(evaluate(Claim::Text, &ctx, &counts(&[(PREPARED_RUNS, 1)])), Verdict::Violated(_)));
-        assert!(matches!(evaluate(Claim::Prepared, &ctx, &counts(&[(PREPARE_FALLBACKS, 1), (TEXT_RUNS, 1)])), Verdict::NotExercised(_)));
-        assert_eq!(evaluate(Claim::Prepared, &ctx, &counts(&[(PREPARED_RUNS, 1)])), Verdict::Exercised);
+        assert!(matches!(
+            evaluate(Claim::Text, &ctx, &counts(&[(PREPARED_RUNS, 1)])),
+            Verdict::Violated(_)
+        ));
+        assert!(matches!(
+            evaluate(
+                Claim::Prepared,
+                &ctx,
+                &counts(&[(PREPARE_FALLBACKS, 1), (TEXT_RUNS, 1)])
+            ),
+            Verdict::NotExercised(_)
+        ));
+        assert_eq!(
+            evaluate(Claim::Prepared, &ctx, &counts(&[(PREPARED_RUNS, 1)])),
+            Verdict::Exercised
+        );
     }
 
     #[test]
     fn fetch_claims_need_more_than_one_fetch_and_no_overrun() {
-        let q = CaseCtx { query: true, rows: 5, ..Default::default() };
-        assert_eq!(evaluate(Claim::Fetch(2), &q, &counts(&[(FETCH_CALLS, 3)])), Verdict::Exercised);
-        assert!(matches!(evaluate(Claim::Fetch(1024), &q, &counts(&[(FETCH_CALLS, 1)])), Verdict::NotExercised(_)));
-        assert!(matches!(evaluate(Claim::Fetch(2), &q, &counts(&[(FETCH_CALLS, 3), (FETCH_OVERRUNS, 1)])), Verdict::Violated(_)));
-        assert!(matches!(evaluate(Claim::Fetch(2), &CaseCtx::default(), &counts(&[])), Verdict::NotExercised(_)));
-        assert!(matches!(evaluate(Claim::HiddenFetch(2), &q, &counts(&[])), Verdict::NotObservable(_)));
+        let q = CaseCtx {
+            query: true,
+            rows: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(Claim::Fetch(2), &q, &counts(&[(FETCH_CALLS, 3)])),
+            Verdict::Exercised
+        );
+        assert!(matches!(
+            evaluate(Claim::Fetch(1024), &q, &counts(&[(FETCH_CALLS, 1)])),
+            Verdict::NotExercised(_)
+        ));
+        assert!(matches!(
+            evaluate(
+                Claim::Fetch(2),
+                &q,
+                &counts(&[(FETCH_CALLS, 3), (FETCH_OVERRUNS, 1)])
+            ),
+            Verdict::Violated(_)
+        ));
+        assert!(matches!(
+            evaluate(Claim::Fetch(2), &CaseCtx::default(), &counts(&[])),
+            Verdict::NotExercised(_)
+        ));
+        assert!(matches!(
+            evaluate(Claim::HiddenFetch(2), &q, &counts(&[])),
+            Verdict::NotObservable(_)
+        ));
     }
 
     #[test]
     fn reopen_requires_a_captured_view_for_mutating_cases() {
-        let mutating = CaseCtx { mutates: true, reopened: true, ..Default::default() };
-        assert_eq!(evaluate(Claim::Reopen, &mutating, &counts(&[])), Verdict::Exercised);
-        let lost = CaseCtx { mutates: true, reopened: false, ..Default::default() };
-        assert!(matches!(evaluate(Claim::Reopen, &lost, &counts(&[])), Verdict::Violated(_)));
-        assert!(matches!(evaluate(Claim::Reopen, &CaseCtx::default(), &counts(&[])), Verdict::NotExercised(_)));
+        let mutating = CaseCtx {
+            mutates: true,
+            reopened: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(Claim::Reopen, &mutating, &counts(&[])),
+            Verdict::Exercised
+        );
+        let lost = CaseCtx {
+            mutates: true,
+            reopened: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate(Claim::Reopen, &lost, &counts(&[])),
+            Verdict::Violated(_)
+        ));
+        assert!(matches!(
+            evaluate(Claim::Reopen, &CaseCtx::default(), &counts(&[])),
+            Verdict::NotExercised(_)
+        ));
     }
 
     #[test]
     fn catalog_covers_both_dialects_and_reports_unavailable_variants() {
-        let names = |d, jar| catalog(d, jar).into_iter().map(|i| i.name).collect::<Vec<_>>();
+        let names = |d, jar| {
+            catalog(d, jar)
+                .into_iter()
+                .map(|i| i.name)
+                .collect::<Vec<_>>()
+        };
         let o = names(Dialect::Oracle, true);
         for want in [
-            "memory", "memory-prepared", "memory-nocache", "memory-generic", "memory-fullscan", "memory-fulldecode",
-            "memory-poison", "memory-index", "redb", "tns", "tns-text", "tns-prepared", "tns-fetch1", "tns-fetch2",
-            "tns-fetch17", "tns-fetchlarge", "tns-jdbc", "tns-jdbc-fetch17",
+            "memory",
+            "memory-prepared",
+            "memory-nocache",
+            "memory-generic",
+            "memory-fullscan",
+            "memory-fulldecode",
+            "memory-poison",
+            "memory-index",
+            "redb",
+            "tns",
+            "tns-text",
+            "tns-prepared",
+            "tns-fetch1",
+            "tns-fetch2",
+            "tns-fetch17",
+            "tns-fetchlarge",
+            "tns-jdbc",
+            "tns-jdbc-fetch17",
         ] {
             assert!(o.iter().any(|n| n == want), "{want}");
         }
         let m = names(Dialect::Mysql, false);
-        for want in ["mysql", "mysql-prepared", "mysql-poison", "mysql-redb", "mysql-wire", "mysql-wire-prepared", "mysql-fetch1"] {
+        for want in [
+            "mysql",
+            "mysql-prepared",
+            "mysql-poison",
+            "mysql-redb",
+            "mysql-wire",
+            "mysql-wire-prepared",
+            "mysql-fetch1",
+        ] {
             assert!(m.iter().any(|n| n == want), "{want}");
         }
         // No duplicates.
@@ -657,11 +970,21 @@ mod tests {
         assert_eq!(sorted.len(), o.len());
         // MySQL wire fetch sizes and jar-less JDBC are unavailable, with reasons.
         let (picked, unavailable) = select(Dialect::Mysql, false, &["fetch".into()]).unwrap();
-        assert!(picked.contains(&"mysql-fetch17".to_string()) && !picked.iter().any(|n| n.starts_with("mysql-wire")));
+        assert!(
+            picked.contains(&"mysql-fetch17".to_string())
+                && !picked.iter().any(|n| n.starts_with("mysql-wire"))
+        );
         assert_eq!(unavailable.len(), 4);
-        assert!(unavailable.iter().all(|u| u.available.clone().unwrap_err().contains("COM_STMT_FETCH")));
+        assert!(
+            unavailable
+                .iter()
+                .all(|u| u.available.clone().unwrap_err().contains("COM_STMT_FETCH"))
+        );
         let (picked, unavailable) = select(Dialect::Oracle, false, &["all".into()]).unwrap();
-        assert!(!picked.iter().any(|n| n.contains("jdbc")) && unavailable.iter().any(|u| u.name == "tns-jdbc"));
+        assert!(
+            !picked.iter().any(|n| n.contains("jdbc"))
+                && unavailable.iter().any(|u| u.name == "tns-jdbc")
+        );
         assert!(select(Dialect::Oracle, false, &["tns-jdbc".into()]).is_err());
         assert!(select(Dialect::Oracle, false, &["nope".into()]).is_err());
     }
@@ -670,11 +993,35 @@ mod tests {
     fn report_lists_executed_counts_and_every_reason() {
         let mut m = Matrix::new();
         record(&mut m, "memory-index", Claim::Index, &Verdict::Exercised);
-        record(&mut m, "memory-index", Claim::Index, &Verdict::NotExercised("no index".into()));
-        record(&mut m, "memory-index", Claim::Index, &Verdict::NotExercised("no index".into()));
-        record(&mut m, "tns-jdbc-fetch2", Claim::HiddenFetch(2), &Verdict::NotObservable("hidden".into()));
+        record(
+            &mut m,
+            "memory-index",
+            Claim::Index,
+            &Verdict::NotExercised("no index".into()),
+        );
+        record(
+            &mut m,
+            "memory-index",
+            Claim::Index,
+            &Verdict::NotExercised("no index".into()),
+        );
+        record(
+            &mut m,
+            "tns-jdbc-fetch2",
+            Claim::HiddenFetch(2),
+            &Verdict::NotObservable("hidden".into()),
+        );
         let lines = report(&m, &[]).join("\n");
-        assert!(lines.contains("memory-index / index: 1 exercised, 0 violated, 2 not exercised, 0 not observable"), "{lines}");
-        assert!(lines.contains("not exercised x2: no index") && lines.contains("not observable x1: hidden"), "{lines}");
+        assert!(
+            lines.contains(
+                "memory-index / index: 1 exercised, 0 violated, 2 not exercised, 0 not observable"
+            ),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("not exercised x2: no index")
+                && lines.contains("not observable x1: hidden"),
+            "{lines}"
+        );
     }
 }

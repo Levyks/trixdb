@@ -6,7 +6,9 @@ use std::sync::{Arc, Barrier};
 
 use crate::support::rows;
 use trixdb_core::{DbError, Value};
-use trixdb_engine::auth::{AuthenticatedIdentity, DevCredentials, ListenerAuth, validate_listener_bind};
+use trixdb_engine::auth::{
+    AuthenticatedIdentity, DevCredentials, ListenerAuth, validate_listener_bind,
+};
 use trixdb_engine::security::Access;
 use trixdb_engine::{Engine, Session, SessionConfig};
 use trixdb_storage::{FaultMode, FaultPoint, RedbKv, Storage};
@@ -18,7 +20,11 @@ fn run(session: &mut Session, sql: &str) {
 }
 
 fn count(session: &mut Session, sql: &str) -> i64 {
-    let result = rows(session.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")));
+    let result = rows(
+        session
+            .execute(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}")),
+    );
     match &result[0][0] {
         Value::Int64(n) => *n,
         other => panic!("{sql}: {other:?}"),
@@ -68,9 +74,11 @@ fn authenticated_lease_enforces_identity_engine_and_recreation() {
     assert_eq!(lease.user(), "ALICE");
 
     // Wrong engine rejects the lease
-    assert!(engine_b
-        .open_authenticated(lease.clone(), SessionConfig::oracle())
-        .is_err());
+    assert!(
+        engine_b
+            .open_authenticated(lease.clone(), SessionConfig::oracle())
+            .is_err()
+    );
 
     // Valid engine opens restricted session
     let mut alice = engine_a
@@ -99,32 +107,42 @@ fn listener_bind_validation_and_secret_redaction() {
     assert!(!dbg.contains("super-secret-pw"));
 
     let auth = ListenerAuth::DevelopmentLoopback(dev);
-    assert!(validate_listener_bind(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1521),
-        &auth
-    )
-    .is_ok());
-    assert!(validate_listener_bind(
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3306),
-        &auth
-    )
-    .is_ok());
+    assert!(
+        validate_listener_bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1521),
+            &auth
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_listener_bind(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3306),
+            &auth
+        )
+        .is_ok()
+    );
     // Wildcard IPv4/IPv6 and external IP refused
-    assert!(validate_listener_bind(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1521),
-        &auth
-    )
-    .is_err());
-    assert!(validate_listener_bind(
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 3306),
-        &auth
-    )
-    .is_err());
-    assert!(validate_listener_bind(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 3306),
-        &auth
-    )
-    .is_err());
+    assert!(
+        validate_listener_bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1521),
+            &auth
+        )
+        .is_err()
+    );
+    assert!(
+        validate_listener_bind(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 3306),
+            &auth
+        )
+        .is_err()
+    );
+    assert!(
+        validate_listener_bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 3306),
+            &auth
+        )
+        .is_err()
+    );
     // IPv4-mapped IPv6 (including mapped loopback and mapped wildcard) is
     // refused; the rest of 127.0.0.0/8 is loopback.
     for (addr, ok) in [
@@ -136,14 +154,19 @@ fn listener_bind_validation_and_secret_redaction() {
     ] {
         let addr: SocketAddr = addr.parse().unwrap();
         assert_eq!(validate_listener_bind(addr, &auth).is_ok(), ok, "{addr}");
-        assert!(validate_listener_bind(addr, &ListenerAuth::CatalogOnly).is_ok(), "{addr}");
+        assert!(
+            validate_listener_bind(addr, &ListenerAuth::CatalogOnly).is_ok(),
+            "{addr}"
+        );
     }
     // CatalogOnly allows any bind address
-    assert!(validate_listener_bind(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3306),
-        &ListenerAuth::CatalogOnly
-    )
-    .is_ok());
+    assert!(
+        validate_listener_bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3306),
+            &ListenerAuth::CatalogOnly
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -185,9 +208,18 @@ fn same_name_recreation_is_another_principal_at_open_and_for_open_sessions() {
     ));
     // The open session does not inherit the new principal's rights: every
     // later statement of every kind is refused.
-    for sql in ["SELECT 1 FROM dual", "CREATE TABLE t (id INTEGER)", "COMMIT"] {
+    for sql in [
+        "SELECT 1 FROM dual",
+        "CREATE TABLE t (id INTEGER)",
+        "COMMIT",
+    ] {
         assert!(
-            matches!(open.execute(sql, &[]), Err(DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. }))),
+            matches!(
+                open.execute(sql, &[]),
+                Err(DbError::Identity(
+                    trixdb_core::IdentityFault::PrincipalGone { .. }
+                ))
+            ),
             "{sql}"
         );
     }
@@ -206,7 +238,11 @@ fn same_name_recreation_is_another_principal_at_open_and_for_open_sessions() {
         AuthenticatedIdentity::Catalog(lease),
         AuthenticatedIdentity::Catalog(engine_b_lease()),
     ] {
-        assert!(engine.open_session(identity, SessionConfig::oracle()).is_err());
+        assert!(
+            engine
+                .open_session(identity, SessionConfig::oracle())
+                .is_err()
+        );
     }
     assert!(fresh.execute("SELECT 1 FROM dual", &[]).is_err());
 }
@@ -243,14 +279,18 @@ fn rotation_between_verification_and_open_is_refused_but_unrelated_ddl_is_not() 
     run(&mut admin, "ALTER USER alice IDENTIFIED BY \"secret2\"");
     assert!(matches!(
         engine.open_authenticated(lease, SessionConfig::oracle()),
-        Err(DbError::Identity(trixdb_core::IdentityFault::CredentialsChanged { .. }))
+        Err(DbError::Identity(
+            trixdb_core::IdentityFault::CredentialsChanged { .. }
+        ))
     ));
     // ... even back to the same text, because every derivation is salted.
     let lease = engine.authenticate("ALICE", "secret2").unwrap();
     run(&mut admin, "ALTER USER alice IDENTIFIED BY \"secret2\"");
-    assert!(engine
-        .open_authenticated(lease, SessionConfig::oracle())
-        .is_err());
+    assert!(
+        engine
+            .open_authenticated(lease, SessionConfig::oracle())
+            .is_err()
+    );
     // Rotation affects new opens only: sessions already open continue.
     assert_eq!(count(&mut open, "SELECT 1 FROM dual"), 1);
     assert!(engine.authenticate("ALICE", "secret1").is_err());
@@ -279,13 +319,18 @@ fn login_tickets_are_for_users_with_a_verifier_and_verify_before_leasing() {
     ));
     assert!(matches!(
         engine.login_ticket("NOPW"),
-        Err(DbError::Identity(trixdb_core::IdentityFault::NoVerifier { .. }))
+        Err(DbError::Identity(
+            trixdb_core::IdentityFault::NoVerifier { .. }
+        ))
     ));
     let ticket = engine.login_ticket("ALICE").unwrap().unwrap();
     assert!(ticket.verify_password("wrong").is_err());
     assert_eq!(ticket.verify_password("secret1").unwrap().user(), "ALICE");
     let shown = format!("{ticket:?} {:?}", ticket.oracle_verifier());
-    assert!(!shown.contains("secret1") && !shown.contains("salt"), "{shown}");
+    assert!(
+        !shown.contains("secret1") && !shown.contains("salt"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -306,7 +351,9 @@ fn live_grants_apply_to_a_historical_snapshot() {
         run(&mut admin, sql);
     }
     let lease = engine.authenticate("BOB", "pw").unwrap();
-    let mut bob = engine.open_authenticated(lease, SessionConfig::oracle()).unwrap();
+    let mut bob = engine
+        .open_authenticated(lease, SessionConfig::oracle())
+        .unwrap();
     run(&mut bob, "SET TRANSACTION READ ONLY");
     assert_eq!(count(&mut bob, "SELECT COUNT(*) FROM scott.emp"), 1);
     run(&mut admin, "INSERT INTO emp VALUES (2)");
@@ -329,7 +376,9 @@ fn development_identity_never_becomes_a_catalog_session() {
     run(&mut admin, "CREATE ROLE staff");
     let dev = |user: &str| AuthenticatedIdentity::DevelopmentLoopback { user: user.into() };
     // An unregistered development name is an owner of its own schema.
-    let mut zed = engine.open_session(dev("zed"), SessionConfig::oracle()).unwrap();
+    let mut zed = engine
+        .open_session(dev("zed"), SessionConfig::oracle())
+        .unwrap();
     assert_eq!(zed.user(), "ZED");
     run(&mut zed, "CREATE TABLE mine (id INTEGER)");
     // Names that are principals - users, roles, predefined roles - are refused,
@@ -338,13 +387,19 @@ fn development_identity_never_becomes_a_catalog_session() {
         assert!(
             matches!(
                 engine.open_session(dev(name), SessionConfig::oracle()),
-                Err(DbError::Identity(trixdb_core::IdentityFault::DevelopmentRefused(_)))
+                Err(DbError::Identity(
+                    trixdb_core::IdentityFault::DevelopmentRefused(_)
+                ))
             ),
             "{name}"
         );
     }
     run(&mut admin, "CREATE USER yan IDENTIFIED BY \"pw\"");
-    assert!(engine.open_session(dev("YAN"), SessionConfig::oracle()).is_err());
+    assert!(
+        engine
+            .open_session(dev("YAN"), SessionConfig::oracle())
+            .is_err()
+    );
 }
 
 #[test]
@@ -365,16 +420,26 @@ fn bootstrap_keeps_existing_identities_and_never_elevates() {
     assert!(!engine.verify_password("BOSS", "pw1").unwrap());
     // Roles and predefined role names are conflicts and stay roles.
     for name in ["ops", "dba", "PUBLIC"] {
-        assert!(matches!(
-            engine.ensure_bootstrap_admin(name, "pw"),
-            Err(DbError::NameConflict(_))
-        ), "{name}");
+        assert!(
+            matches!(
+                engine.ensure_bootstrap_admin(name, "pw"),
+                Err(DbError::NameConflict(_))
+            ),
+            "{name}"
+        );
     }
-    assert!(engine.catalog().pin().principal("OPS").is_some_and(|p| p.kind
-        == trixdb_engine::security::PrincipalKind::Role));
+    assert!(
+        engine
+            .catalog()
+            .pin()
+            .principal("OPS")
+            .is_some_and(|p| p.kind == trixdb_engine::security::PrincipalKind::Role)
+    );
     // The administrator really administers.
     let lease = engine.authenticate("BOSS", "rotated").unwrap();
-    let mut boss = engine.open_authenticated(lease, SessionConfig::oracle()).unwrap();
+    let mut boss = engine
+        .open_authenticated(lease, SessionConfig::oracle())
+        .unwrap();
     run(&mut boss, "CREATE USER made_by_boss IDENTIFIED BY \"pw\"");
 }
 
@@ -388,7 +453,9 @@ fn concurrent_bootstrap_initializers_both_succeed_and_exactly_one_creates() {
                 let (engine, barrier) = (engine.clone(), barrier.clone());
                 scope.spawn(move || {
                     barrier.wait();
-                    engine.ensure_bootstrap_admin("boss", &format!("pw{n}")).unwrap();
+                    engine
+                        .ensure_bootstrap_admin("boss", &format!("pw{n}"))
+                        .unwrap();
                 });
             }
         });
@@ -409,14 +476,30 @@ fn concurrent_bootstrap_initializers_both_succeed_and_exactly_one_creates() {
 fn assert_whole_or_absent(engine: &Engine, label: &str) -> bool {
     let catalog = engine.catalog().pin();
     let Some(principal) = catalog.principal("BOSS") else {
-        assert!(catalog.namespace_user_id("BOSS").is_none(), "{label}: namespace");
-        assert!(engine.verifiers("BOSS").unwrap().is_none(), "{label}: verifier");
+        assert!(
+            catalog.namespace_user_id("BOSS").is_none(),
+            "{label}: namespace"
+        );
+        assert!(
+            engine.verifiers("BOSS").unwrap().is_none(),
+            "{label}: verifier"
+        );
         assert!(catalog.grants().next().is_none(), "{label}: grant");
         return false;
     };
-    assert_eq!(catalog.grants().filter(|(g, _)| g.grantee == principal.id).count(), 1, "{label}");
+    assert_eq!(
+        catalog
+            .grants()
+            .filter(|(g, _)| g.grantee == principal.id)
+            .count(),
+        1,
+        "{label}"
+    );
     assert!(is_dba(engine, "BOSS"), "{label}: DBA");
-    assert!(engine.verify_password("BOSS", "pw").unwrap(), "{label}: password");
+    assert!(
+        engine.verify_password("BOSS", "pw").unwrap(),
+        "{label}: password"
+    );
     true
 }
 
@@ -439,7 +522,10 @@ fn bootstrap_failure_at_any_commit_leaves_the_administrator_whole_or_absent() {
     // Fail the first and the second physical commit of the installation
     // (the second exists only if the installation were split in two), with an
     // ordinary failure and with a lost acknowledgement of a durable commit.
-    for point in [FaultPoint::BeforeSingleFileCommit, FaultPoint::SingleFileCommitAcknowledgement] {
+    for point in [
+        FaultPoint::BeforeSingleFileCommit,
+        FaultPoint::SingleFileCommitAcknowledgement,
+    ] {
         for failing_commit in [1u32, 2] {
             let label = format!("{point:?} commit {failing_commit}");
             let dir = tempfile::tempdir().unwrap();
@@ -451,7 +537,9 @@ fn bootstrap_failure_at_any_commit_leaves_the_administrator_whole_or_absent() {
             };
             // The one commit is the first; a second never happens.
             match (&outcome, failing_commit) {
-                (Err(DbError::Storage(_)), 1) => assert_eq!(point, FaultPoint::BeforeSingleFileCommit),
+                (Err(DbError::Storage(_)), 1) => {
+                    assert_eq!(point, FaultPoint::BeforeSingleFileCommit)
+                }
                 (Err(DbError::CommitOutcomeUnknown { .. }), 1) => {
                     assert_eq!(point, FaultPoint::SingleFileCommitAcknowledgement)
                 }
@@ -499,7 +587,10 @@ fn bootstrap_retry_on_the_same_engine_after_a_refused_commit() {
 /// row lock; then her account is dropped.
 fn dead_alice(config: SessionConfig) -> (Engine, Session, Session) {
     let engine = Engine::in_memory().unwrap();
-    let mut admin = engine.session(SessionConfig { schema: "SCOTT".into(), ..SessionConfig::oracle() });
+    let mut admin = engine.session(SessionConfig {
+        schema: "SCOTT".into(),
+        ..SessionConfig::oracle()
+    });
     for sql in [
         "CREATE TABLE emp (id INTEGER PRIMARY KEY, v INTEGER)",
         "INSERT INTO emp VALUES (1, 10)",
@@ -518,20 +609,45 @@ fn dead_alice(config: SessionConfig) -> (Engine, Session, Session) {
 }
 
 fn run_ok(session: &mut Session, sql: &str) {
-    let _ = session.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let _ = session
+        .execute(sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 /// The transaction is gone: the row lock is free and nothing was written.
 fn assert_rolled_back(admin: &mut Session, label: &str) {
-    let locked = admin.execute("SELECT v FROM scott.emp WHERE id = 1 FOR UPDATE NOWAIT", &[]);
-    assert!(locked.is_ok(), "{label}: lock still held: {:?}", locked.err());
-    let seen = rows(admin.execute("SELECT id, v FROM scott.emp ORDER BY id", &[]).unwrap());
-    assert_eq!(seen, vec![vec![Value::Int64(1), Value::Int64(10)]], "{label}: data");
+    let locked = admin.execute(
+        "SELECT v FROM scott.emp WHERE id = 1 FOR UPDATE NOWAIT",
+        &[],
+    );
+    assert!(
+        locked.is_ok(),
+        "{label}: lock still held: {:?}",
+        locked.err()
+    );
+    let seen = rows(
+        admin
+            .execute("SELECT id, v FROM scott.emp ORDER BY id", &[])
+            .unwrap(),
+    );
+    assert_eq!(
+        seen,
+        vec![vec![Value::Int64(1), Value::Int64(10)]],
+        "{label}: data"
+    );
     admin.execute("ROLLBACK", &[]).unwrap();
 }
 
 fn refused(result: Result<impl std::fmt::Debug, DbError>, label: &str) {
-    assert!(matches!(result, Err(DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { .. }))), "{label}: {result:?}");
+    assert!(
+        matches!(
+            result,
+            Err(DbError::Identity(
+                trixdb_core::IdentityFault::PrincipalGone { .. }
+            ))
+        ),
+        "{label}: {result:?}"
+    );
 }
 
 #[test]
@@ -541,9 +657,15 @@ fn a_dead_principal_can_only_roll_back_and_every_commit_route_rolls_back_and_ref
     let oracle: Vec<(&str, Route)> = vec![
         ("SQL COMMIT", Box::new(exec("COMMIT"))),
         ("Session::commit", Box::new(|s| s.commit())),
-        ("DDL pre-commit", Box::new(exec("CREATE TABLE made (id INTEGER)"))),
+        (
+            "DDL pre-commit",
+            Box::new(exec("CREATE TABLE made (id INTEGER)")),
+        ),
         ("SELECT", Box::new(exec("SELECT 1 FROM dual"))),
-        ("ALTER SESSION", Box::new(exec("ALTER SESSION SET CURRENT_SCHEMA = scott"))),
+        (
+            "ALTER SESSION",
+            Box::new(exec("ALTER SESSION SET CURRENT_SCHEMA = scott")),
+        ),
         ("SAVEPOINT", Box::new(exec("SAVEPOINT s1"))),
         ("block without SQL", Box::new(exec("BEGIN NULL; END;"))),
         ("DML", Box::new(exec("UPDATE scott.emp SET v = 1"))),
@@ -558,19 +680,36 @@ fn a_dead_principal_can_only_roll_back_and_every_commit_route_rolls_back_and_ref
         alice.rollback().unwrap();
     }
     let mysql: Vec<(&str, Route)> = vec![
-        ("MySQL START TRANSACTION", Box::new(exec("START TRANSACTION"))),
-        ("MySQL SET autocommit=1", Box::new(exec("SET autocommit = 1"))),
-        ("MySQL SET autocommit=0", Box::new(exec("SET autocommit = 0"))),
+        (
+            "MySQL START TRANSACTION",
+            Box::new(exec("START TRANSACTION")),
+        ),
+        (
+            "MySQL SET autocommit=1",
+            Box::new(exec("SET autocommit = 1")),
+        ),
+        (
+            "MySQL SET autocommit=0",
+            Box::new(exec("SET autocommit = 0")),
+        ),
         ("MySQL COMMIT", Box::new(exec("COMMIT"))),
-        ("MySQL CREATE DATABASE", Box::new(exec("CREATE DATABASE other"))),
-        ("MySQL DROP DATABASE", Box::new(exec("DROP DATABASE IF EXISTS other"))),
+        (
+            "MySQL CREATE DATABASE",
+            Box::new(exec("CREATE DATABASE other")),
+        ),
+        (
+            "MySQL DROP DATABASE",
+            Box::new(exec("DROP DATABASE IF EXISTS other")),
+        ),
         ("MySQL USE", Box::new(exec("USE scott"))),
         ("MySQL SET @v", Box::new(exec("SET @v = 1"))),
         ("MySQL SHOW", Box::new(exec("SHOW DATABASES"))),
     ];
     for (label, route) in &mysql {
-        let (_engine, mut admin, mut alice) =
-            dead_alice(SessionConfig { autocommit: false, ..SessionConfig::mysql() });
+        let (_engine, mut admin, mut alice) = dead_alice(SessionConfig {
+            autocommit: false,
+            ..SessionConfig::mysql()
+        });
         refused(route(&mut alice), label);
         assert_rolled_back(&mut admin, label);
         alice.execute("ROLLBACK", &[]).unwrap();
@@ -590,10 +729,16 @@ fn a_dead_principal_can_roll_back_and_open_cursors_keep_their_snapshot() {
         (engine, admin, alice)
     };
     let _ = (&engine, &mut admin);
-    refused(alice.query("SELECT v FROM scott.emp", &[]), "query after drop");
+    refused(
+        alice.query("SELECT v FROM scott.emp", &[]),
+        "query after drop",
+    );
     let (_engine, mut admin, mut alice) = {
         let engine = Engine::in_memory().unwrap();
-        let mut admin = engine.session(SessionConfig { schema: "SCOTT".into(), ..SessionConfig::oracle() });
+        let mut admin = engine.session(SessionConfig {
+            schema: "SCOTT".into(),
+            ..SessionConfig::oracle()
+        });
         for sql in [
             "CREATE TABLE emp (id INTEGER PRIMARY KEY, v INTEGER)",
             "INSERT INTO emp VALUES (1, 10)",
@@ -604,12 +749,16 @@ fn a_dead_principal_can_roll_back_and_open_cursors_keep_their_snapshot() {
         ] {
             run(&mut admin, sql);
         }
-        let alice = crate::support::login_as(&engine, "ALICE", "pw", SessionConfig::oracle()).unwrap();
+        let alice =
+            crate::support::login_as(&engine, "ALICE", "pw", SessionConfig::oracle()).unwrap();
         (engine, admin, alice)
     };
     let mut cursor = alice.query("SELECT v FROM scott.emp", &[]).unwrap();
     run(&mut admin, "DROP USER alice");
-    assert_eq!(cursor.next_row().unwrap().unwrap().values, vec![Value::Int64(10)]);
+    assert_eq!(
+        cursor.next_row().unwrap().unwrap().values,
+        vec![Value::Int64(10)]
+    );
 }
 
 #[test]
@@ -617,7 +766,10 @@ fn a_development_session_dies_when_its_name_becomes_an_account_and_reset_keeps_i
     let engine = Engine::in_memory().unwrap();
     let mut admin = engine.session(SessionConfig::oracle());
     let dev = |user: &str| AuthenticatedIdentity::DevelopmentLoopback { user: user.into() };
-    let own = SessionConfig { schema: "ZED".into(), ..SessionConfig::oracle() };
+    let own = SessionConfig {
+        schema: "ZED".into(),
+        ..SessionConfig::oracle()
+    };
     let mut zed = engine.open_session(dev("zed"), own).unwrap();
     run(&mut zed, "CREATE TABLE mine (id INTEGER)");
     run(&mut zed, "INSERT INTO mine VALUES (1)");
@@ -640,15 +792,22 @@ fn a_development_session_dies_when_its_name_becomes_an_account_and_reset_keeps_i
     // A principal session keeps its identity across reset too.
     run(&mut admin, "GRANT CREATE SESSION TO zed");
     let lease = engine.authenticate("ZED", "pw").unwrap();
-    let mut open = engine.open_authenticated(lease, SessionConfig::oracle()).unwrap();
+    let mut open = engine
+        .open_authenticated(lease, SessionConfig::oracle())
+        .unwrap();
     open.reset().unwrap();
     assert_eq!(count(&mut open, "SELECT 1 FROM dual"), 1);
-    assert!(open.execute("CREATE TABLE t (id INTEGER)", &[]).is_err(), "still restricted");
+    assert!(
+        open.execute("CREATE TABLE t (id INTEGER)", &[]).is_err(),
+        "still restricted"
+    );
     run(&mut admin, "DROP USER zed CASCADE");
     open.reset().unwrap();
-    refused(open.execute("SELECT 1 FROM dual", &[]), "dropped after reset");
+    refused(
+        open.execute("SELECT 1 FROM dual", &[]),
+        "dropped after reset",
+    );
 }
-
 
 #[test]
 fn uncertain_commit_fences_the_session_and_reopen_recovers_the_durable_row() {
@@ -662,14 +821,20 @@ fn uncertain_commit_fences_the_session_and_reopen_recovers_the_durable_row() {
         session = engine.session(SessionConfig::oracle());
         run(&mut session, "CREATE TABLE u (id INTEGER PRIMARY KEY)");
         run(&mut session, "INSERT INTO u VALUES (1)");
-        kv.arm_fault(FaultPoint::SingleFileCommitAcknowledgement, FaultMode::Error);
+        kv.arm_fault(
+            FaultPoint::SingleFileCommitAcknowledgement,
+            FaultMode::Error,
+        );
         let outcome = session.commit();
         assert!(
             matches!(outcome, Err(DbError::CommitOutcomeUnknown { .. })),
             "{outcome:?}"
         );
         assert!(
-            matches!(session.transaction_status(), trixdb_core::TxnState::InDoubt { .. }),
+            matches!(
+                session.transaction_status(),
+                trixdb_core::TxnState::InDoubt { .. }
+            ),
             "{:?}",
             session.transaction_status()
         );
@@ -678,7 +843,10 @@ fn uncertain_commit_fences_the_session_and_reopen_recovers_the_durable_row() {
             matches!(later, Err(DbError::SessionInvalidated { .. })),
             "{later:?}"
         );
-        assert!(session.reset().is_err(), "an invalidated session cannot be pooled");
+        assert!(
+            session.reset().is_err(),
+            "an invalidated session cannot be pooled"
+        );
     }
     drop(session);
     drop(engine);

@@ -20,24 +20,22 @@ fn float_two_pow_63_is_rejected_everywhere() {
         s.execute("CREATE TABLE t(id BIGINT PRIMARY KEY, v BIGINT)", &[])
             .unwrap();
         let two_pow_63 = Value::Float64(9223372036854775808.0);
-        let outcome = s
-            .execute(
-                "INSERT INTO t VALUES(?, ?)",
-                &[two_pow_63.clone(), Value::Int64(1)],
-            );
+        let outcome = s.execute(
+            "INSERT INTO t VALUES(?, ?)",
+            &[two_pow_63.clone(), Value::Int64(1)],
+        );
         assert!(
             outcome.is_err(),
             "{backend:?}: 2^63 float must be rejected as INTEGER input, got {outcome:?}"
         );
         // The largest exactly-representable valid float input is fine.
-        let valid = s
-            .execute(
-                "INSERT INTO t VALUES(?, ?)",
-                &[
-                    Value::Float64(9223372036854775807.0 - 1024.0),
-                    Value::Int64(1),
-                ],
-            );
+        let valid = s.execute(
+            "INSERT INTO t VALUES(?, ?)",
+            &[
+                Value::Float64(9223372036854775807.0 - 1024.0),
+                Value::Int64(1),
+            ],
+        );
         // 2^63-1024 is the largest representable float below 2^63; it must
         // be accepted exactly.
         assert!(
@@ -55,8 +53,10 @@ fn mysql_int_and_unsigned_limits_reject_before_lossy_cast() {
     for backend in [Backend::Memory, Backend::File] {
         let fixture = Fixture::new(backend);
         let mut s = fixture.engine.session(SessionConfig::mysql());
-        s.execute("CREATE TABLE i(id INTEGER PRIMARY KEY)", &[]).unwrap();
-        s.execute("CREATE TABLE u(id BIGINT UNSIGNED PRIMARY KEY)", &[]).unwrap();
+        s.execute("CREATE TABLE i(id INTEGER PRIMARY KEY)", &[])
+            .unwrap();
+        s.execute("CREATE TABLE u(id BIGINT UNSIGNED PRIMARY KEY)", &[])
+            .unwrap();
         let put = |s: &mut trixdb_engine::Session, table: &str, v: Value| {
             s.execute(&format!("INSERT INTO {table} VALUES(?)"), &[v])
         };
@@ -68,7 +68,11 @@ fn mysql_int_and_unsigned_limits_reject_before_lossy_cast() {
             (9223372036854775808.0, false),
         ] {
             let outcome = put(&mut s, "i", Value::Float64(value));
-            assert_eq!(outcome.is_ok(), ok, "{backend:?}: INTEGER {value}: {outcome:?}");
+            assert_eq!(
+                outcome.is_ok(),
+                ok,
+                "{backend:?}: INTEGER {value}: {outcome:?}"
+            );
         }
         for (value, ok) in [
             (9223372036854775808.0, true),
@@ -77,7 +81,11 @@ fn mysql_int_and_unsigned_limits_reject_before_lossy_cast() {
             (-1.0, false),
         ] {
             let outcome = put(&mut s, "u", Value::Float64(value));
-            assert_eq!(outcome.is_ok(), ok, "{backend:?}: BIGINT UNSIGNED {value}: {outcome:?}");
+            assert_eq!(
+                outcome.is_ok(),
+                ok,
+                "{backend:?}: BIGINT UNSIGNED {value}: {outcome:?}"
+            );
         }
         s.execute("ROLLBACK", &[]).unwrap();
     }
@@ -113,11 +121,10 @@ fn oracle_integer_holds_two_pow_63_exactly() {
 fn lossy_decimal_literal_is_rejected() {
     let fixture = Fixture::new(Backend::Memory);
     let mut s = fixture.engine.session(SessionConfig::oracle());
-    let outcome = s
-        .execute(
-            "SELECT 1 FROM dual WHERE 1.00000000000000000000000000000000000001 = 1",
-            &[],
-        );
+    let outcome = s.execute(
+        "SELECT 1 FROM dual WHERE 1.00000000000000000000000000000000000001 = 1",
+        &[],
+    );
     assert!(
         outcome.is_err(),
         "lossy decimal literal must be rejected, got {outcome:?}"
@@ -191,30 +198,26 @@ fn scientific_notation_is_exact() {
 fn timestamp_excess_fraction_is_rejected() {
     let fixture = Fixture::new(Backend::Memory);
     let mut s = fixture.engine.session(SessionConfig::oracle());
-    s.execute("CREATE TABLE ts(v TIMESTAMP)", &[])
-        .unwrap();
-    let outcome = s
-        .execute(
-            "INSERT INTO ts VALUES(TIMESTAMP '2024-01-01 00:00:00.1234567')",
-            &[],
-        );
+    s.execute("CREATE TABLE ts(v TIMESTAMP)", &[]).unwrap();
+    let outcome = s.execute(
+        "INSERT INTO ts VALUES(TIMESTAMP '2024-01-01 00:00:00.1234567')",
+        &[],
+    );
     assert!(
         outcome.is_err(),
         "nonzero digits beyond microseconds must be rejected, got {outcome:?}"
     );
     // Trailing zeros beyond the sixth digit are exact and accepted.
-    let exact = s
-        .execute(
-            "INSERT INTO ts VALUES(TIMESTAMP '2024-01-01 00:00:00.123456000')",
-            &[],
-        );
+    let exact = s.execute(
+        "INSERT INTO ts VALUES(TIMESTAMP '2024-01-01 00:00:00.123456000')",
+        &[],
+    );
     assert!(exact.is_ok(), "trailing zeros are exact: {exact:?}");
     // Negative epochs keep full microsecond precision.
-    let negative = s
-        .execute(
-            "INSERT INTO ts VALUES(TIMESTAMP '1969-12-31 23:59:59.123456')",
-            &[],
-        );
+    let negative = s.execute(
+        "INSERT INTO ts VALUES(TIMESTAMP '1969-12-31 23:59:59.123456')",
+        &[],
+    );
     assert!(
         negative.is_ok(),
         "negative epoch microseconds are exact: {negative:?}"

@@ -27,13 +27,10 @@ impl Lexeme {
 
 /// Significant tokens of `source`, without whitespace and comments. `None`
 /// when the text does not tokenize under this dialect.
-fn lex(
-    source: &str,
-    grammar: &dyn sqlparser::dialect::Dialect,
-) -> Option<Vec<Lexeme>> {
+fn lex(source: &str, grammar: &dyn sqlparser::dialect::Dialect) -> Option<Vec<Lexeme>> {
     let tokens: Vec<TokenWithSpan> = Tokenizer::new(grammar, source)
         .tokenize_with_location()
-    .ok()?;
+        .ok()?;
     let index = LineIndex::new(source);
     tokens
         .into_iter()
@@ -75,7 +72,8 @@ fn anchor(lexemes: &[Lexeme], name: Option<&str>) -> usize {
     let Some(name) = name else { return 0 };
     (1..lexemes.len())
         .find(|&i| {
-            let named = matches!(&lexemes[i].token, Token::Word(w) if w.value.eq_ignore_ascii_case(name));
+            let named =
+                matches!(&lexemes[i].token, Token::Word(w) if w.value.eq_ignore_ascii_case(name));
             let before = &lexemes[i - 1];
             named
                 && (matches!(before.token, Token::LParen | Token::Comma)

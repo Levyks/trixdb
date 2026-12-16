@@ -6,27 +6,28 @@ use sqlparser::ast::Statement;
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
+use super::*;
 use crate::config::LanguageState;
 use crate::ddl::{
     create_index, create_sequence, create_view, drop_object, truncate_table_partitions,
 };
 use crate::dml::{delete_tracked, insert_tracked, update_tracked};
-use trixdb_executor::operators::collect;
 use crate::parser::{ParsedStatement, StatementExtension};
-use trixdb_frontend_support::script::ProceduralEntry;
+use crate::planner::direct::{DirectOutput, DirectPlan, execute_snapshot, execute_txn};
 use crate::planner::{
-    QueryColumnUsage, QueryProgram, ReadContext, plan_query,
-    plan_query_with_column_usage,
+    QueryColumnUsage, QueryProgram, ReadContext, plan_query, plan_query_with_column_usage,
 };
-use crate::planner::direct::{
-    DirectOutput, DirectPlan, execute_snapshot, execute_txn,
-};
-use super::*;
+use trixdb_executor::operators::collect;
+use trixdb_frontend_support::script::ProceduralEntry;
 
 /// Completed non-streaming statement output: either materialized rows
 /// (the simple fast path and sequence-deferred projections) or a mutation
 /// count. Crate-private â€” the public surface is `prepared::Outcome`.
-type PreparedExecution<'b> = (Arc<str>, Arc<ParsedStatement>, std::borrow::Cow<'b, [Value]>);
+type PreparedExecution<'b> = (
+    Arc<str>,
+    Arc<ParsedStatement>,
+    std::borrow::Cow<'b, [Value]>,
+);
 
 pub(crate) enum DoneOutput {
     Rows {
@@ -228,16 +229,18 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         const MAX_DEPTH: usize = 32;
         let depth = self.env.trigger_depth.get();
         if depth >= MAX_DEPTH {
-            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(MAX_DEPTH as u32)));
+            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(
+                MAX_DEPTH as u32,
+            )));
         }
         self.env.trigger_depth.set(depth + 1);
         // A trigger body always runs with the rights of the schema that owns
         // the trigger, in the language it was created in, on the security view
         // of the firing statement. Session restrictions carry over.
-        let frame = self
-            .authorized
-            .context()
-            .trigger_frame(&unit.schema, unit.owner_id, &unit.creation);
+        let frame =
+            self.authorized
+                .context()
+                .trigger_frame(&unit.schema, unit.owner_id, &unit.creation);
         let (output, sequence_currval) = {
             let mut nested = self.env.nested.borrow_mut();
             (
@@ -268,7 +271,11 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             })
             .flatten();
         if let Some(pair) = &mutating {
-            self.env.nested.borrow_mut().mutating_tables.push(pair.clone());
+            self.env
+                .nested
+                .borrow_mut()
+                .mutating_tables
+                .push(pair.clone());
         }
         let result = trixdb_dialect_oracle::plsql::run_trigger(
             &mut host,
@@ -461,7 +468,10 @@ impl trixdb_dialect_oracle::plsql::PlsqlHost for TriggerHost<'_, '_> {
         self.frames.schema(&self.env.config.schema)
     }
 
-    fn stored_subprogram(&mut self, name: &str) -> Result<Option<trixdb_dialect_oracle::plsql::StoredCode>, DbError> {
+    fn stored_subprogram(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<trixdb_dialect_oracle::plsql::StoredCode>, DbError> {
         Ok(trixdb_dialect_oracle::routine::resolve_callable(
             self.env.catalog,
             self.frames.schema(&self.env.config.schema),
@@ -469,7 +479,10 @@ impl trixdb_dialect_oracle::plsql::PlsqlHost for TriggerHost<'_, '_> {
         ))
     }
 
-    fn enter_routine(&mut self, unit: &trixdb_dialect_oracle::plsql::UnitIdentity) -> Result<(), DbError> {
+    fn enter_routine(
+        &mut self,
+        unit: &trixdb_dialect_oracle::plsql::UnitIdentity,
+    ) -> Result<(), DbError> {
         self.frames.enter(unit)
     }
 
@@ -548,13 +561,15 @@ impl Session {
                 exec,
                 schema,
                 cancel,
-            } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
-                schema, exec, cancel,
-            )
-            .tracked(&self.cursor_registry)
-                .owned_by(self.engine.clone())),
+            } => crate::prepared::Outcome::Rows(
+                crate::prepared::QueryCursor::streaming(schema, exec, cancel)
+                    .tracked(&self.cursor_registry)
+                    .owned_by(self.engine.clone()),
+            ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
-                crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
+                crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(
+                    schema, rows,
+                ))
             }
             StatementOutput::Done(DoneOutput::Affected(affected)) => {
                 if parsed.is_dml() {
@@ -657,28 +672,24 @@ impl Session {
                 statement_kind_name(&parsed.statement),
             )));
         }
-        let result = self.execute_parsed_core_with(
-            &text,
-            parsed,
-            &eff_binds,
-            Precompiled::default(),
-        )?;
+        let result =
+            self.execute_parsed_core_with(&text, parsed, &eff_binds, Precompiled::default())?;
         match result {
             StatementOutput::Stream {
                 exec,
                 schema,
                 cancel,
-            } => Ok(crate::prepared::QueryCursor::streaming(schema, exec, cancel)
-                .tracked(&self.cursor_registry)
-                .owned_by(self.engine.clone())),
+            } => Ok(
+                crate::prepared::QueryCursor::streaming(schema, exec, cancel)
+                    .tracked(&self.cursor_registry)
+                    .owned_by(self.engine.clone()),
+            ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 Ok(crate::prepared::QueryCursor::from_parts(schema, rows))
             }
-            StatementOutput::Done(DoneOutput::Affected(_) | DoneOutput::Write { .. }) => {
-                Err(DbError::Internal(
-                    "SELECT execution produced a mutation completion".into(),
-                ))
-            }
+            StatementOutput::Done(DoneOutput::Affected(_) | DoneOutput::Write { .. }) => Err(
+                DbError::Internal("SELECT execution produced a mutation completion".into()),
+            ),
         }
     }
 
@@ -718,11 +729,12 @@ impl Session {
                 return Ok((text, parsed, Cow::Borrowed(binds)));
             }
             if binds.is_empty()
-                && let Some((norm_sql, norm_binds)) = crate::session::prepared::try_normalize_literals(
-                    sql,
-                    self.language.dialect,
-                    self.language.empty_string_as_null,
-                )
+                && let Some((norm_sql, norm_binds)) =
+                    crate::session::prepared::try_normalize_literals(
+                        sql,
+                        self.language.dialect,
+                        self.language.empty_string_as_null,
+                    )
             {
                 self.repair_pending_statement()?;
                 let (parsed, norm_text) = if let Some(hit) = self
@@ -731,7 +743,10 @@ impl Session {
                 {
                     hit
                 } else {
-                    let parsed = Arc::new(crate::parser::parse_statement(&norm_sql, self.language.dialect)?);
+                    let parsed = Arc::new(crate::parser::parse_statement(
+                        &norm_sql,
+                        self.language.dialect,
+                    )?);
                     let text = if parsed.account.is_none() {
                         self.text_cache.insert_norm(
                             &norm_sql,
@@ -745,14 +760,13 @@ impl Session {
                 };
                 let nb: Arc<[Value]> = Arc::from(norm_binds.clone());
                 if parsed.account.is_none() {
-                    self.text_cache
-                        .insert_normalized_exact(
-                            sql,
-                            super::prepared::parse_language(&self.language),
-                            Arc::clone(&norm_text),
-                            &parsed,
-                            nb,
-                        );
+                    self.text_cache.insert_normalized_exact(
+                        sql,
+                        super::prepared::parse_language(&self.language),
+                        Arc::clone(&norm_text),
+                        &parsed,
+                        nb,
+                    );
                 }
                 return Ok((norm_text, parsed, Cow::Owned(norm_binds)));
             }
@@ -837,7 +851,15 @@ impl Session {
         // Admission comes first: a refusal precedes the namespace write, any
         // commit, the transaction, sequence values, locks and rowids.
         let permit = self.admit(parsed.effects())?;
-        self.run_admitted(&permit, None, st_entry_start, sql, parsed, binds, precompiled)
+        self.run_admitted(
+            &permit,
+            None,
+            st_entry_start,
+            sql,
+            parsed,
+            binds,
+            precompiled,
+        )
     }
 
     /// The statement driver after admission: transaction control, DDL
@@ -890,7 +912,11 @@ impl Session {
         // the identity rule under the commit's own schema admission).
         if !matches!(
             parsed.statement,
-            Statement::Commit { .. } | Statement::Rollback { savepoint: None, .. }
+            Statement::Commit { .. }
+                | Statement::Rollback {
+                    savepoint: None,
+                    ..
+                }
         ) {
             self.require_live_identity()?;
         }
@@ -1007,61 +1033,67 @@ impl Session {
             && query.locks.is_empty()
         {
             let catalog = &self.engine.inner.catalog;
-            let (snapshot_seq, snapshot, pinned) =
-                self.engine.inner.storage.read_snapshot_with(|| catalog.pin())?;
+            let (snapshot_seq, snapshot, pinned) = self
+                .engine
+                .inner
+                .storage
+                .read_snapshot_with(|| catalog.pin())?;
             let handle_valid_on_cut = precompiled_validity
                 .as_ref()
                 .is_none_or(|validity| self.validity_matches_cut(validity, &pinned));
-            let fast_plan = precompiled_plan.clone().or_else(|| {
-                self.simple_plan_cached(sql, query, &parsed.bind_layout, &pinned)
-            });
+            let fast_plan = precompiled_plan
+                .clone()
+                .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout, &pinned));
             if let Some(plan) = fast_plan
                 && handle_valid_on_cut
                 && plan.catalog_generation == pinned.generation()
             {
-                    if let Some(st_entry_end) = st_clock()
-                        && let Some(start) = st_entry_start
-                    {
-                        st_add(&ST_ENTRY, st_entry_end.duration_since(start).as_nanos() as u64);
-                    }
-                    st_add(&ST_COUNT, 1);
-                    if let Some(fast) = execute_snapshot(
-                        &plan,
-                        &snapshot,
-                        snapshot_seq,
-                        &pinned,
-                        &self.language,
-                        binds,
-                        Some(&self.instrumentation),
-                        &cancel,
-                    )? {
-                        self.instrumentation
-                            .stats
-                            .count(&self.instrumentation.stats.simple_selects, 1);
-                        let st_exec_end = st_clock();
-                        st_add(&ST_EXEC, st_elapsed(st_entry_start));
-                        let out = match fast {
-                            DirectOutput::Rows(schema, rows) => {
-                                StatementOutput::Done(DoneOutput::Rows { schema, rows })
+                if let Some(st_entry_end) = st_clock()
+                    && let Some(start) = st_entry_start
+                {
+                    st_add(
+                        &ST_ENTRY,
+                        st_entry_end.duration_since(start).as_nanos() as u64,
+                    );
+                }
+                st_add(&ST_COUNT, 1);
+                if let Some(fast) = execute_snapshot(
+                    &plan,
+                    &snapshot,
+                    snapshot_seq,
+                    &pinned,
+                    &self.language,
+                    binds,
+                    Some(&self.instrumentation),
+                    &cancel,
+                )? {
+                    self.instrumentation
+                        .stats
+                        .count(&self.instrumentation.stats.simple_selects, 1);
+                    let st_exec_end = st_clock();
+                    st_add(&ST_EXEC, st_elapsed(st_entry_start));
+                    let out = match fast {
+                        DirectOutput::Rows(schema, rows) => {
+                            StatementOutput::Done(DoneOutput::Rows { schema, rows })
+                        }
+                        DirectOutput::Stream(exec, schema) => {
+                            let cancel_guard = cancel.flag_arc().map(|flag| {
+                                slot_guard.disarm();
+                                crate::prepared::CursorCancelGuard::new(
+                                    self.cancel_handle.clone(),
+                                    flag,
+                                )
+                            });
+                            StatementOutput::Stream {
+                                exec,
+                                schema,
+                                cancel: cancel_guard,
                             }
-                            DirectOutput::Stream(exec, schema) => {
-                                let cancel_guard = cancel.flag_arc().map(|flag| {
-                                    slot_guard.disarm();
-                                    crate::prepared::CursorCancelGuard::new(
-                                        self.cancel_handle.clone(),
-                                        flag,
-                                    )
-                                });
-                                StatementOutput::Stream {
-                                    exec,
-                                    schema,
-                                    cancel: cancel_guard,
-                                }
-                            }
-                        };
-                        st_add(&ST_CLOSE, st_elapsed(st_exec_end));
-                        return Ok(out);
-                    }
+                        }
+                    };
+                    st_add(&ST_CLOSE, st_elapsed(st_exec_end));
+                    return Ok(out);
+                }
             }
         }
         self.ensure_txn()?;
@@ -1126,7 +1158,8 @@ impl Session {
                 .or_else(|| self.simple_plan_cached(sql, query, &parsed.bind_layout, &cut_pin)),
             _ => None,
         };
-        let bind_key = crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key();
+        let bind_key =
+            crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key();
         let (query_program, compile_program) = match &parsed.statement {
             Statement::Query(_) => {
                 if is_prepared {
@@ -1496,7 +1529,6 @@ impl Session {
         }
     }
 
-
     /// Give the next statement of a READ COMMITTED transaction a new snapshot
     /// and catalog, keeping its writes and locks.
     fn refresh_read_committed(&mut self) -> Result<(), DbError> {
@@ -1702,8 +1734,7 @@ impl Session {
             precompiled.plan = None;
             precompiled.program = None;
         }
-        let result =
-            self.execute_parsed_core_with(&compiled.sql, parsed, args, precompiled)?;
+        let result = self.execute_parsed_core_with(&compiled.sql, parsed, args, precompiled)?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -1714,13 +1745,15 @@ impl Session {
                 exec,
                 schema,
                 cancel,
-            } => crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::streaming(
-                schema, exec, cancel,
-            )
-            .tracked(&self.cursor_registry)
-                .owned_by(self.engine.clone())),
+            } => crate::prepared::Outcome::Rows(
+                crate::prepared::QueryCursor::streaming(schema, exec, cancel)
+                    .tracked(&self.cursor_registry)
+                    .owned_by(self.engine.clone()),
+            ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
-                crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(schema, rows))
+                crate::prepared::Outcome::Rows(crate::prepared::QueryCursor::from_parts(
+                    schema, rows,
+                ))
             }
             StatementOutput::Done(DoneOutput::Affected(affected)) => match stmt.describe().kind {
                 crate::prepared::StatementKind::Mutation
@@ -1951,7 +1984,8 @@ impl Session {
         if self.txn_scope.is_idle() {
             self.enter_implicit_scope();
         }
-        let suppress_batch_undo = !had_txn && autocommit && !read_committed && self.temp_rows.is_empty();
+        let suppress_batch_undo =
+            !had_txn && autocommit && !read_committed && self.temp_rows.is_empty();
         if suppress_batch_undo {
             self.txn
                 .as_mut()
@@ -2021,11 +2055,7 @@ impl Session {
                 Statement::Insert(insert)
                     if batch_insert_eligible(insert)
                         && insert.returning.is_none()
-                        && !insert_target_triggered(
-                            &pinned,
-                            &self.language,
-                            insert,
-                        ) =>
+                        && !insert_target_triggered(&pinned, &self.language, insert) =>
                 {
                     Some(insert.clone())
                 }
@@ -2105,7 +2135,7 @@ impl Session {
                 if !suppress_batch_undo
                     && let Err(undo_error) = txn.rollback_statement_frame(batch_frame)
                 {
-                        self.poisoned = true;
+                    self.poisoned = true;
                     return Err(crate::prepared::BatchFailure {
                         row: failure.row,
                         error: undo_error,
@@ -2431,7 +2461,8 @@ impl Session {
         let mut binder = crate::expr::Binder::new(args, &self.language, layout);
         binder.allow_sequence_refs = true;
         let empty_scope = trixdb_ir::Scope::default();
-        let mut cells: Vec<Option<trixdb_ir::expr::BoundExpr>> = Vec::with_capacity(ast_row.content.len());
+        let mut cells: Vec<Option<trixdb_ir::expr::BoundExpr>> =
+            Vec::with_capacity(ast_row.content.len());
         for expr in &ast_row.content {
             if let sqlparser::ast::Expr::Identifier(ident) = expr
                 && ident.quote_style.is_none()
@@ -2467,19 +2498,20 @@ impl Session {
                 }
             }
         }
-        let rowid = first_rowid.map(|first| {
-            first
-                .checked_add(i64::try_from(index).expect("batch row index fits i64"))
-                .ok_or_else(|| DbError::Internal("rowid counter overflow".into()))
-        }).transpose()?;
-        let row = program
-            .prepare_row(
-                &self.engine.inner.storage,
-                pinned,
-                &input,
-                rowid,
-                &mut self.sequence_currval,
-            )?;
+        let rowid = first_rowid
+            .map(|first| {
+                first
+                    .checked_add(i64::try_from(index).expect("batch row index fits i64"))
+                    .ok_or_else(|| DbError::Internal("rowid counter overflow".into()))
+            })
+            .transpose()?;
+        let row = program.prepare_row(
+            &self.engine.inner.storage,
+            pinned,
+            &input,
+            rowid,
+            &mut self.sequence_currval,
+        )?;
         let txn = self.txn.as_mut().expect("batch transaction ensured");
         crate::dml::insert_row_effects_parts(
             txn,
@@ -2497,9 +2529,8 @@ impl Session {
         Ok(())
     }
 
-
     #[allow(clippy::too_many_arguments)]
-fn execute_statement(
+    fn execute_statement(
         env: &StatementEnv<'_>,
         authorized: &Authorized<'_>,
         txn: &mut Transaction,
@@ -2603,7 +2634,9 @@ fn execute_statement(
             // MySQL system provider module. Oracle sessions never reach
             // this â€” sqlparser's Oracle dialect does not even produce these
             // statement shapes, and the gate is explicit regardless.
-            Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowCreate { .. }
+            Statement::ShowTables { .. }
+            | Statement::ShowColumns { .. }
+            | Statement::ShowCreate { .. }
                 if config.semantics().session_commands =>
             {
                 let scan_ctx = crate::sysrel::ScanContext {
@@ -2791,18 +2824,30 @@ fn execute_statement(
                 }
                 let format = match format.as_ref() {
                     None => ExplainOutputFormat::Text,
-                    Some(sqlparser::ast::AnalyzeFormatKind::Keyword(sqlparser::ast::AnalyzeFormat::TEXT))
-                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(sqlparser::ast::AnalyzeFormat::TEXT))
-                    | Some(sqlparser::ast::AnalyzeFormatKind::Keyword(sqlparser::ast::AnalyzeFormat::TRADITIONAL))
-                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(sqlparser::ast::AnalyzeFormat::TRADITIONAL))
-                    | Some(sqlparser::ast::AnalyzeFormatKind::Keyword(sqlparser::ast::AnalyzeFormat::TREE))
-                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(sqlparser::ast::AnalyzeFormat::TREE)) => {
-                        ExplainOutputFormat::Text
-                    }
-                    Some(sqlparser::ast::AnalyzeFormatKind::Keyword(sqlparser::ast::AnalyzeFormat::JSON))
-                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(sqlparser::ast::AnalyzeFormat::JSON)) => {
-                        ExplainOutputFormat::Json
-                    }
+                    Some(sqlparser::ast::AnalyzeFormatKind::Keyword(
+                        sqlparser::ast::AnalyzeFormat::TEXT,
+                    ))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(
+                        sqlparser::ast::AnalyzeFormat::TEXT,
+                    ))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Keyword(
+                        sqlparser::ast::AnalyzeFormat::TRADITIONAL,
+                    ))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(
+                        sqlparser::ast::AnalyzeFormat::TRADITIONAL,
+                    ))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Keyword(
+                        sqlparser::ast::AnalyzeFormat::TREE,
+                    ))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(
+                        sqlparser::ast::AnalyzeFormat::TREE,
+                    )) => ExplainOutputFormat::Text,
+                    Some(sqlparser::ast::AnalyzeFormatKind::Keyword(
+                        sqlparser::ast::AnalyzeFormat::JSON,
+                    ))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(
+                        sqlparser::ast::AnalyzeFormat::JSON,
+                    )) => ExplainOutputFormat::Json,
                     Some(other) => {
                         return Err(DbError::Unsupported(format!(
                             "EXPLAIN format {other} is not supported"
@@ -2958,8 +3003,8 @@ fn execute_statement(
             Statement::Insert(statement)
                 if instead_of_targets(catalog_state, config, statement)?.is_some() =>
             {
-                let (view_schema, view_name) = instead_of_targets(catalog_state, config, statement)?
-                    .expect("checked above");
+                let (view_schema, view_name) =
+                    instead_of_targets(catalog_state, config, statement)?.expect("checked above");
                 let affected = instead_of_insert(
                     env,
                     &triggers,
@@ -3221,10 +3266,7 @@ fn execute_statement(
             }
             Statement::RenameTable(renames) => {
                 crate::ddl::rename_tables(txn, catalog_state, config, renames)?;
-                Ok((
-                    StatementOutput::Done(DoneOutput::Affected(0)),
-                    Vec::new(),
-                ))
+                Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::Truncate(truncate) => {
                 if truncate.table_names.len() != 1
@@ -3295,10 +3337,7 @@ fn execute_statement(
                 let gathered =
                     trixdb_executor::statistics::gather(txn, catalog_state, &table, &env.cancel)?;
                 catalog_state.statistics().publish(table.id, gathered);
-                Ok((
-                    StatementOutput::Done(DoneOutput::Affected(0)),
-                    Vec::new(),
-                ))
+                Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             other => Err(DbError::Unsupported(format!(
                 "unsupported SQL statement `{other}`"
@@ -3448,7 +3487,9 @@ fn explain_json(
         verbose,
         json_escape(&statement.to_string()),
         analyze,
-        actual_rows.map(|rows| rows.to_string()).unwrap_or_else(|| "null".to_string()),
+        actual_rows
+            .map(|rows| rows.to_string())
+            .unwrap_or_else(|| "null".to_string()),
         elapsed_us,
         scans.join(","),
         counters
@@ -3693,7 +3734,6 @@ fn give_back(
     }
 }
 
-
 /// Whether the compiled batch driver must step aside because the insert target
 /// has triggers. A target that cannot be resolved also steps aside, so the
 /// ordinary path reports the error.
@@ -3800,14 +3840,12 @@ fn view_rows(
     binds: &[Value],
 ) -> Result<Vec<Vec<Value>>, DbError> {
     let quote = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
-    let sql = format!(
-        "SELECT * FROM {}.{}",
-        quote(schema),
-        quote(name)
-    );
+    let sql = format!("SELECT * FROM {}.{}", quote(schema), quote(name));
     let parsed = crate::parser::parse_statement(&sql, env.config.dialect)?;
     let Statement::Query(query) = &parsed.statement else {
-        return Err(DbError::Internal("view scan did not parse as a query".into()));
+        return Err(DbError::Internal(
+            "view scan did not parse as a query".into(),
+        ));
     };
     let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
     let ctx = ReadContext {
@@ -3872,7 +3910,9 @@ fn instead_of_update(
 ) -> Result<u64, DbError> {
     use crate::trigger::TriggerDriver;
     if update.returning.is_some() {
-        return Err(DbError::Unsupported("RETURNING from an UPDATE of a view".into()));
+        return Err(DbError::Unsupported(
+            "RETURNING from an UPDATE of a view".into(),
+        ));
     }
     let view = env
         .catalog
@@ -3896,7 +3936,9 @@ fn instead_of_update(
     let mut assignments = Vec::with_capacity(update.assignments.len());
     for assignment in &update.assignments {
         let sqlparser::ast::AssignmentTarget::ColumnName(object) = &assignment.target else {
-            return Err(DbError::Unsupported("tuple UPDATE assignments are not supported".into()));
+            return Err(DbError::Unsupported(
+                "tuple UPDATE assignments are not supported".into(),
+            ));
         };
         let parts = crate::dialect::object_name_parts(object, env.config)?;
         let col_name = parts.last().cloned().unwrap_or_default();
@@ -3968,7 +4010,9 @@ fn instead_of_delete(
 ) -> Result<u64, DbError> {
     use crate::trigger::TriggerDriver;
     if delete.returning.is_some() {
-        return Err(DbError::Unsupported("RETURNING from a DELETE of a view".into()));
+        return Err(DbError::Unsupported(
+            "RETURNING from a DELETE of a view".into(),
+        ));
     }
     let view = env
         .catalog
@@ -3979,9 +4023,12 @@ fn instead_of_delete(
         | sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
     };
     let qualifier = match tables.as_slice().first().map(|table| &table.relation) {
-        Some(sqlparser::ast::TableFactor::Table { alias: Some(alias), .. }) => Some(
-            crate::dialect::normalize_ident(&alias.name, env.config.dialect),
-        ),
+        Some(sqlparser::ast::TableFactor::Table {
+            alias: Some(alias), ..
+        }) => Some(crate::dialect::normalize_ident(
+            &alias.name,
+            env.config.dialect,
+        )),
         _ => None,
     };
     let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
@@ -4045,7 +4092,9 @@ fn instead_of_insert(
 ) -> Result<u64, DbError> {
     use crate::trigger::TriggerDriver;
     if insert.returning.is_some() {
-        return Err(DbError::Unsupported("RETURNING from an INSERT into a view".into()));
+        return Err(DbError::Unsupported(
+            "RETURNING from an INSERT into a view".into(),
+        ));
     }
     let view = env
         .catalog
@@ -4068,7 +4117,9 @@ fn instead_of_insert(
             .collect::<Result<_, _>>()?
     };
     let Some(source) = &insert.source else {
-        return Err(DbError::Unsupported("INSERT ... DEFAULT VALUES into a view".into()));
+        return Err(DbError::Unsupported(
+            "INSERT ... DEFAULT VALUES into a view".into(),
+        ));
     };
     let source_rows: Vec<Vec<Value>> = match source.body.as_ref() {
         sqlparser::ast::SetExpr::Values(values) => {
@@ -4142,8 +4193,7 @@ fn instead_of_insert(
             .map(|column| (column.name.to_uppercase(), Value::Null))
             .collect();
         for (index, value) in targets.iter().zip(values) {
-            image[*index].1 =
-                trixdb_rowstore::values::coerce_column(value, &view.columns[*index])?;
+            image[*index].1 = trixdb_rowstore::values::coerce_column(value, &view.columns[*index])?;
         }
         for (header, unit) in &headers {
             triggers.run(

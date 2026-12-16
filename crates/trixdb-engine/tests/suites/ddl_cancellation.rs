@@ -9,7 +9,7 @@
 #![cfg(feature = "test-support")]
 
 use trixdb_core::{DbError, Value};
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -73,10 +73,21 @@ fn cancelled_index_build_is_all_or_nothing() {
         session
             .execute("CREATE TABLE after_cancel (id INTEGER PRIMARY KEY)", &[])
             .unwrap();
-        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM cx"), Some(1000), "polls {polls}");
-        assert_eq!(count(&mut session, "SELECT COUNT(*) FROM cx WHERE k = 6993"), Some(1), "polls {polls}");
+        assert_eq!(
+            count(&mut session, "SELECT COUNT(*) FROM cx"),
+            Some(1000),
+            "polls {polls}"
+        );
+        assert_eq!(
+            count(&mut session, "SELECT COUNT(*) FROM cx WHERE k = 6993"),
+            Some(1),
+            "polls {polls}"
+        );
     }
-    assert!(cancelled > 0, "the index build never reached a cancellation poll");
+    assert!(
+        cancelled > 0,
+        "the index build never reached a cancellation poll"
+    );
 }
 
 /// Cancelling a commit must never leave a half-published transaction: either
@@ -93,7 +104,10 @@ fn cancelled_commit_is_all_or_nothing() {
         session.commit().unwrap();
         for i in 0..20 {
             session
-                .execute("INSERT INTO cc VALUES (:1, :2)", &[Value::Int64(i), Value::Int64(i)])
+                .execute(
+                    "INSERT INTO cc VALUES (:1, :2)",
+                    &[Value::Int64(i), Value::Int64(i)],
+                )
                 .unwrap();
         }
         session.cancellation().cancel_after_polls(polls);
@@ -108,7 +122,9 @@ fn cancelled_commit_is_all_or_nothing() {
             visible == Some(0) || visible == Some(20),
             "polls {polls}: commit must be all-or-nothing, got {visible:?}"
         );
-        check.execute("INSERT INTO cc VALUES (100, 100)", &[]).unwrap();
+        check
+            .execute("INSERT INTO cc VALUES (100, 100)", &[])
+            .unwrap();
     }
     let _ = cancelled; // a commit may not poll at all; both outcomes are checked above
 }
@@ -123,7 +139,9 @@ fn cancelled_drop_table_is_all_or_nothing() {
         session
             .execute("CREATE TABLE cd (id INTEGER PRIMARY KEY, v INTEGER)", &[])
             .unwrap();
-        session.execute("INSERT INTO cd VALUES (1, 1)", &[]).unwrap();
+        session
+            .execute("INSERT INTO cd VALUES (1, 1)", &[])
+            .unwrap();
         session.commit().unwrap();
 
         session.cancellation().cancel_after_polls(polls);
@@ -136,9 +154,16 @@ fn cancelled_drop_table_is_all_or_nothing() {
         let mut check = engine.session(oracle());
         let visible = count(&mut check, "SELECT COUNT(*) FROM cd");
         if dropped {
-            assert!(visible.is_none(), "polls {polls}: a completed drop must remove the table");
+            assert!(
+                visible.is_none(),
+                "polls {polls}: a completed drop must remove the table"
+            );
         } else {
-            assert_eq!(visible, Some(1), "polls {polls}: a cancelled drop must leave the table whole");
+            assert_eq!(
+                visible,
+                Some(1),
+                "polls {polls}: a cancelled drop must leave the table whole"
+            );
         }
         check
             .execute("CREATE TABLE after_drop (id INTEGER PRIMARY KEY)", &[])

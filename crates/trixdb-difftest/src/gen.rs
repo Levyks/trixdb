@@ -52,7 +52,11 @@ impl Dia {
         if self.mysql { "INT" } else { "NUMBER" }
     }
     fn varchar(&self) -> &'static str {
-        if self.mysql { "VARCHAR(20)" } else { "VARCHAR2(20)" }
+        if self.mysql {
+            "VARCHAR(20)"
+        } else {
+            "VARCHAR2(20)"
+        }
     }
     fn nvl(&self) -> &'static str {
         if self.mysql { "IFNULL" } else { "NVL" }
@@ -73,7 +77,11 @@ impl Dia {
         }
     }
     fn quote(&self, name: &str) -> String {
-        if self.mysql { format!("`{name}`") } else { format!("\"{name}\"") }
+        if self.mysql {
+            format!("`{name}`")
+        } else {
+            format!("\"{name}\"")
+        }
     }
     fn first_rows(&self, inner: &str, n: u64) -> String {
         if self.mysql {
@@ -99,7 +107,13 @@ struct Names {
 }
 
 fn names(d: &Dia, holdout: bool) -> Names {
-    let n = |plain: &str, quoted: &str| if holdout { d.quote(quoted) } else { plain.to_string() };
+    let n = |plain: &str, quoted: &str| {
+        if holdout {
+            d.quote(quoted)
+        } else {
+            plain.to_string()
+        }
+    };
     Names {
         fact: n("gen_fact", "Order Lines"),
         dim: n("gen_dim", "Ware House"),
@@ -114,18 +128,41 @@ fn names(d: &Dia, holdout: bool) -> Names {
 }
 
 fn nullable(rng: &mut Rng, value: String) -> String {
-    if rng.below(5) == 0 { "NULL".into() } else { value }
+    if rng.below(5) == 0 {
+        "NULL".into()
+    } else {
+        value
+    }
 }
 
 /// Shape tags, one per statement template, per space. The two lists are
 /// disjoint by construction (see the tests).
 pub const DEV_SHAPES: [&str; 12] = [
-    "dev:order-by", "dev:group-agg", "dev:outer-join-old", "dev:left-join", "dev:set-op", "dev:in-subquery", "dev:window",
-    "dev:distinct", "dev:cte", "dev:first-rows", "dev:binds", "dev:update-delete",
+    "dev:order-by",
+    "dev:group-agg",
+    "dev:outer-join-old",
+    "dev:left-join",
+    "dev:set-op",
+    "dev:in-subquery",
+    "dev:window",
+    "dev:distinct",
+    "dev:cte",
+    "dev:first-rows",
+    "dev:binds",
+    "dev:update-delete",
 ];
 pub const HOLDOUT_SHAPES: [&str; 12] = [
-    "holdout:having", "holdout:exists", "holdout:case", "holdout:self-join", "holdout:coalesce", "holdout:scalar-subquery",
-    "holdout:derived-agg", "holdout:update-in", "holdout:insert-select", "holdout:delete-not-exists", "holdout:two-key-group",
+    "holdout:having",
+    "holdout:exists",
+    "holdout:case",
+    "holdout:self-join",
+    "holdout:coalesce",
+    "holdout:scalar-subquery",
+    "holdout:derived-agg",
+    "holdout:update-in",
+    "holdout:insert-select",
+    "holdout:delete-not-exists",
+    "holdout:two-key-group",
     "holdout:like-in-list",
 ];
 
@@ -153,7 +190,11 @@ fn case(name: String, sql: String) -> Case {
 fn dev(d: &Dia, rng: &mut Rng, n: &Names, seed: u64, count: usize) -> (Vec<String>, Vec<Built>) {
     let (f, dm, id, k, v, s, w) = (&n.fact, &n.dim, &n.id, &n.key, &n.value, &n.text, &n.weight);
     let mut fixtures = vec![
-        format!("CREATE TABLE {f} ({id} {i} PRIMARY KEY, {k} {i}, {v} {i}, {s} {t})", i = d.int(), t = d.varchar()),
+        format!(
+            "CREATE TABLE {f} ({id} {i} PRIMARY KEY, {k} {i}, {v} {i}, {s} {t})",
+            i = d.int(),
+            t = d.varchar()
+        ),
         format!("CREATE TABLE {dm} ({k} {i}, {w} {i})", i = d.int()),
     ];
     let words = ["'a'", "'b'", "'B'", "'aa'", "''", "' a'"];
@@ -165,7 +206,9 @@ fn dev(d: &Dia, rng: &mut Rng, n: &Names, seed: u64, count: usize) -> (Vec<Strin
         let value = nullable(rng, value.to_string());
         let word = rng.pick(&words).to_string();
         let word = nullable(rng, word);
-        fixtures.push(format!("INSERT INTO {f} VALUES ({row}, {key}, {value}, {word})"));
+        fixtures.push(format!(
+            "INSERT INTO {f} VALUES ({row}, {key}, {value}, {word})"
+        ));
     }
     for _ in 0..10 {
         let key = rng.below(8).to_string();
@@ -234,8 +277,16 @@ fn dev(d: &Dia, rng: &mut Rng, n: &Names, seed: u64, count: usize) -> (Vec<Strin
     (fixtures, cases)
 }
 
-fn holdout(d: &Dia, rng: &mut Rng, n: &Names, seed: u64, count: usize) -> (Vec<String>, Vec<Built>) {
-    let (f, dm, tg, id, k, v, s, w, t) = (&n.fact, &n.dim, &n.tag, &n.id, &n.key, &n.value, &n.text, &n.weight, &n.label);
+fn holdout(
+    d: &Dia,
+    rng: &mut Rng,
+    n: &Names,
+    seed: u64,
+    count: usize,
+) -> (Vec<String>, Vec<Built>) {
+    let (f, dm, tg, id, k, v, s, w, t) = (
+        &n.fact, &n.dim, &n.tag, &n.id, &n.key, &n.value, &n.text, &n.weight, &n.label,
+    );
     let (i, vc) = (d.int(), d.varchar());
     let mut fixtures = vec![
         format!("CREATE TABLE {f} ({id} {i} PRIMARY KEY, {k} {i}, {v} {i}, {s} {vc})"),
@@ -251,7 +302,9 @@ fn holdout(d: &Dia, rng: &mut Rng, n: &Names, seed: u64, count: usize) -> (Vec<S
         let value = nullable(rng, value.to_string());
         let word = rng.pick(&words).to_string();
         let word = nullable(rng, word);
-        fixtures.push(format!("INSERT INTO {f} VALUES ({row}, {key}, {value}, {word})"));
+        fixtures.push(format!(
+            "INSERT INTO {f} VALUES ({row}, {key}, {value}, {word})"
+        ));
     }
     for _ in 0..8 {
         let key = (20 + rng.below(6)).to_string();
@@ -261,7 +314,10 @@ fn holdout(d: &Dia, rng: &mut Rng, n: &Names, seed: u64, count: usize) -> (Vec<S
         fixtures.push(format!("INSERT INTO {dm} VALUES ({key}, {weight})"));
     }
     for row in (1..=36).step_by(3) {
-        fixtures.push(format!("INSERT INTO {tg} VALUES ({row}, {})", rng.pick(&["'red'", "'green'", "'Blue'"])));
+        fixtures.push(format!(
+            "INSERT INTO {tg} VALUES ({row}, {})",
+            rng.pick(&["'red'", "'green'", "'Blue'"])
+        ));
     }
     let cases = (0..count)
         .map(|n_case| {
@@ -299,10 +355,16 @@ fn holdout(d: &Dia, rng: &mut Rng, n: &Names, seed: u64, count: usize) -> (Vec<S
 /// The tagged cases of a seed (tags name the statement shape, for the tests
 /// and the report).
 fn build(dialect: Dialect, seed: u64, count: usize, is_holdout: bool) -> (Vec<String>, Vec<Built>) {
-    let d = Dia { mysql: dialect.is_mysql() };
+    let d = Dia {
+        mysql: dialect.is_mysql(),
+    };
     let nm = names(&d, is_holdout);
     let mut rng = Rng::new(seed, is_holdout);
-    if is_holdout { holdout(&d, &mut rng, &nm, seed, count) } else { dev(&d, &mut rng, &nm, seed, count) }
+    if is_holdout {
+        holdout(&d, &mut rng, &nm, seed, count)
+    } else {
+        dev(&d, &mut rng, &nm, seed, count)
+    }
 }
 
 /// A generated workload for `dialect`. The group name carries the space and
@@ -310,7 +372,10 @@ fn build(dialect: Dialect, seed: u64, count: usize, is_holdout: bool) -> (Vec<St
 pub fn generate(dialect: Dialect, seed: u64, count: usize, is_holdout: bool) -> Group {
     let (fixtures, cases) = build(dialect, seed, count, is_holdout);
     Group {
-        name: format!("{}_{seed}", if is_holdout { "holdout" } else { "generated" }),
+        name: format!(
+            "{}_{seed}",
+            if is_holdout { "holdout" } else { "generated" }
+        ),
         fixtures,
         cases: cases.into_iter().map(|b| b.case).collect(),
     }
@@ -333,7 +398,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn tags(dialect: Dialect, seed: u64, holdout: bool) -> BTreeSet<&'static str> {
-        build(dialect, seed, 120, holdout).1.iter().map(|b| b.tag).collect()
+        build(dialect, seed, 120, holdout)
+            .1
+            .iter()
+            .map(|b| b.tag)
+            .collect()
     }
 
     #[test]
@@ -343,7 +412,13 @@ mod tests {
                 let a = generate(dialect, 7, 30, holdout);
                 let b = generate(dialect, 7, 30, holdout);
                 let c = generate(dialect, 8, 30, holdout);
-                let text = |g: &Group| format!("{:?}|{:?}", g.fixtures, g.cases.iter().map(|c| &c.sql).collect::<Vec<_>>());
+                let text = |g: &Group| {
+                    format!(
+                        "{:?}|{:?}",
+                        g.fixtures,
+                        g.cases.iter().map(|c| &c.sql).collect::<Vec<_>>()
+                    )
+                };
                 assert_eq!(text(&a), text(&b));
                 assert_ne!(text(&a), text(&c));
             }
@@ -357,20 +432,42 @@ mod tests {
             for seed in 0..40 {
                 let (dev_tags, hold_tags) = (tags(dialect, seed, false), tags(dialect, seed, true));
                 assert!(dev_tags.is_disjoint(&hold_tags), "seed {seed}");
-                assert!(dev_tags.iter().all(|t| t.starts_with("dev:")) && hold_tags.iter().all(|t| t.starts_with("holdout:")));
+                assert!(
+                    dev_tags.iter().all(|t| t.starts_with("dev:"))
+                        && hold_tags.iter().all(|t| t.starts_with("holdout:"))
+                );
                 // The same number gives unrelated workloads.
-                let (d, h) = (generate(dialect, seed, 10, false), generate(dialect, seed, 10, true));
-                assert!(d.cases.iter().all(|a| h.cases.iter().all(|b| a.sql != b.sql)), "seed {seed}");
+                let (d, h) = (
+                    generate(dialect, seed, 10, false),
+                    generate(dialect, seed, 10, true),
+                );
+                assert!(
+                    d.cases
+                        .iter()
+                        .all(|a| h.cases.iter().all(|b| a.sql != b.sql)),
+                    "seed {seed}"
+                );
                 assert!(d.fixtures.iter().all(|a| !h.fixtures.contains(a)));
             }
         }
         // Different value domains: held-out data never uses a development literal.
-        let (d, h) = (generate(Dialect::Oracle, 3, 1, false), generate(Dialect::Oracle, 3, 1, true));
+        let (d, h) = (
+            generate(Dialect::Oracle, 3, 1, false),
+            generate(Dialect::Oracle, 3, 1, true),
+        );
         let in_range = |g: &Group, lo: i64, hi: i64| {
-            g.fixtures.iter().filter(|f| f.starts_with("INSERT INTO gen_fact") || f.contains("Order Lines")).all(|f| {
-                let body = f.split_once("VALUES (").map_or("", |x| x.1);
-                body.split(',').skip(2).take(1).all(|v| v.trim() == "NULL" || v.trim().parse::<i64>().is_ok_and(|n| (lo..=hi).contains(&n)))
-            })
+            g.fixtures
+                .iter()
+                .filter(|f| f.starts_with("INSERT INTO gen_fact") || f.contains("Order Lines"))
+                .all(|f| {
+                    let body = f.split_once("VALUES (").map_or("", |x| x.1);
+                    body.split(',').skip(2).take(1).all(|v| {
+                        v.trim() == "NULL"
+                            || v.trim()
+                                .parse::<i64>()
+                                .is_ok_and(|n| (lo..=hi).contains(&n))
+                    })
+                })
         };
         assert!(in_range(&d, -10, 10) && in_range(&h, 100, 140));
     }
@@ -393,12 +490,26 @@ mod tests {
                 let g = generate(Dialect::Mysql, seed, 60, holdout);
                 let mut all: Vec<&str> = g.fixtures.iter().map(String::as_str).collect();
                 all.extend(g.cases.iter().map(|c| c.sql.as_str()));
-                all.extend(g.cases.iter().flat_map(|c| c.setup.iter().map(|s| match s {
-                    Step::Run(s) | Step::Tolerated(s) | Step::Concurrent(s) | Step::Hold(s) => s.as_str(),
-                })));
+                all.extend(g.cases.iter().flat_map(|c| {
+                    c.setup.iter().map(|s| match s {
+                        Step::Run(s) | Step::Tolerated(s) | Step::Concurrent(s) | Step::Hold(s) => {
+                            s.as_str()
+                        }
+                    })
+                }));
                 for sql in all {
                     assert!(!number.is_match(sql), "NUMBER in {sql}");
-                    for banned in ["VARCHAR2", "NVL(", "ROWNUM", "MINUS", "NULLS FIRST", "NULLS LAST", "(+)", ":1", "\""] {
+                    for banned in [
+                        "VARCHAR2",
+                        "NVL(",
+                        "ROWNUM",
+                        "MINUS",
+                        "NULLS FIRST",
+                        "NULLS LAST",
+                        "(+)",
+                        ":1",
+                        "\"",
+                    ] {
                         assert!(!sql.contains(banned), "{banned} in {sql}");
                     }
                 }
@@ -408,8 +519,14 @@ mod tests {
 
     #[test]
     fn groups_name_what_reproduces_them() {
-        assert_eq!(reproduce(&generate(Dialect::Oracle, 41, 1, false).name).unwrap(), "--generate 41");
-        assert_eq!(reproduce(&generate(Dialect::Mysql, 9, 1, true).name).unwrap(), "--holdout 9");
+        assert_eq!(
+            reproduce(&generate(Dialect::Oracle, 41, 1, false).name).unwrap(),
+            "--generate 41"
+        );
+        assert_eq!(
+            reproduce(&generate(Dialect::Mysql, 9, 1, true).name).unwrap(),
+            "--holdout 9"
+        );
         assert!(reproduce("hr_schema").is_none());
     }
 }

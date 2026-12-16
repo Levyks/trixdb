@@ -1,5 +1,5 @@
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn row_values(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = result.outcome else {
@@ -38,11 +38,7 @@ fn create_insert_select() {
         .execute("INSERT INTO users (id, name) VALUES (1, 'alice')", &[])
         .unwrap();
     assert!(matches!(r.outcome, Outcome::Mutation(m) if m.affected == 1_u64));
-    let rows = row_values(
-        session
-            .execute("SELECT id, name FROM users", &[])
-            .unwrap(),
-    );
+    let rows = row_values(session.execute("SELECT id, name FROM users", &[]).unwrap());
     assert_eq!(
         rows,
         vec![vec![Value::Int64(1), Value::Varchar("alice".into())]]
@@ -130,17 +126,10 @@ fn update_delete_constraints_defaults() {
         vec![vec![Value::Varchar("y".into()), Value::Int64(8)]]
     );
     assert_eq!(
-        affected(
-            session
-                .execute("DELETE FROM d WHERE id=1", &[])
-                .unwrap()
-        ),
+        affected(session.execute("DELETE FROM d WHERE id=1", &[]).unwrap()),
         1
     );
-    assert!(
-        row_values(session.execute("SELECT * FROM d", &[]).unwrap())
-            .is_empty()
-    );
+    assert!(row_values(session.execute("SELECT * FROM d", &[]).unwrap()).is_empty());
 }
 
 #[test]
@@ -156,11 +145,7 @@ fn unique_index_and_hidden_rowid() {
         .execute("INSERT INTO u VALUES ('x',2)", &[])
         .unwrap_err();
     println!("unique err {err}");
-    let rows = row_values(
-        session
-            .execute("SELECT _rowid, a FROM u", &[])
-            .unwrap(),
-    );
+    let rows = row_values(session.execute("SELECT _rowid, a FROM u", &[]).unwrap());
     assert_eq!(rows[0][1], Value::Varchar("x".into()));
 }
 
@@ -333,17 +318,10 @@ fn sequences_binds_transactions() {
             vec![Value::Int64(15), Value::Varchar("b".into())]
         ]
     );
-    let rows = row_values(
-        session
-            .execute("SELECT s.CURRVAL FROM DUAL", &[])
-            .unwrap(),
-    );
+    let rows = row_values(session.execute("SELECT s.CURRVAL FROM DUAL", &[]).unwrap());
     assert_eq!(rows, vec![vec![Value::Int64(15)]]);
     session.rollback().unwrap();
-    assert!(
-        row_values(session.execute("SELECT * FROM q", &[]).unwrap())
-            .is_empty()
-    );
+    assert!(row_values(session.execute("SELECT * FROM q", &[]).unwrap()).is_empty());
 }
 
 #[test]
@@ -463,11 +441,7 @@ fn expressions_distinct_outer_join_insert_select() {
         2
     );
     assert_eq!(
-        row_values(
-            session
-                .execute("SELECT COUNT(*) FROM copy", &[])
-                .unwrap()
-        )[0][0],
+        row_values(session.execute("SELECT COUNT(*) FROM copy", &[]).unwrap())[0][0],
         Value::Int64(2)
     );
 
@@ -506,11 +480,7 @@ fn ddl_if_not_exists_drop_quoted_and_types() {
             &[],
         )
         .unwrap();
-    let rows = row_values(
-        session
-            .execute("SELECT * FROM \"Mixed\"", &[])
-            .unwrap(),
-    );
+    let rows = row_values(session.execute("SELECT * FROM \"Mixed\"", &[]).unwrap());
     println!("typed rows {rows:?}");
     assert_eq!(rows.len(), 1);
     assert!(session.execute("SELECT * FROM mixed", &[]).is_err());
@@ -526,11 +496,7 @@ fn mysql_mode_limit_and_empty_string() {
     session
         .execute("INSERT INTO m VALUES (1, ''),(2,'x')", &[])
         .unwrap();
-    let rows = row_values(
-        session
-            .execute("SELECT s FROM m WHERE id=1", &[])
-            .unwrap(),
-    );
+    let rows = row_values(session.execute("SELECT s FROM m WHERE id=1", &[]).unwrap());
     assert_eq!(rows[0][0], Value::Varchar(String::new()));
     let rows = row_values(
         session
@@ -549,9 +515,7 @@ fn composite_pk_and_secondary_index_paths() {
             &[],
         )
         .unwrap();
-    session
-        .execute("CREATE INDEX ck_c ON ck(c)", &[])
-        .unwrap();
+    session.execute("CREATE INDEX ck_c ON ck(c)", &[]).unwrap();
     session
         .execute(
             "INSERT INTO ck VALUES (1,'x',10),(1,'y',20),(2,'x',30)",
@@ -596,28 +560,16 @@ fn transaction_rollback_commit_and_autocommit() {
     session
         .execute("CREATE TABLE tx (id INTEGER PRIMARY KEY, v INTEGER)", &[])
         .unwrap();
-    session
-        .execute("INSERT INTO tx VALUES (1,1)", &[])
-        .unwrap();
+    session.execute("INSERT INTO tx VALUES (1,1)", &[]).unwrap();
     session.rollback().unwrap();
     assert_eq!(
-        row_values(
-            session
-                .execute("SELECT COUNT(*) FROM tx", &[])
-                .unwrap()
-        )[0][0],
+        row_values(session.execute("SELECT COUNT(*) FROM tx", &[]).unwrap())[0][0],
         Value::Int64(0)
     );
-    session
-        .execute("INSERT INTO tx VALUES (1,1)", &[])
-        .unwrap();
+    session.execute("INSERT INTO tx VALUES (1,1)", &[]).unwrap();
     session.commit().unwrap();
     assert_eq!(
-        row_values(
-            session
-                .execute("SELECT COUNT(*) FROM tx", &[])
-                .unwrap()
-        )[0][0],
+        row_values(session.execute("SELECT COUNT(*) FROM tx", &[]).unwrap())[0][0],
         Value::Int64(1)
     );
 
@@ -626,9 +578,7 @@ fn transaction_rollback_commit_and_autocommit() {
     mysql
         .execute("CREATE TABLE am (id INT PRIMARY KEY)", &[])
         .unwrap();
-    mysql
-        .execute("INSERT INTO am VALUES (1)", &[])
-        .unwrap();
+    mysql.execute("INSERT INTO am VALUES (1)", &[]).unwrap();
     mysql.rollback().unwrap();
     assert_eq!(
         row_values(mysql.execute("SELECT COUNT(*) FROM am", &[]).unwrap())[0][0],
@@ -662,24 +612,12 @@ fn sequence_bounds_cycle_and_drop() {
         )
         .unwrap();
     assert_eq!(
-        row_values(
-            session
-                .execute("SELECT nc.NEXTVAL FROM DUAL", &[])
-                .unwrap()
-        )[0][0],
+        row_values(session.execute("SELECT nc.NEXTVAL FROM DUAL", &[]).unwrap())[0][0],
         Value::Int64(3)
     );
-    assert!(
-        session
-            .execute("SELECT nc.NEXTVAL FROM DUAL", &[])
-            .is_err()
-    );
+    assert!(session.execute("SELECT nc.NEXTVAL FROM DUAL", &[]).is_err());
     session.execute("DROP SEQUENCE nc", &[]).unwrap();
-    assert!(
-        session
-            .execute("SELECT nc.NEXTVAL FROM DUAL", &[])
-            .is_err()
-    );
+    assert!(session.execute("SELECT nc.NEXTVAL FROM DUAL", &[]).is_err());
 }
 
 #[test]
@@ -790,8 +728,7 @@ fn nested_views_cycles_conflicts_and_dml_errors() {
     );
 
     assert!(matches!(
-        session
-            .execute("CREATE OR REPLACE VIEW va AS SELECT id, v FROM vb", &[]),
+        session.execute("CREATE OR REPLACE VIEW va AS SELECT id, v FROM vb", &[]),
         Err(trixdb_core::DbError::InvalidObject(_))
     ));
     // Failed replacement is statement-atomic: the original view still works.
@@ -805,8 +742,7 @@ fn nested_views_cycles_conflicts_and_dml_errors() {
     );
 
     assert!(matches!(
-        session
-            .execute("CREATE TABLE va (id NUMBER PRIMARY KEY)", &[]),
+        session.execute("CREATE TABLE va (id NUMBER PRIMARY KEY)", &[]),
         Err(trixdb_core::DbError::TableAlreadyExists(_))
     ));
     assert!(matches!(
@@ -888,19 +824,17 @@ fn duplicate_view_columns_and_column_count_are_rejected() {
         .execute("CREATE TABLE shape_base (a NUMBER, b NUMBER)", &[])
         .unwrap();
     assert!(matches!(
-        session
-            .execute(
-                "CREATE VIEW bad_shape AS SELECT a AS x, b AS x FROM shape_base",
-                &[]
-            ),
+        session.execute(
+            "CREATE VIEW bad_shape AS SELECT a AS x, b AS x FROM shape_base",
+            &[]
+        ),
         Err(trixdb_core::DbError::ColumnAlreadyExists(_))
     ));
     assert!(matches!(
-        session
-            .execute(
-                "CREATE VIEW bad_shape (only_one) AS SELECT a, b FROM shape_base",
-                &[]
-            ),
+        session.execute(
+            "CREATE VIEW bad_shape (only_one) AS SELECT a, b FROM shape_base",
+            &[]
+        ),
         Err(trixdb_core::DbError::TypeMismatch(_))
     ));
 }

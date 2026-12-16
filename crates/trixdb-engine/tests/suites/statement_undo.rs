@@ -47,9 +47,7 @@ fn failing_duplicate_inserts_leave_no_residue() {
     }
 
     // No failed statement inserted anything: exactly the one pre-savepoint row.
-    let result = session
-        .execute("SELECT COUNT(*) FROM dupe", &[])
-        .unwrap();
+    let result = session.execute("SELECT COUNT(*) FROM dupe", &[]).unwrap();
     let got = rows(result);
     assert_eq!(got[0][0], Value::Int64(1));
 
@@ -60,9 +58,7 @@ fn failing_duplicate_inserts_leave_no_residue() {
 
     // ROLLBACK TO the mimicry user savepoint removes the successful insert
     // exactly once and keeps the pre-savepoint row.
-    session
-        .rollback_to_savepoint("__trixdb_stmt_1")
-        .unwrap();
+    session.rollback_to_savepoint("__trixdb_stmt_1").unwrap();
     let result = session
         .execute("SELECT id FROM dupe ORDER BY id", &[])
         .unwrap();
@@ -81,13 +77,9 @@ fn successful_insert_then_user_rollback_disappears() {
         .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])
         .unwrap();
     session.savepoint("sp").unwrap();
-    session
-        .execute("INSERT INTO t VALUES (1)", &[])
-        .unwrap();
+    session.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
     session.rollback_to_savepoint("sp").unwrap();
-    let result = session
-        .execute("SELECT COUNT(*) FROM t", &[])
-        .unwrap();
+    let result = session.execute("SELECT COUNT(*) FROM t", &[]).unwrap();
     let got = rows(result);
     assert_eq!(got[0][0], Value::Int64(0));
 }
@@ -100,16 +92,11 @@ fn failure_on_final_tuple_undoes_entire_statement() {
     session
         .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])
         .unwrap();
-    session
-        .execute("INSERT INTO t VALUES (3)", &[])
-        .unwrap();
+    session.execute("INSERT INTO t VALUES (3)", &[]).unwrap();
     session.commit().unwrap();
-    let result = session
-        .execute("INSERT INTO t VALUES (1), (2), (3)", &[]);
+    let result = session.execute("INSERT INTO t VALUES (1), (2), (3)", &[]);
     assert!(result.is_err(), "duplicate final tuple must fail");
-    let result = session
-        .execute("SELECT COUNT(*) FROM t", &[])
-        .unwrap();
+    let result = session.execute("SELECT COUNT(*) FROM t", &[]).unwrap();
     let got = rows(result);
     assert_eq!(
         got[0][0],
@@ -146,12 +133,21 @@ fn cancelled_statement_is_repaired_at_next_entry() {
         let count = row_count(&engine, "SELECT * FROM t");
         if cancelled {
             cancelled_runs += 1;
-            assert_eq!(count, 0, "polls {polls}: cancelled statement left {count} rows");
+            assert_eq!(
+                count, 0,
+                "polls {polls}: cancelled statement left {count} rows"
+            );
         } else {
-            assert_eq!(count, 500, "polls {polls}: completed statement must insert all rows");
+            assert_eq!(
+                count, 500,
+                "polls {polls}: completed statement must insert all rows"
+            );
         }
     }
-    assert!(cancelled_runs > 0, "the multi-row insert never reached a cancellation poll");
+    assert!(
+        cancelled_runs > 0,
+        "the multi-row insert never reached a cancellation poll"
+    );
 }
 
 /// Autocommit mode: failing statements must not poison the session and each
@@ -165,22 +161,12 @@ fn autocommit_failures_leave_no_residue() {
     session
         .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])
         .unwrap();
-    session
-        .execute("INSERT INTO t VALUES (1)", &[])
-        .unwrap();
+    session.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
     for _ in 0..100 {
-        assert!(
-            session
-                .execute("INSERT INTO t VALUES (1)", &[])
-                .is_err()
-        );
+        assert!(session.execute("INSERT INTO t VALUES (1)", &[]).is_err());
     }
-    session
-        .execute("INSERT INTO t VALUES (2)", &[])
-        .unwrap();
-    let result = session
-        .execute("SELECT COUNT(*) FROM t", &[])
-        .unwrap();
+    session.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    let result = session.execute("SELECT COUNT(*) FROM t", &[]).unwrap();
     let got = rows(result);
     assert_eq!(got[0][0], Value::Int64(2));
 }

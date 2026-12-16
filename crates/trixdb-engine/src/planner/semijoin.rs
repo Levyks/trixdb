@@ -1,14 +1,12 @@
 //! Decorrelation of `EXISTS` / `IN` predicates into hash semi-joins.
 
-use trixdb_frontend_support::CatalogScope;
-use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, Query, SelectItem, SetExpr, TableFactor,
-};
+use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, Query, SelectItem, SetExpr, TableFactor};
 use trixdb_core::{DataType, Domain};
+use trixdb_frontend_support::CatalogScope;
 
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::Scope;
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 
 use super::access_path::lookup_types_exactly_compatible;
 use super::bind::collect_ast_conjuncts;
@@ -72,11 +70,9 @@ pub(super) fn decorrelate(
         }
         _ => return None,
     };
-    capture
-        .compiled
-        .semi_join(ctx.catalog.generation(), || {
-            derive(capture, needle, negated, ctx)
-        })
+    capture.compiled.semi_join(ctx.catalog.generation(), || {
+        derive(capture, needle, negated, ctx)
+    })
 }
 
 fn derive(
@@ -135,7 +131,9 @@ fn derive(
             .bind(expr, scope)
             .ok()?;
         match bound.node() {
-            ExprKind::Column { index, data_type, .. } => Some((*index, data_type.clone())),
+            ExprKind::Column {
+                index, data_type, ..
+            } => Some((*index, data_type.clone())),
             _ => None,
         }
     };
@@ -192,7 +190,11 @@ fn derive(
         }
         first_correlated.get_or_insert(inner_index);
         columns.push(SelectItem::UnnamedExpr((**inner_expr).clone()));
-        probes.push(BoundExpr::column(outer_index, outer_type, capture.outer_scope.columns[outer_index].declared.clone()));
+        probes.push(BoundExpr::column(
+            outer_index,
+            outer_type,
+            capture.outer_scope.columns[outer_index].declared.clone(),
+        ));
         let domain = table.columns.get(inner_index)?.domain.clone();
         types.push((inner_type, domain));
     }
@@ -234,9 +236,12 @@ fn derive(
     }
     let indexed = first_correlated.is_some_and(|column| {
         table.primary_key.first() == Some(&column)
-            || table
-                .physical_indexes()
-                .any(|index| index.columns.first().is_some_and(|c| c.column_idx == column))
+            || table.physical_indexes().any(|index| {
+                index
+                    .columns
+                    .first()
+                    .is_some_and(|c| c.column_idx == column)
+            })
     });
     select.projection = columns;
     select.selection = local;

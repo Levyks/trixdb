@@ -85,8 +85,7 @@ fn seed(session: &mut Session, key_type: &str, key: impl Fn(i64) -> Value, desc:
     exec(session, "COMMIT");
 }
 
-const BY_BRANCH: &str =
-    "SELECT COUNT(*) FROM a JOIN t ON t.account_id = a.id WHERE a.branch = ?";
+const BY_BRANCH: &str = "SELECT COUNT(*) FROM a JOIN t ON t.account_id = a.id WHERE a.branch = ?";
 const ALL: &str = "SELECT COUNT(*) FROM a JOIN t ON t.account_id = a.id";
 
 fn matrix(session: &mut Session) {
@@ -128,7 +127,10 @@ fn counts_see_uncommitted_writes_and_rollback_on_both_backends() {
         exec(&mut session, "INSERT INTO t VALUES(10002, 901)");
         exec(&mut session, "DELETE FROM t WHERE id <= 5");
         exec(&mut session, "SAVEPOINT s");
-        exec(&mut session, "UPDATE t SET account_id = 2 WHERE account_id = 1");
+        exec(
+            &mut session,
+            "UPDATE t SET account_id = 2 WHERE account_id = 1",
+        );
         assert_eq!(checked(&mut session, ALL, &[]), before - 4);
         matrix(&mut session);
         exec(&mut session, "ROLLBACK TO SAVEPOINT s");
@@ -206,7 +208,11 @@ fn statistics_choose_the_join_and_never_change_results() {
     let (chosen, hot_hashed) = hashed(&mut session, 100);
     assert_eq!(chosen, 1, "3000 outer rows against ~600 inner rows");
     assert_eq!(hot_hashed, hot);
-    assert_eq!(hashed(&mut session, 1).0, 0, "a 100-row branch keeps probing");
+    assert_eq!(
+        hashed(&mut session, 1).0,
+        0,
+        "a 100-row branch keeps probing"
+    );
 
     session.reset_plan_stats();
     checked(&mut session, BY_BRANCH, &[Value::Int64(100)]);

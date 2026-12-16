@@ -10,7 +10,7 @@ use std::time::Duration;
 #[path = "support/facade.rs"]
 mod facade;
 
-use trixdb::{Database, DbError, Outcome, MemoryTemplate, SessionConfig, Value};
+use trixdb::{Database, DbError, MemoryTemplate, Outcome, SessionConfig, Value};
 
 fn scott_oracle() -> SessionConfig {
     SessionConfig {
@@ -134,11 +134,10 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
     writer.commit().unwrap();
 
     // ---- Within one child: correct conflicts and DDL ordering. ----
-    let conflict = writer
-        .execute(
-            "INSERT INTO app_rows (id, label) VALUES (42, 'duplicate')",
-            &[],
-        );
+    let conflict = writer.execute(
+        "INSERT INTO app_rows (id, label) VALUES (42, 'duplicate')",
+        &[],
+    );
     assert!(
         conflict.is_err(),
         "duplicate primary key inside one child must be rejected"
@@ -233,8 +232,7 @@ async fn acceptance_siblings_dialects_disconnect_and_listener() {
         scalar(&mut fresh_session, "SELECT COUNT(*) FROM events"),
         Value::Int64(1)
     );
-    let missing = fresh_session
-        .execute("SELECT COUNT(*) FROM ddl_order", &[]);
+    let missing = fresh_session.execute("SELECT COUNT(*) FROM ddl_order", &[]);
     assert!(
         missing.is_err(),
         "post-freeze DDL must not exist in a fresh fork"

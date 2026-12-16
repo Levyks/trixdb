@@ -9,12 +9,12 @@ use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::TableDef;
-use crate::dml::{TableWriter, WriteEnv};
-use crate::expr::Binder;
-use trixdb_ir::expr::BoundExpr;
 use crate::dialect::normalize_ident;
 use crate::dialect::{BindConfig, object_name_parts};
+use crate::dml::{TableWriter, WriteEnv};
+use crate::expr::Binder;
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
+use trixdb_ir::expr::BoundExpr;
 use trixdb_rowstore::values::coerce_column;
 
 /// Qualifier of the rejected row inside `ON DUPLICATE KEY UPDATE`.
@@ -83,10 +83,8 @@ pub(crate) fn compile(
             .column_index(&name)
             .filter(|index| !table.columns[*index].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
-        let value = trixdb_dialect_mysql::lower::rejected_row_values(
-            assignment.value.clone(),
-            NEW_ROW,
-        );
+        let value =
+            trixdb_dialect_mysql::lower::rejected_row_values(assignment.value.clone(), NEW_ROW);
         bound.push((column, binder.bind(&value, &scope)?));
     }
     Ok(Some(Upsert::Update(bound)))

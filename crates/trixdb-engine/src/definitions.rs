@@ -12,9 +12,7 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
-use sqlparser::ast::{
-    Expr, ObjectName, Query, Statement, Visit, Visitor, visit_expressions,
-};
+use sqlparser::ast::{Expr, ObjectName, Query, Statement, Visit, Visitor, visit_expressions};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use trixdb_core::{DbError, Dialect};
@@ -138,7 +136,11 @@ pub(crate) fn bound_default(
     if let Some(bound) = stored {
         return Ok(bound);
     }
-    let mut binder = Binder::new(&[], config, trixdb_frontend_support::bind::BindLayout::empty());
+    let mut binder = Binder::new(
+        &[],
+        config,
+        trixdb_frontend_support::bind::BindLayout::empty(),
+    );
     binder.allow_sequence_refs = true;
     binder.capture_bind_slots = true;
     binder.slot_definition_values = true;
@@ -247,7 +249,8 @@ fn resolve_query(
             valid &= depth < MAX_VIEW_DEPTH && resolve_view(catalog, &view, depth + 1, tables);
         } else if crate::dialect::Frontend::for_dialect(config.dialect)
             .virtual_relation(&parts)
-            .is_none() {
+            .is_none()
+        {
             valid = false;
         }
     }
@@ -450,8 +453,7 @@ pub(crate) fn unit_references(
             }
             for (schema, object) in candidates {
                 let reference = (schema, object);
-                if object_exists(catalog, &reference.0, &reference.1)
-                    && !found.contains(&reference)
+                if object_exists(catalog, &reference.0, &reference.1) && !found.contains(&reference)
                 {
                     found.push(reference);
                 }
@@ -484,7 +486,9 @@ pub(crate) fn unit_is_valid(catalog: &CatalogState, unit: &Arc<ProgramUnitDef>) 
         ProgramUnitKind::Procedure | ProgramUnitKind::Function => {
             trixdb_dialect_oracle::plsql::compile_subprogram(unit).is_ok()
         }
-        ProgramUnitKind::PackageBody => trixdb_dialect_oracle::plsql::compile_package_body(unit).is_ok(),
+        ProgramUnitKind::PackageBody => {
+            trixdb_dialect_oracle::plsql::compile_package_body(unit).is_ok()
+        }
         ProgramUnitKind::PackageSpec => true,
     }
 }

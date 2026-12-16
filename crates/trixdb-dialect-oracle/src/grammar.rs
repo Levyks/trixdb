@@ -49,8 +49,7 @@ pub fn parse_statements<L>(
     }
     let mut keep_text = None;
     if attempt.is_err()
-        && let Some(rewritten) =
-            rewrite_keep_clauses(interval_text.as_deref().unwrap_or(&base_sql))
+        && let Some(rewritten) = rewrite_keep_clauses(interval_text.as_deref().unwrap_or(&base_sql))
     {
         attempt = parse_with(&rewritten);
         keep_text = Some(rewritten);
@@ -238,7 +237,6 @@ fn preprocess_hidden_rowid(sql: &str) -> String {
     String::from_utf8(out).expect("preprocessing only removes ASCII `_rowid` bytes")
 }
 
-
 /// A lexical word in DDL text: byte span plus whether it was double-quoted.
 /// Strings and comments never produce words; quoted identifiers never count
 /// as keywords.
@@ -375,7 +373,6 @@ fn ddl_item_has_constraint_anchor(words: &[&DdlWord]) -> bool {
     false
 }
 
-
 /// Neutralize Oracle constraint-state suffixes in CREATE/ALTER DDL that
 /// sqlparser 0.62 cannot parse (`NOT NULL ENABLE`, `... ENABLE VALIDATE`).
 /// No-op states are blanked in place — byte positions are preserved so error
@@ -502,7 +499,9 @@ fn rewrite_keep_clauses(sql: &str) -> Option<String> {
         while at + word.len() <= upper.len() {
             if &upper[at..at + word.len()] == word
                 && (at == 0 || !is_ident_byte(upper[at - 1]))
-                && upper.get(at + word.len()).is_none_or(|b| !is_ident_byte(*b))
+                && upper
+                    .get(at + word.len())
+                    .is_none_or(|b| !is_ident_byte(*b))
             {
                 return Some(at);
             }
@@ -538,9 +537,10 @@ fn rewrite_keep_clauses(sql: &str) -> Option<String> {
             continue;
         }
         let call_close = before.len() - 1;
-        let Some(open) = (0..=call_close).rev().find(|&i| {
-            masked[i] == b'(' && matching_close(i) == Some(call_close)
-        }) else {
+        let Some(open) = (0..=call_close)
+            .rev()
+            .find(|&i| masked[i] == b'(' && matching_close(i) == Some(call_close))
+        else {
             continue;
         };
         let name_end = upper[..open].trim_ascii_end().len();
@@ -752,7 +752,9 @@ fn extract_for_update_wait(sql: &str) -> Result<(String, Option<u64>), DbError> 
         return Err(DbError::Syntax("expected wait seconds after WAIT".into()));
     };
     if num_tok.quoted {
-        return Err(DbError::Syntax("expected numeric seconds after WAIT".into()));
+        return Err(DbError::Syntax(
+            "expected numeric seconds after WAIT".into(),
+        ));
     }
     let seconds: u64 = num_tok
         .text
@@ -1301,12 +1303,9 @@ mod ladder_tests {
 
     #[test]
     fn oracle_clauses_leave_typed_side_results() {
-        let parsed = parse_statements(
-            "SELECT id FROM t FOR UPDATE WAIT 5",
-            false,
-            parse,
-            |_| Ok(()),
-        )
+        let parsed = parse_statements("SELECT id FROM t FOR UPDATE WAIT 5", false, parse, |_| {
+            Ok(())
+        })
         .unwrap();
         assert_eq!(parsed.for_update_wait, Some(5));
         assert!(parsed.partition_clause.is_none());

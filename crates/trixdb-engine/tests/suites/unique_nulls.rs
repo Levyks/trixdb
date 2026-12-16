@@ -60,8 +60,7 @@ fn oracle_distinct_partial_nulls_coexist() {
     let (_engine, mut session) = setup();
     insert_result(&mut session, "1", "NULL").unwrap();
     // Different remaining values do not conflict.
-    insert_result(&mut session, "2", "NULL")
-        .expect("distinct partial keys must coexist");
+    insert_result(&mut session, "2", "NULL").expect("distinct partial keys must coexist");
     insert_result(&mut session, "NULL", "1")
         .expect("(1,NULL) and (NULL,1) differ in the remaining values");
 }
@@ -81,8 +80,7 @@ fn policy_applies_to_updates_and_backfill() {
     insert_result(&mut session, "2", "2").unwrap();
     session.commit().unwrap();
     // Update collision into the partial-null space of another row.
-    let dup = session
-        .execute("UPDATE unq SET a = 1, b = NULL WHERE a = 2", &[]);
+    let dup = session.execute("UPDATE unq SET a = 1, b = NULL WHERE a = 2", &[]);
     assert!(
         dup.is_err(),
         "update into an existing partial-null key must violate"
@@ -105,8 +103,7 @@ fn policy_applies_to_updates_and_backfill() {
         session.commit().unwrap();
         (engine, session)
     };
-    let build = session2
-        .execute("CREATE UNIQUE INDEX bf_ab ON bf(a, b)", &[]);
+    let build = session2.execute("CREATE UNIQUE INDEX bf_ab ON bf(a, b)", &[]);
     assert!(
         build.is_err(),
         "backfill over duplicate partial-null keys must fail under Oracle policy"

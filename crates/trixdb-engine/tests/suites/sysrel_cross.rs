@@ -33,7 +33,10 @@ fn information_schema_reports_mysql_created_objects_with_declared_spelling() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
     mysql
-        .execute("CREATE TABLE mytab(id INTEGER PRIMARY KEY, label VARCHAR(40) NOT NULL)", &[])
+        .execute(
+            "CREATE TABLE mytab(id INTEGER PRIMARY KEY, label VARCHAR(40) NOT NULL)",
+            &[],
+        )
         .unwrap();
     mysql.commit().unwrap();
 
@@ -57,7 +60,7 @@ fn information_schema_reports_mysql_created_objects_with_declared_spelling() {
     assert_eq!(varchar(&result[0][0]), "id");
     assert_eq!(result[0][1], Value::Int64(1));
     assert_eq!(varchar(&result[0][2]), "NO");
-// Reference (MariaDB 11.8.10 and MySQL 8.4.13, G02 probe): INTEGER reports `int`.
+    // Reference (MariaDB 11.8.10 and MySQL 8.4.13, G02 probe): INTEGER reports `int`.
     assert_eq!(varchar(&result[0][3]), "int");
     assert_eq!(varchar(&result[0][4]), "PRI");
     assert_eq!(varchar(&result[1][0]), "label");
@@ -65,7 +68,10 @@ fn information_schema_reports_mysql_created_objects_with_declared_spelling() {
     assert_eq!(varchar(&result[1][3]), "varchar");
 
     // SCHEMATA includes the session namespace.
-    let result = rows(&mut mysql, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA");
+    let result = rows(
+        &mut mysql,
+        "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA",
+    );
     assert!(!result.is_empty(), "schemata non-empty");
 
     // TABLE_CONSTRAINTS / KEY_COLUMN_USAGE / STATISTICS reflect the PK.
@@ -101,7 +107,10 @@ fn cross_dialect_same_object_identity_visible() {
     // underlying objects, two correct representations.
     let mut oracle = engine.session(SessionConfig::oracle());
     oracle
-        .execute("CREATE TABLE shared_items(id INTEGER PRIMARY KEY, v INTEGER)", &[])
+        .execute(
+            "CREATE TABLE shared_items(id INTEGER PRIMARY KEY, v INTEGER)",
+            &[],
+        )
         .unwrap();
     oracle
         .execute("INSERT INTO shared_items VALUES (1, 10)", &[])
@@ -127,7 +136,9 @@ fn cross_dialect_same_object_identity_visible() {
         "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE'",
     );
     assert!(
-        result.iter().any(|r| varchar(&r[0]).eq_ignore_ascii_case("shared_items")),
+        result
+            .iter()
+            .any(|r| varchar(&r[0]).eq_ignore_ascii_case("shared_items")),
         "mysql sees the same table: {result:?}"
     );
     let result = rows(&mut mysql, "SELECT id, v FROM shared_items");
@@ -221,7 +232,11 @@ fn ddl_propagates_to_both_representations() {
         &mut mysql,
         "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_NAME = 'evolving'",
     );
-    assert_eq!(count[0][0], Value::Int64(2), "index creation propagates to STATISTICS");
+    assert_eq!(
+        count[0][0],
+        Value::Int64(2),
+        "index creation propagates to STATISTICS"
+    );
     let count = rows(
         &mut mysql,
         "SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'evolving'",
@@ -240,7 +255,11 @@ fn ddl_propagates_to_both_representations() {
         &mut oracle,
         "SELECT COUNT(*) FROM USER_TAB_COLUMNS WHERE TABLE_NAME = 'EVOLVING'",
     );
-    assert_eq!(count[0][0], Value::Int64(1), "oracle dictionary agrees on columns");
+    assert_eq!(
+        count[0][0],
+        Value::Int64(1),
+        "oracle dictionary agrees on columns"
+    );
     let count = rows(
         &mut oracle,
         "SELECT COUNT(*) FROM USER_CONSTRAINTS WHERE TABLE_NAME = 'EVOLVING'",
@@ -271,7 +290,10 @@ fn index_creation_propagates_to_statistics() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
     mysql
-        .execute("CREATE TABLE indexed_items(id INTEGER PRIMARY KEY, v INTEGER)", &[])
+        .execute(
+            "CREATE TABLE indexed_items(id INTEGER PRIMARY KEY, v INTEGER)",
+            &[],
+        )
         .unwrap();
     mysql
         .execute("CREATE INDEX v_ix ON indexed_items(v)", &[])
@@ -281,9 +303,15 @@ fn index_creation_propagates_to_statistics() {
         &mut mysql,
         "SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABLE_NAME = 'indexed_items' ORDER BY INDEX_NAME",
     );
-    assert_eq!(result.len(), 2, "primary alias + secondary index: {result:?}");
+    assert_eq!(
+        result.len(),
+        2,
+        "primary alias + secondary index: {result:?}"
+    );
     assert!(
-        result.iter().any(|r| varchar(&r[0]) == "v_ix" && varchar(&r[1]) == "v"),
+        result
+            .iter()
+            .any(|r| varchar(&r[0]) == "v_ix" && varchar(&r[1]) == "v"),
         "secondary index row carries declared spelling: {result:?}"
     );
 }
@@ -293,7 +321,10 @@ fn show_tables_columns_create_in_mysql_mode() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
     mysql
-        .execute("CREATE TABLE showme(id INTEGER PRIMARY KEY, label VARCHAR(40) NOT NULL)", &[])
+        .execute(
+            "CREATE TABLE showme(id INTEGER PRIMARY KEY, label VARCHAR(40) NOT NULL)",
+            &[],
+        )
         .unwrap();
     mysql.commit().unwrap();
 
@@ -326,7 +357,10 @@ fn show_tables_columns_create_in_mysql_mode() {
     let ddl = varchar(&result[0][1]);
     assert!(ddl.contains("CREATE TABLE `showme`"), "rendered ddl: {ddl}");
     assert!(ddl.contains("`id` int"), "rendered ddl: {ddl}");
-    assert!(ddl.contains("`label` varchar(40) NOT NULL"), "rendered ddl: {ddl}");
+    assert!(
+        ddl.contains("`label` varchar(40) NOT NULL"),
+        "rendered ddl: {ddl}"
+    );
     assert!(ddl.contains("PRIMARY KEY (`id`)"), "rendered ddl: {ddl}");
 }
 
@@ -361,14 +395,22 @@ fn prepared_plans_do_not_leak_across_dialects() {
     // rather than silently execute with wrong semantics.
     let cross = mysql.execute_prepared(&prepared, &[]);
     assert!(
-        cross.is_err() && cross.unwrap_err().to_string().contains("different session context"),
+        cross.is_err()
+            && cross
+                .unwrap_err()
+                .to_string()
+                .contains("different session context"),
         "cross-dialect prepared execution must be rejected"
     );
     // Both handles execute correctly in their own dialect.
     let Outcome::Rows(_) = oracle.execute_prepared(&prepared, &[]).unwrap().outcome else {
         panic!("oracle prepared executes");
     };
-    let Outcome::Rows(_) = mysql.execute_prepared(&mysql_prepared, &[]).unwrap().outcome else {
+    let Outcome::Rows(_) = mysql
+        .execute_prepared(&mysql_prepared, &[])
+        .unwrap()
+        .outcome
+    else {
         panic!("mysql prepared executes");
     };
 }
@@ -378,7 +420,10 @@ fn memory_template_fork_preserves_metadata_and_spellings() {
     let engine = Engine::in_memory().unwrap();
     let mut mysql = engine.session(SessionConfig::mysql());
     mysql
-        .execute("CREATE TABLE forkbase(id INTEGER PRIMARY KEY, note VARCHAR(20))", &[])
+        .execute(
+            "CREATE TABLE forkbase(id INTEGER PRIMARY KEY, note VARCHAR(20))",
+            &[],
+        )
         .unwrap();
     mysql
         .execute("INSERT INTO forkbase VALUES (1, 'x')", &[])
@@ -388,12 +433,9 @@ fn memory_template_fork_preserves_metadata_and_spellings() {
     // Fork through the memory-template cut: the child sees identical
     // catalog state with spellings intact.
     let (image, pin) = engine.memory_template_cut().unwrap();
-    let child_engine = Engine::from_template_child(
-        image.open_storage().unwrap(),
-        Default::default(),
-        pin,
-    )
-    .unwrap();
+    let child_engine =
+        Engine::from_template_child(image.open_storage().unwrap(), Default::default(), pin)
+            .unwrap();
     let mut child = child_engine.session(SessionConfig::mysql());
     let result = rows(
         &mut child,
@@ -420,7 +462,10 @@ fn persistent_reopen_preserves_metadata_and_spellings() {
         let engine = Engine::open(&path).unwrap();
         let mut mysql = engine.session(SessionConfig::mysql());
         mysql
-            .execute("CREATE TABLE persistme(id INTEGER PRIMARY KEY, tag VARCHAR(10))", &[])
+            .execute(
+                "CREATE TABLE persistme(id INTEGER PRIMARY KEY, tag VARCHAR(10))",
+                &[],
+            )
             .unwrap();
         mysql
             .execute("CREATE UNIQUE INDEX tag_uq ON persistme(tag)", &[])
@@ -445,7 +490,9 @@ fn persistent_reopen_preserves_metadata_and_spellings() {
         "SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'persistme' ORDER BY INDEX_NAME",
     );
     assert!(
-        result.iter().any(|r| varchar(&r[0]) == "tag_uq" && varchar(&r[1]) == "tag"),
+        result
+            .iter()
+            .any(|r| varchar(&r[0]) == "tag_uq" && varchar(&r[1]) == "tag"),
         "index spelling survives reopen: {result:?}"
     );
     let result = rows(&mut mysql, "SHOW CREATE TABLE persistme");
@@ -549,8 +596,14 @@ fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
     assert_eq!(v_rows.len(), 2);
     assert_eq!(v_rows[0][0], Value::Int64(1));
     assert_eq!(varchar(&v_rows[0][1]), "ORD-001");
-    assert_eq!(v_rows[0][2], Value::Decimal(trixdb_core::Decimal::new(12345, 2)));
-    assert_eq!(v_rows[0][3], Value::Decimal(trixdb_core::Decimal::new(12345, 2)));
+    assert_eq!(
+        v_rows[0][2],
+        Value::Decimal(trixdb_core::Decimal::new(12345, 2))
+    );
+    assert_eq!(
+        v_rows[0][3],
+        Value::Decimal(trixdb_core::Decimal::new(12345, 2))
+    );
     assert_eq!(v_rows[0][4], Value::Varchar(String::new()));
     assert_eq!(v_rows[0][5], Value::Null);
     assert_eq!(v_rows[1][2], Value::Int64(0));
@@ -692,11 +745,7 @@ fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
     assert_eq!(
         live_oracle,
         vec![
-            vec![
-                Value::Int64(1),
-                Value::Int64(200),
-                Value::Null,
-            ],
+            vec![Value::Int64(1), Value::Int64(200), Value::Null,],
             vec![Value::Int64(2), Value::Null, Value::Null],
             vec![
                 Value::Int64(3),
@@ -753,17 +802,17 @@ fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
         },
     )
     .unwrap();
-    let ro_rows = rows(
-        &mut wire_ro,
-        "SELECT COUNT(*) FROM sim.v_sim_orders",
-    );
+    let ro_rows = rows(&mut wire_ro, "SELECT COUNT(*) FROM sim.v_sim_orders");
     assert_eq!(ro_rows, vec![vec![Value::Int64(3)]]);
     assert!(matches!(
         wire_ro.execute("SELECT * FROM sim.sim_orders", &[]),
         Err(DbError::TableNotFound(_))
     ));
     let ro_all_tables = rows(&mut wire_ro, "SELECT TABLE_NAME FROM ALL_TABLES");
-    assert!(ro_all_tables.is_empty(), "internal tables hidden: {ro_all_tables:?}");
+    assert!(
+        ro_all_tables.is_empty(),
+        "internal tables hidden: {ro_all_tables:?}"
+    );
     let ro_all_views = rows(&mut wire_ro, "SELECT OWNER, VIEW_NAME FROM ALL_VIEWS");
     assert_eq!(
         ro_all_views,
@@ -790,9 +839,7 @@ fn mysql_information_schema_filters_by_privilege_for_restricted_user() {
     owner
         .execute("CREATE USER bob IDENTIFIED BY secret", &[])
         .unwrap();
-    owner
-        .execute("GRANT CREATE SESSION TO bob", &[])
-        .unwrap();
+    owner.execute("GRANT CREATE SESSION TO bob", &[]).unwrap();
     owner
         .execute("GRANT SELECT ON sim.pub_t TO bob", &[])
         .unwrap();
@@ -832,7 +879,6 @@ fn mysql_information_schema_filters_by_privilege_for_restricted_user() {
     );
 }
 
-
 #[test]
 fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
     let engine = Engine::in_memory().unwrap();
@@ -849,7 +895,9 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
         "GRANT CREATE SESSION TO bob",
         "CREATE ROLE readers",
     ] {
-        owner.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        owner
+            .execute(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     owner.commit().unwrap();
 
@@ -868,8 +916,12 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
     assert!(bob.execute("SHOW COLUMNS FROM secret_t", &[]).is_err());
     assert!(bob.execute("SHOW CREATE TABLE secret_t", &[]).is_err());
 
-    owner.execute("GRANT SELECT ON app.shared_t TO bob", &[]).unwrap();
-    owner.execute("GRANT SELECT ON app.shared_v TO PUBLIC", &[]).unwrap();
+    owner
+        .execute("GRANT SELECT ON app.shared_t TO bob", &[])
+        .unwrap();
+    owner
+        .execute("GRANT SELECT ON app.shared_v TO PUBLIC", &[])
+        .unwrap();
     let mut names: Vec<String> = rows(&mut bob, "SHOW TABLES")
         .into_iter()
         .map(|row| varchar(&row[0]).to_string())
@@ -889,7 +941,9 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
     assert_eq!(rows(&mut bob, "SHOW CREATE TABLE shared_t").len(), 1);
 
     // A role grant makes the secret table visible; revoking hides it again.
-    owner.execute("GRANT SELECT ON app.secret_t TO readers", &[]).unwrap();
+    owner
+        .execute("GRANT SELECT ON app.secret_t TO readers", &[])
+        .unwrap();
     owner.execute("GRANT readers TO bob", &[]).unwrap();
     names = rows(&mut bob, "SHOW TABLES")
         .into_iter()
@@ -897,7 +951,9 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
         .collect();
     names.sort();
     assert_eq!(names, vec!["secret_t", "shared_t", "shared_v"]);
-    owner.execute("REVOKE SELECT ON app.secret_t FROM readers", &[]).unwrap();
+    owner
+        .execute("REVOKE SELECT ON app.secret_t FROM readers", &[])
+        .unwrap();
     names = rows(&mut bob, "SHOW TABLES")
         .into_iter()
         .map(|row| varchar(&row[0]).to_string())
@@ -908,7 +964,12 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
     // Dropping and recreating a view under the same name purges its grants:
     // the new object is hidden until granted again.
     owner.execute("DROP VIEW app.shared_v", &[]).unwrap();
-    owner.execute("CREATE VIEW app.shared_v AS SELECT id FROM app.shared_t", &[]).unwrap();
+    owner
+        .execute(
+            "CREATE VIEW app.shared_v AS SELECT id FROM app.shared_t",
+            &[],
+        )
+        .unwrap();
     names = rows(&mut bob, "SHOW TABLES")
         .into_iter()
         .map(|row| varchar(&row[0]).to_string())
@@ -919,6 +980,8 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
     // Pooled reset keeps the principal and schema, so visibility stays exact.
     bob.reset().unwrap();
     assert_eq!(rows(&mut bob, "SHOW TABLES").len(), 1);
-    owner.execute("REVOKE SELECT ON app.shared_t FROM bob", &[]).unwrap();
+    owner
+        .execute("REVOKE SELECT ON app.shared_t FROM bob", &[])
+        .unwrap();
     assert!(rows(&mut bob, "SHOW TABLES").is_empty());
 }

@@ -1,13 +1,13 @@
 use sqlparser::ast::Statement;
+use trixdb_core::Dialect;
 use trixdb_core::{DataType, Row, Value};
+use trixdb_engine::SessionConfig;
 use trixdb_engine::catalog::{Catalog, ColumnDef, TableDef};
 use trixdb_engine::config::CreationContextExt as _;
-use trixdb_executor::operators::collect;
 use trixdb_engine::parser::parse_statement;
 use trixdb_engine::planner::{ReadContext, plan_query};
 use trixdb_engine::rowstore::write_row_and_indexes;
-use trixdb_core::Dialect;
-use trixdb_engine::{SessionConfig};
+use trixdb_executor::operators::collect;
 use trixdb_storage::Storage;
 
 fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) -> TableDef {
@@ -20,7 +20,9 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
         primary_key,
         indexes: Vec::new(),
         partition: None,
-        creation: trixdb_engine::config::CreationContext::capture(&trixdb_engine::LanguageState::oracle()),
+        creation: trixdb_engine::config::CreationContext::capture(
+            &trixdb_engine::LanguageState::oracle(),
+        ),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         definition_version: 1,

@@ -11,9 +11,11 @@ use std::sync::Arc;
 use sqlparser::ast::{Query, SetExpr, TableFactor};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_executor::operators::{Executor, compare_keys_for_sort};
-use trixdb_executor::{IndexWalk, RangeBinding, RawEvalResult, partitions_for_scan, scan_table_rows};
+use trixdb_executor::{
+    IndexWalk, RangeBinding, RawEvalResult, partitions_for_scan, scan_table_rows,
+};
 use trixdb_ir::access::RangeProgram;
-use trixdb_ir::expr::{ExprKind, AggregateFunc, BoundExpr, ExprRef};
+use trixdb_ir::expr::{AggregateFunc, BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
 use trixdb_planner::simplify;
@@ -154,8 +156,12 @@ enum Operand {
         /// The column's resolved domain, copied once at plan compile time.
         domain: Domain,
     },
-    OuterCol { index: usize },
-    Bind { index: usize },
+    OuterCol {
+        index: usize,
+    },
+    Bind {
+        index: usize,
+    },
     /// A literal as the binder converted it for its comparison.
     Literal(Value),
 }
@@ -219,7 +225,9 @@ pub(crate) fn compile(query: &Query, ctx: &ReadContext<'_, '_>) -> Option<Direct
         return None;
     }
     let usage = analyze_query_column_usage(query, ctx.config.dialect);
-    let logical = bind::bind_query_template(query, ctx, &usage).ok().flatten()?;
+    let logical = bind::bind_query_template(query, ctx, &usage)
+        .ok()
+        .flatten()?;
     DirectPlan::select(
         &simplify::optimize_logical(logical),
         ctx.catalog.generation(),
@@ -244,11 +252,7 @@ impl DirectPlan {
         Self::recognize(logical, catalog_generation, true)
     }
 
-    fn recognize(
-        logical: &LogicalQuery,
-        catalog_generation: u64,
-        subquery: bool,
-    ) -> Option<Self> {
+    fn recognize(logical: &LogicalQuery, catalog_generation: u64, subquery: bool) -> Option<Self> {
         if !logical.recursion.is_empty()
             || logical.locks.is_some()
             || logical.window.is_some()
@@ -395,12 +399,12 @@ impl DirectPlan {
         } else {
             None
         };
-        let direct_index_range =
-            if !subquery && table.partition.is_none() && direct_point.is_none() {
-                build_index_spec(&table, &predicate, &sort_keys, row_limit)
-            } else {
-                None
-            };
+        let direct_index_range = if !subquery && table.partition.is_none() && direct_point.is_none()
+        {
+            build_index_spec(&table, &predicate, &sort_keys, row_limit)
+        } else {
+            None
+        };
         if row_limit.is_some() && !uniquely_bounded && direct_index_range.is_none() {
             return None;
         }
@@ -544,10 +548,7 @@ fn build_index_spec(
     })
 }
 
-fn build_point_spec(
-    table: &TableDef,
-    predicate: &[Conjunct],
-) -> Option<PointSpec> {
+fn build_point_spec(table: &TableDef, predicate: &[Conjunct]) -> Option<PointSpec> {
     let find_eq = |col_idx: usize| -> Option<(usize, Operand)> {
         predicate.iter().enumerate().find_map(|(pred_idx, cmp)| {
             let (column, op, probe) = column_probe(cmp)?;
@@ -583,7 +584,10 @@ fn build_point_spec(
         }
     }
 
-    for index in table.physical_indexes().filter(|idx| idx.unique && idx.state.enabled) {
+    for index in table
+        .physical_indexes()
+        .filter(|idx| idx.unique && idx.state.enabled)
+    {
         let mut keys = Vec::with_capacity(index.columns.len());
         let mut covered = Vec::with_capacity(index.columns.len());
         let mut ok = true;
@@ -629,7 +633,11 @@ fn operand_bound(
             data_type,
             declared,
             ..
-        } => Ok(BoundExpr::column(*index, data_type.clone(), declared.clone())),
+        } => Ok(BoundExpr::column(
+            *index,
+            data_type.clone(),
+            declared.clone(),
+        )),
         Operand::OuterCol { index } => {
             let value = outer_row
                 .and_then(|values| values.get(*index))
@@ -666,7 +674,11 @@ fn instantiate_predicate(
 ) -> Result<Option<BoundExpr>, DbError> {
     let mut predicate = None;
     for comparison in &plan.predicate {
-        let comparison = BoundExpr::binary(operand_bound(&comparison.left, binds, outer_row, config)?, comparison.op.into(), operand_bound(&comparison.right, binds, outer_row, config)?);
+        let comparison = BoundExpr::binary(
+            operand_bound(&comparison.left, binds, outer_row, config)?,
+            comparison.op.into(),
+            operand_bound(&comparison.right, binds, outer_row, config)?,
+        );
         predicate = Some(match predicate {
             None => comparison,
             Some(existing) => BoundExpr::binary(existing, BinaryOp::And, comparison),
@@ -880,9 +892,8 @@ fn eval_operand<'a>(
     use std::borrow::Cow;
     match operand {
         Operand::Column { index, .. } => {
-            let row = row_vals.ok_or_else(|| {
-                DbError::Internal("column operand in point key lookup".into())
-            })?;
+            let row = row_vals
+                .ok_or_else(|| DbError::Internal("column operand in point key lookup".into()))?;
             Ok(Cow::Borrowed(&row[*index]))
         }
         Operand::OuterCol { .. } => Err(DbError::Internal(
@@ -932,10 +943,20 @@ fn eval_conjunct_on_row(
     let mut left = eval_operand(&cmp.left, Some(row_vals), binds, config)?;
     let mut right = eval_operand(&cmp.right, Some(row_vals), binds, config)?;
     match (&cmp.left, &cmp.right) {
-        (Operand::Column { domain, declared, .. }, _) => {
+        (
+            Operand::Column {
+                domain, declared, ..
+            },
+            _,
+        ) => {
             right = align_declared(domain, declared, right);
         }
-        (_, Operand::Column { domain, declared, .. }) => {
+        (
+            _,
+            Operand::Column {
+                domain, declared, ..
+            },
+        ) => {
             left = align_declared(domain, declared, left);
         }
         _ => {}
@@ -957,22 +978,37 @@ fn eval_conjunct_raw(
 ) -> Result<RawEvalResult, DbError> {
     use key_codec::RawCol;
     let (col_idx, col_ty, domain, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
-        (Operand::Column { index, data_type, declared, domain }, other) => {
-            (*index, data_type, domain, declared.as_str(), cmp.op, other)
-        }
-        (other, Operand::Column { index, data_type, declared, domain }) => {
-            (*index, data_type, domain, declared.as_str(), cmp.op.flip(), other)
-        }
+        (
+            Operand::Column {
+                index,
+                data_type,
+                declared,
+                domain,
+            },
+            other,
+        ) => (*index, data_type, domain, declared.as_str(), cmp.op, other),
+        (
+            other,
+            Operand::Column {
+                index,
+                data_type,
+                declared,
+                domain,
+            },
+        ) => (
+            *index,
+            data_type,
+            domain,
+            declared.as_str(),
+            cmp.op.flip(),
+            other,
+        ),
         _ => return Ok(RawEvalResult::Fallback),
     };
     if matches!(other, Operand::Column { .. } | Operand::OuterCol { .. }) {
         return Ok(RawEvalResult::Fallback);
     }
-    let rhs = align_declared(
-        domain,
-        declared,
-        eval_operand(other, None, binds, config)?,
-    );
+    let rhs = align_declared(domain, declared, eval_operand(other, None, binds, config)?);
     if rhs.is_null() {
         return Ok(RawEvalResult::Reject);
     }
@@ -1103,7 +1139,9 @@ fn project_row_vals(plan: &DirectPlan, row_vals: &mut [Value]) -> Result<Row, Db
                 }
                 Projection::Literal(lit) => out_vals.push(lit.clone()),
                 Projection::CountStar => {
-                    return Err(DbError::Internal("unexpected COUNT(*) in row projection".into()));
+                    return Err(DbError::Internal(
+                        "unexpected COUNT(*) in row projection".into(),
+                    ));
                 }
             }
         }
@@ -1115,7 +1153,9 @@ fn project_row_vals(plan: &DirectPlan, row_vals: &mut [Value]) -> Result<Row, Db
                 }
                 Projection::Literal(lit) => out_vals.push(lit.clone()),
                 Projection::CountStar => {
-                    return Err(DbError::Internal("unexpected COUNT(*) in row projection".into()));
+                    return Err(DbError::Internal(
+                        "unexpected COUNT(*) in row projection".into(),
+                    ));
                 }
             }
         }
@@ -1211,7 +1251,12 @@ pub(crate) fn execute_snapshot(
             plan,
             spec,
             ReadView::Snapshot(snapshot.as_ref()),
-            || Arc::new(FrozenReadView::from_snapshot(Arc::clone(snapshot), snapshot_seq)),
+            || {
+                Arc::new(FrozenReadView::from_snapshot(
+                    Arc::clone(snapshot),
+                    snapshot_seq,
+                ))
+            },
             config,
             binds,
             instr,
@@ -1284,9 +1329,10 @@ fn try_execute_direct_index_range(
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectOutput>, DbError> {
     let binding = IndexWalk::bind(&spec.range, &plan.table, &mut |slot| {
-        let operand = spec.probes.get(slot).ok_or_else(|| {
-            DbError::Internal(format!("index range bound {slot} has no operand"))
-        })?;
+        let operand = spec
+            .probes
+            .get(slot)
+            .ok_or_else(|| DbError::Internal(format!("index range bound {slot} has no operand")))?;
         eval_operand(operand, None, binds, config).map(|value| value.into_owned())
     })?;
     let mut walk = match binding {
@@ -1371,9 +1417,7 @@ fn try_execute_direct_point(
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectQueryRows>, DbError> {
     let keys = match &direct.target {
-        PointTarget::PrimaryKey { keys } | PointTarget::UniqueIndex { keys, .. } => {
-            keys
-        }
+        PointTarget::PrimaryKey { keys } | PointTarget::UniqueIndex { keys, .. } => keys,
     };
     let mut key_values = Vec::with_capacity(keys.len());
     for (data_type, domain, operand) in keys {
@@ -1405,9 +1449,7 @@ fn try_execute_direct_point(
                 .table
                 .physical_indexes()
                 .find(|index| index.id == *index_id)
-                .ok_or_else(|| {
-                    DbError::Internal(format!("direct plan has no index {index_id}"))
-                })?;
+                .ok_or_else(|| DbError::Internal(format!("direct plan has no index {index_id}")))?;
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.index_scans, 1);
                 instr.stats.count(&instr.stats.scan_visit_calls, 1);

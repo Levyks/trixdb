@@ -10,8 +10,7 @@ use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
 use trixdb_core::{ColumnMeta, DbError, Row, Rule};
 
 use super::{
-    CteRows, QueryProgram, ReadContext, analyze_query_column_usage, bind,
-    collect_planned,
+    CteRows, QueryProgram, ReadContext, analyze_query_column_usage, bind, collect_planned,
 };
 use crate::dialect::normalize_ident;
 

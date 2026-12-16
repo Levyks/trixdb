@@ -35,13 +35,8 @@ impl Session {
     /// return the rows the session preserves if the commit succeeds.
     pub(super) fn take_temp_writes(&self, txn: &mut Transaction) -> TempRows {
         let mut preserved = self.temp_rows.clone();
-        let mut tables: BTreeMap<u32, TempTableScope> = self
-            .engine
-            .inner
-            .catalog
-            .pin()
-            .temporary_tables()
-            .collect();
+        let mut tables: BTreeMap<u32, TempTableScope> =
+            self.engine.inner.catalog.pin().temporary_tables().collect();
         if let Some(pinned) = &self.pinned_catalog {
             tables.extend(pinned.temporary_tables());
         }

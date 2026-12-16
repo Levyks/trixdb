@@ -39,6 +39,10 @@ fn memory_template_fork_preserves_user_ids() {
     fs.execute("CREATE TABLE zzz.q (id INTEGER)", &[]).unwrap();
     fs.execute("COMMIT", &[]).unwrap();
     drop(fs);
-    assert_eq!(user_id(&fork, "AAA"), before, "post-fork DDL never renumbers");
+    assert_eq!(
+        user_id(&fork, "AAA"),
+        before,
+        "post-fork DDL never renumbers"
+    );
     assert_eq!(user_id(&db, "AAA"), before, "parent image untouched");
 }

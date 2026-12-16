@@ -303,4 +303,3 @@ fn without_returning_into(sql: &str) -> Result<&str, DbError> {
         _ => Ok(sql),
     }
 }
-

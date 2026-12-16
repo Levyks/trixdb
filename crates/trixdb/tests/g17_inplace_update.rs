@@ -21,10 +21,7 @@ fn update_non_key_column_keeps_secondary_index() {
         .execute("CREATE INDEX items_name ON items (name)", &[])
         .unwrap();
     session
-        .execute(
-            "INSERT INTO items VALUES (1, 'a', 'old')",
-            &[],
-        )
+        .execute("INSERT INTO items VALUES (1, 'a', 'old')", &[])
         .unwrap();
     session
         .execute("UPDATE items SET note = 'new' WHERE id = 1", &[])

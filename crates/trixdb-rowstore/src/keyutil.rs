@@ -5,7 +5,7 @@
 //! this module skips those self-delimiting encoded components without
 //! interpreting their values.
 
-use trixdb_core::{Decimal, DataType, DbError, Value};
+use trixdb_core::{DataType, DbError, Decimal, Value};
 use trixdb_storage::key_codec;
 
 /// Row/index key kinds `0x01` and `0x02` are owned by the storage codec. The
@@ -376,9 +376,7 @@ pub fn decode_exact_key_component(
             String::from_utf8(decode_terminated_key_bytes(payload)?)
                 .map_err(|_| DbError::Storage("varchar key payload is not valid UTF-8".into()))?,
         ),
-        DataType::Bytes | DataType::Blob => {
-            Value::Bytes(decode_terminated_key_bytes(payload)?)
-        }
+        DataType::Bytes | DataType::Blob => Value::Bytes(decode_terminated_key_bytes(payload)?),
         DataType::Decimal { .. } | DataType::Unsigned { .. } => {
             return decode_canonical_key_component(key, pos, data_type, desc);
         }
@@ -507,8 +505,7 @@ fn decode_decimal_order(payload: &[u8]) -> Result<Decimal, DbError> {
             .ok_or_else(|| corrupt("mantissa"))?;
         digits += 2;
     }
-    Decimal::try_from_parts(negative, coefficient, exponent - digits)
-        .map_err(|_| corrupt("range"))
+    Decimal::try_from_parts(negative, coefficient, exponent - digits).map_err(|_| corrupt("range"))
 }
 
 fn decode_terminated_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, DbError> {

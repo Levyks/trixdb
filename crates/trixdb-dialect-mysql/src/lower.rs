@@ -10,21 +10,17 @@ use sqlparser::ast::{
 };
 use trixdb_core::{DataType, DbError, Value};
 use trixdb_frontend_support::lower::{
-    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call,
-    reject_json_clauses, string_literal,
+    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call, reject_json_clauses,
+    string_literal,
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, ConcatMode, JsonFunc, MySqlBasic, MySqlFunc,
-    OrderedAggregate,
-    ScalarFunc, TimeUnit, WindowOrderKey,
+    OrderedAggregate, ScalarFunc, TimeUnit, WindowOrderKey,
 };
 
 /// `@name` and `@@name`. MySQL reads no other bare name as a session value.
-pub fn identifier<H: LowerHost>(
-    host: &mut H,
-    name: &str,
-) -> Result<Option<BoundExpr>, DbError> {
+pub fn identifier<H: LowerHost>(host: &mut H, name: &str) -> Result<Option<BoundExpr>, DbError> {
     if let Some(variable) = name.strip_prefix("@@") {
         return host.variable(variable, true).map(Some);
     }
@@ -56,7 +52,10 @@ fn operator<H: LowerHost>(
 ) -> Result<Option<BoundExpr>, DbError> {
     match op {
         BinaryOperator::Arrow | BinaryOperator::LongArrow => {
-            let extracted = BoundExpr::scalar(ScalarFunc::Json(JsonFunc::Extract), vec![host.bind(left, scope)?, host.bind(right, scope)?]);
+            let extracted = BoundExpr::scalar(
+                ScalarFunc::Json(JsonFunc::Extract),
+                vec![host.bind(left, scope)?, host.bind(right, scope)?],
+            );
             Ok(Some(if matches!(op, BinaryOperator::LongArrow) {
                 BoundExpr::scalar(ScalarFunc::Json(JsonFunc::Unquote), vec![extracted])
             } else {
@@ -120,9 +119,8 @@ fn special_arguments<H: LowerHost>(
         _ => Vec::new(),
     };
     let wrong_arguments = || DbError::TypeMismatch(format!("wrong arguments to function {name}"));
-    let call = |func: MySqlFunc, args: Vec<BoundExpr>| {
-        BoundExpr::scalar(ScalarFunc::MySql(func), args)
-    };
+    let call =
+        |func: MySqlFunc, args: Vec<BoundExpr>| BoundExpr::scalar(ScalarFunc::MySql(func), args);
     Ok(Some(match (name, args.len()) {
         ("CURDATE", 0) if host.defining() => {
             let now = host.session_value(SessionValue::Clock);
@@ -144,10 +142,16 @@ fn special_arguments<H: LowerHost>(
         }),
         ("VERSION", 0) => string_literal(crate::variables::SERVER_VERSION),
         ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) if host.defining() => {
-            BoundExpr::scalar(ScalarFunc::Concat(ConcatMode::MysqlPropagateNull), vec![
-                    BoundExpr::runtime_slot(trixdb_ir::RuntimeSlot::User, DataType::Varchar { max_len: None }),
+            BoundExpr::scalar(
+                ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
+                vec![
+                    BoundExpr::runtime_slot(
+                        trixdb_ir::RuntimeSlot::User,
+                        DataType::Varchar { max_len: None },
+                    ),
                     string_literal("@%"),
-                ])
+                ],
+            )
         }
         ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
             host.mark_unreusable();

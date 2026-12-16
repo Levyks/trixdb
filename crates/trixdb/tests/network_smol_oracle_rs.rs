@@ -98,9 +98,15 @@ fn smol_runtime_serves_oracle_rs_end_to_end() {
             .unwrap();
         assert_eq!(rows.rows.len(), 2);
         assert_eq!(row_i64(&rows.rows[0], 0), Some(1));
-        assert_eq!(rows.rows[0].get(1).and_then(|v| v.as_str()), Some("smol-one"));
+        assert_eq!(
+            rows.rows[0].get(1).and_then(|v| v.as_str()),
+            Some("smol-one")
+        );
         assert_eq!(row_i64(&rows.rows[1], 0), Some(2));
-        assert_eq!(rows.rows[1].get(1).and_then(|v| v.as_str()), Some("smol-two"));
+        assert_eq!(
+            rows.rows[1].get(1).and_then(|v| v.as_str()),
+            Some("smol-two")
+        );
 
         conn.close().await.unwrap();
     });

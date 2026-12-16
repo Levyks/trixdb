@@ -4,7 +4,7 @@
 //! execution, matching schema shapes and dialect-scoped unsupported errors.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(session: &mut trixdb_engine::Session, sql: &str, binds: &[Value]) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, binds).unwrap().outcome else {
@@ -106,8 +106,7 @@ fn matrix_survives_close_and_reopen() {
         for config in [SessionConfig::oracle(), SessionConfig::mysql()] {
             let mut session = engine.session(config);
             for table in ["mx_oracle", "mx_mysql"] {
-                let result =
-                    rows(&mut session, &format!("SELECT COUNT(*) FROM {table}"), &[]);
+                let result = rows(&mut session, &format!("SELECT COUNT(*) FROM {table}"), &[]);
                 assert_eq!(result.len(), 1);
             }
         }
@@ -172,7 +171,10 @@ fn dialect_scoped_constructs_fail_with_unsupported_errors() {
     // Sessions stay usable after every rejection.
     // Pull the rows: lazy execution only proves the session usable when the
     // cursor actually produces.
-    for (session, sql) in [(&mut mysql, "SELECT 1"), (&mut oracle, "SELECT 1 FROM dual")] {
+    for (session, sql) in [
+        (&mut mysql, "SELECT 1"),
+        (&mut oracle, "SELECT 1 FROM dual"),
+    ] {
         let mut cursor = session.query(sql, &[]).unwrap();
         while cursor.next_row().unwrap().is_some() {}
     }

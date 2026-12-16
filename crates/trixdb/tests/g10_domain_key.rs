@@ -76,7 +76,10 @@ fn mysql_full_u64_unsigned_preserves_exact_key_and_value() {
         "INSERT INTO u VALUES (?)",
         &[Value::Varchar("18446744073709551616".into())],
     );
-    assert!(over.is_err(), "2^64 must be rejected by the unsigned domain");
+    assert!(
+        over.is_err(),
+        "2^64 must be rejected by the unsigned domain"
+    );
 }
 
 #[test]
@@ -92,12 +95,16 @@ fn mysql_declared_width_applies_to_default_and_upsert_paths() {
     session
         .execute("INSERT INTO t (id) VALUES (1)", &[])
         .unwrap();
-    assert!(session
-        .execute("UPDATE t SET v = 2147483648 WHERE id = 1", &[])
-        .is_err());
-    assert!(session
-        .execute("UPDATE t SET v = -2147483649 WHERE id = 1", &[])
-        .is_err());
+    assert!(
+        session
+            .execute("UPDATE t SET v = 2147483648 WHERE id = 1", &[])
+            .is_err()
+    );
+    assert!(
+        session
+            .execute("UPDATE t SET v = -2147483649 WHERE id = 1", &[])
+            .is_err()
+    );
     session
         .execute("UPDATE t SET v = 2147483647 WHERE id = 1", &[])
         .unwrap();
@@ -114,16 +121,21 @@ fn mysql_bool_primary_key_writes_and_probes_one_key() {
         .unwrap();
     session.execute("INSERT INTO b VALUES (TRUE)", &[]).unwrap();
     assert!(session.execute("INSERT INTO b VALUES (1)", &[]).is_err());
-    assert_eq!(rows(&mut session, "SELECT flag FROM b WHERE flag = TRUE").len(), 1);
+    assert_eq!(
+        rows(&mut session, "SELECT flag FROM b WHERE flag = TRUE").len(),
+        1
+    );
 }
 
 #[test]
 fn mysql_decimal_scale_above_precision_is_refused_at_definition() {
     let db = Database::in_memory().unwrap();
     let mut session = db.session_with(SessionConfig::mysql()).unwrap();
-    assert!(session
-        .execute("CREATE TABLE d (v DECIMAL(2,5))", &[])
-        .is_err());
+    assert!(
+        session
+            .execute("CREATE TABLE d (v DECIMAL(2,5))", &[])
+            .is_err()
+    );
 }
 
 #[test]
@@ -133,7 +145,9 @@ fn memory_template_forks_do_not_share_catalog_or_rows() {
     session
         .execute("CREATE TABLE t (n NUMBER PRIMARY KEY)", &[])
         .unwrap();
-    session.execute("CREATE VIEW v AS SELECT n FROM t", &[]).unwrap();
+    session
+        .execute("CREATE VIEW v AS SELECT n FROM t", &[])
+        .unwrap();
     let template = db.memory_template().unwrap();
     session.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
     session.execute("DROP VIEW v", &[]).unwrap();
@@ -141,10 +155,18 @@ fn memory_template_forks_do_not_share_catalog_or_rows() {
     let first = template.fork().unwrap();
     let second = template.fork().unwrap();
     let mut first_session = first.session().unwrap();
-    first_session.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
-    first_session.execute("CREATE TABLE only_first (n NUMBER)", &[]).unwrap();
+    first_session
+        .execute("INSERT INTO t VALUES (2)", &[])
+        .unwrap();
+    first_session
+        .execute("CREATE TABLE only_first (n NUMBER)", &[])
+        .unwrap();
 
     let mut second_session = second.session().unwrap();
     assert!(rows(&mut second_session, "SELECT n FROM v").is_empty());
-    assert!(second_session.execute("SELECT n FROM only_first", &[]).is_err());
+    assert!(
+        second_session
+            .execute("SELECT n FROM only_first", &[])
+            .is_err()
+    );
 }

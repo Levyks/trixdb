@@ -1,9 +1,7 @@
 //! MySQL column and constraint lowering: declared types are kept and
 //! `AUTO_INCREMENT` makes an identity column.
 
-use sqlparser::ast::{
-    ColumnDef, ColumnOption, DataType as AstDataType, Ident, TableConstraint,
-};
+use sqlparser::ast::{ColumnDef, ColumnOption, DataType as AstDataType, Ident, TableConstraint};
 use sqlparser::tokenizer::Token;
 use trixdb_core::{DataType, DbError};
 use trixdb_frontend_support::ddl::{
@@ -76,7 +74,10 @@ mod tests {
         };
         let spec = column(&create.columns[0]).unwrap();
         assert_eq!(spec.declared_type.as_deref(), Some("int"));
-        assert_eq!(spec.identity.map(|i| i.kind), Some(IdentityKind::AutoIncrement));
+        assert_eq!(
+            spec.identity.map(|i| i.kind),
+            Some(IdentityKind::AutoIncrement)
+        );
         assert!(!spec.nullable);
     }
 }

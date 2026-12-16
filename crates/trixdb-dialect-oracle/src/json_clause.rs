@@ -13,7 +13,15 @@ use trixdb_ir::json_spec::{Act, MARK, Spec, Wrapper};
 
 const FUNCTIONS: [&str; 3] = ["JSON_VALUE", "JSON_QUERY", "JSON_EXISTS"];
 const CLAUSE_WORDS: [&str; 9] = [
-    "RETURNING", "DEFAULT", "ERROR", "NULL", "EMPTY", "TRUE", "FALSE", "WITH", "WITHOUT",
+    "RETURNING",
+    "DEFAULT",
+    "ERROR",
+    "NULL",
+    "EMPTY",
+    "TRUE",
+    "FALSE",
+    "WITH",
+    "WITHOUT",
 ];
 
 fn is_ident_byte(b: u8) -> bool {
@@ -57,7 +65,9 @@ pub fn fold(sql: &str) -> String {
             let name = name.as_bytes();
             upper[at..].starts_with(name)
                 && (at == 0 || !(is_ident_byte(upper[at - 1]) || upper[at - 1] == b'.'))
-                && !upper.get(at + name.len()).is_some_and(|b| is_ident_byte(*b))
+                && !upper
+                    .get(at + name.len())
+                    .is_some_and(|b| is_ident_byte(*b))
         }) else {
             at += 1;
             continue;
@@ -179,9 +189,6 @@ pub fn unfold_heading(heading: &str) -> String {
     out
 }
 
-
-
-
 enum Token {
     Word(String),
     /// A string literal, a parenthesised group or a symbol.
@@ -197,7 +204,9 @@ fn tokens(text: &str) -> Vec<(Token, usize, usize)> {
         if b.is_ascii_whitespace() {
             i += 1;
         } else if is_ident_byte(b) {
-            let end = (i..bytes.len()).find(|&j| !is_ident_byte(bytes[j])).unwrap_or(bytes.len());
+            let end = (i..bytes.len())
+                .find(|&j| !is_ident_byte(bytes[j]))
+                .unwrap_or(bytes.len());
             out.push((Token::Word(text[i..end].to_ascii_uppercase()), i, end));
             i = end;
         } else if b == b'\'' || b == b'"' {
@@ -262,8 +271,15 @@ pub fn parse(text: &str) -> Result<Spec, DbError> {
                     && !matches!(
                         word(i),
                         Some(
-                            "WITH" | "WITHOUT" | "ERROR" | "NULL" | "DEFAULT" | "EMPTY" | "TRUE"
-                                | "FALSE" | "TRUNCATE"
+                            "WITH"
+                                | "WITHOUT"
+                                | "ERROR"
+                                | "NULL"
+                                | "DEFAULT"
+                                | "EMPTY"
+                                | "TRUE"
+                                | "FALSE"
+                                | "TRUNCATE"
                         )
                     )
                 {
@@ -278,7 +294,11 @@ pub fn parse(text: &str) -> Result<Spec, DbError> {
                 }
             }
             Some(w @ ("WITH" | "WITHOUT")) => {
-                let mut kind = if w == "WITH" { Wrapper::Unconditional } else { Wrapper::Without };
+                let mut kind = if w == "WITH" {
+                    Wrapper::Unconditional
+                } else {
+                    Wrapper::Without
+                };
                 i += 1;
                 while let Some(next) = word(i) {
                     i += 1;
@@ -346,8 +366,6 @@ pub fn parse(text: &str) -> Result<Spec, DbError> {
     Ok(spec)
 }
 
-
-
 /// The clauses of a JSON function, ready to bind.
 pub struct LoweredClauses {
     /// The encoded clause specification the function evaluates.
@@ -405,7 +423,10 @@ mod tests {
             folded,
             "SELECT JSON_VALUE(d, '$.a', 'TRIX$JSON:RETURNING NUMBER DEFAULT 0 ON EMPTY'), x FROM t"
         );
-        assert_eq!(fold("SELECT JSON_VALUE(d, '$.a') FROM t"), "SELECT JSON_VALUE(d, '$.a') FROM t");
+        assert_eq!(
+            fold("SELECT JSON_VALUE(d, '$.a') FROM t"),
+            "SELECT JSON_VALUE(d, '$.a') FROM t"
+        );
     }
 
     #[test]
@@ -424,6 +445,9 @@ mod tests {
     #[test]
     fn heading_shows_the_original_clauses() {
         let heading = "JSON_VALUE(D,'$.A','TRIX$JSON:DEFAULT''x''ONEMPTY')";
-        assert_eq!(unfold_heading(heading), "JSON_VALUE(D,'$.A'DEFAULT'x'ONEMPTY)");
+        assert_eq!(
+            unfold_heading(heading),
+            "JSON_VALUE(D,'$.A'DEFAULT'x'ONEMPTY)"
+        );
     }
 }

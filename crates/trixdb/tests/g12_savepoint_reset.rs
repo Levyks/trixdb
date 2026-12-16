@@ -21,9 +21,7 @@ fn rollback_to_savepoint_undoes_only_later_insert() {
     session.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
     session.execute("SAVEPOINT mark", &[]).unwrap();
     session.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
-    session
-        .execute("ROLLBACK TO SAVEPOINT mark", &[])
-        .unwrap();
+    session.execute("ROLLBACK TO SAVEPOINT mark", &[]).unwrap();
     let kept = rows(&mut session, "SELECT id FROM t ORDER BY id");
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].values[0], Value::Int64(1));

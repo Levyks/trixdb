@@ -186,9 +186,7 @@ pub fn parse(sql: &str) -> Result<Option<(MultiTableInsertAst, BindLayout)>, DbE
 }
 
 /// The tables a multitable insert writes and the relations it reads.
-pub fn objects(
-    sql: &str,
-) -> Result<(Vec<ObjectName>, Vec<ObjectName>), DbError> {
+pub fn objects(sql: &str) -> Result<(Vec<ObjectName>, Vec<ObjectName>), DbError> {
     let Some((ast, _)) = parse(sql)? else {
         return Ok((Vec::new(), Vec::new()));
     };

@@ -133,7 +133,10 @@ impl OriginMap {
             .zip(old[prefix..].iter().rev())
             .take_while(|(a, b)| a.1 == b.1)
             .count();
-        let middle = common(&new[prefix..new.len() - suffix], &old[prefix..old.len() - suffix]);
+        let middle = common(
+            &new[prefix..new.len() - suffix],
+            &old[prefix..old.len() - suffix],
+        );
         let mut shared: Vec<(usize, usize)> = (0..prefix).map(|i| (i, i)).collect();
         shared.extend(middle.into_iter().map(|(x, y)| (x + prefix, y + prefix)));
         shared.extend((0..suffix).map(|i| (new.len() - suffix + i, old.len() - suffix + i)));
@@ -212,17 +215,19 @@ pub fn relocate_message(message: String, rewritten: &str, original: &str) -> Str
     let offset = OriginMap::between(rewritten, original).to_original(offset);
     let before = original.get(..offset).unwrap_or(original);
     let line = before.matches('\n').count() + 1;
-    let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
     format!("{head} at Line: {line}, Column: {column}")
 }
 
 /// Where in a stored definition's SQL a bind failure points: the first token
 /// spelling the missing table or column, else the whole text.
-pub fn source_span(
-    sql: &str,
-    grammar: &dyn sqlparser::dialect::Dialect,
-    error: &DbError,
-) -> Span {
+pub fn source_span(sql: &str, grammar: &dyn sqlparser::dialect::Dialect, error: &DbError) -> Span {
     let whole = Span {
         start: 0,
         end: u32::try_from(sql.len()).unwrap_or(u32::MAX),

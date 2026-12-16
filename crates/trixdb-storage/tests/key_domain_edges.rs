@@ -60,7 +60,11 @@ fn signed_and_unsigned_extremes() {
     ]);
     let unsigned = Domain::unsigned(64).unwrap();
     assert_keys_follow_domain(&unsigned, &signed);
-    assert!(unsigned.canonical_key(&decimal("18446744073709551616")).is_err());
+    assert!(
+        unsigned
+            .canonical_key(&decimal("18446744073709551616"))
+            .is_err()
+    );
     assert!(unsigned.canonical_key(&Value::Int64(-1)).is_err());
 }
 
@@ -124,7 +128,17 @@ fn negative_epochs_unicode_embedded_nul_and_prefixes() {
 
     let text = Domain::text(None, LengthUnit::Characters, Pad::None, CollationId::Binary).unwrap();
     let strings: Vec<Value> = [
-        "", "\0", "\0\0", "a", "a\0", "a\0b", "a\u{1}", "ab", "b", "\u{e9}", "\u{1d11e}",
+        "",
+        "\0",
+        "\0\0",
+        "a",
+        "a\0",
+        "a\0b",
+        "a\u{1}",
+        "ab",
+        "b",
+        "\u{e9}",
+        "\u{1d11e}",
     ]
     .into_iter()
     .map(|s| Value::Varchar(s.to_string()))

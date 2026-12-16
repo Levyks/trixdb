@@ -4,10 +4,10 @@
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use super::*;
+use crate::prepared::{Execution, Outcome, QueryCursor, SessionStatus};
 use trixdb_dialect_oracle::plsql::{
     DbmsOutputBuffer, HostCursor, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host,
 };
-use crate::prepared::{Execution, Outcome, QueryCursor, SessionStatus};
 
 /// Savepoint that makes a failing block undo its own work only.
 const BLOCK_SAVEPOINT: &str = "TRIXDB$BLOCK";
@@ -35,11 +35,16 @@ impl Session {
             let rights = self.effective_rights();
             if rights.is_restricted() {
                 let live = self.engine.inner.catalog.pin();
-                let cut = self.pinned_catalog.clone().unwrap_or_else(|| Arc::clone(&live));
+                let cut = self
+                    .pinned_catalog
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&live));
                 let security = cut.with_security_of(&live);
-                if let Some(code) =
-                    trixdb_dialect_oracle::routine::resolve_callable(&cut, &self.language.schema, &callee)
-                {
+                if let Some(code) = trixdb_dialect_oracle::routine::resolve_callable(
+                    &cut,
+                    &self.language.schema,
+                    &callee,
+                ) {
                     let unit = code.unit();
                     rights.check_execute(&security, &unit.owner, &unit.name)?;
                 }
@@ -56,7 +61,8 @@ impl Session {
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        trixdb_dialect_oracle::routine::resolve_callable(&catalog, &self.language.schema, name).is_some()
+        trixdb_dialect_oracle::routine::resolve_callable(&catalog, &self.language.schema, name)
+            .is_some()
     }
 
     pub(super) fn execute_block(
@@ -198,20 +204,18 @@ impl Session {
 }
 
 /// The block's OUT binds with the cursors this session opened for them.
-fn session_binds(
-    binds: Vec<PlsqlOutBind>,
-) -> Result<Vec<PlsqlOutBind<QueryCursor>>, DbError> {
+fn session_binds(binds: Vec<PlsqlOutBind>) -> Result<Vec<PlsqlOutBind<QueryCursor>>, DbError> {
     binds
         .into_iter()
         .map(|bind| {
             let value = match bind.value {
                 VarValue::Null => VarValue::Null,
                 VarValue::Scalar(value) => VarValue::Scalar(value),
-                VarValue::Cursor(cursor) => VarValue::Cursor(
-                    *cursor.into_any().downcast::<QueryCursor>().map_err(|_| {
-                        DbError::Internal("REF CURSOR not opened by this session".into())
-                    })?,
-                ),
+                VarValue::Cursor(cursor) => {
+                    VarValue::Cursor(*cursor.into_any().downcast::<QueryCursor>().map_err(
+                        |_| DbError::Internal("REF CURSOR not opened by this session".into()),
+                    )?)
+                }
             };
             Ok(PlsqlOutBind {
                 label: bind.label,
@@ -268,11 +272,7 @@ impl PlsqlHost for SessionHost<'_> {
         Ok(rows.unwrap_or_default())
     }
 
-    fn open_cursor(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<Box<dyn HostCursor>, DbError> {
+    fn open_cursor(&mut self, sql: &str, binds: &[Value]) -> Result<Box<dyn HostCursor>, DbError> {
         Ok(Box::new(self.cursor(sql, binds)?))
     }
 
@@ -299,7 +299,10 @@ impl PlsqlHost for SessionHost<'_> {
         std::mem::replace(&mut self.session.language.routine_package, package)
     }
 
-    fn stored_subprogram(&mut self, name: &str) -> Result<Option<trixdb_dialect_oracle::plsql::StoredCode>, DbError> {
+    fn stored_subprogram(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<trixdb_dialect_oracle::plsql::StoredCode>, DbError> {
         let catalog = self
             .session
             .pinned_catalog
@@ -312,7 +315,10 @@ impl PlsqlHost for SessionHost<'_> {
         ))
     }
 
-    fn enter_routine(&mut self, unit: &trixdb_dialect_oracle::plsql::UnitIdentity) -> Result<(), DbError> {
+    fn enter_routine(
+        &mut self,
+        unit: &trixdb_dialect_oracle::plsql::UnitIdentity,
+    ) -> Result<(), DbError> {
         // EXECUTE is checked for the rights running now, on the grants current
         // now; the unit then runs with its owner's rights (or the caller's
         // under AUTHID CURRENT_USER), in the language it was created in.
@@ -358,11 +364,12 @@ impl PlsqlHost for SessionHost<'_> {
             .and_then(|table| catalog.table_extras(table.id))
             .and_then(|extras| extras.materialized_query.clone());
         match (table, query) {
-            (Some(table), Some(query)) => Ok((
-                format!("\"{}\".\"{}\"", table.schema, table.name),
-                query,
+            (Some(table), Some(query)) => {
+                Ok((format!("\"{}\".\"{}\"", table.schema, table.name), query))
+            }
+            _ => Err(crate::dialect::oracle::raise::materialized_view_missing(
+                &schema, &object,
             )),
-            _ => Err(crate::dialect::oracle::raise::materialized_view_missing(&schema, &object)),
         }
     }
 }

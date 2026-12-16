@@ -58,48 +58,75 @@ fn count_of(session: &mut Session, sql: &str) -> i64 {
 /// less-than match, identical before and after CREATE INDEX.
 fn exactness_matrix(session: &mut Session, label: &str) {
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt = TIMESTAMP '2025-01-01 12:34:56.5'"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt = TIMESTAMP '2025-01-01 12:34:56.5'"
+        ),
         0,
         "{label}: fractional equality must not match"
     );
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt < TIMESTAMP '2025-01-01 12:34:56.5'"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt < TIMESTAMP '2025-01-01 12:34:56.5'"
+        ),
         1,
         "{label}: fractional less-than must match"
     );
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt <= TIMESTAMP '2025-01-01 12:34:56.5'"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt <= TIMESTAMP '2025-01-01 12:34:56.5'"
+        ),
         1,
         "{label}: fractional less-equal must match"
     );
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt > TIMESTAMP '2025-01-01 12:34:56.5'"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt > TIMESTAMP '2025-01-01 12:34:56.5'"
+        ),
         0,
         "{label}: fractional greater-than must not match"
     );
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt >= TIMESTAMP '2025-01-01 12:34:56.5'"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt >= TIMESTAMP '2025-01-01 12:34:56.5'"
+        ),
         0,
         "{label}: fractional greater-equal must not match"
     );
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt != TIMESTAMP '2025-01-01 12:34:56.5'"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt != TIMESTAMP '2025-01-01 12:34:56.5'"
+        ),
         1,
         "{label}: fractional inequality must match"
     );
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt = TIMESTAMP '2025-01-01 12:34:56'"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt = TIMESTAMP '2025-01-01 12:34:56'"
+        ),
         1,
         "{label}: whole-second equality must match"
     );
     // OR with a false literal must not change exactness (audit case).
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt = TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt = TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0"
+        ),
         0,
         "{label}: equality OR false"
     );
     assert_eq!(
-        count_of(session, "SELECT COUNT(*) FROM dtk WHERE dt < TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0"),
+        count_of(
+            session,
+            "SELECT COUNT(*) FROM dtk WHERE dt < TIMESTAMP '2025-01-01 12:34:56.5' OR 1=0"
+        ),
         1,
         "{label}: less-than OR false"
     );
@@ -111,7 +138,10 @@ fn build_exactness_fixture(engine: &Engine) -> Session {
         .execute("CREATE TABLE dtk (dt DATE, n INTEGER PRIMARY KEY)", &[])
         .unwrap();
     session
-        .execute("INSERT INTO dtk VALUES (TIMESTAMP '2025-01-01 12:34:56', 1)", &[])
+        .execute(
+            "INSERT INTO dtk VALUES (TIMESTAMP '2025-01-01 12:34:56', 1)",
+            &[],
+        )
         .unwrap();
     session.execute("COMMIT", &[]).unwrap();
     session
@@ -139,7 +169,10 @@ fn exactness_with_preexisting_index() {
         .execute("CREATE INDEX dtk_dt ON dtk(dt)", &[])
         .unwrap();
     session
-        .execute("INSERT INTO dtk VALUES (TIMESTAMP '2025-01-01 12:34:56', 1)", &[])
+        .execute(
+            "INSERT INTO dtk VALUES (TIMESTAMP '2025-01-01 12:34:56', 1)",
+            &[],
+        )
         .unwrap();
     session.execute("COMMIT", &[]).unwrap();
     exactness_matrix(&mut session, "preexisting-index");
@@ -156,19 +189,33 @@ fn date_primary_key_accepts_temporal_inserts() {
         .execute("INSERT INTO dpk VALUES (DATE '2025-01-01', 1)", &[])
         .unwrap();
     session
-        .execute("INSERT INTO dpk VALUES (TIMESTAMP '2025-01-01 12:34:56', 2)", &[])
+        .execute(
+            "INSERT INTO dpk VALUES (TIMESTAMP '2025-01-01 12:34:56', 2)",
+            &[],
+        )
         .unwrap();
     // Point lookup by exact key.
-    let rows = rows_of(&mut session, "SELECT n FROM dpk WHERE dt = DATE '2025-01-01'");
+    let rows = rows_of(
+        &mut session,
+        "SELECT n FROM dpk WHERE dt = DATE '2025-01-01'",
+    );
     assert_eq!(rows, vec![vec![Value::Int64(1)]]);
     // Fractional insertion truncates to the whole second (Oracle-verified),
     // colliding with the existing key Ã¢â‚¬â€ uniqueness after coercion.
-    let dup = session
-        .execute("INSERT INTO dpk VALUES (TIMESTAMP '2025-01-01 12:34:56.9', 3)", &[]);
-    assert!(dup.is_err(), "coerced duplicate key must be rejected: {dup:?}");
+    let dup = session.execute(
+        "INSERT INTO dpk VALUES (TIMESTAMP '2025-01-01 12:34:56.9', 3)",
+        &[],
+    );
+    assert!(
+        dup.is_err(),
+        "coerced duplicate key must be rejected: {dup:?}"
+    );
     // A fractionally distinct non-colliding key truncates and stores.
     session
-        .execute("INSERT INTO dpk VALUES (TIMESTAMP '2025-01-02 00:00:00.4', 4)", &[])
+        .execute(
+            "INSERT INTO dpk VALUES (TIMESTAMP '2025-01-02 00:00:00.4', 4)",
+            &[],
+        )
         .unwrap();
     let rows = rows_of(
         &mut session,
@@ -188,15 +235,24 @@ fn date_unique_index_enforces_coerced_uniqueness() {
         .execute("CREATE UNIQUE INDEX du_dt ON du(dt)", &[])
         .unwrap();
     session
-        .execute("INSERT INTO du VALUES (1, TIMESTAMP '2025-01-01 12:34:56')", &[])
+        .execute(
+            "INSERT INTO du VALUES (1, TIMESTAMP '2025-01-01 12:34:56')",
+            &[],
+        )
         .unwrap();
     // 12:34:56.9 truncates to the same second Ã¢â‚¬â€ must violate uniqueness.
-    let dup = session
-        .execute("INSERT INTO du VALUES (2, TIMESTAMP '2025-01-01 12:34:56.9')", &[]);
+    let dup = session.execute(
+        "INSERT INTO du VALUES (2, TIMESTAMP '2025-01-01 12:34:56.9')",
+        &[],
+    );
     assert!(dup.is_err(), "coerced duplicate must be rejected");
     // NULLs in a unique index do not conflict (Oracle semantics).
-    session.execute("INSERT INTO du VALUES (2, NULL)", &[]).unwrap();
-    session.execute("INSERT INTO du VALUES (3, NULL)", &[]).unwrap();
+    session
+        .execute("INSERT INTO du VALUES (2, NULL)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO du VALUES (3, NULL)", &[])
+        .unwrap();
 }
 
 #[test]
@@ -212,7 +268,10 @@ fn date_composite_key_and_nulls_and_pre_epoch() {
     // Oracle makes every PRIMARY KEY column implicitly NOT NULL, so the
     // NULL-key case uses a separate table with a composite secondary index.
     let null_pk = session.execute("INSERT INTO dc VALUES (2, NULL, 3)", &[]);
-    assert!(null_pk.is_err(), "NULL in a primary key column must be rejected");
+    assert!(
+        null_pk.is_err(),
+        "NULL in a primary key column must be rejected"
+    );
     session
         .execute(
             "INSERT INTO dc VALUES (1, TIMESTAMP '2025-01-01 12:34:56', 1), \
@@ -227,7 +286,9 @@ fn date_composite_key_and_nulls_and_pre_epoch() {
     session
         .execute("CREATE INDEX dn_grp_dt ON dn(grp, dt)", &[])
         .unwrap();
-    session.execute("INSERT INTO dn VALUES (2, NULL, 3)", &[]).unwrap();
+    session
+        .execute("INSERT INTO dn VALUES (2, NULL, 3)", &[])
+        .unwrap();
     session.execute("COMMIT", &[]).unwrap();
     let rows = rows_of(&mut session, "SELECT n FROM dn WHERE grp = 2");
     assert_eq!(rows.len(), 1, "NULL key component must be retrievable");
@@ -249,7 +310,10 @@ fn date_composite_key_and_nulls_and_pre_epoch() {
     );
     // NULL ordering in a secondary-indexed column: NULLs last in ASC.
     session
-        .execute("INSERT INTO dn VALUES (2, TIMESTAMP '2025-01-01 00:00:00', 4)", &[])
+        .execute(
+            "INSERT INTO dn VALUES (2, TIMESTAMP '2025-01-01 00:00:00', 4)",
+            &[],
+        )
         .unwrap();
     let rows = rows_of(&mut session, "SELECT n FROM dn WHERE grp = 2 ORDER BY dt");
     assert_eq!(
@@ -259,7 +323,10 @@ fn date_composite_key_and_nulls_and_pre_epoch() {
     );
     // Range scan across the epoch boundary.
     assert_eq!(
-        count_of(&mut session, "SELECT COUNT(*) FROM dc WHERE dt < TIMESTAMP '1970-01-01 00:00:00'"),
+        count_of(
+            &mut session,
+            "SELECT COUNT(*) FROM dc WHERE dt < TIMESTAMP '1970-01-01 00:00:00'"
+        ),
         1
     );
 }
@@ -285,7 +352,10 @@ fn date_dml_and_joins_through_index() {
         .execute("CREATE TABLE dr (id INTEGER PRIMARY KEY, dt DATE)", &[])
         .unwrap();
     session
-        .execute("INSERT INTO dr VALUES (1, TIMESTAMP '2025-01-02 10:00:00')", &[])
+        .execute(
+            "INSERT INTO dr VALUES (1, TIMESTAMP '2025-01-02 10:00:00')",
+            &[],
+        )
         .unwrap();
     session.execute("COMMIT", &[]).unwrap();
     // Equality join on DATE columns.
@@ -296,19 +366,31 @@ fn date_dml_and_joins_through_index() {
     assert_eq!(rows, vec![vec![Value::Int64(2)]]);
     // UPDATE through the indexed column.
     session
-        .execute("UPDATE dl SET dt = TIMESTAMP '2025-01-04 10:00:00' WHERE id = 3", &[])
+        .execute(
+            "UPDATE dl SET dt = TIMESTAMP '2025-01-04 10:00:00' WHERE id = 3",
+            &[],
+        )
         .unwrap();
     assert_eq!(
-        count_of(&mut session, "SELECT COUNT(*) FROM dl WHERE dt = TIMESTAMP '2025-01-04 10:00:00'"),
+        count_of(
+            &mut session,
+            "SELECT COUNT(*) FROM dl WHERE dt = TIMESTAMP '2025-01-04 10:00:00'"
+        ),
         1
     );
     assert_eq!(
-        count_of(&mut session, "SELECT COUNT(*) FROM dl WHERE dt = TIMESTAMP '2025-01-03 10:00:00'"),
+        count_of(
+            &mut session,
+            "SELECT COUNT(*) FROM dl WHERE dt = TIMESTAMP '2025-01-03 10:00:00'"
+        ),
         0
     );
     // DELETE through the indexed column.
     session
-        .execute("DELETE FROM dl WHERE dt = TIMESTAMP '2025-01-01 10:00:00'", &[])
+        .execute(
+            "DELETE FROM dl WHERE dt = TIMESTAMP '2025-01-01 10:00:00'",
+            &[],
+        )
         .unwrap();
     assert_eq!(count_of(&mut session, "SELECT COUNT(*) FROM dl"), 2);
 }
@@ -324,25 +406,33 @@ fn date_bind_probe_exactness() {
         .execute("CREATE INDEX db_dt ON db(dt)", &[])
         .unwrap();
     session
-        .execute("INSERT INTO db VALUES (1, TIMESTAMP '2025-01-01 12:34:56')", &[])
+        .execute(
+            "INSERT INTO db VALUES (1, TIMESTAMP '2025-01-01 12:34:56')",
+            &[],
+        )
         .unwrap();
     session.execute("COMMIT", &[]).unwrap();
-    let stmt = session
-        .prepare("SELECT id FROM db WHERE dt = :1")
-        .unwrap();
+    let stmt = session.prepare("SELECT id FROM db WHERE dt = :1").unwrap();
     // Fractional bind: no match.
     let frac = micros(2025, 1, 1, 12, 34, 56, 500_000);
     let result = session
         .execute_prepared(&stmt, &[Value::Timestamp(frac)])
         .unwrap();
-    let Outcome::Rows(rows) = result.outcome else { panic!() };
-    assert!(rows.into_rows().unwrap().is_empty(), "fractional bind must not match");
+    let Outcome::Rows(rows) = result.outcome else {
+        panic!()
+    };
+    assert!(
+        rows.into_rows().unwrap().is_empty(),
+        "fractional bind must not match"
+    );
     // Whole-second bind: match.
     let whole = micros(2025, 1, 1, 12, 34, 56, 0);
     let result = session
         .execute_prepared(&stmt, &[Value::Timestamp(whole)])
         .unwrap();
-    let Outcome::Rows(rows) = result.outcome else { panic!() };
+    let Outcome::Rows(rows) = result.outcome else {
+        panic!()
+    };
     assert_eq!(rows.into_rows().unwrap().len(), 1);
 }
 
@@ -356,7 +446,10 @@ fn date_keys_survive_reopen() {
             .execute("CREATE TABLE drp (dt DATE PRIMARY KEY, n INTEGER)", &[])
             .unwrap();
         session
-            .execute("INSERT INTO drp VALUES (TIMESTAMP '2025-01-01 12:34:56', 1)", &[])
+            .execute(
+                "INSERT INTO drp VALUES (TIMESTAMP '2025-01-01 12:34:56', 1)",
+                &[],
+            )
             .unwrap();
         session.execute("COMMIT", &[]).unwrap();
     }
@@ -368,7 +461,10 @@ fn date_keys_survive_reopen() {
     );
     assert_eq!(rows, vec![vec![Value::Int64(1)]]);
     assert_eq!(
-        count_of(&mut session, "SELECT COUNT(*) FROM drp WHERE dt = TIMESTAMP '2025-01-01 12:34:56.5'"),
+        count_of(
+            &mut session,
+            "SELECT COUNT(*) FROM drp WHERE dt = TIMESTAMP '2025-01-01 12:34:56.5'"
+        ),
         0
     );
 }
@@ -396,10 +492,17 @@ fn date_descending_index_column() {
     let rows = rows_of(&mut session, "SELECT id FROM dd ORDER BY dt DESC");
     assert_eq!(
         rows,
-        vec![vec![Value::Int64(2)], vec![Value::Int64(3)], vec![Value::Int64(1)]]
+        vec![
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)],
+            vec![Value::Int64(1)]
+        ]
     );
     assert_eq!(
-        count_of(&mut session, "SELECT COUNT(*) FROM dd WHERE dt < TIMESTAMP '2025-01-02 10:00:00.5'"),
+        count_of(
+            &mut session,
+            "SELECT COUNT(*) FROM dd WHERE dt < TIMESTAMP '2025-01-02 10:00:00.5'"
+        ),
         2,
         "Jan-1 and the whole-second Jan-2 rows are both below Jan-2 10:00:00.5"
     );

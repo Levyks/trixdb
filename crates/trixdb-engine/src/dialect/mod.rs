@@ -5,17 +5,15 @@
 
 pub use trixdb_dialect_mysql as mysql;
 pub use trixdb_dialect_oracle as oracle;
-pub use trixdb_ir::dialect::{
-    DialectSemantics, ParamSlot, SEMANTICS_VERSION,
-};
+pub use trixdb_ir::dialect::{DialectSemantics, ParamSlot, SEMANTICS_VERSION};
 
 use std::borrow::Cow;
 
 use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectName, Query, TableFactor};
 use trixdb_core::Dialect;
-use trixdb_frontend_support::script::ProceduralEntry;
 use trixdb_frontend_support::ddl::{ColumnChange, ColumnSpec, ConstraintSpec};
 use trixdb_frontend_support::lower::{LowerHost, RelationShapes};
+use trixdb_frontend_support::script::ProceduralEntry;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, BuiltinDef};
 
@@ -287,12 +285,7 @@ impl Frontend {
     }
 
     /// The arguments this frontend supplies for the ones a builtin call omits.
-    pub fn default_arguments<H: LowerHost>(
-        &self,
-        host: &H,
-        name: &str,
-        args: &mut Vec<BoundExpr>,
-    ) {
+    pub fn default_arguments<H: LowerHost>(&self, host: &H, name: &str, args: &mut Vec<BoundExpr>) {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::lower::default_arguments(host, name, args),
             Self::MySql(_) => {}
@@ -308,7 +301,9 @@ impl Frontend {
         match self {
             Self::Oracle(_) => {
                 match trixdb_dialect_oracle::outer_join::lower_query(query, shapes)? {
-                    Cow::Borrowed(query) => trixdb_dialect_oracle::rowid::lower_query(query, shapes),
+                    Cow::Borrowed(query) => {
+                        trixdb_dialect_oracle::rowid::lower_query(query, shapes)
+                    }
                     Cow::Owned(joined) => Ok(Cow::Owned(
                         trixdb_dialect_oracle::rowid::lower_query(&joined, shapes)?.into_owned(),
                     )),
@@ -362,18 +357,12 @@ impl Frontend {
         default_on_null: bool,
     ) -> Result<ColumnChange, trixdb_core::DbError> {
         match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::table::change(
-                column,
-                data_type,
-                options,
-                default_on_null,
-            ),
-            Self::MySql(_) => trixdb_dialect_mysql::table::change(
-                column,
-                data_type,
-                options,
-                default_on_null,
-            ),
+            Self::Oracle(_) => {
+                trixdb_dialect_oracle::table::change(column, data_type, options, default_on_null)
+            }
+            Self::MySql(_) => {
+                trixdb_dialect_mysql::table::change(column, data_type, options, default_on_null)
+            }
         }
     }
 
@@ -497,21 +486,14 @@ impl Frontend {
 
     /// The written text of a stored view query, valid for this frontend.
     pub fn view_query_text(&self, source: &str, query: &Query) -> String {
-        trixdb_frontend_support::stored_text::view_query(
-            source,
-            query,
-            self.grammar(),
-            &|text| self.parse_select_query(text),
-        )
+        trixdb_frontend_support::stored_text::view_query(source, query, self.grammar(), &|text| {
+            self.parse_select_query(text)
+        })
     }
 }
 
 /// Byte span of a missing object name in stored SQL under `dialect`.
-pub fn source_span(
-    sql: &str,
-    dialect: Dialect,
-    error: &trixdb_core::DbError,
-) -> trixdb_core::Span {
+pub fn source_span(sql: &str, dialect: Dialect, error: &trixdb_core::DbError) -> trixdb_core::Span {
     Frontend::for_dialect(dialect).source_span(sql, error)
 }
 
@@ -533,7 +515,9 @@ pub fn object_name_parts_for_dialect(
 
 /// Split normalized name parts into `(schema, object)`.
 pub fn resolve_schema_name(parts: &[String], config: &dyn BindConfig) -> (String, String) {
-    config.frontend().resolve_schema_name(parts, config.schema())
+    config
+        .frontend()
+        .resolve_schema_name(parts, config.schema())
 }
 
 /// Normalize one parsed identifier to its canonical lookup key.
@@ -634,15 +618,9 @@ mod stored_text_tests {
     fn defaults_and_checks_keep_the_written_text() {
         let sql = "CREATE TABLE t (a NUMBER DEFAULT 1  +  /* one */ 2 NOT NULL, \
                    b NUMBER DEFAULT 1+2, CONSTRAINT c CHECK (a>0   AND b>0))";
-        assert_eq!(
-            written(sql, Some("A"), "1 + 2"),
-            "1  +  /* one */ 2"
-        );
+        assert_eq!(written(sql, Some("A"), "1 + 2"), "1  +  /* one */ 2");
         assert_eq!(written(sql, Some("B"), "1 + 2"), "1+2");
-        assert_eq!(
-            written(sql, Some("C"), "a > 0 AND b > 0"),
-            "a>0   AND b>0"
-        );
+        assert_eq!(written(sql, Some("C"), "a > 0 AND b > 0"), "a>0   AND b>0");
     }
 
     #[test]

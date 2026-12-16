@@ -1,8 +1,6 @@
 //! Oracle column and constraint lowering.
 
-use sqlparser::ast::{
-    ColumnDef, ColumnOption, DataType as AstDataType, Ident, TableConstraint,
-};
+use sqlparser::ast::{ColumnDef, ColumnOption, DataType as AstDataType, Ident, TableConstraint};
 use sqlparser::tokenizer::Token;
 use trixdb_core::{DataType, DbError};
 use trixdb_frontend_support::ddl::{
@@ -58,7 +56,13 @@ pub fn change<'a>(
     options: impl IntoIterator<Item = &'a ColumnOption>,
     default_on_null: bool,
 ) -> Result<ColumnChange, DbError> {
-    lower_change(&Rules { hints: None }, column, data_type, options, default_on_null)
+    lower_change(
+        &Rules { hints: None },
+        column,
+        data_type,
+        options,
+        default_on_null,
+    )
 }
 
 pub fn constraint(constraint: &TableConstraint) -> Result<ConstraintSpec, DbError> {

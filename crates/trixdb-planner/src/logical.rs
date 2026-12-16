@@ -256,9 +256,12 @@ impl<P: PlanPayload> LogicalPlan<P> {
             Self::SysRelScan(sys) => &sys.columns,
             Self::View(v) => &v.query.output_schema,
             Self::Selection { input, .. } => input.output_schema(),
-            Self::Aggregate { physical_schema, .. } | Self::Project { physical_schema, .. } => {
-                physical_schema
+            Self::Aggregate {
+                physical_schema, ..
             }
+            | Self::Project {
+                physical_schema, ..
+            } => physical_schema,
         }
     }
 }

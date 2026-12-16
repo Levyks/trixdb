@@ -28,8 +28,16 @@ fn both_loopback_functions_agree_on_one_address_table() {
     ] {
         let ip: IpAddr = ip.parse().unwrap();
         assert_eq!(trixdb_engine::is_literal_loopback(ip), loopback, "sql {ip}");
-        assert_eq!(tnswire::credentials::is_literal_loopback(ip), loopback, "wire {ip}");
+        assert_eq!(
+            tnswire::credentials::is_literal_loopback(ip),
+            loopback,
+            "wire {ip}"
+        );
         let addr = SocketAddr::new(ip, 1521);
-        assert_eq!(validate_listener_bind(addr, &development).is_ok(), loopback, "policy {ip}");
+        assert_eq!(
+            validate_listener_bind(addr, &development).is_ok(),
+            loopback,
+            "policy {ip}"
+        );
     }
 }

@@ -4,7 +4,7 @@
 //! duplicate objects.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(session: &mut trixdb_engine::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -73,16 +73,13 @@ fn case_fold_collision_is_a_duplicate_object() {
         .execute("CREATE TABLE collide(id INTEGER)", &[])
         .unwrap();
     // Unquoted fold collides with the existing object.
-    let dup = session
-        .execute("CREATE TABLE COLLIDE(id INTEGER)", &[]);
+    let dup = session.execute("CREATE TABLE COLLIDE(id INTEGER)", &[]);
     assert!(dup.is_err(), "fold-colliding CREATE TABLE must fail");
     // Quoted exact uppercase is the same canonical object Ã¢â‚¬â€ also a duplicate.
-    let dup_quoted = session
-        .execute(r#"CREATE TABLE "COLLIDE"(id INTEGER)"#, &[]);
+    let dup_quoted = session.execute(r#"CREATE TABLE "COLLIDE"(id INTEGER)"#, &[]);
     assert!(dup_quoted.is_err());
     // Columns: `id` and `ID` in one table fold to the same canonical column.
-    let cols = session
-        .execute("CREATE TABLE colcollide(id INTEGER, ID INTEGER)", &[]);
+    let cols = session.execute("CREATE TABLE colcollide(id INTEGER, ID INTEGER)", &[]);
     assert!(cols.is_err(), "fold-colliding columns must fail");
 }
 
@@ -130,7 +127,10 @@ fn output_labels_use_canonical_spelling() {
             &[],
         )
         .unwrap();
-    let Outcome::Rows(result) = session.execute("SELECT mycol FROM lbl", &[]).unwrap().outcome
+    let Outcome::Rows(result) = session
+        .execute("SELECT mycol FROM lbl", &[])
+        .unwrap()
+        .outcome
     else {
         panic!("expected rows");
     };

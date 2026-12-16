@@ -72,9 +72,7 @@ fn indexed_vs_forced_generic_parity_with_path_witness() {
     s.commit().unwrap();
 
     // Default (indexed) execution
-    let mut c_idx = s
-        .query("SELECT id FROM items WHERE id = 7", &[])
-        .unwrap();
+    let mut c_idx = s.query("SELECT id FROM items WHERE id = 7", &[]).unwrap();
     let r_idx = c_idx.next_row().unwrap().unwrap();
     assert_eq!(r_idx.values, vec![Value::Int64(7)]);
 
@@ -84,9 +82,7 @@ fn indexed_vs_forced_generic_parity_with_path_witness() {
         ..PlanControls::default()
     };
     s.set_plan_controls(controls);
-    let mut c_gen = s
-        .query("SELECT id FROM items WHERE id = 7", &[])
-        .unwrap();
+    let mut c_gen = s.query("SELECT id FROM items WHERE id = 7", &[]).unwrap();
     let r_gen = c_gen.next_row().unwrap().unwrap();
     assert_eq!(r_gen.values, vec![Value::Int64(7)]);
 }

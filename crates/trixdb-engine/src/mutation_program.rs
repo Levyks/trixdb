@@ -17,8 +17,8 @@ use trixdb_planner::access::{AccessTemplate, choose_access, partition_bounds};
 use crate::catalog::CatalogState;
 use crate::config::LanguageState;
 use crate::dml::CompiledTarget;
-use trixdb_ir::expr::{ExprRef, ExprKind, BoundExpr, child_exprs};
 use crate::expr::ScalarSubqueryCapture;
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, child_exprs};
 
 /// The expressions one execution evaluates.
 #[derive(Clone)]
@@ -112,15 +112,21 @@ impl WriteProgram {
                 .map(|(expr, descending)| Ok((fill(expr)?, *descending)))
                 .collect::<Result<_, DbError>>()?,
             limit: exprs.limit.as_ref().map(&fill).transpose()?,
-            returning: exprs.returning.iter().map(&fill).collect::<Result<_, _>>()?,
+            returning: exprs
+                .returning
+                .iter()
+                .map(&fill)
+                .collect::<Result<_, _>>()?,
         }))
     }
 }
 
 fn has_slot<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
     let expr = expr.into();
-    matches!(expr.node(), ExprKind::BindSlot { .. } | ExprKind::RuntimeSlot { .. })
-        || child_exprs(expr).into_iter().any(has_slot)
+    matches!(
+        expr.node(),
+        ExprKind::BindSlot { .. } | ExprKind::RuntimeSlot { .. }
+    ) || child_exprs(expr).into_iter().any(has_slot)
 }
 
 /// What a program was compiled against.

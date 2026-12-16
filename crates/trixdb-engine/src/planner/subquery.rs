@@ -5,10 +5,10 @@ use std::sync::{Arc, OnceLock};
 use sqlparser::ast::Expr;
 use trixdb_core::{DataType, DbError};
 
-use trixdb_executor::operators::ScalarSubqueryEvaluator;
-use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSubquerySpec};
-use trixdb_ir::expr::SubqueryHandle;
 use crate::expr::ScalarSubqueryCapture;
+use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSubquerySpec};
+use trixdb_executor::operators::ScalarSubqueryEvaluator;
+use trixdb_ir::expr::SubqueryHandle;
 
 use super::semijoin::SemiJoinPlan;
 use super::{QueryProgram, ReadContext, analyze_query_column_usage, bind};
@@ -86,16 +86,18 @@ pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
             expr_has_subquery_syntax(expr) || list.iter().any(expr_has_subquery_syntax)
         }
         E::Function(func) => match &func.args {
-            sqlparser::ast::FunctionArguments::List(list) => list.args.iter().any(|arg| match arg {
-                sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e)) => {
-                    expr_has_subquery_syntax(e)
-                }
-                sqlparser::ast::FunctionArg::Named {
-                    arg: sqlparser::ast::FunctionArgExpr::Expr(e),
-                    ..
-                } => expr_has_subquery_syntax(e),
-                _ => false,
-            }),
+            sqlparser::ast::FunctionArguments::List(list) => {
+                list.args.iter().any(|arg| match arg {
+                    sqlparser::ast::FunctionArg::Unnamed(
+                        sqlparser::ast::FunctionArgExpr::Expr(e),
+                    ) => expr_has_subquery_syntax(e),
+                    sqlparser::ast::FunctionArg::Named {
+                        arg: sqlparser::ast::FunctionArgExpr::Expr(e),
+                        ..
+                    } => expr_has_subquery_syntax(e),
+                    _ => false,
+                })
+            }
             _ => false,
         },
         E::Case {
@@ -106,11 +108,10 @@ pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
         } => {
             operand.as_deref().is_some_and(expr_has_subquery_syntax)
                 || conditions.iter().any(|when| {
-                    expr_has_subquery_syntax(&when.condition) || expr_has_subquery_syntax(&when.result)
+                    expr_has_subquery_syntax(&when.condition)
+                        || expr_has_subquery_syntax(&when.result)
                 })
-                || else_result
-                    .as_deref()
-                    .is_some_and(expr_has_subquery_syntax)
+                || else_result.as_deref().is_some_and(expr_has_subquery_syntax)
         }
         _ => false,
     }
@@ -216,7 +217,13 @@ pub(crate) fn build_subquery_specs(
             None => probe_schema[0].data_type.clone(),
         };
         let correlated = routine.is_some() || outer_read;
-        let simple_plan = if routine.is_some() || capture.list || ctx.instr.as_ref().is_some_and(|i| i.controls.force_base_scan) {
+        let simple_plan = if routine.is_some()
+            || capture.list
+            || ctx
+                .instr
+                .as_ref()
+                .is_some_and(|i| i.controls.force_base_scan)
+        {
             None
         } else {
             program
@@ -245,7 +252,9 @@ pub(crate) fn build_subquery_specs(
     Ok((specs, slot_types))
 }
 
-pub(crate) fn subquery_runtime(ctx: &ReadContext<'_, '_>) -> Result<ScalarSubqueryRuntime, DbError> {
+pub(crate) fn subquery_runtime(
+    ctx: &ReadContext<'_, '_>,
+) -> Result<ScalarSubqueryRuntime, DbError> {
     let storage = ctx.storage.clone().ok_or_else(|| {
         DbError::Unsupported("subqueries are not supported in this execution context".into())
     })?;

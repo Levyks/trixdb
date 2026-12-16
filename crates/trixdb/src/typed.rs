@@ -213,12 +213,10 @@ impl<'a> ValueRef<'a> {
             } => (
                 Value::IntervalDs(*micros),
                 match (day_precision, fraction_precision) {
-                    (Some(day_precision), Some(fraction_precision)) => {
-                        Some(DataType::IntervalDs {
-                            day_precision: *day_precision,
-                            fraction_precision: *fraction_precision,
-                        })
-                    }
+                    (Some(day_precision), Some(fraction_precision)) => Some(DataType::IntervalDs {
+                        day_precision: *day_precision,
+                        fraction_precision: *fraction_precision,
+                    }),
                     _ => None,
                 },
             ),
@@ -515,7 +513,21 @@ macro_rules! typed_binds {
     };
 }
 typed_binds!(
-    i8, i16, i32, i64, u8, u16, u32, u64, f64, bool, &str, String, &[u8], Vec<u8>, Decimal,
+    i8,
+    i16,
+    i32,
+    i64,
+    u8,
+    u16,
+    u32,
+    u64,
+    f64,
+    bool,
+    &str,
+    String,
+    &[u8],
+    Vec<u8>,
+    Decimal,
 );
 impl TypedBind for Param<'_> {}
 
@@ -601,10 +613,7 @@ impl<'r> FromCell<'r> for i32 {
     fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
         let v = i64::from_cell(value, desc)?;
         i32::try_from(v).map_err(|_| {
-            DbError::TypeMismatch(format!(
-                "column '{}' value {v} overflows i32",
-                desc.name
-            ))
+            DbError::TypeMismatch(format!("column '{}' value {v} overflows i32", desc.name))
         })
     }
 }
@@ -766,14 +775,12 @@ impl<'r> RowRef<'r> {
     }
 
     pub fn get_idx<T: FromCell<'r>>(&self, idx: usize) -> Result<T, DbError> {
-        let desc = self
-            .schema
-            .get(idx)
-            .ok_or_else(|| DbError::ColumnNotFound(format!("column ordinal {idx} out of bounds")))?;
-        let val = self
-            .values
-            .get(idx)
-            .ok_or_else(|| DbError::ColumnNotFound(format!("row value ordinal {idx} out of bounds")))?;
+        let desc = self.schema.get(idx).ok_or_else(|| {
+            DbError::ColumnNotFound(format!("column ordinal {idx} out of bounds"))
+        })?;
+        let val = self.values.get(idx).ok_or_else(|| {
+            DbError::ColumnNotFound(format!("row value ordinal {idx} out of bounds"))
+        })?;
         T::from_cell(ValueRef::from_value(val), desc)
     }
 
@@ -833,7 +840,9 @@ impl OwnedRow {
     }
 
     pub fn into_row(self) -> Row {
-        Row { values: self.values }
+        Row {
+            values: self.values,
+        }
     }
 }
 

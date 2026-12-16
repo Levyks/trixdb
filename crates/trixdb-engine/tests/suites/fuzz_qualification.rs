@@ -60,9 +60,9 @@ fn catalog_codecs_never_panic_on_malformed_bytes() {
 #[test]
 fn parser_and_bind_scanner_never_panic_on_fuzzed_sql() {
     let fragments = [
-        "SELECT", ":", "?", "$", "1", "x", "(", ")", ",", "'a'", "\"q\"", "/*", "*/", "--",
-        "\n", "FROM", "DUAL", "WHERE", "=", "AND", "NOT", "BETWEEN", "NULL", "OR", "||",
-        "q'[", "]'", ";", "`", "N'", "x'00'", "CAST", "AS", "INTERVAL", "DATE", "''", "@",
+        "SELECT", ":", "?", "$", "1", "x", "(", ")", ",", "'a'", "\"q\"", "/*", "*/", "--", "\n",
+        "FROM", "DUAL", "WHERE", "=", "AND", "NOT", "BETWEEN", "NULL", "OR", "||", "q'[", "]'",
+        ";", "`", "N'", "x'00'", "CAST", "AS", "INTERVAL", "DATE", "''", "@",
     ];
     let mut rng = Rng(0x243f_6a88_85a3_08d3);
     for _ in 0..2500 {
@@ -106,7 +106,9 @@ fn key_and_row_decoders_never_panic_on_malformed_bytes() {
         },
         DataType::Json,
         DataType::Uuid,
-        DataType::Enum { members: vec!["a".into(), "b".into()] },
+        DataType::Enum {
+            members: vec!["a".into(), "b".into()],
+        },
     ];
     let mut rng = Rng(0x1319_8a2e_0370_7344);
     for _ in 0..1200 {

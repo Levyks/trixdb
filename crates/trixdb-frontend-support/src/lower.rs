@@ -67,11 +67,7 @@ pub trait LowerHost {
     fn timestamp_format(&self) -> Option<&str>;
 
     /// The positional arguments of a call; `*` is skipped.
-    fn arguments(
-        &mut self,
-        function: &Function,
-        scope: &Scope,
-    ) -> Result<Vec<BoundExpr>, DbError> {
+    fn arguments(&mut self, function: &Function, scope: &Scope) -> Result<Vec<BoundExpr>, DbError> {
         let FunctionArguments::List(list) = &function.args else {
             return Ok(Vec::new());
         };
@@ -106,11 +102,9 @@ pub fn call_name(function: &Function) -> Option<(Option<&str>, String)> {
 /// Refuse the clauses of a JSON call a frontend does not lower.
 pub fn reject_json_clauses(function: &Function, name: &str) -> Result<(), DbError> {
     match &function.args {
-        FunctionArguments::List(list) if !list.clauses.is_empty() => {
-            Err(DbError::Unsupported(format!(
-                "{name} clauses (RETURNING, ON ERROR, wrappers) are not supported"
-            )))
-        }
+        FunctionArguments::List(list) if !list.clauses.is_empty() => Err(DbError::Unsupported(
+            format!("{name} clauses (RETURNING, ON ERROR, wrappers) are not supported"),
+        )),
         _ => Ok(()),
     }
 }

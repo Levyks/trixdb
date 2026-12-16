@@ -1,6 +1,5 @@
 //! INSERT, UPDATE, and DELETE execution.
 
-use trixdb_frontend_support::{CatalogScope, DefinitionNotes};
 use crate::config::CreationContextExt as _;
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,
@@ -8,29 +7,32 @@ use sqlparser::ast::{
     Update,
 };
 use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
+use trixdb_frontend_support::{CatalogScope, DefinitionNotes};
 use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
 
-use crate::catalog::{ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids};
+use crate::catalog::{
+    ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids,
+};
 use crate::config::LanguageState;
-use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
-use crate::expr::{Binder, ScalarSubqueryCapture};
-use crate::subquery_runner::DmlSubqueryEvaluator;
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
-use trixdb_ir::{Scope, ScopeColumn};
 use crate::dialect::normalize_ident;
+use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::expr::{Binder, ScalarSubqueryCapture};
+use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
+use crate::rowstore::find_or_create_partition;
+use crate::subquery_runner::DmlSubqueryEvaluator;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
 use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
-use crate::dialect::{object_name_parts, resolve_schema_name};
-use crate::rowstore::find_or_create_partition;
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
-use trixdb_ir::access::AccessPath;
-use trixdb_planner::access::AccessTemplate;
 use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
 };
+use trixdb_ir::access::AccessPath;
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
+use trixdb_ir::{Scope, ScopeColumn};
+use trixdb_planner::access::AccessTemplate;
 use trixdb_rowstore::values::{coerce_column, localize};
 
 /// Distinguishes how an INSERT input cell was supplied (Q2.1). The states
@@ -221,12 +223,7 @@ fn update_row_effects(
     constraints.row_written(new_values)?;
     constraints.row_replaced(old_values);
     if in_place {
-        trixdb_executor::rewrite_visible_payload(
-            txn,
-            partition,
-            key.to_vec(),
-            new_values,
-        )?;
+        trixdb_executor::rewrite_visible_payload(txn, partition, key.to_vec(), new_values)?;
         return Ok(());
     }
     if let Some(deferred) = deferred {
@@ -320,7 +317,10 @@ impl<'a> TableWriter<'a> {
         env: &WriteEnv<'a>,
         table: std::sync::Arc<TableDef>,
     ) -> Result<Self, DbError> {
-        Self::compiled(env, CompiledTarget::compile(env.catalog, table, &env.rights.output)?)
+        Self::compiled(
+            env,
+            CompiledTarget::compile(env.catalog, table, &env.rights.output)?,
+        )
     }
 
     fn compiled(env: &WriteEnv<'a>, target: CompiledTarget) -> Result<Self, DbError> {
@@ -349,11 +349,7 @@ impl<'a> TableWriter<'a> {
     }
 
     /// Store the images a deferring statement replaced.
-    fn store_deferred(
-        &mut self,
-        txn: &mut Transaction,
-        env: &WriteEnv<'_>,
-    ) -> Result<(), DbError> {
+    fn store_deferred(&mut self, txn: &mut Transaction, env: &WriteEnv<'_>) -> Result<(), DbError> {
         let Some(deferred) = self.deferred.as_mut() else {
             return Ok(());
         };
@@ -380,7 +376,10 @@ impl<'a> TableWriter<'a> {
     }
 
     /// Call once a row's sequence values are allocated, before its triggers.
-    pub(crate) fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
+    pub(crate) fn observe_sequences(
+        &self,
+        currval: &mut trixdb_executor::seqproj::SequenceCurrval,
+    ) {
         if let Some(triggers) = &self.triggers {
             triggers.observe_sequences(currval);
         }
@@ -722,18 +721,17 @@ fn apply_referential_actions<'a>(
                     continue;
                 };
                 // A trigger of this action may have re-pointed the row.
-                if key.columns.iter().any(|slot| old[*slot] != row.values[*slot]) {
+                if key
+                    .columns
+                    .iter()
+                    .any(|slot| old[*slot] != row.values[*slot])
+                {
                     continue;
                 }
                 match key.on_delete {
-                    DeleteRule::SetNull => writer.set_null(
-                        txn,
-                        env,
-                        row.partition,
-                        &row.key,
-                        &old,
-                        &key.columns,
-                    )?,
+                    DeleteRule::SetNull => {
+                        writer.set_null(txn, env, row.partition, &row.key, &old, &key.columns)?
+                    }
                     _ => writer.delete(txn, row.partition, row.key, &old)?,
                 }
             }
@@ -811,8 +809,12 @@ fn values_row(
             ValuesCell::Default => None,
         })
         .collect();
-    let materialized =
-        trixdb_executor::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
+    let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
+        storage,
+        catalog,
+        &exprs,
+        sequence_currval,
+    )?;
     let empty = Row::new(Vec::new());
     let mut values = materialized.iter();
     row.iter()
@@ -869,13 +871,12 @@ pub(crate) fn insert_tracked(
             rows.into_iter().map(PendingRow::Cells).collect(),
             Vec::new(),
         ),
-        InsertInputRows::Exprs { rows, captures } => (
-            rows.into_iter().map(PendingRow::Exprs).collect(),
-            captures,
-        ),
+        InsertInputRows::Exprs { rows, captures } => {
+            (rows.into_iter().map(PendingRow::Exprs).collect(), captures)
+        }
     };
-    let value_frozen = (!value_captures.is_empty())
-        .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
+    let value_frozen =
+        (!value_captures.is_empty()).then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut value_subq_eval = match &value_frozen {
         None => None,
         Some(frozen) => Some(DmlSubqueryEvaluator::new(
@@ -895,14 +896,12 @@ pub(crate) fn insert_tracked(
 
     let needs_rowid = program.needs_rowid;
     let first_rowid = if needs_rowid && !rows.is_empty() {
-        Some(
-            allocate_table_rowids(
-                storage,
-                table.id,
-                u64::try_from(rows.len())
-                    .map_err(|_| DbError::Internal("insert row count overflow".into()))?,
-            )?,
-        )
+        Some(allocate_table_rowids(
+            storage,
+            table.id,
+            u64::try_from(rows.len())
+                .map_err(|_| DbError::Internal("insert row count overflow".into()))?,
+        )?)
     } else {
         None
     };
@@ -957,8 +956,7 @@ pub(crate) fn insert_tracked(
                 &mut value_subq_eval,
             )?,
         };
-        let mut row = program
-            .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
+        let mut row = program.prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
         writer.observe_sequences(sequence_currval);
         writer.before_insert(txn, &mut row)?;
         if let Some(upsert) = &upsert {
@@ -1090,9 +1088,14 @@ impl VirtualColumns {
                         version: table.definition_version,
                         column: *index,
                     };
-                    let mut binder =
-                        Binder::new(&[], &config, trixdb_frontend_support::bind::BindLayout::empty());
-                    let bound = config.frontend().cached_expression(catalog, key, sql)
+                    let mut binder = Binder::new(
+                        &[],
+                        &config,
+                        trixdb_frontend_support::bind::BindLayout::empty(),
+                    );
+                    let bound = config
+                        .frontend()
+                        .cached_expression(catalog, key, sql)
                         .and_then(|expr| binder.bind(&expr, &scope))
                         .map_err(|error| {
                             output.note_definition(
@@ -1147,13 +1150,17 @@ fn check_assignable(
     column: usize,
 ) -> Result<(), DbError> {
     if virtuals.contains(column) {
-        return Err(DbError::Rule(trixdb_core::Rule::VirtualColumnWrite(trixdb_core::WriteKind::Update)));
+        return Err(DbError::Rule(trixdb_core::Rule::VirtualColumnWrite(
+            trixdb_core::WriteKind::Update,
+        )));
     }
     if catalog
         .column_identity(table.id, &table.columns[column].name)
         .is_some_and(|identity| identity.generation == IdentityGeneration::Always)
     {
-        return Err(DbError::Rule(trixdb_core::Rule::IdentityAlwaysWrite(trixdb_core::WriteKind::Update)));
+        return Err(DbError::Rule(trixdb_core::Rule::IdentityAlwaysWrite(
+            trixdb_core::WriteKind::Update,
+        )));
     }
     Ok(())
 }
@@ -1196,13 +1203,8 @@ impl InsertProgram {
             .table(&schema, &name)
             .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
         let target_columns = insert_target_columns(&table, insert, config)?;
-        let mut program = compile_insert_program_for_columns(
-            table,
-            target_columns,
-            catalog,
-            config,
-            output,
-        )?;
+        let mut program =
+            compile_insert_program_for_columns(table, target_columns, catalog, config, output)?;
         program.offset_minutes = config.time_zone_minutes;
         Ok(program)
     }
@@ -1270,10 +1272,14 @@ impl InsertProgram {
                 InputCell::Omitted | InputCell::DefaultKeyword => None,
             };
             if supplied.is_some() && self.virtuals.contains(index) {
-                return Err(DbError::Rule(trixdb_core::Rule::VirtualColumnWrite(trixdb_core::WriteKind::Insert)));
+                return Err(DbError::Rule(trixdb_core::Rule::VirtualColumnWrite(
+                    trixdb_core::WriteKind::Insert,
+                )));
             }
             if supplied.is_some() && self.always[index] {
-                return Err(DbError::Rule(trixdb_core::Rule::IdentityAlwaysWrite(trixdb_core::WriteKind::Insert)));
+                return Err(DbError::Rule(trixdb_core::Rule::IdentityAlwaysWrite(
+                    trixdb_core::WriteKind::Insert,
+                )));
             }
             let auto = self.auto.as_ref().filter(|(at, _)| *at == index);
             let generates = |value: &Value| match auto {
@@ -1442,10 +1448,13 @@ fn insert_input_rows(
                         .map(|cell| match cell {
                             ValuesCell::Default => Ok(ValuesCell::Default),
                             ValuesCell::Expr(expr) => Ok(ValuesCell::Expr(
-                                trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![expr], catalog)?
-                                    .into_iter()
-                                    .next()
-                                    .expect("one in one out"),
+                                trixdb_executor::seqproj::resolve_dml_sequence_refs(
+                                    vec![expr],
+                                    catalog,
+                                )?
+                                .into_iter()
+                                .next()
+                                .expect("one in one out"),
                             )),
                         })
                         .collect::<Result<Vec<_>, DbError>>()
@@ -1473,15 +1482,13 @@ fn insert_input_rows(
                 return Err(insert_arity_error(schema.len(), width));
             }
             let rows = match deferred {
-                Some(deferred) => {
-                    trixdb_executor::seqproj::evaluate_deferred_projection(
-                        storage,
-                        catalog,
-                        &deferred,
-                        rows,
-                        sequence_currval,
-                    )?
-                }
+                Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
+                    storage,
+                    catalog,
+                    &deferred,
+                    rows,
+                    sequence_currval,
+                )?,
                 None => rows,
             };
             Ok(InsertInputRows::Values(
@@ -1561,7 +1568,10 @@ fn bind_dml_expr(
             alias,
         )
     });
-    binder.bind(lowered.as_deref().unwrap_or(routine_lowered.as_ref()), scope)
+    binder.bind(
+        lowered.as_deref().unwrap_or(routine_lowered.as_ref()),
+        scope,
+    )
 }
 
 fn compile_update(
@@ -1607,7 +1617,9 @@ fn compile_update(
             &scope,
             catalog,
             config,
-            rowid_address.as_ref().map(|address| (address, rowid_alias.as_deref())),
+            rowid_address
+                .as_ref()
+                .map(|address| (address, rowid_alias.as_deref())),
         )?;
         assignments.push((column_idx, expr));
     }
@@ -1622,7 +1634,9 @@ fn compile_update(
                 &scope,
                 catalog,
                 config,
-                rowid_address.as_ref().map(|address| (address, rowid_alias.as_deref())),
+                rowid_address
+                    .as_ref()
+                    .map(|address| (address, rowid_alias.as_deref())),
             )
         })
         .transpose()?;
@@ -1703,7 +1717,9 @@ fn compile_delete(
                 &scope,
                 catalog,
                 config,
-                rowid_address.as_ref().map(|address| (address, rowid_alias.as_deref())),
+                rowid_address
+                    .as_ref()
+                    .map(|address| (address, rowid_alias.as_deref())),
             )
         })
         .transpose()?;
@@ -1764,7 +1780,14 @@ pub(crate) fn update_tracked(
     }
     let returned = env.collector(update.returning.is_some())?;
     let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
-        compile_update(catalog, config, inputs, update, deferred, &env.rights.output)
+        compile_update(
+            catalog,
+            config,
+            inputs,
+            update,
+            deferred,
+            &env.rights.output,
+        )
     })?;
     let exprs = program.instantiate(binds, config, env.slots)?;
     let WriteExprs {
@@ -1788,12 +1811,10 @@ pub(crate) fn update_tracked(
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
     let access = program.access(predicate.as_ref(), binds, config, env.slots)?;
-    let partitions =
-        partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
+    let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
-    let frozen = (!captures.is_empty())
-        .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
+    let frozen = (!captures.is_empty()).then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut subq_eval = match &frozen {
         None => None,
         Some(frozen) => Some(DmlSubqueryEvaluator::new(
@@ -1889,8 +1910,12 @@ pub(crate) fn update_tracked(
         let mut eval_row = original.clone();
         let exprs: Vec<trixdb_ir::expr::BoundExpr> =
             assignments.iter().map(|(_, expr)| expr.clone()).collect();
-        let materialized =
-            trixdb_executor::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
+        let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
+            storage,
+            catalog,
+            &exprs,
+            sequence_currval,
+        )?;
         for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
             // Oracle evaluates all assignments against the old row (parallel
             // semantics); MySQL single-table UPDATE is left-to-right.
@@ -1972,7 +1997,14 @@ pub(crate) fn delete_tracked(
     }
     let returned = env.collector(delete.returning.is_some())?;
     let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
-        compile_delete(catalog, config, inputs, delete, deferred, &env.rights.output)
+        compile_delete(
+            catalog,
+            config,
+            inputs,
+            delete,
+            deferred,
+            &env.rights.output,
+        )
     })?;
     let exprs = program.instantiate(binds, config, env.slots)?;
     let WriteExprs {
@@ -1987,12 +2019,10 @@ pub(crate) fn delete_tracked(
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
     let access = program.access(predicate.as_ref(), binds, config, env.slots)?;
-    let partitions =
-        partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
+    let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
-    let frozen = (!captures.is_empty())
-        .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
+    let frozen = (!captures.is_empty()).then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut subq_eval = match &frozen {
         None => None,
         Some(frozen) => Some(DmlSubqueryEvaluator::new(
@@ -2023,15 +2053,7 @@ pub(crate) fn delete_tracked(
                 &own_view
             }
         };
-        let scanned = scan_table_rows(
-            view,
-            &table,
-            &partitions,
-            &access.path,
-            None,
-            None,
-            cancel,
-        )?;
+        let scanned = scan_table_rows(view, &table, &partitions, &access.path, None, None, cancel)?;
         for located in scanned {
             if !seen_identities.insert((located.partition, located.key.clone())) {
                 continue;
@@ -2113,7 +2135,10 @@ fn bind_order_limit(
 ) -> Result<(Vec<(trixdb_ir::expr::BoundExpr, bool)>, Option<BoundExpr>), DbError> {
     let mut keys = Vec::new();
     for order in order_by {
-        keys.push((binder.bind(&order.expr, scope)?, order.options.asc == Some(false)));
+        keys.push((
+            binder.bind(&order.expr, scope)?,
+            order.options.asc == Some(false),
+        ));
     }
     let limit = limit.map(|expr| binder.bind(expr, scope)).transpose()?;
     Ok((keys, limit))
@@ -2126,7 +2151,9 @@ fn evaluate_limit(limit: Option<&BoundExpr>) -> Result<Option<u64>, DbError> {
     };
     match expr.eval(&Row::new(Vec::new()))? {
         Value::Int64(n) if n >= 0 => Ok(Some(n as u64)),
-        _ => Err(DbError::Syntax("LIMIT must be a non-negative integer".into())),
+        _ => Err(DbError::Syntax(
+            "LIMIT must be a non-negative integer".into(),
+        )),
     }
 }
 
@@ -2256,9 +2283,9 @@ pub(crate) fn contains_subquery_marker<'a>(expr: impl Into<ExprRef<'a>>) -> bool
             else_result,
         } => {
             operand.is_some_and(contains_subquery_marker)
-                || conditions.iter().any(|(c, r)| {
-                    contains_subquery_marker(c) || contains_subquery_marker(r)
-                })
+                || conditions
+                    .iter()
+                    .any(|(c, r)| contains_subquery_marker(c) || contains_subquery_marker(r))
                 || else_result.is_some_and(contains_subquery_marker)
         }
         ExprKind::Aggregate(spec) => spec.inputs().any(contains_subquery_marker),
@@ -2361,13 +2388,17 @@ fn compile_insert_program_for_columns(
         .map(|column| identity(column) == Some(IdentityGeneration::Always))
         .collect();
     let virtuals = VirtualColumns::compile(catalog, &table, output)?;
-    let auto = table.columns.iter().enumerate().find_map(|(index, column)| {
-        let identity = catalog
-            .column_identity(table.id, &column.name)
-            .filter(|identity| identity.generation == IdentityGeneration::AutoIncrement)?;
-        let sequence = catalog.sequence(&identity.sequence_schema, &identity.sequence_name)?;
-        Some((index, sequence))
-    });
+    let auto = table
+        .columns
+        .iter()
+        .enumerate()
+        .find_map(|(index, column)| {
+            let identity = catalog
+                .column_identity(table.id, &column.name)
+                .filter(|identity| identity.generation == IdentityGeneration::AutoIncrement)?;
+            let sequence = catalog.sequence(&identity.sequence_schema, &identity.sequence_name)?;
+            Some((index, sequence))
+        });
     Ok(InsertProgram {
         auto,
         offset_minutes: 0,
@@ -2451,7 +2482,9 @@ fn materialize_merge_source(
         .parse_select_query("SELECT * FROM DUAL")
         .map_err(|_| DbError::Internal("synthetic MERGE source query failed".into()))?;
     let SetExpr::Select(select) = dummy_query.body.as_mut() else {
-        return Err(DbError::Internal("synthetic MERGE source SELECT failed".into()));
+        return Err(DbError::Internal(
+            "synthetic MERGE source SELECT failed".into(),
+        ));
     };
     select.from = vec![TableWithJoins {
         relation: source.clone(),
@@ -2515,7 +2548,9 @@ pub(crate) fn merge_tracked(
         None => None,
         Some(sqlparser::ast::OutputClause::Returning { select_items, .. }) => Some(select_items),
         Some(_) => {
-            return Err(DbError::Unsupported("MERGE OUTPUT clause is not supported".into()));
+            return Err(DbError::Unsupported(
+                "MERGE OUTPUT clause is not supported".into(),
+            ));
         }
     };
     let returned = env.collector(returning_items.is_some())?;
@@ -2634,16 +2669,7 @@ pub(crate) fn merge_tracked(
         let clause_pred = clause
             .predicate
             .as_ref()
-            .map(|p| {
-                bind_dml_expr(
-                    &mut binder,
-                    p,
-                    &combined_scope,
-                    env.catalog,
-                    config,
-                    None,
-                )
-            })
+            .map(|p| bind_dml_expr(&mut binder, p, &combined_scope, env.catalog, config, None))
             .transpose()?;
         match (&clause.clause_kind, &clause.action) {
             (MergeClauseKind::Matched, MergeAction::Update(upd)) => {
@@ -2661,7 +2687,9 @@ pub(crate) fn merge_tracked(
                         .filter(|i| !table.columns[*i].hidden)
                         .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
                     if on_columns.contains(&col_idx) {
-                        return Err(DbError::Rule(trixdb_core::Rule::MergeUpdatesJoinColumn(col_name.to_string())));
+                        return Err(DbError::Rule(trixdb_core::Rule::MergeUpdatesJoinColumn(
+                            col_name.to_string(),
+                        )));
                     }
                     check_assignable(env.catalog, &table, &writer.target.virtuals, col_idx)?;
                     let expr = bind_dml_expr(
@@ -2672,39 +2700,27 @@ pub(crate) fn merge_tracked(
                         config,
                         None,
                     )?;
-                    let expr =
-                        trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![expr], env.catalog)?
-                            .into_iter()
-                            .next()
-                            .expect("one in one out");
+                    let expr = trixdb_executor::seqproj::resolve_dml_sequence_refs(
+                        vec![expr],
+                        env.catalog,
+                    )?
+                    .into_iter()
+                    .next()
+                    .expect("one in one out");
                     assignments.push((col_idx, expr));
                 }
                 let update_pred = upd
                     .update_predicate
                     .as_ref()
                     .map(|p| {
-                        bind_dml_expr(
-                            &mut binder,
-                            p,
-                            &combined_scope,
-                            env.catalog,
-                            config,
-                            None,
-                        )
+                        bind_dml_expr(&mut binder, p, &combined_scope, env.catalog, config, None)
                     })
                     .transpose()?;
                 let delete_pred = upd
                     .delete_predicate
                     .as_ref()
                     .map(|p| {
-                        bind_dml_expr(
-                            &mut binder,
-                            p,
-                            &combined_scope,
-                            env.catalog,
-                            config,
-                            None,
-                        )
+                        bind_dml_expr(&mut binder, p, &combined_scope, env.catalog, config, None)
                     })
                     .transpose()?;
                 clauses.push(BoundMergeClause::MatchedUpdate {
@@ -2774,14 +2790,7 @@ pub(crate) fn merge_tracked(
                     .insert_predicate
                     .as_ref()
                     .map(|p| {
-                        bind_dml_expr(
-                            &mut binder,
-                            p,
-                            &combined_scope,
-                            env.catalog,
-                            config,
-                            None,
-                        )
+                        bind_dml_expr(&mut binder, p, &combined_scope, env.catalog, config, None)
                     })
                     .transpose()?;
                 clauses.push(BoundMergeClause::NotMatchedInsert {
@@ -2792,9 +2801,7 @@ pub(crate) fn merge_tracked(
                 });
             }
             _ => {
-                return Err(DbError::Unsupported(
-                    "unsupported MERGE WHEN clause".into(),
-                ));
+                return Err(DbError::Unsupported("unsupported MERGE WHEN clause".into()));
             }
         }
     }
@@ -2876,10 +2883,14 @@ pub(crate) fn merge_tracked(
             BoundMergeClause::NotMatchedInsert { .. } => events.push(TriggerEvent::Insert),
         }
     }
-    let events: Vec<TriggerEvent> = [TriggerEvent::Insert, TriggerEvent::Update, TriggerEvent::Delete]
-        .into_iter()
-        .filter(|event| events.contains(event))
-        .collect();
+    let events: Vec<TriggerEvent> = [
+        TriggerEvent::Insert,
+        TriggerEvent::Update,
+        TriggerEvent::Delete,
+    ]
+    .into_iter()
+    .filter(|event| events.contains(event))
+    .collect();
     for event in &events {
         writer.before_statement(txn, *event, &assigned_columns)?;
     }
@@ -2887,157 +2898,157 @@ pub(crate) fn merge_tracked(
     // Execute WHEN MATCHED clauses.
     let unstable = || DbError::Rule(trixdb_core::Rule::MergeUnstableRows);
     for (t_idx, matched_sources) in target_matches.iter().enumerate() {
-      // A target row may be changed by one source row only.
-      let mut changed = false;
-      for &s_idx in matched_sources {
-        env.cancel.check()?;
-        let t_loc = &target_rows[t_idx];
-        let s_row = &source_rows[s_idx];
-        let Some(old_values) =
-            writer.current_image(txn, t_loc.partition, &t_loc.key, t_loc.values.clone())?
-        else {
-            continue;
-        };
-        let mut combined = Vec::with_capacity(target_width + s_row.values.len());
-        combined.extend_from_slice(&old_values);
-        combined.extend_from_slice(&s_row.values);
-        let combined_row = Row::new(combined);
+        // A target row may be changed by one source row only.
+        let mut changed = false;
+        for &s_idx in matched_sources {
+            env.cancel.check()?;
+            let t_loc = &target_rows[t_idx];
+            let s_row = &source_rows[s_idx];
+            let Some(old_values) =
+                writer.current_image(txn, t_loc.partition, &t_loc.key, t_loc.values.clone())?
+            else {
+                continue;
+            };
+            let mut combined = Vec::with_capacity(target_width + s_row.values.len());
+            combined.extend_from_slice(&old_values);
+            combined.extend_from_slice(&s_row.values);
+            let combined_row = Row::new(combined);
 
-        for clause in &clauses {
-            match clause {
-                BoundMergeClause::MatchedUpdate {
-                    clause_pred,
-                    update_pred,
-                    delete_pred,
-                    assignments,
-                } => {
-                    if let Some(p) = clause_pred {
-                        let v = match &mut subq_eval {
-                            Some(eval) => eval.eval(txn, p, &combined_row)?,
-                            None => p.eval(&combined_row)?,
-                        };
-                        if v.truthy() != Some(true) {
-                            continue;
+            for clause in &clauses {
+                match clause {
+                    BoundMergeClause::MatchedUpdate {
+                        clause_pred,
+                        update_pred,
+                        delete_pred,
+                        assignments,
+                    } => {
+                        if let Some(p) = clause_pred {
+                            let v = match &mut subq_eval {
+                                Some(eval) => eval.eval(txn, p, &combined_row)?,
+                                None => p.eval(&combined_row)?,
+                            };
+                            if v.truthy() != Some(true) {
+                                continue;
+                            }
                         }
-                    }
-                    if let Some(p) = update_pred {
-                        let v = match &mut subq_eval {
-                            Some(eval) => eval.eval(txn, p, &combined_row)?,
-                            None => p.eval(&combined_row)?,
-                        };
-                        if v.truthy() != Some(true) {
-                            continue;
+                        if let Some(p) = update_pred {
+                            let v = match &mut subq_eval {
+                                Some(eval) => eval.eval(txn, p, &combined_row)?,
+                                None => p.eval(&combined_row)?,
+                            };
+                            if v.truthy() != Some(true) {
+                                continue;
+                            }
                         }
-                    }
-                    if std::mem::replace(&mut changed, true) {
-                        return Err(unstable());
-                    }
-                    writer.lock_existing(
-                        txn,
-                        env,
-                        t_loc.partition,
-                        &t_loc.key,
-                        &t_loc.values,
-                    )?;
-                    let mut new_values = old_values.clone();
-                    let exprs: Vec<BoundExpr> =
-                        assignments.iter().map(|(_, e)| e.clone()).collect();
-                    let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
-                        env.storage,
-                        env.catalog,
-                        &exprs,
-                        sequence_currval,
-                    )?;
-                    for ((col_idx, _), expr) in assignments.iter().zip(&materialized) {
-                        let val = match &mut subq_eval {
-                            Some(eval) => eval.eval(txn, expr, &combined_row)?,
-                            None => expr.eval(&combined_row)?,
-                        };
-                        let val = localize(
-                            val,
-                            &table.columns[*col_idx].data_type,
-                            config.time_zone_minutes,
-                        )?;
-                        new_values[*col_idx] = coerce_column(val, &table.columns[*col_idx])?;
-                    }
-
-                    writer.target.virtuals.apply(&table, &mut new_values)?;
-
-                    // Check Oracle's UPDATE ... DELETE WHERE <pred> against updated target values.
-                    let should_delete = if let Some(dp) = delete_pred {
-                        let mut post_combined =
-                            Vec::with_capacity(target_width + s_row.values.len());
-                        post_combined.extend_from_slice(&new_values);
-                        post_combined.extend_from_slice(&s_row.values);
-                        let post_row = Row::new(post_combined);
-                        let v = match &mut subq_eval {
-                            Some(eval) => eval.eval(txn, dp, &post_row)?,
-                            None => dp.eval(&post_row)?,
-                        };
-                        v.truthy() == Some(true)
-                    } else {
-                        false
-                    };
-
-                    writer.observe_sequences(sequence_currval);
-                    if should_delete {
-                        writer.delete(txn, t_loc.partition, t_loc.key.clone(), &old_values)?;
-                        if let Some(out) = returned {
-                            return_row(out, &returning, &old_values)?;
+                        if std::mem::replace(&mut changed, true) {
+                            return Err(unstable());
                         }
-                    } else {
-                        let assigned: Vec<usize> =
-                            assignments.iter().map(|(column, _)| *column).collect();
-                        let stored = writer.update(
+                        writer.lock_existing(
                             txn,
                             env,
                             t_loc.partition,
                             &t_loc.key,
-                            &old_values,
-                            new_values,
-                            &assigned,
+                            &t_loc.values,
                         )?;
-                        if let Some(out) = returned {
-                            return_row(out, &returning, &stored)?;
+                        let mut new_values = old_values.clone();
+                        let exprs: Vec<BoundExpr> =
+                            assignments.iter().map(|(_, e)| e.clone()).collect();
+                        let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
+                            env.storage,
+                            env.catalog,
+                            &exprs,
+                            sequence_currval,
+                        )?;
+                        for ((col_idx, _), expr) in assignments.iter().zip(&materialized) {
+                            let val = match &mut subq_eval {
+                                Some(eval) => eval.eval(txn, expr, &combined_row)?,
+                                None => expr.eval(&combined_row)?,
+                            };
+                            let val = localize(
+                                val,
+                                &table.columns[*col_idx].data_type,
+                                config.time_zone_minutes,
+                            )?;
+                            new_values[*col_idx] = coerce_column(val, &table.columns[*col_idx])?;
                         }
-                        if stored == old_values {
-                            unchanged += 1;
-                        }
-                    }
-                    affected += 1;
-                    break;
-                }
-                BoundMergeClause::MatchedDelete { clause_pred } => {
-                    if let Some(p) = clause_pred {
-                        let v = match &mut subq_eval {
-                            Some(eval) => eval.eval(txn, p, &combined_row)?,
-                            None => p.eval(&combined_row)?,
+
+                        writer.target.virtuals.apply(&table, &mut new_values)?;
+
+                        // Check Oracle's UPDATE ... DELETE WHERE <pred> against updated target values.
+                        let should_delete = if let Some(dp) = delete_pred {
+                            let mut post_combined =
+                                Vec::with_capacity(target_width + s_row.values.len());
+                            post_combined.extend_from_slice(&new_values);
+                            post_combined.extend_from_slice(&s_row.values);
+                            let post_row = Row::new(post_combined);
+                            let v = match &mut subq_eval {
+                                Some(eval) => eval.eval(txn, dp, &post_row)?,
+                                None => dp.eval(&post_row)?,
+                            };
+                            v.truthy() == Some(true)
+                        } else {
+                            false
                         };
-                        if v.truthy() != Some(true) {
-                            continue;
+
+                        writer.observe_sequences(sequence_currval);
+                        if should_delete {
+                            writer.delete(txn, t_loc.partition, t_loc.key.clone(), &old_values)?;
+                            if let Some(out) = returned {
+                                return_row(out, &returning, &old_values)?;
+                            }
+                        } else {
+                            let assigned: Vec<usize> =
+                                assignments.iter().map(|(column, _)| *column).collect();
+                            let stored = writer.update(
+                                txn,
+                                env,
+                                t_loc.partition,
+                                &t_loc.key,
+                                &old_values,
+                                new_values,
+                                &assigned,
+                            )?;
+                            if let Some(out) = returned {
+                                return_row(out, &returning, &stored)?;
+                            }
+                            if stored == old_values {
+                                unchanged += 1;
+                            }
                         }
+                        affected += 1;
+                        break;
                     }
-                    if std::mem::replace(&mut changed, true) {
-                        return Err(unstable());
+                    BoundMergeClause::MatchedDelete { clause_pred } => {
+                        if let Some(p) = clause_pred {
+                            let v = match &mut subq_eval {
+                                Some(eval) => eval.eval(txn, p, &combined_row)?,
+                                None => p.eval(&combined_row)?,
+                            };
+                            if v.truthy() != Some(true) {
+                                continue;
+                            }
+                        }
+                        if std::mem::replace(&mut changed, true) {
+                            return Err(unstable());
+                        }
+                        writer.lock_existing(
+                            txn,
+                            env,
+                            t_loc.partition,
+                            &t_loc.key,
+                            &t_loc.values,
+                        )?;
+                        writer.delete(txn, t_loc.partition, t_loc.key.clone(), &old_values)?;
+                        if let Some(out) = returned {
+                            return_row(out, &returning, &old_values)?;
+                        }
+                        affected += 1;
+                        break;
                     }
-                    writer.lock_existing(
-                        txn,
-                        env,
-                        t_loc.partition,
-                        &t_loc.key,
-                        &t_loc.values,
-                    )?;
-                    writer.delete(txn, t_loc.partition, t_loc.key.clone(), &old_values)?;
-                    if let Some(out) = returned {
-                        return_row(out, &returning, &old_values)?;
-                    }
-                    affected += 1;
-                    break;
+                    BoundMergeClause::NotMatchedInsert { .. } => {}
                 }
-                BoundMergeClause::NotMatchedInsert { .. } => {}
             }
         }
-      }
     }
 
     // Execute WHEN NOT MATCHED clauses.
@@ -3195,10 +3206,11 @@ fn compile_multi_into(
                     continue;
                 }
                 let bound = binder.bind(expr, source_scope)?;
-                let bound = trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
-                    .into_iter()
-                    .next()
-                    .expect("one in one out");
+                let bound =
+                    trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
+                        .into_iter()
+                        .next()
+                        .expect("one in one out");
                 cells.push(ValuesCell::Expr(bound));
             }
             Some(cells)
@@ -3457,7 +3469,10 @@ pub(crate) fn try_execute_insert_all(
         writer.after_statement(txn, TriggerEvent::Insert, &[])?;
     }
 
-    Ok(Some((counts_by_table.into_iter().collect(), total_affected)))
+    Ok(Some((
+        counts_by_table.into_iter().collect(),
+        total_affected,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3517,13 +3532,10 @@ fn emit_multi_into_row<'a>(
     } else {
         None
     };
-    let mut new_row = target.program.prepare_row(
-        env.storage,
-        env.catalog,
-        &input,
-        rowid,
-        sequence_currval,
-    )?;
+    let mut new_row =
+        target
+            .program
+            .prepare_row(env.storage, env.catalog, &input, rowid, sequence_currval)?;
     let writer = writers
         .get_mut(&table.id)
         .expect("opened before the first row");

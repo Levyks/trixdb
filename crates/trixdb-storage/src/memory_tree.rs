@@ -282,14 +282,8 @@ impl Tree {
 
     /// Visit every key in ascending order. Used by catalog copy, which must
     /// see keys that have no representable exclusive end.
-    pub fn for_each<E>(
-        &self,
-        f: &mut VisitFn<'_, E>,
-    ) -> Result<(), E> {
-        fn walk<E>(
-            node: &Node,
-            f: &mut VisitFn<'_, E>,
-        ) -> Result<(), E> {
+    pub fn for_each<E>(&self, f: &mut VisitFn<'_, E>) -> Result<(), E> {
+        fn walk<E>(node: &Node, f: &mut VisitFn<'_, E>) -> Result<(), E> {
             match node {
                 Node::Leaf(entries) => {
                     for (key, value) in entries {

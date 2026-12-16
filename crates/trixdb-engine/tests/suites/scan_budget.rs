@@ -16,7 +16,10 @@ fn fixture() -> trixdb_engine::Session {
         )
         .unwrap();
     session
-        .execute("CREATE INDEX idx_accounts_branch ON bench_accounts(branch)", &[])
+        .execute(
+            "CREATE INDEX idx_accounts_branch ON bench_accounts(branch)",
+            &[],
+        )
         .unwrap();
     session
         .execute(
@@ -25,20 +28,35 @@ fn fixture() -> trixdb_engine::Session {
         )
         .unwrap();
     session
-        .execute("CREATE INDEX idx_audit_account ON bench_audit(account_id)", &[])
+        .execute(
+            "CREATE INDEX idx_audit_account ON bench_audit(account_id)",
+            &[],
+        )
         .unwrap();
     let insert = session
         .prepare("INSERT INTO bench_accounts VALUES(?, ?, ?)")
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=5000i64)
-        .map(|i| vec![Value::Int64(i), Value::Int64((i - 1) % 100 + 1), Value::Int64(i * 3)])
+        .map(|i| {
+            vec![
+                Value::Int64(i),
+                Value::Int64((i - 1) % 100 + 1),
+                Value::Int64(i * 3),
+            ]
+        })
         .collect();
     session.execute_many(&insert, &batch).unwrap();
     let insert = session
         .prepare("INSERT INTO bench_audit VALUES(?, ?, ?)")
         .unwrap();
     let batch: Vec<Vec<Value>> = (1..=500i64)
-        .map(|i| vec![Value::Int64(i), Value::Int64((i - 1) % 5000 + 1), Value::Int64(i)])
+        .map(|i| {
+            vec![
+                Value::Int64(i),
+                Value::Int64((i - 1) % 5000 + 1),
+                Value::Int64(i),
+            ]
+        })
         .collect();
     session.execute_many(&insert, &batch).unwrap();
     session.execute("COMMIT", &[]).unwrap();

@@ -94,11 +94,19 @@ pub fn heading(text: &str, layout: &BindLayout) -> String {
     }
     // Interval types were respelled for the parser; head them as Oracle does.
     for (token, spelled) in [
-        (trixdb_core::sqltext::INTERVAL_DS_TYPE, "INTERVALDAYTOSECOND"),
-        (trixdb_core::sqltext::INTERVAL_YM_TYPE, "INTERVALYEARTOMONTH"),
+        (
+            trixdb_core::sqltext::INTERVAL_DS_TYPE,
+            "INTERVALDAYTOSECOND",
+        ),
+        (
+            trixdb_core::sqltext::INTERVAL_YM_TYPE,
+            "INTERVALYEARTOMONTH",
+        ),
     ] {
         while let Some(at) = out.find(token) {
-            let end = out[at..].find(')').map_or(out.len(), |close| at + close + 1);
+            let end = out[at..]
+                .find(')')
+                .map_or(out.len(), |close| at + close + 1);
             out.replace_range(at..end, spelled);
         }
     }
@@ -124,7 +132,8 @@ fn unspell_keep(heading: &str) -> String {
             rest = &rest[at + 5..];
             continue;
         };
-        let word_start = at == 0 || !rest.as_bytes()[at - 1].is_ascii_alphanumeric() && rest.as_bytes()[at - 1] != b'_';
+        let word_start = at == 0
+            || !rest.as_bytes()[at - 1].is_ascii_alphanumeric() && rest.as_bytes()[at - 1] != b'_';
         let Some(open) = tail.find('(') else { break };
         let close_of = |text: &str, open: usize| -> Option<usize> {
             let mut depth = 0i32;
@@ -149,7 +158,8 @@ fn unspell_keep(heading: &str) -> String {
             let after = &tail[call_close + 1..];
             if let Some(order) = after.strip_prefix("WITHINGROUP(")
                 && let Some(clause_close) = close_of(after, "WITHINGROUP".len())
-                && let Some(key) = order[..clause_close - "WITHINGROUP(".len()].strip_prefix("ORDERBY")
+                && let Some(key) =
+                    order[..clause_close - "WITHINGROUP(".len()].strip_prefix("ORDERBY")
             {
                 out.push_str(&rest[..at]);
                 out.push_str(&tail[..=call_close]);

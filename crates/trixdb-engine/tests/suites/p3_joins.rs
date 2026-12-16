@@ -4,7 +4,7 @@
 //! operator actually engages and that outer joins never take this path.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn fixture() -> trixdb_engine::Session {
     let engine = Engine::in_memory().unwrap();
@@ -35,7 +35,12 @@ fn rows_of(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(rows) = result.outcome else {
         panic!("expected rows")
     };
-    let mut out: Vec<Vec<Value>> = rows.into_rows().unwrap().into_iter().map(|r| r.values).collect();
+    let mut out: Vec<Vec<Value>> = rows
+        .into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.values)
+        .collect();
     out.sort_by_key(|row| format!("{row:?}"));
     out
 }

@@ -57,9 +57,7 @@ fn prepare_describe_execute_roundtrip() {
 fn prepared_reuse_across_sibling_sessions() {
     let engine = fixture();
     let mut first = engine.session(trixdb_engine::SessionConfig::oracle());
-    let stmt = first
-        .prepare("SELECT id FROM items WHERE id = ?")
-        .unwrap();
+    let stmt = first.prepare("SELECT id FROM items WHERE id = ?").unwrap();
     let mut second = engine.session(trixdb_engine::SessionConfig::oracle());
     // db.clone() sessions share the engine: the handle is valid in both.
     let execution = second.execute_prepared(&stmt, &ints(&[1])).unwrap();
@@ -124,9 +122,7 @@ fn arity_validation_before_execution() {
         .prepare("SELECT id FROM items WHERE id = ? AND balance > ?")
         .unwrap();
     assert_eq!(stmt.describe().parameters.len(), 2);
-    let error = session
-        .execute_prepared(&stmt, &ints(&[1]))
-        .unwrap_err();
+    let error = session.execute_prepared(&stmt, &ints(&[1])).unwrap_err();
     assert!(
         format!("{error}").contains("requires exactly 2"),
         "unexpected: {error}"
@@ -181,9 +177,7 @@ fn prepare_reads_no_user_data() {
         .prepare("SELECT id, ratio FROM dangerous WHERE id = 1")
         .unwrap();
     // And the prepared query still executes correctly afterwards.
-    let stmt = session
-        .prepare("SELECT ratio FROM dangerous")
-        .unwrap();
+    let stmt = session.prepare("SELECT ratio FROM dangerous").unwrap();
     let execution = session.execute_prepared(&stmt, &[]).unwrap();
     let Outcome::Rows(mut cursor) = execution.outcome else {
         panic!("expected rows");
@@ -221,9 +215,7 @@ fn execute_many_atomic_success() {
     ];
     let result = session.execute_many(&stmt, &rows).unwrap();
     assert_eq!(result.affected, 3);
-    let check = session
-        .execute("SELECT COUNT(*) FROM items", &[])
-        .unwrap();
+    let check = session.execute("SELECT COUNT(*) FROM items", &[]).unwrap();
     let trixdb_engine::Outcome::Rows(mut rows_result) = check.outcome else {
         panic!("expected rows");
     };
@@ -261,9 +253,7 @@ fn execute_many_failure_undoes_everything() {
     let failure = session.execute_many(&stmt, &rows).unwrap_err();
     assert_eq!(failure.row, 1, "zero-based failing row index");
     // Nothing applied: row 10 must not exist.
-    let check = session
-        .execute("SELECT COUNT(*) FROM items", &[])
-        .unwrap();
+    let check = session.execute("SELECT COUNT(*) FROM items", &[]).unwrap();
     let trixdb_engine::Outcome::Rows(mut rows_result) = check.outcome else {
         panic!("expected rows");
     };
@@ -311,9 +301,7 @@ fn fetch_budgets_are_enforced() {
             )
             .unwrap();
     }
-    let stmt = session
-        .prepare("SELECT id FROM items ORDER BY id")
-        .unwrap();
+    let stmt = session.prepare("SELECT id FROM items ORDER BY id").unwrap();
     let execution = session.execute_prepared(&stmt, &[]).unwrap();
     let Outcome::Rows(mut cursor) = execution.outcome else {
         panic!("expected rows");

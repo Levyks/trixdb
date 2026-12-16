@@ -45,16 +45,43 @@ fn clean_run_exits_zero() {
 #[test]
 fn every_kind_of_mismatch_exits_nonzero() {
     for (what, case) in [
-        ("wrong value", "SELECT id FROM teams WHERE id = 1\n-- expect:\n2\n-- end"),
-        ("missing row", "SELECT id FROM teams ORDER BY id\n-- expect:\n1\n2\n-- end"),
-        ("lost duplicate", "SELECT 1 FROM teams\n-- expect:\n1\n-- end"),
-        ("wrong order", "SELECT id FROM teams ORDER BY id\n-- expect:\n3\n2\n1\n-- end"),
-        ("NULL vs value", "SELECT team_id FROM people WHERE id = 4\n-- expect:\n0\n-- end"),
+        (
+            "wrong value",
+            "SELECT id FROM teams WHERE id = 1\n-- expect:\n2\n-- end",
+        ),
+        (
+            "missing row",
+            "SELECT id FROM teams ORDER BY id\n-- expect:\n1\n2\n-- end",
+        ),
+        (
+            "lost duplicate",
+            "SELECT 1 FROM teams\n-- expect:\n1\n-- end",
+        ),
+        (
+            "wrong order",
+            "SELECT id FROM teams ORDER BY id\n-- expect:\n3\n2\n1\n-- end",
+        ),
+        (
+            "NULL vs value",
+            "SELECT team_id FROM people WHERE id = 4\n-- expect:\n0\n-- end",
+        ),
         ("unexpected error", "SELECT nope FROM teams\n-- ok\n-- end"),
-        ("missing error", "SELECT 1 FROM dual\n-- error: ORA-00942\n-- end"),
-        ("wrong error code", "SELECT * FROM nope\n-- error: ORA-00001\n-- end"),
-        ("row count", "UPDATE people SET team_id = 1\n-- rowcount: 1\n-- end"),
-        ("failed setup", "-- setup: DROP TABLE nope\nSELECT 1 FROM dual\n-- ok\n-- end"),
+        (
+            "missing error",
+            "SELECT 1 FROM dual\n-- error: ORA-00942\n-- end",
+        ),
+        (
+            "wrong error code",
+            "SELECT * FROM nope\n-- error: ORA-00001\n-- end",
+        ),
+        (
+            "row count",
+            "UPDATE people SET team_id = 1\n-- rowcount: 1\n-- end",
+        ),
+        (
+            "failed setup",
+            "-- setup: DROP TABLE nope\nSELECT 1 FROM dual\n-- ok\n-- end",
+        ),
         (
             "committed state",
             "UPDATE people SET team_id = 9 WHERE id = 1\n-- rowcount: 1\n-- verify: SELECT team_id FROM people WHERE id = 1 => 9\n-- end",
@@ -82,7 +109,10 @@ const HEADER: &str = "# trixdb-difftest ledger v2\n";
 fn written_ledger(corpus: &str) -> String {
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("written.txt");
-    let (code, text) = run(corpus, &["--write-ledger", out.to_str().expect("utf-8 path")]);
+    let (code, text) = run(
+        corpus,
+        &["--write-ledger", out.to_str().expect("utf-8 path")],
+    );
     assert_eq!(code, 1, "{text}");
     std::fs::read_to_string(&out).expect("ledger written")
 }
@@ -92,7 +122,10 @@ fn ledger_rejects_new_failures_stale_entries_fixed_and_legacy_entries() {
     let bad = "-- case: bad\nSELECT 1 FROM dual\n-- expect:\n2\n-- end\n";
     // The written review artifact, used as the ledger, pins the failures exactly.
     let pinned = written_ledger(bad);
-    assert!(pinned.starts_with(HEADER) && pinned.contains("probe::bad memory"), "{pinned}");
+    assert!(
+        pinned.starts_with(HEADER) && pinned.contains("probe::bad memory"),
+        "{pinned}"
+    );
     assert_eq!(run(bad, &[&format!("ledger:{pinned}")]).0, 0);
     // An empty ledger leaves every failure new.
     assert_eq!(run(bad, &[&format!("ledger:{HEADER}")]).0, 1);
@@ -112,7 +145,13 @@ fn ledger_rejects_new_failures_stale_entries_fixed_and_legacy_entries() {
 
 #[test]
 fn generated_and_held_out_workloads_are_deterministic() {
-    let once = run(GOOD, &["--generate", "7", "--holdout", "7", "--count", "20"]);
-    let twice = run(GOOD, &["--generate", "7", "--holdout", "7", "--count", "20"]);
+    let once = run(
+        GOOD,
+        &["--generate", "7", "--holdout", "7", "--count", "20"],
+    );
+    let twice = run(
+        GOOD,
+        &["--generate", "7", "--holdout", "7", "--count", "20"],
+    );
     assert_eq!(once, twice);
 }

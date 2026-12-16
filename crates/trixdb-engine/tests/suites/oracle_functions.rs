@@ -151,7 +151,10 @@ fn fetch_first_with_ties_and_percent() {
     let (_engine, mut s) = session();
     let depth = "SELECT NVL(mgr, 0) m FROM emp ORDER BY m DESC";
     assert_eq!(
-        rows(&mut s, &format!("{depth} OFFSET 1 ROWS FETCH NEXT 1 ROWS WITH TIES")),
+        rows(
+            &mut s,
+            &format!("{depth} OFFSET 1 ROWS FETCH NEXT 1 ROWS WITH TIES")
+        ),
         ["1", "1"]
     );
     assert_eq!(
@@ -171,8 +174,11 @@ fn pivot_and_unpivot() {
         ),
         ["6|2|3|1"]
     );
-    s.execute("CREATE TABLE wide (who VARCHAR2(5), m NUMBER, s NUMBER)", &[])
-        .unwrap();
+    s.execute(
+        "CREATE TABLE wide (who VARCHAR2(5), m NUMBER, s NUMBER)",
+        &[],
+    )
+    .unwrap();
     s.execute("INSERT INTO wide VALUES ('Zoe', NULL, 42)", &[])
         .unwrap();
     let unpivot = "FROM wide UNPIVOT %N (score FOR subject IN (m AS 'MATH', s))";
@@ -211,10 +217,7 @@ fn mysql_date_uuid_and_group_concat_functions() {
         ),
         ["2024-02-29|29/02 23:00|31|0|-31|86400|20240102|-|6ccd780c-baba-1026-9564-5b8c656024db"]
     );
-    assert_eq!(
-        rows(&mut s, "SELECT LENGTH(UUID())"),
-        ["36"]
-    );
+    assert_eq!(rows(&mut s, "SELECT LENGTH(UUID())"), ["36"]);
     oracle
         .execute("CREATE TABLE words (w VARCHAR2(5))", &[])
         .unwrap();
@@ -229,5 +232,8 @@ fn mysql_date_uuid_and_group_concat_functions() {
         ["c;b;a|a,c,b"]
     );
     let guids = rows(&mut oracle, "SELECT RAWTOHEX(SYS_GUID()) FROM emp");
-    assert!(guids.iter().all(|g| g.len() == 32) && guids[0] != guids[1], "{guids:?}");
+    assert!(
+        guids.iter().all(|g| g.len() == 32) && guids[0] != guids[1],
+        "{guids:?}"
+    );
 }

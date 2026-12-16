@@ -45,7 +45,9 @@ impl<'a> PlsqlHost for SessionHost<'a> {
                 let rows = cursor.into_rows()?;
                 Ok((schema, rows))
             }
-            _ => Err(DbError::Internal("expected row result from query_rows".into())),
+            _ => Err(DbError::Internal(
+                "expected row result from query_rows".into(),
+            )),
         }
     }
 
@@ -184,9 +186,7 @@ fn staged_select_into_and_exceptions() {
     assert!(matches!(out[0].value, VarValue::Scalar(Value::Int64(4))));
 
     // NO_DATA_FOUND
-    session
-        .execute("CREATE TABLE plq_n (v INT)", &[])
-        .unwrap();
+    session.execute("CREATE TABLE plq_n (v INT)", &[]).unwrap();
     run_staged(
         &mut session,
         "DECLARE x INT; BEGIN SELECT v INTO x FROM plq_n WHERE v = 999; EXCEPTION WHEN NO_DATA_FOUND THEN INSERT INTO plq_n VALUES (7); END;",
@@ -205,13 +205,18 @@ fn staged_select_into_and_exceptions() {
         &[Value::Null],
     )
     .unwrap();
-    assert!(matches!(out_tmr[0].value, VarValue::Scalar(Value::Int64(-1422))));
+    assert!(matches!(
+        out_tmr[0].value,
+        VarValue::Scalar(Value::Int64(-1422))
+    ));
 
     // DUP_VAL_ON_INDEX
     session
         .execute("CREATE TABLE plq_u (id INT PRIMARY KEY)", &[])
         .unwrap();
-    session.execute("INSERT INTO plq_u VALUES (1)", &[]).unwrap();
+    session
+        .execute("INSERT INTO plq_u VALUES (1)", &[])
+        .unwrap();
     run_staged(
         &mut session,
         "BEGIN INSERT INTO plq_u VALUES (1); EXCEPTION WHEN DUP_VAL_ON_INDEX THEN INSERT INTO plq_u VALUES (2); END;",
@@ -241,9 +246,7 @@ fn staged_control_flow_loops_and_case() {
         Value::Int64(6)
     );
 
-    session
-        .execute("CREATE TABLE plq_wh (n INT)", &[])
-        .unwrap();
+    session.execute("CREATE TABLE plq_wh (n INT)", &[]).unwrap();
     run_staged(
         &mut session,
         "DECLARE i INT := 1; BEGIN WHILE i <= 3 LOOP INSERT INTO plq_wh VALUES (i); i := i + 1; END LOOP; END;",
@@ -255,9 +258,7 @@ fn staged_control_flow_loops_and_case() {
         Value::Int64(6)
     );
 
-    session
-        .execute("CREATE TABLE plq_ew (n INT)", &[])
-        .unwrap();
+    session.execute("CREATE TABLE plq_ew (n INT)", &[]).unwrap();
     run_staged(
         &mut session,
         "DECLARE i INT := 0; BEGIN LOOP i := i + 1; EXIT WHEN i > 3; INSERT INTO plq_ew VALUES (i); END LOOP; END;",
@@ -370,7 +371,10 @@ fn staged_where_current_of_non_pk_and_pk_tables() {
     )
     .unwrap();
     assert_eq!(
-        query_single_scalar(&mut session, "SELECT COUNT(*) FROM plq_wco WHERE name = 'x'"),
+        query_single_scalar(
+            &mut session,
+            "SELECT COUNT(*) FROM plq_wco WHERE name = 'x'"
+        ),
         Value::Int64(3)
     );
 
@@ -402,9 +406,7 @@ fn staged_where_current_of_non_pk_and_pk_tables() {
 #[test]
 fn staged_nested_scope_pragmas_and_raise_application_error() {
     let mut session = fixture();
-    session
-        .execute("CREATE TABLE plq_nb (n INT)", &[])
-        .unwrap();
+    session.execute("CREATE TABLE plq_nb (n INT)", &[]).unwrap();
     run_staged(
         &mut session,
         "DECLARE x INT := 1; BEGIN DECLARE y INT := 10; BEGIN INSERT INTO plq_nb VALUES (x + y); END; END;",
@@ -492,9 +494,7 @@ fn staged_dbms_metadata_get_ddl_and_refcursor_and_txn_control() {
     assert_eq!(rows[1].values[0], Value::Varchar("Grace".into()));
 
     // Savepoint & Rollback inside PL/SQL block
-    session
-        .execute("CREATE TABLE plq_sp (v INT)", &[])
-        .unwrap();
+    session.execute("CREATE TABLE plq_sp (v INT)", &[]).unwrap();
     run_staged(
         &mut session,
         "BEGIN INSERT INTO plq_sp VALUES (1); SAVEPOINT s1; INSERT INTO plq_sp VALUES (2); ROLLBACK TO SAVEPOINT s1; END;",
@@ -562,8 +562,14 @@ fn staged_cursor_attributes_sql_rowcount_and_labeled_loops() {
         &[Value::Null, Value::Null],
     )
     .unwrap();
-    assert!(matches!(out_sql[0].value, VarValue::Scalar(Value::Int64(2))));
-    assert!(matches!(out_sql[1].value, VarValue::Scalar(Value::Int64(2))));
+    assert!(matches!(
+        out_sql[0].value,
+        VarValue::Scalar(Value::Int64(2))
+    ));
+    assert!(matches!(
+        out_sql[1].value,
+        VarValue::Scalar(Value::Int64(2))
+    ));
 }
 
 #[test]

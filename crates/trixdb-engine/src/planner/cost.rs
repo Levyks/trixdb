@@ -1,11 +1,11 @@
 //! Join selection from gathered statistics (P8.5). Without statistics for both
 //! sides the planner keeps the indexed nested loop.
 
-use trixdb_ir::BinaryOp;
 use super::ReadContext;
 use super::compiled::{Node, ScanNode};
 use super::program::Frame;
 use crate::catalog::TableDef;
+use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{ExprKind, ExprRef};
 
 /// Relative costs, calibrated on the join probe (`examples/join_lab.rs`): one
@@ -275,7 +275,10 @@ pub(super) fn prefer_hash(
         return false;
     }
     let distinct = |stats: &trixdb_catalog::TableStats, column: usize| {
-        stats.columns.get(&column).map_or(1, |column| column.distinct)
+        stats
+            .columns
+            .get(&column)
+            .map_or(1, |column| column.distinct)
     };
     let keys = distinct(&inner_stats, inner_key).max(distinct(&outer_stats, outer_key));
     let matches = u128::from(outer.rows) * u128::from(inner_stats.rows) / u128::from(keys.max(1));

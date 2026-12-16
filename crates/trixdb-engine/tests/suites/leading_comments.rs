@@ -12,7 +12,11 @@ PARTITION BY RANGE (at) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))
 
 #[test]
 fn every_kind_of_statement_accepts_leading_comments() {
-    for comment in ["-- BEGIN; a note\n", "/* CREATE; a note */ ", "\n-- a\n/* b */\n-- c\n"] {
+    for comment in [
+        "-- BEGIN; a note\n",
+        "/* CREATE; a note */ ",
+        "\n-- a\n/* b */\n-- c\n",
+    ] {
         let engine = Engine::in_memory().unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         let mut run = |sql: &str| {

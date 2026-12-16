@@ -2,13 +2,13 @@
 //! the rows it selects. Which path to take is decided by planning; nothing
 //! here inspects a predicate except to apply it to rows.
 
-use trixdb_catalog::{IndexDef, TableDef};
 use trixdb_catalog::catalog::scan_partitions_visible;
+use trixdb_catalog::{IndexDef, TableDef};
 use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_ir::CompareOp;
 use trixdb_ir::access::{AccessPath, KeyBound};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_ir::expr::{BoundExpr, ExprRef, ExprKind};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
 use trixdb_rowstore::keyutil::{index_key_pk_suffix, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
@@ -65,8 +65,13 @@ pub fn partitions_for_scan(
 
 /// An [`AccessPath`] encoded into the key bytes of one table.
 pub(crate) enum KeyAccess {
-    Point { key: Vec<u8> },
-    RowRange { start: Vec<u8>, end: Vec<u8> },
+    Point {
+        key: Vec<u8>,
+    },
+    RowRange {
+        start: Vec<u8>,
+        end: Vec<u8>,
+    },
     IndexRange {
         index: IndexDef,
         start: Vec<u8>,
@@ -92,7 +97,13 @@ pub(crate) fn index_column_types(
 }
 
 /// `start` plus the component of `bound`, moved past it when `past` says so.
-fn bound_key(mut start: Vec<u8>, table: &TableDef, bound: &KeyBound, desc: bool, past: bool) -> Vec<u8> {
+fn bound_key(
+    mut start: Vec<u8>,
+    table: &TableDef,
+    bound: &KeyBound,
+    desc: bool,
+    past: bool,
+) -> Vec<u8> {
     start.extend_from_slice(&key_codec::encode_key_component(&bound.value, desc));
     if past {
         key_codec::prefix_successor(&start).unwrap_or_else(|| key_codec::row_prefix_end(table.id))
@@ -300,13 +311,7 @@ fn scan_index_range(
     // scan (J1): when every needed column decodes from the index key the
     // base-row probe disappears — this path materializes join outer sides,
     // where the probe-per-entry cost dominated the whole join.
-    let covering = analyze_covering(
-        table,
-        index,
-        &index_columns,
-        read.needed_columns,
-        None,
-    );
+    let covering = analyze_covering(table, index, &index_columns, read.needed_columns, None);
     let column_count = table.columns.len();
     let table_id = table.id;
     let index_id = index.id;
@@ -325,13 +330,8 @@ fn scan_index_range(
                 cancel.check()?;
             }
             if let Some(layout) = &covering {
-                let values = LazyScan::decode_covering_row_impl(
-                    layout,
-                    column_count,
-                    needed,
-                    instr,
-                    key,
-                )?;
+                let values =
+                    LazyScan::decode_covering_row_impl(layout, column_count, needed, instr, key)?;
                 // Mutation consumers (UPDATE/DELETE) locate rows through
                 // this scan and delete by `key`, so the row key must always
                 // be reconstructed. Deriving it is byte slicing plus a
@@ -707,23 +707,31 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                     false
                 }
             }
-            ExprKind::Binary { left, op, right } => {
-                match (left.node(), right.node()) {
-                    (ExprKind::Column { index, data_type, .. }, ExprKind::Literal(val)) => {
-                        let Some(raw_op) = norm_op(op) else {
-                            return false;
-                        };
-                        push_cmp(*index, data_type, raw_op, val, out)
-                    }
-                    (ExprKind::Literal(val), ExprKind::Column { index, data_type, .. }) => {
-                        let Some(raw_op) = flip_op(op) else {
-                            return false;
-                        };
-                        push_cmp(*index, data_type, raw_op, val, out)
-                    }
-                    _ => false,
+            ExprKind::Binary { left, op, right } => match (left.node(), right.node()) {
+                (
+                    ExprKind::Column {
+                        index, data_type, ..
+                    },
+                    ExprKind::Literal(val),
+                ) => {
+                    let Some(raw_op) = norm_op(op) else {
+                        return false;
+                    };
+                    push_cmp(*index, data_type, raw_op, val, out)
                 }
-            }
+                (
+                    ExprKind::Literal(val),
+                    ExprKind::Column {
+                        index, data_type, ..
+                    },
+                ) => {
+                    let Some(raw_op) = flip_op(op) else {
+                        return false;
+                    };
+                    push_cmp(*index, data_type, raw_op, val, out)
+                }
+                _ => false,
+            },
             ExprKind::Between {
                 expr,
                 negated: false,
@@ -731,7 +739,9 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                 high,
             } => {
                 if let (
-                    ExprKind::Column { index, data_type, .. },
+                    ExprKind::Column {
+                        index, data_type, ..
+                    },
                     ExprKind::Literal(lo),
                     ExprKind::Literal(hi),
                 ) = (expr.node(), low.node(), high.node())
@@ -828,8 +838,12 @@ impl ScanFilter {
                 *slot = true;
             }
         }
-        let complete = needed_columns
-            .is_some_and(|needed| needed.iter().zip(&mask).all(|(needed, have)| !needed || *have));
+        let complete = needed_columns.is_some_and(|needed| {
+            needed
+                .iter()
+                .zip(&mask)
+                .all(|(needed, have)| !needed || *have)
+        });
         let raw_preds = compile_raw_preds(&predicate);
         Self {
             predicate,
@@ -904,7 +918,9 @@ fn decode_accepted(
                     {
                         for (value, is_needed) in out.iter_mut().zip(needed_slice.iter().copied()) {
                             if !is_needed {
-                                *value = Value::Bytes(trixdb_rowstore::encode::OMITTED_SLOT_POISON.to_vec());
+                                *value = Value::Bytes(
+                                    trixdb_rowstore::encode::OMITTED_SLOT_POISON.to_vec(),
+                                );
                             }
                         }
                     }
@@ -1001,7 +1017,6 @@ impl UniqueProbe {
         ));
     }
 
-
     /// Encode the lookup key for `values` (one per key column) into `out`.
     /// False when some value equals no stored value: NULL, or not exactly
     /// representable in the column's type.
@@ -1061,8 +1076,7 @@ impl UniqueProbe {
                         )
                     })
                     .collect::<Vec<_>>();
-                let suffix =
-                    index_key_pk_suffix(&entry, self.table.id, index.id, &index_columns)?;
+                let suffix = index_key_pk_suffix(&entry, self.table.id, index.id, &index_columns)?;
                 row_key = row_key_for_pk_suffix(self.table.id, &suffix);
                 &row_key
             }
@@ -1088,7 +1102,9 @@ impl LazyScan {
     /// row (no subqueries or sequences). Adds to any predicate already set.
     pub fn push_filter(&mut self, predicate: BoundExpr, cancel: trixdb_core::cancel::Cancel) {
         let predicate = match self.filter.take() {
-            Some(filter) => BoundExpr::binary(filter.predicate, trixdb_ir::BinaryOp::And, predicate),
+            Some(filter) => {
+                BoundExpr::binary(filter.predicate, trixdb_ir::BinaryOp::And, predicate)
+            }
             None => predicate,
         };
         self.filter = Some(ScanFilter::new(
@@ -1252,10 +1268,7 @@ impl LazyScan {
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
-                    let Some(partition) = self
-                        .partition_list
-                        .get(self.partition_pos)
-                        .cloned()
+                    let Some(partition) = self.partition_list.get(self.partition_pos).cloned()
                     else {
                         return Ok(None);
                     };
@@ -1287,10 +1300,7 @@ impl LazyScan {
                     self.spare.push(row.values);
                 }
                 if let Some(tracker) = &self.last_row_loc {
-                    let pid = self
-                        .current_partition
-                        .as_ref()
-                        .map_or(0, |part| part.id);
+                    let pid = self.current_partition.as_ref().map_or(0, |part| part.id);
                     *tracker.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some((pid, row.key, row.bytes));
                 }
@@ -1298,10 +1308,7 @@ impl LazyScan {
             }
             match self.phase {
                 ScanPhase::PartitionDone => {
-                    let Some(partition) = self
-                        .partition_list
-                        .get(self.partition_pos)
-                        .cloned()
+                    let Some(partition) = self.partition_list.get(self.partition_pos).cloned()
                     else {
                         return Ok(false);
                     };
@@ -1448,9 +1455,7 @@ impl LazyScan {
         }
         let shape = match &self.access {
             KeyAccess::Point { key } => AccessShape::Point(key.clone()),
-            KeyAccess::RowRange { start, end } => {
-                AccessShape::RowRange(start.clone(), end.clone())
-            }
+            KeyAccess::RowRange { start, end } => AccessShape::RowRange(start.clone(), end.clone()),
             KeyAccess::IndexRange {
                 start,
                 end,
@@ -1525,62 +1530,58 @@ impl LazyScan {
                         instr.stats.count(&instr.stats.scan_visit_calls, 1);
                     }
                     let mut visitor = |index_key: &[u8], _value: &[u8]| {
-                            if probe_error.is_some() {
-                                return Ok(trixdb_storage::Visit::Stop);
-                            }
-                            let outcome = (|| -> Result<bool, DbError> {
-                                if let Some(layout) = &covering {
-                                    // Covering drain (J1): the row
-                                    // reconstructs from the index key — no
-                                    // base-row probe in the hot aggregate
-                                    // path either.
-                                    let values = Self::decode_covering_row_impl(
-                                        layout,
-                                        column_count,
-                                        needed.as_deref(),
-                                        instr_ref,
-                                        index_key,
-                                    )?;
-                                    row.values = values;
-                                    if match filter.as_mut() {
-                                        Some(filter) => filter.accepts_values(&mut row.values)?,
-                                        None => true,
-                                    } {
-                                        sink(row)?;
-                                    }
-                                    return Ok(true);
-                                }
-                                let suffix = index_key_pk_suffix(
+                        if probe_error.is_some() {
+                            return Ok(trixdb_storage::Visit::Stop);
+                        }
+                        let outcome = (|| -> Result<bool, DbError> {
+                            if let Some(layout) = &covering {
+                                // Covering drain (J1): the row
+                                // reconstructs from the index key — no
+                                // base-row probe in the hot aggregate
+                                // path either.
+                                let values = Self::decode_covering_row_impl(
+                                    layout,
+                                    column_count,
+                                    needed.as_deref(),
+                                    instr_ref,
                                     index_key,
-                                    table_id,
-                                    index_id,
-                                    index_columns,
                                 )?;
-                                let row_key = row_key_for_pk_suffix(table_id, &suffix);
-                                let mut accepted = false;
-                                self.read.get_with(partition_id, &row_key, &mut |bytes| {
-                                    accepted = decode_accepted(
-                                        filter.as_mut(),
-                                        bytes,
-                                        needed.as_deref(),
-                                        instr_ref,
-                                        &mut row.values,
-                                    )?;
-                                    Ok(())
-                                })?;
-                                if accepted {
+                                row.values = values;
+                                if match filter.as_mut() {
+                                    Some(filter) => filter.accepts_values(&mut row.values)?,
+                                    None => true,
+                                } {
                                     sink(row)?;
                                 }
-                                Ok(true)
-                            })();
-                            match outcome {
-                                Ok(_) => Ok(trixdb_storage::Visit::Continue),
-                                Err(error) => {
-                                    probe_error = Some(error);
-                                    Ok(trixdb_storage::Visit::Stop)
-                                }
+                                return Ok(true);
                             }
-                        };
+                            let suffix =
+                                index_key_pk_suffix(index_key, table_id, index_id, index_columns)?;
+                            let row_key = row_key_for_pk_suffix(table_id, &suffix);
+                            let mut accepted = false;
+                            self.read.get_with(partition_id, &row_key, &mut |bytes| {
+                                accepted = decode_accepted(
+                                    filter.as_mut(),
+                                    bytes,
+                                    needed.as_deref(),
+                                    instr_ref,
+                                    &mut row.values,
+                                )?;
+                                Ok(())
+                            })?;
+                            if accepted {
+                                sink(row)?;
+                            }
+                            Ok(true)
+                        })();
+                        match outcome {
+                            Ok(_) => Ok(trixdb_storage::Visit::Continue),
+                            Err(error) => {
+                                probe_error = Some(error);
+                                Ok(trixdb_storage::Visit::Stop)
+                            }
+                        }
+                    };
                     if desc {
                         self.read
                             .scan_visit_reverse(partition_id, start, end, &mut visitor)?;
@@ -1928,9 +1929,7 @@ impl LazyScan {
         }
         let shape = match &self.access {
             KeyAccess::Point { key } => AccessShape::Point(key.clone()),
-            KeyAccess::RowRange { start, end } => {
-                AccessShape::RowRange(start.clone(), end.clone())
-            }
+            KeyAccess::RowRange { start, end } => AccessShape::RowRange(start.clone(), end.clone()),
             KeyAccess::IndexRange {
                 start,
                 end,

@@ -211,9 +211,8 @@ pub fn lower(
                         expr: Expr::Identifier(quoted(source)),
                         alias: quoted(&normalize_ident(value)),
                     });
-                    select.selection = (!include_nulls).then(|| {
-                        Expr::IsNotNull(Box::new(Expr::Identifier(quoted(source))))
-                    });
+                    select.selection = (!include_nulls)
+                        .then(|| Expr::IsNotNull(Box::new(Expr::Identifier(quoted(source)))));
                 }
                 union = Some(match union {
                     None => branch.body.clone(),

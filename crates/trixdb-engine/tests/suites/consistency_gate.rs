@@ -3,9 +3,8 @@
 //! gate Ã¢â‚¬â€ fresh, closed, reopened, reopened again Ã¢â‚¬â€ and must classify
 //! injected corruption into the right divergence bucket.
 
-
-use trixdb_rowstore::consistency::check_table_consistency;
 use trixdb_engine::{Engine, SessionConfig};
+use trixdb_rowstore::consistency::check_table_consistency;
 
 fn check_now(engine: &Engine, schema: &str, table_name: &str) {
     let catalog = engine.catalog();

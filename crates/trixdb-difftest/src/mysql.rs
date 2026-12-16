@@ -14,7 +14,9 @@ use trixdb_core::DataType;
 use crate::case::{Bind, is_query};
 use crate::mysql_sandbox::{Backend, Image, Lessee, OwnedServer, RUNNER_USER, Timing};
 use crate::observe::*;
-use crate::target::{CASE_TIMEOUT, Conn as DiffConn, Env, Target, WIRE_PASSWORD, crash, template_of};
+use crate::target::{
+    CASE_TIMEOUT, Conn as DiffConn, Env, Target, WIRE_PASSWORD, crash, template_of,
+};
 use crate::variant::{self, Claim, PathCounts};
 
 /// The session SQL mode both sides of a MySQL-dialect run use.
@@ -39,7 +41,9 @@ pub fn embedded_family(data_type: &DataType) -> Family {
         | DataType::Unsigned { .. }
         | DataType::Bool => Family::Number,
         DataType::DateOnly => Family::Date,
-        DataType::Date | DataType::Timestamp { .. } | DataType::TimestampTz { .. } => Family::Datetime,
+        DataType::Date | DataType::Timestamp { .. } | DataType::TimestampTz { .. } => {
+            Family::Datetime
+        }
         DataType::Time { .. } => Family::Time,
         DataType::Bytes | DataType::Blob => Family::Raw,
         _ => Family::Char,
@@ -61,16 +65,30 @@ struct Client {
 fn wire_family(kind: ColumnType, flags: ColumnFlags, charset: u16) -> Family {
     use ColumnType::*;
     match kind {
-        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL | MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT
-        | MYSQL_TYPE_LONG | MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE | MYSQL_TYPE_LONGLONG
-        | MYSQL_TYPE_INT24 | MYSQL_TYPE_YEAR | MYSQL_TYPE_BIT => Family::Number,
+        MYSQL_TYPE_DECIMAL
+        | MYSQL_TYPE_NEWDECIMAL
+        | MYSQL_TYPE_TINY
+        | MYSQL_TYPE_SHORT
+        | MYSQL_TYPE_LONG
+        | MYSQL_TYPE_FLOAT
+        | MYSQL_TYPE_DOUBLE
+        | MYSQL_TYPE_LONGLONG
+        | MYSQL_TYPE_INT24
+        | MYSQL_TYPE_YEAR
+        | MYSQL_TYPE_BIT => Family::Number,
         MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => Family::Date,
-        MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP2 | MYSQL_TYPE_DATETIME2 => {
-            Family::Datetime
-        }
+        MYSQL_TYPE_TIMESTAMP
+        | MYSQL_TYPE_DATETIME
+        | MYSQL_TYPE_TIMESTAMP2
+        | MYSQL_TYPE_DATETIME2 => Family::Datetime,
         MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => Family::Time,
-        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB
-        | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_STRING | MYSQL_TYPE_VARCHAR
+        MYSQL_TYPE_TINY_BLOB
+        | MYSQL_TYPE_MEDIUM_BLOB
+        | MYSQL_TYPE_LONG_BLOB
+        | MYSQL_TYPE_BLOB
+        | MYSQL_TYPE_VAR_STRING
+        | MYSQL_TYPE_STRING
+        | MYSQL_TYPE_VARCHAR
             if flags.contains(ColumnFlags::BINARY_FLAG) && charset == 63 =>
         {
             Family::Raw
@@ -83,7 +101,8 @@ fn wire_family(kind: ColumnType, flags: ColumnFlags, charset: u16) -> Family {
 /// malformed DECIMAL is an error of the observation, not replacement text.
 fn wire_cell(value: &My, kind: ColumnType, family: Family) -> Result<Cell, String> {
     let utf8 = |bytes: &[u8]| {
-        String::from_utf8(bytes.to_vec()).map_err(|e| format!("column text is not valid UTF-8: {e}"))
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| format!("column text is not valid UTF-8: {e}"))
     };
     Ok(match value {
         My::NULL => Cell::Null,
@@ -92,40 +111,74 @@ fn wire_cell(value: &My, kind: ColumnType, family: Family) -> Result<Cell, Strin
         My::Float(v) => Cell::Float(Float::f32(*v)),
         My::Double(v) => Cell::Float(Float::f64(*v)),
         My::Date(y, mo, d, h, mi, s, us) => {
-            let date = DateParts { year: i32::from(*y), month: *mo, day: *d, hour: *h, minute: *mi, second: *s };
+            let date = DateParts {
+                year: i32::from(*y),
+                month: *mo,
+                day: *d,
+                hour: *h,
+                minute: *mi,
+                second: *s,
+            };
             if family == Family::Date {
                 Cell::Date(date)
             } else {
-                Cell::Timestamp(TimeParts { date, nanos: *us * 1000, offset_minutes: None })
+                Cell::Timestamp(TimeParts {
+                    date,
+                    nanos: *us * 1000,
+                    offset_minutes: None,
+                })
             }
         }
         My::Time(neg, days, h, m, s, us) => {
-            let total = (i128::from(*days) * 24 + i128::from(*h)) * 3600 + i128::from(*m) * 60 + i128::from(*s);
+            let total = (i128::from(*days) * 24 + i128::from(*h)) * 3600
+                + i128::from(*m) * 60
+                + i128::from(*s);
             let nanos = total * 1_000_000_000 + i128::from(*us) * 1000;
-            Cell::Time { nanos: if *neg { -nanos } else { nanos } }
+            Cell::Time {
+                nanos: if *neg { -nanos } else { nanos },
+            }
         }
         // The text protocol sends every value as its text; the column type
         // says how to read it.
         My::Bytes(bytes) => match family {
             Family::Raw => Cell::Bytes(bytes.clone()),
-            Family::Number if kind == ColumnType::MYSQL_TYPE_BIT => {
-                Cell::Exact(Decimal::new(false, &bytes.iter().fold(0u128, |a, b| (a << 8) | u128::from(*b)).to_string(), 0))
-            }
+            Family::Number if kind == ColumnType::MYSQL_TYPE_BIT => Cell::Exact(Decimal::new(
+                false,
+                &bytes
+                    .iter()
+                    .fold(0u128, |a, b| (a << 8) | u128::from(*b))
+                    .to_string(),
+                0,
+            )),
             Family::Number if kind == ColumnType::MYSQL_TYPE_FLOAT => {
                 let t = utf8(bytes)?;
-                Cell::Float(Float::f32(t.trim().parse().map_err(|_| format!("not a FLOAT: {t:?}"))?))
+                Cell::Float(Float::f32(
+                    t.trim()
+                        .parse()
+                        .map_err(|_| format!("not a FLOAT: {t:?}"))?,
+                ))
             }
             Family::Number if kind == ColumnType::MYSQL_TYPE_DOUBLE => {
                 let t = utf8(bytes)?;
-                Cell::Float(Float::f64(t.trim().parse().map_err(|_| format!("not a DOUBLE: {t:?}"))?))
+                Cell::Float(Float::f64(
+                    t.trim()
+                        .parse()
+                        .map_err(|_| format!("not a DOUBLE: {t:?}"))?,
+                ))
             }
             Family::Number => Cell::Exact(Decimal::parse(&utf8(bytes)?)?),
             Family::Date => Cell::Date(parse_datetime(&utf8(bytes)?)?.0),
             Family::Datetime => {
                 let (date, nanos) = parse_datetime(&utf8(bytes)?)?;
-                Cell::Timestamp(TimeParts { date, nanos, offset_minutes: None })
+                Cell::Timestamp(TimeParts {
+                    date,
+                    nanos,
+                    offset_minutes: None,
+                })
             }
-            Family::Time => Cell::Time { nanos: parse_time(&utf8(bytes)?)? },
+            Family::Time => Cell::Time {
+                nanos: parse_time(&utf8(bytes)?)?,
+            },
             _ => Cell::Text(utf8(bytes)?),
         },
     })
@@ -158,7 +211,17 @@ fn parse_datetime(text: &str) -> Result<(DateParts, u32), String> {
         };
         (hour, minute, second, nanos) = (h, m, s, fraction_nanos(frac)?);
     }
-    Ok((DateParts { year, month: month as u8, day: dd as u8, hour, minute, second }, nanos))
+    Ok((
+        DateParts {
+            year,
+            month: month as u8,
+            day: dd as u8,
+            hour,
+            minute,
+            second,
+        },
+        nanos,
+    ))
 }
 
 /// `[-]H+:MM:SS[.f]` as the text protocol sends TIME, in nanoseconds.
@@ -221,8 +284,12 @@ async fn finish<P: mysql_async::prelude::Protocol>(
             cols.iter()
                 .map(|c| {
                     let family = wire_family(c.column_type(), c.flags(), c.character_set());
-                    let mut d = Descriptor::new(&c.name_str(), family, &format!("{:?}", c.column_type()));
-                    if matches!(c.column_type(), ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL) {
+                    let mut d =
+                        Descriptor::new(&c.name_str(), family, &format!("{:?}", c.column_type()));
+                    if matches!(
+                        c.column_type(),
+                        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL
+                    ) {
                         d.scale = Some(i32::from(c.decimals()));
                     }
                     d.nullable = Some(!c.flags().contains(ColumnFlags::NOT_NULL_FLAG));
@@ -240,16 +307,27 @@ async fn finish<P: mysql_async::prelude::Protocol>(
         let mut cells = Vec::with_capacity(row.len());
         for i in 0..row.len() {
             let Some((d, kind)) = meta.get(i) else {
-                return Outcome::failure(Stage::FirstFetch, format!("row {n} has no descriptor for column {i}"));
+                return Outcome::failure(
+                    Stage::FirstFetch,
+                    format!("row {n} has no descriptor for column {i}"),
+                );
             };
             match wire_cell(&row[i], *kind, d.family) {
                 Ok(c) => cells.push(c),
-                Err(m) => return Outcome::failure(Stage::FirstFetch, format!("row {n} column {}: {m}", d.name)),
+                Err(m) => {
+                    return Outcome::failure(
+                        Stage::FirstFetch,
+                        format!("row {n} column {}: {m}", d.name),
+                    );
+                }
             }
         }
         typed.push(cells);
     }
-    Outcome::Rows { columns: meta.into_iter().map(|m| m.0).collect(), rows: typed }
+    Outcome::Rows {
+        columns: meta.into_iter().map(|m| m.0).collect(),
+        rows: typed,
+    }
 }
 
 /// ER_UNSUPPORTED_PS: the statement cannot be used in the binary protocol.
@@ -262,12 +340,21 @@ impl Client {
             match self.conn.exec_iter(sql, args.clone()).await {
                 Ok(result) => {
                     // A bound statement needs the binary protocol even in the text variant.
-                    self.counts.add(if self.prepared { variant::PREPARED_RUNS } else { variant::BOUND_RUNS }, 1);
+                    self.counts.add(
+                        if self.prepared {
+                            variant::PREPARED_RUNS
+                        } else {
+                            variant::BOUND_RUNS
+                        },
+                        1,
+                    );
                     return finish(result, sql).await;
                 }
                 // Only this one refusal falls back; any other prepare
                 // failure is a result the reference must match.
-                Err(mysql_async::Error::Server(s)) if self.prepared && args.is_empty() && s.code == UNSUPPORTED_IN_PS => {
+                Err(mysql_async::Error::Server(s))
+                    if self.prepared && args.is_empty() && s.code == UNSUPPORTED_IN_PS =>
+                {
                     self.counts.add(variant::PREPARE_FALLBACKS, 1);
                 }
                 Err(e) => return wire_error(&e, Stage::Prepare),
@@ -305,7 +392,11 @@ async fn connect(options: OptsBuilder, prepared: bool) -> Result<Box<dyn DiffCon
         .await
         .map_err(|_| "connect timeout".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
-    Ok(Box::new(Client { conn, prepared, counts: PathCounts::default() }))
+    Ok(Box::new(Client {
+        conn,
+        prepared,
+        counts: PathCounts::default(),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +412,12 @@ pub struct MysqlWire {
 
 impl MysqlWire {
     pub fn new(name: &str, prepared: bool, profile: Arc<Profile>) -> Self {
-        Self { name: name.into(), prepared, template: None, profile }
+        Self {
+            name: name.into(),
+            prepared,
+            template: None,
+            profile,
+        }
     }
 }
 
@@ -335,7 +431,12 @@ struct WireEnv {
 impl Env for WireEnv {
     async fn connect(&mut self) -> Result<Box<dyn DiffConn>, String> {
         if self.handle.is_none() {
-            self.handle = Some(self.db.serve_mysql("127.0.0.1:0").await.map_err(|e| e.to_string())?);
+            self.handle = Some(
+                self.db
+                    .serve_mysql("127.0.0.1:0")
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
         }
         let address = self.handle.as_ref().ok_or("no listener")?.local_addr();
         connect(
@@ -362,7 +463,11 @@ impl Target for MysqlWire {
         &self.name
     }
     fn claims(&self) -> Vec<Claim> {
-        vec![if self.prepared { Claim::BinaryProtocol } else { Claim::Text }]
+        vec![if self.prepared {
+            Claim::BinaryProtocol
+        } else {
+            Claim::Text
+        }]
     }
     async fn prepare_group(&mut self, _group: &str, seed: &[String]) -> Result<(), String> {
         self.template = Some(template_of(seed, &self.profile).await?);
@@ -406,17 +511,28 @@ impl Reference {
     /// settings are read back from the running server before any case.
     pub async fn launch(backend: Box<dyn Backend>, image: Image) -> Result<(Self, Lessee), String> {
         let name = image.target_name();
-        let product = if name == "mariadb" { "mariadb" } else { "mysql" };
+        let product = if name == "mariadb" {
+            "mariadb"
+        } else {
+            "mysql"
+        };
         let owned = OwnedServer::launch(backend, image, Timing::REAL).await?;
         let build = ServerBuild {
             product: product.into(),
-            version: if owned.version.is_empty() { "unknown".into() } else { owned.version.clone() },
+            version: if owned.version.is_empty() {
+                "unknown".into()
+            } else {
+                owned.version.clone()
+            },
             image_digest: Some(owned.image_id.clone()),
             detail: owned.version.clone(),
         };
         let server = Arc::new(tokio::sync::Mutex::new(owned));
         let connections = Arc::new(AtomicUsize::new(0));
-        let lessee = Lessee { server: server.clone(), connections: connections.clone() };
+        let lessee = Lessee {
+            server: server.clone(),
+            connections: connections.clone(),
+        };
         let settings = match Self::probe(&server).await {
             Ok(s) => s,
             Err(e) => {
@@ -426,7 +542,17 @@ impl Reference {
                 });
             }
         };
-        Ok((Self { server, name, seed: Vec::new(), connections, build, settings }, lessee))
+        Ok((
+            Self {
+                server,
+                name,
+                seed: Vec::new(),
+                connections,
+                build,
+                settings,
+            },
+            lessee,
+        ))
     }
 
     /// Open the session the cases run in and read its settings back.
@@ -441,7 +567,11 @@ impl Reference {
             .tcp_port(port)
             .user(Some(RUNNER_USER))
             .pass(Some(secret.clone()));
-        let mut env = ReferenceEnv { options, connections: Arc::new(AtomicUsize::new(0)), secret };
+        let mut env = ReferenceEnv {
+            options,
+            connections: Arc::new(AtomicUsize::new(0)),
+            secret,
+        };
         let mut conn = env.connect().await?;
         let read = conn
             .run(
@@ -457,23 +587,34 @@ impl Reference {
             Some(Cell::Text(t)) => Ok(t.clone()),
             other => Err(format!("session setting {i} is not text: {other:?}")),
         };
-        let modes: Vec<String> = text(0)?.split(',').filter(|m| !m.is_empty()).map(str::to_string).collect();
-        let (zone, client, connection, results, collation) = (text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
+        let modes: Vec<String> = text(0)?
+            .split(',')
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .collect();
+        let (zone, client, connection, results, collation) =
+            (text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
         // What the reference runs with must be what the embedded targets run with.
         let mut want: Vec<&str> = SQL_MODES.to_vec();
         want.sort_unstable();
         let mut got: Vec<&str> = modes.iter().map(String::as_str).collect();
         got.sort_unstable();
         if want != got {
-            return Err(format!("the reference session reports sql_mode {got:?}, not the configured {want:?}"));
+            return Err(format!(
+                "the reference session reports sql_mode {got:?}, not the configured {want:?}"
+            ));
         }
         if zone != "+00:00" {
-            return Err(format!("the reference session reports time_zone {zone:?}, not +00:00"));
+            return Err(format!(
+                "the reference session reports time_zone {zone:?}, not +00:00"
+            ));
         }
         Ok(Settings {
             driver: "mysql_async 0.36 (text and binary protocol)".into(),
             sql_modes: modes,
-            charset: format!("client {client}; connection {connection}; results {results}; collation {collation}"),
+            charset: format!(
+                "client {client}; connection {connection}; results {results}; collation {collation}"
+            ),
             zone,
             nls: Vec::new(),
         })
@@ -496,9 +637,14 @@ impl ReferenceEnv {
 impl Env for ReferenceEnv {
     async fn connect(&mut self) -> Result<Box<dyn DiffConn>, String> {
         self.connections.fetch_add(1, Ordering::Relaxed);
-        let mut conn = connect(self.options.clone(), false).await.map_err(|e| self.redact(e))?;
+        let mut conn = connect(self.options.clone(), false)
+            .await
+            .map_err(|e| self.redact(e))?;
         // Mirror the session settings TrixDB's MySQL dialect runs with.
-        for sql in ["SET time_zone = '+00:00'".to_string(), format!("SET sql_mode = '{}'", SQL_MODES.join(","))] {
+        for sql in [
+            "SET time_zone = '+00:00'".to_string(),
+            format!("SET sql_mode = '{}'", SQL_MODES.join(",")),
+        ] {
             if let Some(message) = failure_message(&conn.run(&sql, &[]).await) {
                 return Err(format!("`{sql}`: {message}"));
             }
@@ -541,7 +687,11 @@ impl Target for Reference {
             .user(Some(RUNNER_USER))
             .pass(Some(secret.clone()))
             .db_name(Some("corpus"));
-        let mut env = ReferenceEnv { options, connections: self.connections.clone(), secret };
+        let mut env = ReferenceEnv {
+            options,
+            connections: self.connections.clone(),
+            secret,
+        };
         let mut conn = env.connect().await?;
         for sql in &self.seed {
             if let Some(message) = failure_message(&conn.run(sql, &[]).await) {
@@ -561,10 +711,18 @@ mod tests {
 
     #[test]
     fn setup_and_seed_stop_on_faults_as_well_as_errors() {
-        let error = Outcome::Error { code: 1064, message: "e".into(), stage: Stage::Execute, rows_before: 0 };
+        let error = Outcome::Error {
+            code: 1064,
+            message: "e".into(),
+            stage: Stage::Execute,
+            rows_before: 0,
+        };
         assert!(failure_message(&error).is_some());
         assert!(failure_message(&Outcome::failure(Stage::Execute, "timeout")).is_some());
-        assert!(failure_message(&Outcome::Done).is_none() && failure_message(&Outcome::Affected(1)).is_none());
+        assert!(
+            failure_message(&Outcome::Done).is_none()
+                && failure_message(&Outcome::Affected(1)).is_none()
+        );
     }
 
     #[test]
@@ -572,21 +730,56 @@ mod tests {
         let b = |t: &str| My::Bytes(t.as_bytes().to_vec());
         let cell = |t: &str, kind, fam| wire_cell(&b(t), kind, fam).unwrap();
         assert_eq!(
-            cell("2024-03-05 10:20:30.5", ColumnType::MYSQL_TYPE_DATETIME, Family::Datetime),
+            cell(
+                "2024-03-05 10:20:30.5",
+                ColumnType::MYSQL_TYPE_DATETIME,
+                Family::Datetime
+            ),
             Cell::Timestamp(TimeParts {
-                date: DateParts { year: 2024, month: 3, day: 5, hour: 10, minute: 20, second: 30 },
+                date: DateParts {
+                    year: 2024,
+                    month: 3,
+                    day: 5,
+                    hour: 10,
+                    minute: 20,
+                    second: 30
+                },
                 nanos: 500_000_000,
                 offset_minutes: None
             })
         );
-        assert!(matches!(cell("2024-03-05", ColumnType::MYSQL_TYPE_DATE, Family::Date), Cell::Date(_)));
-        assert_eq!(cell("-838:59:59", ColumnType::MYSQL_TYPE_TIME, Family::Time), Cell::Time { nanos: -(838 * 3600 + 59 * 60 + 59) * 1_000_000_000 });
-        assert_eq!(cell("1.9", ColumnType::MYSQL_TYPE_DOUBLE, Family::Number), Cell::Float(Float::f64(1.9)));
-        assert_eq!(cell("1.90", ColumnType::MYSQL_TYPE_NEWDECIMAL, Family::Number), Cell::Exact(Decimal::parse("1.90").unwrap()));
+        assert!(matches!(
+            cell("2024-03-05", ColumnType::MYSQL_TYPE_DATE, Family::Date),
+            Cell::Date(_)
+        ));
+        assert_eq!(
+            cell("-838:59:59", ColumnType::MYSQL_TYPE_TIME, Family::Time),
+            Cell::Time {
+                nanos: -(838 * 3600 + 59 * 60 + 59) * 1_000_000_000
+            }
+        );
+        assert_eq!(
+            cell("1.9", ColumnType::MYSQL_TYPE_DOUBLE, Family::Number),
+            Cell::Float(Float::f64(1.9))
+        );
+        assert_eq!(
+            cell("1.90", ColumnType::MYSQL_TYPE_NEWDECIMAL, Family::Number),
+            Cell::Exact(Decimal::parse("1.90").unwrap())
+        );
         // Non-UTF-8 text and malformed temporal text are failures, not cells.
-        assert!(wire_cell(&My::Bytes(vec![0xff, 0xfe]), ColumnType::MYSQL_TYPE_VAR_STRING, Family::Char).is_err());
+        assert!(
+            wire_cell(
+                &My::Bytes(vec![0xff, 0xfe]),
+                ColumnType::MYSQL_TYPE_VAR_STRING,
+                Family::Char
+            )
+            .is_err()
+        );
         assert!(wire_cell(&b("yesterday"), ColumnType::MYSQL_TYPE_DATE, Family::Date).is_err());
         // NULL text is not NULL.
-        assert_eq!(cell("NULL", ColumnType::MYSQL_TYPE_VAR_STRING, Family::Char), Cell::Text("NULL".into()));
+        assert_eq!(
+            cell("NULL", ColumnType::MYSQL_TYPE_VAR_STRING, Family::Char),
+            Cell::Text("NULL".into())
+        );
     }
 }

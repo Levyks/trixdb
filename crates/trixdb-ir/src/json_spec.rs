@@ -56,7 +56,11 @@ impl Spec {
             Wrapper::Unconditional => 'A',
             Wrapper::Conditional => 'C',
         };
-        format!("{MARK}{wrapper}{}{}", act(self.on_empty), act(self.on_error))
+        format!(
+            "{MARK}{wrapper}{}{}",
+            act(self.on_empty),
+            act(self.on_error)
+        )
     }
 }
 

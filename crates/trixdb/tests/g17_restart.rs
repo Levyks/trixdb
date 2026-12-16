@@ -36,7 +36,10 @@ fn a_restart_undoes_trigger_writes_and_keeps_sequence_values() {
     a.commit().unwrap();
     writer.join().unwrap();
 
-    let Outcome::Rows(cursor) = a.execute("SELECT n FROM log ORDER BY n", &[]).unwrap().outcome
+    let Outcome::Rows(cursor) = a
+        .execute("SELECT n FROM log ORDER BY n", &[])
+        .unwrap()
+        .outcome
     else {
         panic!("query returns a cursor");
     };
@@ -58,7 +61,10 @@ fn inserts_and_merges_report_matched_and_changed() {
         Outcome::Mutation(result) => (result.matched, result.changed),
         other => panic!("{sql} returned {other:?}"),
     };
-    assert_eq!(counts(&mut s, "INSERT INTO t VALUES (1, 1)"), (Some(1), Some(1)));
+    assert_eq!(
+        counts(&mut s, "INSERT INTO t VALUES (1, 1)"),
+        (Some(1), Some(1))
+    );
     assert_eq!(
         counts(
             &mut s,

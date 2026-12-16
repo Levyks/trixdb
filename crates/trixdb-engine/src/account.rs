@@ -6,19 +6,18 @@ use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, ObjectType};
 use trixdb_core::DbError;
 use trixdb_storage::Transaction;
 
+use crate::LanguageState;
 use crate::catalog::CatalogState;
 use crate::password::{PasswordVerifiers, encode_verifiers, password_key};
-use trixdb_core::Password;
-use trixdb_dialect_oracle::account::{AccountStatement, Item};
-use trixdb_catalog::ObjectRef;
 use crate::security::{
-    Access, Action, GrantKey, META_GRANT, ObjectClass, Principal, PrincipalKind,
-    Privilege, SYS_ID, Subject, decode_grant_key, decode_grant_value,
-    encode_grant_value, encode_principal, grant_key,
+    Access, Action, GrantKey, META_GRANT, ObjectClass, Principal, PrincipalKind, Privilege, SYS_ID,
+    Subject, decode_grant_key, decode_grant_value, encode_grant_value, encode_principal, grant_key,
     principal_key,
 };
+use trixdb_catalog::ObjectRef;
 use trixdb_core::Dialect;
-use crate::LanguageState;
+use trixdb_core::Password;
+use trixdb_dialect_oracle::account::{AccountStatement, Item};
 
 /// Who issues an account statement: the unrestricted owner or a created user.
 struct Issuer<'a> {
@@ -32,9 +31,9 @@ impl Issuer<'_> {
 
     fn require(&self, allowed: impl FnOnce(&Access<'_>) -> bool) -> Result<(), DbError> {
         match &self.access {
-            Some(access) if !allowed(access) => Err(DbError::InsufficientPrivileges(
-                "account statement".into(),
-            )),
+            Some(access) if !allowed(access) => {
+                Err(DbError::InsufficientPrivileges("account statement".into()))
+            }
             _ => Ok(()),
         }
     }
@@ -57,7 +56,11 @@ fn put_grant(txn: &mut Transaction, grant: &GrantKey, option: bool) -> Result<()
         Some(value) => decode_grant_value(&value)?,
         None => (false, 0),
     };
-    txn.put(0, key, encode_grant_value(option || held, version.saturating_add(1)));
+    txn.put(
+        0,
+        key,
+        encode_grant_value(option || held, version.saturating_add(1)),
+    );
     Ok(())
 }
 
@@ -213,7 +216,9 @@ pub(crate) fn apply(
     let issuer = Issuer {
         access: match subject {
             Some(who) => Some(Access::of_subject(catalog, who).ok_or_else(|| {
-                DbError::Identity(trixdb_core::IdentityFault::PrincipalGone { user: who.name.to_string() })
+                DbError::Identity(trixdb_core::IdentityFault::PrincipalGone {
+                    user: who.name.to_string(),
+                })
             })?),
             None => None,
         },
@@ -260,9 +265,8 @@ pub(crate) fn apply(
                 .principal(name)
                 .filter(|principal| principal.kind == PrincipalKind::User)
                 .ok_or_else(|| DbError::UnknownPrincipal(name.clone()))?;
-            issuer.require(|access| {
-                access.id() == principal.id || access.has_system("ALTER USER")
-            })?;
+            issuer
+                .require(|access| access.id() == principal.id || access.has_system("ALTER USER"))?;
             put_password(txn, principal.id, password)?;
             txn.put(
                 0,

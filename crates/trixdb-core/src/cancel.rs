@@ -11,9 +11,9 @@
 
 use crate::DbError;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "test-support")]
 use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Shared state of one statement generation.
 #[derive(Debug)]
@@ -157,8 +157,7 @@ impl CancelHandle {
 
     /// The current statement/reset generation of this slot.
     pub fn generation(&self) -> u64 {
-        self.generation
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Deterministically close the previous cancellation generation and

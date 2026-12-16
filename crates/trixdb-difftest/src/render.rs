@@ -78,12 +78,25 @@ pub fn render_cell(cell: &Cell, family: Family, dialect: Dialect) -> String {
         }
         Cell::Timestamp(t) => {
             let d = t.date;
-            let mut text = datetime(d.year, d.month, d.day, d.hour, d.minute, d.second, t.nanos / 1000);
+            let mut text = datetime(
+                d.year,
+                d.month,
+                d.day,
+                d.hour,
+                d.minute,
+                d.second,
+                t.nanos / 1000,
+            );
             if mysql && !text.contains(' ') {
                 text.push_str(" 00:00:00");
             }
             if let Some(o) = t.offset_minutes.filter(|o| *o != 0) {
-                text.push_str(&format!(" {}{:02}:{:02}", if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60));
+                text.push_str(&format!(
+                    " {}{:02}:{:02}",
+                    if o < 0 { '-' } else { '+' },
+                    o.abs() / 60,
+                    o.abs() % 60
+                ));
             }
             text
         }
@@ -106,7 +119,13 @@ pub fn render_cell(cell: &Cell, family: Family, dialect: Dialect) -> String {
 pub fn render_row(row: &[Cell], families: &[Family], dialect: Dialect) -> String {
     row.iter()
         .enumerate()
-        .map(|(i, c)| render_cell(c, families.get(i).copied().unwrap_or(Family::Other), dialect))
+        .map(|(i, c)| {
+            render_cell(
+                c,
+                families.get(i).copied().unwrap_or(Family::Other),
+                dialect,
+            )
+        })
         .collect::<Vec<_>>()
         .join(" | ")
 }
@@ -120,10 +139,19 @@ pub fn render_row(row: &[Cell], families: &[Family], dialect: Dialect) -> String
 ///   `0x` hex, datetimes by the renderer's text. Every other typed difference
 ///   (float vs decimal, date vs timestamp) is invisible to a legacy golden,
 ///   which is why such cases need a typed reference observation as well.
-pub fn legacy_row_matches(row: &[Cell], families: &[Family], dialect: Dialect, golden: &str) -> bool {
+pub fn legacy_row_matches(
+    row: &[Cell],
+    families: &[Family],
+    dialect: Dialect,
+    golden: &str,
+) -> bool {
     let mut rest = golden;
     for (i, cell) in row.iter().enumerate() {
-        let text = render_cell(cell, families.get(i).copied().unwrap_or(Family::Other), dialect);
+        let text = render_cell(
+            cell,
+            families.get(i).copied().unwrap_or(Family::Other),
+            dialect,
+        );
         let Some(after) = rest.strip_prefix(text.as_str()) else {
             return false;
         };
@@ -176,8 +204,18 @@ mod tests {
     #[test]
     fn golden_null_is_only_null_and_delimiters_in_data_are_data() {
         let f = [Family::Char];
-        assert!(legacy_row_matches(&[Cell::Null], &f, Dialect::Oracle, "NULL"));
-        assert!(!legacy_row_matches(&[Cell::Text("NULL".into())], &f, Dialect::Oracle, "NULL"));
+        assert!(legacy_row_matches(
+            &[Cell::Null],
+            &f,
+            Dialect::Oracle,
+            "NULL"
+        ));
+        assert!(!legacy_row_matches(
+            &[Cell::Text("NULL".into())],
+            &f,
+            Dialect::Oracle,
+            "NULL"
+        ));
         let two = [Cell::Text("a | b".into()), Cell::Text("c".into())];
         let f2 = [Family::Char, Family::Char];
         assert!(legacy_row_matches(&two, &f2, Dialect::Oracle, "a | b | c"));
@@ -187,6 +225,11 @@ mod tests {
     #[test]
     fn legacy_numbers_trim_scale_explicitly() {
         let c = [Cell::Exact(Decimal::parse("1.50").unwrap())];
-        assert!(legacy_row_matches(&c, &[Family::Number], Dialect::Oracle, "1.5"));
+        assert!(legacy_row_matches(
+            &c,
+            &[Family::Number],
+            Dialect::Oracle,
+            "1.5"
+        ));
     }
 }

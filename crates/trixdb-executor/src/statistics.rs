@@ -5,12 +5,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use trixdb_core::{DbError, Value};
+use trixdb_catalog::TableDef;
 pub use trixdb_catalog::{
     COMMON_VALUES, ColumnStats, HISTOGRAM_BUCKETS, HistogramBucket, SAMPLE_BYTES, SAMPLE_ROWS,
     StatisticsStore, TableStats,
 };
-use trixdb_catalog::TableDef;
+use trixdb_core::{DbError, Value};
 
 /// Deterministic SplitMix64 step used for reservoir selection.
 fn splitmix64(state: &mut u64) -> u64 {
@@ -22,8 +22,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 }
 
 fn sample_seed(table: &TableDef, generation: u64) -> u64 {
-    let mut seed = u64::from(table.id)
-        .wrapping_mul(0xD6E8_FEB8_6659_FD93)
+    let mut seed = u64::from(table.id).wrapping_mul(0xD6E8_FEB8_6659_FD93)
         ^ table.definition_version.rotate_left(23)
         ^ generation.wrapping_mul(0xA076_1D64_78BD_642F);
     if seed == 0 {
@@ -60,7 +59,10 @@ impl Reservoir {
         if self.retained.len() < SAMPLE_ROWS
             && self.retained_bytes.saturating_add(cost) <= SAMPLE_BYTES
         {
-            self.retained.push(SampledRow { values, bytes: cost });
+            self.retained.push(SampledRow {
+                values,
+                bytes: cost,
+            });
             self.retained_bytes = self.retained_bytes.saturating_add(cost);
             return;
         }
@@ -74,7 +76,10 @@ impl Reservoir {
             let next_bytes = self.retained_bytes.saturating_sub(old).saturating_add(cost);
             if next_bytes <= SAMPLE_BYTES {
                 self.retained_bytes = next_bytes;
-                self.retained[index] = SampledRow { values, bytes: cost };
+                self.retained[index] = SampledRow {
+                    values,
+                    bytes: cost,
+                };
             }
         }
     }

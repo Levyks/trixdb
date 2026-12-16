@@ -33,27 +33,45 @@ fn micros(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
 #[test]
 fn trunc_defaults_to_day_midnight() {
     let mut s = session();
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48') FROM dual");
+    let v = scalar(
+        &mut s,
+        "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48') FROM dual",
+    );
     assert_eq!(v, Value::Timestamp(micros(2022, 8, 23, 0, 0, 0)));
 }
 
 #[test]
 fn trunc_units() {
     let mut s = session();
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'MM') FROM dual");
+    let v = scalar(
+        &mut s,
+        "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'MM') FROM dual",
+    );
     assert_eq!(v, Value::Timestamp(micros(2022, 8, 1, 0, 0, 0)));
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'YYYY') FROM dual");
+    let v = scalar(
+        &mut s,
+        "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'YYYY') FROM dual",
+    );
     assert_eq!(v, Value::Timestamp(micros(2022, 1, 1, 0, 0, 0)));
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'HH24') FROM dual");
+    let v = scalar(
+        &mut s,
+        "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'HH24') FROM dual",
+    );
     assert_eq!(v, Value::Timestamp(micros(2022, 8, 23, 8, 0, 0)));
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'MI') FROM dual");
+    let v = scalar(
+        &mut s,
+        "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'MI') FROM dual",
+    );
     assert_eq!(v, Value::Timestamp(micros(2022, 8, 23, 8, 26, 0)));
 }
 
 #[test]
 fn trunc_to_quarter() {
     let mut s = session();
-    let v = scalar(&mut s, "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'Q') FROM dual");
+    let v = scalar(
+        &mut s,
+        "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'Q') FROM dual",
+    );
     assert_eq!(v, Value::Timestamp(micros(2022, 7, 1, 0, 0, 0)));
 }
 
@@ -62,8 +80,10 @@ fn trunc_unsupported_unit_fails_honestly() {
     let mut s = session();
     // TRUNC evaluates per-row, so the honest error surfaces when the cursor
     // is consumed rather than at plan time.
-    let execution = s
-        .execute("SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'XX') FROM dual", &[]);
+    let execution = s.execute(
+        "SELECT TRUNC(TIMESTAMP '2022-08-23 08:26:48', 'XX') FROM dual",
+        &[],
+    );
     let failed = match execution {
         Err(_) => true,
         Ok(execution) => match execution.outcome {
@@ -134,15 +154,20 @@ fn group_by_trunc_expression() {
     // The exact application acceptance shape: GROUP BY a non-projected
     // scalar expression with aggregates in the projection.
     let mut s = session();
-    s.execute("CREATE TABLE fe (data_id VARCHAR2(32), tv DATE, fa NUMBER)", &[])
-        .unwrap();
+    s.execute(
+        "CREATE TABLE fe (data_id VARCHAR2(32), tv DATE, fa NUMBER)",
+        &[],
+    )
+    .unwrap();
     for (id, tv, fa) in [
         ("x", "2022-08-23 01:00:00", 1),
         ("x", "2022-08-23 02:00:00", 2),
         ("x", "2022-08-24 01:00:00", 3),
     ] {
         s.execute(
-            &format!("INSERT INTO fe (data_id, tv, fa) VALUES ('{id}', TIMESTAMP '{tv}.000000', {fa})"),
+            &format!(
+                "INSERT INTO fe (data_id, tv, fa) VALUES ('{id}', TIMESTAMP '{tv}.000000', {fa})"
+            ),
             &[],
         )
         .unwrap();

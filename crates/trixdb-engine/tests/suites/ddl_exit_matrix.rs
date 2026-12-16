@@ -4,7 +4,7 @@
 //! rows may survive, while the DDL's own effects must be complete.
 
 use trixdb_core::Value;
-use trixdb_engine::{Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -38,12 +38,8 @@ fn drop_index_and_recreate_versus_open_writer() {
     setup
         .execute("CREATE TABLE di (id INTEGER PRIMARY KEY, k INTEGER)", &[])
         .unwrap();
-    setup
-        .execute("INSERT INTO di VALUES (1, 10)", &[])
-        .unwrap();
-    setup
-        .execute("CREATE INDEX dik ON di (k)", &[])
-        .unwrap();
+    setup.execute("INSERT INTO di VALUES (1, 10)", &[]).unwrap();
+    setup.execute("CREATE INDEX dik ON di (k)", &[]).unwrap();
     setup.commit().unwrap();
 
     let engine_w = engine.clone();
@@ -64,8 +60,7 @@ fn drop_index_and_recreate_versus_open_writer() {
 
     let mut ddl = engine.session(oracle());
     ddl.execute("DROP INDEX dik", &[]).unwrap();
-    ddl.execute("CREATE INDEX dik ON di (k)", &[])
-        .unwrap();
+    ddl.execute("CREATE INDEX dik ON di (k)", &[]).unwrap();
 
     release.send(()).unwrap();
     let committed = writer.join().unwrap();
@@ -140,9 +135,7 @@ fn truncate_rejects_open_writer() {
     setup
         .execute("CREATE TABLE tr (id INTEGER PRIMARY KEY, v INTEGER)", &[])
         .unwrap();
-    setup
-        .execute("INSERT INTO tr VALUES (1, 1)", &[])
-        .unwrap();
+    setup.execute("INSERT INTO tr VALUES (1, 1)", &[]).unwrap();
     setup.commit().unwrap();
 
     let engine_w = engine.clone();
@@ -239,11 +232,10 @@ fn interval_create_versus_drop_table() {
     let engine_w = engine.clone();
     let writer = std::thread::spawn(move || {
         let mut session = engine_w.session(oracle());
-        let result = session
-            .execute(
-                "INSERT INTO ivd VALUES (1, TIMESTAMP '2024-06-15 00:00:00')",
-                &[],
-            );
+        let result = session.execute(
+            "INSERT INTO ivd VALUES (1, TIMESTAMP '2024-06-15 00:00:00')",
+            &[],
+        );
         if result.is_ok() {
             session.commit().is_ok()
         } else {

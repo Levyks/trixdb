@@ -3,7 +3,6 @@
 
 use trixdb_core::{DataType, Decimal};
 
-
 /// One analytic function call: what to compute and over which window.
 #[derive(Debug, Clone)]
 pub struct WindowSpec<E> {
@@ -68,10 +67,15 @@ pub enum AggregateFunc {
     /// Oracle `LISTAGG(x, sep) WITHIN GROUP (ORDER BY ...)`.
     ListAgg,
     /// `PERCENTILE_CONT` / `PERCENTILE_DISC`; `MEDIAN` is the continuous 0.5.
-    Percentile { continuous: bool },
+    Percentile {
+        continuous: bool,
+    },
     /// Oracle `agg(x) KEEP (DENSE_RANK FIRST|LAST ORDER BY ...)`: `inner`
     /// over only the rows that rank first (or last) under the ordering.
-    Keep { first: bool, inner: KeepInner },
+    Keep {
+        first: bool,
+        inner: KeepInner,
+    },
 }
 
 /// The aggregates Oracle allows before a `KEEP` clause.
@@ -129,10 +133,11 @@ pub struct OrderedAggregate<E> {
 impl<E> AggregateSpec<E> {
     /// Every expression the aggregate evaluates per input row.
     pub fn inputs(&self) -> impl Iterator<Item = &E> {
-        self.arg
-            .as_deref()
-            .into_iter()
-            .chain(self.ordered.iter().flat_map(|o| o.keys.iter().map(|k| &k.expr)))
+        self.arg.as_deref().into_iter().chain(
+            self.ordered
+                .iter()
+                .flat_map(|o| o.keys.iter().map(|k| &k.expr)),
+        )
     }
 }
 

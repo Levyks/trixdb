@@ -6,12 +6,11 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::{
-    ConstraintState, UniqueNulls,
-    CollationId, DataType, DbError, Domain, DomainProvenance, PartitionMeta, PartitionSpec,
+    CollationId, ConstraintState, DataType, DbError, Domain, DomainProvenance, PartitionMeta,
+    PartitionSpec, UniqueNulls,
 };
 use trixdb_storage::key_codec;
 use trixdb_storage::{Storage, Transaction};
-
 
 /// Catalog key namespace extensions. All tags are owned by the documented
 /// registry in [`crate::upgrade::tag_registry`] (G11.A); storage reserves
@@ -453,11 +452,7 @@ impl TableDef {
             .columns
             .iter()
             .zip(values)
-            .map(|(column, value)| {
-                self.columns[column.column_idx]
-                    .domain
-                    .canonical_key(value)
-            })
+            .map(|(column, value)| self.columns[column.column_idx].domain.canonical_key(value))
             .collect()
     }
 
@@ -486,8 +481,12 @@ impl TableDef {
     /// external edges once per statement. Statistics are not catalog records:
     /// they carry the definition version they were gathered from.
     pub fn refresh_local_dependencies(&mut self) {
-        self.dependencies
-            .retain(|dep| !matches!(dep.kind, DependencyKind::Check | DependencyKind::ForeignKey | DependencyKind::Partition));
+        self.dependencies.retain(|dep| {
+            !matches!(
+                dep.kind,
+                DependencyKind::Check | DependencyKind::ForeignKey | DependencyKind::Partition
+            )
+        });
         for check in &self.checks {
             self.dependencies.push(ObjectDependency {
                 kind: DependencyKind::Check,
@@ -519,8 +518,6 @@ impl TableDef {
         });
         self.dependencies.dedup();
     }
-
-
 }
 
 /// Persistent definition of a read-only relational view. The defining query is
@@ -558,7 +555,6 @@ impl ViewDef {
             &self.spelling
         }
     }
-
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -962,7 +958,9 @@ impl CatalogState {
 
     /// Every grant with whether it carries its grant or admin option.
     pub fn grants(&self) -> impl Iterator<Item = (&crate::principal::GrantKey, bool)> + '_ {
-        self.grants.iter().map(|(grant, (option, _))| (grant, *option))
+        self.grants
+            .iter()
+            .map(|(grant, (option, _))| (grant, *option))
     }
 
     /// Definition version of one grant record (0 = written before versions).
@@ -1058,7 +1056,9 @@ impl CatalogState {
 
     /// Every recorded table/view/column comment.
     pub fn comments(&self) -> impl Iterator<Item = (&CommentTarget, &str)> + '_ {
-        self.comments.iter().map(|(k, (text, _))| (k, text.as_str()))
+        self.comments
+            .iter()
+            .map(|(k, (text, _))| (k, text.as_str()))
     }
 
     /// Exact synonym entry in `schema`, if present.
@@ -1321,8 +1321,9 @@ impl Catalog {
         for (key, value) in scan_prefix(txn, 0, &[META_TABLE_EXT_CATALOG])? {
             let table_id = parse_prefixed_u32_key(&key, META_TABLE_EXT_CATALOG)
                 .ok_or_else(|| DbError::Storage("corrupt table extras catalog key".into()))?;
-            let extras = crate::catalog_codec::decode_table_extras(&value)
-                .map_err(|e| DbError::Storage(format!("corrupt table extras catalog entry: {e}")))?;
+            let extras = crate::catalog_codec::decode_table_extras(&value).map_err(|e| {
+                DbError::Storage(format!("corrupt table extras catalog entry: {e}"))
+            })?;
             table_extras.insert(table_id, Arc::new(extras));
         }
         Ok(CatalogState {
@@ -1663,8 +1664,7 @@ pub fn persist_view(txn: &mut Transaction, view: &ViewDef) -> Result<(), DbError
         Some(bytes) => crate::catalog_codec::decode_view(&bytes)?.definition_version,
         None => 0,
     };
-    record.definition_version =
-        next_definition_version(previous.max(view.definition_version));
+    record.definition_version = next_definition_version(previous.max(view.definition_version));
     let payload = crate::catalog_codec::encode_view(&record);
     txn.put(0, view_catalog_key(record.id), payload);
     // Tables and views share Oracle's schema-object namespace. Writing the same
@@ -1998,10 +1998,7 @@ fn decode_program_unit_entry(key: &[u8], value: &[u8]) -> Result<ProgramUnitDef,
     crate::catalog_codec::decode_program_unit(value, &schema, kind, &name)
 }
 
-pub fn persist_program_unit(
-    txn: &mut Transaction,
-    unit: &ProgramUnitDef,
-) -> Result<(), DbError> {
+pub fn persist_program_unit(txn: &mut Transaction, unit: &ProgramUnitDef) -> Result<(), DbError> {
     crate::upgrade::stamp_header_in_txn(txn)?;
     let key = program_unit_catalog_key(&unit.schema, unit.kind, &unit.name);
     let previous = match txn.get(0, &key)? {
@@ -2015,12 +2012,7 @@ pub fn persist_program_unit(
     Ok(())
 }
 
-pub fn delete_program_unit(
-    txn: &mut Transaction,
-    schema: &str,
-    kind: ProgramUnitKind,
-    name: &str,
-) {
+pub fn delete_program_unit(txn: &mut Transaction, schema: &str, kind: ProgramUnitKind, name: &str) {
     txn.delete(0, program_unit_catalog_key(schema, kind, name));
 }
 
@@ -2281,11 +2273,7 @@ pub fn allocate_counter_range(
 /// Reserve a range of hidden rowids for `table_id`, returning the first id.
 /// Gaps created by rolled-back or failed inserts are intentional; durability
 /// and uniqueness are the correctness requirements for these internal ids.
-pub fn allocate_table_rowids(
-    storage: &Storage,
-    table_id: u32,
-    count: u64,
-) -> Result<i64, DbError> {
+pub fn allocate_table_rowids(storage: &Storage, table_id: u32, count: u64) -> Result<i64, DbError> {
     let first = allocate_counter_range(storage, &format!("ROWID:{table_id}"), 1, count)?;
     let last = first
         .checked_add(count - 1)
@@ -2385,8 +2373,7 @@ pub fn advance_sequence_past(
     sequence: &SequenceDef,
     value: i64,
 ) -> Result<(), DbError> {
-    let (_, state) =
-        storage.committed_get(0, &key_codec::meta_sequence_key(sequence.id))?;
+    let (_, state) = storage.committed_get(0, &key_codec::meta_sequence_key(sequence.id))?;
     let passed = state
         .and_then(|bytes| bytes.try_into().ok().map(i64::from_be_bytes))
         .is_some_and(|current| current >= value);
@@ -2571,10 +2558,8 @@ impl CatalogDiff {
                         }
                         let mut raw = [0u8; 8];
                         raw.copy_from_slice(payload);
-                        diff.ops.push(CatalogDiffOp::PutNamespace(
-                            schema,
-                            u64::from_be_bytes(raw),
-                        ));
+                        diff.ops
+                            .push(CatalogDiffOp::PutNamespace(schema, u64::from_be_bytes(raw)));
                     }
                     trixdb_storage::WriteOp::Delete => {
                         diff.ops.push(CatalogDiffOp::DropNamespace(schema));
@@ -2656,8 +2641,8 @@ impl CatalogDiff {
                     .ok_or_else(|| DbError::Storage("malformed table extras catalog key".into()))?;
                 match op {
                     trixdb_storage::WriteOp::Put(payload) => {
-                        let extras = crate::catalog_codec::decode_table_extras(payload)
-                            .map_err(|e| {
+                        let extras =
+                            crate::catalog_codec::decode_table_extras(payload).map_err(|e| {
                                 DbError::Storage(format!("staged table extras decode: {e}"))
                             })?;
                         diff.ops
@@ -2705,7 +2690,8 @@ impl CatalogDiff {
                     if let Some(stale_key) = stale {
                         Arc::make_mut(&mut tables).remove(&stale_key);
                     }
-                    Arc::make_mut(&mut tables).insert((table.schema.clone(), table.name.clone()), table.clone());
+                    Arc::make_mut(&mut tables)
+                        .insert((table.schema.clone(), table.name.clone()), table.clone());
                 }
                 CatalogDiffOp::DropTable(id) => {
                     let key = tables
@@ -2718,7 +2704,8 @@ impl CatalogDiff {
                     Arc::make_mut(&mut partitions).remove(id);
                 }
                 CatalogDiffOp::PutView(view) => {
-                    Arc::make_mut(&mut views).insert((view.schema.clone(), view.name.clone()), view.clone());
+                    Arc::make_mut(&mut views)
+                        .insert((view.schema.clone(), view.name.clone()), view.clone());
                 }
                 CatalogDiffOp::DropView(id) => {
                     let key = views
@@ -2779,7 +2766,8 @@ impl CatalogDiff {
                     Arc::make_mut(&mut comments).remove(target);
                 }
                 CatalogDiffOp::PutSynonym(syn) => {
-                    Arc::make_mut(&mut synonyms).insert((syn.schema.clone(), syn.name.clone()), syn.clone());
+                    Arc::make_mut(&mut synonyms)
+                        .insert((syn.schema.clone(), syn.name.clone()), syn.clone());
                 }
                 CatalogDiffOp::DropSynonym(schema, name) => {
                     Arc::make_mut(&mut synonyms).remove(&(schema.clone(), name.clone()));
@@ -2791,7 +2779,11 @@ impl CatalogDiff {
                     );
                 }
                 CatalogDiffOp::DropProgramUnit(schema, kind, name) => {
-                    Arc::make_mut(&mut program_units).remove(&(schema.clone(), *kind, name.clone()));
+                    Arc::make_mut(&mut program_units).remove(&(
+                        schema.clone(),
+                        *kind,
+                        name.clone(),
+                    ));
                 }
                 CatalogDiffOp::PutTableExtras(table_id, extras) => {
                     Arc::make_mut(&mut table_extras).insert(*table_id, extras.clone());
@@ -2963,7 +2955,10 @@ mod shared_maps {
             },
         );
         live.generation = 7;
-        let cut = CatalogState { generation: 3, ..CatalogState::default() };
+        let cut = CatalogState {
+            generation: 3,
+            ..CatalogState::default()
+        };
         let view = cut.with_security_of(&live);
         assert!(Arc::ptr_eq(&view.principals, &live.principals));
         assert!(Arc::ptr_eq(&view.grants, &live.grants));
@@ -2981,9 +2976,7 @@ mod shared_maps {
 #[cfg(test)]
 mod record_fixtures {
     use super::*;
-    use crate::catalog_codec::{
-        decode_column, decode_program_unit, decode_sequence, decode_view,
-    };
+    use crate::catalog_codec::{decode_column, decode_program_unit, decode_sequence, decode_view};
     use trixdb_core::{Domain, DomainProvenance, Value};
 
     /// A column as the interrupted format wrote it: tag 7 declaration, no
@@ -3036,11 +3029,9 @@ mod record_fixtures {
         assert_eq!((sequence.id, sequence.start, sequence.increment), (3, 5, 2));
         assert_eq!(sequence.definition_version, 0);
 
-        let unit =
-            decode_program_unit(PROGRAM_UNIT, "S", ProgramUnitKind::Procedure, "P").unwrap();
+        let unit = decode_program_unit(PROGRAM_UNIT, "S", ProgramUnitKind::Procedure, "P").unwrap();
         assert_eq!((unit.owner_id, unit.source.as_str()), (42, "src"));
-        let legacy =
-            decode_program_unit(b"src", "S", ProgramUnitKind::Procedure, "P").unwrap();
+        let legacy = decode_program_unit(b"src", "S", ProgramUnitKind::Procedure, "P").unwrap();
         assert_eq!((legacy.owner_id, legacy.definition_version), (0, 0));
 
         for row in [ROW_V1, ROW_V2] {
@@ -3054,11 +3045,17 @@ mod record_fixtures {
     #[test]
     fn plain_records_decode_with_and_without_a_version() {
         let synonym = decode_synonym_entry(b"\x20S\x00N", b"T\x00U").unwrap();
-        assert_eq!((synonym.target_name.as_str(), synonym.definition_version), ("U", 0));
+        assert_eq!(
+            (synonym.target_name.as_str(), synonym.definition_version),
+            ("U", 0)
+        );
         let synonym =
             decode_synonym_entry(b"\x20S\x00N", b"T\x00U\x00\x00\x00\x00\x00\x00\x00\x00\x02")
                 .unwrap();
-        assert_eq!((synonym.target_name.as_str(), synonym.definition_version), ("U", 2));
+        assert_eq!(
+            (synonym.target_name.as_str(), synonym.definition_version),
+            ("U", 2)
+        );
 
         let principal =
             crate::principal::decode_principal(b"\x01\x00\x00\x00\x00\x00\x00\x00\x07").unwrap();
@@ -3070,7 +3067,10 @@ mod record_fixtures {
         )
         .unwrap();
         assert_eq!(grant.grantee, 7);
-        assert_eq!(crate::principal::decode_grant_value(b"\x01").unwrap(), (true, 0));
+        assert_eq!(
+            crate::principal::decode_grant_value(b"\x01").unwrap(),
+            (true, 0)
+        );
 
         assert_eq!(decode_comment_value(b"hello").unwrap(), ("hello".into(), 0));
         assert_eq!(

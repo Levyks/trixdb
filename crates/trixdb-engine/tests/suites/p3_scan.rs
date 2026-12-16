@@ -2,7 +2,7 @@
 //! pipelines, chunk-boundary correctness, index scan streaming.
 
 use trixdb_core::Value;
-use trixdb_engine::{Execution, Engine, prepared::Outcome as Outcome, SessionConfig};
+use trixdb_engine::{Engine, Execution, SessionConfig, prepared::Outcome};
 
 fn fixture(rows: i64) -> (Engine, trixdb_engine::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -41,11 +41,10 @@ fn limit_one_reads_bounded_prefix() {
     let _ = small_engine;
     let start = std::time::Instant::now();
     for _ in 0..50 {
-        let result = small
-            .execute(
-                "SELECT v FROM items ORDER BY id FETCH FIRST 1 ROWS ONLY",
-                &[],
-            );
+        let result = small.execute(
+            "SELECT v FROM items ORDER BY id FETCH FIRST 1 ROWS ONLY",
+            &[],
+        );
         // FETCH FIRST may be unsupported; LIMIT is the portable shape.
         // Lazy execution: rows must be pulled or the loop measures only
         // planning Ã¢â‚¬â€ exactly the work this test exists to time.
@@ -112,7 +111,8 @@ fn unfiltered_scan_ordering_is_exact() {
         panic!()
     };
     let ids: Vec<i64> = rows
-        .into_rows().unwrap()
+        .into_rows()
+        .unwrap()
         .iter()
         .map(|row| match row.values[0] {
             Value::Int64(id) => id,

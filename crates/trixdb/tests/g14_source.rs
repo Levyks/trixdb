@@ -25,11 +25,17 @@ fn dictionary_text_is_the_written_definition() {
     );
     run(&mut s, "CREATE VIEW v AS select  a,b  from t");
     assert_eq!(
-        text(&mut s, "SELECT data_default FROM user_tab_columns WHERE table_name = 'T' AND column_name = 'A'"),
+        text(
+            &mut s,
+            "SELECT data_default FROM user_tab_columns WHERE table_name = 'T' AND column_name = 'A'"
+        ),
         "1  +  2"
     );
     assert_eq!(
-        text(&mut s, "SELECT search_condition FROM user_constraints WHERE constraint_name = 'B_POS'"),
+        text(
+            &mut s,
+            "SELECT search_condition FROM user_constraints WHERE constraint_name = 'B_POS'"
+        ),
         "b>0"
     );
     assert_eq!(
@@ -46,7 +52,10 @@ fn dictionary_text_is_the_written_definition() {
 fn procedural_sql_runs_the_written_statement() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session().unwrap();
-    run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY, note VARCHAR2(40))");
+    run(
+        &mut s,
+        "CREATE TABLE t (id NUMBER PRIMARY KEY, note VARCHAR2(40))",
+    );
     run(
         &mut s,
         "DECLARE n NUMBER := 7; BEGIN INSERT INTO t (id, note) VALUES (n, q'[it's n]'); END;",
@@ -63,7 +72,9 @@ fn procedural_sql_runs_the_written_statement() {
 fn reserved_markers_and_parser_positions_name_the_client_text() {
     let db = Database::in_memory().unwrap();
     let mut s = db.session().unwrap();
-    let reserved = s.execute("SELECT 1 AS \"TRIXDB$SIBLINGS\" FROM DUAL", &[]).map(|_| ());
+    let reserved = s
+        .execute("SELECT 1 AS \"TRIXDB$SIBLINGS\" FROM DUAL", &[])
+        .map(|_| ());
     assert!(reserved.unwrap_err().to_string().contains("reserved"));
     let error = s
         .execute("SELECT _rowid FROM DUAL\nWHERE )", &[])

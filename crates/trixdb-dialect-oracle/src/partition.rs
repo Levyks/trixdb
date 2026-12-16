@@ -28,9 +28,7 @@ pub struct PartitionClause {
 /// Remove and parse an Oracle `PARTITION BY RANGE ... INTERVAL ... RETENTION`
 /// suffix. sqlparser does not understand this Oracle DDL form, so the base
 /// `CREATE TABLE` is parsed by sqlparser and this small clause is parsed here.
-pub fn extract_partition_clause(
-    sql: &str,
-) -> Result<(String, Option<PartitionClause>), DbError> {
+pub fn extract_partition_clause(sql: &str) -> Result<(String, Option<PartitionClause>), DbError> {
     let upper = sql.to_uppercase();
     if !upper.trim_start().starts_with("CREATE") || !upper.contains("TABLE") {
         return Ok((sql.to_string(), None));
@@ -272,10 +270,7 @@ fn parse_partition_suffix(suffix: &str) -> Result<PartitionClause, DbError> {
     })
 }
 
-fn partition_identifier(
-    token: Option<&Token>,
-    what: &str,
-) -> Result<String, DbError> {
+fn partition_identifier(token: Option<&Token>, what: &str) -> Result<String, DbError> {
     match token {
         Some(Token::Word(word)) => Ok(word.to_uppercase()),
         Some(Token::QuotedWord(word)) => Ok(word.clone()),

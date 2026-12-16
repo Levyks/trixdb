@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use trixdb_catalog::{IndexDef, TableDef};
 use trixdb_core::Value;
 use trixdb_ir::access::{AccessPath, KeyBound, ProbeShape};
-use trixdb_ir::expr::{BoundExpr, ExprRef, ExprKind};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{BinaryOp, CompareOp};
 
 /// The column comparisons of a predicate's conjuncts. `V` is what a key is
@@ -167,7 +167,10 @@ pub fn choose_access(
     select_path(table, &literal_comparisons(predicate, table))
 }
 
-fn select_path<V: Clone + PartialEq>(table: &TableDef, comparisons: &Comparisons<V>) -> AccessPath<V> {
+fn select_path<V: Clone + PartialEq>(
+    table: &TableDef,
+    comparisons: &Comparisons<V>,
+) -> AccessPath<V> {
     point_key(table, comparisons)
         .map(AccessPath::Point)
         .or_else(|| primary_range(table, comparisons))
@@ -265,8 +268,8 @@ impl AccessTemplate {
     ) -> Result<Option<BoundAccess>, E> {
         let mut keys = Vec::with_capacity(self.operands.len());
         for operand in &self.operands {
-            let Some(key) = value(operand)?
-                .and_then(|value| literal_key(table, operand.column, &value))
+            let Some(key) =
+                value(operand)?.and_then(|value| literal_key(table, operand.column, &value))
             else {
                 return Ok(None);
             };
@@ -459,23 +462,17 @@ fn collect_exact(
             left,
             op: BinaryOp::And,
             right,
-        } => {
-            collect_exact(left, table, exact, stats) && collect_exact(right, table, exact, stats)
-        }
+        } => collect_exact(left, table, exact, stats) && collect_exact(right, table, exact, stats),
         ExprKind::Binary { left, op, right } => {
             let Some(op) = comparison(op) else {
                 return false;
             };
             match (left.node(), right.node()) {
-                (ExprKind::Column { index, .. }, _)
-                    if exact(table, *index, right) =>
-                {
+                (ExprKind::Column { index, .. }, _) if exact(table, *index, right) => {
                     stats.record(*index, op);
                     true
                 }
-                (_, ExprKind::Column { index, .. })
-                    if exact(table, *index, left) =>
-                {
+                (_, ExprKind::Column { index, .. }) if exact(table, *index, left) => {
                     stats.record(*index, op.flip());
                     true
                 }
@@ -506,9 +503,12 @@ fn collect_exact(
 /// so the residual filter may be omitted: one column with at most one lower
 /// and one upper bound, or one equality. A forced base scan enforces nothing.
 pub fn exactly_enforced(predicate: &BoundExpr, table: &TableDef, force_base: bool) -> bool {
-    enforced(predicate, table, force_base, &|table, column, operand| {
-        matches!(operand.node(), ExprKind::Literal(value) if literal_key(table, column, value).is_some())
-    })
+    enforced(
+        predicate,
+        table,
+        force_base,
+        &|table, column, operand| matches!(operand.node(), ExprKind::Literal(value) if literal_key(table, column, value).is_some()),
+    )
 }
 
 /// What a compiled access may treat as an exact key: binding guards it.

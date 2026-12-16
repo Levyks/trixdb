@@ -70,13 +70,25 @@ fn legacy_store(with_index_entry: bool) -> Storage {
     let storage = Storage::in_memory().unwrap();
     let mut txn = storage.begin().unwrap();
     txn.put(0, key_codec::meta_table_catalog_key(1), table_record());
-    txn.put(0, key_codec::meta_name_index_key("S", "T"), 1u32.to_be_bytes().to_vec());
+    txn.put(
+        0,
+        key_codec::meta_name_index_key("S", "T"),
+        1u32.to_be_bytes().to_vec(),
+    );
     let id = [Value::Int64(7)];
     // Row format v1: (7, 'a').
-    txn.put(0, key_codec::row_key(1, &id), b"\x01\x02\x02\x0e\x05\x01a".to_vec());
+    txn.put(
+        0,
+        key_codec::row_key(1, &id),
+        b"\x01\x02\x02\x0e\x05\x01a".to_vec(),
+    );
     if with_index_entry {
         let name = [Value::Varchar("a".into())];
-        txn.put(0, key_codec::index_key(1, 1, &name, &[false], &id), Vec::new());
+        txn.put(
+            0,
+            key_codec::index_key(1, 1, &name, &[false], &id),
+            Vec::new(),
+        );
     }
     txn.commit().unwrap();
     storage
@@ -107,7 +119,11 @@ fn legacy_store_is_copied_rebuilt_and_left_untouched() {
         .into_rows()
         .unwrap();
     assert_eq!(rows[0].values[0], Value::Int64(7));
-    assert!(session.execute("INSERT INTO t VALUES (8, 'a')", &[]).is_err());
+    assert!(
+        session
+            .execute("INSERT INTO t VALUES (8, 'a')", &[])
+            .is_err()
+    );
 }
 
 #[test]

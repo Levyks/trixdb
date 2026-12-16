@@ -4,11 +4,7 @@ use trixdb_core::{DataType, DbError, Value};
 
 use trixdb_ir::value::{coerce_value, local_datetime};
 
-pub fn localize(
-    value: Value,
-    target: &DataType,
-    offset_minutes: i16,
-) -> Result<Value, DbError> {
+pub fn localize(value: Value, target: &DataType, offset_minutes: i16) -> Result<Value, DbError> {
     if offset_minutes == 0
         || !matches!(target, DataType::TimestampLtz { .. })
         || !matches!(value, Value::Timestamp(_) | Value::Varchar(_))
@@ -28,13 +24,12 @@ pub fn localize(
 /// [`trixdb_core::Domain`] through [`trixdb_core::CoercionPlan`]. The
 /// declaration string supplies diagnostics only and is never re-parsed here
 /// (G10.B).
-pub fn coerce_column(
-    value: Value,
-    column: &trixdb_catalog::ColumnDef,
-) -> Result<Value, DbError> {
+pub fn coerce_column(value: Value, column: &trixdb_catalog::ColumnDef) -> Result<Value, DbError> {
     let name = column.display_spelling();
-    let converted = coerce_value(value, &column.data_type).map_err(|error| error.with_column(name))?;
-    trixdb_core::CoercionPlan::new(name, &column.domain, &column.declared, false).validate(converted)
+    let converted =
+        coerce_value(value, &column.data_type).map_err(|error| error.with_column(name))?;
+    trixdb_core::CoercionPlan::new(name, &column.domain, &column.declared, false)
+        .validate(converted)
 }
 
 /// The one representation of a `NUMBER` column value: integers that fit
@@ -111,7 +106,12 @@ mod tests {
         assert!(
             matches!(
                 err,
-                DbError::ValueTooLong { actual: 7, limit: 4, unit: LengthUnit::Characters, .. }
+                DbError::ValueTooLong {
+                    actual: 7,
+                    limit: 4,
+                    unit: LengthUnit::Characters,
+                    ..
+                }
             ),
             "got {err:?}"
         );

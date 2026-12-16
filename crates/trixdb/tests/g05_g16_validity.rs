@@ -121,7 +121,7 @@ fn prepared_primary_and_unique_index_reads_reuse_programs_and_reject_changed_cut
             &recovered,
             &[Value::Varchar("a@example.com".into())]
         )[0]
-            .values[0],
+        .values[0],
         Value::Int64(1)
     );
 }
@@ -173,7 +173,7 @@ fn shared_prepared_unique_handle_uses_each_sessions_runtime_slots() {
             "SELECT USER FROM contacts WHERE email = :1",
             &[Value::Varchar("shared@example.com".into())]
         )[0]
-            .values[0],
+        .values[0],
         Value::Varchar("ALPHA".into())
     );
     assert_eq!(
@@ -182,7 +182,7 @@ fn shared_prepared_unique_handle_uses_each_sessions_runtime_slots() {
             "SELECT USER FROM contacts WHERE email = :1",
             &[Value::Varchar("shared@example.com".into())]
         )[0]
-            .values[0],
+        .values[0],
         Value::Varchar("BETA".into())
     );
 }
@@ -199,13 +199,34 @@ fn first(session: &mut trixdb::Session, sql: &str, binds: &[Value]) -> Vec<Value
 fn twin_schemas(db: &Database) {
     let mut owner = db.session().unwrap();
     for (schema, marker) in [("ONE", 1), ("TWO", 2)] {
-        run(&mut owner, &format!("CREATE TABLE {schema}.t (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)"));
-        run(&mut owner, &format!("CREATE TABLE {schema}.u (id NUMBER PRIMARY KEY, w NUMBER)"));
-        run(&mut owner, &format!("CREATE INDEX {schema}.t_k ON {schema}.t (k)"));
-        run(&mut owner, &format!("CREATE VIEW {schema}.tv AS SELECT v FROM {schema}.t WHERE id = 1"));
-        run(&mut owner, &format!("INSERT INTO {schema}.t VALUES (1, 7, {marker}0)"));
-        run(&mut owner, &format!("INSERT INTO {schema}.t VALUES (2, 7, {marker}1)"));
-        run(&mut owner, &format!("INSERT INTO {schema}.u VALUES (1, {marker}00)"));
+        run(
+            &mut owner,
+            &format!("CREATE TABLE {schema}.t (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)"),
+        );
+        run(
+            &mut owner,
+            &format!("CREATE TABLE {schema}.u (id NUMBER PRIMARY KEY, w NUMBER)"),
+        );
+        run(
+            &mut owner,
+            &format!("CREATE INDEX {schema}.t_k ON {schema}.t (k)"),
+        );
+        run(
+            &mut owner,
+            &format!("CREATE VIEW {schema}.tv AS SELECT v FROM {schema}.t WHERE id = 1"),
+        );
+        run(
+            &mut owner,
+            &format!("INSERT INTO {schema}.t VALUES (1, 7, {marker}0)"),
+        );
+        run(
+            &mut owner,
+            &format!("INSERT INTO {schema}.t VALUES (2, 7, {marker}1)"),
+        );
+        run(
+            &mut owner,
+            &format!("INSERT INTO {schema}.u VALUES (1, {marker}00)"),
+        );
     }
     owner.commit().unwrap();
 }
@@ -220,13 +241,19 @@ fn joins_views_and_non_unique_index_text_follows_the_current_schema() {
     let ranged = "SELECT v FROM t WHERE k = :1 ORDER BY id";
     // A -> B -> A with identical unqualified text.
     for (schema, marker) in [("one", 1i64), ("two", 2), ("one", 1)] {
-        run(&mut session, &format!("ALTER SESSION SET CURRENT_SCHEMA = {schema}"));
+        run(
+            &mut session,
+            &format!("ALTER SESSION SET CURRENT_SCHEMA = {schema}"),
+        );
         for _ in 0..3 {
             assert_eq!(
                 first(&mut session, join, &[Value::Int64(7)]),
                 vec![Value::Int64(marker * 10), Value::Int64(marker * 100)]
             );
-            assert_eq!(first(&mut session, view, &[]), vec![Value::Int64(marker * 10)]);
+            assert_eq!(
+                first(&mut session, view, &[]),
+                vec![Value::Int64(marker * 10)]
+            );
             assert_eq!(rows(&mut session, ranged, &[Value::Int64(7)]).len(), 2);
             assert_eq!(
                 first(&mut session, ranged, &[Value::Int64(7)]),
@@ -238,7 +265,9 @@ fn joins_views_and_non_unique_index_text_follows_the_current_schema() {
     let handle = session.prepare(join).unwrap();
     run(&mut session, "ALTER SESSION SET CURRENT_SCHEMA = two");
     assert!(matches!(
-        session.execute_prepared(&handle, &[Value::Int64(7)]).unwrap_err(),
+        session
+            .execute_prepared(&handle, &[Value::Int64(7)])
+            .unwrap_err(),
         DbError::StaleStatement(_)
     ));
 }
@@ -247,14 +276,20 @@ fn joins_views_and_non_unique_index_text_follows_the_current_schema() {
 fn same_name_drop_and_recreate_never_runs_the_old_plan() {
     let db = Database::in_memory().unwrap();
     let mut session = db.session().unwrap();
-    run(&mut session, "CREATE TABLE d (id NUMBER PRIMARY KEY, v NUMBER)");
+    run(
+        &mut session,
+        "CREATE TABLE d (id NUMBER PRIMARY KEY, v NUMBER)",
+    );
     run(&mut session, "INSERT INTO d VALUES (1, 1)");
     session.commit().unwrap();
     let text = "SELECT v FROM d WHERE id = 1";
     let handle = session.prepare(text).unwrap();
     assert_eq!(first(&mut session, text, &[]), vec![Value::Int64(1)]);
     run(&mut session, "DROP TABLE d");
-    run(&mut session, "CREATE TABLE d (v NUMBER, id NUMBER PRIMARY KEY)");
+    run(
+        &mut session,
+        "CREATE TABLE d (v NUMBER, id NUMBER PRIMARY KEY)",
+    );
     run(&mut session, "INSERT INTO d VALUES (2, 1)");
     session.commit().unwrap();
     assert!(matches!(
@@ -279,7 +314,9 @@ fn reset_returns_settings_and_variables_to_their_opening_values() {
 
     let mut oracle = db.session().unwrap();
     run(&mut oracle, "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'");
-    let dated = oracle.prepare("SELECT TO_CHAR(DATE '2024-02-03') FROM DUAL").unwrap();
+    let dated = oracle
+        .prepare("SELECT TO_CHAR(DATE '2024-02-03') FROM DUAL")
+        .unwrap();
     oracle.reset().unwrap();
     assert!(matches!(
         oracle.execute_prepared(&dated, &[]).unwrap_err(),
@@ -292,27 +329,48 @@ fn user_variables_and_previous_statement_counters_belong_to_the_executing_sessio
     let db = Database::in_memory().unwrap();
     let mut a = db.session_with(SessionConfig::mysql()).unwrap();
     let mut b = db.session_with(SessionConfig::mysql()).unwrap();
-    run(&mut a, "CREATE TABLE c (id INT AUTO_INCREMENT PRIMARY KEY, v INT)");
+    run(
+        &mut a,
+        "CREATE TABLE c (id INT AUTO_INCREMENT PRIMARY KEY, v INT)",
+    );
     let variable = a.prepare("SELECT @x").unwrap();
     let last_id = a.prepare("SELECT LAST_INSERT_ID()").unwrap();
     let changed = a.prepare("SELECT ROW_COUNT()").unwrap();
 
     run(&mut a, "SET @x = 1");
     run(&mut b, "SET @x = 2");
-    assert_eq!(prepared_rows(&mut a, &variable, &[])[0].values[0], Value::Int64(1));
-    assert_eq!(prepared_rows(&mut b, &variable, &[])[0].values[0], Value::Int64(2));
+    assert_eq!(
+        prepared_rows(&mut a, &variable, &[])[0].values[0],
+        Value::Int64(1)
+    );
+    assert_eq!(
+        prepared_rows(&mut b, &variable, &[])[0].values[0],
+        Value::Int64(2)
+    );
 
     run(&mut a, "INSERT INTO c (v) VALUES (1)");
     run(&mut a, "COMMIT");
     run(&mut b, "INSERT INTO c (v) VALUES (2)");
     run(&mut b, "COMMIT");
-    assert_eq!(prepared_rows(&mut a, &last_id, &[])[0].values[0], Value::Int64(1));
-    assert_eq!(prepared_rows(&mut b, &last_id, &[])[0].values[0], Value::Int64(2));
+    assert_eq!(
+        prepared_rows(&mut a, &last_id, &[])[0].values[0],
+        Value::Int64(1)
+    );
+    assert_eq!(
+        prepared_rows(&mut b, &last_id, &[])[0].values[0],
+        Value::Int64(2)
+    );
 
     run(&mut a, "UPDATE c SET v = v + 1");
-    assert_eq!(prepared_rows(&mut a, &changed, &[])[0].values[0], Value::Int64(2));
+    assert_eq!(
+        prepared_rows(&mut a, &changed, &[])[0].values[0],
+        Value::Int64(2)
+    );
     run(&mut b, "UPDATE c SET v = v + 1 WHERE id = 1");
-    assert_eq!(prepared_rows(&mut b, &changed, &[])[0].values[0], Value::Int64(1));
+    assert_eq!(
+        prepared_rows(&mut b, &changed, &[])[0].values[0],
+        Value::Int64(1)
+    );
 }
 
 #[test]
@@ -323,7 +381,10 @@ fn uid_is_the_principal_id_and_revoke_applies_to_a_shared_handle() {
     run(&mut owner, "INSERT INTO app.g VALUES (1)");
     owner.commit().unwrap();
     for name in ["ua", "ub"] {
-        run(&mut owner, &format!("CREATE USER {name} IDENTIFIED BY \"pw\""));
+        run(
+            &mut owner,
+            &format!("CREATE USER {name} IDENTIFIED BY \"pw\""),
+        );
         run(&mut owner, &format!("GRANT CREATE SESSION TO {name}"));
         run(&mut owner, &format!("GRANT SELECT ON app.g TO {name}"));
     }
@@ -339,9 +400,18 @@ fn uid_is_the_principal_id_and_revoke_applies_to_a_shared_handle() {
     assert_ne!(a_id, b_id);
 
     let who = a.prepare("SELECT UID, v FROM g").unwrap();
-    assert_eq!(prepared_rows(&mut a, &who, &[])[0].values[0], Value::Int64(a_id));
-    assert_eq!(prepared_rows(&mut b, &who, &[])[0].values[0], Value::Int64(b_id));
-    assert_eq!(first(&mut a, "SELECT UID FROM DUAL", &[]), vec![Value::Int64(a_id)]);
+    assert_eq!(
+        prepared_rows(&mut a, &who, &[])[0].values[0],
+        Value::Int64(a_id)
+    );
+    assert_eq!(
+        prepared_rows(&mut b, &who, &[])[0].values[0],
+        Value::Int64(b_id)
+    );
+    assert_eq!(
+        first(&mut a, "SELECT UID FROM DUAL", &[]),
+        vec![Value::Int64(a_id)]
+    );
     assert_eq!(
         first(&mut a, "SELECT user_id FROM user_users", &[]),
         vec![Value::Int64(a_id)]
@@ -349,5 +419,8 @@ fn uid_is_the_principal_id_and_revoke_applies_to_a_shared_handle() {
 
     run(&mut owner, "REVOKE SELECT ON app.g FROM ub");
     assert!(b.execute_prepared(&who, &[]).is_err());
-    assert_eq!(prepared_rows(&mut a, &who, &[])[0].values[0], Value::Int64(a_id));
+    assert_eq!(
+        prepared_rows(&mut a, &who, &[])[0].values[0],
+        Value::Int64(a_id)
+    );
 }

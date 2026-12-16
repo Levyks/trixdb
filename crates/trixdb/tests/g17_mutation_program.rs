@@ -82,15 +82,21 @@ fn a_prepared_update_reuses_its_program_with_new_parameters_and_cuts() {
     run(&mut s, "INSERT INTO t VALUES (1, 0)");
     run(&mut s, "INSERT INTO t VALUES (2, 0)");
     for (id, v) in [(1, 5), (2, 6)] {
-        s.execute("UPDATE t SET v = :1 WHERE id = :2", &[Value::Int64(v), Value::Int64(id)])
-            .unwrap();
+        s.execute(
+            "UPDATE t SET v = :1 WHERE id = :2",
+            &[Value::Int64(v), Value::Int64(id)],
+        )
+        .unwrap();
     }
     assert_eq!(column(&mut s, "SELECT v FROM t ORDER BY id"), ints(&[5, 6]));
     // A new cut: the constraint added since must apply.
     run(&mut s, "ALTER TABLE t ADD CONSTRAINT small CHECK (v < 10)");
     assert!(
-        s.execute("UPDATE t SET v = :1 WHERE id = :2", &[Value::Int64(50), Value::Int64(1)])
-            .is_err()
+        s.execute(
+            "UPDATE t SET v = :1 WHERE id = :2",
+            &[Value::Int64(50), Value::Int64(1)]
+        )
+        .is_err()
     );
 }
 
@@ -113,9 +119,15 @@ fn returning_into_sees_the_trigger_adjusted_row() {
          DELETE FROM t WHERE id = 1 RETURNING v INTO x; INSERT INTO seen VALUES (x); \
          END;",
     );
-    assert_eq!(column(&mut s, "SELECT v FROM seen ORDER BY v"), ints(&[101, 102, 102]));
+    assert_eq!(
+        column(&mut s, "SELECT v FROM seen ORDER BY v"),
+        ints(&[101, 102, 102])
+    );
     // A client receives the trigger-adjusted value as a row.
-    assert_eq!(column(&mut s, "INSERT INTO t VALUES (2, 2) RETURNING v"), ints(&[102]));
+    assert_eq!(
+        column(&mut s, "INSERT INTO t VALUES (2, 2) RETURNING v"),
+        ints(&[102])
+    );
 }
 
 #[test]
@@ -132,7 +144,10 @@ fn a_row_trigger_reads_the_currval_of_its_own_row() {
     );
     run(&mut s, "INSERT INTO t VALUES (ids.NEXTVAL)");
     run(&mut s, "INSERT INTO t VALUES (ids.NEXTVAL)");
-    assert_eq!(column(&mut s, "SELECT v FROM seen ORDER BY v"), ints(&[1, 2]));
+    assert_eq!(
+        column(&mut s, "SELECT v FROM seen ORDER BY v"),
+        ints(&[1, 2])
+    );
 }
 
 #[test]
@@ -143,7 +158,10 @@ fn a_view_is_invalid_only_while_its_table_is_missing() {
     run(&mut s, "CREATE VIEW v AS SELECT id FROM t");
     let status = "SELECT status FROM user_objects WHERE object_name = 'V'";
     run(&mut s, "DROP TABLE t");
-    assert_eq!(column(&mut s, status), vec![Value::Varchar("INVALID".into())]);
+    assert_eq!(
+        column(&mut s, status),
+        vec![Value::Varchar("INVALID".into())]
+    );
     run(&mut s, "CREATE TABLE t (id NUMBER)");
     assert_eq!(column(&mut s, status), vec![Value::Varchar("VALID".into())]);
     run(&mut s, "SELECT id FROM v");
