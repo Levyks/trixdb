@@ -906,7 +906,12 @@ pub(crate) fn insert_tracked(
         None
     };
 
-    let upsert = crate::upsert::compile(insert, &table, config, inputs)?;
+    let upsert = crate::upsert::compile(
+        trixdb_dialect_mysql::lower::upsert_syntax(insert, config.semantics().upsert_syntax)?,
+        &table,
+        config,
+        inputs,
+    )?;
     let returning = match &insert.returning {
         None => Vec::new(),
         Some(items) => {

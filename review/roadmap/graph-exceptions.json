@@ -9,7 +9,7 @@
   "config-closure": 0,
   "c-backed-engine": 0,
   "module-edge": 17,
-  "module-external": 4,
+  "module-external": 3,
   "scan-gap": 0,
   "unmapped-package": 0,
   "facade-reexport": 0
@@ -292,19 +292,6 @@
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
    "reason": "planner -> external"
-  },
-  {
-   "id": "module-external:upsert->sqlparser",
-   "category": "module-external",
-   "from": "upsert",
-   "to": "sqlparser",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-engine/src/upsert.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "executor -> external"
   }
  ],
  "epoch": 7,

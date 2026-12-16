@@ -4,13 +4,11 @@
 
 use trixdb_frontend_support::CatalogScope;
 
-use sqlparser::ast::{AssignmentTarget, Insert, OnInsert};
 use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::TableDef;
-use crate::dialect::normalize_ident;
-use crate::dialect::{BindConfig, object_name_parts};
+use crate::dialect::BindConfig;
 use crate::dml::{TableWriter, WriteEnv};
 use crate::expr::Binder;
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
@@ -27,39 +25,24 @@ pub(crate) enum Upsert {
     Update(Vec<(usize, BoundExpr)>),
 }
 
-/// The conflict rule of `insert`, when it has one. Only MySQL sessions accept
-/// these clauses.
+/// Bind the conflict rule extracted from a MySQL INSERT statement.
 pub(crate) fn compile(
-    insert: &Insert,
+    syntax: Option<trixdb_dialect_mysql::lower::UpsertSyntax>,
     table: &TableDef,
     config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
 ) -> Result<Option<Upsert>, DbError> {
-    if insert.on.is_none() && !insert.replace_into && !insert.ignore {
+    let Some(syntax) = syntax else {
         return Ok(None);
-    }
-    if !config.semantics().upsert_syntax {
-        return Err(DbError::Unsupported(
-            "ON DUPLICATE KEY UPDATE, REPLACE and INSERT IGNORE are MySQL syntax".into(),
-        ));
-    }
-    let Some(on) = &insert.on else {
-        return Ok(Some(if insert.replace_into {
-            Upsert::Replace
-        } else {
-            Upsert::Ignore
-        }));
     };
-    let OnInsert::DuplicateKeyUpdate(assignments) = on else {
-        return Err(DbError::Unsupported("ON CONFLICT is not supported".into()));
+    let (row_alias, assignments) = match syntax {
+        trixdb_dialect_mysql::lower::UpsertSyntax::Ignore => return Ok(Some(Upsert::Ignore)),
+        trixdb_dialect_mysql::lower::UpsertSyntax::Replace => return Ok(Some(Upsert::Replace)),
+        trixdb_dialect_mysql::lower::UpsertSyntax::Update {
+            row_alias,
+            assignments,
+        } => (row_alias, assignments),
     };
-    // `AS new` names the rejected row; `VALUES(column)` always does.
-    let row_alias = insert
-        .insert_alias
-        .as_ref()
-        .and_then(|alias| alias.row_alias.0.last())
-        .and_then(|part| part.as_ident())
-        .map(|ident| normalize_ident(ident, config.dialect()));
     let existing = table.scope(None);
     let mut rejected = table.scope(Some(row_alias.unwrap_or_else(|| NEW_ROW.into())));
     for column in &mut rejected.columns {
@@ -70,21 +53,11 @@ pub(crate) fn compile(
     let mut binder = Binder::new(inputs.values, config, inputs.layout);
     let mut bound = Vec::with_capacity(assignments.len());
     for assignment in assignments {
-        let AssignmentTarget::ColumnName(object) = &assignment.target else {
-            return Err(DbError::Unsupported(
-                "tuple assignments are not supported".into(),
-            ));
-        };
-        let name = object_name_parts(object, config)?
-            .last()
-            .cloned()
-            .unwrap_or_default();
         let column = table
-            .column_index(&name)
+            .column_index(&assignment.column)
             .filter(|index| !table.columns[*index].hidden)
-            .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
-        let value =
-            trixdb_dialect_mysql::lower::rejected_row_values(assignment.value.clone(), NEW_ROW);
+            .ok_or_else(|| DbError::ColumnNotFound(assignment.column.clone()))?;
+        let value = trixdb_dialect_mysql::lower::rejected_row_values(assignment.value, NEW_ROW);
         bound.push((column, binder.bind(&value, &scope)?));
     }
     Ok(Some(Upsert::Update(bound)))
