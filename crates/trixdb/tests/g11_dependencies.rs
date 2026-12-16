@@ -46,3 +46,21 @@ fn edges_track_replacement_later_creation_and_drop() {
     run(&mut s, "DROP VIEW v2");
     assert_eq!(edges(&mut s, "B"), ["V1"]);
 }
+
+#[test]
+fn renaming_a_column_moves_its_comment_text_only() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session().unwrap();
+    run(&mut s, "CREATE TABLE c (old NUMBER)");
+    run(&mut s, "COMMENT ON COLUMN c.old IS 'kept'");
+    run(&mut s, "ALTER TABLE c RENAME COLUMN old TO renamed");
+    let rows = s
+        .query(
+            "SELECT comments FROM user_col_comments WHERE table_name = 'C' AND column_name = 'RENAMED'",
+            &[],
+        )
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    assert_eq!(rows[0].values[0], Value::Varchar("kept".into()));
+}

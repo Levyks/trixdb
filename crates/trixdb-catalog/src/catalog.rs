@@ -1742,6 +1742,24 @@ pub fn persist_column_comment(
     persist_comment(txn, &target, comment)
 }
 
+/// The column comment visible to `txn`, uncommitted writes included.
+pub fn read_column_comment(
+    txn: &Transaction,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Result<Option<String>, DbError> {
+    let key = comment_catalog_key(&CommentTarget::Column {
+        schema: schema.to_string(),
+        table: table.to_string(),
+        column: column.to_string(),
+    });
+    match txn.get(0, &key)? {
+        Some(value) => Ok(Some(decode_comment_value(&value)?.0)),
+        None => Ok(None),
+    }
+}
+
 pub fn delete_table_comment(txn: &mut Transaction, schema: &str, table: &str) {
     txn.delete(
         0,

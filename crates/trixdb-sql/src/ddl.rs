@@ -4329,26 +4329,9 @@ fn alter_rename_column(
     if let Some(ext) = extras.columns.remove(&old_name) {
         extras.columns.insert(new_name.clone(), ext);
     }
-    let key = crate::catalog::CommentTarget::Column {
-        schema: table.schema.clone(),
-        table: table.name.clone(),
-        column: old_name.clone(),
-    };
-    let _ = key;
-    // Note: if a column comment existed in catalog, caller's CatalogState doesn't
-    // pass into rename here unless checked; reading from txn is not needed if
-    // none, or move if present in META_COMMENT_CATALOG.
-    let old_comment_prefix = {
-        let mut k = vec![0x1F, 2];
-        k.extend_from_slice(table.schema.as_bytes());
-        k.push(0);
-        k.extend_from_slice(table.name.as_bytes());
-        k.push(0);
-        k.extend_from_slice(old_name.as_bytes());
-        k
-    };
-    if let Some(bytes) = txn.get(0, &old_comment_prefix)? {
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+    if let Some(text) =
+        crate::catalog::read_column_comment(txn, &table.schema, &table.name, &old_name)?
+    {
         delete_column_comment(txn, &table.schema, &table.name, &old_name);
         persist_column_comment(txn, &table.schema, &table.name, &new_name, &text)?;
     }
