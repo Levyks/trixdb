@@ -224,7 +224,7 @@ impl super::Session {
     /// Whether the session is a created user checked against its grants.
     #[inline]
     pub(super) fn restricted(&self) -> bool {
-        matches!(self.identity, SessionIdentity::Principal(_))
+        matches!(self.core.identity, SessionIdentity::Principal(_))
     }
 
     /// The identity privilege checks are made for: the user name together
@@ -233,7 +233,7 @@ impl super::Session {
     #[inline]
     pub(super) fn subject(&self) -> Option<crate::security::Subject<'_>> {
         self.principal_id().map(|id| crate::security::Subject {
-            name: &self.language.user,
+            name: &self.core.language.user,
             id: Some(id),
         })
     }
@@ -241,7 +241,7 @@ impl super::Session {
     /// The principal id of a [`SessionIdentity::Principal`] session.
     #[inline]
     pub(super) fn principal_id(&self) -> Option<u64> {
-        match self.identity {
+        match self.core.identity {
             SessionIdentity::Principal(id) => Some(id),
             _ => None,
         }
@@ -253,14 +253,14 @@ impl super::Session {
     /// name to still be unregistered. The embedded owner is always live and
     /// costs one comparison.
     pub(super) fn identity_is_live(&self) -> bool {
-        match self.identity {
+        match self.core.identity {
             SessionIdentity::Owner => true,
             SessionIdentity::Development => self
                 .engine
                 .inner
                 .catalog
                 .pin()
-                .grantee_id(&self.language.user)
+                .grantee_id(&self.core.language.user)
                 .is_none(),
             SessionIdentity::Principal(_) => self
                 .subject()
@@ -270,7 +270,7 @@ impl super::Session {
 
     /// The refusal of every statement and commit of a dead identity.
     pub(super) fn dead_identity_error(&self) -> DbError {
-        crate::rights::no_longer_exists(&self.language.user)
+        crate::rights::no_longer_exists(&self.core.language.user)
     }
 
     /// The one rule for a session whose identity is no longer live: a full
@@ -297,11 +297,11 @@ impl super::Session {
             None => EffectiveRights::caller(
                 self.subject()
                     .map(|who| RightsSubject::new(who.name, who.id)),
-                self.read_only,
+                self.core.read_only,
                 self.txn_manager.txn_read_only,
             ),
         };
-        base.with_restrictions(self.read_only, self.txn_manager.txn_read_only)
+        base.with_restrictions(self.core.read_only, self.txn_manager.txn_read_only)
     }
 
     /// A stored unit starts running in this session with `rights`: its SQL is
@@ -309,9 +309,9 @@ impl super::Session {
     /// and resolves names in the frame's schema. Only those fields and the
     /// rights change; every exit restores them (G13.B/C).
     pub(super) fn push_frame(&mut self, rights: EffectiveRights) {
-        let outer = NameScope::of(&self.language);
-        if let Some(scope) = rights.scope_change(&self.language) {
-            scope.apply(&mut self.language);
+        let outer = NameScope::of(&self.core.language);
+        if let Some(scope) = rights.scope_change(&self.core.language) {
+            scope.apply(&mut self.core.language);
         }
         self.definer_frames
             .push(super::DefinerFrame { rights, outer });
@@ -328,7 +328,7 @@ impl super::Session {
         if self.definer_frames.len() > depth {
             let outer = self.definer_frames[depth].outer.clone();
             self.definer_frames.truncate(depth);
-            outer.apply(&mut self.language);
+            outer.apply(&mut self.core.language);
         }
     }
 
@@ -337,7 +337,7 @@ impl super::Session {
     /// transaction, sequence value, lock or rowid.
     #[inline]
     pub(super) fn admit(&self, effects: Effects) -> Result<Permit, DbError> {
-        if self.read_only && effects.refused_by_read_only_session() {
+        if self.core.read_only && effects.refused_by_read_only_session() {
             self.note(AdmissionEvent::Denied);
             return Err(read_only_session_error());
         }
@@ -400,7 +400,7 @@ impl super::Session {
             let context = token.context();
             token
                 .rights
-                .check_statement(&context.security, parsed, &self.language)?;
+                .check_statement(&context.security, parsed, &self.core.language)?;
         }
         self.note(AdmissionEvent::Authorized);
         Ok(token)
@@ -571,7 +571,7 @@ impl super::Session {
         };
         let live = self.engine.inner.catalog.pin();
         let catalog = pinned.with_security_of(&live);
-        rights.check_statement(&catalog, parsed, &self.language)
+        rights.check_statement(&catalog, parsed, &self.core.language)
     }
 
     /// Commit the work pending before a definition statement runs.
@@ -632,8 +632,8 @@ impl super::Session {
     /// session. For a restricted user callers reach it only after the
     /// statement was authorized, so a refused statement leaves no trace.
     pub(super) fn register_namespace(&mut self, _permit: &Permit) -> Result<(), DbError> {
-        if self.read_only
-            || self.namespace_ensured.as_deref() == Some(self.language.schema.as_str())
+        if self.core.read_only
+            || self.core.namespace_ensured.as_deref() == Some(self.core.language.schema.as_str())
         {
             return Ok(());
         }
@@ -641,7 +641,7 @@ impl super::Session {
             .engine
             .catalog()
             .pin()
-            .namespace_user_id(&self.language.schema)
+            .namespace_user_id(&self.core.language.schema)
             .is_none()
         {
             self.note(AdmissionEvent::NamespaceWrite);
@@ -649,9 +649,9 @@ impl super::Session {
         crate::catalog::ensure_namespace_registered(
             self.engine.storage(),
             self.engine.catalog(),
-            &self.language.schema,
+            &self.core.language.schema,
         )?;
-        self.namespace_ensured = Some(self.language.schema.clone());
+        self.core.namespace_ensured = Some(self.core.language.schema.clone());
         self.refresh_user_id();
         Ok(())
     }
@@ -660,14 +660,14 @@ impl super::Session {
     /// the id it was opened for; other sessions read the id the catalog
     /// registered for their user name, which never changes while it exists.
     pub(crate) fn refresh_user_id(&mut self) {
-        self.language.user_id = match self.principal_id() {
+        self.core.language.user_id = match self.principal_id() {
             Some(id) => id,
             None => self
                 .engine
                 .inner
                 .catalog
                 .pin()
-                .namespace_user_id(&self.language.user)
+                .namespace_user_id(&self.core.language.user)
                 .unwrap_or(0),
         };
     }

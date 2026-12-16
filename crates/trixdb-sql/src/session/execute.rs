@@ -534,7 +534,7 @@ impl Session {
         // Blocks and calls leave for the procedural executor before any SQL
         // parsing; the detection is the frontend's and lexical. A stored unit
         // keeps its own language: a caller of another one only names it.
-        let frontend = self.language.frontend();
+        let frontend = self.core.language.frontend();
         match frontend.procedural_entry(sql) {
             Some(ProceduralEntry::Block { block, callee }) => {
                 return self.execute_admitted_block(&block, binds, callee);
@@ -546,7 +546,7 @@ impl Session {
             }
             _ => {}
         }
-        if self.language.semantics().session_commands
+        if self.core.language.semantics().session_commands
             && let Some(execution) = self.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
@@ -566,7 +566,7 @@ impl Session {
     /// Drop the definition frames of an earlier request. A statement inside a
     /// block keeps them: its failure may still travel outward.
     fn forget_origin(&mut self) {
-        if self.block_cancel.is_none() {
+        if self.core.block_cancel.is_none() {
             self.function_output.clear_origin();
         }
     }
@@ -580,7 +580,7 @@ impl Session {
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn_manager.txn.is_some(),
             autocommit: self.effective_autocommit(),
-            warning_count: self.language.warning_count,
+            warning_count: self.core.language.warning_count,
         };
         let outcome = match result {
             StatementOutput::Stream {
@@ -589,7 +589,7 @@ impl Session {
                 cancel,
             } => crate::prepared::Outcome::Rows(
                 crate::prepared::QueryCursor::streaming(schema, exec, cancel)
-                    .tracked(&self.cursor_registry)
+                    .tracked(&self.core.cursor_registry)
                     .owned_by(self.engine.clone()),
             ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
@@ -667,7 +667,7 @@ impl Session {
         // execute before the ordinary parser path. Preflight the keyword
         // first so SET/USE never executes through query(); only a row result
         // is returned, everything else is refused as a command.
-        if self.language.semantics().session_commands {
+        if self.core.language.semantics().session_commands {
             let keyword = sql
                 .trim_start()
                 .chars()
@@ -688,7 +688,7 @@ impl Session {
         let (text, parsed, eff_binds, write_program) =
             self.prepare_execution_with_norm(sql, binds)?;
         let row_producing = matches!(parsed.statement, Statement::Query(_))
-            || (self.language.semantics().session_commands
+            || (self.core.language.semantics().session_commands
                 && matches!(
                     parsed.statement,
                     Statement::ShowTables { .. }
@@ -715,7 +715,7 @@ impl Session {
                 cancel,
             } => Ok(
                 crate::prepared::QueryCursor::streaming(schema, exec, cancel)
-                    .tracked(&self.cursor_registry)
+                    .tracked(&self.core.cursor_registry)
                     .owned_by(self.engine.clone()),
             ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
@@ -736,14 +736,14 @@ impl Session {
         binds: &'b [Value],
     ) -> Result<PreparedExecution<'b>, DbError> {
         use std::borrow::Cow;
-        if !self.instrumentation.controls.disable_cache {
+        if !self.core.instrumentation.controls.disable_cache {
             if let Some((parsed, text, norm_binds, write_program)) = self
                 .text_cache
-                .probe_with_binds(sql, super::prepared::parse_language(&self.language))
+                .probe_with_binds(sql, super::prepared::parse_language(&self.core.language))
             {
-                self.instrumentation
+                self.core.instrumentation
                     .stats
-                    .count(&self.instrumentation.stats.parse_cache_hits, 1);
+                    .count(&self.core.instrumentation.stats.parse_cache_hits, 1);
                 if let Some(nb) = norm_binds.clone()
                     && binds.is_empty()
                 {
@@ -766,25 +766,25 @@ impl Session {
                 && let Some((norm_sql, norm_binds)) =
                     crate::session::prepared::try_normalize_literals(
                         sql,
-                        self.language.dialect,
-                        self.language.empty_string_as_null,
+                        self.core.language.dialect,
+                        self.core.language.empty_string_as_null,
                     )
             {
                 self.repair_pending_statement()?;
                 let (parsed, norm_text, write_program) = if let Some(hit) = self
                     .text_cache
-                    .probe_norm(&norm_sql, super::prepared::parse_language(&self.language))
+                    .probe_norm(&norm_sql, super::prepared::parse_language(&self.core.language))
                 {
                     hit
                 } else {
                     let parsed = Arc::new(crate::parser::parse_statement(
                         &norm_sql,
-                        self.language.dialect,
+                        self.core.language.dialect,
                     )?);
                     let (text, slot) = if parsed.account.is_none() {
                         self.text_cache.insert_norm(
                             &norm_sql,
-                            super::prepared::parse_language(&self.language),
+                            super::prepared::parse_language(&self.core.language),
                             &parsed,
                         )
                     } else {
@@ -799,7 +799,7 @@ impl Session {
                 if parsed.account.is_none() {
                     self.text_cache.insert_normalized_exact(
                         sql,
-                        super::prepared::parse_language(&self.language),
+                        super::prepared::parse_language(&self.core.language),
                         Arc::clone(&norm_text),
                         &parsed,
                         nb,
@@ -819,19 +819,19 @@ impl Session {
         // validation and parsing, so the hot path performs one hash lookup
         // and no string copies. Repair and bind validation below run
         // regardless of hits.
-        if !self.instrumentation.controls.disable_cache
+        if !self.core.instrumentation.controls.disable_cache
             && let Some((parsed, text, write_program)) = self
                 .text_cache
-                .probe(sql, super::prepared::parse_language(&self.language))
+                .probe(sql, super::prepared::parse_language(&self.core.language))
         {
-            self.instrumentation
+            self.core.instrumentation
                 .stats
-                .count(&self.instrumentation.stats.parse_cache_hits, 1);
+                .count(&self.core.instrumentation.stats.parse_cache_hits, 1);
             check_exact_bind_arity(parsed.bind_layout.arity, binds)?;
             self.repair_pending_statement()?;
             return Ok((text, parsed, write_program));
         }
-        let statements = self.language.frontend().split_statements(sql)?;
+        let statements = self.core.language.frontend().split_statements(sql)?;
         if statements.len() != 1 {
             return Err(DbError::Syntax(format!(
                 "expected one SQL statement, got {}",
@@ -927,12 +927,12 @@ impl Session {
         // boundary exits by any path, so a break can never cancel the wrong
         // generation.
         // A statement inside a PL/SQL block shares the block's generation.
-        let in_block = self.block_cancel.is_some();
+        let in_block = self.core.block_cancel.is_some();
         if !in_block {
-            self.last_fault_row = None;
+            self.core.last_fault_row = None;
             self.function_output.clear_origin();
         }
-        let (cancel, slot_guard) = match self.block_cancel.clone() {
+        let (cancel, slot_guard) = match self.core.block_cancel.clone() {
             Some(cancel) => (cancel, CancelSlotGuard(None)),
             None => self.open_statement_cancel()?,
         };
@@ -1000,7 +1000,7 @@ impl Session {
                         ) => {}
                         sqlparser::ast::TransactionMode::AccessMode(
                             sqlparser::ast::TransactionAccessMode::ReadOnly,
-                        ) if self.language.semantics().strict_transaction_modes => {
+                        ) if self.core.language.semantics().strict_transaction_modes => {
                             read_only = true;
                         }
                         sqlparser::ast::TransactionMode::IsolationLevel(level) => match level {
@@ -1008,7 +1008,7 @@ impl Session {
                                 requested_iso = Some(IsolationLevel::ReadCommitted);
                             }
                             sqlparser::ast::TransactionIsolationLevel::Serializable
-                                if self.language.semantics().strict_transaction_modes =>
+                                if self.core.language.semantics().strict_transaction_modes =>
                             {
                                 requested_iso = Some(IsolationLevel::Snapshot);
                             }
@@ -1061,11 +1061,11 @@ impl Session {
         if scope_was_idle
             && self.effective_autocommit()
             && !self.restricted()
-            && self.temp_rows.is_empty()
+            && self.core.temp_rows.is_empty()
             && self.txn_manager.batch_scope.is_none()
             && !in_block
-            && !self.instrumentation.controls.generic_only
-            && !self.instrumentation.controls.force_base_scan
+            && !self.core.instrumentation.controls.generic_only
+            && !self.core.instrumentation.controls.force_base_scan
             && let Statement::Query(query) = &parsed.statement
             && query.locks.is_empty()
         {
@@ -1099,14 +1099,14 @@ impl Session {
                     &snapshot,
                     snapshot_seq,
                     &pinned,
-                    &self.language,
+                    &self.core.language,
                     binds,
-                    Some(&self.instrumentation),
+                    Some(&self.core.instrumentation),
                     &cancel,
                 )? {
-                    self.instrumentation
+                    self.core.instrumentation
                         .stats
-                        .count(&self.instrumentation.stats.simple_selects, 1);
+                        .count(&self.core.instrumentation.stats.simple_selects, 1);
                     let st_exec_end = st_clock();
                     st_add(&ST_EXEC, st_elapsed(st_entry_start));
                     let out = match fast {
@@ -1117,7 +1117,7 @@ impl Session {
                             let cancel_guard = cancel.flag_arc().map(|flag| {
                                 slot_guard.disarm();
                                 crate::prepared::CursorCancelGuard::new(
-                                    self.cancel_handle.clone(),
+                                    self.core.cancel_handle.clone(),
                                     flag,
                                 )
                             });
@@ -1196,12 +1196,12 @@ impl Session {
             _ => None,
         };
         let bind_key =
-            crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key();
+            crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
         let (query_program, compile_program) = match &parsed.statement {
             Statement::Query(_) => {
                 if is_prepared {
                     (precompiled_program, false)
-                } else if self.instrumentation.controls.disable_cache
+                } else if self.core.instrumentation.controls.disable_cache
                     || simple_plan.as_ref().is_some_and(|p| p.uniquely_bounded)
                 {
                     (None, false)
@@ -1223,7 +1223,7 @@ impl Session {
         // A batch row adds to its batch's count; a statement starts its own.
         if inherited.is_none() {
             self.sequence_currval.warnings = 0;
-            self.language.warning_count = 0;
+            self.core.language.warning_count = 0;
         }
         let warnings_before = self.sequence_currval.warnings;
         let mut attempt = 0usize;
@@ -1241,9 +1241,9 @@ impl Session {
             if let Some(validity) = precompiled_validity.as_ref()
                 && let Some(error) = self.stale_validity_error(validity, &pinned)
             {
-                self.instrumentation
+                self.core.instrumentation
                     .stats
-                    .count(&self.instrumentation.stats.program_validation_failures, 1);
+                    .count(&self.core.instrumentation.stats.program_validation_failures, 1);
                 if is_ddl {
                     self.discard_ddl_private_txn();
                 } else {
@@ -1290,8 +1290,8 @@ impl Session {
                     .inner
                     .schema_generation
                     .load(std::sync::atomic::Ordering::Acquire);
-            let saved_controls = self.instrumentation.controls;
-            if stale_txn && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) {
+            let saved_controls = self.core.instrumentation.controls;
+            if stale_txn && let Some(instr) = std::sync::Arc::get_mut(&mut self.core.instrumentation) {
                 instr.controls.force_base_scan = true;
             }
             if attempt == 0 {
@@ -1333,7 +1333,7 @@ impl Session {
                 let pending_stat_churn = &self.txn_manager.pending_stat_churn;
                 let env = StatementEnv {
                     engine: &self.engine,
-                    config: &self.language,
+                    config: &self.core.language,
                     catalog: &pinned,
                     catalog_pin: &pinned,
                     cancel: cancel.clone(),
@@ -1360,7 +1360,7 @@ impl Session {
                         query_program: query_program.clone(),
                         compile_program,
                         compiled_program_out: &mut newly_compiled_program,
-                        instr: &self.instrumentation,
+                        instr: &self.core.instrumentation,
                     },
                     &mut stmt_churn,
                 );
@@ -1393,13 +1393,13 @@ impl Session {
             // The row belongs to the attempt that ended the statement: a
             // restart that later succeeds, or a nested statement, leaves none.
             if !in_block {
-                self.last_fault_row = if result.is_err() { failed_row } else { None };
+                self.core.last_fault_row = if result.is_err() { failed_row } else { None };
             }
             if compile_program && let Some(compiled_program) = newly_compiled_program {
                 self.text_cache.set_query_program(
                     sql,
                     pinned.generation(),
-                    crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key(),
+                    crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key(),
                     compiled_program,
                 );
             }
@@ -1413,8 +1413,8 @@ impl Session {
                 }
                 self.merge_additive_partitions();
             }
-            if self.instrumentation.controls.force_base_scan != saved_controls.force_base_scan
-                && let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation)
+            if self.core.instrumentation.controls.force_base_scan != saved_controls.force_base_scan
+                && let Some(instr) = std::sync::Arc::get_mut(&mut self.core.instrumentation)
             {
                 instr.controls = saved_controls;
             }
@@ -1476,7 +1476,7 @@ impl Session {
                     // A row of a batch publishes nothing: the batch publishes
                     // its total once, the same way on every path.
                     if inherited.is_none() {
-                        self.language.row_count = match &result {
+                        self.core.language.row_count = match &result {
                             StatementOutput::Done(DoneOutput::Affected(n)) => {
                                 i64::try_from(*n).unwrap_or(i64::MAX)
                             }
@@ -1488,14 +1488,14 @@ impl Session {
                         if let Some(id) = self.sequence_currval.generated_id {
                             self.publish_last_insert_id(id);
                         }
-                        self.language.warning_count = self.sequence_currval.warnings;
+                        self.core.language.warning_count = self.sequence_currval.warnings;
                     }
                     if let StatementOutput::Stream { cancel: slot, .. } = &mut result
                         && !in_block
                         && let Some(flag) = cancel.flag_arc()
                     {
                         *slot = Some(crate::prepared::CursorCancelGuard::new(
-                            self.cancel_handle.clone(),
+                            self.core.cancel_handle.clone(),
                             flag,
                         ));
                         slot_guard.disarm();
@@ -1546,9 +1546,9 @@ impl Session {
                     if autocommit_active {
                         // The rollback is an entry point of its own and
                         // clears the row; this failure's row survives it.
-                        let row = self.last_fault_row;
+                        let row = self.core.last_fault_row;
                         self.rollback()?;
-                        self.last_fault_row = row;
+                        self.core.last_fault_row = row;
                         return Err(error);
                     }
                     match txn.rollback_statement_frame(frame_token) {
@@ -1681,9 +1681,9 @@ impl Session {
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         if let Some(error) = self.stale_validity_error(&program.validity, &pinned) {
-            self.instrumentation
+            self.core.instrumentation
                 .stats
-                .count(&self.instrumentation.stats.program_validation_failures, 1);
+                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
             self.discard_opened_transaction(scope_was_idle);
             return Err(error);
         }
@@ -1706,7 +1706,7 @@ impl Session {
         self.note(AdmissionEvent::FirstEffect);
         self.sequence_currval.generated_id = None;
         self.sequence_currval.warnings = 0;
-        self.language.warning_count = 0;
+        self.core.language.warning_count = 0;
         let statement_slots = self.capture_runtime_slots();
         let rights_ctx = authorized.context();
         let result = {
@@ -1738,10 +1738,10 @@ impl Session {
                 txn,
                 frozen: &frozen,
                 catalog: &pinned,
-                config: &self.language,
+                config: &self.core.language,
                 binds: args,
                 layout: &program.layout,
-                instr: Some(Arc::clone(&self.instrumentation)),
+                instr: Some(Arc::clone(&self.core.instrumentation)),
                 cancel: cancel.clone(),
                 storage: Some(self.engine.inner.storage.clone()),
                 catalog_pin: Some(Arc::clone(&pinned)),
@@ -1795,12 +1795,12 @@ impl Session {
                 }
                 self.note(AdmissionEvent::Executed);
                 self.merge_additive_partitions();
-                self.language.row_count = -1;
-                self.language.warning_count = self.sequence_currval.warnings;
+                self.core.language.row_count = -1;
+                self.core.language.warning_count = self.sequence_currval.warnings;
                 let status = crate::prepared::SessionStatus {
                     in_transaction: self.txn_manager.txn.is_some(),
                     autocommit: self.effective_autocommit(),
-                    warning_count: self.language.warning_count,
+                    warning_count: self.core.language.warning_count,
                 };
                 let outcome = match result {
                     StatementOutput::Stream {
@@ -1810,14 +1810,14 @@ impl Session {
                     } => {
                         if let Some(flag) = cancel.flag_arc() {
                             cursor_cancel = Some(crate::prepared::CursorCancelGuard::new(
-                                self.cancel_handle.clone(),
+                                self.core.cancel_handle.clone(),
                                 flag,
                             ));
                             slot_guard.disarm();
                         }
                         crate::prepared::Outcome::Rows(
                             crate::prepared::QueryCursor::streaming(schema, exec, cursor_cancel)
-                                .tracked(&self.cursor_registry)
+                                .tracked(&self.core.cursor_registry)
                                 .owned_by(self.engine.clone()),
                         )
                     }
@@ -1867,11 +1867,11 @@ impl Session {
                 "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
             ));
         }
-        let bind = crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key();
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
         if !compiled.validity.bind.same_context(&bind) {
-            self.instrumentation
+            self.core.instrumentation
                 .stats
-                .count(&self.instrumentation.stats.program_validation_failures, 1);
+                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
             return Err(DbError::StaleStatement(
                 trixdb_core::StaleReason::ContextChanged,
             ));
@@ -1885,7 +1885,7 @@ impl Session {
         validity: &trixdb_ir::Validity,
         cut: &crate::catalog::CatalogState,
     ) -> bool {
-        let bind = crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key();
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
         validity.matches_with_objects(
             self.engine.inner.engine_id,
             &bind,
@@ -1903,7 +1903,7 @@ impl Session {
         if self.validity_matches_cut(validity, cut) {
             return None;
         }
-        let bind = crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key();
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
         if !validity.bind.same_context(&bind) {
             Some(DbError::StaleStatement(
                 trixdb_core::StaleReason::ContextChanged,
@@ -1934,9 +1934,9 @@ impl Session {
                 .unwrap_or_else(|| self.engine.inner.catalog.pin())
         };
         if let Some(error) = self.stale_validity_error(&compiled.validity, &cut) {
-            self.instrumentation
+            self.core.instrumentation
                 .stats
-                .count(&self.instrumentation.stats.program_validation_failures, 1);
+                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
             return Err(error);
         }
         Ok(())
@@ -2001,7 +2001,7 @@ impl Session {
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn_manager.txn.is_some(),
             autocommit: self.effective_autocommit(),
-            warning_count: self.language.warning_count,
+            warning_count: self.core.language.warning_count,
         };
         let outcome = match result {
             StatementOutput::Stream {
@@ -2010,7 +2010,7 @@ impl Session {
                 cancel,
             } => crate::prepared::Outcome::Rows(
                 crate::prepared::QueryCursor::streaming(schema, exec, cancel)
-                    .tracked(&self.cursor_registry)
+                    .tracked(&self.core.cursor_registry)
                     .owned_by(self.engine.clone()),
             ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
@@ -2202,8 +2202,8 @@ impl Session {
     /// published once. `ROW_COUNT` is the batch's total and `LAST_INSERT_ID`
     /// the first id the batch generated.
     fn publish_batch_status(&mut self, affected: u64, first_generated: Option<u64>) {
-        self.language.row_count = i64::try_from(affected).unwrap_or(i64::MAX);
-        self.language.warning_count = self.sequence_currval.warnings;
+        self.core.language.row_count = i64::try_from(affected).unwrap_or(i64::MAX);
+        self.core.language.warning_count = self.sequence_currval.warnings;
         if let Some(id) = first_generated {
             self.publish_last_insert_id(id);
         }
@@ -2213,13 +2213,13 @@ impl Session {
     /// values evaluate through [`trixdb_ir::RuntimeSlot::LastInsertId`] at
     /// execution time rather than being baked into cached plans (G05.B/C).
     fn publish_last_insert_id(&mut self, id: u64) {
-        self.language.last_insert_id = id;
+        self.core.language.last_insert_id = id;
     }
 
     /// Capture the per-execution dynamic session slot frame once at the
     /// statement boundary (G05.C, D10).
     pub(crate) fn capture_runtime_slots(&self) -> trixdb_ir::RuntimeSlotFrame {
-        self.language.capture_runtime_frame()
+        self.core.language.capture_runtime_frame()
     }
 
     fn execute_batch(
@@ -2266,7 +2266,7 @@ impl Session {
             self.enter_implicit_scope();
         }
         let suppress_batch_undo =
-            !had_txn && autocommit && !read_committed && self.temp_rows.is_empty();
+            !had_txn && autocommit && !read_committed && self.core.temp_rows.is_empty();
         if suppress_batch_undo {
             self.txn_manager.txn
                 .as_mut()
@@ -2346,7 +2346,7 @@ impl Session {
                 Statement::Insert(insert)
                     if batch_insert_eligible(insert)
                         && insert.returning.is_none()
-                        && !insert_target_triggered(&pinned, &self.language, insert) =>
+                        && !insert_target_triggered(&pinned, &self.core.language, insert) =>
                 {
                     Some(insert.clone())
                 }
@@ -2494,10 +2494,10 @@ impl Session {
         }
         let program = (|| {
             let lowering = crate::frontend_compiler::dml::InsertLowering::new(insert);
-            let target = lowering.lower_target_plan(&pinned, &self.language)?;
+            let target = lowering.lower_target_plan(&pinned, &self.core.language)?;
             crate::dml::InsertProgram::compile_target(
                 &pinned,
-                &self.language,
+                &self.core.language,
                 &target,
                 self.function_output.as_ref(),
             )
@@ -2529,7 +2529,7 @@ impl Session {
             && let Some(batch_cells) = compile_batch_insert_cells(
                 insert,
                 program.target_columns.len(),
-                &self.language,
+                &self.core.language,
                 layout,
             )
         {
@@ -2541,7 +2541,7 @@ impl Session {
             )
             .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
             let has_partitions = program.table.partition.is_some();
-            let empty_as_null = self.language.empty_string_as_null;
+            let empty_as_null = self.core.language.empty_string_as_null;
             let mut input: Vec<InputCell> = Vec::with_capacity(batch_cells.len());
             let mut assign_buf: Vec<InputCell> = Vec::new();
             let mut row_buf: Vec<Value> = Vec::new();
@@ -2753,7 +2753,7 @@ impl Session {
         // the row boundary. Sequence identities resolve once per row here â€”
         // binding rebuilds the tree per row â€” and allocation still happens
         // exactly once per row in first-use order (Q2.2).
-        let mut binder = crate::expr::Binder::new(args, &self.language, layout);
+        let mut binder = crate::expr::Binder::new(args, &self.core.language, layout);
         binder.allow_sequence_refs = true;
         let empty_scope = trixdb_ir::Scope::default();
         let mut cells: Vec<Option<trixdb_ir::expr::BoundExpr>> =

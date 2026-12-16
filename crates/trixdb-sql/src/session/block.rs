@@ -42,7 +42,7 @@ impl Session {
                 let security = cut.with_security_of(&live);
                 if let Some(code) = trixdb_dialect_oracle::routine::resolve_callable(
                     &cut,
-                    &self.language.schema,
+                    &self.core.language.schema,
                     &callee,
                 ) {
                     let unit = code.unit();
@@ -61,7 +61,7 @@ impl Session {
             .txn_manager.pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        trixdb_dialect_oracle::routine::resolve_callable(&catalog, &self.language.schema, name)
+        trixdb_dialect_oracle::routine::resolve_callable(&catalog, &self.core.language.schema, name)
             .is_some()
     }
 
@@ -76,7 +76,7 @@ impl Session {
         self.require_live_identity()?;
         // One cancellation generation covers the whole block; a block run by
         // EXECUTE IMMEDIATE shares its caller's.
-        let outer = self.block_cancel.clone();
+        let outer = self.core.block_cancel.clone();
         if outer.is_none() {
             self.function_output.clear_origin();
         }
@@ -93,7 +93,7 @@ impl Session {
         if started_in.is_some() {
             self.savepoint(BLOCK_SAVEPOINT)?;
         }
-        self.block_cancel = Some(cancel.clone());
+        self.core.block_cancel = Some(cancel.clone());
         let frames = self.definer_frames.len();
         let result = execute_block_with_host(
             &mut SessionHost {
@@ -105,7 +105,7 @@ impl Session {
         );
         // Whatever the block did, the rights of its stored units end with it.
         self.unwind_frames(frames);
-        self.block_cancel = outer;
+        self.core.block_cancel = outer;
         let out_binds = match result {
             Ok(out_binds) => {
                 if started_in.is_some() {
@@ -133,7 +133,7 @@ impl Session {
                 return Err(error);
             }
         };
-        if self.block_cancel.is_none() && self.effective_autocommit() {
+        if self.core.block_cancel.is_none() && self.effective_autocommit() {
             self.commit()?;
         }
         // A returned cursor keeps the block's cancellation generation while
@@ -142,12 +142,12 @@ impl Session {
         let mut out_binds = session_binds(out_binds)?;
         for bind in &mut out_binds {
             if let VarValue::Cursor(cursor) = &mut bind.value
-                && self.block_cancel.is_none()
+                && self.core.block_cancel.is_none()
                 && let Some(flag) = cancel.flag_arc()
                 && let Some(guard) = slot_guard.take()
             {
                 cursor.attach_cancel(crate::prepared::CursorCancelGuard::new(
-                    self.cancel_handle.clone(),
+                    self.core.cancel_handle.clone(),
                     flag,
                 ));
                 guard.disarm();
@@ -158,7 +158,7 @@ impl Session {
             status: SessionStatus {
                 in_transaction: self.txn_manager.txn.is_some(),
                 autocommit: self.effective_autocommit(),
-                warning_count: self.language.warning_count,
+                warning_count: self.core.language.warning_count,
             },
         })
     }
@@ -193,7 +193,7 @@ impl Session {
     ) -> Result<(), DbError> {
         let catalog = authorized.cut();
         let cancel = self
-            .block_cancel
+            .core.block_cancel
             .clone()
             .unwrap_or_else(trixdb_core::cancel::Cancel::never);
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
@@ -243,7 +243,7 @@ impl SessionHost<'_> {
 
 impl PlsqlHost for SessionHost<'_> {
     fn numbered_binds(&self) -> bool {
-        self.session.language.semantics().numbered_binds
+        self.session.core.language.semantics().numbered_binds
     }
 
     fn query_rows(
@@ -284,7 +284,7 @@ impl PlsqlHost for SessionHost<'_> {
     }
 
     fn schema_name(&self) -> &str {
-        &self.session.language.schema
+        &self.session.core.language.schema
     }
 
     fn check_cancel(&mut self) -> Result<(), DbError> {
@@ -296,7 +296,7 @@ impl PlsqlHost for SessionHost<'_> {
     }
 
     fn enter_package(&mut self, package: Option<String>) -> Option<String> {
-        std::mem::replace(&mut self.session.language.routine_package, package)
+        std::mem::replace(&mut self.session.core.language.routine_package, package)
     }
 
     fn stored_subprogram(
@@ -310,7 +310,7 @@ impl PlsqlHost for SessionHost<'_> {
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
         Ok(trixdb_dialect_oracle::routine::resolve_callable(
             &catalog,
-            &self.session.language.schema,
+            &self.session.core.language.schema,
             &name.to_uppercase(),
         ))
     }
@@ -354,7 +354,7 @@ impl PlsqlHost for SessionHost<'_> {
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
         let parts: Vec<&str> = name.split('.').collect();
         let (schema, object) = match parts.as_slice() {
-            [object] => (self.session.language.schema.clone(), object.to_uppercase()),
+            [object] => (self.session.core.language.schema.clone(), object.to_uppercase()),
             [schema, object] => (schema.to_uppercase(), object.to_uppercase()),
             _ => return Err(DbError::Syntax(format!("invalid view name `{name}`"))),
         };

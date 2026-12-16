@@ -670,20 +670,20 @@ impl Session {
         key: &str,
         sql: &str,
     ) -> Result<(Arc<ParsedStatement>, Arc<WriteProgramSlot>), DbError> {
-        if self.instrumentation.controls.disable_cache {
+        if self.core.instrumentation.controls.disable_cache {
             return Ok((
-                Arc::new(parse_statement(sql, self.language.dialect)?),
+                Arc::new(parse_statement(sql, self.core.language.dialect)?),
                 Arc::new(WriteProgramSlot::default()),
             ));
         }
-        let language = parse_language(&self.language);
+        let language = parse_language(&self.core.language);
         if let Some((parsed, slot)) = self.text_cache.parsed_with_slot(key, language) {
-            self.instrumentation
+            self.core.instrumentation
                 .stats
-                .count(&self.instrumentation.stats.parse_cache_hits, 1);
+                .count(&self.core.instrumentation.stats.parse_cache_hits, 1);
             return Ok((parsed, slot));
         }
-        let parsed = Arc::new(parse_statement(sql, self.language.dialect)?);
+        let parsed = Arc::new(parse_statement(sql, self.core.language.dialect)?);
         let write_program = Arc::new(WriteProgramSlot::default());
         // Account statements can carry a password; keep no copy of their text.
         if parsed.account.is_none() {
@@ -703,10 +703,10 @@ impl Session {
         sql: &str,
         query: &sqlparser::ast::Query,
     ) -> Arc<QueryColumnUsage> {
-        if self.instrumentation.controls.disable_cache {
-            return Arc::new(analyze_query_column_usage(query, self.language.dialect));
+        if self.core.instrumentation.controls.disable_cache {
+            return Arc::new(analyze_query_column_usage(query, self.core.language.dialect));
         }
-        self.text_cache.usage(sql, query, &self.language)
+        self.text_cache.usage(sql, query, &self.core.language)
     }
 
     pub(super) fn simple_plan_cached(
@@ -716,19 +716,19 @@ impl Session {
         layout: &trixdb_frontend_support::bind::BindLayout,
         pinned: &crate::catalog::CatalogState,
     ) -> Option<Arc<DirectPlan>> {
-        if self.instrumentation.controls.disable_cache
-            || self.instrumentation.controls.generic_only
+        if self.core.instrumentation.controls.disable_cache
+            || self.core.instrumentation.controls.generic_only
             // A direct plan reads bind values without their declared types.
             || !layout.declared.is_empty()
         {
             return None;
         }
-        let instr = &self.instrumentation;
+        let instr = &self.core.instrumentation;
         // Compiled for the schema the statement is authorized on: the frame's.
         let rights = (!self.definer_frames.is_empty()).then(|| self.effective_rights());
         let config = match &rights {
-            Some(rights) => rights.scoped_config(&self.language),
-            None => std::borrow::Cow::Borrowed(&self.language),
+            Some(rights) => rights.scoped_config(&self.core.language),
+            None => std::borrow::Cow::Borrowed(&self.core.language),
         };
         let cut_rights = self.rights_context(pinned);
         let storage = &self.engine.inner.storage;
@@ -789,36 +789,36 @@ impl Session {
     fn compile_resolution_context(&self) -> trixdb_compiler_port::ResolutionContext {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.language.user.hash(&mut hasher);
-        self.language.user_id.hash(&mut hasher);
-        self.language.schema.hash(&mut hasher);
-        self.language.dialect.hash(&mut hasher);
-        self.read_only.hash(&mut hasher);
+        self.core.language.user.hash(&mut hasher);
+        self.core.language.user_id.hash(&mut hasher);
+        self.core.language.schema.hash(&mut hasher);
+        self.core.language.dialect.hash(&mut hasher);
+        self.core.read_only.hash(&mut hasher);
         self.txn_manager.txn_read_only.hash(&mut hasher);
         self.identity_is_live().hash(&mut hasher);
         trixdb_compiler_port::ResolutionContext {
             engine_id: self.engine.inner.engine_id,
-            dialect: self.language.dialect,
-            schema: self.language.schema.clone(),
-            empty_string_as_null: self.language.empty_string_as_null,
-            date_format: self.language.date_format.clone(),
-            timestamp_format: self.language.timestamp_format.clone(),
-            time_zone_minutes: self.language.time_zone_minutes,
-            time_zone_region: self.language.time_zone_region.clone(),
-            routine_package: self.language.routine_package.clone(),
+            dialect: self.core.language.dialect,
+            schema: self.core.language.schema.clone(),
+            empty_string_as_null: self.core.language.empty_string_as_null,
+            date_format: self.core.language.date_format.clone(),
+            timestamp_format: self.core.language.timestamp_format.clone(),
+            time_zone_minutes: self.core.language.time_zone_minutes,
+            time_zone_region: self.core.language.time_zone_region.clone(),
+            routine_package: self.core.language.routine_package.clone(),
             semantics_version: crate::dialect::SEMANTICS_VERSION,
             collation_version: 0,
             modes: 0,
-            user: self.language.user.clone(),
-            user_id: self.language.user_id,
-            operator_budget_bytes: self.language.operator_budget_bytes,
+            user: self.core.language.user.clone(),
+            user_id: self.core.language.user_id,
+            operator_budget_bytes: self.core.language.operator_budget_bytes,
             rights_fingerprint: hasher.finish(),
-            last_insert_id: self.language.last_insert_id,
-            row_count: self.language.row_count,
-            autocommit: self.language.autocommit,
-            user_variables: self.language.user_variables.clone(),
-            system_variables: self.language.system_variables.clone(),
-            display_params: self.language.display_params.clone(),
+            last_insert_id: self.core.language.last_insert_id,
+            row_count: self.core.language.row_count,
+            autocommit: self.core.language.autocommit,
+            user_variables: self.core.language.user_variables.clone(),
+            system_variables: self.core.language.system_variables.clone(),
+            display_params: self.core.language.display_params.clone(),
         }
     }
 
@@ -836,7 +836,7 @@ impl Session {
         let context = self.compile_resolution_context();
         let source = trixdb_compiler_port::Source {
             text: sql,
-            dialect: self.language.dialect,
+            dialect: self.core.language.dialect,
         };
         let compiler = Arc::clone(&self.engine.inner.compiler);
         if self.restricted() {
@@ -876,9 +876,9 @@ impl Session {
                 };
             }
         };
-        self.instrumentation
+        self.core.instrumentation
             .stats
-            .count(&self.instrumentation.stats.program_compiles, 1);
+            .count(&self.core.instrumentation.stats.program_compiles, 1);
         let mut parameters: Vec<ParameterMeta> = (0..program.layout.arity)
             .map(|position| ParameterMeta {
                 position,
@@ -950,14 +950,14 @@ impl Session {
         };
 
         if matches!(
-            self.language.frontend().procedural_entry(sql),
+            self.core.language.frontend().procedural_entry(sql),
             Some(ProceduralEntry::Block { callee: None, .. })
         ) {
             return Err(DbError::Unsupported(
                 "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
             ));
         }
-        let statements = self.language.frontend().split_statements(sql)?;
+        let statements = self.core.language.frontend().split_statements(sql)?;
         if statements.len() != 1 {
             return Err(DbError::Syntax(format!(
                 "expected one SQL statement, got {}",
@@ -1064,7 +1064,7 @@ impl Session {
                     txn: &mut probe,
                     frozen: &probe_frozen,
                     catalog: &pin,
-                    config: &self.language,
+                    config: &self.core.language,
                     binds: &nulls,
                     layout: &parsed.bind_layout,
                     partition_trace: None,
@@ -1087,14 +1087,14 @@ impl Session {
                     virtual_relation: crate::sysrel::open_relation,
                     subquery_runner: crate::subquery_runner::build_subquery_runner,
                 };
-                let usage = Arc::new(analyze_query_column_usage(query, self.language.dialect));
+                let usage = Arc::new(analyze_query_column_usage(query, self.core.language.dialect));
                 // Also kept beside a direct path, for the values it declines.
                 let program = {
                     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Lowering);
                     QueryProgram::compile_body(query, &ctx, &usage)?.map(Arc::new)
                 };
                 // The probe context carries no instrumentation.
-                let stats = &self.instrumentation.stats;
+                let stats = &self.core.instrumentation.stats;
                 let counter = if program.is_some() {
                     &stats.program_compiles
                 } else {
@@ -1177,18 +1177,18 @@ impl Session {
                 }
             }
         }
-        super::bind_types::infer(&parsed, &self.language, &pin, &mut parameters);
+        super::bind_types::infer(&parsed, &self.core.language, &pin, &mut parameters);
         for meta in &mut parameters {
             if meta.data_type.is_none() {
                 meta.data_type = parsed.bind_layout.declared_type(meta.position).cloned();
             }
         }
-        let fingerprint = ContextFingerprint::from_config(&self.language);
+        let fingerprint = ContextFingerprint::from_config(&self.core.language);
         let bind_types = parameters
             .iter()
             .map(|parameter| parameter.data_type.clone())
             .collect::<Vec<_>>();
-        let objects = collect_object_versions(&parsed.statement, &self.language, &pin);
+        let objects = collect_object_versions(&parsed.statement, &self.core.language, &pin);
         let validity = Validity {
             engine_id: self.engine.inner.engine_id,
             bind: fingerprint.to_bind_key_with_types(bind_types),

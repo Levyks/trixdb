@@ -9,23 +9,23 @@ use trixdb_storage::{ConflictKey, Transaction, WriteOp};
 use super::*;
 use crate::catalog::TempTableScope;
 
-pub(super) type TempRows = BTreeMap<ConflictKey, Vec<u8>>;
+pub(super) type TempRows = std::collections::BTreeMap<trixdb_storage::ConflictKey, Vec<u8>>;
 
 impl Session {
     /// Make the rows this session preserved visible to a new transaction.
     pub(super) fn restore_temp_rows(&mut self) {
-        if self.temp_rows.is_empty() {
+        if self.core.temp_rows.is_empty() {
             return;
         }
         // Rows of a table dropped since they were written are discarded.
         let catalog = self.engine.inner.catalog.pin();
         let tables: BTreeSet<u32> = catalog.temporary_tables().map(|(id, _)| id).collect();
-        self.temp_rows.retain(|(_, key), _| {
+        self.core.temp_rows.retain(|(_, key), _| {
             key.first_chunk::<4>()
                 .is_some_and(|id| tables.contains(&u32::from_be_bytes(*id)))
         });
         if let Some(txn) = self.txn_manager.txn.as_mut() {
-            for ((partition, key), value) in &self.temp_rows {
+            for ((partition, key), value) in &self.core.temp_rows {
                 txn.put(*partition, key.clone(), value.clone());
             }
         }
@@ -34,7 +34,7 @@ impl Session {
     /// Remove every temporary table write from `txn` before it commits and
     /// return the rows the session preserves if the commit succeeds.
     pub(super) fn take_temp_writes(&self, txn: &mut Transaction) -> TempRows {
-        let mut preserved = self.temp_rows.clone();
+        let mut preserved = self.core.temp_rows.clone();
         let mut tables: BTreeMap<u32, TempTableScope> =
             self.engine.inner.catalog.pin().temporary_tables().collect();
         if let Some(pinned) = &self.txn_manager.pinned_catalog {

@@ -120,7 +120,7 @@ impl EngineAuthExt for Engine {
             config.schema = lease.name;
         }
         let mut session = self.session(config);
-        session.identity = SessionIdentity::Principal(lease.id);
+        session.core.identity = SessionIdentity::Principal(lease.id);
         session.refresh_user_id();
         Ok(session)
     }
@@ -183,7 +183,7 @@ impl EngineAuthExt for Engine {
         }
         config.user = name;
         let mut session = self.session(config);
-        session.identity = SessionIdentity::Development;
+        session.core.identity = SessionIdentity::Development;
         session.refresh_user_id();
         Ok(session)
     }
@@ -229,12 +229,12 @@ impl EngineAuthExt for Engine {
     fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
         let mut session = self.try_session(config)?;
         let catalog = self.catalog().pin();
-        let user = session.language.user.clone();
+        let user = session.core.language.user.clone();
         if let Some(access) = Access::of(&catalog, &user) {
             if !access.has_system("CREATE SESSION") {
                 return Err(DbError::CreateSessionDenied(user));
             }
-            session.identity = SessionIdentity::Principal(access.id());
+            session.core.identity = SessionIdentity::Principal(access.id());
             session.refresh_user_id();
         }
         Ok(session)
@@ -244,12 +244,12 @@ impl EngineAuthExt for Engine {
 impl Session {
     /// The authenticated user (`USER`).
     pub fn user(&self) -> &str {
-        &self.language.user
+        &self.core.language.user
     }
 
     /// The session's current schema used for unqualified names.
     pub fn current_schema(&self) -> &str {
-        &self.language.schema
+        &self.core.language.schema
     }
 
     /// Return a pooled session to its opening state.
@@ -271,7 +271,7 @@ impl Session {
                 "cannot reset a session while a streaming cursor is open; close it first".into(),
             ));
         }
-        if std::sync::Arc::strong_count(&self.instrumentation) != 1 {
+        if std::sync::Arc::strong_count(&self.core.instrumentation) != 1 {
             return Err(DbError::Unsupported(
                 "cannot reset a session while a cursor shares its instrumentation".into(),
             ));
@@ -284,28 +284,28 @@ impl Session {
         // from the immutable opening options: schema, zone, NLS formats,
         // package, display params, MySQL user/system variables, autocommit,
         // warning count, LAST_INSERT_ID and ROW_COUNT all return to open.
-        self.language = LanguageState::from_config(&self.config);
+        self.core.language = LanguageState::from_config(&self.config);
         self.refresh_user_id();
         self.definer_frames.clear();
-        self.block_cancel = None;
+        self.core.block_cancel = None;
         // `read_only` stays: it is a restriction the host put on this
         // connection, not state a borrower may shed by resetting.
-        self.last_fault_row = None;
-        self.cancel_handle.reset_generation();
+        self.core.last_fault_row = None;
+        self.core.cancel_handle.reset_generation();
         self.clear_plan_caches();
-        let instrumentation = std::sync::Arc::get_mut(&mut self.instrumentation)
+        let instrumentation = std::sync::Arc::get_mut(&mut self.core.instrumentation)
             .expect("strong count checked before state mutation");
         instrumentation.controls = crate::controls::PlanControls::default();
         instrumentation.stats.reset();
         self.sequence_currval = trixdb_executor::seqproj::SequenceCurrval::new();
-        self.namespace_ensured = None;
+        self.core.namespace_ensured = None;
         self.txn_manager.pending_stat_churn.clear();
         self.txn_manager.saved_stat_churn = None;
         self.txn_manager.stat_savepoints.clear();
-        self.txn_manager.session_isolation = self.language.semantics().default_isolation;
+        self.txn_manager.session_isolation = self.core.language.semantics().default_isolation;
         self.txn_manager.txn_isolation = None;
         self.txn_manager.txn_read_only = false;
-        self.temp_rows.clear();
+        self.core.temp_rows.clear();
         self.dbms_output = trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new();
         self.function_output = Default::default();
         self.txn_manager.txn_generation = 0;
@@ -319,7 +319,7 @@ impl Session {
 
     /// Number of live streaming cursors registered on this session.
     pub(crate) fn open_streaming_cursors(&self) -> usize {
-        self.cursor_registry.active()
+        self.core.cursor_registry.active()
     }
 
     pub(super) fn execute_account(
@@ -357,19 +357,19 @@ impl Session {
                 {
                     return Err(DbError::UnknownSchema(schema.clone()));
                 }
-                self.language.schema = schema.clone();
-                self.namespace_ensured = Some(schema.clone());
+                self.core.language.schema = schema.clone();
+                self.core.namespace_ensured = Some(schema.clone());
             }
-            SessionSetting::DateFormat(format) => self.language.date_format = Some(format.clone()),
+            SessionSetting::DateFormat(format) => self.core.language.date_format = Some(format.clone()),
             SessionSetting::TimestampFormat(format) => {
-                self.language.timestamp_format = Some(format.clone());
+                self.core.language.timestamp_format = Some(format.clone());
             }
             SessionSetting::Param(name, value) => {
-                self.language.set_display_parameter(name, value)?;
+                self.core.language.set_display_parameter(name, value)?;
             }
             SessionSetting::TimeZone(minutes, region) => {
-                self.language.time_zone_minutes = *minutes;
-                self.language.time_zone_region = region.clone();
+                self.core.language.time_zone_minutes = *minutes;
+                self.core.language.time_zone_region = region.clone();
             }
             SessionSetting::Isolation(IsolationSetting::Serializable) => {
                 self.txn_manager.session_isolation = IsolationLevel::Snapshot;
@@ -410,7 +410,7 @@ impl Session {
         // is not touched; only the copy handed to `apply` names the principal.
         let rights = self.effective_rights();
         let subject = rights.principal.as_ref().map(|who| who.as_subject());
-        let mut issuer_config = self.language.clone();
+        let mut issuer_config = self.core.language.clone();
         if let Some(who) = &rights.principal {
             issuer_config.user = who.name.clone();
         }

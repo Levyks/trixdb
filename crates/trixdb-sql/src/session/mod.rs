@@ -126,9 +126,13 @@ impl EngineExt for Engine {
         let language = LanguageState::from_config(&config);
         let mut session = Session {
             engine: self.clone(),
-            identity: SessionIdentity::Owner,
             config,
-            language,
+            core: trixdb_engine::session::SessionCore::new(
+                language,
+                crate::prepared::CursorRegistry::new(),
+                std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
+                read_only,
+            ),
             txn_manager: trixdb_engine::transaction::TransactionManager::new(
                 crate::dialect::semantics_for(opened_dialect).default_isolation,
                 closed,
@@ -137,20 +141,11 @@ impl EngineExt for Engine {
             batch_observer: None,
             #[cfg(feature = "test-support")]
             admission_recorder: None,
-            last_fault_row: None,
-            namespace_ensured: None,
-            cancel_handle: trixdb_core::cancel::CancelHandle::default(),
-            cursor_registry: crate::prepared::CursorRegistry::new(),
             sequence_currval: trixdb_executor::seqproj::SequenceCurrval::new(),
             text_cache: TextCache::new(),
             returning: None,
             function_output: Arc::default(),
-            instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
-            temp_rows: Default::default(),
             dbms_output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new(),
-            block_cancel: None,
-            request_cancel: None,
-            read_only,
             definer_frames: Vec::new(),
         };
         session.refresh_user_id();
@@ -280,21 +275,7 @@ pub fn stmt_section_times() -> StmtSectionTimes {
     }
 }
 
-/// The identity a session was opened for.
-///
-/// A `Principal` session is checked against that principal's live grants
-/// before every statement and is refused outright once the principal is
-/// dropped, also when another user has since taken the name. A `Development`
-/// session is the unrestricted owner of its own schema, authenticated only by
-/// a development credential: it is refused as soon as its name is a catalog
-/// principal, so it can never act with (or over) an account created later.
-/// `Owner` is the trusted embedded owner and is never refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SessionIdentity {
-    Owner,
-    Development,
-    Principal(u64),
-}
+pub(super) use trixdb_engine::session::SessionIdentity;
 
 /// A stored unit running inside this session: the rights it runs with and the
 /// current schema the session had before it started, restored when it ends.
@@ -309,16 +290,13 @@ pub struct Session {
     pub(super) engine: Engine,
     /// Immutable opening options; `language` is the mutable runtime state.
     pub(super) config: SessionConfig,
-    /// Single owner of mutable language, identity, display and last-result
-    /// state (G12.A). Reset rebuilds it from `config`.
-    pub(super) language: LanguageState,
-    /// Whose session this is; see [`SessionIdentity`]. Reset keeps it.
-    pub(super) identity: SessionIdentity,
     /// The rights of the stored units running inside this session's current
     /// statement, innermost last (definer rights; see `crate::rights`). Empty
     /// outside stored code. Never holds session restrictions: they are read
     /// from the session when the rights are used.
     pub(super) definer_frames: Vec<DefinerFrame>,
+    /// Engine-owned parser-free session state.
+    pub(super) core: trixdb_engine::session::SessionCore,
     /// Engine-owned transaction lifecycle, scope, savepoint and repair state.
     pub(super) txn_manager: trixdb_engine::transaction::TransactionManager,
     /// Test control (per instance): called once after the first row of a batch
@@ -330,41 +308,16 @@ pub struct Session {
     /// production builds.
     #[cfg(feature = "test-support")]
     pub(super) admission_recorder: Option<std::sync::Arc<AdmissionRecorder>>,
-    /// Zero-based row at which the last statement failed, if its own
-    /// multi-row loop knew it. Reset when the next statement starts.
-    pub(super) last_fault_row: Option<u64>,
     pub(super) sequence_currval: trixdb_executor::seqproj::SequenceCurrval,
-    /// Whether this session's schema has been registered in the stable
-    /// namespace registry. Registration is a one-time mini-transaction per
-    /// schema per database; the flag merely avoids re-checking on every
-    /// statement of this session.
-    /// The schema whose namespace this session registered in storage.
-    pub(super) namespace_ensured: Option<String>,
-    /// Session-stable cancellation slot: the wire layer holds a clone and
-    /// cancels whatever statement generation is in flight right now.
-    pub(super) cancel_handle: trixdb_core::cancel::CancelHandle,
-    /// Live streaming cursors owning a read generation. Reset refuses while
-    /// non-zero instead of transferring a cursor to the next borrower.
-    pub(super) cursor_registry: std::sync::Arc<crate::prepared::CursorRegistry>,
     pub(super) text_cache: TextCache,
     /// Present while a PL/SQL `RETURNING ... INTO` statement runs: the rows it
     /// returns.
     pub(super) returning: Option<Vec<trixdb_core::Row>>,
     pub(super) function_output: Arc<crate::rights::FunctionOutput>,
-    pub(super) instrumentation: std::sync::Arc<crate::controls::PlanInstrumentation>,
-    /// Rows this session holds in `ON COMMIT PRESERVE ROWS` temporary tables.
-    pub(super) temp_rows: temp::TempRows,
     /// `DBMS_OUTPUT` lines, kept between blocks until the client reads them.
     pub(super) dbms_output: trixdb_dialect_oracle::plsql::DbmsOutputBuffer,
-    /// Set while an anonymous block runs: the token all its statements share.
-    /// Autocommit waits until the block ends.
-    pub(super) block_cancel: Option<trixdb_core::cancel::Cancel>,
-    /// The caller's token for the request being run, set only inside
-    /// [`Session::run_cancellable`].
-    pub(super) request_cancel: Option<trixdb_core::cancel::Cancel>,
-    /// Refuse every statement that would change data or definitions.
-    pub(super) read_only: bool,
 }
+
 
 
 pub(super) struct CancelSlotGuard(Option<trixdb_core::cancel::CancelHandle>);
@@ -392,19 +345,19 @@ impl Session {
     /// Entry of every public statement-running call: whatever the call
     /// returns, it must not carry the previous failure's row.
     pub(super) fn begin_call(&mut self) {
-        self.last_fault_row = None;
+        self.core.last_fault_row = None;
     }
 
     pub fn last_fault_context(&self) -> trixdb_core::FaultContext {
         let mut context = trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Execute);
-        context.row = self.last_fault_row;
+        context.row = self.core.last_fault_row;
         context.origin = self.function_output.origin();
         context
     }
 
     /// Current mutable session language/state (single owner, G12.A).
     pub fn config(&self) -> &LanguageState {
-        &self.language
+        &self.core.language
     }
 
     /// Invalidate every per-session compiled artifact after a binding-affecting
@@ -418,7 +371,7 @@ impl Session {
     /// Refuse statements that change data or definitions, including those
     /// reached from inside PL/SQL blocks.
     pub fn set_read_only(&mut self, read_only: bool) {
-        self.read_only = read_only;
+        self.core.read_only = read_only;
     }
 
     /// Run one client request under the caller's own token. Every statement
@@ -437,10 +390,10 @@ impl Session {
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                self.session.request_cancel = self.outer.take();
+                self.session.core.request_cancel = self.outer.take();
             }
         }
-        let outer = self.request_cancel.replace(cancel.clone());
+        let outer = self.core.request_cancel.replace(cancel.clone());
         let scope = Restore {
             session: self,
             outer,
@@ -455,7 +408,7 @@ impl Session {
         &mut self,
     ) -> Result<(trixdb_core::cancel::Cancel, CancelSlotGuard), DbError> {
         let request = self
-            .request_cancel
+            .core.request_cancel
             .as_ref()
             .and_then(|cancel| Some((cancel.clone(), cancel.signal()?)));
         let (cancel, signal) = match request {
@@ -465,15 +418,15 @@ impl Session {
             }
             None => trixdb_core::cancel::Cancel::new(),
         };
-        self.cancel_handle.install(signal);
-        Ok((cancel, CancelSlotGuard(Some(self.cancel_handle.clone()))))
+        self.core.cancel_handle.install(signal);
+        Ok((cancel, CancelSlotGuard(Some(self.core.cancel_handle.clone()))))
     }
 
     /// Cancellation handle for the in-flight statement. Cloning shares the
     /// same generation slot; cancelling between statements is a no-op, and a
     /// signal never reaches into a future statement.
     pub fn cancellation(&self) -> trixdb_core::cancel::CancelHandle {
-        self.cancel_handle.clone()
+        self.core.cancel_handle.clone()
     }
 
     /// Replace this session's execution-path controls. Test-support only:
@@ -481,7 +434,7 @@ impl Session {
     /// identical; they are diagnostics, not tuning knobs.
     #[cfg(feature = "test-support")]
     pub fn set_plan_controls(&mut self, controls: crate::controls::PlanControls) {
-        let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) else {
+        let Some(instr) = std::sync::Arc::get_mut(&mut self.core.instrumentation) else {
             panic!(
                 "cannot replace plan controls while a streaming cursor shares the instrumentation; drop the cursor first"
             );
@@ -492,19 +445,19 @@ impl Session {
     /// Current execution-path controls.
     #[cfg(feature = "test-support")]
     pub fn plan_controls(&self) -> crate::controls::PlanControls {
-        self.instrumentation.controls
+        self.core.instrumentation.controls
     }
 
     /// Counters of execution paths actually taken since the last reset.
     #[cfg(feature = "test-support")]
     pub fn plan_stats(&self) -> crate::controls::PlanStatsSnapshot {
-        self.instrumentation.stats.snapshot()
+        self.core.instrumentation.stats.snapshot()
     }
 
     /// Zero this session's execution counters.
     #[cfg(feature = "test-support")]
     pub fn reset_plan_stats(&mut self) {
-        self.instrumentation.stats.reset();
+        self.core.instrumentation.stats.reset();
     }
 
     pub(super) fn effective_isolation(&self) -> IsolationLevel {
@@ -628,11 +581,11 @@ impl Session {
 
     /// Configured autocommit setting, without transaction or batch scope (D3.6).
     pub fn autocommit(&self) -> bool {
-        self.language.autocommit
+        self.core.language.autocommit
     }
 
     /// Set whether statements commit implicitly when no explicit transaction guard is active (G18).
     pub fn set_autocommit(&mut self, enabled: bool) {
-        self.language.autocommit = enabled;
+        self.core.language.autocommit = enabled;
     }
 }

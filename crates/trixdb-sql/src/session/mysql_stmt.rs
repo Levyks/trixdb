@@ -34,20 +34,20 @@ impl Session {
                     "CHARACTER_SET_CONNECTION",
                     "CHARACTER_SET_RESULTS",
                 ] {
-                    self.language
+                    self.core.language
                         .set_system_variable(name, Value::Varchar("utf8mb4".into()));
                 }
                 self.clear_plan_caches();
                 self.session_done()
             }
             SessionCommand::Use(name) => {
-                let schema = crate::parser::object_last_name(&name, self.language.dialect)?;
+                let schema = crate::parser::object_last_name(&name, self.core.language.dialect)?;
                 if !self.mysql_database_exists(&schema) {
                     return Err(DbError::UnknownSchema(schema));
                 }
-                self.language.schema = schema;
+                self.core.language.schema = schema;
                 self.clear_plan_caches();
-                self.namespace_ensured = None;
+                self.core.namespace_ensured = None;
                 self.session_done()
             }
             SessionCommand::ShowDatabases { pattern } => {
@@ -92,11 +92,11 @@ impl Session {
     fn assign_variable(&mut self, name: &str, value: &Expr) -> Result<(), DbError> {
         let evaluated = self.scalar_of(value)?;
         if let Some(user) = name.strip_prefix('@').filter(|n| !n.starts_with('@')) {
-            self.language.set_user_variable(user, evaluated);
+            self.core.language.set_user_variable(user, evaluated);
             self.clear_plan_caches();
             return Ok(());
         }
-        self.language.set_system_variable(name, evaluated);
+        self.core.language.set_system_variable(name, evaluated);
         self.clear_plan_caches();
         Ok(())
     }
@@ -122,7 +122,7 @@ impl Session {
     /// and it does so even when the statement is then refused or finds the
     /// database in place; a read-only refusal comes first and commits nothing.
     fn create_database(&mut self, name: &ObjectName, if_not_exists: bool) -> Result<(), DbError> {
-        let schema = crate::parser::object_last_name(name, self.language.dialect)?;
+        let schema = crate::parser::object_last_name(name, self.core.language.dialect)?;
         let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         // Existence check and registration happen under exclusive schema
@@ -158,7 +158,7 @@ impl Session {
     /// deletion run under exclusive schema admission on one fresh cut, so a
     /// concurrent CREATE TABLE cannot slip in between.
     fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {
-        let schema = crate::parser::object_last_name(name, self.language.dialect)?;
+        let schema = crate::parser::object_last_name(name, self.core.language.dialect)?;
         let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();
@@ -179,10 +179,10 @@ impl Session {
             // ER_DB_DROP_RMDIR; nothing has been changed.
             return Err(crate::dialect::mysql::raise::database_not_empty(&schema));
         }
-        if self.language.schema == schema {
-            self.language.schema = "DEFAULT".into();
+        if self.core.language.schema == schema {
+            self.core.language.schema = "DEFAULT".into();
             self.clear_plan_caches();
-            self.namespace_ensured = None;
+            self.core.namespace_ensured = None;
         }
         self.note(AdmissionEvent::FirstEffect);
         crate::catalog::commit_metadata_mutation(
@@ -214,7 +214,7 @@ impl Session {
             }
         }
         names.retain(|n| n != "default");
-        let current = self.language.schema.to_lowercase();
+        let current = self.core.language.schema.to_lowercase();
         if current != "default" && !names.contains(&current) {
             names.push(current);
         }
@@ -224,7 +224,7 @@ impl Session {
 
     fn mysql_database_exists(&self, schema: &str) -> bool {
         schema.eq_ignore_ascii_case("information_schema")
-            || schema.eq_ignore_ascii_case(&self.language.schema)
+            || schema.eq_ignore_ascii_case(&self.core.language.schema)
             || self
                 .mysql_databases()
                 .iter()
@@ -235,7 +235,7 @@ impl Session {
         SessionStatus {
             in_transaction: self.txn_manager.txn.is_some(),
             autocommit: self.effective_autocommit(),
-            warning_count: self.language.warning_count,
+            warning_count: self.core.language.warning_count,
         }
     }
 

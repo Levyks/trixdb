@@ -72,7 +72,7 @@ impl Session {
         &mut self,
         modes: &[sqlparser::ast::TransactionMode],
     ) -> Result<(), DbError> {
-        if !self.language.semantics().explicit_transactions {
+        if !self.core.language.semantics().explicit_transactions {
             return Err(DbError::Unsupported(
                 "START TRANSACTION is MySQL syntax; Oracle transactions begin implicitly".into(),
             ));
@@ -108,7 +108,7 @@ impl Session {
         &mut self,
         values: &[sqlparser::ast::Expr],
     ) -> Result<(), DbError> {
-        if !self.language.semantics().explicit_transactions {
+        if !self.core.language.semantics().explicit_transactions {
             return Err(DbError::Unsupported(
                 "SET autocommit is MySQL syntax".into(),
             ));
@@ -130,9 +130,9 @@ impl Session {
         if enabled {
             // Commit first; the flag flips only if the commit succeeds.
             self.commit()?;
-            self.language.autocommit = true;
+            self.core.language.autocommit = true;
         } else {
-            self.language.autocommit = false;
+            self.core.language.autocommit = false;
         }
         Ok(())
     }
@@ -144,10 +144,10 @@ impl Session {
         // statements of execute_many must never commit mid-batch (C). The
         // mode is repaired away with the batch frame itself if the driving
         // future is dropped, so no operation can observe stale suppression.
-        self.language.autocommit
+        self.core.language.autocommit
             && !self.txn_manager.txn_scope.is_explicit()
             && self.txn_manager.batch_scope.is_none()
-            && self.block_cancel.is_none()
+            && self.core.block_cancel.is_none()
     }
 
     pub fn commit(&mut self) -> Result<(), DbError> {
@@ -192,7 +192,7 @@ impl Session {
                 let _ = self
                     .txn_manager.txn_scope
                     .apply_event(trixdb_core::TxnEvent::CommitSettled);
-                self.temp_rows = preserved;
+                self.core.temp_rows = preserved;
             }
             Err(error)
                 if matches!(
@@ -264,7 +264,7 @@ impl Session {
                 let _ = self
                     .txn_manager.txn_scope
                     .apply_event(trixdb_core::TxnEvent::DdlPostcommit);
-                self.temp_rows = preserved;
+                self.core.temp_rows = preserved;
             }
             Err(error)
                 if matches!(
@@ -372,7 +372,7 @@ impl Session {
     /// [`Session::identity_is_live`] while holding shared schema admission.
     /// Unrestricted owners skip the lock.
     fn identity_is_live_under_admission(&self) -> Result<(), ()> {
-        if self.identity == SessionIdentity::Owner {
+        if self.core.identity == SessionIdentity::Owner {
             return Ok(());
         }
         let _admission = self.engine.inner.schema_admission.read_owned();
