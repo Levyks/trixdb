@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use trixdb::{
     params, params_bound, query_one, query_optional, query_optional_scalar, query_scalar,
     BatchMode, BindKind, BoundParam, DataType, Database, DbError, Decimal, Domain, Durability,
-    LendingCursor, MemoryTemplate, OwnedBind, Param, Prepared, Program, SessionConfig, Value,
+    LendingCursor, MemoryTemplate, OwnedBind, Param, Prepared, SessionConfig, Value,
     ValueRef,
 };
 
@@ -137,11 +137,10 @@ fn session_options_and_authenticated_principal_api() {
 }
 
 #[test]
-fn database_programs_and_prepared_handles_are_send_sync() {
+fn database_and_prepared_handles_are_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Database>();
     assert_send_sync::<MemoryTemplate>();
-    assert_send_sync::<Program>();
     assert_send_sync::<Prepared>();
 }
 

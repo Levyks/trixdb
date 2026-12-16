@@ -1,4 +1,4 @@
-//! Parser-free typed relational IR shared across `trixdb-sql` (G08, G15, G16).
+//! Parser-free bound expressions, operator specs and access specs shared across `trixdb-sql` (G08, G15, G16).
 //!
 //! Enforced acyclic boundary: the only workspace dependency is `trixdb-core`.
 //! Zero `sqlparser`, zero `trixdb-storage`, zero async runtime, zero session refs.
@@ -12,16 +12,10 @@ pub mod controls;
 pub mod dialect;
 pub mod expr;
 pub mod json_spec;
-pub mod plan;
 pub mod scope;
 pub mod spec;
 pub mod value;
 pub mod zone;
-pub use plan::{
-    ExprId, ExprNode, ExprOp, ExprProps, JoinKind,
-    OutputSlot, Plan, PlanProperties, Program, ProgramOp, RangeBoundProgram, RangeProgram, Rel, RelId,
-    SetOpKind, SlotId, SubplanId, verify_plan,
-};
 pub use scope::{Scope, ScopeColumn};
 
 use std::collections::HashMap;

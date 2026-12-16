@@ -2,17 +2,17 @@
 //!
 //! Coordinates all extracted architecture layers:
 //! - `trixdb-catalog` (immutable schema, codecs, inspection, copy-based upgrades)
-//! - `trixdb-ir` (parser-free typed IR, `EvalCtx`, `RuntimeSlotFrame`, `Program`)
+//! - `trixdb-ir` (bound expressions, operator and access specs, `EvalCtx`)
 //! - `trixdb-rowstore` (ordered key codecs, projected decoding, partition bounds, row/index mutations)
-//! - `trixdb-planner` (IR optimization, cost estimation, immutable `Program` lowering)
-//! - `trixdb-executor` (per-execution `Execution` interpreter and row publish, rewrite, and delete)
+//! - `trixdb-planner` (logical tree rewrites, property inference, access selection)
+//! - `trixdb-executor` (operators, keyed reads, row publish, rewrite, and delete)
 //! - `trixdb-dialect-oracle` & `trixdb-dialect-mysql` (frontends, through `trixdb-sql`)
 
 pub mod classify;
 mod upgrade;
 
-use trixdb_core::{DbError, Row, Value};
-use trixdb_storage::{Storage, Transaction};
+use trixdb_core::DbError;
+use trixdb_storage::Storage;
 
 pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
 pub use trixdb_core::{Scope, ScopeId, TxnState};
@@ -26,7 +26,7 @@ pub use upgrade::upgrade_database_catalog;
 #[cfg(feature = "redb")]
 pub use upgrade::{inspect_database_directory, upgrade_database_directory};
 pub use trixdb_ir::controls::{PlanControls, PlanInstrumentation, PlanStats};
-pub use trixdb_ir::{EvalCtx, Plan, Program, RuntimeSlotFrame, Validity};
+pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
 pub use trixdb_sql::auth::{
     AuthenticatedIdentity, DevCredentials, ListenerAuth, LoginTicket, PrincipalLease,
     validate_listener_bind,
@@ -44,34 +44,6 @@ pub use trixdb_sql::{
     Engine, EngineOptions, IsolationLevel, LanguageState, Session, SessionConfig,
 };
 pub use trixdb_sql::session::SweepReport;
-
-/// Compile a verified typed [`Plan`] via `trixdb-planner` into a reusable immutable
-/// [`Program`] and execute it with isolated per-call state via `trixdb-executor` (G15, G16).
-pub fn compile_and_execute_plan(
-    plan: Plan,
-    validity: Validity,
-    controls: &PlanControls,
-    params: &[Value],
-    slots: &RuntimeSlotFrame,
-    cancel: Cancel,
-    memory_budget_bytes: u64,
-    txn: &Transaction,
-    catalog: &trixdb_catalog::CatalogState,
-) -> Result<Vec<Row>, DbError> {
-    // The body lives in `trixdb-sql` so the prepared-statement path, which
-    // cannot depend on this crate, and this public entry share one function.
-    trixdb_sql::compile_and_execute_plan(
-        plan,
-        validity,
-        controls,
-        params,
-        slots,
-        cancel,
-        memory_budget_bytes,
-        trixdb_executor::PointRead::Txn(txn),
-        catalog,
-    )
-}
 
 /// Inspect a persisted storage catalog read-only through `trixdb-catalog` (G11.C).
 pub fn inspect_database_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> {

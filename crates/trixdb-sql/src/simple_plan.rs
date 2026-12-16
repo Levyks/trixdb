@@ -12,12 +12,9 @@ use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, LimitClause, OrderByKind, Query, Select, SelectFlavor,
     SelectItem, SetExpr, TableFactor, Value as AstValue,
 };
-use trixdb_core::domain::{CollationId, Comparison, ComparisonDomain};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
-use trixdb_ir::{
-    BinaryOp, CompareOp, ExprId, ExprNode, ExprOp, ExprProps, OutputSlot, Plan, PlanProperties,
-    Program, RangeProgram, Rel, RelId, SlotId,
-};
+use trixdb_ir::access::RangeProgram;
+use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_executor::{IndexWalk, RangeBinding};
 use trixdb_planner::{IndexRangeChoice, RangeConjunct, RangeOrder, choose_index_range};
 use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
@@ -66,10 +63,6 @@ pub(crate) struct SimpleSelectPlan {
     proj_needed_columns: Vec<bool>,
     output_schema: Vec<ColumnMeta>,
     direct_point: Option<DirectPointSpec>,
-    /// Compiled immutable program for `direct_point` (PkGet/UniqueGet guarded
-    /// by non-null key checks). Compiled once with the plan and shared by
-    /// every execution; execution supplies only bind values and read view.
-    direct_program: Option<Arc<Program>>,
     direct_index_range: Option<DirectIndexRangeSpec>,
 }
 
@@ -78,7 +71,7 @@ pub(crate) struct SimpleSelectPlan {
 #[derive(Debug, Clone)]
 struct DirectIndexRangeSpec {
     range: RangeProgram,
-    /// A bound `ExprId(n)` in `range` takes the value of `probes[n]`.
+    /// Bound slot `n` in `range` takes the value of `probes[n]`.
     probes: Vec<SimpleOperand>,
     residual_indices: Vec<usize>,
 }
@@ -128,7 +121,7 @@ enum DirectPointTarget {
     },
     UniqueIndex {
         index_id: u32,
-        keys: Vec<(DataType, Domain, bool, SimpleOperand)>,
+        keys: Vec<(DataType, Domain, SimpleOperand)>,
     },
 }
 
@@ -223,9 +216,8 @@ pub(crate) fn compile_simple_select(
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     layout: &crate::params::BindLayout,
-    engine_id: u64,
 ) -> Option<SimpleSelectPlan> {
-    compile_simple_select_internal(query, catalog, config, layout, None, false, engine_id)
+    compile_simple_select_internal(query, catalog, config, layout, None, false)
         // A statement uses this plan only for its direct point and index
         // walks; every other shape runs its compiled query program.
         .filter(SimpleSelectPlan::has_direct_path)
@@ -240,7 +232,7 @@ pub(crate) fn compile_simple_subquery(
     layout: &crate::params::BindLayout,
     outer_scope: &Scope,
 ) -> Option<SimpleSelectPlan> {
-    compile_simple_select_internal(query, catalog, config, layout, Some(outer_scope), true, 0)
+    compile_simple_select_internal(query, catalog, config, layout, Some(outer_scope), true)
 }
 
 fn parse_constant_simple_limit(query: &Query) -> Option<Option<usize>> {
@@ -290,7 +282,6 @@ fn compile_simple_select_internal(
     layout: &crate::params::BindLayout,
     outer_scope: Option<&Scope>,
     allow_subquery_shapes: bool,
-    engine_id: u64,
 ) -> Option<SimpleSelectPlan> {
     if query.with.is_some()
         || !query.locks.is_empty()
@@ -534,10 +525,6 @@ fn compile_simple_select_internal(
         return None;
     }
 
-    let direct_program = direct_point.as_ref().and_then(|spec| {
-        compile_direct_point_program(spec, table.as_ref(), catalog, config, engine_id)
-    });
-
     Some(SimpleSelectPlan {
         catalog_generation,
         uniquely_bounded,
@@ -552,151 +539,8 @@ fn compile_simple_select_internal(
         proj_needed_columns,
         output_schema,
         direct_point,
-        direct_program,
         direct_index_range,
     })
-}
-
-fn push_plan_expr(
-    exprs: &mut Vec<ExprNode>,
-    op: ExprOp,
-    data_type: DataType,
-    nullable: bool,
-) -> ExprId {
-    let id = ExprId(exprs.len() as u32);
-    exprs.push(ExprNode {
-        op,
-        data_type,
-        nullable,
-        props: ExprProps::default(),
-    });
-    id
-}
-
-/// Compile the direct point access into one immutable physical program.
-/// Key slots are `ExprOp::Bind(ordinal)`; execution supplies exactly the
-/// canonicalized probe values as the per-call parameter slice, so no bind
-/// value, cut or cursor is stored in the program.
-fn compile_direct_point_program(
-    spec: &DirectPointSpec,
-    table: &TableDef,
-    catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
-    engine_id: u64,
-) -> Option<Arc<Program>> {
-    if table.partition.is_some() {
-        return None;
-    }
-    let key_columns: Vec<usize> = match &spec.target {
-        DirectPointTarget::PrimaryKey { keys } => {
-            if keys.len() != table.primary_key.len() {
-                return None;
-            }
-            table.primary_key.clone()
-        }
-        DirectPointTarget::UniqueIndex { index_id, keys } => {
-            let index = table.indexes.iter().find(|index| {
-                index.id == *index_id && index.unique && index.is_physical_secondary()
-            })?;
-            if keys.len() != index.columns.len() {
-                return None;
-            }
-            index
-                .columns
-                .iter()
-                .map(|column| column.column_idx)
-                .collect()
-        }
-    };
-    if key_columns.is_empty() {
-        return None;
-    }
-    let mut exprs = Vec::new();
-    let mut predicate: Option<ExprId> = None;
-    for (ordinal, &column_index) in key_columns.iter().enumerate() {
-        let column = &table.columns[column_index];
-        let input = push_plan_expr(
-            &mut exprs,
-            ExprOp::Input(SlotId(column_index as u32)),
-            column.data_type.clone(),
-            column.nullable,
-        );
-        let probe = push_plan_expr(
-            &mut exprs,
-            ExprOp::Bind(ordinal),
-            column.data_type.clone(),
-            true,
-        );
-        let comparison = push_plan_expr(
-            &mut exprs,
-            ExprOp::Compare {
-                op: CompareOp::Eq,
-                cmp: Comparison {
-                    domain: ComparisonDomain::ExactNumeric,
-                    collation: CollationId::Binary,
-                    nulls_first: false,
-                },
-                left: input,
-                right: probe,
-            },
-            DataType::Bool,
-            true,
-        );
-        predicate = Some(match predicate {
-            None => comparison,
-            Some(previous) => push_plan_expr(
-                &mut exprs,
-                ExprOp::Binary {
-                    op: BinaryOp::And,
-                    left: previous,
-                    right: comparison,
-                },
-                DataType::Bool,
-                true,
-            ),
-        });
-    }
-    let output_slots: Vec<SlotId> = (0..table.columns.len())
-        .map(|index| SlotId(index as u32))
-        .collect();
-    let schema: Vec<OutputSlot> = table
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(index, column)| OutputSlot {
-            slot: SlotId(index as u32),
-            name: column.name.clone(),
-            data_type: column.data_type.clone(),
-            domain: column.domain.clone(),
-            nullable: column.nullable,
-            hidden: false,
-        })
-        .collect();
-    let plan = Plan {
-        nodes: vec![Rel::Scan {
-            table_id: table.id,
-            output_slots,
-            predicate,
-        }]
-        .into_boxed_slice(),
-        exprs: exprs.into_boxed_slice(),
-        root: RelId(0),
-        schema: Arc::from(schema),
-        properties: PlanProperties {
-            read_only: true,
-            ..PlanProperties::default()
-        },
-    };
-    let validity = crate::program_exec::validity_for(engine_id, config, catalog);
-    let optimized = trixdb_planner::optimize_plan(plan).ok()?;
-    let program = trixdb_planner::lower_plan(
-        &optimized,
-        catalog,
-        validity,
-        &crate::controls::PlanControls::default(),
-    )
-    .ok()?;
-    Some(Arc::new(program))
 }
 
 /// A `column <op> constant-or-bind` comparison with the column on the left.
@@ -738,7 +582,7 @@ fn build_direct_index_range_spec(
                 ordinal,
                 column,
                 op,
-                probe: ExprId(ordinal as u32),
+                probe: ordinal,
             })
         })
         .collect();
@@ -746,9 +590,9 @@ fn build_direct_index_range_spec(
         choose_index_range(table, &conjuncts, order, row_limit.is_some())?;
 
     let mut probes = Vec::new();
-    let mut slot = |expr: &mut ExprId| -> Option<()> {
-        let (_, _, probe) = column_probe(predicate.get(expr.0 as usize)?)?;
-        *expr = ExprId(probes.len() as u32);
+    let mut slot = |bound: &mut usize| -> Option<()> {
+        let (_, _, probe) = column_probe(predicate.get(*bound)?)?;
+        *bound = probes.len();
         probes.push(probe.clone());
         Some(())
     };
@@ -756,10 +600,10 @@ fn build_direct_index_range_spec(
         slot(eq)?;
     }
     if let Some(lower) = range.lower.as_mut() {
-        slot(&mut lower.expr)?;
+        slot(&mut lower.probe)?;
     }
     if let Some(upper) = range.upper.as_mut() {
-        slot(&mut upper.expr)?;
+        slot(&mut upper.probe)?;
     }
     let residual_indices = (0..predicate.len())
         .filter(|index| covered[0] != Some(*index) && covered[1] != Some(*index))
@@ -819,7 +663,6 @@ fn build_direct_point_spec(
                 keys.push((
                     table.columns[col.column_idx].data_type.clone(),
                     table.columns[col.column_idx].domain.clone(),
-                    col.desc,
                     op,
                 ));
                 covered.push(pred_idx);
@@ -1680,7 +1523,6 @@ pub(crate) fn execute_fast_snapshot(
             plan,
             direct,
             SimpleReadView::Snapshot(snapshot.as_ref()),
-            catalog,
             config,
             binds,
             instr_ref,
@@ -1732,7 +1574,6 @@ pub(crate) fn execute_fast_txn(
             plan,
             direct,
             SimpleReadView::Txn(txn),
-            catalog,
             config,
             binds,
             instr_ref,
@@ -1768,8 +1609,8 @@ fn try_execute_direct_index_range(
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<FastSimpleOutput>, DbError> {
     let binding = IndexWalk::bind(&spec.range, &plan.table, &mut |slot| {
-        let operand = spec.probes.get(slot.0 as usize).ok_or_else(|| {
-            DbError::Internal(format!("index range bound {} has no operand", slot.0))
+        let operand = spec.probes.get(slot).ok_or_else(|| {
+            DbError::Internal(format!("index range bound {slot} has no operand"))
         })?;
         eval_simple_operand_value(operand, None, binds, config).map(|value| value.into_owned())
     })?;
@@ -1844,93 +1685,81 @@ fn point_read<'a>(view: SimpleReadView<'a>) -> trixdb_executor::PointRead<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_execute_direct_point(
     plan: &SimpleSelectPlan,
     direct: &DirectPointSpec,
     view: SimpleReadView<'_>,
-    catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     binds: &[Value],
     instr: Option<&PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<DirectQueryRows>, DbError> {
-    let params: Vec<Value> = match &direct.target {
-        DirectPointTarget::PrimaryKey { keys } => {
-            let mut pk_vals = Vec::with_capacity(keys.len());
-            for (dt, domain, op) in keys {
-                let raw = eval_simple_operand_value(op, None, binds, config)?;
-                if raw.is_null() {
-                    return Ok(Some((plan.output_schema.clone(), Vec::new())));
-                }
-                let Some(canon) = trixdb_core::probe_domain_key(dt, domain, &raw) else {
-                    return Ok(None);
-                };
-                pk_vals.push(canon);
-            }
+    let keys = match &direct.target {
+        DirectPointTarget::PrimaryKey { keys } | DirectPointTarget::UniqueIndex { keys, .. } => {
+            keys
+        }
+    };
+    let mut key_values = Vec::with_capacity(keys.len());
+    for (data_type, domain, operand) in keys {
+        let raw = eval_simple_operand_value(operand, None, binds, config)?;
+        if raw.is_null() {
+            return Ok(Some((plan.output_schema.clone(), Vec::new())));
+        }
+        let Some(canon) = trixdb_core::probe_domain_key(data_type, domain, &raw) else {
+            return Ok(None);
+        };
+        key_values.push(canon);
+    }
+    if let Some(instr) = instr {
+        instr.stats.count(&instr.stats.program_executions, 1);
+    }
+    let read = point_read(view);
+    let row_key = match &direct.target {
+        DirectPointTarget::PrimaryKey { .. } => {
             if let Some(instr) = instr {
                 instr.stats.count(&instr.stats.point_scans, 1);
             }
-            pk_vals
+            Some(trixdb_rowstore::encode::row_key_for_pk_values(
+                &plan.table,
+                &key_values,
+            )?)
         }
-        DirectPointTarget::UniqueIndex { keys, .. } => {
-            let mut key_vals = Vec::with_capacity(keys.len());
-            for (dt, domain, _is_desc, op) in keys {
-                let raw = eval_simple_operand_value(op, None, binds, config)?;
-                if raw.is_null() {
-                    return Ok(Some((plan.output_schema.clone(), Vec::new())));
-                }
-                let Some(canon) = trixdb_core::probe_domain_key(dt, domain, &raw) else {
-                    return Ok(None);
-                };
-                key_vals.push(canon);
+        DirectPointTarget::UniqueIndex { index_id, .. } => {
+            let index = plan
+                .table
+                .physical_indexes()
+                .find(|index| index.id == *index_id)
+                .ok_or_else(|| {
+                    DbError::Internal(format!("direct plan has no index {index_id}"))
+                })?;
+            if let Some(instr) = instr {
+                instr.stats.count(&instr.stats.index_scans, 1);
+                instr.stats.count(&instr.stats.scan_visit_calls, 1);
             }
-            key_vals
+            trixdb_executor::unique_index_row_key(read, &plan.table, index, &key_values, cancel)?
         }
     };
-    let Some(program) = &plan.direct_program else {
-        // No compiled program means the generic planner must evaluate this
-        // shape (for example a partitioned table or unsupported operand).
-        if let Some(instr) = instr {
-            instr
-                .stats
-                .count(&instr.stats.program_fallbacks, 1);
-        }
-        return Ok(None);
-    };
-    if let Some(instr) = instr {
-        instr
-            .stats
-            .count(&instr.stats.program_executions, 1);
-    }
-    let slots = trixdb_ir::RuntimeSlotFrame::default();
-    let mut execution = trixdb_executor::Execution::new(
-        Arc::clone(program),
-        &params,
-        &slots,
-        cancel.clone(),
-        config.operator_budget_bytes,
-    );
-    let rows = trixdb_executor::execute_program(&mut execution, point_read(view), catalog)?;
-    if let DirectPointTarget::UniqueIndex { .. } = &direct.target
-        && let Some(instr) = instr
-    {
-        instr.stats.count(&instr.stats.index_scans, 1);
-        instr.stats.count(&instr.stats.scan_visit_calls, 1);
-    }
-    let Some(found) = rows.into_iter().next() else {
-        return Ok(Some((plan.output_schema.clone(), Vec::new())));
-    };
-    let mut row_vals = found.values;
-    for &pred_idx in &direct.residual_indices {
-        if !eval_simple_comparison_on_row(
-            &plan.predicate[pred_idx],
-            &row_vals,
-            binds,
-            config,
-        )? {
-            return Ok(Some((plan.output_schema.clone(), Vec::new())));
+    let mut rows = Vec::new();
+    if let Some(row_key) = row_key {
+        let mut row_values = Vec::new();
+        let mut matched = false;
+        // Unpartitioned tables live in partition 0.
+        trixdb_executor::read_row_bytes_with(read, 0, &row_key, cancel, &mut |bytes| {
+            matched = eval_residual_and_decode(
+                bytes,
+                plan,
+                &direct.residual_indices,
+                binds,
+                config,
+                instr,
+                &mut row_values,
+            )?;
+            Ok(())
+        })?;
+        if matched {
+            rows.push(project_row_vals(plan, &mut row_values)?);
         }
     }
-    let out_row = project_row_vals(plan, &mut row_vals)?;
-    Ok(Some((plan.output_schema.clone(), vec![out_row])))
+    Ok(Some((plan.output_schema.clone(), rows)))
 }

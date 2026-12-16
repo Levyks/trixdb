@@ -1,22 +1,13 @@
-//! Immutable [`trixdb_ir::Program`] interpreter, per-execution [`Execution`]
-//! runtime frame, parser-free IR expression evaluator, and the production
-//! row publish, payload rewrite, and delete entry points (T12, G16, G17).
+//! Scan, join and volcano operators, keyed point and index reads, and the
+//! production row publish, payload rewrite and delete entry points.
 //!
 //! Enforced acyclic boundary: depends ONLY on `trixdb-core`, `trixdb-ir`,
 //! `trixdb-rowstore`, `trixdb-catalog`, and `trixdb-storage`. Zero `sqlparser`,
 //! zero `trixdb-planner`, zero dialect/session imports.
 
-use std::ops::ControlFlow;
-use std::sync::Arc;
-
-use trixdb_catalog::{CatalogState, TableDef};
+use trixdb_catalog::{CatalogState, IndexDef, TableDef};
 use trixdb_core::cancel::Cancel;
-use trixdb_core::{DbError, Row, Value};
-use trixdb_ir::{
-    BinaryOp, EvalCtx, ExprId, ExprNode, ExprOp, Program, ProgramOp,
-    RuntimeSlotFrame, SubqueryRunner,
-};
-use trixdb_ir::expr::{eval_binary, eval_unary};
+use trixdb_core::{DbError, Value};
 use trixdb_storage::Transaction;
 
 mod index_range;
@@ -40,516 +31,6 @@ pub use index_range::{
     IndexRangeExec, IndexWalk, RangeBinding, RowDecoder, collect_index_range,
 };
 
-/// Per-execution mutable state for running a shared immutable [`Program`] (G16.A).
-/// Independent across sessions, overlapping cursors, and nested correlated calls.
-pub struct Execution<'a> {
-    pub program: Arc<Program>,
-    pub params: &'a [Value],
-    pub slots: &'a RuntimeSlotFrame,
-    pub subquery_runner: Option<&'a dyn SubqueryRunner>,
-    pub cancel: Cancel,
-    pub memory_budget_bytes: u64,
-    pub memory_used_bytes: u64,
-}
-
-impl<'a> Execution<'a> {
-    pub fn new(
-        program: Arc<Program>,
-        params: &'a [Value],
-        slots: &'a RuntimeSlotFrame,
-        cancel: Cancel,
-        memory_budget_bytes: u64,
-    ) -> Self {
-        Self {
-            program,
-            params,
-            slots,
-            subquery_runner: None,
-            cancel,
-            memory_budget_bytes,
-            memory_used_bytes: 0,
-        }
-    }
-
-    pub fn eval_ctx(&self) -> EvalCtx<'_> {
-        EvalCtx {
-            aggregate_values: None,
-            binds: Some(self.params),
-            slots: Some(self.slots),
-            subquery_runner: self.subquery_runner,
-        }
-    }
-
-    #[inline]
-    pub fn check_cancelled(&self) -> Result<(), DbError> {
-        self.cancel.check()
-    }
-
-    #[inline]
-    pub fn account_memory(&mut self, bytes: u64) -> Result<(), DbError> {
-        self.memory_used_bytes = self.memory_used_bytes.saturating_add(bytes);
-        if self.memory_used_bytes > self.memory_budget_bytes {
-            return Err(DbError::ResourceExceeded(format!(
-                "operator memory budget {} bytes exceeded",
-                self.memory_budget_bytes
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Evaluate a parser-free [`trixdb_ir::ExprNode`] arena node using D10 [`EvalCtx`].
-pub fn eval_ir_expr(
-    exprs: &[ExprNode],
-    id: ExprId,
-    row: &Row,
-    ctx: &EvalCtx<'_>,
-) -> Result<Value, DbError> {
-    let node = exprs.get(id.0 as usize).ok_or_else(|| {
-        DbError::Internal(format!("IR ExprId({}) out of bounds", id.0))
-    })?;
-    match &node.op {
-        ExprOp::Constant(v) => Ok(v.clone()),
-        ExprOp::Input(slot) => row
-            .values
-            .get(slot.0 as usize)
-            .cloned()
-            .ok_or_else(|| DbError::Internal(format!("input slot {} out of bounds", slot.0))),
-        // A program has no outer frame. Reading the current row instead would
-        // silently compare a row with itself.
-        ExprOp::Outer { depth, slot } => Err(DbError::Unsupported(format!(
-            "IR outer reference (depth {depth}, slot {}) requires a correlated frame",
-            slot.0
-        ))),
-        ExprOp::Bind(idx) => ctx.bind(*idx).cloned(),
-        ExprOp::Runtime(slot) => ctx.slot(slot),
-        ExprOp::Subquery(sub) => ctx.eval_subquery(sub.0 as usize, row),
-        ExprOp::Unary { op, expr } => eval_unary(*op, &eval_ir_expr(exprs, *expr, row, ctx)?),
-        ExprOp::IsNull { expr, negated } => {
-            let value = eval_ir_expr(exprs, *expr, row, ctx)?;
-            let is_null = value.is_null();
-            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
-        }
-        ExprOp::Compare {
-            op, left, right, ..
-        } => {
-            let l = eval_ir_expr(exprs, *left, row, ctx)?;
-            let r = eval_ir_expr(exprs, *right, row, ctx)?;
-            eval_binary(&l, &BinaryOp::from(*op), &r)
-        }
-        ExprOp::Binary { op, left, right } => {
-            let l = eval_ir_expr(exprs, *left, row, ctx)?;
-            let r = eval_ir_expr(exprs, *right, row, ctx)?;
-            eval_binary(&l, op, &r)
-        }
-        ExprOp::LazyCase {
-            branches,
-            else_expr,
-        } => {
-            for (cond, then_expr) in branches {
-                if eval_ir_expr(exprs, *cond, row, ctx)?.truthy() == Some(true) {
-                    return eval_ir_expr(exprs, *then_expr, row, ctx);
-                }
-            }
-            match else_expr {
-                Some(e) => eval_ir_expr(exprs, *e, row, ctx),
-                None => Ok(Value::Null),
-            }
-        }
-        ExprOp::Cast { expr, target } => {
-            let v = eval_ir_expr(exprs, *expr, row, ctx)?;
-            target.enforce("cast", v)
-        }
-        ExprOp::Builtin { name, .. } | ExprOp::Routine { name, .. } => Err(DbError::Unsupported(
-            format!("IR builtin/routine `{name}` requires engine host dispatch"),
-        )),
-    }
-}
-
-/// Execute an immutable [`Program`] using its isolated per-call [`Execution`]
-/// state against `txn` and `catalog` (G16.A/C).
-pub fn execute_program(
-    exec: &mut Execution<'_>,
-    read: PointRead<'_>,
-    catalog: &CatalogState,
-) -> Result<Vec<Row>, DbError> {
-    let program = Arc::clone(&exec.program);
-    run_op(exec, &program, &program.root, read, catalog)
-}
-
-fn run_op(
-    exec: &mut Execution<'_>,
-    program: &Program,
-    op: &ProgramOp,
-    read: PointRead<'_>,
-    catalog: &CatalogState,
-) -> Result<Vec<Row>, DbError> {
-    exec.check_cancelled()?;
-    match op {
-        ProgramOp::PkGet {
-            table_id,
-            key_exprs,
-            projection,
-        } => {
-            let table = catalog.table_by_id(*table_id).ok_or_else(|| {
-                DbError::TableNotFound(format!("table id {table_id}"))
-            })?;
-            let empty_row = Row { values: Vec::new() };
-            let mut key_vals = Vec::with_capacity(key_exprs.len());
-            {
-                let ctx = exec.eval_ctx();
-                for expr_id in key_exprs {
-                    key_vals.push(eval_ir_expr(&program.exprs, *expr_id, &empty_row, &ctx)?);
-                }
-            }
-            let pk_key = trixdb_rowstore::encode::row_key_for_pk_values(&table, &key_vals)?;
-            let mut out = Vec::new();
-            let cancel = exec.cancel.clone();
-            for part_id in partition_ids_for_table(catalog, &table) {
-                exec.check_cancelled()?;
-                let mut values = None;
-                let found = read_row_bytes_with(read, part_id, &pk_key, &cancel, &mut |bytes| {
-                    let mut decoded = Vec::new();
-                    if projection.is_empty() {
-                        trixdb_rowstore::encode::decode_scanned_row_into(
-                            bytes, None, None, &mut decoded,
-                        )?;
-                    } else {
-                        trixdb_rowstore::encode::decode_projected_into(
-                            bytes, projection, &mut decoded,
-                        )?;
-                    }
-                    values = Some(decoded);
-                    Ok(())
-                })?;
-                if found {
-                    let values = values.unwrap_or_default();
-                    exec.account_memory((values.len() * 32) as u64)?;
-                    out.push(Row { values });
-                    break;
-                }
-            }
-            Ok(out)
-        }
-        ProgramOp::UniqueGet {
-            table_id,
-            index_id,
-            key_exprs,
-            projection,
-        } => {
-            let table = catalog.table_by_id(*table_id).ok_or_else(|| {
-                DbError::TableNotFound(format!("table id {table_id}"))
-            })?;
-            if table.partition.is_some() {
-                return Err(DbError::Unsupported(
-                    "program unique-index lookup requires an unpartitioned table".into(),
-                ));
-            }
-            let index = table
-                .indexes
-                .iter()
-                .find(|index| index.id == *index_id)
-                .ok_or_else(|| DbError::Internal(format!("program references missing index id {index_id}")))?;
-            if !index.unique || !index.is_physical_secondary() {
-                return Err(DbError::Unsupported(
-                    "program UniqueGet requires a physical unique secondary index".into(),
-                ));
-            }
-            if key_exprs.len() != index.columns.len() {
-                return Err(DbError::Internal(format!(
-                    "program UniqueGet key arity {} does not match index {} columns {}",
-                    key_exprs.len(),
-                    index_id,
-                    index.columns.len()
-                )));
-            }
-            let mut key_vals = Vec::with_capacity(key_exprs.len());
-            {
-                let empty_row = Row { values: Vec::new() };
-                let ctx = exec.eval_ctx();
-                for expr_id in key_exprs {
-                    key_vals.push(eval_ir_expr(&program.exprs, *expr_id, &empty_row, &ctx)?);
-                }
-            }
-            if key_vals.iter().any(Value::is_null) {
-                return Ok(Vec::new());
-            }
-            let mut start = Vec::new();
-            trixdb_storage::key_codec::index_prefix_into(table.id, index.id, &mut start);
-            for (ordinal, index_column) in index.columns.iter().enumerate() {
-                let column = &table.columns[index_column.column_idx];
-                let canon = exact_probe_key(column, &key_vals[ordinal])?;
-                trixdb_storage::key_codec::encode_key_component_into(
-                    &canon,
-                    index_column.desc,
-                    &mut start,
-                );
-            }
-            let mut end = Vec::new();
-            if !trixdb_storage::key_codec::prefix_successor_into(&start, &mut end) {
-                return Err(DbError::Unsupported(
-                    "unique index probe prefix has no successor".into(),
-                ));
-            }
-            let index_columns: Vec<(trixdb_core::DataType, bool)> = index
-                .columns
-                .iter()
-                .map(|column| {
-                    (
-                        table.columns[column.column_idx].data_type.clone(),
-                        column.desc,
-                    )
-                })
-                .collect();
-            let cancel = exec.cancel.clone();
-            let mut row_key: Option<Vec<u8>> = None;
-            let mut walk_err: Option<DbError> = None;
-            {
-                let mut visitor = |key: &[u8], _value: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
-                    if let Err(error) = cancel.check() {
-                        walk_err = Some(error);
-                        return Ok(trixdb_storage::Visit::Stop);
-                    }
-                    let outcome: Result<(), DbError> = (|| {
-                        let suffix = trixdb_rowstore::keyutil::index_key_pk_suffix_slice(
-                            key,
-                            table.id,
-                            index.id,
-                            &index_columns,
-                        )?;
-                        row_key =
-                            Some(trixdb_rowstore::keyutil::row_key_for_pk_suffix(table.id, suffix));
-                        Ok(())
-                    })();
-                    if let Err(error) = outcome {
-                        walk_err = Some(error);
-                        return Ok(trixdb_storage::Visit::Stop);
-                    }
-                    Ok(trixdb_storage::Visit::Stop)
-                };
-                read.scan_visit(0, &start, &end, &mut visitor)?;
-            }
-            if let Some(error) = walk_err {
-                return Err(error);
-            }
-            let Some(row_key) = row_key else {
-                return Ok(Vec::new());
-            };
-            let mut values = None;
-            let found = read_row_bytes_with(read, 0, &row_key, &cancel, &mut |bytes| {
-                let mut decoded = Vec::new();
-                decode_program_row(bytes, projection, &mut decoded)?;
-                values = Some(decoded);
-                Ok(())
-            })?;
-            let mut out = Vec::new();
-            if found {
-                let values = values.unwrap_or_default();
-                exec.account_memory((values.len() * 32) as u64)?;
-                out.push(Row { values });
-            }
-            Ok(out)
-        }
-        ProgramOp::IndexRange {
-            range,
-            projection,
-            residual,
-        } => {
-            let table = catalog.table_by_id(range.table_id).ok_or_else(|| {
-                DbError::TableNotFound(format!("table id {}", range.table_id))
-            })?;
-            let binding = IndexWalk::bind(range, &table, &mut |expr| {
-                eval_key_expr(program, exec, expr)
-            })?;
-            let mut walk = match binding {
-                RangeBinding::Empty => return Ok(Vec::new()),
-                RangeBinding::Unrepresentable => {
-                    return scan_rows(
-                        exec,
-                        program,
-                        range.table_id,
-                        projection,
-                        *residual,
-                        read,
-                        catalog,
-                    );
-                }
-                RangeBinding::Walk(walk) => walk,
-            };
-            let cancel = exec.cancel.clone();
-            let mut out = Vec::new();
-            walk.advance(read, &cancel, &mut |bytes| {
-                let mut full = Vec::new();
-                trixdb_rowstore::encode::decode_scanned_row_into(bytes, None, None, &mut full)?;
-                if let Some(row) = filter_project(exec, program, full, *residual, projection)? {
-                    exec.account_memory((row.values.len() * 32) as u64)?;
-                    out.push(row);
-                }
-                Ok(ControlFlow::Continue(()))
-            })?;
-            Ok(out)
-        }
-        ProgramOp::Scan {
-            table_id,
-            projection,
-            residual,
-        } => scan_rows(
-            exec, program, *table_id, projection, *residual, read, catalog,
-        ),
-        ProgramOp::FilterProject {
-            input,
-            filter,
-            project,
-        } => {
-            let rows = run_op(exec, program, input, read, catalog)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                exec.check_cancelled()?;
-                let ctx = exec.eval_ctx();
-                if let Some(pred) = filter
-                    && !matches!(
-                        eval_ir_expr(&program.exprs, *pred, &row, &ctx)?,
-                        Value::Bool(true)
-                    )
-                {
-                    continue;
-                }
-                if project.is_empty() {
-                    out.push(row);
-                } else {
-                    let mut vals = Vec::with_capacity(project.len());
-                    for e in project {
-                        vals.push(eval_ir_expr(&program.exprs, *e, &row, &ctx)?);
-                    }
-                    out.push(Row { values: vals });
-                }
-            }
-            Ok(out)
-        }
-        ProgramOp::GuardedChoice {
-            guard,
-            fast,
-            fallback,
-        } => {
-            let empty_row = Row { values: Vec::new() };
-            trixdb_core::stage::count(trixdb_core::stage::Counter::GuardChecks, 1);
-            let take_fast = matches!(
-                eval_ir_expr(&program.exprs, *guard, &empty_row, &exec.eval_ctx())?,
-                Value::Bool(true)
-            );
-            if take_fast {
-                run_op(exec, program, fast, read, catalog)
-            } else {
-                run_op(exec, program, fallback, read, catalog)
-            }
-        }
-    }
-}
-
-/// Residual over the full base row, then projection.
-fn filter_project(
-    exec: &Execution<'_>,
-    program: &Program,
-    full: Vec<Value>,
-    residual: Option<ExprId>,
-    projection: &[usize],
-) -> Result<Option<Row>, DbError> {
-    let row = Row { values: full };
-    if let Some(predicate) = residual
-        && !matches!(
-            eval_ir_expr(&program.exprs, predicate, &row, &exec.eval_ctx())?,
-            Value::Bool(true)
-        )
-    {
-        return Ok(None);
-    }
-    Ok(Some(if projection.is_empty() {
-        row
-    } else {
-        Row {
-            values: projection
-                .iter()
-                .map(|&i| row.values.get(i).cloned().unwrap_or(Value::Null))
-                .collect(),
-        }
-    }))
-}
-
-fn scan_rows(
-    exec: &mut Execution<'_>,
-    program: &Program,
-    table_id: u32,
-    projection: &[usize],
-    residual: Option<ExprId>,
-    read: PointRead<'_>,
-    catalog: &CatalogState,
-) -> Result<Vec<Row>, DbError> {
-    let table = catalog
-        .table_by_id(table_id)
-        .ok_or_else(|| DbError::TableNotFound(format!("table id {table_id}")))?;
-    let txn = read.transaction().ok_or_else(|| {
-        DbError::Unsupported("program scan requires the calling transaction".into())
-    })?;
-    let start = trixdb_storage::key_codec::row_prefix(table.id);
-    let end = trixdb_storage::key_codec::row_prefix_end(table.id);
-    let mut out = Vec::new();
-    for part_id in partition_ids_for_table(catalog, &table) {
-        for (_, bytes) in txn.scan(part_id, &start, &end)? {
-            exec.check_cancelled()?;
-            let mut full = Vec::new();
-            trixdb_rowstore::encode::decode_scanned_row_into(&bytes, None, None, &mut full)?;
-            if let Some(row) = filter_project(exec, program, full, residual, projection)? {
-                exec.account_memory((row.values.len() * 32) as u64)?;
-                out.push(row);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn eval_key_expr(
-    program: &Program,
-    exec: &Execution<'_>,
-    expr_id: ExprId,
-) -> Result<Value, DbError> {
-    let empty_row = Row { values: Vec::new() };
-    let ctx = exec.eval_ctx();
-    eval_ir_expr(&program.exprs, expr_id, &empty_row, &ctx)
-}
-
-fn exact_probe_key(
-    column: &trixdb_catalog::ColumnDef,
-    value: &Value,
-) -> Result<Value, DbError> {
-    column.probe_key(value).ok_or_else(|| {
-        DbError::Unsupported(
-            "program key probe is not exactly representable; use the generic scan".into(),
-        )
-    })
-}
-
-fn decode_program_row(
-    bytes: &[u8],
-    projection: &[usize],
-    out: &mut Vec<Value>,
-) -> Result<(), DbError> {
-    if projection.is_empty() {
-        trixdb_rowstore::encode::decode_scanned_row_into(bytes, None, None, out)
-    } else {
-        trixdb_rowstore::encode::decode_projected_into(bytes, projection, out)
-    }
-}
-
-fn partition_ids_for_table(
-    catalog: &CatalogState,
-    table: &TableDef,
-) -> Vec<trixdb_core::PartitionId> {
-    if table.partition.is_none() {
-        return vec![0];
-    }
-    catalog.partitions(table.id).iter().map(|p| p.id).collect()
-}
-
 /// Where a point lookup reads. Unpartitioned production plans use partition 0.
 #[derive(Clone, Copy)]
 pub enum PointRead<'a> {
@@ -558,14 +39,7 @@ pub enum PointRead<'a> {
     Frozen(&'a trixdb_storage::FrozenReadView),
 }
 
-impl<'a> PointRead<'a> {
-    fn transaction(self) -> Option<&'a Transaction> {
-        match self {
-            Self::Txn(txn) => Some(txn),
-            Self::Snapshot(_) | Self::Frozen(_) => None,
-        }
-    }
-
+impl PointRead<'_> {
     fn get_with(
         &self,
         partition: trixdb_core::PartitionId,
@@ -621,6 +95,74 @@ pub fn read_primary_key_with(
     cancel.check()?;
     let key = trixdb_rowstore::encode::row_key_for_pk_values(table, pk_values)?;
     read_row_bytes_with(source, partition, &key, cancel, f)
+}
+
+/// The row key holding `key_values` in a unique physical index of an
+/// unpartitioned table. `key_values` are the canonical key of each index column,
+/// in index order.
+pub fn unique_index_row_key(
+    source: PointRead<'_>,
+    table: &TableDef,
+    index: &IndexDef,
+    key_values: &[Value],
+    cancel: &Cancel,
+) -> Result<Option<Vec<u8>>, DbError> {
+    if key_values.len() != index.columns.len() {
+        return Err(DbError::Internal(format!(
+            "unique index {} expects {} key values, got {}",
+            index.id,
+            index.columns.len(),
+            key_values.len()
+        )));
+    }
+    cancel.check()?;
+    let mut start = Vec::new();
+    trixdb_storage::key_codec::index_prefix_into(table.id, index.id, &mut start);
+    for (value, index_column) in key_values.iter().zip(&index.columns) {
+        trixdb_storage::key_codec::encode_key_component_into(value, index_column.desc, &mut start);
+    }
+    let mut end = Vec::new();
+    if !trixdb_storage::key_codec::prefix_successor_into(&start, &mut end) {
+        return Err(DbError::Internal(
+            "unique index probe prefix has no successor".into(),
+        ));
+    }
+    let index_columns: Vec<(trixdb_core::DataType, bool)> = index
+        .columns
+        .iter()
+        .map(|column| {
+            (
+                table.columns[column.column_idx].data_type.clone(),
+                column.desc,
+            )
+        })
+        .collect();
+    let mut row_key = None;
+    let mut failure = None;
+    {
+        let mut visitor =
+            |key: &[u8], _value: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
+                match trixdb_rowstore::keyutil::index_key_pk_suffix_slice(
+                    key,
+                    table.id,
+                    index.id,
+                    &index_columns,
+                ) {
+                    Ok(suffix) => {
+                        row_key = Some(trixdb_rowstore::keyutil::row_key_for_pk_suffix(
+                            table.id, suffix,
+                        ));
+                    }
+                    Err(error) => failure = Some(error),
+                }
+                Ok(trixdb_storage::Visit::Stop)
+            };
+        source.scan_visit(0, &start, &end, &mut visitor)?;
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(row_key),
+    }
 }
 
 /// Point-read an already encoded row key. Unique-index probes and covering

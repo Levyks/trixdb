@@ -338,7 +338,6 @@ impl TextCache {
         layout: &crate::params::BindLayout,
         config: &LanguageState,
         pinned: &crate::catalog::CatalogState,
-        engine_id: u64,
     ) -> Option<Arc<SimpleSelectPlan>> {
         let generation = pinned.generation();
         let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();
@@ -359,7 +358,7 @@ impl TextCache {
         }
         // Compile strictly against the caller's pinned catalog cut so the
         // cached generation label always matches the compiled definitions (G05.B).
-        let plan = compile_simple_select(query, pinned, config, layout, engine_id).map(Arc::new);
+        let plan = compile_simple_select(query, pinned, config, layout).map(Arc::new);
         if plan.is_some() {
             self.compilations += 1;
         }
@@ -469,14 +468,7 @@ impl Session {
             None => std::borrow::Cow::Borrowed(&self.language),
         };
         self.text_cache
-            .simple_plan(
-                sql,
-                query,
-                layout,
-                &config,
-                pinned,
-                self.engine.inner.engine_id,
-            )
+            .simple_plan(sql, query, layout, &config, pinned)
             .inspect(|_| {
                 instr.stats.count(&instr.stats.simple_plan_cache_hits, 1);
             })
@@ -607,7 +599,6 @@ impl Session {
                     &pin,
                     &self.language,
                     &parsed.bind_layout,
-                    self.engine.inner.engine_id,
                 )
                 .map(Arc::new);
                 // Also kept beside a direct path, for the values it declines.

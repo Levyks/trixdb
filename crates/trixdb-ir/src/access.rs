@@ -96,3 +96,27 @@ pub enum ProbeShape {
     /// The position of the first column of a secondary index.
     IndexEq { index_id: u32, position: usize },
 }
+
+/// One inclusive or exclusive bound of an index range walk. `probe` is the
+/// caller's operand slot that supplies the value when the walk is bound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeBoundProgram {
+    pub probe: usize,
+    pub inclusive: bool,
+}
+
+/// Ordered walk of one physical secondary index, bounded on its leading column.
+/// Bounds are operand slots, so one compiled spec serves every execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeProgram {
+    pub table_id: u32,
+    pub index_id: u32,
+    pub eq: Option<usize>,
+    pub lower: Option<RangeBoundProgram>,
+    pub upper: Option<RangeBoundProgram>,
+    /// Walk the index backwards to satisfy a descending ORDER BY.
+    pub reverse: bool,
+    /// Leading NULL entries can be skipped when there is no lower bound: the
+    /// column is NOT NULL or a comparison on it rejects NULL.
+    pub skip_nulls: bool,
+}

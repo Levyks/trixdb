@@ -12,7 +12,7 @@ use std::sync::Arc;
 use trixdb_catalog::TableDef;
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
-use trixdb_ir::{ExprId, RangeProgram};
+use trixdb_ir::access::RangeProgram;
 use trixdb_storage::{FrozenReadView, key_codec};
 
 use crate::volcano::{Executor, RowBuf};
@@ -42,13 +42,13 @@ pub struct IndexWalk {
 
 impl IndexWalk {
     /// Encode `range`'s bounds against `table`. `probe` supplies the value of
-    /// each bound expression for this execution, and is called in the order
+    /// each bound slot for this execution, and is called in the order
     /// equality, lower, upper, stopping at the first bound that decides the
     /// outcome.
     pub fn bind(
         range: &RangeProgram,
         table: &TableDef,
-        probe: &mut dyn FnMut(ExprId) -> Result<Value, DbError>,
+        probe: &mut dyn FnMut(usize) -> Result<Value, DbError>,
     ) -> Result<RangeBinding, DbError> {
         if table.partition.is_some() {
             return Err(DbError::Unsupported(
@@ -78,8 +78,8 @@ impl IndexWalk {
         let base = key_codec::index_prefix(table.id, index.id);
 
         // `None`: NULL bound. `Some(None)`: no exact key form.
-        let mut encode = |expr: ExprId| -> Result<Option<Option<Vec<u8>>>, DbError> {
-            let value = probe(expr)?;
+        let mut encode = |slot: usize| -> Result<Option<Option<Vec<u8>>>, DbError> {
+            let value = probe(slot)?;
             if value.is_null() {
                 return Ok(None);
             }
@@ -91,8 +91,8 @@ impl IndexWalk {
             Ok(Some(Some(key)))
         };
         macro_rules! bound {
-            ($expr:expr) => {
-                match encode($expr)? {
+            ($slot:expr) => {
+                match encode($slot)? {
                     None => return Ok(RangeBinding::Empty),
                     Some(None) => return Ok(RangeBinding::Unrepresentable),
                     Some(Some(key)) => key,
@@ -100,8 +100,8 @@ impl IndexWalk {
             };
         }
 
-        let (start, end) = if let Some(expr) = range.eq {
-            let start = bound!(expr);
+        let (start, end) = if let Some(slot) = range.eq {
+            let start = bound!(slot);
             let mut end = Vec::with_capacity(start.len());
             if !key_codec::prefix_successor_into(&start, &mut end) {
                 return Ok(RangeBinding::Unrepresentable);
@@ -110,7 +110,7 @@ impl IndexWalk {
         } else {
             let start = match &range.lower {
                 Some(lower) => {
-                    let key = bound!(lower.expr);
+                    let key = bound!(lower.probe);
                     if lower.inclusive {
                         key
                     } else {
@@ -131,7 +131,7 @@ impl IndexWalk {
             };
             let end = match &range.upper {
                 Some(upper) => {
-                    let key = bound!(upper.expr);
+                    let key = bound!(upper.probe);
                     if upper.inclusive {
                         let mut successor = Vec::with_capacity(key.len());
                         if key_codec::prefix_successor_into(&key, &mut successor) {

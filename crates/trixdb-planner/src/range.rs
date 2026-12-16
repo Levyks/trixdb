@@ -1,8 +1,9 @@
-//! Index range selection shared by plan lowering and the cached simple-SELECT
-//! compiler: which index, which bounds, which direction.
+//! Index range selection for the direct plans: which index, which bounds, which
+//! direction.
 
 use trixdb_catalog::{IndexDef, TableDef};
-use trixdb_ir::{CompareOp, ExprId, RangeBoundProgram, RangeProgram};
+use trixdb_ir::CompareOp;
+use trixdb_ir::access::{RangeBoundProgram, RangeProgram};
 
 /// One `column <op> probe` conjunct. `ordinal` is the caller's own index of the
 /// conjunct, returned for the ones the bounds cover.
@@ -11,7 +12,7 @@ pub struct RangeConjunct {
     pub ordinal: usize,
     pub column: usize,
     pub op: CompareOp,
-    pub probe: ExprId,
+    pub probe: usize,
 }
 
 /// The single ORDER BY key the walk must satisfy.
@@ -133,7 +134,7 @@ fn try_index(
                 side.map(|(conjunct, inclusive)| {
                     covered[slot] = Some(conjunct.ordinal);
                     RangeBoundProgram {
-                        expr: conjunct.probe,
+                        probe: conjunct.probe,
                         inclusive,
                     }
                 })

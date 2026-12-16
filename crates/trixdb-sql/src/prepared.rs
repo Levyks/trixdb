@@ -251,7 +251,7 @@ pub(crate) struct Compiled {
     /// Pre-compiled simple-select artifact for queries that qualify, valid
     /// exactly while the handle's validity matches (the handle validation
     /// implies the plan's). Skips text-keyed cache lookups entirely on
-    /// prepared re-execution. Also owns the compiled direct-point Program.
+    /// prepared re-execution. Holds its direct point or index walk.
     pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
     /// Column usage analysis computed once at prepare.
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,

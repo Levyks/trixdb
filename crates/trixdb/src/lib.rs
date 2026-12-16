@@ -129,7 +129,7 @@ pub use trixdb_engine::{
     BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam, Cancel, CancelHandle,
     CancelSignal, CatalogHeader, CatalogInspection, Description, EngineOptions, FetchLimits,
     FetchedBatch, LanguageState, MutationResult, Outcome, OwnedRowIter,
-    ParameterMeta, Prepared, Program, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig,
+    ParameterMeta, Prepared, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig,
     SessionStatus, StatementExecution as Execution, StatementKind, StatementRef, SweepReport,
     TxnState,
     AuthenticatedIdentity, PrincipalLease, validate_bound_params,
@@ -152,7 +152,6 @@ const _: () = {
     shareable::<Database>();
     shareable::<MemoryTemplate>();
     shareable::<Prepared>();
-    shareable::<Program>();
     shareable::<CancelHandle>();
     movable::<Session>();
     movable::<QueryCursor>();
