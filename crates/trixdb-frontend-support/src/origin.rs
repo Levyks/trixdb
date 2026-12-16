@@ -272,6 +272,17 @@ fn byte_offset(sql: &str, line: u64, column: u64) -> Option<usize> {
     )
 }
 
+/// A sink for the stored-definition frame of a bind failure.
+pub trait DefinitionNotes {
+    fn note_definition(
+        &self,
+        definition: std::fmt::Arguments<'_>,
+        sql: &str,
+        dialect: trixdb_core::Dialect,
+        error: DbError,
+    ) -> DbError;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,4 +316,3 @@ mod tests {
         assert!(message.ends_with("at Line: 2, Column: 5"), "{message}");
     }
 }
-

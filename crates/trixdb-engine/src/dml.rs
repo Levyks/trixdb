@@ -1,6 +1,6 @@
 //! INSERT, UPDATE, and DELETE execution.
 
-use trixdb_frontend_support::CatalogScope;
+use trixdb_frontend_support::{CatalogScope, DefinitionNotes};
 use crate::config::CreationContextExt as _;
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,
@@ -1093,7 +1093,7 @@ impl VirtualColumns {
                     };
                     let mut binder =
                         Binder::new(&[], &config, trixdb_frontend_support::bind::BindLayout::empty());
-                    let bound = crate::definitions::column_expression(catalog, key, sql, &config)
+                    let bound = config.frontend().cached_expression(catalog, key, sql)
                         .and_then(|expr| binder.bind(&expr, &scope))
                         .map_err(|error| {
                             output.note_definition(

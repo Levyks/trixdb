@@ -1297,7 +1297,7 @@ pub fn create_table_as_select(
         let mut stmt_constraints = crate::constraints::Statement::new(
             catalog,
             &table,
-            &Default::default(),
+            &crate::rights::FunctionOutput::default(),
         )?;
         for (row_idx, src_row) in rows.into_iter().enumerate() {
             let mut phys_row = Vec::with_capacity(table.columns.len());
@@ -3212,7 +3212,7 @@ fn alter_set_constraint_state(
                 let mut stmt = crate::constraints::Statement::new(
                     catalog,
                     &temp,
-                    &Default::default(),
+                    &crate::rights::FunctionOutput::default(),
                 )?;
                 for (_, _, values) in &raw_rows {
                     if let Err(error) = stmt.row_written(values) {
@@ -3787,7 +3787,7 @@ fn alter_add_constraints(
                     let mut stmt = crate::constraints::Statement::new(
                         catalog,
                         &temp,
-                        &Default::default(),
+                        &crate::rights::FunctionOutput::default(),
                     )?;
                     for (_, _, values) in &rows {
                         stmt.row_written(values)?;
@@ -3840,7 +3840,7 @@ fn alter_add_constraints(
                     let mut stmt = crate::constraints::Statement::new(
                         catalog,
                         &temp,
-                        &Default::default(),
+                        &crate::rights::FunctionOutput::default(),
                     )?;
                     for (_, _, values) in &rows {
                         stmt.row_written(values)?;

@@ -14,7 +14,7 @@
 //! race is carried by commit-time signal keys (see
 //! [`trixdb_storage::SIGNAL_CHECK`]).
 
-use trixdb_frontend_support::CatalogScope;
+use trixdb_frontend_support::{CatalogScope, DefinitionNotes};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -412,7 +412,7 @@ pub(crate) struct BoundCheck {
 fn cached_checks(
     catalog: &CatalogState,
     table: &TableDef,
-    output: &crate::rights::FunctionOutput,
+    output: &dyn DefinitionNotes,
 ) -> Result<Arc<Vec<BoundCheck>>, DbError> {
     if table.checks.is_empty() {
         return Ok(Arc::default());
@@ -439,7 +439,7 @@ fn cached_checks(
 
 fn bind_checks(
     table: &TableDef,
-    output: &crate::rights::FunctionOutput,
+    output: &dyn DefinitionNotes,
 ) -> Result<Vec<BoundCheck>, DbError> {
     table
         .checks
@@ -500,7 +500,7 @@ impl TableConstraints {
     pub(crate) fn bind(
         catalog: &CatalogState,
         table: &TableDef,
-        output: &crate::rights::FunctionOutput,
+        output: &dyn DefinitionNotes,
     ) -> Result<Self, DbError> {
         Ok(Self {
             checks: cached_checks(catalog, table, output)?,
@@ -524,7 +524,7 @@ impl<'a> Statement<'a> {
     pub(crate) fn new(
         catalog: &'a CatalogState,
         table: &TableDef,
-        output: &crate::rights::FunctionOutput,
+        output: &dyn DefinitionNotes,
     ) -> Result<Self, DbError> {
         let constraints = Arc::new(TableConstraints::bind(catalog, table, output)?);
         Ok(Self::bound(catalog, Arc::new(table.clone()), constraints))

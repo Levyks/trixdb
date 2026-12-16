@@ -2175,7 +2175,7 @@ impl Session {
             &pinned,
             &self.language,
             insert,
-            &self.function_output,
+            self.function_output.as_ref(),
         )
         .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         // Hidden rowids allocate in one block for the whole batch, exactly as
@@ -2212,7 +2212,7 @@ impl Session {
             let mut constraints = crate::constraints::Statement::new(
                 &pinned,
                 &program.table,
-                &self.function_output,
+                self.function_output.as_ref(),
             )
             .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
             let has_partitions = program.table.partition.is_some();
@@ -2325,7 +2325,7 @@ impl Session {
         let mut constraints = crate::constraints::Statement::new(
             &pinned,
             &program.table,
-            &self.function_output,
+            self.function_output.as_ref(),
         )
         .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         let mut affected = 0u64;

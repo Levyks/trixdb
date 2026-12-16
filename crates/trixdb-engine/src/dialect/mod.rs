@@ -472,6 +472,18 @@ impl Frontend {
     pub fn source_span(&self, sql: &str, error: &trixdb_core::DbError) -> trixdb_core::Span {
         trixdb_frontend_support::origin::source_span(sql, self.grammar(), error)
     }
+    /// Parse and cache one stored scalar expression in the catalog cache.
+    pub fn cached_expression(
+        &self,
+        catalog: &trixdb_catalog::CatalogState,
+        key: trixdb_catalog::DefinitionKey,
+        sql: &str,
+    ) -> Result<std::sync::Arc<Expr>, trixdb_core::DbError> {
+        catalog
+            .definitions()
+            .get_or_try_init(key, || self.parse_scalar_expression(sql))
+    }
+
     /// The written text of a stored expression, valid for this frontend.
     pub fn expression_text(&self, source: &str, name: Option<&str>, expr: &Expr) -> String {
         trixdb_frontend_support::stored_text::expression(

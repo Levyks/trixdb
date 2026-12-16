@@ -27,18 +27,6 @@ use crate::catalog::{
 use crate::config::{CreationContext, CreationContextExt as _, LanguageState};
 use crate::expr::Binder;
 
-/// The parsed default or generated expression of one column.
-pub(crate) fn column_expression(
-    catalog: &CatalogState,
-    key: DefinitionKey,
-    sql: &str,
-    config: &LanguageState,
-) -> Result<Arc<Expr>, DbError> {
-    catalog
-        .definitions()
-        .get_or_try_init(key, || config.frontend().parse_scalar_expression(sql))
-}
-
 /// What a bound column default was built from: its text and everything of the
 /// caller's binding reads.
 #[derive(PartialEq)]
@@ -110,7 +98,7 @@ pub(crate) fn bound_default(
     config: &LanguageState,
 ) -> Result<Arc<BoundExpr>, DbError> {
     let version = table.definition_version;
-    let parsed = column_expression(
+    let parsed = config.frontend().cached_expression(
         catalog,
         DefinitionKey::Default {
             table: table.id,
@@ -118,7 +106,6 @@ pub(crate) fn bound_default(
             column,
         },
         sql,
-        config,
     )?;
     let settings = DefaultSettings {
         variables: variable_values(&parsed, config)?,
