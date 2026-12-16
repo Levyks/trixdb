@@ -72,6 +72,12 @@ pub(crate) fn column_meta(
             m
         }
         DataType::Float64 => tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 15),
+        DataType::Varchar {
+            max_len: Some(DataType::CLOB_LENGTH),
+        } if caps.lob_locators => tnswire::wire::ColumnMeta::clob(column.name.clone()),
+        DataType::Blob if caps.lob_locators => {
+            tnswire::wire::ColumnMeta::blob(column.name.clone())
+        }
         DataType::Varchar { max_len } => tnswire::wire::ColumnMeta::varchar(
             column.name.clone(),
             max_len.unwrap_or(4000).clamp(1, 4000),
@@ -119,7 +125,9 @@ pub(crate) fn column_meta(
             *day_precision as i8,
             *fraction_precision as i8,
         ),
-        DataType::Bytes => tnswire::wire::ColumnMeta::raw(column.name.clone(), 2000),
+        DataType::Bytes | DataType::Blob => {
+            tnswire::wire::ColumnMeta::raw(column.name.clone(), 2000)
+        }
         DataType::Bool => tnswire::wire::ColumnMeta::number(column.name.clone(), 1, 0),
         DataType::Json => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
         DataType::Uuid => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 36),
@@ -182,6 +190,10 @@ impl ColumnEncoder {
             | DataType::Unsigned { .. } => 2,
             DataType::Float64 if caps.native_binary_floats => 101,
             DataType::Float64 => 2,
+            DataType::Varchar {
+                max_len: Some(DataType::CLOB_LENGTH),
+            } if caps.lob_locators => 112,
+            DataType::Blob if caps.lob_locators => 113,
             DataType::Varchar { .. }
             | DataType::Json
             | DataType::Uuid
@@ -200,7 +212,7 @@ impl ColumnEncoder {
             DataType::Time { .. } => 1,
             DataType::IntervalYm { .. } => 182,
             DataType::IntervalDs { .. } => 183,
-            DataType::Bytes => 23,
+            DataType::Bytes | DataType::Blob => 23,
             DataType::TimestampLtz { .. } => 180,
         };
         if descriptor.oracle_type != expected {
@@ -260,7 +272,9 @@ impl ColumnEncoder {
             }
         }
         let agrees = match &self.data_type {
-            DataType::Bytes => matches!(value, Value::Bytes(_) | Value::Varchar(_)),
+            DataType::Bytes | DataType::Blob => {
+                matches!(value, Value::Bytes(_) | Value::Varchar(_))
+            }
             DataType::Varchar { .. }
             | DataType::Json
             | DataType::Uuid

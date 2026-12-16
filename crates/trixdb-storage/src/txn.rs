@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use trixdb_core::stage::{self, Counter, Stage};
 use trixdb_core::{DbError, PartitionId};
 
 use crate::kv::{KvPair, KvSnapshot, OrderedKv, PartitionWrites, WriteOp};
@@ -506,7 +507,8 @@ pub struct CommitRequest {
 }
 
 enum CoordinatorMsg {
-    Request(CommitRequest, TxnId),
+    /// The span covers the time the request waits to be dequeued.
+    Request(CommitRequest, TxnId, stage::Span),
     Shutdown,
 }
 
@@ -554,7 +556,10 @@ fn collect_msg_batch(
     let mut batch = vec![(first, first_txn_id)];
     while batch.len() < 64 {
         match rx.try_recv() {
-            Ok(CoordinatorMsg::Request(req, txn_id)) => batch.push((req, txn_id)),
+            Ok(CoordinatorMsg::Request(req, txn_id, queued)) => {
+                drop(queued);
+                batch.push((req, txn_id));
+            }
             Ok(CoordinatorMsg::Shutdown) => {
                 *shutdown_seen = true;
             }
@@ -677,6 +682,7 @@ impl CoordinatorState {
         // must not poison later independent writers, while a lock key is still
         // checked against writes that were serialized before it in this batch.
         let mut batch_written: HashSet<ConflictKey> = HashSet::new();
+        let validation_span = stage::enter(Stage::Validation);
 
         for (req, txn_id) in batch {
             bump(&CM_VALIDATIONS, 1);
@@ -749,6 +755,7 @@ impl CoordinatorState {
             accepted.push((req.reply, write_keys, req.completion));
         }
 
+        drop(validation_span);
         if accepted.is_empty() {
             return;
         }
@@ -776,12 +783,18 @@ impl CoordinatorState {
         let publication_start = Some(std::time::Instant::now());
         let outcome = {
             let mut guard = self.publication.write().unwrap_or_else(|e| e.into_inner());
-            match self.kv.apply_batch(&write_vec) {
+            let _publication = stage::enter(Stage::Publication);
+            let applied = {
+                let _apply = stage::enter(Stage::Apply);
+                self.kv.apply_batch(&write_vec)
+            };
+            match applied {
                 Ok(()) => {
                     bump(&CM_PUBLICATIONS, 1);
                     // Completions publish derived state in the same cut as
                     // the sequence: a begin_with capture either precedes the
                     // whole publication or observes all of it.
+                    let _completion = stage::enter(Stage::Completion);
                     for (_, _, completion) in &mut accepted {
                         if let Some(completion) = completion.take() {
                             completion();
@@ -825,12 +838,14 @@ impl CoordinatorState {
                 self.write_history.push_back((new_seq, batch_keys));
                 // Release batch leases & row locks before waking callers or sweeping history
                 // so `commit()` returns with the lease and locks already released.
+                let unlock_span = stage::enter(Stage::Unlock);
                 drop(held_leases);
                 if let Some(locks) = &self.locks {
                     for txn_id in committed_txns {
                         locks.release_all(txn_id);
                     }
                 }
+                drop(unlock_span);
                 self.gc_conflict_history();
                 for reply in replies {
                     bump(&CM_REPLIES, 1);
@@ -893,7 +908,8 @@ fn run_commit_coordinator_with_shutdown(
         if shutdown_seen || shutdown.load(Ordering::Acquire) {
             // Drain any remaining queued requests without blocking.
             while let Ok(msg) = rx.try_recv() {
-                if let CoordinatorMsg::Request(first, txn_id) = msg {
+                if let CoordinatorMsg::Request(first, txn_id, queued) = msg {
+                    drop(queued);
                     let batch = collect_msg_batch(first, txn_id, &rx, &mut shutdown_seen);
                     state.process_batch_with_txns(batch);
                 }
@@ -901,7 +917,8 @@ fn run_commit_coordinator_with_shutdown(
             break;
         }
         match rx.recv() {
-            Ok(CoordinatorMsg::Request(first, txn_id)) => {
+            Ok(CoordinatorMsg::Request(first, txn_id, queued)) => {
+                drop(queued);
                 let batch = collect_msg_batch(first, txn_id, &rx, &mut shutdown_seen);
                 state.process_batch_with_txns(batch);
             }
@@ -1253,13 +1270,19 @@ impl Storage {
         &self,
         capture: impl FnOnce() -> T,
     ) -> Result<(u64, Arc<dyn KvSnapshot>, T), DbError> {
-        let guard = self
-            .inner
-            .publication
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = {
+            let _wait = stage::enter(Stage::ReadGateWait);
+            self.inner
+                .publication
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         let snapshot_seq = guard.seq;
-        let captured = capture();
+        let captured = {
+            let _pin = stage::enter(Stage::CatalogPin);
+            capture()
+        };
+        let partitions = stage::enter(Stage::PartitionSnapshot);
         let snapshot = match self.inner.kv.snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -1267,6 +1290,7 @@ impl Storage {
                 return Err(error);
             }
         };
+        drop(partitions);
         drop(guard);
         Ok((snapshot_seq, snapshot, captured))
     }
@@ -1289,13 +1313,19 @@ impl Storage {
         // validate this transaction can never be reclaimed before the lease
         // exists. The lease registry is a leaf lock: registration here never
         // reenters the gate.
-        let guard = self
-            .inner
-            .publication
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = {
+            let _wait = stage::enter(Stage::ReadGateWait);
+            self.inner
+                .publication
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         let snapshot_seq = guard.seq;
-        let captured = capture();
+        let captured = {
+            let _pin = stage::enter(Stage::CatalogPin);
+            capture()
+        };
+        let partitions = stage::enter(Stage::PartitionSnapshot);
         let snapshot = match self.inner.kv.snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -1303,6 +1333,7 @@ impl Storage {
                 return Err(error);
             }
         };
+        drop(partitions);
         let lease = WriterLease::register_locked(snapshot_seq, &self.inner.leases);
         drop(guard);
         let txn_id = self.inner.next_txn_id.fetch_add(1, Ordering::Relaxed);
@@ -1736,6 +1767,7 @@ impl Transaction {
     }
 
     pub fn put(&mut self, partition: PartitionId, key: Vec<u8>, value: Vec<u8>) {
+        stage::count(Counter::KeyBytes, key.len() as u64);
         self.record_undo(partition, &key);
         Arc::make_mut(&mut self.ctx.write_buf)
             .entry(partition)
@@ -1744,6 +1776,7 @@ impl Transaction {
     }
 
     pub fn delete(&mut self, partition: PartitionId, key: Vec<u8>) {
+        stage::count(Counter::KeyBytes, key.len() as u64);
         self.record_undo(partition, &key);
         Arc::make_mut(&mut self.ctx.write_buf)
             .entry(partition)
@@ -1966,7 +1999,11 @@ impl Transaction {
                 drop(self.ctx.snapshot.take());
                 bump(&CM_ENQUEUED, 1);
                 if commit_tx
-                    .send(CoordinatorMsg::Request(request, txn_id))
+                    .send(CoordinatorMsg::Request(
+                        request,
+                        txn_id,
+                        stage::enter(Stage::QueueWait),
+                    ))
                     .is_err()
                 {
                     self.lock_table.release_all(txn_id);
@@ -2473,6 +2510,8 @@ pub(crate) fn merged_get(
     partition: PartitionId,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, DbError> {
+    let _overlay = stage::enter(Stage::Overlay);
+    stage::count(Counter::KeyBytes, key.len() as u64);
     if let Some(part) = write_buf.get(&partition)
         && let Some(op) = part.get(key)
     {
@@ -2495,6 +2534,8 @@ pub(crate) fn merged_get_with(
     key: &[u8],
     f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
 ) -> Result<bool, DbError> {
+    let _overlay = stage::enter(Stage::Overlay);
+    stage::count(Counter::KeyBytes, key.len() as u64);
     if let Some(part) = write_buf.get(&partition)
         && let Some(op) = part.get(key)
     {
@@ -2520,6 +2561,7 @@ pub(crate) fn merged_scan(
     start: &[u8],
     end: &[u8],
 ) -> Result<Vec<KvPair>, DbError> {
+    let _overlay = stage::enter(Stage::Overlay);
     if start >= end {
         return Ok(Vec::new());
     }
@@ -2598,6 +2640,7 @@ pub(crate) fn merged_scan_visit(
     end: &[u8],
     visitor: &mut crate::kv::Visitor<'_>,
 ) -> Result<(), DbError> {
+    let _overlay = stage::enter(Stage::Overlay);
     if start >= end {
         return Ok(());
     }
@@ -2708,6 +2751,7 @@ pub(crate) fn merged_scan_visit_reverse(
     end: &[u8],
     visitor: &mut crate::kv::Visitor<'_>,
 ) -> Result<(), DbError> {
+    let _overlay = stage::enter(Stage::Overlay);
     if start >= end {
         return Ok(());
     }

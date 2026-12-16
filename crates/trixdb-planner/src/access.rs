@@ -218,6 +218,7 @@ impl BoundAccess {
 impl AccessTemplate {
     /// `force_base` disables key access and exactness.
     pub fn compile(table: &TableDef, predicate: Option<&BoundExpr>, force_base: bool) -> Self {
+        let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Optimization);
         let mut operands = Vec::new();
         let mut comparisons = Comparisons::default();
         if let Some(predicate) = predicate {

@@ -16,12 +16,13 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use async_trait::async_trait;
 use opensrv_mysql::{
-    AsyncMysqlShim, Column, ErrorKind, InitWriter, OkResponse, ParamParser, QueryResultWriter,
-    StatementMetaWriter, StatusFlags,
+    AsyncMysqlShim, CapabilityFlags, Column, ErrorKind, InitWriter, OkResponse, ParamParser,
+    QueryResultWriter, StatementMetaWriter, StatusFlags,
 };
 use rand::RngCore;
 use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_engine::{
@@ -37,9 +38,6 @@ const STREAM_MAX_PENDING_BATCHES: usize = 2;
 /// The bounded channel holds one queued batch; the second credit is the batch
 /// currently being written by the connection task.
 const STREAM_CHANNEL_CAPACITY: usize = 1;
-/// Byte ceiling of one connection's open prepared statements. Handles are held
-/// by the client, so a statement over the ceiling is refused, not evicted.
-const MAX_PREPARED_STATEMENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// The shim `opensrv-mysql` drives for one client connection.
 pub struct TrixdbShim {
@@ -55,11 +53,17 @@ pub struct TrixdbShim {
     /// Statement text kept beside each handle so a catalog change can
     /// prepare it again.
     prepared: HashMap<u32, (String, Prepared)>,
-    /// Bytes charged for `prepared` against [`MAX_PREPARED_STATEMENT_BYTES`].
+    /// What `prepared` retains, held under `max_statement_bytes` (G05.C).
+    /// Handles are held by the client, so a statement over the ceiling is
+    /// refused, not evicted.
     prepared_bytes: usize,
     next_statement: u32,
     /// Ends the listener's handshake deadline.
     established: Arc<AtomicBool>,
+    /// `CLIENT_FOUND_ROWS`: report matched rather than changed rows.
+    found_rows: bool,
+    /// Status after the last statement, for the replies that run none.
+    last_status: SessionStatus,
 }
 
 impl Drop for TrixdbShim {
@@ -332,6 +336,8 @@ enum Reply {
         rx: mpsc::Receiver<StreamEvent>,
         claim: Claim,
         credits: CreditConsumer,
+        /// Sent with the result terminator.
+        status: SessionStatus,
     },
     Ok(OkResponse),
 }
@@ -372,6 +378,12 @@ impl TrixdbShim {
             prepared_bytes: 0,
             next_statement: 0,
             established: Arc::default(),
+            found_rows: false,
+            last_status: SessionStatus {
+                in_transaction: false,
+                autocommit: true,
+                warning_count: 0,
+            },
         }
     }
 
@@ -410,6 +422,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn statement_cost(text: &str, prepared: &Prepared) -> usize {
+    text.len().saturating_add(prepared.retained_bytes())
+}
+
 fn status_flags(status: SessionStatus) -> StatusFlags {
     let mut flags = StatusFlags::empty();
     if status.in_transaction {
@@ -421,23 +437,32 @@ fn status_flags(status: SessionStatus) -> StatusFlags {
     flags
 }
 
-/// Rows reported in the OK packet. MySQL reports changed rows unless the
-/// client negotiated CLIENT_FOUND_ROWS; the engine's `changed` is authoritative
-/// when present, falling back to `matched` or the legacy count.
-fn mutation_affected(mutation: &MutationResult) -> u64 {
-    mutation
-        .changed
-        .or(mutation.matched)
-        .unwrap_or(mutation.affected)
+/// Rows reported in the OK packet: changed rows, or matched rows for a client
+/// that negotiated CLIENT_FOUND_ROWS. A statement that counts neither reports
+/// its affected rows.
+fn mutation_affected(mutation: &MutationResult, found_rows: bool) -> u64 {
+    let counted = if found_rows {
+        mutation.matched.or(mutation.changed)
+    } else {
+        mutation.changed.or(mutation.matched)
+    };
+    counted.unwrap_or(mutation.affected)
+}
+
+fn warning_count(status: SessionStatus) -> u16 {
+    status.warning_count.min(u16::MAX as u32) as u16
 }
 
 /// Build the OK packet from the execution's own status: transaction flag and
 /// autocommit are reported independently, warnings come from the session status,
 /// and a generated id is the mutation's generated id (G20.C).
-fn ok_response(status: SessionStatus, mutation: Option<&MutationResult>) -> OkResponse {
-    let affected_rows = mutation.map(mutation_affected).unwrap_or(0);
+fn ok_response(
+    status: SessionStatus,
+    mutation: Option<&MutationResult>,
+    found_rows: bool,
+) -> OkResponse {
+    let affected_rows = mutation.map_or(0, |m| mutation_affected(m, found_rows));
     let last_insert_id = mutation.and_then(|m| m.generated_id).unwrap_or(0);
-    let warnings = status.warning_count.min(u16::MAX as u32) as u16;
     let mut info = String::new();
     if let Some(mutation) = mutation {
         if let Some(matched) = mutation.matched {
@@ -450,18 +475,12 @@ fn ok_response(status: SessionStatus, mutation: Option<&MutationResult>) -> OkRe
     if status.warning_count > 0 {
         info.push_str(&format!("Warnings: {}", status.warning_count));
     }
-    // Known opensrv-mysql 0.7 limitation (reported in G20): write_ok_packet
-    // serializes the PROTOCOL_41 warning field as 0x0000 and RowWriter::finish
-    // uses OkResponse::default() for the CLIENT_DEPRECATE_EOF terminator, so
-    // the warning count and status flags on that terminator cannot be carried
-    // by the current library. The fields are still populated truthfully here
-    // and pinned by unit tests below.
     OkResponse {
         header: 0,
         affected_rows,
         last_insert_id,
         status_flags: status_flags(status),
-        warnings,
+        warnings: warning_count(status),
         info: info.trim_end().to_string(),
         session_state_info: String::new(),
     }
@@ -499,10 +518,6 @@ fn settles_transaction(sql: &str) -> bool {
         }
         _ => false,
     }
-}
-
-fn statement_bytes(text: &str, prepared: &Prepared) -> usize {
-    text.len() + prepared.retained_bytes()
 }
 
 /// Execute a prepared handle, preparing its text again once when only the
@@ -573,6 +588,7 @@ async fn stream_outcome(
     limiter: Option<Arc<Semaphore>>,
     token: ClaimToken,
     mut claim: Claim,
+    found_rows: bool,
 ) -> Result<Reply, Fault> {
     match outcome {
         Outcome::Rows(mut cursor) => {
@@ -625,6 +641,7 @@ async fn stream_outcome(
                                     credits.release();
                                 } else {
                                     let mut encoded = Vec::with_capacity(fetched.rows.len());
+                                    let encoding = stage::enter(Stage::ClientEncoding);
                                     for row in fetched.rows {
                                         let result = encoder.encode_row(row.values).and_then(|cells| {
                                             let bytes = encoder.wire_row_bytes(&cells, mode);
@@ -645,6 +662,7 @@ async fn stream_outcome(
                                             }
                                         }
                                     }
+                                    drop(encoding);
                                     if tx.blocking_send(StreamEvent::Batch(encoded)).is_err() {
                                         accounting.cancelled.fetch_add(1, Ordering::AcqRel);
                                         worker_token.cancel();
@@ -678,15 +696,16 @@ async fn stream_outcome(
                 rx,
                 claim,
                 credits: consumer,
+                status,
             })
         }
         Outcome::Mutation(mutation) => {
-            let ok = ok_response(status, Some(&mutation));
+            let ok = ok_response(status, Some(&mutation), found_rows);
             claim.finish();
             Ok(Reply::Ok(ok))
         }
         Outcome::Command | Outcome::Plsql(_) => {
-            let ok = ok_response(status, None);
+            let ok = ok_response(status, None, found_rows);
             claim.finish();
             Ok(Reply::Ok(ok))
         }
@@ -704,6 +723,7 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             mut rx,
             mut claim,
             credits,
+            status,
         }) => {
             let mut writer = match results.start(&columns).await {
                 Ok(writer) => writer,
@@ -716,6 +736,7 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             while let Some(event) = rx.recv().await {
                 match event {
                     StreamEvent::Batch(rows) => {
+                        let _sink = stage::enter(Stage::Sink);
                         for row in rows {
                             for cell in row {
                                 if let Err(error) = writer.write_col(cell) {
@@ -754,7 +775,9 @@ async fn send<W: AsyncWrite + Send + Unpin>(
                     )
                     .await;
             }
-            writer.finish().await
+            writer
+                .finish_with(status_flags(status), warning_count(status))
+                .await
         }
         Err(fault) => {
             let (kind, text) = wire_fault(&fault);
@@ -822,6 +845,14 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         accepted
     }
 
+    fn on_capabilities(&mut self, capabilities: CapabilityFlags) {
+        self.found_rows = capabilities.contains(CapabilityFlags::CLIENT_FOUND_ROWS);
+    }
+
+    fn status_response(&self) -> OkResponse {
+        ok_response(self.last_status, None, self.found_rows)
+    }
+
     async fn on_prepare<'a>(
         &'a mut self,
         query: &'a str,
@@ -882,20 +913,20 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         )),
                     })
                     .collect();
-                let cost = statement_bytes(&text, &prepared);
-                if self.prepared_bytes + cost > MAX_PREPARED_STATEMENT_BYTES {
+                let cost = statement_cost(&text, &prepared);
+                if self.prepared_bytes.saturating_add(cost) > self.options.max_statement_bytes {
                     return info
                         .error(
-                            ErrorKind::ER_MAX_PREPARED_STMT_COUNT_REACHED,
-                            b"Prepared statements of this connection exceed their byte limit",
+                            ErrorKind::ER_OUT_OF_RESOURCES,
+                            b"Prepared statements of this connection exceed their memory budget",
                         )
                         .await;
                 }
                 self.next_statement = self.next_statement.wrapping_add(1).max(1);
                 let id = self.next_statement;
                 self.prepared_bytes += cost;
-                if let Some((text, replaced)) = self.prepared.insert(id, (text, prepared)) {
-                    self.prepared_bytes -= statement_bytes(&text, &replaced);
+                if let Some((text, previous)) = self.prepared.insert(id, (text, prepared)) {
+                    self.prepared_bytes -= statement_cost(&text, &previous);
                 }
                 info.reply(id, &params, &columns).await
             }
@@ -971,11 +1002,13 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         if let Some(refreshed) = refreshed
                             && let Some(entry) = self.prepared.get_mut(&id)
                         {
-                            self.prepared_bytes = (self.prepared_bytes
-                                + refreshed.retained_bytes())
-                            .saturating_sub(entry.1.retained_bytes());
+                            self.prepared_bytes = self
+                                .prepared_bytes
+                                .saturating_sub(statement_cost(&entry.0, &entry.1))
+                                .saturating_add(statement_cost(&entry.0, &refreshed));
                             entry.1 = refreshed;
                         }
+                        self.last_status = executed.status;
                         let fetch_rows = self.options.fetch_rows;
                         let max_batch_bytes = self.options.max_batch_bytes;
                         let max_single_row_bytes = self.options.max_single_row_bytes;
@@ -992,6 +1025,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                             limiter,
                             token,
                             claim,
+                            self.found_rows,
                         )
                         .await
                     }
@@ -1010,7 +1044,9 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         W: 'async_trait,
     {
         if let Some((text, prepared)) = self.prepared.remove(&stmt) {
-            self.prepared_bytes -= statement_bytes(&text, &prepared);
+            self.prepared_bytes = self
+                .prepared_bytes
+                .saturating_sub(statement_cost(&text, &prepared));
         }
     }
 
@@ -1044,6 +1080,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         .await;
         let reply = match executed {
             Ok(executed) => {
+                self.last_status = executed.status;
                 let fetch_rows = self.options.fetch_rows;
                 let max_batch_bytes = self.options.max_batch_bytes;
                 let max_single_row_bytes = self.options.max_single_row_bytes;
@@ -1060,6 +1097,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                     limiter,
                     token,
                     claim,
+                    self.found_rows,
                 )
                 .await
             }
@@ -1085,12 +1123,15 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let accounting = Arc::clone(&self.accounting);
         let sql = format!("USE `{}`", database.replace('`', "``"));
         let switched = run_worker(&limiter, &accounting, &token, session, move |s| {
-            s.execute(&sql, &[]).map(|_| ())
+            s.execute(&sql, &[]).map(|execution| execution.status)
         })
         .await;
         claim.finish();
         match switched {
-            Ok(()) => writer.ok().await,
+            Ok(status) => {
+                self.last_status = status;
+                writer.ok_with(ok_response(status, None, self.found_rows)).await
+            }
             Err(fault) => {
                 let (kind, text) = wire_fault(&fault);
                 writer.error(kind, &text).await
@@ -1285,7 +1326,7 @@ mod tests {
             generated_id: Some(42),
             outputs: Vec::new(),
         };
-        let ok = ok_response(status, Some(&mutation));
+        let ok = ok_response(status, Some(&mutation), false);
         assert_eq!(ok.status_flags & StatusFlags::SERVER_STATUS_IN_TRANS, StatusFlags::SERVER_STATUS_IN_TRANS);
         assert_eq!(ok.status_flags & StatusFlags::SERVER_STATUS_AUTOCOMMIT, StatusFlags::empty());
         assert_eq!(ok.affected_rows, 5);
@@ -1293,6 +1334,7 @@ mod tests {
         assert_eq!(ok.warnings, 4);
         assert!(ok.info.contains("Rows matched: 7"));
         assert!(ok.info.contains("Changed: 5"));
+        assert_eq!(ok_response(status, Some(&mutation), true).affected_rows, 7);
         let independent = ok_response(
             SessionStatus {
                 in_transaction: false,
@@ -1300,6 +1342,7 @@ mod tests {
                 warning_count: 0,
             },
             None,
+            false,
         );
         assert_eq!(independent.status_flags & StatusFlags::SERVER_STATUS_IN_TRANS, StatusFlags::empty());
         assert_eq!(independent.status_flags & StatusFlags::SERVER_STATUS_AUTOCOMMIT, StatusFlags::SERVER_STATUS_AUTOCOMMIT);

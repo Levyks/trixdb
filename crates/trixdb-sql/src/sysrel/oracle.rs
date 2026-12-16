@@ -237,6 +237,9 @@ fn base_type_name(data_type: &DataType) -> String {
         DataType::Decimal { .. } => "NUMBER".into(),
         DataType::Int64 => "INTEGER".into(),
         DataType::Float64 => "BINARY_DOUBLE".into(),
+        DataType::Varchar {
+            max_len: Some(DataType::CLOB_LENGTH),
+        } => "CLOB".into(),
         DataType::Varchar { .. } => "VARCHAR2".into(),
         DataType::Timestamp { precision } => format!("TIMESTAMP({precision})"),
         DataType::TimestampTz { precision } => {
@@ -255,7 +258,7 @@ fn base_type_name(data_type: &DataType) -> String {
         // meet it only through cross-dialect inspection, where DATE is the
         // honest nearest Oracle spelling.
         DataType::DateOnly => "DATE".into(),
-        DataType::Bytes => "BLOB".into(),
+        DataType::Bytes | DataType::Blob => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
         DataType::Json => "JSON".into(),
         DataType::Uuid => "UUID".into(),
@@ -269,8 +272,10 @@ fn base_type_name(data_type: &DataType) -> String {
 
 fn oracle_data_length(data_type: &DataType) -> i64 {
     match data_type {
+        DataType::Varchar {
+            max_len: Some(DataType::CLOB_LENGTH) | None,
+        } => 4000,
         DataType::Varchar { max_len: Some(len) } => i64::from(*len),
-        DataType::Varchar { max_len: None } => 4000,
         DataType::Int64 => 19,
         DataType::Float64 => 8,
         DataType::Decimal { .. } => 22,
@@ -286,7 +291,7 @@ fn oracle_data_length(data_type: &DataType) -> i64 {
         DataType::Time { .. } => 11,
         DataType::IntervalYm { .. } => 5,
         DataType::IntervalDs { .. } => 11,
-        DataType::Bytes => 4000,
+        DataType::Bytes | DataType::Blob => 4000,
         DataType::Bool => 1,
         DataType::Json => 4000,
         DataType::Uuid => 36,
@@ -308,8 +313,10 @@ fn oracle_precision_scale(data_type: &DataType) -> (Value, Value) {
 
 fn oracle_char_length(data_type: &DataType) -> Value {
     match data_type {
+        DataType::Varchar {
+            max_len: Some(DataType::CLOB_LENGTH) | None,
+        } => Value::Null,
         DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(*len)),
-        DataType::Varchar { max_len: None } => Value::Null,
         _ => Value::Int64(0),
     }
 }

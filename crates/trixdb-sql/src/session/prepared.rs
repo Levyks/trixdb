@@ -1084,7 +1084,7 @@ fn value_matches_declared_type(value: &Value, data_type: &trixdb_core::DataType)
             Value::Varchar(_),
             DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. },
         ) => true,
-        (Value::Bytes(_), DataType::Bytes) => true,
+        (Value::Bytes(_), DataType::Bytes | DataType::Blob) => true,
         (
             Value::Timestamp(_),
             DataType::Date

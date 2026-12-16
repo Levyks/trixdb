@@ -204,6 +204,7 @@ pub mod tag_registry {
     pub const DATA_TYPE_UNSIGNED: u8 = 16;
     pub const DATA_TYPE_ENUM: u8 = 17;
     pub const DATA_TYPE_TIMESTAMP_LTZ: u8 = 18;
+    pub const DATA_TYPE_BLOB: u8 = 19;
 
     // In-memory schema generation is deliberately not persisted: catalog
     // generation starts at 0 on reopen and monotonic allocation counter lives
@@ -377,6 +378,7 @@ pub mod tag_registry {
         TagDoc { tag: DATA_TYPE_UNSIGNED, name: "Unsigned", note: "bits u8 in {8,16,24,32,64}" },
         TagDoc { tag: DATA_TYPE_ENUM, name: "Enum", note: "length-prefixed UTF-8 members" },
         TagDoc { tag: DATA_TYPE_TIMESTAMP_LTZ, name: "TimestampLtz", note: "instant/local zone" },
+        TagDoc { tag: DATA_TYPE_BLOB, name: "Blob", note: "binary delivered through a LOB locator" },
     ];
 
     pub const ROW_AND_KEY_TAGS: &[TagDoc] = &[

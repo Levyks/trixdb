@@ -257,6 +257,7 @@ fn skip_key_component(
         }
         DataType::Varchar { .. }
         | DataType::Bytes
+        | DataType::Blob
         | DataType::Json
         | DataType::Uuid
         | DataType::Enum { .. } => skip_terminated(key, pos, desc),
@@ -375,7 +376,9 @@ pub fn decode_exact_key_component(
             String::from_utf8(decode_terminated_key_bytes(payload)?)
                 .map_err(|_| DbError::Storage("varchar key payload is not valid UTF-8".into()))?,
         ),
-        DataType::Bytes => Value::Bytes(decode_terminated_key_bytes(payload)?),
+        DataType::Bytes | DataType::Blob => {
+            Value::Bytes(decode_terminated_key_bytes(payload)?)
+        }
         DataType::Decimal { .. } | DataType::Unsigned { .. } => {
             return decode_canonical_key_component(key, pos, data_type, desc);
         }

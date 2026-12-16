@@ -217,7 +217,7 @@ fn virtual_column_and_oracle_types_and_ora_12899() {
         )
         .unwrap();
     let at = engine.catalog().table("DEFAULT", "ALL_TYPES").unwrap();
-    assert_eq!(at.columns[0].data_type, DataType::Varchar { max_len: None });
+    assert_eq!(at.columns[0].data_type, DataType::CLOB);
     assert_eq!(at.columns[1].data_type, DataType::Bytes);
     assert_eq!(at.columns[2].data_type, DataType::Varchar { max_len: Some(20) });
     assert_eq!(at.columns[3].data_type, DataType::Varchar { max_len: Some(5) });

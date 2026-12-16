@@ -97,6 +97,9 @@ pub struct RunResult {
     pub extras: Vec<WorkerExtra>,
     pub alloc: Option<AllocReport>,
     pub commit: CommitDelta,
+    /// `stage-profile` totals of the timed region; empty when the feature is off.
+    pub stages: Vec<PhaseTotal>,
+    pub events: BTreeMap<String, u64>,
     pub offered: Option<f64>,
     pub threads: usize,
     pub ops: u64,
@@ -178,6 +181,8 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
     let outs: Mutex<Vec<Out>> = Mutex::new(Vec::new());
     let mut alloc_report = None;
     let mut commit = CommitDelta::default();
+    let mut stages: Vec<PhaseTotal> = Vec::new();
+    let mut events: BTreeMap<String, u64> = BTreeMap::new();
     std::thread::scope(|scope| {
         for (t, mut worker) in workers.into_iter().enumerate() {
             let (warm, start, outs) = (warm.clone(), start.clone(), &outs);
@@ -273,6 +278,7 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
         // The poll below allocates. Tag it before the scope so it is not a worker.
         alloc::set_role(Role::Harness);
         let c0 = commit_now();
+        trixdb_core::stage::reset();
         alloc::begin_scope();
         start.wait();
         // Workers run; the scope joins them at the end of this closure, so
@@ -285,6 +291,15 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
         }
         alloc_report = alloc::end_scope();
         commit = commit_delta(&c0, &commit_now());
+        stages = trixdb_core::stage::stages()
+            .into_iter()
+            .filter(|(_, _, calls)| *calls > 0)
+            .map(|(stage, nanos, calls)| PhaseTotal { phase: format!("{stage:?}"), nanos, calls })
+            .collect();
+        events = trixdb_core::stage::counters()
+            .into_iter()
+            .map(|(counter, total)| (format!("{counter:?}"), total))
+            .collect();
     });
     // Scope has joined every worker thread and end_scope has read the
     // counters: return worker/client slots to the free list for the next run.
@@ -306,6 +321,8 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
         extras: Vec::new(),
         alloc: alloc_report,
         commit,
+        stages,
+        events,
         offered: spec.pace_ops_per_s,
         threads,
         ops: (ops * threads) as u64,
@@ -507,7 +524,14 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         offered_ops_per_s: r.offered,
         achieved_ops_per_s: achieved,
         errors: r.errors,
-        counters: Counters { commit: Some(r.commit), plan, storage_profile: profile, stmt_sections: stmt },
+        counters: Counters {
+            commit: Some(r.commit),
+            plan,
+            storage_profile: profile,
+            stmt_sections: stmt,
+            stages: (!r.stages.is_empty()).then_some(r.stages),
+            events: (!r.events.is_empty()).then_some(r.events),
+        },
         contract: d.contract,
         checksum: Checksum { expected: hex(d.expected_sink), observed: hex(r.sink), ok },
         notes,

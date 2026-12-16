@@ -264,6 +264,7 @@ pub(super) fn open_query(
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
 ) -> Result<PhysicalQuery, DbError> {
+    let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
     let (opened, output_schema) = open_block(query, ctx, frame)?;
     let deferred_projection = query
         .deferred_projection

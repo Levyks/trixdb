@@ -41,7 +41,7 @@ pub fn embedded_family(data_type: &DataType) -> Family {
         DataType::DateOnly => Family::Date,
         DataType::Date | DataType::Timestamp { .. } | DataType::TimestampTz { .. } => Family::Datetime,
         DataType::Time { .. } => Family::Time,
-        DataType::Bytes => Family::Raw,
+        DataType::Bytes | DataType::Blob => Family::Raw,
         _ => Family::Char,
     }
 }

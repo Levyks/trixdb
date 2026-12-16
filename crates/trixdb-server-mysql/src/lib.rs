@@ -66,6 +66,9 @@ pub struct MysqlOptions {
     pub max_sessions: Option<usize>,
     /// Maximum open prepared statements per connection (G20.A).
     pub max_statements_per_conn: usize,
+    /// Byte budget of those statements per connection; a `PREPARE` past it is
+    /// refused (G05.C).
+    pub max_statement_bytes: usize,
     /// Soft byte budget per streamed result batch (G20.B).
     pub max_batch_bytes: usize,
     /// Row budget per streamed result batch (G20.A/B).
@@ -100,6 +103,7 @@ impl Default for MysqlOptions {
             read_only: false,
             max_sessions: Some(256),
             max_statements_per_conn: 1024,
+            max_statement_bytes: 16 * 1024 * 1024,
             max_batch_bytes: 256 * 1024,
             fetch_rows: 256,
             max_single_row_bytes: 8 * 1024 * 1024,
@@ -122,6 +126,7 @@ impl std::fmt::Debug for MysqlOptions {
             .field("read_only", &self.read_only)
             .field("max_sessions", &self.max_sessions)
             .field("max_statements_per_conn", &self.max_statements_per_conn)
+            .field("max_statement_bytes", &self.max_statement_bytes)
             .field("max_batch_bytes", &self.max_batch_bytes)
             .field("fetch_rows", &self.fetch_rows)
             .field("max_single_row_bytes", &self.max_single_row_bytes)

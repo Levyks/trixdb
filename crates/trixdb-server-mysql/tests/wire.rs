@@ -110,3 +110,36 @@ async fn a_prepared_statement_survives_a_catalog_change() {
     drop(conn);
     handle.stop().await;
 }
+
+/// Warnings, status flags and both row counts reach the client (unrun, G20.C).
+#[tokio::test]
+async fn ok_packets_carry_warnings_and_matched_or_changed_rows() {
+    let engine = provisioned_engine();
+    let handle = serve(engine, "127.0.0.1:0", MysqlOptions::default()).await.unwrap();
+    let port = handle.local_addr().port();
+    let mut conn = connect(port, accounts::DEVELOPER_PASSWORD).await.unwrap();
+    conn.query_drop("CREATE TABLE w (id INT PRIMARY KEY, v INT)").await.unwrap();
+    conn.query_drop("INSERT INTO w VALUES (1, 1)").await.unwrap();
+    conn.query_drop("INSERT IGNORE INTO w VALUES (1, 1)").await.unwrap();
+    assert_eq!(conn.get_warnings(), 1, "the skipped duplicate is a warning");
+    conn.query_drop("UPDATE w SET v = 1").await.unwrap();
+    assert_eq!(conn.affected_rows(), 0, "matched but unchanged");
+
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname("127.0.0.1")
+        .tcp_port(port)
+        .user(Some(accounts::DEVELOPER))
+        .pass(Some(accounts::DEVELOPER_PASSWORD))
+        .client_found_rows(true);
+    let mut found = mysql_async::Conn::new(opts).await.unwrap();
+    found.query_drop("UPDATE w SET v = 1").await.unwrap();
+    assert_eq!(found.affected_rows(), 1, "CLIENT_FOUND_ROWS reports matched");
+    found
+        .query_drop("INSERT INTO w VALUES (1, 1) ON DUPLICATE KEY UPDATE v = 1")
+        .await
+        .unwrap();
+    assert_eq!(found.affected_rows(), 1, "an unchanged duplicate counts as found");
+    drop(conn);
+    drop(found);
+    handle.stop().await;
+}

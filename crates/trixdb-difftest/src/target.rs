@@ -166,7 +166,7 @@ fn embedded_family(data_type: &DataType, dialect: Dialect) -> Family {
         DataType::Time { .. } => Family::Time,
         DataType::IntervalYm { .. } => Family::IntervalYm,
         DataType::IntervalDs { .. } => Family::IntervalDs,
-        DataType::Bytes => Family::Raw,
+        DataType::Bytes | DataType::Blob => Family::Raw,
         DataType::Bool => Family::Bool,
         #[allow(unreachable_patterns)]
         _ => Family::Other,
@@ -182,6 +182,9 @@ fn embedded_class(data_type: &DataType, dialect: Dialect) -> &'static str {
     match data_type {
         DataType::Decimal { .. } | DataType::Int64 => "NUMBER",
         DataType::Float64 => "FLOAT64",
+        DataType::Varchar {
+            max_len: Some(DataType::CLOB_LENGTH),
+        } => "CLOB",
         DataType::Varchar { .. } => "VARCHAR2",
         DataType::Date => "DATE",
         DataType::Timestamp { .. } => "TIMESTAMP",
@@ -190,6 +193,7 @@ fn embedded_class(data_type: &DataType, dialect: Dialect) -> &'static str {
         DataType::IntervalYm { .. } => "INTERVALYM",
         DataType::IntervalDs { .. } => "INTERVALDS",
         DataType::Bytes => "RAW",
+        DataType::Blob => "BLOB",
         DataType::Bool => "BOOLEAN",
         _ => "",
     }

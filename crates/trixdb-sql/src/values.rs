@@ -32,6 +32,9 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                 max_len: character_len(*length),
             }
         }
+        Clob(_) | CharacterLargeObject(_) | CharLargeObject(_) if dialect == Dialect::Oracle => {
+            DataType::CLOB
+        }
         Clob(_)
         | CharacterLargeObject(_)
         | CharLargeObject(_)
@@ -71,6 +74,7 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
         Interval { fields, precision } if dialect == Dialect::Oracle => {
             interval_type(*fields, *precision)?
         }
+        Blob(_) if dialect == Dialect::Oracle => DataType::Blob,
         Binary(_) | Varbinary(_) | Blob(_) | TinyBlob | MediumBlob | LongBlob | Bytes(_)
         | Bytea => DataType::Bytes,
         Bool | Boolean => DataType::Bool,
@@ -121,6 +125,8 @@ pub fn convert_data_type(ast: &AstDataType, dialect: Dialect) -> Result<DataType
                         .and_then(|v| v.parse::<u32>().ok())
                         .or(Some(1)),
                 },
+                "CLOB" | "NCLOB" if dialect == Dialect::Oracle => DataType::CLOB,
+                "BLOB" if dialect == Dialect::Oracle => DataType::Blob,
                 "CLOB" | "NCLOB" | "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
                     DataType::Varchar { max_len: None }
                 }
@@ -337,6 +343,9 @@ pub fn type_name(data_type: &DataType) -> String {
         },
         DataType::Int64 => "INTEGER".into(),
         DataType::Float64 => "BINARY_DOUBLE".into(),
+        DataType::Varchar {
+            max_len: Some(DataType::CLOB_LENGTH),
+        } => "CLOB".into(),
         DataType::Varchar { max_len } => {
             max_len.map_or_else(|| "VARCHAR2".into(), |len| format!("VARCHAR2({len})"))
         }
@@ -354,7 +363,7 @@ pub fn type_name(data_type: &DataType) -> String {
         } => format!("INTERVAL DAY({day_precision}) TO SECOND({fraction_precision})"),
         DataType::Date => "DATE".into(),
         DataType::DateOnly => "DATE".into(),
-        DataType::Bytes => "BLOB".into(),
+        DataType::Bytes | DataType::Blob => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
         DataType::Json => "JSON".into(),
         DataType::Uuid => "UUID".into(),
@@ -433,7 +442,7 @@ mod tests {
         );
         assert_eq!(
             parse_column_type("CREATE TABLE t (c NCLOB)", Dialect::Oracle),
-            DataType::Varchar { max_len: None }
+            DataType::CLOB
         );
         assert_eq!(
             parse_column_type("CREATE TABLE t (c LONG)", Dialect::Oracle),
@@ -511,7 +520,7 @@ mod tests {
     fn converts_oracle_ddl_types_and_enforces_varchar_length_ora_12899() {
         assert_eq!(
             parse_column_type("CREATE TABLE t (c CLOB)", Dialect::Oracle),
-            DataType::Varchar { max_len: None }
+            DataType::CLOB
         );
         assert_eq!(
             parse_column_type("CREATE TABLE t (c RAW(16))", Dialect::Oracle),

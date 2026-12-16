@@ -343,7 +343,7 @@ impl Domain {
                 Pad::None,
                 CollationId::Binary,
             ),
-            DataType::Bytes => Self::binary(None, Pad::None),
+            DataType::Bytes | DataType::Blob => Self::binary(None, Pad::None),
             DataType::Bool => Ok(Self::Bool),
             // Oracle DATE and TIMESTAMP share the microsecond value domain;
             // Oracle DATE is whole-second precision. MySQL DATE maps to the
@@ -1291,7 +1291,7 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
         DataType::IntervalYm { .. } => matches!(probe, Value::IntervalYm(_)),
         DataType::IntervalDs { .. } => matches!(probe, Value::IntervalDs(_)),
         DataType::Bool => matches!(probe, Value::Bool(_)),
-        DataType::Bytes => matches!(probe, Value::Bytes(_)),
+        DataType::Bytes | DataType::Blob => matches!(probe, Value::Bytes(_)),
     }
 }
 

@@ -83,6 +83,7 @@ impl WriteProgram {
         config: &LanguageState,
         slots: &trixdb_ir::RuntimeSlotFrame,
     ) -> Result<Cow<'a, WriteExprs>, DbError> {
+        let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
         let exprs = &self.exprs;
         let slotted = exprs
             .assignments

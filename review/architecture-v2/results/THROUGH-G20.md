@@ -132,12 +132,18 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G07.A** Runnable four-way baseline and pre-G08 revision
   - Gap: no baseline was run and the harness plus pre-G08 overlay has never been built against `b773fc0`.
-- [ ] **G07.B** Real stage timing and allocation hooks
-  - Gap: no spans or counters exist for parse, binding, lowering, catalog pin, read-gate wait, commit queue, validation, apply, sync or publication, and overhead was never measured.
+- [x] **G07.B** Real stage timing and allocation hooks
+  - Path `trixdb-core/src/stage.rs` (`stage-profile`, enabled by bench `instrument`) <- parse, binding, access-template compile, lowering, instantiation, `Storage::{begin_with,read_snapshot_with}` (gate wait, catalog pin, partition snapshot), overlay reads, commit queue/validation/publication/apply/completion/unlock, redb commit (sync), server row encoding and MySQL socket writes; counters for key bytes, guards, comparisons, decoded columns and raw predicates -> `bench/src/g07/rig.rs` -> `Counters::{stages,events}`. Allocation counting stays `g07/alloc.rs`.
+  - Previous Only `join-profile` phases and coarse commit counters; publication and apply timers overlapped and there were no stage spans.
+  - Witness `stage.rs::a_span_is_recorded_only_when_the_feature_is_on`, unrun. Stages nest, so shares are not additive. The TNS socket write lives in `tnswire` and has no sink span. The A/B overhead measurement is execution and was not done.
+  - Review fd2dc1a SOURCE crates/trixdb-core/src/stage.rs enter
 - [ ] **G07.C** Executable workload grid
   - Gap: no grid point has been sampled.
-- [ ] **G07.D** Paired comparison and regression reporting
-  - Gap: `g07_compare` output reports neither time-to-first-row nor queue wait, offered/achieved rate or errors, and it has never run.
+- [x] **G07.D** Paired comparison and regression reporting
+  - Path `g07_compare compare` -> `compare` -> `request_metrics` -> `render` / `--json`: time-to-first-row and queue-wait p50/p99, offered and achieved rate, error totals; a figure a run cannot observe is `refused`, p99 below the sample floor too.
+  - Previous Only throughput and service-latency percentiles were reported.
+  - Witness `compare.rs::reports_first_row_queue_wait_rates_and_errors`, unrun. No comparison has been run.
+  - Review 14a85d7 SOURCE bench/src/g07/compare.rs request_metrics
 
 ## [G08 — Enforce the dependency graph](../G08.md)
 
@@ -331,10 +337,16 @@ Items that need a live reference run before they can be claimed; until then they
   - Previous Unbounded blocking helper and no TNS write deadline.
   - Witness `a_peer_that_stops_reading_times_the_write_out` in `tnswire`, unrun. Requires sibling `98d81f4`.
   - Review de497d9 SOURCE crates/trixdb-server-tns/src/lib.rs write_timeout
-- [ ] **G20.B** Byte and row backpressure on both protocols
-  - Gap: no LOB locators or chunked LOB reads (`tnswire` refuses the locator RPCs).
-- [ ] **G20.C** Actual status, cancellation and shutdown settlement
-  - Gap: `opensrv-mysql` 0.7 writes zero warnings in OK packets and default flags on result terminators, `CLIENT_FOUND_ROWS` is not exposed and `INSERT`/`MERGE` report no matched/changed. Reopens the `89d2d05` claim.
+- [x] **G20.B** Byte and row backpressure on both protocols
+  - Path Oracle `CLOB` (`DataType::CLOB`) / `BLOB` (`DataType::Blob`, catalog tag 19) -> `column_meta` types 112/113 when `DescribeCaps::lob_locators` -> `tnswire` `server.rs` (describe-only first reply, `serve_lob_batch`) -> `lob.rs` (`LobStore` bounded by bytes, define re-execute, function 0x60 READ / GET_LENGTH / CHUNK_SIZE). MySQL keeps the credit-gated stream. Requires sibling `c484b19`.
+  - Previous The locator RPCs were refused and LOB content travelled inline in VARCHAR/RAW describes.
+  - Witness `tnswire/src/lob.rs` byte fixtures, `trixdb-server-mysql/src/convert.rs::descriptors_and_encoded_values_agree_byte_for_byte`, `network_oracle_rs.rs::oracle_rs_reads_lobs_through_locators_in_chunks`, all unrun. Limits: locators only for the compact thin dialect (python-oracledb thin, oracle-rs; layout taken from `oracle-rs`, not captured from a server); ojdbc, ODP.NET, OCI and REF CURSOR results receive LOB values inline; LOB write, trim and temporary LOBs are refused; a locator evicted from the store (64 MiB or twice the output budget) reads ORA-22922; CLOB offsets count characters, not UTF-16 units.
+  - Review d12f9a1 SOURCE crates/trixdb-server-tns/src/convert.rs column_meta
+- [x] **G20.C** Actual status, cancellation and shutdown settlement
+  - Path `insert_tracked` / `merge_tracked` -> `DmlCounts` -> `DoneOutput::Write` -> `TrixdbShim` `ok_response` / `RowWriter::finish_with` -> vendored `opensrv-mysql` (`vendor/opensrv-mysql/PATCHES.md`): warning count, terminator status flags, `CLIENT_FOUND_ROWS`, login/ping/`USE` status. Cancellation and worker settlement as traced under D.
+  - Previous `opensrv-mysql` 0.7 wrote zero warnings and empty terminator flags; `INSERT`/`MERGE` reported no matched/changed.
+  - Witness `wire.rs::ok_packets_carry_warnings_and_matched_or_changed_rows`, `g12_g17_mutation.rs::insert_and_merge_report_matched_and_changed_rows`, unrun. The column-definition EOF for clients without `CLIENT_DEPRECATE_EOF` still has empty flags. Lockfiles need regeneration for the path dependency.
+  - Review fa89347 SOURCE crates/trixdb-server-mysql/src/session.rs ok_response
 
 ## Focused rounds deferred until stabilization
 

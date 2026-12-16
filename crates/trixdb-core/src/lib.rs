@@ -9,6 +9,7 @@ mod number;
 pub mod numeric;
 mod partition;
 pub mod sqltext;
+pub mod stage;
 pub mod txn_state;
 mod types;
 

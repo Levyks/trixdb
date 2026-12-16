@@ -2042,8 +2042,9 @@ impl Session {
                 }
                 Ok(crate::prepared::MutationResult {
                     affected: affected_total,
-                    matched: counts_total.map(|counts| counts.0),
-                    changed: counts_total.map(|counts| counts.1),
+                    // Paths that count neither wrote only new rows.
+                    matched: Some(counts_total.map_or(affected_total, |counts| counts.0)),
+                    changed: Some(counts_total.map_or(affected_total, |counts| counts.1)),
                     generated_id: first_generated,
                     outputs: Vec::new(),
                 })
@@ -2761,7 +2762,7 @@ impl Session {
                 ))
             }
             Statement::Insert(statement) => {
-                let (table_id, affected) = insert_tracked(
+                let (table_id, counts) = insert_tracked(
                     txn,
                     &write_env,
                     config,
@@ -2770,9 +2771,13 @@ impl Session {
                     sequence_currval,
                 )?;
                 give_back(env, returned);
-                stat_churn_out.push((table_id, affected));
+                stat_churn_out.push((table_id, counts.affected));
                 Ok((
-                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Write {
+                        affected: counts.affected,
+                        matched: Some(counts.matched),
+                        changed: Some(counts.changed),
+                    }),
                     Vec::new(),
                 ))
             }
@@ -2818,7 +2823,7 @@ impl Session {
                 ))
             }
             Statement::Merge(merge) => {
-                let (table_id, affected) = crate::dml::merge_tracked(
+                let (table_id, counts) = crate::dml::merge_tracked(
                     txn,
                     &write_env,
                     config,
@@ -2826,9 +2831,13 @@ impl Session {
                     merge,
                     sequence_currval,
                 )?;
-                stat_churn_out.push((table_id, affected));
+                stat_churn_out.push((table_id, counts.affected));
                 Ok((
-                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Write {
+                        affected: counts.affected,
+                        matched: Some(counts.matched),
+                        changed: Some(counts.changed),
+                    }),
                     Vec::new(),
                 ))
             }

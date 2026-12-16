@@ -1,0 +1,12 @@
+# Changes against opensrv-mysql 0.7.0
+
+The unit tests, examples and integration tests are not copied.
+
+- `write_ok_packet` and `write_eof_packet` send the warning count.
+- `RowWriter::finish_with` ends a result set with the caller's status flags and
+  warning count.
+- `InitWriter::ok_with` answers `USE` with the caller's OK packet.
+- The server advertises `CLIENT_FOUND_ROWS`.
+- `AsyncMysqlShim::on_capabilities` reports the negotiated client flags.
+- `AsyncMysqlShim::status_response` supplies the OK packet for login, ping,
+  `COM_FIELD_LIST` and unparsed commands.

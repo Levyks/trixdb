@@ -71,6 +71,7 @@ impl QueryProgram {
         ctx: &ReadContext<'_, '_>,
         usage: &QueryColumnUsage,
     ) -> Result<Option<Self>, DbError> {
+        let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Lowering);
         let program = Self::compile_body(query, ctx, usage)?;
         if let Some(instr) = &ctx.instr {
             let counter = if program.is_some() {

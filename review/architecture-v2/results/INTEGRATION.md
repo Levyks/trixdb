@@ -35,7 +35,7 @@ Traces at code revision `e115b7c`, from source reading only. **Nothing was compi
 
 Embedded: `Database` -> `Engine` -> `Session`; `typed::query_*` -> `query_statement_ref`; `fetch_bounded` and `execute_many_stream` bound memory.
 
-**Remaining.** No LOB locators; MySQL warnings and terminator status limited by `opensrv-mysql`; typed bind metadata not kept past validation; TNS describes raw text while execute renumbers binds (sparse `:2`, `:4` labels may differ); TNS batch errors carry the row only in text.
+**Remaining.** LOB locators only for compact thin TNS clients; typed bind metadata not kept past validation; TNS describes raw text while execute renumbers binds (sparse `:2`, `:4` labels may differ); TNS batch errors carry the row only in text.
 
 ## E. Dependencies, gaps and deferred checks
 

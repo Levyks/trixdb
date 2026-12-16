@@ -134,6 +134,12 @@ pub struct Counters {
     pub storage_profile: Option<Vec<PhaseTotal>>,
     /// Statement section timers of the measuring thread(s) (`test-support`).
     pub stmt_sections: Option<StmtSections>,
+    /// Process-wide stage spans of the timed region (`stage-profile`). Stages nest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages: Option<Vec<PhaseTotal>>,
+    /// Process-wide stage event counts of the timed region (`stage-profile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<BTreeMap<String, u64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

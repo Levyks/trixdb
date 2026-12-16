@@ -61,9 +61,22 @@ pub enum DataType {
     /// `TIMESTAMP(precision) WITH LOCAL TIME ZONE`: an instant held in UTC and
     /// read in the session time zone.
     TimestampLtz { precision: u8 },
+    /// Oracle `BLOB`: binary like [`Self::Bytes`], but delivered to clients
+    /// through a LOB locator. Appended last (serialization index).
+    Blob,
 }
 
 impl DataType {
+    /// The declared length that marks Oracle `CLOB`: text like any other
+    /// `Varchar`, delivered to clients through a LOB locator. Carrying it in
+    /// the type keeps it through column references into result descriptors.
+    pub const CLOB_LENGTH: u32 = u32::MAX;
+
+    /// Oracle `CLOB`.
+    pub const CLOB: Self = Self::Varchar {
+        max_len: Some(Self::CLOB_LENGTH),
+    };
+
     /// Oracle DATE and TIMESTAMP share one microsecond representation and
     /// one value domain; they differ only in describe/wire typing.
     pub fn is_temporal(&self) -> bool {
@@ -130,6 +143,7 @@ impl Value {
     /// NULL, mirroring three-valued logic. Numeric values are compared across
     /// Int64/Decimal/Float64 with the promotion rules fixed by the spec.
     pub fn cmp_sql(&self, other: &Self) -> Option<Ordering> {
+        crate::stage::count(crate::stage::Counter::Comparisons, 1);
         if self.is_null() || other.is_null() {
             return None;
         }
