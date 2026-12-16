@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use sqlparser::ast::Query;
 use trixdb_core::{ColumnMeta, DbError, Value};
 use trixdb_executor::PlannedQuery;
+use trixdb_planner::access::{AccessTemplate, BoundAccess};
 use trixdb_planner::simplify;
 
+use crate::catalog::TableDef;
 use crate::config::LanguageState;
 use trixdb_ir::expr::{
     AggregateSpec, BoundExpr, HierarchyExtras, HierarchyPath, SortKey, WindowFunc, WindowSpec,
@@ -208,6 +210,23 @@ impl<'a> Frame<'a> {
 
     pub(crate) fn option(&self, expr: &Option<BoundExpr>) -> Result<Option<BoundExpr>, DbError> {
         expr.as_ref().map(|expr| self.expr(expr)).transpose()
+    }
+
+    /// The keys a compiled access takes from this execution, or `None` when a
+    /// key guard fails and the filled predicate has to decide.
+    pub(crate) fn bind_access(
+        &self,
+        access: &AccessTemplate,
+        table: &TableDef,
+    ) -> Result<Option<BoundAccess>, DbError> {
+        access.bind(table, |key| {
+            let mut value = self.expr(&key.operand)?;
+            crate::expr::normalize_literal(&key.side, &mut value);
+            Ok(match value {
+                BoundExpr::Literal(value) => Some(value),
+                _ => None,
+            })
+        })
     }
 
     pub(crate) fn exprs(&self, exprs: &[BoundExpr]) -> Result<Vec<BoundExpr>, DbError> {

@@ -11,6 +11,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use trixdb_core::{DbError, Value};
+use trixdb_ir::access::AccessPath;
+use trixdb_planner::access::{AccessTemplate, choose_access, partition_bounds};
 
 use crate::catalog::CatalogState;
 use crate::config::LanguageState;
@@ -33,9 +35,46 @@ pub(crate) struct WriteProgram {
     pub(crate) target: CompiledTarget,
     pub(crate) captures: Vec<ScalarSubqueryCapture>,
     pub(crate) exprs: WriteExprs,
+    /// How candidate rows are read, decided with the program from the
+    /// predicate's subquery-free conjuncts.
+    pub(crate) access: AccessTemplate,
+}
+
+/// The candidate read of one execution. It narrows the rows visited; the whole
+/// predicate is still evaluated on each.
+pub(crate) struct CandidateAccess {
+    pub(crate) path: AccessPath,
+    pub(crate) partition_bounds: Vec<(trixdb_ir::CompareOp, i64)>,
 }
 
 impl WriteProgram {
+    /// The compiled access with this execution's keys. `filled` is the
+    /// predicate of [`Self::instantiate`], which decides only when a key guard
+    /// fails (NULL, or a value that is not exactly a key).
+    pub(crate) fn access(
+        &self,
+        filled: Option<&BoundExpr>,
+        binds: &[Value],
+        config: &LanguageState,
+        slots: &trixdb_ir::RuntimeSlotFrame,
+    ) -> Result<CandidateAccess, DbError> {
+        let table = &self.target.table;
+        let frame = crate::planner::program::Frame::with_values(binds, config, slots);
+        Ok(match frame.bind_access(&self.access, table)? {
+            Some(bound) => CandidateAccess {
+                path: bound.path,
+                partition_bounds: bound.partition_bounds,
+            },
+            None => {
+                let predicate = filled.and_then(crate::dml::strip_subquery_conjuncts);
+                CandidateAccess {
+                    path: choose_access(table, predicate.as_ref(), false),
+                    partition_bounds: partition_bounds(table, predicate.as_ref()),
+                }
+            }
+        })
+    }
+
     /// The expressions with this execution's parameters and session values in
     /// place of their slots.
     pub(crate) fn instantiate<'a>(

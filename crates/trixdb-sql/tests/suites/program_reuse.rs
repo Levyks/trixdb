@@ -318,3 +318,40 @@ fn recursive_and_lateral_queries_compile_once_and_see_later_rows() {
         .unwrap();
     assert_eq!(rows(&mut session, lateral, &[Value::Int64(0)]).len(), before.len() + 1);
 }
+
+#[test]
+fn compiled_write_access_holds_and_fails_its_guards() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    let update = session.prepare("UPDATE a SET grp = grp + 100 WHERE id = ?").unwrap();
+    let delete = session.prepare("DELETE FROM b WHERE aid >= ? AND aid <= ?").unwrap();
+    // A key, a value no row holds, NULL and an inexact value that both fail
+    // the key guard, then a key again.
+    for value in [
+        Value::Int64(3),
+        Value::Int64(400),
+        Value::Null,
+        Value::Varchar("3".into()),
+        Value::Int64(5),
+    ] {
+        session.execute_prepared(&update, &[value]).unwrap();
+    }
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM a WHERE grp >= 200", &[]),
+        vec![vec![Value::Int64(1)]],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM a WHERE grp >= 100", &[]),
+        vec![vec![Value::Int64(2)]],
+    );
+    session
+        .execute_prepared(&delete, &[Value::Int64(1), Value::Int64(2)])
+        .unwrap();
+    session
+        .execute_prepared(&delete, &[Value::Null, Value::Int64(20)])
+        .unwrap();
+    assert_eq!(
+        rows(&mut session, "SELECT COUNT(*) FROM b", &[]),
+        vec![vec![Value::Int64(36)]],
+    );
+}

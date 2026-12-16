@@ -22,7 +22,7 @@ use trixdb_ir::access::{AccessPath, ProbeShape};
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, HierarchyExtras, SortKey, WindowSpec, child_exprs};
 use trixdb_ir::spec::{FetchWindow, JoinType, SetOperator};
 use trixdb_planner::access::{
-    AccessTemplate, BoundAccess, choose_access, exactly_enforced, partition_bounds,
+    AccessTemplate, choose_access, exactly_enforced, partition_bounds,
 };
 use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockSpec, RowLockWait};
 
@@ -633,18 +633,6 @@ pub(super) fn view_context<'b, 't>(
     }
 }
 
-/// The keys of this execution, or `None` when a key guard fails.
-fn bind_access(scan: &ScanNode, frame: &Frame<'_>) -> Result<Option<BoundAccess>, DbError> {
-    scan.access.bind(&scan.table, |key| {
-        let mut value = frame.expr(&key.operand)?;
-        crate::expr::normalize_literal(&key.side, &mut value);
-        Ok(match value {
-            BoundExpr::Literal(value) => Some(value),
-            _ => None,
-        })
-    })
-}
-
 /// The partitions of `table` a scan bounded on its partitioning column visits.
 fn scan_partitions(
     ctx: &ReadContext<'_, '_>,
@@ -667,7 +655,7 @@ fn open_scan(
     reorder: Option<&Reorder>,
 ) -> Result<Opened, DbError> {
     let force_base = force_base_scan(ctx);
-    let bound = bind_access(scan, frame)?;
+    let bound = frame.bind_access(&scan.access, &scan.table)?;
     let held = bound.is_some();
     let (path, bounds, exact, keys) = match bound {
         Some(bound) => {
