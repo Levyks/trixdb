@@ -32,7 +32,7 @@ use super::subquery::SemiJoinPlan;
 use super::subquery::build_subquery_evaluator;
 use super::{LogicalSubqueryBatch, PartitionScanTrace, ReadContext};
 use crate::catalog::{TableDef, ViewDef, scan_partitions_visible};
-use crate::config::LanguageState;
+use crate::dialect::BindConfig;
 
 /// Outer rows a semi-join answers with per-row index probes before reading the
 /// whole inner side.
@@ -77,7 +77,7 @@ pub(super) enum Node {
     Nested(Box<CompiledQuery>),
     View {
         view: Arc<ViewDef>,
-        env: Box<LanguageState>,
+        env: std::sync::Arc<dyn BindConfig>,
         query: Box<CompiledQuery>,
     },
     ConnectBy {
@@ -412,7 +412,7 @@ fn open_node(
         )?)),
         Node::Nested(query) => open_block(query, ctx, frame)?.0,
         Node::View { view, env, query } => {
-            let view_ctx = view_context(ctx, env, view);
+            let view_ctx = view_context(ctx, env.as_ref(), view);
             open_block(query, &view_ctx, frame)?.0
         }
         Node::ConnectBy {
@@ -621,7 +621,7 @@ fn open_lateral(
 /// was bound in.
 pub(super) fn view_context<'b, 't>(
     ctx: &ReadContext<'b, 't>,
-    env: &'b LanguageState,
+    env: &'b dyn BindConfig,
     view: &ViewDef,
 ) -> ReadContext<'b, 't> {
     ReadContext {

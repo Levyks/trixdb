@@ -271,7 +271,7 @@ pub(super) fn prefer_hash(
     } else {
         inner_stats.total_bytes
     };
-    if build_bytes > ctx.config.operator_budget_bytes / 2 {
+    if build_bytes > ctx.config.operator_budget_bytes() / 2 {
         return false;
     }
     let distinct = |stats: &trixdb_catalog::TableStats, column: usize| {

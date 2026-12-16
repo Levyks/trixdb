@@ -6,13 +6,12 @@ use sqlparser::ast::{
     Value as AstValue, visit_expressions,
 };
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use trixdb_core::{DataType, DbError, Value};
 
-use crate::catalog::{CatalogState, DefinitionKey, TableDef};
-use crate::dialect::BindConfig;
-use crate::dialect::normalize_ident;
+use trixdb_catalog::{CatalogState, DefinitionKey, TableDef};
 use trixdb_core::Dialect;
 use trixdb_core::datetime::{
     local_micros, now_micros, parse_interval_ds, parse_interval_ym, parse_timestamp,
@@ -20,13 +19,160 @@ use trixdb_core::datetime::{
 };
 use trixdb_ir::value::{coerce_value, hex_decode};
 
-use trixdb_frontend_support::lower::{LowerHost, SessionValue};
+use crate::lower::{LowerHost, SessionValue};
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExprKind, ExtractField, FrameBound,
     ScalarFunc, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey, WindowSpec,
     shift_bound_columns, value_to_i64,
 };
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
+
+/// Operations a SQL frontend performs while binding or lowering SQL syntax.
+/// The engine's closed frontend dispatch implements this; frontend-support
+/// owns the shared the expression binder and the traits that consume it.
+pub trait FrontendOps: Send + Sync {
+    fn grammar(&self) -> &'static dyn sqlparser::dialect::Dialect;
+    fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics;
+    fn diagnose(&self, fault: &trixdb_core::Fault) -> trixdb_core::Diagnostic;
+    fn normalize_ident(&self, ident: &Ident) -> String;
+    fn fold_unquoted(&self, name: &str) -> String;
+    fn object_name_parts(&self, name: &sqlparser::ast::ObjectName) -> Result<Vec<String>, DbError>;
+    fn resolve_schema_name(&self, parts: &[String], default_schema: &str) -> (String, String);
+    fn parse_select_query(&self, sql: &str) -> Result<sqlparser::ast::Query, DbError>;
+    fn parse_scalar_expression(&self, sql: &str) -> Result<Expr, DbError>;
+    fn builtin(&self, name: &str) -> Option<trixdb_ir::expr::BuiltinDef>;
+    fn is_system_value(&self, name: &str) -> bool;
+    fn lower_identifier(
+        &self,
+        host: &mut dyn LowerHost,
+        name: &str,
+        scope: &Scope,
+    ) -> Result<Option<BoundExpr>, DbError>;
+    fn lower_expression(
+        &self,
+        host: &mut dyn LowerHost,
+        expr: &Expr,
+        scope: &Scope,
+    ) -> Result<Option<BoundExpr>, DbError>;
+    fn lower_ordered_aggregate(
+        &self,
+        host: &mut dyn LowerHost,
+        function: &sqlparser::ast::Function,
+        name: &str,
+        scope: &Scope,
+    ) -> Result<AggregateSpec, DbError>;
+    fn default_arguments(&self, host: &dyn LowerHost, name: &str, args: &mut Vec<BoundExpr>);
+    fn lower_query<'a>(
+        &self,
+        query: &'a sqlparser::ast::Query,
+        shapes: &dyn crate::lower::RelationShapes,
+    ) -> Result<std::borrow::Cow<'a, sqlparser::ast::Query>, DbError>;
+    fn lower_table_factor(
+        &self,
+        factor: &sqlparser::ast::TableFactor,
+        shapes: &dyn crate::lower::RelationShapes,
+    ) -> Result<Option<sqlparser::ast::TableFactor>, DbError>;
+    fn lower_column(
+        &self,
+        column: &sqlparser::ast::ColumnDef,
+        hints: Option<&crate::ddl::OracleCreateHints>,
+    ) -> Result<crate::ddl::ColumnSpec, DbError>;
+    fn lower_constraint(
+        &self,
+        constraint: &sqlparser::ast::TableConstraint,
+    ) -> Result<crate::ddl::ConstraintSpec, DbError>;
+    fn lower_change(
+        &self,
+        column: &Ident,
+        data_type: Option<&AstDataType>,
+        options: &[&sqlparser::ast::ColumnOption],
+        default_on_null: bool,
+    ) -> Result<crate::ddl::ColumnChange, DbError>;
+    fn temporal_arithmetic(
+        &self,
+        written: (&Expr, &Expr),
+        op: &BinaryOperator,
+        left: BoundExpr,
+        right: BoundExpr,
+    ) -> Result<BoundExpr, (BoundExpr, BoundExpr)>;
+    fn is_ordered_aggregate(&self, name: &str) -> bool;
+    fn expression_heading(&self, text: &str, layout: &crate::bind::BindLayout) -> String;
+    fn is_nondeterministic_call(&self, name: &str) -> bool;
+    fn virtual_relation(
+        &self,
+        parts: &[String],
+    ) -> Option<Box<dyn trixdb_catalog::VirtualRelation>>;
+    fn data_type(&self, ast: &AstDataType) -> Result<DataType, DbError>;
+    fn split_statements(&self, sql: &str) -> Result<Vec<String>, DbError>;
+    fn procedural_entry<'a>(&self, sql: &'a str) -> Option<crate::script::ProceduralEntry<'a>>;
+    fn supports_account_statements(&self) -> bool;
+    fn source_span(&self, sql: &str, error: &DbError) -> trixdb_core::Span;
+    fn cached_expression(
+        &self,
+        catalog: &CatalogState,
+        key: DefinitionKey,
+        sql: &str,
+    ) -> Result<Arc<Expr>, DbError>;
+    fn expression_text(&self, source: &str, name: Option<&str>, expr: &Expr) -> String;
+    fn view_query_text(&self, source: &str, query: &sqlparser::ast::Query) -> String;
+}
+
+/// The session/config values the shared expression binder reads. Keeping the
+/// binder behind this port lets frontend-support depend on the language
+/// vocabulary without importing engine session state.
+pub trait BindConfig: std::fmt::Debug + Send + Sync {
+    fn frontend(&self) -> &dyn FrontendOps;
+    fn dialect(&self) -> Dialect;
+    fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics;
+    fn offset_at(&self, utc_micros: i64) -> i16;
+    fn time_zone_minutes(&self) -> i16;
+    fn time_zone_region(&self) -> Option<&str>;
+    fn last_insert_id(&self) -> u64;
+    fn row_count(&self) -> i64;
+    fn user(&self) -> &str;
+    fn user_id(&self) -> u64;
+    fn schema(&self) -> &str;
+    fn empty_string_as_null(&self) -> bool;
+    fn operator_budget_bytes(&self) -> u64;
+    fn routine_package(&self) -> Option<&str>;
+    fn spill(&self) -> Option<trixdb_ir::SpillPolicy>;
+    fn system_variable(&self, name: &str) -> Result<Value, DbError>;
+    fn user_variable(&self, name: &str) -> Value;
+    fn user_variables(&self) -> &BTreeMap<String, Value>;
+    fn system_variables(&self) -> &BTreeMap<String, Value>;
+    fn display_params(&self) -> &BTreeMap<String, String>;
+    fn display_parameter(&self, name: &str) -> Option<&str>;
+    fn date_format(&self) -> Option<&str>;
+    fn timestamp_format(&self) -> Option<&str>;
+    fn capture_creation(&self) -> trixdb_catalog::CreationContext;
+    fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame;
+    fn snapshot(&self) -> Arc<dyn BindConfig>;
+    fn view_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig>;
+    fn caller_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig>;
+    fn with_dialect(&self, dialect: Dialect) -> Arc<dyn BindConfig>;
+    fn scoped_config(
+        &self,
+        dialect: Option<Dialect>,
+        empty_string_as_null: Option<bool>,
+        schema: Option<&str>,
+    ) -> Arc<dyn BindConfig>;
+    fn normalize_ident(&self, ident: &Ident) -> String {
+        self.frontend().normalize_ident(ident)
+    }
+    fn object_name_parts(&self, name: &sqlparser::ast::ObjectName) -> Result<Vec<String>, DbError> {
+        self.frontend().object_name_parts(name)
+    }
+    fn resolve_schema_name(&self, parts: &[String]) -> (String, String) {
+        match parts {
+            [name] => (self.schema().to_string(), name.clone()),
+            [schema, name] => (schema.clone(), name.clone()),
+            _ => (
+                self.schema().to_string(),
+                parts.last().cloned().unwrap_or_default(),
+            ),
+        }
+    }
+}
 
 /// What a bound column default was built from: its text and everything of the
 /// caller's binding reads.
@@ -60,7 +206,7 @@ fn variable_values(expr: &Expr, config: &dyn BindConfig) -> Result<Vec<String>, 
         if ident.quote_style.is_some() {
             return ControlFlow::Continue(());
         }
-        let name = crate::dialect::normalize_ident(ident, config.dialect());
+        let name = config.frontend().normalize_ident(ident);
         let value = if let Some(variable) = name.strip_prefix("@@") {
             match config.system_variable(variable) {
                 Ok(value) => value,
@@ -91,7 +237,7 @@ struct BoundDefaults(Mutex<Vec<(DefaultSettings, Arc<BoundExpr>)>>);
 /// reads are left as runtime slots, which [`instantiate_default`] fills for
 /// each statement, and MySQL variables are part of the key. A form that folds
 /// any other session value is not kept.
-pub(crate) fn bound_default(
+pub fn bound_default(
     catalog: &CatalogState,
     table: &TableDef,
     column: usize,
@@ -139,11 +285,7 @@ pub(crate) fn bound_default(
     if let Some(bound) = stored {
         return Ok(bound);
     }
-    let mut binder = Binder::new(
-        &[],
-        config,
-        trixdb_frontend_support::bind::BindLayout::empty(),
-    );
+    let mut binder = Binder::new(&[], config, crate::bind::BindLayout::empty());
     binder.allow_sequence_refs = true;
     binder.capture_bind_slots = true;
     binder.slot_definition_values = true;
@@ -160,7 +302,7 @@ pub(crate) fn bound_default(
 
 /// A bound default with the values of this statement: `clock` is its instant,
 /// the rest comes from `config`, which is read only if the default needs it.
-pub(crate) fn instantiate_default(
+pub fn instantiate_default(
     expr: &BoundExpr,
     config: &dyn BindConfig,
     clock: i64,
@@ -210,7 +352,7 @@ pub struct ScalarSubqueryCapture {
 
 /// A bind value under the type its caller declared, when the value alone would
 /// be read as another type.
-pub(crate) fn typed_bind(value: Value, declared: Option<&DataType>) -> BoundExpr {
+pub fn typed_bind(value: Value, declared: Option<&DataType>) -> BoundExpr {
     let literal = BoundExpr::literal(value);
     match declared {
         Some(data_type) if literal.data_type() != *data_type => {
@@ -294,7 +436,7 @@ fn bind_extract_field(field: &DateTimeField) -> Result<ExtractField, DbError> {
 /// column's domain was resolved when it was defined; nothing is re-derived
 /// here, and no value is padded, narrowed or range-checked, because a
 /// comparison reads the literal as written.
-pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
+pub fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
     let data_type = side.data_type();
     if let ExprKind::Column { declared, .. } = side.node()
         && !declared.is_empty()
@@ -325,11 +467,11 @@ pub struct Binder<'a> {
     binds: &'a [Value],
     config: &'a dyn BindConfig,
     /// The frontend of this compilation, chosen once when it starts.
-    frontend: crate::dialect::Frontend,
+    frontend: &'a dyn FrontendOps,
     /// Lexical slot assignment fixed at parse time. The binder never
     /// allocates positions: every placeholder already carries an internal
     /// occurrence id, and this map is the only way to resolve it.
-    layout: &'a trixdb_frontend_support::bind::BindLayout,
+    layout: &'a crate::bind::BindLayout,
     /// Scalar subqueries captured during binding, in slot order. The planner
     /// drains this table after binding projection expressions.
     pub scalar_subqueries: Vec<ScalarSubqueryCapture>,
@@ -348,7 +490,7 @@ pub struct Binder<'a> {
     /// of the concatenated evaluation row.
     pub prior_scope: Option<(Scope, usize)>,
     /// `ORDER SIBLINGS BY` keys, taken by the CONNECT BY of the query block.
-    pub(crate) sibling_order: Option<Vec<sqlparser::ast::OrderByExpr>>,
+    pub sibling_order: Option<Vec<sqlparser::ast::OrderByExpr>>,
     /// Outer scope chain for binding a subquery body: when a column
     /// reference misses the inner scope, resolution cascades here and the
     /// hit substitutes a literal — the row value when evaluating, NULL when
@@ -379,7 +521,7 @@ pub struct Binder<'a> {
     /// With `capture_bind_slots`, also keeps MySQL `CURDATE()` and `USER()`
     /// free of bind-time values, and leaves variable reads to the caller's
     /// cache key, so a column default stays reusable.
-    pub(crate) slot_definition_values: bool,
+    pub slot_definition_values: bool,
     /// Set if binding observed constructs whose structure depends on the
     /// execution moment or bind value types (statement clock, temporal `+/-` bind).
     pub template_uncacheable: bool,
@@ -389,7 +531,7 @@ impl<'a> Binder<'a> {
     pub fn new(
         binds: &'a [Value],
         config: &'a dyn BindConfig,
-        layout: &'a trixdb_frontend_support::bind::BindLayout,
+        layout: &'a crate::bind::BindLayout,
     ) -> Self {
         Self {
             allow_sequence_refs: false,
@@ -413,7 +555,7 @@ impl<'a> Binder<'a> {
         }
     }
 
-    pub(crate) fn layout(&self) -> &trixdb_frontend_support::bind::BindLayout {
+    pub fn layout(&self) -> &crate::bind::BindLayout {
         self.layout
     }
 
@@ -473,7 +615,7 @@ impl<'a> Binder<'a> {
 
     pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
         // Vendor forms belong to the frontend; what it leaves is shared.
-        let frontend = self.frontend.clone();
+        let frontend = self.frontend;
         if let Some(bound) = frontend.lower_expression(self, expr, scope)? {
             return Ok(bound);
         }
@@ -878,7 +1020,7 @@ impl<'a> Binder<'a> {
 
     /// A column of an input row as the session reads it: a `WITH LOCAL TIME
     /// ZONE` instant is shown in the session zone.
-    pub(crate) fn column_read(&self, index: usize, column: &ScopeColumn) -> BoundExpr {
+    pub fn column_read(&self, index: usize, column: &ScopeColumn) -> BoundExpr {
         let column = BoundExpr::column(index, column.data_type.clone(), column.declared.clone());
         let minutes = self.config.time_zone_minutes();
         match column.data_type() {
@@ -908,9 +1050,9 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
-        let name = normalize_ident(ident, self.config.dialect());
+        let name = self.frontend.normalize_ident(ident);
         if ident.quote_style.is_none() {
-            let frontend = self.frontend.clone();
+            let frontend = self.frontend;
             if let Some(bound) = frontend.lower_identifier(self, &name, scope)? {
                 return Ok(bound);
             }
@@ -1017,7 +1159,7 @@ impl<'a> Binder<'a> {
         }
         let normalized = parts
             .iter()
-            .map(|part| normalize_ident(part, self.config.dialect()))
+            .map(|part| self.frontend.normalize_ident(part))
             .collect::<Vec<_>>();
         if normalized
             .last()
@@ -1098,7 +1240,7 @@ impl<'a> Binder<'a> {
                     return self.bind_placeholder_slot(text);
                 }
                 let value = self.bind_value_for_placeholder(text)?;
-                let declared = trixdb_frontend_support::bind::BindLayout::decode_internal(text)
+                let declared = crate::bind::BindLayout::decode_internal(text)
                     .and_then(|id| self.layout.occurrence(id))
                     .and_then(|occurrence| self.layout.declared_type(occurrence.slot as usize));
                 return Ok(typed_bind(value, declared));
@@ -1121,12 +1263,11 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_placeholder_slot(&self, text: &str) -> Result<BoundExpr, DbError> {
-        let id =
-            trixdb_frontend_support::bind::BindLayout::decode_internal(text).ok_or_else(|| {
-                DbError::Internal(format!(
-                    "placeholder `{text}` was not assigned a lexical occurrence at parse time"
-                ))
-            })?;
+        let id = crate::bind::BindLayout::decode_internal(text).ok_or_else(|| {
+            DbError::Internal(format!(
+                "placeholder `{text}` was not assigned a lexical occurrence at parse time"
+            ))
+        })?;
         let occurrence = self.layout.occurrence(id).ok_or_else(|| {
             DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
         })?;
@@ -1140,23 +1281,20 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {
-        let id =
-            trixdb_frontend_support::bind::BindLayout::decode_internal(text).ok_or_else(|| {
-                DbError::Internal(format!(
-                    "placeholder `{text}` was not assigned a lexical occurrence at parse time"
-                ))
-            })?;
+        let id = crate::bind::BindLayout::decode_internal(text).ok_or_else(|| {
+            DbError::Internal(format!(
+                "placeholder `{text}` was not assigned a lexical occurrence at parse time"
+            ))
+        })?;
         let occurrence = self.layout.occurrence(id).ok_or_else(|| {
             DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
         })?;
         let index = occurrence.slot as usize;
         let Some(value) = self.binds.get(index) else {
             let label = match &occurrence.label {
-                trixdb_frontend_support::bind::BindLabel::Numbered(number) => format!(":{number}"),
-                trixdb_frontend_support::bind::BindLabel::Named { spelling, .. } => {
-                    spelling.clone()
-                }
-                trixdb_frontend_support::bind::BindLabel::Anonymous => "?".to_string(),
+                crate::bind::BindLabel::Numbered(number) => format!(":{number}"),
+                crate::bind::BindLabel::Named { spelling, .. } => spelling.clone(),
+                crate::bind::BindLabel::Anonymous => "?".to_string(),
             };
             return Err(DbError::TypeMismatch(format!(
                 "bind `{label}` requires value at index {index}, but only {} values were supplied",
@@ -1191,7 +1329,7 @@ impl<'a> Binder<'a> {
         name: &str,
         scope: &Scope,
     ) -> Result<AggregateSpec, DbError> {
-        let frontend = self.frontend.clone();
+        let frontend = self.frontend;
         frontend.lower_ordered_aggregate(self, function, name, scope)
     }
 
@@ -1434,7 +1572,7 @@ impl<'a> Binder<'a> {
         }
 
         let mut args = self.arguments(function, scope)?;
-        let frontend = self.frontend.clone();
+        let frontend = self.frontend;
         frontend.default_arguments(self, &name, &mut args);
         let Some(def) = def else {
             return Err(DbError::Unsupported(format!(
@@ -1684,346 +1822,4 @@ fn ir_binary_op(op: &BinaryOperator) -> Result<BinaryOp, DbError> {
             )));
         }
     })
-}
-
-#[cfg(test)]
-mod builtin_tests {
-    use crate::LanguageState;
-    use crate::expr::Binder;
-    use sqlparser::ast::{SelectItem, SetExpr, Statement};
-    use sqlparser::dialect::{MySqlDialect, OracleDialect};
-    use sqlparser::parser::Parser;
-    use trixdb_core::Dialect;
-    use trixdb_core::{DbError, Decimal, Row, Value};
-    use trixdb_frontend_support::bind::BindLayout;
-    use trixdb_ir::Scope;
-
-    fn eval_sql(dialect: Dialect, sql: &str) -> Result<Value, DbError> {
-        let config = match dialect {
-            Dialect::Oracle => LanguageState::oracle(),
-            Dialect::MySql => LanguageState::mysql(),
-        };
-        let stmts = match dialect {
-            Dialect::Oracle => Parser::parse_sql(&OracleDialect {}, sql).unwrap(),
-            Dialect::MySql => Parser::parse_sql(&MySqlDialect {}, sql).unwrap(),
-        };
-        let Statement::Query(query) = &stmts[0] else {
-            panic!("expected SELECT");
-        };
-        let SetExpr::Select(select) = query.body.as_ref() else {
-            panic!("expected Select");
-        };
-        let SelectItem::UnnamedExpr(expr) = &select.projection[0] else {
-            panic!("expected unnamed expr");
-        };
-        let layout = BindLayout::default();
-        let mut binder = Binder::new(&[], &config, &layout);
-        let bound = binder.bind(expr, &Scope::empty_row())?;
-        bound.eval(&Row::new(vec![]))
-    }
-
-    #[test]
-    fn trim_ltrim_rtrim_and_strings() {
-        for dialect in [Dialect::Oracle, Dialect::MySql] {
-            assert_eq!(
-                eval_sql(dialect, "SELECT TRIM('  hello  ') FROM dual").unwrap(),
-                Value::Varchar("hello".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT TRIM(BOTH 'x' FROM 'xxhelloxx') FROM dual").unwrap(),
-                Value::Varchar("hello".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT TRIM(LEADING '0' FROM '00420') FROM dual").unwrap(),
-                Value::Varchar("420".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT TRIM(TRAILING '!' FROM '!hi!!') FROM dual").unwrap(),
-                Value::Varchar("!hi".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT LTRIM('xxabc', 'x') FROM dual").unwrap(),
-                Value::Varchar("abc".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT RTRIM('abcyx', 'xy') FROM dual").unwrap(),
-                Value::Varchar("abc".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT LPAD('42', 5, '0') FROM dual").unwrap(),
-                Value::Varchar("00042".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT RPAD('hi', 5, '._') FROM dual").unwrap(),
-                Value::Varchar("hi._.".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT LEFT('abcdef', 3) FROM dual").unwrap(),
-                Value::Varchar("abc".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT RIGHT('abcdef', 2) FROM dual").unwrap(),
-                Value::Varchar("ef".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT INITCAP('hELLO wORLD-test') FROM dual").unwrap(),
-                Value::Varchar("Hello World-Test".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT ASCII('A') FROM dual").unwrap(),
-                Value::Int64(65)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT REVERSE('stressed') FROM dual").unwrap(),
-                Value::Varchar("desserts".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT POSITION('lo' IN 'hello') FROM dual").unwrap(),
-                Value::Int64(4)
-            );
-        }
-
-        // Dialect-specific REPLACE empty/NULL & CHR/CHAR & INSTR
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT REPLACE('abc', 'b', '') FROM dual").unwrap(),
-            Value::Varchar("ac".into())
-        );
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT REPLACE('abc', 'b') FROM dual").unwrap(),
-            Value::Varchar("ac".into())
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT REPLACE('abc', 'b', '')").unwrap(),
-            Value::Varchar("ac".into())
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT REPLACE('abc', 'b', NULL)").unwrap(),
-            Value::Null
-        );
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT CHR(65) FROM dual").unwrap(),
-            Value::Varchar("A".into())
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT CHAR(72, 105)").unwrap(),
-            Value::Varchar("Hi".into())
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT INSTR('CORPORATE FLOOR', 'OR', -3, 2) FROM dual"
-            )
-            .unwrap(),
-            Value::Int64(2)
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT INSTR('foobarbar', 'bar')").unwrap(),
-            Value::Int64(4)
-        );
-    }
-
-    #[test]
-    fn math_nulls_and_conditionals() {
-        for dialect in [Dialect::Oracle, Dialect::MySql] {
-            assert_eq!(
-                eval_sql(dialect, "SELECT ROUND(12.345, 2) FROM dual").unwrap(),
-                Value::Decimal(Decimal::new(1235, 2))
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT ROUND(155, -1) FROM dual").unwrap(),
-                Value::Int64(160)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT FLOOR(-2.3) FROM dual").unwrap(),
-                Value::Decimal(Decimal::new(-3, 0))
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT CEIL(-2.3) FROM dual").unwrap(),
-                Value::Decimal(Decimal::new(-2, 0))
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT CEILING(2.1) FROM dual").unwrap(),
-                Value::Decimal(Decimal::new(3, 0))
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT ABS(-42) FROM dual").unwrap(),
-                Value::Int64(42)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT MOD(10, 3) FROM dual").unwrap(),
-                Value::Int64(1)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT POWER(2, 3) FROM dual").unwrap(),
-                Value::Float64(8.0)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT POW(3, 2) FROM dual").unwrap(),
-                Value::Float64(9.0)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT SQRT(9) FROM dual").unwrap(),
-                Value::Float64(3.0)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT SIGN(-7) FROM dual").unwrap(),
-                Value::Int64(-1)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT GREATEST(1, 5, 3) FROM dual").unwrap(),
-                Value::Int64(5)
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT LEAST(1, NULL, 3) FROM dual").unwrap(),
-                Value::Null
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT NULLIF(5, 5) FROM dual").unwrap(),
-                Value::Null
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT NULLIF(5, 6) FROM dual").unwrap(),
-                Value::Int64(5)
-            );
-        }
-
-        // Dialect-specific MOD(x, 0), SQRT(-1), NVL2, IFNULL, IF
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT MOD(10, 0) FROM dual").unwrap(),
-            Value::Int64(10)
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT MOD(10, 0)").unwrap(),
-            Value::Null
-        );
-        assert!(eval_sql(Dialect::Oracle, "SELECT SQRT(-1) FROM dual").is_err());
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT SQRT(-1)").unwrap(),
-            Value::Null
-        );
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT NVL2(1, 'yes', 'no') FROM dual").unwrap(),
-            Value::Varchar("yes".into())
-        );
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT NVL2(NULL, 'yes', 'no') FROM dual").unwrap(),
-            Value::Varchar("no".into())
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT IFNULL(NULL, 9)").unwrap(),
-            Value::Int64(9)
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT IF(1 > 0, 'ok', 'bad')").unwrap(),
-            Value::Varchar("ok".into())
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT IF(NULL, 'ok', 'bad')").unwrap(),
-            Value::Varchar("bad".into())
-        );
-    }
-
-    #[test]
-    fn oracle_conversions_dates_and_arithmetic() {
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT TO_NUMBER('42') FROM dual").unwrap(),
-            Value::Int64(42)
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT TO_NUMBER('$1,234.50', '$999,999.99') FROM dual"
-            )
-            .unwrap(),
-            Value::Decimal(Decimal::new(123450, 2))
-        );
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT TO_NUMBER('FF', 'XX') FROM dual").unwrap(),
-            Value::Int64(255)
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT TO_TIMESTAMP('2024-02-29 12:30:45.123456', 'YYYY-MM-DD HH24:MI:SS.FF6') FROM dual"
-            )
-            .unwrap(),
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT TIMESTAMP '2024-02-29 12:30:45.123456' FROM dual"
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT ADD_MONTHS(DATE '2024-01-31', 1) FROM dual"
-            )
-            .unwrap(),
-            eval_sql(Dialect::Oracle, "SELECT DATE '2024-02-29' FROM dual").unwrap()
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT LAST_DAY(TIMESTAMP '2024-02-10 15:30:00') FROM dual"
-            )
-            .unwrap(),
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT TIMESTAMP '2024-02-29 15:30:00' FROM dual"
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            eval_sql(Dialect::MySql, "SELECT LAST_DAY('2024-02-10 15:30:00')").unwrap(),
-            eval_sql(Dialect::MySql, "SELECT DATE '2024-02-29'").unwrap()
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT EXTRACT(YEAR FROM DATE '2024-07-15') FROM dual"
-            )
-            .unwrap(),
-            Value::Int64(2024)
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::MySql,
-                "SELECT EXTRACT(MONTH FROM TIMESTAMP '2024-07-15 10:20:30')"
-            )
-            .unwrap(),
-            Value::Int64(7)
-        );
-        assert_eq!(
-            eval_sql(Dialect::Oracle, "SELECT DATE '2024-01-01' + 0.5 FROM dual").unwrap(),
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT TIMESTAMP '2024-01-01 12:00:00' FROM dual"
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT DATE '2024-01-05' - DATE '2024-01-01' FROM dual"
-            )
-            .unwrap(),
-            Value::Decimal(Decimal::from(4))
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT TIMESTAMP '2024-01-02 12:00:00' - TIMESTAMP '2024-01-01 00:00:00' FROM dual"
-            )
-            .unwrap(),
-            Value::IntervalDs(129_600_000_000)
-        );
-        assert_eq!(
-            eval_sql(
-                Dialect::Oracle,
-                "SELECT CAST(TIMESTAMP '2024-01-02 12:00:00' AS DATE) - DATE '2024-01-01' FROM dual"
-            )
-            .unwrap(),
-            Value::Decimal(Decimal::new(15, 1))
-        );
-    }
 }

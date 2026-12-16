@@ -191,7 +191,8 @@ fn bind_checks(table: &TableDef, output: &dyn DefinitionNotes) -> Result<Vec<Bou
         .filter(|check| check.state.enabled)
         .map(|check| {
             let creation = check.creation.as_ref().unwrap_or(&table.creation);
-            let config: &dyn BindConfig = creation;
+            let binding = crate::dialect::creation_binding(creation);
+            let config: &dyn BindConfig = &binding;
             let mut binder = Binder::new(
                 &[],
                 config,

@@ -32,14 +32,15 @@ use crate::catalog::{
 };
 use crate::config::LanguageState;
 use crate::constraints::referencing;
-use crate::dialect::normalize_ident;
 use crate::dialect::oracle::raise;
-use crate::dialect::{BindConfig, object_name_parts, resolve_schema_name};
+use crate::dialect::{BindConfig, resolve_schema_name};
 use crate::expr::Binder;
 use crate::keyutil::{
     all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
     unique_index_guard_range,
 };
+use crate::parser::normalize_ident;
+use crate::parser::object_name_parts;
 use crate::planner::{ReadContext, collect_planned_maybe_deferred, plan_query};
 use crate::rowstore::drop_partition_data_and_metadata;
 use trixdb_dialect_oracle::ddl::{
@@ -650,7 +651,7 @@ pub fn create_table_with_hints(
         }
         constraints.extend(spec.constraints);
         let mut column = ColumnDef::visible(spec.name, data_type, spec.nullable)?;
-        column.spelling = crate::dialect::raw_spelling(&ast_column.name);
+        column.spelling = crate::parser::raw_spelling(&ast_column.name);
         if let Some(declared_type) = spec.declared_type {
             column.set_declared(declared_type)?;
         }
@@ -930,7 +931,7 @@ pub fn create_table_with_hints(
     let mut table = TableDef {
         id: table_id,
         schema,
-        spelling: crate::dialect::raw_object_spelling(&create.name).unwrap_or_default(),
+        spelling: crate::parser::raw_object_spelling(&create.name).unwrap_or_default(),
         name,
         columns,
         primary_key,
@@ -1035,7 +1036,7 @@ fn create_table_like(
     table.id = table_id;
     table.schema = schema.clone();
     table.name = name;
-    table.spelling = crate::dialect::raw_object_spelling(&create.name).unwrap_or_default();
+    table.spelling = crate::parser::raw_object_spelling(&create.name).unwrap_or_default();
     table.creation = crate::config::CreationContext::capture(config);
     table.definition_version = 0;
     table.dependencies.clear();
@@ -1295,7 +1296,7 @@ pub fn create_table_as_select(
                 });
                 (
                     spec.name,
-                    crate::dialect::raw_spelling(&ast_col.name),
+                    crate::parser::raw_spelling(&ast_col.name),
                     spec.data_type.unwrap_or_else(|| meta.data_type.clone()),
                     spec.nullable,
                     default_sql,
@@ -1518,7 +1519,7 @@ pub fn create_table_as_select(
     let mut table = TableDef {
         id: table_id,
         schema,
-        spelling: crate::dialect::raw_object_spelling(&create.name).unwrap_or_default(),
+        spelling: crate::parser::raw_object_spelling(&create.name).unwrap_or_default(),
         name,
         columns,
         primary_key,
@@ -1724,7 +1725,7 @@ pub fn create_view(
     }
     let parts = object_name_parts(&create.name, config)?;
     let (schema, name) = resolve_schema_name(&parts, config);
-    let view_spelling = crate::dialect::raw_object_spelling(&create.name);
+    let view_spelling = crate::parser::raw_object_spelling(&create.name);
     if catalog.table(&schema, &name).is_some() {
         return Err(DbError::TableAlreadyExists(format!(
             "table {schema}.{name} already uses this object name"
@@ -1987,7 +1988,7 @@ pub fn create_index(
         unique: create.unique,
         kind: crate::catalog::IndexKind::Secondary,
         nulls: config.semantics().unique_nulls,
-        spelling: crate::dialect::raw_object_spelling(name_object).unwrap_or_default(),
+        spelling: crate::parser::raw_object_spelling(name_object).unwrap_or_default(),
         // A standalone CREATE [UNIQUE] INDEX is never a constraint — Oracle
         // and MySQL agree: only in-table declarations produce constraint rows.
         constraint: None,
@@ -3172,10 +3173,11 @@ pub fn alter_table(
                 options,
                 ..
             } => {
+                let options: Vec<&sqlparser::ast::ColumnOption> = options.iter().collect();
                 let change =
                     config
                         .frontend()
-                        .lower_change(col_name, Some(data_type), options, false)?;
+                        .lower_change(col_name, Some(data_type), &options, false)?;
                 alter_modify_columns(
                     txn,
                     catalog,
@@ -3309,10 +3311,12 @@ pub fn alter_table_oracle(
                 let changes = cols
                     .iter()
                     .map(|item| {
+                        let options: Vec<&sqlparser::ast::ColumnOption> =
+                            item.options.iter().map(|def| &def.option).collect();
                         config.frontend().lower_change(
                             &item.name,
                             item.data_type.as_ref(),
-                            item.options.iter().map(|def| &def.option),
+                            &options,
                             item.default_on_null,
                         )
                     })
@@ -3750,7 +3754,7 @@ fn alter_add_columns(
 
         shift_slots_for_insert(table, insert_pos);
         let mut new_col = ColumnDef::visible(col_name.clone(), data_type, nullable)?;
-        new_col.spelling = crate::dialect::raw_spelling(&ast_col.name);
+        new_col.spelling = crate::parser::raw_spelling(&ast_col.name);
         if let Some(declared_type) = spec.declared_type {
             new_col.set_declared(declared_type)?;
         }
@@ -4808,12 +4812,9 @@ fn alter_column_op(
             Ok(())
         }
         AlterColumnOperation::SetDataType { data_type, .. } => {
-            let mut m = config.frontend().lower_change(
-                column_name,
-                Some(data_type),
-                std::iter::empty(),
-                false,
-            )?;
+            let mut m = config
+                .frontend()
+                .lower_change(column_name, Some(data_type), &[], false)?;
             m.name = col_name.clone();
             alter_modify_columns(txn, _catalog, config, table, extras, &[m], source)
         }
@@ -4844,7 +4845,7 @@ fn alter_rename_column(
         return Err(DbError::ColumnAlreadyExists(new_name.to_string()));
     }
     table.columns[col_idx].name = new_name.clone();
-    table.columns[col_idx].spelling = crate::dialect::raw_spelling(new_ident);
+    table.columns[col_idx].spelling = crate::parser::raw_spelling(new_ident);
     if let Some(ext) = extras.columns.remove(&old_name) {
         extras.columns.insert(new_name.clone(), ext);
     }
@@ -4910,7 +4911,7 @@ fn alter_rename_table(
     }
     txn.delete(0, key_codec::meta_name_index_key(&table.schema, &old_name));
     table.name = new_name;
-    table.spelling = crate::dialect::raw_object_spelling(target_name).unwrap_or_default();
+    table.spelling = crate::parser::raw_object_spelling(target_name).unwrap_or_default();
     Ok(())
 }
 
@@ -4972,7 +4973,7 @@ pub fn rename_tables(
             old_name,
             new_schema,
             new_name,
-            spelling: crate::dialect::raw_object_spelling(&entry.new_name).unwrap_or_default(),
+            spelling: crate::parser::raw_object_spelling(&entry.new_name).unwrap_or_default(),
             table: source.as_ref().clone(),
             table_comment,
             column_comments,

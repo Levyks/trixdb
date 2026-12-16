@@ -220,10 +220,10 @@ fn compile_node(
             output_schema: _,
         } => Lowered::unordered(Node::Nested(Box::new(compile_block(query, ctx)?))),
         LogicalPlan::View(view) => {
-            let view_ctx = view_context(ctx, &view.env, &view.view);
+            let view_ctx = view_context(ctx, view.env.as_ref(), &view.view);
             Lowered::unordered(Node::View {
                 view: Arc::clone(&view.view),
-                env: Box::new(view.env.clone()),
+                env: view.env.clone(),
                 query: Box::new(compile_block(&view.query, &view_ctx)?),
             })
         }

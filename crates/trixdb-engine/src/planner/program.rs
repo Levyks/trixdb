@@ -15,7 +15,7 @@ use trixdb_planner::access::{AccessTemplate, BoundAccess};
 use trixdb_planner::simplify;
 
 use crate::catalog::TableDef;
-use crate::config::LanguageState;
+use crate::dialect::BindConfig;
 use trixdb_ir::expr::{
     AggregateSpec, BoundExpr, ExprKind, ExprRef, HierarchyExtras, HierarchyPath, SortKey,
     WindowFunc, WindowSpec, child_exprs,
@@ -198,7 +198,7 @@ pub(crate) struct Frame<'a> {
     binds: &'a [Value],
     /// The enclosing block's row, for a correlated program.
     outer: &'a [Value],
-    config: &'a LanguageState,
+    config: &'a dyn BindConfig,
     slots: Option<&'a trixdb_ir::RuntimeSlotFrame>,
 }
 
@@ -215,7 +215,7 @@ impl<'a> Frame<'a> {
     /// A frame over values the caller captured itself.
     pub(crate) fn with_values(
         binds: &'a [Value],
-        config: &'a LanguageState,
+        config: &'a dyn BindConfig,
         slots: &'a trixdb_ir::RuntimeSlotFrame,
     ) -> Self {
         Self {
@@ -321,7 +321,7 @@ impl<'a> Frame<'a> {
                 )));
             };
             let normalized = match raw {
-                Value::Varchar(s) if self.config.empty_string_as_null && s.is_empty() => {
+                Value::Varchar(s) if self.config.empty_string_as_null() && s.is_empty() => {
                     Value::Null
                 }
                 other => other.clone(),

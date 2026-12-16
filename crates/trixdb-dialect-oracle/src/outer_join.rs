@@ -25,7 +25,7 @@ fn ora(code: u32, message: &str) -> DbError {
 /// `query` with every `(+)` block rewritten; borrowed when it has none.
 pub fn lower_query<'a>(
     query: &'a Query,
-    shapes: &impl RelationShapes,
+    shapes: &dyn RelationShapes,
 ) -> Result<Cow<'a, Query>, DbError> {
     if !has_operator(query) {
         return Ok(Cow::Borrowed(query));
@@ -56,12 +56,12 @@ fn has_operator(query: &Query) -> bool {
     Visit::visit(query, &mut Probe).is_break()
 }
 
-struct Lowering<'a, S> {
-    shapes: &'a S,
+struct Lowering<'a> {
+    shapes: &'a dyn RelationShapes,
     error: Option<DbError>,
 }
 
-impl<S: RelationShapes> VisitorMut for Lowering<'_, S> {
+impl VisitorMut for Lowering<'_> {
     type Break = ();
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
@@ -77,7 +77,7 @@ impl<S: RelationShapes> VisitorMut for Lowering<'_, S> {
 
 /// Column names a FROM factor exposes, for attributing unqualified names
 /// inside `(+)` predicates.
-fn factor_columns(shapes: &impl RelationShapes, factor: &TableFactor) -> Option<Vec<String>> {
+fn factor_columns(shapes: &dyn RelationShapes, factor: &TableFactor) -> Option<Vec<String>> {
     let TableFactor::Table { name, .. } = factor else {
         return None;
     };
@@ -255,7 +255,7 @@ fn reject_marked_shape(expr: &Expr) -> Result<(), DbError> {
     error.map_or(Ok(()), Err)
 }
 
-fn lower_outer_joins(select: &mut Select, shapes: &impl RelationShapes) -> Result<(), DbError> {
+fn lower_outer_joins(select: &mut Select, shapes: &dyn RelationShapes) -> Result<(), DbError> {
     let Some(selection) = select.selection.as_ref().filter(|e| has_marker(e)) else {
         return Ok(());
     };

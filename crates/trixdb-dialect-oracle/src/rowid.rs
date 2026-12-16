@@ -110,7 +110,7 @@ pub fn lower_table_expr<'a>(
 /// to the columns that hold them; borrowed when it names neither.
 pub fn lower_query<'a>(
     query: &'a Query,
-    shapes: &impl RelationShapes,
+    shapes: &dyn RelationShapes,
 ) -> Result<Cow<'a, Query>, DbError> {
     if !(mentions_rowid(query) || has_call(query)) {
         return Ok(Cow::Borrowed(query));
@@ -131,8 +131,8 @@ struct Frame {
     address: RowAddress,
 }
 
-struct Lowering<'a, S> {
-    shapes: &'a S,
+struct Lowering<'a> {
+    shapes: &'a dyn RelationShapes,
     frames: Vec<Vec<Frame>>,
 }
 
@@ -155,7 +155,7 @@ fn parse(sql: &str) -> Expr {
         .expect("generated ROWID expression parses")
 }
 
-impl<S: RelationShapes> Lowering<'_, S> {
+impl Lowering<'_> {
     fn frames_for_query(&self, query: &Query) -> Vec<Frame> {
         let SetExpr::Select(select) = query.body.as_ref() else {
             return Vec::new();
@@ -223,7 +223,7 @@ impl<S: RelationShapes> Lowering<'_, S> {
     }
 }
 
-impl<S: RelationShapes> VisitorMut for Lowering<'_, S> {
+impl VisitorMut for Lowering<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {

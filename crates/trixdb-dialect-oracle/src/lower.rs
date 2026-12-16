@@ -22,7 +22,11 @@ fn as_date(expr: BoundExpr) -> BoundExpr {
 
 /// An unquoted name read without parentheses; `name` is its folded spelling.
 /// `None` leaves it to column resolution.
-pub fn identifier<H: LowerHost>(host: &mut H, name: &str, scope: &Scope) -> Option<BoundExpr> {
+pub fn identifier<H: LowerHost + ?Sized>(
+    host: &mut H,
+    name: &str,
+    scope: &Scope,
+) -> Option<BoundExpr> {
     // A column shadows `UID` and `USER`.
     let shadowed = || scope.resolve(None, name).is_ok();
     Some(match name {
@@ -41,7 +45,7 @@ pub fn identifier<H: LowerHost>(host: &mut H, name: &str, scope: &Scope) -> Opti
 }
 
 /// The Oracle forms of `expr`; `None` leaves it to the shared binder.
-pub fn expression<H: LowerHost>(
+pub fn expression<H: LowerHost + ?Sized>(
     host: &mut H,
     expr: &Expr,
     scope: &Scope,
@@ -67,7 +71,7 @@ pub fn expression<H: LowerHost>(
     }
 }
 
-fn call<H: LowerHost>(
+fn call<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     scope: &Scope,
@@ -102,7 +106,7 @@ fn call<H: LowerHost>(
     })
 }
 
-fn json<H: LowerHost>(
+fn json<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     name: &str,
@@ -133,7 +137,7 @@ fn json<H: LowerHost>(
 
 /// The `DBMS_LOB` readers, which are the string builtins on this engine's
 /// character values. `SUBSTR` takes the amount before the offset.
-fn dbms_lob<H: LowerHost>(
+fn dbms_lob<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     name: &str,
@@ -165,7 +169,7 @@ fn dbms_lob<H: LowerHost>(
 }
 
 /// `SYS_CONTEXT('USERENV', key)` for the keys the engine can answer.
-fn sys_context<H: LowerHost>(
+fn sys_context<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     scope: &Scope,
@@ -203,7 +207,7 @@ fn sys_context<H: LowerHost>(
 }
 
 /// A conversion without a format uses the session's NLS format.
-pub fn default_arguments<H: LowerHost>(host: &H, name: &str, args: &mut Vec<BoundExpr>) {
+pub fn default_arguments<H: LowerHost + ?Sized>(host: &H, name: &str, args: &mut Vec<BoundExpr>) {
     if args.len() != 1 {
         return;
     }
@@ -293,7 +297,7 @@ fn is_timestamp(written: &Expr, bound: &BoundExpr) -> bool {
 }
 
 /// `LISTAGG`, `MEDIAN`, the percentiles and `KEEP (DENSE_RANK ...)`.
-pub fn ordered_aggregate<H: LowerHost>(
+pub fn ordered_aggregate<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     name: &str,

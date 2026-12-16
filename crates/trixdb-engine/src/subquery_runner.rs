@@ -19,7 +19,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_dialect_oracle::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode, UnitIdentity};
 use trixdb_dialect_oracle::routine::{GET_DDL, resolve_callable};
 
-use crate::config::LanguageState;
+use crate::dialect::BindConfig;
 use crate::expr::ScalarSubqueryCapture;
 use crate::planner::subquery::PlannedSubqueryCapture;
 use crate::planner::{ReadContext, analyze_query_column_usage};
@@ -38,7 +38,7 @@ pub struct ScalarSubqueryRuntime {
     pub storage: trixdb_storage::Storage,
     pub catalog: std::sync::Arc<crate::catalog::CatalogState>,
     pub frozen: std::sync::Arc<trixdb_storage::FrozenReadView>,
-    pub config: crate::LanguageState,
+    pub config: std::sync::Arc<dyn BindConfig>,
     pub binds: Vec<Value>,
     pub layout: trixdb_frontend_support::bind::BindLayout,
     pub cancel: trixdb_core::cancel::Cancel,
@@ -153,7 +153,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             txn,
             frozen: &self.runtime.frozen,
             catalog: &self.runtime.catalog,
-            config: &self.runtime.config,
+            config: self.runtime.config.as_ref(),
             binds: &self.runtime.binds,
             layout: &self.runtime.layout,
             partition_trace: None,
@@ -201,7 +201,7 @@ impl SubqueryRunner for AstSubqueryRunner {
                 txn,
                 &self.runtime.frozen,
                 &self.runtime.catalog,
-                &self.runtime.config,
+                self.runtime.config.as_ref(),
                 &self.runtime.binds,
                 Some(&row.values[..outer_len]),
                 row_limit,
@@ -228,7 +228,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             txn,
             frozen: &self.runtime.frozen,
             catalog: &self.runtime.catalog,
-            config: &self.runtime.config,
+            config: self.runtime.config.as_ref(),
             binds: &self.runtime.binds,
             layout: &self.runtime.layout,
             partition_trace: None,
@@ -339,7 +339,7 @@ struct ReadOnlyHost<'a> {
 impl PlsqlHost for ReadOnlyHost<'_> {
     fn numbered_binds(&self) -> bool {
         self.frames
-            .config(&self.runtime.config)
+            .config_dyn(self.runtime.config.as_ref())
             .semantics()
             .numbered_binds
     }
@@ -353,8 +353,8 @@ impl PlsqlHost for ReadOnlyHost<'_> {
         // definition's language/schema context, independent of the caller's
         // dialect (G13.B/C).
         let frame = Arc::clone(self.frames.current());
-        let config = self.frames.config(&self.runtime.config);
-        let parsed = crate::parser::parse_statement(sql, config.dialect)?;
+        let config = self.frames.config_dyn(self.runtime.config.as_ref());
+        let parsed = crate::parser::parse_statement(sql, config.dialect())?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
             return Err(DbError::DmlInQuery);
         };
@@ -362,12 +362,12 @@ impl PlsqlHost for ReadOnlyHost<'_> {
         // function's owner, on the security view of the calling statement.
         frame
             .rights
-            .check_statement(&frame.security, &parsed, &config)?;
+            .check_statement(&frame.security, &parsed, config.as_ref())?;
         let ctx = ReadContext {
             txn: self.txn,
             frozen: &self.runtime.frozen,
             catalog: &self.runtime.catalog,
-            config: &config,
+            config: config.as_ref(),
             binds,
             layout: &parsed.bind_layout,
             partition_trace: None,
@@ -406,13 +406,13 @@ impl PlsqlHost for ReadOnlyHost<'_> {
     }
 
     fn schema_name(&self) -> &str {
-        self.frames.schema(&self.runtime.config.schema)
+        self.frames.schema(self.runtime.config.schema())
     }
 
     fn stored_subprogram(&mut self, name: &str) -> Result<Option<StoredCode>, DbError> {
         Ok(resolve_callable(
             &self.runtime.catalog,
-            self.frames.schema(&self.runtime.config.schema),
+            self.frames.schema(self.runtime.config.schema()),
             &name.to_uppercase(),
         ))
     }
@@ -442,7 +442,7 @@ pub(crate) struct DmlSubqueryEvaluator<'a> {
     frozen: &'a std::sync::Arc<FrozenReadView>,
     catalog_pin: std::sync::Arc<crate::catalog::CatalogState>,
     storage: Option<&'a Storage>,
-    config: &'a LanguageState,
+    config: &'a dyn BindConfig,
     binds: &'a [Value],
     layout: &'a trixdb_frontend_support::bind::BindLayout,
     cancel: &'a trixdb_core::cancel::Cancel,
@@ -459,7 +459,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         txn: &Transaction,
         frozen: &Arc<FrozenReadView>,
         catalog: &crate::catalog::CatalogState,
-        config: &LanguageState,
+        config: &dyn BindConfig,
         binds: &[Value],
         layout: &trixdb_frontend_support::bind::BindLayout,
         cancel: trixdb_core::cancel::Cancel,
@@ -501,7 +501,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         frozen: &'a std::sync::Arc<FrozenReadView>,
         catalog: &'a crate::catalog::CatalogState,
         storage: Option<&'a Storage>,
-        config: &'a LanguageState,
+        config: &'a dyn BindConfig,
         binds: &'a [Value],
         layout: &'a trixdb_frontend_support::bind::BindLayout,
         cancel: &'a trixdb_core::cancel::Cancel,
@@ -522,7 +522,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         frozen: &'a std::sync::Arc<FrozenReadView>,
         catalog: &'a crate::catalog::CatalogState,
         storage: Option<&'a Storage>,
-        config: &'a LanguageState,
+        config: &'a dyn BindConfig,
         binds: &'a [Value],
         layout: &'a trixdb_frontend_support::bind::BindLayout,
         cancel: &'a trixdb_core::cancel::Cancel,
@@ -567,7 +567,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 slots: None,
                 virtual_relation: crate::sysrel::open_relation,
             };
-            let usage = analyze_query_column_usage(effective_query, config.dialect);
+            let usage = analyze_query_column_usage(effective_query, config.dialect());
             let probe_logical =
                 crate::planner::bind::bind_query(effective_query, &probe_ctx, &usage)?;
             // The probe already reported any bind error.
@@ -584,7 +584,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             }
             let data_type = match &routine_name {
                 Some(name) => {
-                    trixdb_dialect_oracle::routine::return_type(catalog, &config.schema, name)?
+                    trixdb_dialect_oracle::routine::return_type(catalog, config.schema(), name)?
                 }
                 None => probe_schema[0].data_type.clone(),
             };
@@ -678,7 +678,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                     .ok_or_else(|| DbError::Internal("routine call without storage".into()))?,
                 catalog: std::sync::Arc::clone(&self.catalog_pin),
                 frozen: std::sync::Arc::clone(self.frozen),
-                config: self.config.clone(),
+                config: self.config.snapshot(),
                 binds: self.binds.to_vec(),
                 layout: self.layout.clone(),
                 cancel: self.cancel.clone(),
@@ -803,7 +803,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         let planned = spec.open(&ctx)?;
         let mut limits = trixdb_executor::operators::OperatorLimits::new(
             self.cancel.clone(),
-            self.config.operator_budget_bytes,
+            self.config.operator_budget_bytes(),
         );
         let mut exec = planned.exec;
         let mut values = Vec::new();

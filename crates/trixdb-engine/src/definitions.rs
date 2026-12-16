@@ -62,7 +62,7 @@ fn resolve_query(
     let _ = query.visit(&mut relations);
     let mut valid = true;
     for name in &relations.names {
-        let Ok(parts) = crate::dialect::object_name_parts(name, &config) else {
+        let Ok(parts) = crate::parser::object_name_parts(name, &config) else {
             valid = false;
             continue;
         };
@@ -118,14 +118,14 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
     let Statement::Query(query) = &parsed.statement else {
         return false;
     };
-    let config = view.creation.caller_binding_config(ctx.session);
+    let config = ctx.session.caller_binding(&view.creation);
     let frozen = Arc::new(trixdb_storage::FrozenReadView::capture(ctx.txn));
     let view_path = [(view.schema.clone(), view.name.clone())];
     let read = crate::planner::ReadContext {
         txn: ctx.txn,
         frozen: &frozen,
         catalog: ctx.catalog,
-        config: &config,
+        config: config.as_ref(),
         binds: &[],
         layout: &parsed.bind_layout,
         partition_trace: None,
@@ -144,7 +144,7 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
         slots: None,
         virtual_relation: crate::sysrel::open_relation,
     };
-    let usage = crate::planner::analyze_query_column_usage(query, config.dialect);
+    let usage = crate::planner::analyze_query_column_usage(query, config.dialect());
     match crate::planner::bind::bind_query_template(query, &read, &usage) {
         Ok(Some(bound)) => {
             bound.output_schema.len() == view.columns.len()

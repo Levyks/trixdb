@@ -8,8 +8,6 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{Ident, Query, TableAlias, TableFactor, Visit, VisitMut, Visitor, VisitorMut};
 use trixdb_core::{DbError, Dialect};
 
-use crate::dialect::normalize_ident;
-
 pub(crate) fn lower_query<'a>(
     query: &'a Query,
     dialect: Dialect,
@@ -159,4 +157,9 @@ impl VisitorMut for Lowering {
         };
         ControlFlow::Continue(())
     }
+}
+
+/// Normalize one parsed identifier under `dialect`.
+fn normalize_ident(ident: &sqlparser::ast::Ident, dialect: trixdb_core::Dialect) -> String {
+    crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
 }

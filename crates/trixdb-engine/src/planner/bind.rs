@@ -18,7 +18,6 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::{TableDef, ViewDef};
-use crate::dialect::normalize_ident;
 use crate::expr::Binder;
 use trixdb_core::Dialect;
 use trixdb_ir::BinaryOp;
@@ -32,7 +31,6 @@ use super::{
     ReadContext, analyze_query_column_usage, needed_columns_for_table,
     output_reachability_for_table,
 };
-use crate::dialect::{object_name_parts, object_name_parts_for_dialect, resolve_schema_name};
 use trixdb_planner::logical::{
     ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate, LogicalSysRelScan,
     LogicalTableScan, RowLockWait,
@@ -124,14 +122,14 @@ fn bind_query_typed<'t>(
 ) -> Result<Option<(LogicalQuery, Vec<bool>)>, DbError> {
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Binding);
     let query = &*pin_headings(query, ctx);
-    let query = &*super::rewrite::lower_query(query, ctx.config.dialect)?;
+    let query = &*super::rewrite::lower_query(query, ctx.config.dialect())?;
     let query = &*ctx.config.frontend().lower_query(query, ctx)?;
     let query = &*trixdb_dialect_oracle::routine::lower_query(
         query,
         ctx.catalog,
-        ctx.config.dialect,
-        &ctx.config.schema,
-        ctx.config.routine_package.as_deref(),
+        ctx.config.dialect(),
+        ctx.config.schema(),
+        ctx.config.routine_package(),
     )?;
     if query.for_clause.is_some() || !query.pipe_operators.is_empty() {
         return Err(DbError::Unsupported(
@@ -462,7 +460,7 @@ fn names_cte_rows(relation: &TableFactor, ctx: &ReadContext<'_, '_>) -> bool {
         return false;
     };
     part.as_ident().is_some_and(|ident| {
-        let name = normalize_ident(ident, ctx.config.dialect);
+        let name = normalize_ident(ident, ctx.config.dialect());
         ctx.cte_rows.iter().any(|cte| cte.name == name)
     })
 }
@@ -648,7 +646,7 @@ fn bind_set_branch<'t>(
             )))
         }
         SetExpr::Query(query) => {
-            let usage = analyze_query_column_usage(query, ctx.config.dialect);
+            let usage = analyze_query_column_usage(query, ctx.config.dialect());
             let _ = column_usage;
             let Some((bound, null_columns)) =
                 bind_query_typed(query, ctx, &usage, binder.defer_binds)?
@@ -1591,8 +1589,8 @@ fn join_order_factor(factor: &TableFactor, ctx: &ReadContext<'_, '_>) -> Option<
     {
         return None;
     }
-    let parts = object_name_parts(name, ctx.config).ok()?;
-    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+    let parts = ctx.config.object_name_parts(name).ok()?;
+    let (schema, table_name) = ctx.config.resolve_schema_name(&parts);
     if parts.len() == 1 && ctx.cte_rows.iter().rev().any(|cte| cte.name == table_name) {
         return None;
     }
@@ -1609,7 +1607,7 @@ fn join_order_factor(factor: &TableFactor, ctx: &ReadContext<'_, '_>) -> Option<
     )?;
     let qualifier = alias
         .as_ref()
-        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
+        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect()))
         .unwrap_or(table_name);
     Some(JoinOrderFactor {
         qualifier,
@@ -1691,8 +1689,8 @@ fn join_order_plan<'a>(
             ) {
                 return None;
             }
-            let left = join_order_operand(left, &factors, ctx.config.dialect)?;
-            let right = join_order_operand(right, &factors, ctx.config.dialect)?;
+            let left = join_order_operand(left, &factors, ctx.config.dialect())?;
+            let right = join_order_operand(right, &factors, ctx.config.dialect())?;
             if matches!(left, JoinOrderOperand::Literal)
                 && matches!(right, JoinOrderOperand::Literal)
             {
@@ -2134,8 +2132,8 @@ fn bind_right_join_candidate(
         {
             unsupported_syntax = true;
             reject_reason.get_or_insert("merge right input uses unsupported table syntax");
-        } else if let Ok(parts) = object_name_parts(name, ctx.config) {
-            let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+        } else if let Ok(parts) = ctx.config.object_name_parts(name) {
+            let (schema, table_name) = ctx.config.resolve_schema_name(&parts);
             let (object_schema, object) = ctx.catalog.resolve_object_name(&schema, &table_name);
             if let Some(table) = ctx.catalog.table(&object_schema, &object) {
                 if table.partition.is_some() {
@@ -2143,7 +2141,7 @@ fn bind_right_join_candidate(
                 }
                 let qualifier = alias
                     .as_ref()
-                    .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
+                    .map(|alias| normalize_ident(&alias.name, ctx.config.dialect()))
                     .unwrap_or_else(|| table_name.clone());
                 qualifier_out = qualifier.clone();
                 if !on_exprs.is_empty() {
@@ -2306,7 +2304,8 @@ fn bind_table_with_joins<'t>(
             JoinConstraint::Using(columns) => columns
                 .iter()
                 .filter_map(|object| {
-                    object_name_parts(object, ctx.config)
+                    ctx.config
+                        .object_name_parts(object)
                         .ok()
                         .and_then(|mut parts| parts.pop())
                 })
@@ -2433,7 +2432,7 @@ fn bind_lateral_join<'t>(
             "LATERAL supports only INNER, CROSS and LEFT joins".into(),
         ));
     }
-    let dialect = ctx.config.dialect;
+    let dialect = ctx.config.dialect();
     // The shape of the subquery's rows, from a probe bind against the left scope.
     let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut probe_ctx = ctx.with_subquery_outer(Some((left.scope.clone(), None)));
@@ -2694,8 +2693,8 @@ fn bind_table_factor<'t>(
         }
         let qualifier = alias
             .as_ref()
-            .map(|alias| normalize_ident(&alias.name, ctx.config.dialect));
-        let usage = analyze_query_column_usage(subquery, ctx.config.dialect);
+            .map(|alias| normalize_ident(&alias.name, ctx.config.dialect()));
+        let usage = analyze_query_column_usage(subquery, ctx.config.dialect());
         let Some(inner) = bind_query_impl(subquery, ctx, &usage, binder.defer_binds)? else {
             binder.template_uncacheable = true;
             return Ok(None);
@@ -2713,14 +2712,14 @@ fn bind_table_factor<'t>(
                 return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
             }
             for (column, name) in inner.output_schema.iter_mut().zip(&alias.columns) {
-                column.name = normalize_ident(&name.name, ctx.config.dialect);
+                column.name = normalize_ident(&name.name, ctx.config.dialect());
             }
         }
         let mut scope = Scope::default();
         for column in &inner.output_schema {
             scope.columns.push(
                 ScopeColumn::new(
-                    normalize_derived_column_name(&column.name, ctx.config.dialect),
+                    normalize_derived_column_name(&column.name, ctx.config.dialect()),
                     qualifier.clone(),
                     column.data_type.clone(),
                     false,
@@ -2760,15 +2759,15 @@ fn bind_table_factor<'t>(
             "table functions, hints, and partition selection are not supported".into(),
         ));
     }
-    let parts = object_name_parts(name, ctx.config)?;
-    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+    let parts = ctx.config.object_name_parts(name)?;
+    let (schema, table_name) = ctx.config.resolve_schema_name(&parts);
     let qualifier = alias
         .as_ref()
-        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
+        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect()))
         .unwrap_or_else(|| table_name.clone());
     let (extracted_selection, pushed_conjunct) = match selection {
         Some(expr) if !mode.owns_selection => {
-            extract_scan_pushdown(expr, &qualifier, ctx.config.dialect)
+            extract_scan_pushdown(expr, &qualifier, ctx.config.dialect())
         }
         _ => (None, None),
     };
@@ -2785,7 +2784,7 @@ fn bind_table_factor<'t>(
         for column in &cte.columns {
             scope.columns.push(
                 ScopeColumn::new(
-                    normalize_derived_column_name(&column.name, ctx.config.dialect),
+                    normalize_derived_column_name(&column.name, ctx.config.dialect()),
                     Some(qualifier.clone()),
                     column.data_type.clone(),
                     false,
@@ -2864,17 +2863,7 @@ fn bind_table_factor<'t>(
         // A view binds under its creation language/name scope, with the
         // caller's identity, formats, zone, display values and variables; the
         // remaining transient session fields reset to binding defaults.
-        let mut view_config = ctx.config.clone();
-        view_config.dialect = view.creation.dialect;
-        view_config.schema = view.creation.schema.clone();
-        view_config.empty_string_as_null = view.creation.empty_string_as_null;
-        view_config.autocommit = false;
-        view_config.last_insert_id = 0;
-        view_config.row_count = -1;
-        view_config.warning_count = 0;
-        view_config.operator_budget_bytes = 1 << 30;
-        view_config.spill = None;
-        view_config.routine_package = None;
+        let view_config = ctx.config.view_binding(&view.creation);
         let parsed = crate::parser::view_statement(ctx.catalog, &view)
             .map_err(|error| invalid_view_error(&view, error))?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
@@ -2889,7 +2878,7 @@ fn bind_table_factor<'t>(
             txn: ctx.txn,
             frozen: ctx.frozen,
             catalog: ctx.catalog,
-            config: &view_config,
+            config: view_config.as_ref(),
             binds: ctx.binds,
             layout: &parsed.bind_layout,
             partition_trace: ctx.partition_trace,
@@ -2910,7 +2899,7 @@ fn bind_table_factor<'t>(
             slots: None,
             virtual_relation: ctx.virtual_relation,
         };
-        let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect);
+        let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect());
         let Some(inner) = bind_query_impl(query, &child_ctx, &view_usage, binder.defer_binds)
             .map_err(|error| {
                 // Every kind of failure names the view it came out of.
@@ -2970,7 +2959,7 @@ fn bind_table_factor<'t>(
     }
 
     if let Some(relation) =
-        crate::dialect::Frontend::for_dialect(ctx.config.dialect).virtual_relation(&parts)
+        crate::dialect::Frontend::for_dialect(ctx.config.dialect()).virtual_relation(&parts)
     {
         let columns = relation.columns();
         let mut scope = Scope {
@@ -3148,7 +3137,8 @@ fn expand_projection(
             SelectItem::QualifiedWildcard(kind, _) => {
                 let qualifier = match kind {
                     SelectItemQualifiedWildcardKind::ObjectName(object) => {
-                        object_name_parts_for_dialect(object, binder.dialect())?
+                        crate::dialect::Frontend::for_dialect(binder.dialect())
+                            .object_name_parts(object)?
                             .last()
                             .cloned()
                             .unwrap_or_default()
@@ -3242,9 +3232,9 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
         && !trixdb_dialect_oracle::routine::mentions_stored_function(
             query,
             ctx.catalog,
-            ctx.config.dialect,
-            &ctx.config.schema,
-            ctx.config.routine_package.as_deref(),
+            ctx.config.dialect(),
+            ctx.config.schema(),
+            ctx.config.routine_package(),
         )
     {
         return std::borrow::Cow::Borrowed(query);
@@ -3287,7 +3277,7 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
     let mut owned = query.clone();
     let mut pin = Pin {
         layout: ctx.layout,
-        frontend: ctx.config.frontend(),
+        frontend: crate::dialect::Frontend::for_dialect(ctx.config.dialect()),
     };
     let _ = VisitMut::visit(&mut owned, &mut pin);
     std::borrow::Cow::Owned(owned)
@@ -3315,4 +3305,9 @@ fn scope_from_meta(meta: &[ColumnMeta]) -> Scope {
             })
             .collect(),
     }
+}
+
+/// Normalize one parsed identifier under `dialect`.
+fn normalize_ident(ident: &sqlparser::ast::Ident, dialect: trixdb_core::Dialect) -> String {
+    crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
 }

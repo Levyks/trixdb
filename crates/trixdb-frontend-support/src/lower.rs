@@ -138,7 +138,7 @@ pub struct OrderedCall {
 
 /// Bind the shared parts of an ordered aggregate; `nulls_first` is the
 /// frontend's default placement for a descending or ascending key.
-pub fn ordered_call<H: LowerHost>(
+pub fn ordered_call<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     name: &str,

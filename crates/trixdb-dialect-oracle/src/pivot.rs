@@ -34,7 +34,7 @@ fn quoted(name: &str) -> Ident {
 
 fn source_columns(
     table: &TableFactor,
-    shapes: &impl RelationShapes,
+    shapes: &dyn RelationShapes,
 ) -> Result<Vec<String>, DbError> {
     let mut query = skeleton("SELECT * FROM t")?;
     set_from(&mut query, table);
@@ -91,7 +91,7 @@ fn restricted(aggregate: &Expr, column: &Expr, value: &Expr) -> Result<Expr, DbE
 /// Lower a `PIVOT`/`UNPIVOT` factor; `None` for every other factor.
 pub fn lower(
     factor: &TableFactor,
-    shapes: &impl RelationShapes,
+    shapes: &dyn RelationShapes,
 ) -> Result<Option<TableFactor>, DbError> {
     let (query, alias) = match factor {
         TableFactor::Pivot {

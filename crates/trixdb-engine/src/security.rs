@@ -16,7 +16,7 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
 use crate::config::CreationContext;
-use crate::dialect::normalize_ident;
+use crate::parser::normalize_ident;
 use trixdb_catalog::ObjectRef;
 pub use trixdb_catalog::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,

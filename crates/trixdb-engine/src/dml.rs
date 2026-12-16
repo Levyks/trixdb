@@ -1,6 +1,5 @@
 //! INSERT, UPDATE, and DELETE execution.
 
-use crate::config::CreationContextExt as _;
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,
     MergeInsertKind, ObjectName, SelectItem, SetExpr, TableFactor, TableObject, TableWithJoins,
@@ -15,9 +14,7 @@ use trixdb_storage::{Storage, Transaction};
 use crate::catalog::{
     ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids,
 };
-use crate::config::LanguageState;
-use crate::dialect::normalize_ident;
-use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::dialect::BindConfig;
 use crate::expr::{Binder, ScalarSubqueryCapture};
 use crate::mutation_program::{WriteExprs, WriteProgram, WriteProgramSlot};
 use crate::rowstore::find_or_create_partition;
@@ -34,6 +31,43 @@ use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{Scope, ScopeColumn};
 use trixdb_planner::access::AccessTemplate;
 use trixdb_rowstore::values::{coerce_column, localize};
+
+/// Trigger hooks the engine session supplies to the DML pipeline. The DML
+/// owner runs rows through triggers without importing the engine's trigger
+/// parser or session state.
+pub(crate) trait DmlTriggerHost {
+    fn table_triggers<'t>(
+        &'t self,
+        catalog: &crate::catalog::CatalogState,
+        table: &TableDef,
+    ) -> Result<Option<Box<dyn DmlTableTriggers + 't>>, DbError>;
+}
+
+/// The triggers defined on one table, already resolved for this catalog cut.
+pub(crate) trait DmlTableTriggers {
+    fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval);
+
+    fn statement(
+        &self,
+        txn: &mut Transaction,
+        table: &TableDef,
+        timing: TriggerTiming,
+        event: TriggerEvent,
+        changed: &[usize],
+    ) -> Result<(), DbError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &self,
+        txn: &mut Transaction,
+        table: &TableDef,
+        timing: TriggerTiming,
+        event: TriggerEvent,
+        changed: &[usize],
+        old: Option<&[Value]>,
+        new: Option<&mut Vec<Value>>,
+    ) -> Result<(), DbError>;
+}
 
 /// Distinguishes how an INSERT input cell was supplied (Q2.1). The states
 /// matter even when the evaluated value is NULL: only omitted columns and the
@@ -63,7 +97,7 @@ pub struct WriteEnv<'a> {
     pub snapshot_seq: u64,
     pub retry_flag: Option<&'a std::sync::atomic::AtomicBool>,
     /// Runs trigger bodies; `None` where triggers do not apply.
-    pub(crate) triggers: Option<&'a dyn crate::trigger::TriggerDriver>,
+    pub(crate) triggers: Option<&'a dyn DmlTriggerHost>,
     /// The statement's own slot for the zero-based row a multi-row loop is
     /// processing. `None` for nested trigger statements, whose inner rows are
     /// not rows of the statement the client sent.
@@ -278,7 +312,7 @@ type DeferredImage = (Option<u64>, Vec<Value>);
 pub(crate) struct TableWriter<'a> {
     table: std::sync::Arc<TableDef>,
     constraints: crate::constraints::Statement<'a>,
-    triggers: Option<crate::trigger::TableTriggers<'a>>,
+    triggers: Option<Box<dyn DmlTableTriggers + 'a>>,
     target: CompiledTarget,
     /// New images awaiting their statement-level uniqueness check.
     deferred: Option<Vec<DeferredImage>>,
@@ -330,11 +364,10 @@ impl<'a> TableWriter<'a> {
                 std::sync::Arc::clone(&target.table),
                 std::sync::Arc::clone(&target.constraints),
             ),
-            triggers: crate::trigger::TableTriggers::for_table(
-                env.triggers,
-                env.catalog,
-                &target.table,
-            )?,
+            triggers: match env.triggers {
+                Some(host) => host.table_triggers(env.catalog, &target.table)?,
+                None => None,
+            },
             table: std::sync::Arc::clone(&target.table),
             target,
             deferred: None,
@@ -835,7 +868,7 @@ fn values_row(
 pub(crate) fn insert_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     insert: &Insert,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
@@ -1057,7 +1090,7 @@ impl VirtualColumns {
             return Ok(Self(Default::default()));
         }
         // (slot, expression text, the context it was stored in)
-        let stored: Vec<(usize, &str, crate::config::CreationContext)> = table
+        let stored: Vec<(usize, &str, trixdb_catalog::CreationContext)> = table
             .columns
             .iter()
             .enumerate()
@@ -1087,7 +1120,7 @@ impl VirtualColumns {
             stored
                 .iter()
                 .map(|(index, sql, creation)| {
-                    let config = creation.binding_config();
+                    let binding = crate::dialect::creation_binding(creation);
                     let key = DefinitionKey::Generated {
                         table: table.id,
                         version: table.definition_version,
@@ -1095,10 +1128,10 @@ impl VirtualColumns {
                     };
                     let mut binder = Binder::new(
                         &[],
-                        &config,
+                        &binding,
                         trixdb_frontend_support::bind::BindLayout::empty(),
                     );
-                    let bound = config
+                    let bound = binding
                         .frontend()
                         .cached_expression(catalog, key, sql)
                         .and_then(|expr| binder.bind(&expr, &scope))
@@ -1110,7 +1143,7 @@ impl VirtualColumns {
                                     table.columns[*index].name
                                 ),
                                 sql,
-                                config.dialect,
+                                binding.dialect(),
                                 error,
                             )
                         })?;
@@ -1173,7 +1206,7 @@ fn check_assignable(
 impl InsertProgram {
     pub(crate) fn compile(
         catalog: &crate::catalog::CatalogState,
-        config: &LanguageState,
+        config: &dyn BindConfig,
         insert: &Insert,
         output: &crate::rights::FunctionOutput,
     ) -> Result<Self, DbError> {
@@ -1196,8 +1229,8 @@ impl InsertProgram {
                 "INSERT into table functions/subqueries is not supported".into(),
             ));
         };
-        let parts = object_name_parts(table_name, config)?;
-        let (schema, name) = resolve_schema_name(&parts, config);
+        let parts = config.object_name_parts(table_name)?;
+        let (schema, name) = config.resolve_schema_name(&parts);
         let (schema, name) = catalog.resolve_object_name(&schema, &name);
         if catalog.table(&schema, &name).is_none() && catalog.view(&schema, &name).is_some() {
             return Err(DbError::Unsupported(
@@ -1210,7 +1243,7 @@ impl InsertProgram {
         let target_columns = insert_target_columns(&table, insert, config)?;
         let mut program =
             compile_insert_program_for_columns(table, target_columns, catalog, config, output)?;
-        program.offset_minutes = config.time_zone_minutes;
+        program.offset_minutes = config.time_zone_minutes();
         Ok(program)
     }
 
@@ -1340,7 +1373,7 @@ impl InsertProgram {
 fn insert_target_columns(
     table: &TableDef,
     insert: &Insert,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<Vec<usize>, DbError> {
     if insert.columns.is_empty() {
         return Ok(table
@@ -1353,7 +1386,7 @@ fn insert_target_columns(
     }
     let mut out = Vec::with_capacity(insert.columns.len());
     for object in &insert.columns {
-        let parts = object_name_parts(object, config)?;
+        let parts = config.object_name_parts(object)?;
         let Some(name) = parts.last() else {
             return Err(DbError::Syntax("empty INSERT column name".into()));
         };
@@ -1390,7 +1423,7 @@ fn insert_input_rows(
     txn: &Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     binds: &[Value],
     layout: &trixdb_frontend_support::bind::BindLayout,
     insert: &Insert,
@@ -1556,15 +1589,15 @@ fn bind_dml_expr(
     expr: &Expr,
     scope: &trixdb_ir::Scope,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     rowid: Option<(&trixdb_frontend_support::lower::RowAddress, Option<&str>)>,
 ) -> Result<trixdb_ir::expr::BoundExpr, DbError> {
     let routine_lowered = trixdb_dialect_oracle::routine::lower_expr(
         expr,
         catalog,
-        config.dialect,
-        &config.schema,
-        config.routine_package.as_deref(),
+        config.dialect(),
+        config.schema(),
+        config.routine_package(),
     );
     let lowered = rowid.map(|(address, alias)| {
         trixdb_dialect_oracle::rowid::lower_table_expr(
@@ -1581,7 +1614,7 @@ fn bind_dml_expr(
 
 fn compile_update(
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
     deferred: bool,
@@ -1591,7 +1624,7 @@ fn compile_update(
     let rowid_alias = match &update.table.relation {
         TableFactor::Table { alias, .. } => alias
             .as_ref()
-            .map(|a| normalize_ident(&a.name, config.dialect)),
+            .map(|a| config.frontend().normalize_ident(&a.name)),
         _ => None,
     };
     let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
@@ -1609,7 +1642,7 @@ fn compile_update(
                 "tuple UPDATE assignments are not supported".into(),
             ));
         };
-        let parts = object_name_parts(object, config)?;
+        let parts = config.object_name_parts(object)?;
         let name = parts.last().cloned().unwrap_or_default();
         let column_idx = table
             .column_index(&name)
@@ -1685,7 +1718,7 @@ fn compile_update(
 
 fn compile_delete(
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     delete: &Delete,
     deferred: bool,
@@ -1703,7 +1736,7 @@ fn compile_delete(
     let rowid_alias = match &tables[0].relation {
         TableFactor::Table { alias, .. } => alias
             .as_ref()
-            .map(|a| normalize_ident(&a.name, config.dialect)),
+            .map(|a| config.frontend().normalize_ident(&a.name)),
         _ => None,
     };
     let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
@@ -1763,7 +1796,7 @@ fn compile_write_access(table: &TableDef, predicate: Option<&BoundExpr>) -> Acce
 pub(crate) fn update_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
     slot: &WriteProgramSlot,
@@ -1934,7 +1967,7 @@ pub(crate) fn update_tracked(
                 None => expr.eval(source)?,
             };
             let data_type = &table.columns[*column_idx].data_type;
-            let value = localize(value, data_type, config.time_zone_minutes)?;
+            let value = localize(value, data_type, config.time_zone_minutes())?;
             let coerced = coerce_column(value, &table.columns[*column_idx])?;
             new_values[*column_idx] = coerced.clone();
             if config.semantics().sequential_assignment {
@@ -1981,7 +2014,7 @@ pub(crate) fn update_tracked(
 pub(crate) fn delete_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     delete: &Delete,
     slot: &WriteProgramSlot,
@@ -2214,7 +2247,7 @@ fn order_and_limit<T>(
 fn single_write_table(
     table: &TableWithJoins,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<(TableDef, trixdb_ir::Scope), DbError> {
     if !table.joins.is_empty() {
         return Err(DbError::Unsupported(
@@ -2226,8 +2259,8 @@ fn single_write_table(
             "UPDATE/DELETE target must be a base table".into(),
         ));
     };
-    let parts = object_name_parts(name, config)?;
-    let (schema, table_name) = resolve_schema_name(&parts, config);
+    let parts = config.object_name_parts(name)?;
+    let (schema, table_name) = config.resolve_schema_name(&parts);
     let written = table_name.clone();
     let (schema, table_name) = catalog.resolve_object_name(&schema, &table_name);
     if catalog.table(&schema, &table_name).is_none() && catalog.view(&schema, &table_name).is_some()
@@ -2241,7 +2274,7 @@ fn single_write_table(
         .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{table_name}")))?;
     let qualifier = alias
         .as_ref()
-        .map(|alias| normalize_ident(&alias.name, config.dialect))
+        .map(|alias| config.frontend().normalize_ident(&alias.name))
         .unwrap_or(written);
     Ok((table.as_ref().clone(), table.scope(Some(qualifier))))
 }
@@ -2324,7 +2357,7 @@ fn compile_insert_program_for_columns(
     table: std::sync::Arc<TableDef>,
     target_columns: Vec<usize>,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     output: &crate::rights::FunctionOutput,
 ) -> Result<InsertProgram, DbError> {
     let mut defaults = Vec::with_capacity(table.columns.len());
@@ -2332,39 +2365,41 @@ fn compile_insert_program_for_columns(
     let clock = trixdb_core::datetime::now_micros();
     for (index, column) in table.columns.iter().enumerate() {
         if let Some(default_sql) = &column.default_sql {
-            let mut creation_config = column
-                .default_creation
-                .as_ref()
-                .unwrap_or(&table.creation)
-                .caller_binding_config(config);
+            let creation = column.default_creation.as_ref().unwrap_or(&table.creation);
+            let mut creation_config = config.caller_binding(creation);
             // An identity default is the engine's own `NEXTVAL` reference.
             if catalog.column_identity(table.id, &column.name).is_some() {
-                creation_config.dialect = trixdb_core::Dialect::Oracle;
+                creation_config = creation_config.with_dialect(trixdb_core::Dialect::Oracle);
             }
-            let bound =
-                crate::expr::bound_default(catalog, &table, index, default_sql, &creation_config)
-                    .and_then(|template| {
-                        crate::expr::instantiate_default(
-                            &template,
-                            &creation_config,
-                            clock,
-                            &|| creation_config.capture_runtime_frame(),
-                        )
-                    })
-                    .and_then(|bound| {
-                        trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
-                    })
-                    .map_err(|error| {
-                        output.note_definition(
-                            format_args!("default of {}.{}", table.qualified_name(), column.name),
-                            default_sql,
-                            creation_config.dialect,
-                            error,
-                        )
-                    })?
-                    .into_iter()
-                    .next()
-                    .expect("one in one out");
+            let bound = crate::expr::bound_default(
+                catalog,
+                &table,
+                index,
+                default_sql,
+                creation_config.as_ref(),
+            )
+            .and_then(|template| {
+                crate::expr::instantiate_default(
+                    &template,
+                    creation_config.as_ref(),
+                    clock,
+                    &|| creation_config.capture_runtime_frame(),
+                )
+            })
+            .and_then(|bound| {
+                trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
+            })
+            .map_err(|error| {
+                output.note_definition(
+                    format_args!("default of {}.{}", table.qualified_name(), column.name),
+                    default_sql,
+                    creation_config.dialect(),
+                    error,
+                )
+            })?
+            .into_iter()
+            .next()
+            .expect("one in one out");
             defaults.push(Some(bound));
         } else {
             defaults.push(None);
@@ -2420,7 +2455,7 @@ fn compile_insert_program_for_columns(
 fn resolve_target_columns(
     table: &TableDef,
     column_names: &[ObjectName],
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<Vec<usize>, DbError> {
     if column_names.is_empty() {
         return Ok(table
@@ -2433,7 +2468,7 @@ fn resolve_target_columns(
     let mut out = Vec::with_capacity(column_names.len());
     let mut seen = std::collections::HashSet::with_capacity(column_names.len());
     for col_obj in column_names {
-        let parts = object_name_parts(col_obj, config)?;
+        let parts = config.object_name_parts(col_obj)?;
         let col_name = parts.last().cloned().unwrap_or_default();
         let idx = table
             .column_index(&col_name)
@@ -2450,10 +2485,10 @@ fn resolve_target_columns(
 fn resolve_table_by_name(
     name: &ObjectName,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<std::sync::Arc<TableDef>, DbError> {
-    let parts = object_name_parts(name, config)?;
-    let (schema, table_name) = resolve_schema_name(&parts, config);
+    let parts = config.object_name_parts(name)?;
+    let (schema, table_name) = config.resolve_schema_name(&parts);
     let (schema, table_name) = catalog.resolve_object_name(&schema, &table_name);
     if catalog.table(&schema, &table_name).is_none() && catalog.view(&schema, &table_name).is_some()
     {
@@ -2476,7 +2511,7 @@ fn materialize_merge_source(
     storage: &Storage,
     frozen: &std::sync::Arc<FrozenReadView>,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     cancel: &trixdb_core::cancel::Cancel,
@@ -2499,16 +2534,17 @@ fn materialize_merge_source(
     let src_qualifier = match source {
         TableFactor::Table { name, alias, .. } => {
             if let Some(a) = alias {
-                Some(normalize_ident(&a.name, config.dialect))
+                Some(config.frontend().normalize_ident(&a.name))
             } else {
-                object_name_parts(name, config)
+                config
+                    .object_name_parts(name)
                     .ok()
                     .and_then(|p| p.last().cloned())
             }
         }
         TableFactor::Derived { alias, .. } => alias
             .as_ref()
-            .map(|a| normalize_ident(&a.name, config.dialect)),
+            .map(|a| config.frontend().normalize_ident(&a.name)),
         _ => None,
     };
 
@@ -2541,7 +2577,7 @@ fn materialize_merge_source(
 pub(crate) fn merge_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     merge: &Merge,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
@@ -2574,7 +2610,7 @@ pub(crate) fn merge_tracked(
     let mut writer = TableWriter::new(env, table_arc.clone())?;
     let target_qualifier = target_alias
         .as_ref()
-        .map(|a| normalize_ident(&a.name, config.dialect))
+        .map(|a| config.frontend().normalize_ident(&a.name))
         .unwrap_or_else(|| table.name.clone());
     let target_scope = table.scope(Some(target_qualifier));
     // `RETURNING` reads the written target row only.
@@ -2638,10 +2674,10 @@ pub(crate) fn merge_tracked(
             if let Some((column, qualifiers)) = parts.split_last() {
                 let qualifier = qualifiers
                     .last()
-                    .map(|part| normalize_ident(part, config.dialect));
+                    .map(|part| config.frontend().normalize_ident(part));
                 if let Ok(index) = combined_scope.resolve(
                     qualifier.as_deref(),
-                    &normalize_ident(column, config.dialect),
+                    &config.frontend().normalize_ident(column),
                 ) && index < target_width
                 {
                     columns.insert(index);
@@ -2685,7 +2721,7 @@ pub(crate) fn merge_tracked(
                             "tuple MERGE UPDATE assignments are not supported".into(),
                         ));
                     };
-                    let parts = object_name_parts(object, config)?;
+                    let parts = config.object_name_parts(object)?;
                     let col_name = parts.last().cloned().unwrap_or_default();
                     let col_idx = table
                         .column_index(&col_name)
@@ -2972,7 +3008,7 @@ pub(crate) fn merge_tracked(
                             let val = localize(
                                 val,
                                 &table.columns[*col_idx].data_type,
-                                config.time_zone_minutes,
+                                config.time_zone_minutes(),
                             )?;
                             new_values[*col_idx] = coerce_column(val, &table.columns[*col_idx])?;
                         }
@@ -3178,7 +3214,7 @@ fn compile_multi_into(
     source_scope: &Scope,
     binder: &mut Binder<'_>,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     output: &crate::rights::FunctionOutput,
 ) -> Result<CompiledMultiInto, DbError> {
     let table = resolve_table_by_name(&into.table, catalog, config)?;
@@ -3228,7 +3264,7 @@ fn compile_multi_into(
 pub(crate) fn try_execute_insert_all(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     binds: &[Value],
     layout: &trixdb_frontend_support::bind::BindLayout,
     sql: &str,

@@ -16,8 +16,8 @@ use trixdb_catalog::{
 use trixdb_core::{ColumnMeta, DbError, PartitionMeta, Row};
 use trixdb_storage::Transaction;
 
-use crate::config::{CreationContextExt as _, LanguageState};
-use crate::dialect::normalize_ident;
+use crate::dialect::BindConfig;
+use crate::parser::normalize_ident;
 use crate::security::Access;
 
 /// The statement a scan runs for. `txn` is the frozen read position storage
@@ -26,7 +26,7 @@ use crate::security::Access;
 pub struct ScanContext<'a> {
     pub catalog: &'a CatalogState,
     pub txn: &'a Transaction,
-    pub session: &'a LanguageState,
+    pub session: &'a dyn BindConfig,
     pub catalog_pin: Option<Arc<CatalogState>>,
     pub cancel: trixdb_core::cancel::Cancel,
     pub rights: Arc<crate::rights::RightsContext>,
@@ -57,23 +57,23 @@ impl<'s, 'a> Host<'s, 'a> {
 impl RelationHost for Host<'_, '_> {
     fn user(&self) -> &str {
         let session = self.ctx.session;
-        if session.user.is_empty() {
-            &session.schema
+        if session.user().is_empty() {
+            session.schema()
         } else {
-            &session.user
+            session.user()
         }
     }
 
     fn current_schema(&self) -> &str {
-        &self.ctx.session.schema
+        self.ctx.session.schema()
     }
 
     fn date_format(&self) -> Option<&str> {
-        self.ctx.session.date_format.as_deref()
+        self.ctx.session.date_format()
     }
 
     fn timestamp_format(&self) -> Option<&str> {
-        self.ctx.session.timestamp_format.as_deref()
+        self.ctx.session.timestamp_format()
     }
 
     fn display_parameter(&self, name: &str) -> Option<&str> {
@@ -132,11 +132,8 @@ impl RelationHost for Host<'_, '_> {
 
     fn check_columns(&self, table: &TableDef, check: &CheckDef) -> Vec<String> {
         let creation = check.creation.as_ref().unwrap_or(&table.creation);
-        let Ok(expr) = creation
-            .binding_config()
-            .frontend()
-            .parse_scalar_expression(&check.expr_sql)
-        else {
+        let binding = crate::dialect::creation_binding(creation);
+        let Ok(expr) = binding.frontend().parse_scalar_expression(&check.expr_sql) else {
             return Vec::new();
         };
         let mut columns = Vec::new();
@@ -147,7 +144,7 @@ impl RelationHost for Host<'_, '_> {
                 _ => None,
             };
             if let Some(ident) = ident {
-                let name = normalize_ident(ident, creation.dialect);
+                let name = normalize_ident(ident, binding.dialect());
                 if table.column_index(&name).is_some() && !columns.contains(&name) {
                     columns.push(name);
                 }
@@ -181,7 +178,7 @@ pub fn open_relation(
     request: RelationRequest,
     ctx: &crate::planner::ReadContext<'_, '_>,
 ) -> Result<Box<dyn trixdb_executor::operators::Executor>, DbError> {
-    let relation = crate::dialect::Frontend::for_dialect(ctx.config.dialect)
+    let relation = crate::dialect::Frontend::for_dialect(ctx.config.dialect())
         .virtual_relation(parts)
         .ok_or_else(|| DbError::TableNotFound(parts.join(".")))?;
     let scan_ctx = ScanContext {

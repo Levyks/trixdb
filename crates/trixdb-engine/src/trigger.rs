@@ -17,6 +17,7 @@ use trixdb_core::{DbError, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind, TableDef};
+use crate::dml::{DmlTableTriggers, DmlTriggerHost};
 use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerHeader, TriggerTiming};
 use trixdb_rowstore::values::coerce_column;
 
@@ -257,4 +258,54 @@ pub(crate) fn may_fire_on(catalog: &CatalogState, schema: &str, table: &str) -> 
 pub(crate) fn any_triggers(catalog: &CatalogState) -> bool {
     let index = TriggerIndex::of(catalog);
     !index.unparsed.is_empty() || !index.by_table.is_empty()
+}
+
+/// Wrap one table's triggers as the DML-owned trigger port.
+pub(crate) fn table_triggers<'a>(
+    driver: &'a dyn TriggerDriver,
+    catalog: &CatalogState,
+    table: &TableDef,
+) -> Result<Option<Box<dyn DmlTableTriggers + 'a>>, DbError> {
+    Ok(TableTriggers::for_table(Some(driver), catalog, table)?
+        .map(|triggers| Box::new(triggers) as Box<dyn DmlTableTriggers + 'a>))
+}
+
+impl DmlTableTriggers for TableTriggers<'_> {
+    fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
+        TableTriggers::observe_sequences(self, currval);
+    }
+
+    fn statement(
+        &self,
+        txn: &mut Transaction,
+        table: &TableDef,
+        timing: TriggerTiming,
+        event: TriggerEvent,
+        changed: &[usize],
+    ) -> Result<(), DbError> {
+        TableTriggers::statement(self, txn, table, timing, event, changed)
+    }
+
+    fn row(
+        &self,
+        txn: &mut Transaction,
+        table: &TableDef,
+        timing: TriggerTiming,
+        event: TriggerEvent,
+        changed: &[usize],
+        old: Option<&[Value]>,
+        new: Option<&mut Vec<Value>>,
+    ) -> Result<(), DbError> {
+        TableTriggers::row(self, txn, table, timing, event, changed, old, new)
+    }
+}
+
+impl DmlTriggerHost for dyn TriggerDriver + '_ {
+    fn table_triggers<'t>(
+        &'t self,
+        catalog: &CatalogState,
+        table: &TableDef,
+    ) -> Result<Option<Box<dyn DmlTableTriggers + 't>>, DbError> {
+        table_triggers(self, catalog, table)
+    }
 }

@@ -213,6 +213,16 @@ struct SessionTriggers<'a, 'e> {
     authorized: &'a Authorized<'a>,
 }
 
+impl crate::dml::DmlTriggerHost for SessionTriggers<'_, '_> {
+    fn table_triggers<'t>(
+        &'t self,
+        catalog: &trixdb_catalog::CatalogState,
+        table: &trixdb_catalog::TableDef,
+    ) -> Result<Option<Box<dyn crate::dml::DmlTableTriggers + 't>>, DbError> {
+        crate::trigger::table_triggers(self, catalog, table)
+    }
+}
+
 impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
     fn observe_sequences(&self, allocated: std::collections::HashMap<u32, i64>) {
         let mut nested = self.env.nested.borrow_mut();
@@ -330,7 +340,7 @@ impl TriggerHost<'_, '_> {
         if !mutating.is_empty() {
             let mut offending = None;
             let _ = sqlparser::ast::visit_relations(&parsed.statement, |name| {
-                let Ok(parts) = crate::dialect::object_name_parts(name, &def_config) else {
+                let Ok(parts) = crate::parser::object_name_parts(name, &def_config) else {
                     return std::ops::ControlFlow::<()>::Continue(());
                 };
                 let (schema, table) = crate::dialect::resolve_schema_name(&parts, &def_config);
@@ -3344,7 +3354,7 @@ impl Session {
                         })?;
                         (
                             config.schema.clone(),
-                            crate::dialect::normalize_ident(ident, config.dialect),
+                            crate::parser::normalize_ident(ident, config.dialect),
                         )
                     }
                     [schema_part, name_part] => {
@@ -3355,8 +3365,8 @@ impl Session {
                             DbError::Unsupported("dynamic ANALYZE table name".into())
                         })?;
                         (
-                            crate::dialect::normalize_ident(schema_ident, config.dialect),
-                            crate::dialect::normalize_ident(name_ident, config.dialect),
+                            crate::parser::normalize_ident(schema_ident, config.dialect),
+                            crate::parser::normalize_ident(name_ident, config.dialect),
                         )
                     }
                     _ => {
@@ -3779,7 +3789,7 @@ fn insert_target_triggered(
     let sqlparser::ast::TableObject::TableName(name) = &insert.table else {
         return true;
     };
-    let Ok(parts) = crate::dialect::object_name_parts(name, config) else {
+    let Ok(parts) = crate::parser::object_name_parts(name, config) else {
         return true;
     };
     let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
@@ -3796,7 +3806,7 @@ fn instead_of_targets(
     let sqlparser::ast::TableObject::TableName(name) = &insert.table else {
         return Ok(None);
     };
-    let parts = crate::dialect::object_name_parts(name, config)?;
+    let parts = crate::parser::object_name_parts(name, config)?;
     let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
     let (schema, object) = catalog.resolve_object_name(&schema, &object);
     if catalog.view(&schema, &object).is_none() {
@@ -3827,7 +3837,7 @@ fn instead_of_view_target(
     let sqlparser::ast::TableFactor::Table { name, .. } = &table.relation else {
         return Ok(None);
     };
-    let parts = crate::dialect::object_name_parts(name, config)?;
+    let parts = crate::parser::object_name_parts(name, config)?;
     let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
     let (schema, object) = catalog.resolve_object_name(&schema, &object);
     if catalog.view(&schema, &object).is_none() {
@@ -3956,7 +3966,7 @@ fn instead_of_update(
     let qualifier = match &update.table.relation {
         sqlparser::ast::TableFactor::Table { alias, .. } => alias
             .as_ref()
-            .map(|alias| crate::dialect::normalize_ident(&alias.name, env.config.dialect)),
+            .map(|alias| crate::parser::normalize_ident(&alias.name, env.config.dialect)),
         _ => None,
     };
     let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
@@ -3975,7 +3985,7 @@ fn instead_of_update(
                 "tuple UPDATE assignments are not supported".into(),
             ));
         };
-        let parts = crate::dialect::object_name_parts(object, env.config)?;
+        let parts = crate::parser::object_name_parts(object, env.config)?;
         let col_name = parts.last().cloned().unwrap_or_default();
         let index = view
             .columns
@@ -4060,7 +4070,7 @@ fn instead_of_delete(
     let qualifier = match tables.as_slice().first().map(|table| &table.relation) {
         Some(sqlparser::ast::TableFactor::Table {
             alias: Some(alias), ..
-        }) => Some(crate::dialect::normalize_ident(
+        }) => Some(crate::parser::normalize_ident(
             &alias.name,
             env.config.dialect,
         )),
@@ -4142,7 +4152,7 @@ fn instead_of_insert(
             .columns
             .iter()
             .map(|ident| {
-                let parts = crate::dialect::object_name_parts(ident, env.config)?;
+                let parts = crate::parser::object_name_parts(ident, env.config)?;
                 let wanted = parts.last().cloned().unwrap_or_default();
                 view.columns
                     .iter()

@@ -5,6 +5,7 @@ pub mod bind;
 pub mod catalog_scope;
 pub mod classify;
 pub mod ddl;
+pub mod expr_bind;
 pub mod expr_utils;
 pub mod lower;
 pub mod origin;

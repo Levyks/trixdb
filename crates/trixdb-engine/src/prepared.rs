@@ -204,16 +204,16 @@ pub struct ContextFingerprint {
 
 impl ContextFingerprint {
     /// Capture the unified binding fingerprint from a session configuration (G05.B).
-    pub fn from_config(config: &crate::config::LanguageState) -> Self {
+    pub fn from_config(config: &dyn crate::dialect::BindConfig) -> Self {
         Self {
-            dialect: config.dialect,
-            schema: config.schema.clone(),
-            empty_string_as_null: config.empty_string_as_null,
-            nls_date_format: config.date_format.clone(),
-            nls_timestamp_format: config.timestamp_format.clone(),
-            time_zone_minutes: config.time_zone_minutes,
-            time_zone_region: config.time_zone_region.clone(),
-            routine_package: config.routine_package.clone(),
+            dialect: config.dialect(),
+            schema: config.schema().to_string(),
+            empty_string_as_null: config.empty_string_as_null(),
+            nls_date_format: config.date_format().map(str::to_string),
+            nls_timestamp_format: config.timestamp_format().map(str::to_string),
+            time_zone_minutes: config.time_zone_minutes(),
+            time_zone_region: config.time_zone_region().map(str::to_string),
+            routine_package: config.routine_package().map(str::to_string),
             semantics_version: crate::dialect::SEMANTICS_VERSION,
         }
     }

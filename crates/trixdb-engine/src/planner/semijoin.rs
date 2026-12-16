@@ -14,7 +14,6 @@ use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use super::bind::collect_ast_conjuncts;
 use super::subquery::{PlannedSubqueryCapture, SemiJoinPlan};
 use super::{QueryProgram, ReadContext, analyze_query_column_usage};
-use crate::dialect::{object_name_parts, resolve_schema_name};
 
 /// Recognize a whole conjunct that is `[NOT] EXISTS (...)` or
 /// `x [NOT] IN (...)` over one base table whose only references to the outer
@@ -95,11 +94,11 @@ fn derive(
     if args.is_some() {
         return None;
     }
-    let parts = object_name_parts(name, ctx.config).ok()?;
-    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+    let parts = ctx.config.object_name_parts(name).ok()?;
+    let (schema, table_name) = ctx.config.resolve_schema_name(&parts);
     let qualifier = alias
         .as_ref()
-        .map(|alias| crate::dialect::normalize_ident(&alias.name, ctx.config.dialect))
+        .map(|alias| ctx.config.frontend().normalize_ident(&alias.name))
         .unwrap_or_else(|| table_name.clone());
     let (schema, object) = ctx.catalog.resolve_object_name(&schema, &table_name);
     let table = ctx.catalog.table(&schema, &object)?;
@@ -226,7 +225,7 @@ fn derive(
     });
     select.projection = columns;
     select.selection = local;
-    let usage = analyze_query_column_usage(&query, ctx.config.dialect);
+    let usage = analyze_query_column_usage(&query, ctx.config.dialect());
     // A compile error is reported by the bind of the execution that follows.
     let program = QueryProgram::compile_body(&query, ctx, &usage)
         .ok()

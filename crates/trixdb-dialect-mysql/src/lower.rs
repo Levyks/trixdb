@@ -85,7 +85,10 @@ pub fn upsert_syntax(insert: &Insert, allow: bool) -> Result<Option<UpsertSyntax
 }
 
 /// `@name` and `@@name`. MySQL reads no other bare name as a session value.
-pub fn identifier<H: LowerHost>(host: &mut H, name: &str) -> Result<Option<BoundExpr>, DbError> {
+pub fn identifier<H: LowerHost + ?Sized>(
+    host: &mut H,
+    name: &str,
+) -> Result<Option<BoundExpr>, DbError> {
     if let Some(variable) = name.strip_prefix("@@") {
         return host.variable(variable, true).map(Some);
     }
@@ -96,7 +99,7 @@ pub fn identifier<H: LowerHost>(host: &mut H, name: &str) -> Result<Option<Bound
 }
 
 /// The MySQL forms of `expr`; `None` leaves it to the shared binder.
-pub fn expression<H: LowerHost>(
+pub fn expression<H: LowerHost + ?Sized>(
     host: &mut H,
     expr: &Expr,
     scope: &Scope,
@@ -108,7 +111,7 @@ pub fn expression<H: LowerHost>(
     }
 }
 
-fn operator<H: LowerHost>(
+fn operator<H: LowerHost + ?Sized>(
     host: &mut H,
     left: &Expr,
     op: &BinaryOperator,
@@ -140,7 +143,7 @@ fn operator<H: LowerHost>(
     }
 }
 
-fn call<H: LowerHost>(
+fn call<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     scope: &Scope,
@@ -166,7 +169,7 @@ fn call<H: LowerHost>(
 
 /// The calls whose arguments are not plain values, plus the statement clock
 /// and session readings. `None` leaves the call to the builtin table.
-fn special_arguments<H: LowerHost>(
+fn special_arguments<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     name: &str,
@@ -281,7 +284,7 @@ pub fn rejected_row_values(mut expr: Expr, rejected_row: &str) -> Expr {
 }
 
 /// `GROUP_CONCAT`.
-pub fn ordered_aggregate<H: LowerHost>(
+pub fn ordered_aggregate<H: LowerHost + ?Sized>(
     host: &mut H,
     function: &Function,
     name: &str,

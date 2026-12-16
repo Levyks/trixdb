@@ -144,8 +144,8 @@ pub struct LanguageState {
 }
 
 impl crate::dialect::BindConfig for LanguageState {
-    fn frontend(&self) -> crate::dialect::Frontend {
-        LanguageState::frontend(self)
+    fn frontend(&self) -> &dyn crate::dialect::FrontendOps {
+        crate::dialect::frontend_ops(self.dialect)
     }
 
     fn dialect(&self) -> Dialect {
@@ -192,12 +192,40 @@ impl crate::dialect::BindConfig for LanguageState {
         self.empty_string_as_null
     }
 
+    fn operator_budget_bytes(&self) -> u64 {
+        self.operator_budget_bytes
+    }
+
+    fn routine_package(&self) -> Option<&str> {
+        self.routine_package.as_deref()
+    }
+
+    fn spill(&self) -> Option<trixdb_ir::SpillPolicy> {
+        self.spill.clone()
+    }
+
     fn system_variable(&self, name: &str) -> Result<Value, DbError> {
         LanguageState::system_variable(self, name)
     }
 
     fn user_variable(&self, name: &str) -> Value {
         LanguageState::user_variable(self, name)
+    }
+
+    fn user_variables(&self) -> &BTreeMap<String, Value> {
+        &self.user_variables
+    }
+
+    fn system_variables(&self) -> &BTreeMap<String, Value> {
+        &self.system_variables
+    }
+
+    fn display_params(&self) -> &BTreeMap<String, String> {
+        &self.display_params
+    }
+
+    fn display_parameter(&self, name: &str) -> Option<&str> {
+        LanguageState::display_parameter(self, name)
     }
 
     fn date_format(&self) -> Option<&str> {
@@ -210,6 +238,87 @@ impl crate::dialect::BindConfig for LanguageState {
 
     fn capture_creation(&self) -> trixdb_catalog::CreationContext {
         CreationContext::capture(self)
+    }
+
+    fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame {
+        LanguageState::capture_runtime_frame(self)
+    }
+
+    fn snapshot(&self) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
+        std::sync::Arc::new(self.clone())
+    }
+
+    fn view_binding(
+        &self,
+        creation: &trixdb_catalog::CreationContext,
+    ) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
+        let mut state = self.clone();
+        state.dialect = creation.dialect;
+        state.schema = creation.schema.clone();
+        state.empty_string_as_null = creation.empty_string_as_null;
+        state.autocommit = false;
+        state.last_insert_id = 0;
+        state.row_count = -1;
+        state.warning_count = 0;
+        state.operator_budget_bytes = 1 << 30;
+        state.spill = None;
+        state.routine_package = None;
+        std::sync::Arc::new(state)
+    }
+
+    fn caller_binding(
+        &self,
+        creation: &trixdb_catalog::CreationContext,
+    ) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
+        let mut state = LanguageState::from_config(&SessionConfig {
+            dialect: creation.dialect,
+            schema: creation.schema.clone(),
+            user: creation.schema.clone(),
+            empty_string_as_null: creation.empty_string_as_null,
+            autocommit: false,
+            read_only: false,
+            operator_budget_bytes: 1 << 30,
+            spill: None,
+        });
+        state.date_format = creation.settings.date_format.clone();
+        state.timestamp_format = creation.settings.timestamp_format.clone();
+        state.time_zone_minutes = creation.settings.time_zone_minutes;
+        state.time_zone_region = creation.settings.time_zone_region.clone();
+        state.user = self.user.clone();
+        state.user_id = self.user_id;
+        state.date_format = self.date_format.clone();
+        state.timestamp_format = self.timestamp_format.clone();
+        state.time_zone_minutes = self.time_zone_minutes;
+        state.time_zone_region = self.time_zone_region.clone();
+        state.display_params = self.display_params.clone();
+        state.user_variables = self.user_variables.clone();
+        state.system_variables = self.system_variables.clone();
+        std::sync::Arc::new(state)
+    }
+
+    fn with_dialect(&self, dialect: Dialect) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
+        let mut state = self.clone();
+        state.dialect = dialect;
+        std::sync::Arc::new(state)
+    }
+
+    fn scoped_config(
+        &self,
+        dialect: Option<Dialect>,
+        empty_string_as_null: Option<bool>,
+        schema: Option<&str>,
+    ) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
+        let mut state = self.clone();
+        if let Some(dialect) = dialect {
+            state.dialect = dialect;
+        }
+        if let Some(empty) = empty_string_as_null {
+            state.empty_string_as_null = empty;
+        }
+        if let Some(schema) = schema {
+            state.schema = schema.to_string();
+        }
+        std::sync::Arc::new(state)
     }
 }
 

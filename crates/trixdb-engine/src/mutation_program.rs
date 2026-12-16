@@ -14,7 +14,7 @@ use trixdb_ir::access::AccessPath;
 use trixdb_planner::access::{AccessTemplate, choose_access, partition_bounds};
 
 use crate::catalog::CatalogState;
-use crate::config::LanguageState;
+use crate::dialect::BindConfig;
 use crate::dml::CompiledTarget;
 use crate::planner::subquery::PlannedSubqueryCapture;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, child_exprs};
@@ -54,7 +54,7 @@ impl WriteProgram {
         &self,
         filled: Option<&BoundExpr>,
         binds: &[Value],
-        config: &LanguageState,
+        config: &dyn BindConfig,
         slots: &trixdb_ir::RuntimeSlotFrame,
     ) -> Result<CandidateAccess, DbError> {
         let table = &self.target.table;
@@ -79,7 +79,7 @@ impl WriteProgram {
     pub(crate) fn instantiate<'a>(
         &'a self,
         binds: &[Value],
-        config: &LanguageState,
+        config: &dyn BindConfig,
         slots: &trixdb_ir::RuntimeSlotFrame,
     ) -> Result<Cow<'a, WriteExprs>, DbError> {
         let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
@@ -152,7 +152,7 @@ impl WriteProgramSlot {
         &self,
         engine_id: u64,
         catalog: &CatalogState,
-        config: &LanguageState,
+        config: &dyn BindConfig,
         compile: impl Fn(bool) -> Result<(WriteProgram, bool), DbError>,
     ) -> Result<Arc<WriteProgram>, DbError> {
         let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();

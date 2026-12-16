@@ -194,7 +194,7 @@ pub(crate) fn build_subquery_specs(
             slots: None,
             virtual_relation: ctx.virtual_relation,
         };
-        let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
+        let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect());
         let cache_disabled = ctx.instr.as_ref().is_some_and(|i| i.controls.disable_cache);
         // A bind error here is reported by the ordinary probe below.
         let program = if cache_disabled {
@@ -225,7 +225,7 @@ pub(crate) fn build_subquery_specs(
         }
         let data_type = match &routine {
             Some((name, _)) => {
-                trixdb_dialect_oracle::routine::return_type(ctx.catalog, &ctx.config.schema, name)?
+                trixdb_dialect_oracle::routine::return_type(ctx.catalog, ctx.config.schema(), name)?
             }
             None => probe_schema[0].data_type.clone(),
         };
@@ -278,7 +278,7 @@ pub(crate) fn subquery_runtime(
         storage,
         catalog: catalog_pin,
         frozen: std::sync::Arc::clone(ctx.frozen),
-        config: ctx.config.clone(),
+        config: ctx.config.snapshot(),
         binds: ctx.binds.to_vec(),
         layout: ctx.layout.clone(),
         cancel: ctx.cancel.clone(),
@@ -297,7 +297,10 @@ pub(crate) fn build_subquery_evaluator(
     let (specs, slot_types) = build_subquery_specs(captures, ctx)?;
     let shapes = specs.iter().map(|spec| spec.shape()).collect();
     let runtime = subquery_runtime(ctx)?;
-    let (cancel, budget) = (runtime.cancel.clone(), runtime.config.operator_budget_bytes);
+    let (cancel, budget) = (
+        runtime.cancel.clone(),
+        runtime.config.operator_budget_bytes(),
+    );
     let runner = std::sync::Arc::new(AstSubqueryRunner::new(specs, runtime));
     let evaluator = SubqueryHandle(std::sync::Arc::new(ScalarSubqueryEvaluator::new(
         shapes, runner, cancel, budget,

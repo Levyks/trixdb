@@ -14,9 +14,11 @@ pub mod expr;
 pub mod json_spec;
 pub mod scope;
 pub mod spec;
+pub mod spill;
 pub mod value;
 pub mod zone;
 pub use scope::{Scope, ScopeColumn};
+pub use spill::SpillPolicy;
 
 use std::collections::HashMap;
 use std::sync::Arc;

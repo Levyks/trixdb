@@ -12,7 +12,6 @@ use trixdb_core::{ColumnMeta, DbError, Row, Rule};
 use super::{
     CteRows, QueryProgram, ReadContext, analyze_query_column_usage, bind, collect_planned,
 };
-use crate::dialect::normalize_ident;
 
 /// Ceiling on the rows one recursion may produce. A level depends only on the
 /// one before it, so a repeated level is a cycle; the ceiling catches the
@@ -65,7 +64,7 @@ impl Member {
         query: Query,
         ctx: &ReadContext<'_, '_>,
     ) -> Result<(Self, Vec<ColumnMeta>, bool), DbError> {
-        let usage = analyze_query_column_usage(&query, ctx.config.dialect);
+        let usage = analyze_query_column_usage(&query, ctx.config.dialect());
         let program = QueryProgram::compile_body(&query, ctx, &usage)?;
         let (columns, used_outer) = match &program {
             Some(program) => (program.output_schema().to_vec(), program.is_correlated()),
@@ -135,7 +134,7 @@ pub(super) fn compile(
     visible: &[CteRows],
     ctx: &ReadContext<'_, '_>,
 ) -> Result<(RecursiveTable, CteRows), DbError> {
-    let dialect = ctx.config.dialect;
+    let dialect = ctx.config.dialect();
     let name = normalize_ident(&cte.alias.name, dialect);
     if cte.query.order_by.is_some()
         || cte.query.limit_clause.is_some()
@@ -243,4 +242,9 @@ pub(super) fn materialize(
         result.extend_from_slice(&level);
     }
     Ok(table.holding(result))
+}
+
+/// Normalize one parsed identifier under `dialect`.
+fn normalize_ident(ident: &sqlparser::ast::Ident, dialect: trixdb_core::Dialect) -> String {
+    crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident)
 }

@@ -24,8 +24,8 @@ use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
 
 use super::{LogicalPlan, LogicalQuery, ReadContext, analyze_query_column_usage, bind};
 use crate::catalog::TableDef;
-use crate::config::LanguageState;
 use crate::controls::PlanInstrumentation;
+use crate::dialect::BindConfig;
 
 const MAX_MATERIALIZED_LIMIT: usize = 1024;
 
@@ -224,7 +224,7 @@ pub(crate) fn compile(query: &Query, ctx: &ReadContext<'_, '_>) -> Option<Direct
     if !single_table {
         return None;
     }
-    let usage = analyze_query_column_usage(query, ctx.config.dialect);
+    let usage = analyze_query_column_usage(query, ctx.config.dialect());
     let logical = bind::bind_query_template(query, ctx, &usage)
         .ok()
         .flatten()?;
@@ -625,7 +625,7 @@ fn operand_bound(
     operand: &Operand,
     binds: &[Value],
     outer_row: Option<&[Value]>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<BoundExpr, DbError> {
     match operand {
         Operand::Column {
@@ -644,7 +644,7 @@ fn operand_bound(
                 .cloned()
                 .unwrap_or(Value::Null);
             let value = match value {
-                Value::Varchar(s) if config.empty_string_as_null && s.is_empty() => Value::Null,
+                Value::Varchar(s) if config.empty_string_as_null() && s.is_empty() => Value::Null,
                 other => other,
             };
             Ok(BoundExpr::literal(value))
@@ -657,7 +657,7 @@ fn operand_bound(
                 )));
             };
             let value = match value {
-                Value::Varchar(s) if config.empty_string_as_null && s.is_empty() => Value::Null,
+                Value::Varchar(s) if config.empty_string_as_null() && s.is_empty() => Value::Null,
                 other => other.clone(),
             };
             Ok(BoundExpr::literal(value))
@@ -670,7 +670,7 @@ fn instantiate_predicate(
     plan: &DirectPlan,
     binds: &[Value],
     outer_row: Option<&[Value]>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<Option<BoundExpr>, DbError> {
     let mut predicate = None;
     for comparison in &plan.predicate {
@@ -696,7 +696,7 @@ pub(crate) fn execute_with_outer(
     txn: &Transaction,
     frozen: &trixdb_storage::FrozenReadView,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     binds: &[Value],
     outer_row: Option<&[Value]>,
     row_limit: Option<usize>,
@@ -791,10 +791,10 @@ pub(crate) fn execute_with_outer(
         // generic sort executor would.
         if sorting {
             charged += trixdb_executor::operators::estimate_row_bytes(&row);
-            if charged > config.operator_budget_bytes {
+            if charged > config.operator_budget_bytes() {
                 return Err(DbError::ResourceExceeded(format!(
                     "sort materialization exceeds the operator budget of {} bytes",
-                    config.operator_budget_bytes
+                    config.operator_budget_bytes()
                 )));
             }
         }
@@ -887,7 +887,7 @@ fn eval_operand<'a>(
     operand: &'a Operand,
     row_vals: Option<&'a [Value]>,
     binds: &'a [Value],
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<std::borrow::Cow<'a, Value>, DbError> {
     use std::borrow::Cow;
     match operand {
@@ -908,7 +908,7 @@ fn eval_operand<'a>(
                 )));
             };
             match val {
-                Value::Varchar(s) if config.empty_string_as_null && s.is_empty() => {
+                Value::Varchar(s) if config.empty_string_as_null() && s.is_empty() => {
                     Ok(Cow::Owned(Value::Null))
                 }
                 other => Ok(Cow::Borrowed(other)),
@@ -938,7 +938,7 @@ fn eval_conjunct_on_row(
     cmp: &Conjunct,
     row_vals: &[Value],
     binds: &[Value],
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<bool, DbError> {
     let mut left = eval_operand(&cmp.left, Some(row_vals), binds, config)?;
     let mut right = eval_operand(&cmp.right, Some(row_vals), binds, config)?;
@@ -974,7 +974,7 @@ fn eval_conjunct_raw(
     raw: &key_codec::RawV2Row<'_>,
     cmp: &Conjunct,
     binds: &[Value],
-    config: &LanguageState,
+    config: &dyn BindConfig,
 ) -> Result<RawEvalResult, DbError> {
     use key_codec::RawCol;
     let (col_idx, col_ty, domain, declared, raw_op, other) = match (&cmp.left, &cmp.right) {
@@ -1070,7 +1070,7 @@ fn eval_residual_and_decode(
     plan: &DirectPlan,
     residual_indices: &[usize],
     binds: &[Value],
-    config: &LanguageState,
+    config: &dyn BindConfig,
     instr: Option<&PlanInstrumentation>,
     row_vals: &mut Vec<Value>,
 ) -> Result<bool, DbError> {
@@ -1177,7 +1177,7 @@ struct DirectRowDecoder<P, C> {
 impl<P, C> trixdb_executor::RowDecoder for DirectRowDecoder<P, C>
 where
     P: std::ops::Deref<Target = DirectPlan> + Send,
-    C: std::borrow::Borrow<LanguageState> + Send,
+    C: std::borrow::Borrow<dyn BindConfig> + Send,
 {
     fn decode(&mut self, bytes: &[u8]) -> Result<Option<Row>, DbError> {
         let plan: &DirectPlan = &self.plan;
@@ -1216,7 +1216,7 @@ pub(crate) fn execute_snapshot(
     snapshot: &Arc<dyn KvSnapshot>,
     snapshot_seq: u64,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
@@ -1272,7 +1272,7 @@ pub(crate) fn execute_txn(
     plan: &Arc<DirectPlan>,
     txn: &Transaction,
     catalog: &crate::catalog::CatalogState,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
@@ -1324,7 +1324,7 @@ fn try_execute_direct_index_range(
     spec: &IndexSpec,
     view: ReadView<'_>,
     make_frozen: impl FnOnce() -> Arc<FrozenReadView>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     binds: &[Value],
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
@@ -1360,7 +1360,7 @@ fn try_execute_direct_index_range(
     {
         let mut decoder = DirectRowDecoder {
             plan: plan.as_ref(),
-            config,
+            config: config.snapshot(),
             binds: binds.to_vec(),
             instr: instr.cloned(),
             row_vals: Vec::with_capacity(plan.table.columns.len()),
@@ -1382,7 +1382,7 @@ fn try_execute_direct_index_range(
     }
     let decoder = DirectRowDecoder {
         plan: Arc::clone(plan),
-        config: config.clone(),
+        config: config.snapshot(),
         binds: binds.to_vec(),
         instr: instr.cloned(),
         row_vals: Vec::with_capacity(plan.table.columns.len()),
@@ -1412,7 +1412,7 @@ fn try_execute_direct_point(
     plan: &DirectPlan,
     direct: &PointSpec,
     view: ReadView<'_>,
-    config: &LanguageState,
+    config: &dyn BindConfig,
     binds: &[Value],
     instr: Option<&PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,

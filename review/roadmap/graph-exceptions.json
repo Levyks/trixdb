@@ -8,8 +8,8 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 15,
-  "module-external": 3,
+  "module-edge": 11,
+  "module-external": 2,
   "scan-gap": 0,
   "unmapped-package": 0,
   "facade-reexport": 0
@@ -23,19 +23,6 @@
    "owner_goal": "G17",
    "removal_milestone": "G17 complete: remaining cross-component references removed",
    "reason": "parser crate below the compiler (component engine)"
-  },
-  {
-   "id": "module-edge:dml->config",
-   "category": "module-edge",
-   "from": "dml",
-   "to": "config",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/dml.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
   },
   {
    "id": "module-edge:dml->mutation_program",
@@ -75,48 +62,6 @@
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
    "reason": "executor -> engine"
-  },
-  {
-   "id": "module-edge:dml->trigger",
-   "category": "module-edge",
-   "from": "dml",
-   "to": "trigger",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-engine/src/dml.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
-  },
-  {
-   "id": "module-edge:expr->expr::bind",
-   "category": "module-edge",
-   "from": "expr",
-   "to": "expr::bind",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/expr/mod.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
-   "reason": "ir -> frontend-support"
-  },
-  {
-   "id": "module-edge:planner->config",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "config",
-   "sites": 4,
-   "files": [
-    "crates/trixdb-engine/src/planner/compiled.rs",
-    "crates/trixdb-engine/src/planner/direct.rs",
-    "crates/trixdb-engine/src/planner/mod.rs",
-    "crates/trixdb-engine/src/planner/program.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "planner -> engine"
   },
   {
    "id": "module-edge:planner->planner::bind",
@@ -224,19 +169,6 @@
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
    "reason": "frontend-support -> planner"
-  },
-  {
-   "id": "module-external:dialect->sqlparser",
-   "category": "module-external",
-   "from": "dialect",
-   "to": "sqlparser",
-   "sites": 13,
-   "files": [
-    "crates/trixdb-engine/src/dialect/mod.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "ir -> external"
   },
   {
    "id": "module-external:dml->sqlparser",

@@ -38,7 +38,6 @@ use trixdb_core::{DbError, Dialect};
 use crate::LanguageState;
 use crate::catalog::CatalogState;
 use crate::config::CreationContext;
-use crate::config::CreationContextExt as _;
 use crate::parser::ParsedStatement;
 use crate::security::{Access, Subject};
 use trixdb_frontend_support::classify::Effects;
@@ -264,7 +263,7 @@ impl EffectiveRights {
         &self,
         security: &CatalogState,
         parsed: &ParsedStatement,
-        config: &LanguageState,
+        config: &dyn crate::dialect::BindConfig,
     ) -> Result<(), DbError> {
         let Some(who) = &self.principal else {
             return Ok(());
@@ -279,9 +278,19 @@ impl EffectiveRights {
                 .ok_or_else(|| no_longer_exists(who.name));
         }
         // Names resolve in the frame's schema, as they do when it runs.
-        let config = self.scoped_config(config);
-        let config: &LanguageState = &config;
-        let context = CreationContext::capture(config);
+        let config = self.scoped_dyn(config);
+        let context = CreationContext {
+            dialect: config.dialect(),
+            schema: config.schema().to_string(),
+            empty_string_as_null: config.empty_string_as_null(),
+            settings: trixdb_catalog::BindSettings {
+                date_format: config.date_format().map(str::to_string),
+                timestamp_format: config.timestamp_format().map(str::to_string),
+                time_zone_minutes: config.time_zone_minutes(),
+                time_zone_region: config.time_zone_region().map(str::to_string),
+            },
+            owner_id: 0,
+        };
         match &parsed.extension {
             Some(extension) => crate::security::authorize_extension(
                 security,
@@ -297,11 +306,23 @@ impl EffectiveRights {
             security,
             context.dialect,
             &context.schema,
-            config.routine_package.as_deref(),
+            config.routine_package(),
         ) {
             self.check_execute(security, &owner, &unit)?;
         }
         Ok(())
+    }
+
+    /// `config` scoped to this frame, as a shared binding configuration.
+    pub(crate) fn scoped_dyn(
+        &self,
+        config: &dyn crate::dialect::BindConfig,
+    ) -> Arc<dyn crate::dialect::BindConfig> {
+        let (dialect, empty) = match self.language {
+            Some((dialect, empty)) => (Some(dialect), Some(empty)),
+            None => (None, None),
+        };
+        config.scoped_config(dialect, empty, self.frame_schema())
     }
 }
 
@@ -517,6 +538,15 @@ impl Frames {
     /// The session configuration as the current frame sees it.
     pub(crate) fn config<'a>(&self, session: &'a LanguageState) -> Cow<'a, LanguageState> {
         self.current().rights.scoped_config(session)
+    }
+
+    /// The session configuration as the current frame sees it, as a shared
+    /// binding configuration for parser-aware execution.
+    pub(crate) fn config_dyn(
+        &self,
+        session: &dyn crate::dialect::BindConfig,
+    ) -> Arc<dyn crate::dialect::BindConfig> {
+        self.current().rights.scoped_dyn(session)
     }
 }
 

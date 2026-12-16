@@ -34,9 +34,7 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::config::LanguageState;
-use crate::dialect::normalize_ident;
-use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::dialect::BindConfig;
 use trixdb_executor::operators::collect;
 use trixdb_executor::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalQuery, PlannedQuery,
@@ -56,7 +54,7 @@ pub(crate) struct SqlPayload;
 
 impl PlanPayload for SqlPayload {
     type Subquery = crate::planner::subquery::PlannedSubqueryCapture;
-    type ViewEnv = LanguageState;
+    type ViewEnv = std::sync::Arc<dyn BindConfig>;
     type Correlated = std::sync::Arc<recursive::Member>;
     type Recursion = std::sync::Arc<recursive::RecursiveTable>;
 }
@@ -89,7 +87,7 @@ pub struct ReadContext<'a, 't> {
     /// transaction can never mix rows of one schema generation with index
     /// definitions of another.
     pub catalog: &'a crate::catalog::CatalogState,
-    pub config: &'a LanguageState,
+    pub config: &'a dyn BindConfig,
     pub binds: &'a [Value],
     /// Lexical bind layout fixed at parse time for the executing statement.
     pub layout: &'a trixdb_frontend_support::bind::BindLayout,
@@ -222,7 +220,7 @@ pub struct PartitionScanTrace {
 /// Entrypoint for full query planning: runs AST -> LogicalPlan -> Optimization
 /// -> PhysicalPlan -> `Box<dyn Executor>`.
 pub fn plan_query<'t>(query: &Query, ctx: &ReadContext<'_, 't>) -> Result<PlannedQuery, DbError> {
-    let column_usage = analyze_query_column_usage(query, ctx.config.dialect);
+    let column_usage = analyze_query_column_usage(query, ctx.config.dialect());
     plan_query_with_column_usage(query, ctx, &column_usage)
 }
 
@@ -257,13 +255,12 @@ pub(crate) fn build_operators(
             frozen: ctx.frozen,
             catalog: ctx.catalog,
             cancel: ctx.cancel.clone(),
-            operator_budget_bytes: ctx.config.operator_budget_bytes,
+            operator_budget_bytes: ctx.config.operator_budget_bytes(),
             instr: ctx.instr.clone(),
             for_update: ctx.for_update.as_ref(),
             spill: ctx
                 .config
-                .spill
-                .clone()
+                .spill()
                 .map(|policy| std::sync::Arc::new(trixdb_executor::spill::SpillScope::new(policy))),
         },
     )
@@ -376,9 +373,10 @@ pub(crate) fn analyze_query_column_usage(
                 for column in using {
                     if let Some(part) = column.0.last() {
                         let text = match part {
-                            sqlparser::ast::ObjectNamePart::Identifier(ident) => {
-                                Some(normalize_ident(ident, dialect))
-                            }
+                            sqlparser::ast::ObjectNamePart::Identifier(ident) => Some(
+                                crate::dialect::Frontend::for_dialect(dialect)
+                                    .normalize_ident(ident),
+                            ),
                             _ => None,
                         };
                         if let Some(text) = text {
@@ -400,29 +398,31 @@ pub(crate) fn analyze_query_column_usage(
                 if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID") =>
             {
                 usage.all_columns = true;
-                usage.unqualified.insert(normalize_ident(ident, dialect));
+                usage
+                    .unqualified
+                    .insert(crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident));
             }
             Expr::Identifier(ident) => {
-                usage.unqualified.insert(normalize_ident(ident, dialect));
+                usage
+                    .unqualified
+                    .insert(crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident));
             }
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-                let column = normalize_ident(
-                    parts.last().expect("compound identifier len checked"),
-                    dialect,
-                );
+                let column = crate::dialect::Frontend::for_dialect(dialect)
+                    .normalize_ident(parts.last().expect("compound identifier len checked"));
                 if column == "ROWID" {
                     usage.all_columns = true;
                 }
                 let qualifier_parts = &parts[..parts.len() - 1];
                 let full = qualifier_parts
                     .iter()
-                    .map(|part| normalize_ident(part, dialect))
+                    .map(|part| {
+                        crate::dialect::Frontend::for_dialect(dialect).normalize_ident(part)
+                    })
                     .collect::<Vec<_>>()
                     .join(".");
-                let terminal = normalize_ident(
-                    qualifier_parts.last().expect("qualifier len checked"),
-                    dialect,
-                );
+                let terminal = crate::dialect::Frontend::for_dialect(dialect)
+                    .normalize_ident(qualifier_parts.last().expect("qualifier len checked"));
                 usage.qualified.insert((full, column.clone()));
                 usage.qualified.insert((terminal, column));
             }
@@ -469,23 +469,21 @@ pub(crate) fn analyze_query_column_usage(
             Expr::Identifier(ident) => {
                 usage
                     .output_unqualified
-                    .insert(normalize_ident(ident, dialect));
+                    .insert(crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident));
             }
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-                let column = normalize_ident(
-                    parts.last().expect("compound identifier len checked"),
-                    dialect,
-                );
+                let column = crate::dialect::Frontend::for_dialect(dialect)
+                    .normalize_ident(parts.last().expect("compound identifier len checked"));
                 let qualifier_parts = &parts[..parts.len() - 1];
                 let full = qualifier_parts
                     .iter()
-                    .map(|part| normalize_ident(part, dialect))
+                    .map(|part| {
+                        crate::dialect::Frontend::for_dialect(dialect).normalize_ident(part)
+                    })
                     .collect::<Vec<_>>()
                     .join(".");
-                let terminal = normalize_ident(
-                    qualifier_parts.last().expect("qualifier len checked"),
-                    dialect,
-                );
+                let terminal = crate::dialect::Frontend::for_dialect(dialect)
+                    .normalize_ident(qualifier_parts.last().expect("qualifier len checked"));
                 usage.output_qualified.insert((full, column.clone()));
                 usage.output_qualified.insert((terminal, column));
             }
@@ -560,8 +558,8 @@ pub(crate) fn needed_columns_for_table(
 /// catalog cut.
 impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
     fn column_names(&self, name: &sqlparser::ast::ObjectName) -> Option<Vec<String>> {
-        let parts = object_name_parts(name, self.config).ok()?;
-        let (schema, table) = resolve_schema_name(&parts, self.config);
+        let parts = self.config.object_name_parts(name).ok()?;
+        let (schema, table) = self.config.resolve_schema_name(&parts);
         let (schema, table) = self.catalog.resolve_object_name(&schema, &table);
         let scope = match self.catalog.table(&schema, &table) {
             Some(table) => table.scope(None),
@@ -571,7 +569,7 @@ impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
     }
 
     fn output_columns(&self, query: &sqlparser::ast::Query) -> Result<Vec<String>, DbError> {
-        let usage = analyze_query_column_usage(query, self.config.dialect);
+        let usage = analyze_query_column_usage(query, self.config.dialect());
         let bound = bind::bind_query(query, self, &usage)?;
         Ok(bound.output_schema.into_iter().map(|c| c.name).collect())
     }
@@ -580,8 +578,8 @@ impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
         &self,
         name: &sqlparser::ast::ObjectName,
     ) -> Option<trixdb_frontend_support::lower::RowAddress> {
-        let parts = object_name_parts(name, self.config).ok()?;
-        let (schema, table) = resolve_schema_name(&parts, self.config);
+        let parts = self.config.object_name_parts(name).ok()?;
+        let (schema, table) = self.config.resolve_schema_name(&parts);
         let (schema, table) = self.catalog.resolve_object_name(&schema, &table);
         let def = self.catalog.table(&schema, &table)?;
         trixdb_frontend_support::lower::table_row_address(self.catalog, &def)
