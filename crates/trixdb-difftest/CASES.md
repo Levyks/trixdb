@@ -133,7 +133,7 @@ An `@target` suffix narrows the observation to that path. Use the unsuffixed ID 
 | [`oracle_features::trigger_dbms_output_does_not_fail_dml`](corpus/oracle_features.sql#L530) | Triggers | Trigger event log, NEW image and rollback |
 | [`oracle_features::trigger_before_row_modifies_new_in_merge`](corpus/oracle_features.sql#L537) | Triggers | Trigger event log, NEW image and rollback |
 
-## MariaDB cases to compare separately with MySQL (79)
+## MariaDB cases (out of scope; retained reference inputs only) (79)
 
 [Failure ledger](expected-failures.mysql-8.txt)
 
