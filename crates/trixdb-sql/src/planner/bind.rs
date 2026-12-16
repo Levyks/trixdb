@@ -3,7 +3,7 @@
 
 use crate::CatalogScope;
 use crate::config::CreationContextExt as _;
-use trixdb_ir::expr::{ExprKind, ScalarFunc, HierarchyPath, WindowOrderKey};
+use trixdb_ir::expr::{ExprRef, ExprKind, ScalarFunc, HierarchyPath, WindowOrderKey};
 use trixdb_ir::expr::HierarchyExtras;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
 use trixdb_core::Decimal;
@@ -23,7 +23,7 @@ use trixdb_core::Dialect;
 use crate::config::LanguageState;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::spec::JoinType;
-use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, ExprRef, collect_aggregates, contains_aggregate};
 use crate::expr::Binder;
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;
@@ -1137,8 +1137,12 @@ fn aggregate_aware_type(expr: &BoundExpr, specs: &[AggregateSpec]) -> DataType {
     expr.data_type()
 }
 
-fn grouped_expression_valid(expr: &BoundExpr, group_exprs: &[BoundExpr]) -> bool {
-    if group_exprs.iter().any(|group| group == expr) {
+fn grouped_expression_valid<'a>(
+    expr: impl Into<ExprRef<'a>>,
+    group_exprs: &[BoundExpr],
+) -> bool {
+    let expr = expr.into();
+    if group_exprs.iter().any(|group| group.as_ref() == expr) {
         return true;
     }
     match expr.node() {
@@ -1379,10 +1383,14 @@ fn bind_path(
     let [value, separator] = args[..] else {
         return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathArguments));
     };
-    let ExprKind::Literal(Value::Varchar(separator)) = binder.bind(separator, scope)?.node() else {
+    let separator = binder.bind(separator, scope)?;
+    let ExprKind::Literal(Value::Varchar(separator)) = separator.node() else {
         return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathSeparator));
     };
-    Ok(HierarchyPath::Path(binder.bind(value, scope)?, separator))
+    Ok(HierarchyPath::Path(
+        binder.bind(value, scope)?,
+        separator.clone(),
+    ))
 }
 
 /// Take the `ORDER SIBLINGS BY` keys off a query (see the parser's marker).
@@ -2272,7 +2280,7 @@ fn bind_table_factor<'t>(
             && !mode.below_hierarchy
             && let Some(filter) = &bound_filter
         {
-            pushable_filters(filter, &columns, &mut filters);
+            pushable_filters(filter.as_ref(), &columns, &mut filters);
         }
         return Ok(Some(BoundRelation {
             plan: LogicalPlan::SysRelScan(LogicalSysRelScan {
@@ -2318,11 +2326,11 @@ fn needed_columns_for_relation(
 /// The top-level `AND` conjuncts of `filter` that compare a character column
 /// with character literals.
 fn pushable_filters(
-    filter: &BoundExpr,
+    filter: ExprRef<'_>,
     columns: &[ColumnMeta],
     out: &mut Vec<trixdb_catalog::ColumnFilter>,
 ) {
-    let column = |expr: &BoundExpr| match expr.node() {
+    let column = |expr: ExprRef<'_>| match expr.node() {
         ExprKind::Column { index, .. }
             if columns
                 .get(*index)
@@ -2332,7 +2340,7 @@ fn pushable_filters(
         }
         _ => None,
     };
-    let literal = |expr: &BoundExpr| match expr.node() {
+    let literal = |expr: ExprRef<'_>| match expr.node() {
         ExprKind::Literal(Value::Varchar(text)) if !text.is_empty() && !text.ends_with(' ') => {
             Some(text.clone())
         }

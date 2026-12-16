@@ -5,7 +5,7 @@
 //! an outer join discards every row the extension added, so the join may stop
 //! adding them.
 
-use trixdb_ir::expr::{ExprKind, BoundExpr, NullBehavior};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, NullBehavior};
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::{BinaryOp, UnaryOp};
 
@@ -14,9 +14,9 @@ use crate::logical::{LogicalPlan, PlanPayload};
 /// Whether `expr` is NULL whenever every column `is_null` names is NULL.
 ///
 /// `false` means "not proven".
-fn null_result(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool {
-    let inner = |expr: &BoundExpr| null_result(expr, is_null);
-    match expr.node() {
+fn null_result<'a>(expr: impl Into<ExprRef<'a>>, is_null: &dyn Fn(usize) -> bool) -> bool {
+    let inner = |expr: ExprRef<'_>| null_result(expr, is_null);
+    match expr.into().node() {
         ExprKind::Column { index, .. } => is_null(*index),
         ExprKind::Unary {
             op: UnaryOp::Not | UnaryOp::Minus | UnaryOp::Plus,
@@ -53,7 +53,11 @@ fn null_result(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool {
 }
 
 /// Whether `expr` cannot be TRUE while every column `is_null` names is NULL.
-pub fn rejects_nulls(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool {
+pub fn rejects_nulls<'a>(
+    expr: impl Into<ExprRef<'a>>,
+    is_null: &dyn Fn(usize) -> bool,
+) -> bool {
+    let expr = expr.into();
     if null_result(expr, is_null) {
         return true;
     }

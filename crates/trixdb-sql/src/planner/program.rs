@@ -16,7 +16,7 @@ use trixdb_planner::simplify;
 
 use crate::catalog::TableDef;
 use crate::config::LanguageState;
-use trixdb_ir::expr::{
+use trixdb_ir::expr::{ExprRef, 
     ExprKind,
     AggregateSpec, BoundExpr, HierarchyExtras, HierarchyPath, SortKey, WindowFunc, WindowSpec,
     child_exprs,
@@ -253,7 +253,7 @@ impl<'a> Frame<'a> {
             let mut value = self.expr(&key.operand)?;
             crate::expr::normalize_literal(&key.side, &mut value);
             Ok(match value.node() {
-                ExprKind::Literal(value) => Some(value),
+                ExprKind::Literal(value) => Some(value.clone()),
                 _ => None,
             })
         })
@@ -319,10 +319,10 @@ impl<'a> Frame<'a> {
     fn fill(&self, expr: BoundExpr) -> Result<BoundExpr, DbError> {
         if let ExprKind::BindSlot {
             index,
-            ref data_type,
+            data_type,
         } = expr.node()
         {
-            let Some(raw) = self.binds.get(index) else {
+            let Some(raw) = self.binds.get(*index) else {
                 return Err(DbError::TypeMismatch(format!(
                     "bind requires value at index {index}, but only {} values were supplied",
                     self.binds.len()
@@ -405,7 +405,8 @@ fn outer_values<'a>(ctx: &'a ReadContext<'_, '_>) -> &'a [Value] {
     }
 }
 
-fn has_slot(expr: &BoundExpr) -> bool {
+fn has_slot<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    let expr = expr.into();
     matches!(
         expr.node(),
         ExprKind::BindSlot { .. } | ExprKind::Outer { .. } | ExprKind::RuntimeSlot { .. }
