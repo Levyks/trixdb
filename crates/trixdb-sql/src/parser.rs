@@ -26,7 +26,7 @@ pub struct ParsedStatement {
     pub bind_layout: crate::params::BindLayout,
     /// Set for the account and session statements sqlparser cannot read;
     /// `statement` is then a placeholder that nothing executes.
-    pub account: Option<Box<crate::account::AccountStatement>>,
+    pub account: Option<Box<trixdb_dialect_oracle::account::AccountStatement>>,
     /// Seconds specified in Oracle `FOR UPDATE ... WAIT <n>` (extracted
     /// pre-parse because `sqlparser` 0.62 only parses `NOWAIT`/`SKIP LOCKED`).
     pub for_update_wait: Option<u64>,
@@ -87,7 +87,7 @@ impl ParsedStatement {
     pub fn is_session_state(&self) -> bool {
         if matches!(
             self.account.as_deref(),
-            Some(crate::account::AccountStatement::AlterSession(_))
+            Some(trixdb_dialect_oracle::account::AccountStatement::AlterSession(_))
         ) {
             return true;
         }
@@ -146,7 +146,7 @@ impl ParsedStatement {
         self.effects = if let Some(account) = &self.account {
             if matches!(
                 account.as_ref(),
-                crate::account::AccountStatement::AlterSession(_)
+                trixdb_dialect_oracle::account::AccountStatement::AlterSession(_)
             ) {
                 crate::effects::Effects::NONE
             } else {
@@ -379,9 +379,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
     // Closed frontend dispatch happens once here, at statement compilation
     // entry (G14.B). The rest of parsing and binding receives one frontend.
     let frontend = crate::dialect::Frontend::for_dialect(dialect);
-    if frontend.supports_account_statements()
-        && let Some(account) = crate::account::parse(sql)
-    {
+    if let Some(account) = frontend.parse_account(sql) {
         return Ok(ParsedStatement {
             account: Some(Box::new(account?)),
             ..ParsedStatement::placeholder(sql, Default::default(), None)

@@ -5,7 +5,7 @@ use crate::security::CatalogPrivileges as _;
 use trixdb_core::DbError;
 
 use super::*;
-use crate::account::{AccountStatement, IsolationSetting, SessionSetting};
+use trixdb_dialect_oracle::account::{AccountStatement, IsolationSetting, SessionSetting};
 use crate::password::{PasswordVerifiers, decode_verifiers, password_key};
 use crate::security::{Access, PrincipalKind, Subject};
 
@@ -215,7 +215,7 @@ impl Engine {
             &permit,
             &AccountStatement::BootstrapAdmin {
                 name,
-                password: crate::password::Password::new(password.to_string()),
+                password: trixdb_core::Password::new(password.to_string()),
             },
         )
     }

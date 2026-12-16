@@ -6,6 +6,7 @@ mod dialect;
 pub mod domain;
 mod error;
 mod number;
+mod password;
 pub mod numeric;
 mod partition;
 pub mod sqltext;
@@ -24,6 +25,7 @@ pub use error::{
     Span, StaleReason, TemporalFault, UniqueKey, Vendor, WriteKind,
 };
 pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
+pub use password::Password;
 pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, Value};
 pub use txn_state::{
     ActiveCut, EventKind, IsolationLevel, Scope, ScopeId, StateKind, TransitionEffect,

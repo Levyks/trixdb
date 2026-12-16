@@ -11,27 +11,11 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
-use trixdb_core::DbError;
+use trixdb_core::{DbError, Password};
 
 /// PBKDF2 rounds of the Oracle 12c verifier, as the wire handshake announces.
 const ROUNDS_12C: u32 = 4096;
 const META_PASSWORD: u8 = 0x1E;
-
-/// A password in transit to its verifiers. It never prints.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Password(String);
-
-impl Password {
-    pub(crate) fn new(text: String) -> Self {
-        Self(text)
-    }
-}
-
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Password(..)")
-    }
-}
 
 /// What a server needs to check one user's password.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +47,7 @@ impl PasswordVerifiers {
         let mut salt_12c = [0; 16];
         rand::thread_rng().fill_bytes(&mut salt_11g);
         rand::thread_rng().fill_bytes(&mut salt_12c);
-        let password = password.0.as_bytes();
+        let password = password.expose().as_bytes();
         let mut hash_11g = [0; 24];
         hash_11g[..20].copy_from_slice(
             &Sha1::new()

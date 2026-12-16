@@ -106,6 +106,18 @@ impl Frontend {
         }
     }
 
+    /// The account or session statement `sql` is in this frontend's native
+    /// grammar, if it is one sqlparser cannot read.
+    pub fn parse_account(
+        &self,
+        sql: &str,
+    ) -> Option<Result<trixdb_dialect_oracle::account::AccountStatement, trixdb_core::DbError>> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::account::parse(sql),
+            Self::MySql(_) => None,
+        }
+    }
+
     /// Whether this frontend accepts its native account/session extension
     /// grammar.
     pub fn supports_account_statements(&self) -> bool {

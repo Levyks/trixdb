@@ -23,3 +23,8 @@ pub fn region_offset_minutes(name: &str, utc_micros: i64) -> Option<i16> {
     let seconds = zone.offset_from_utc_datetime(&instant.naive_utc()).fix().local_minus_utc();
     i16::try_from(seconds / 60).ok()
 }
+
+/// The offset the IANA region `name` has now, or `None` for an unknown region.
+pub fn current_region_offset_minutes(name: &str) -> Option<i16> {
+    region_offset_minutes(name, chrono::Utc::now().timestamp_micros())
+}

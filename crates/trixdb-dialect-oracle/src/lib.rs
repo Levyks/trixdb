@@ -1,6 +1,7 @@
 //! Oracle SQL frontend: semantics, independent ORA diagnostic rendering,
 //! parser with source-span fidelity, and virtual dictionary metadata (G09, G14, T6/T13).
 
+pub mod account;
 pub mod ddl;
 pub mod diagnostic;
 pub mod dictionary;
@@ -10,6 +11,7 @@ pub mod json_clause;
 pub mod partition;
 pub mod headings;
 pub mod naming;
+pub mod parameters;
 pub mod raise;
 pub mod relations;
 pub mod types;
