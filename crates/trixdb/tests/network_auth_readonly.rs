@@ -230,7 +230,7 @@ async fn db_verifiers_and_privileges_and_rotation_work_over_tns() {
 
     // Password rotation via ALTER USER takes effect immediately for new TNS logins.
     {
-        let mut owner = db.session();
+        let mut owner = db.session().unwrap();
         owner
             .execute("ALTER USER reader IDENTIFIED BY pw2", &[])
             .unwrap();

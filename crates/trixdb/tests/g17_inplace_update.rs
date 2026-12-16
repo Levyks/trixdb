@@ -6,7 +6,7 @@ use trixdb::{Database, Value};
 #[test]
 fn update_non_key_column_keeps_secondary_index() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute(
             "CREATE TABLE items (

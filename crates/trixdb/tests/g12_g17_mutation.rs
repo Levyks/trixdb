@@ -35,7 +35,7 @@ fn ints(values: &[i64]) -> Vec<Value> {
 #[test]
 fn update_and_delete_apply_the_residual_predicate() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY, a NUMBER, b NUMBER)");
     run(&mut s, "CREATE INDEX t_a ON t (a)");
     for sql in [
@@ -54,7 +54,7 @@ fn update_and_delete_apply_the_residual_predicate() {
 #[test]
 fn merge_and_insert_all_fire_row_triggers() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE src (id NUMBER PRIMARY KEY)");
     run(&mut s, "CREATE TABLE dst (id NUMBER PRIMARY KEY, stamp NUMBER)");
     run(&mut s, "INSERT INTO src VALUES (1)");
@@ -75,7 +75,7 @@ fn merge_and_insert_all_fire_row_triggers() {
 #[test]
 fn upsert_update_recomputes_virtual_columns() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session_with(SessionConfig::mysql());
+    let mut s = db.session_with(SessionConfig::mysql()).unwrap();
     run(
         &mut s,
         "CREATE TABLE k (id INT PRIMARY KEY, a INT, \
@@ -92,7 +92,7 @@ fn upsert_update_recomputes_virtual_columns() {
 #[test]
 fn late_batch_failure_keeps_earlier_work_and_reports_the_row() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY)");
     run(&mut s, "INSERT INTO t VALUES (100)");
     let insert = s.prepare("INSERT INTO t VALUES (:1)").unwrap();
@@ -106,7 +106,7 @@ fn late_batch_failure_keeps_earlier_work_and_reports_the_row() {
 #[test]
 fn batch_update_sums_matched_rows() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY, v NUMBER)");
     run(&mut s, "INSERT INTO t VALUES (1, 0)");
     run(&mut s, "INSERT INTO t VALUES (2, 0)");
@@ -123,7 +123,7 @@ fn batch_update_sums_matched_rows() {
 #[test]
 fn reset_gives_the_next_borrower_the_opening_state() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session_with(SessionConfig::mysql());
+    let mut s = db.session_with(SessionConfig::mysql()).unwrap();
     run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
     run(&mut s, "SET @who = 'first'");
     run(&mut s, "SET autocommit = 0");
@@ -138,7 +138,7 @@ fn reset_gives_the_next_borrower_the_opening_state() {
 #[test]
 fn reset_refuses_while_a_streaming_cursor_is_open() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY)");
     for id in 0..2000 {
         s.execute("INSERT INTO t VALUES (:1)", &[Value::Int64(id)])
@@ -157,7 +157,7 @@ fn reset_refuses_while_a_streaming_cursor_is_open() {
 #[test]
 fn reset_keeps_a_host_read_only_restriction() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY)");
     s.set_read_only(true);
     s.reset().unwrap();

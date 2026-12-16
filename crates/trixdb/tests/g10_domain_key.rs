@@ -14,7 +14,7 @@ fn rows(session: &mut trixdb::Session, sql: &str) -> Vec<trixdb::Row> {
 #[test]
 fn number_primary_key_matches_an_equal_scaled_literal() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute("CREATE TABLE t (n NUMBER PRIMARY KEY)", &[])
         .unwrap();
@@ -46,7 +46,7 @@ fn mysql_year_comparison_uses_the_assignment_domain() {
 #[test]
 fn decimal_group_by_collapses_equal_scales() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session.execute("CREATE TABLE g (n NUMBER)", &[]).unwrap();
     session.execute("INSERT INTO g VALUES (1.0)", &[]).unwrap();
     session.execute("INSERT INTO g VALUES (1.00)", &[]).unwrap();
@@ -58,7 +58,7 @@ fn decimal_group_by_collapses_equal_scales() {
 #[test]
 fn mysql_full_u64_unsigned_preserves_exact_key_and_value() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session_with(SessionConfig::mysql());
+    let mut session = db.session_with(SessionConfig::mysql()).unwrap();
     session
         .execute("CREATE TABLE u (id BIGINT UNSIGNED PRIMARY KEY)", &[])
         .unwrap();
@@ -82,7 +82,7 @@ fn mysql_full_u64_unsigned_preserves_exact_key_and_value() {
 #[test]
 fn mysql_declared_width_applies_to_default_and_upsert_paths() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session_with(SessionConfig::mysql());
+    let mut session = db.session_with(SessionConfig::mysql()).unwrap();
     session
         .execute(
             "CREATE TABLE t (id INT PRIMARY KEY, v INT DEFAULT 2147483647)",
@@ -108,7 +108,7 @@ fn mysql_declared_width_applies_to_default_and_upsert_paths() {
 #[test]
 fn mysql_bool_primary_key_writes_and_probes_one_key() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session_with(SessionConfig::mysql());
+    let mut session = db.session_with(SessionConfig::mysql()).unwrap();
     session
         .execute("CREATE TABLE b (flag BOOLEAN PRIMARY KEY)", &[])
         .unwrap();
@@ -120,7 +120,7 @@ fn mysql_bool_primary_key_writes_and_probes_one_key() {
 #[test]
 fn mysql_decimal_scale_above_precision_is_refused_at_definition() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session_with(SessionConfig::mysql());
+    let mut session = db.session_with(SessionConfig::mysql()).unwrap();
     assert!(session
         .execute("CREATE TABLE d (v DECIMAL(2,5))", &[])
         .is_err());
@@ -129,7 +129,7 @@ fn mysql_decimal_scale_above_precision_is_refused_at_definition() {
 #[test]
 fn memory_template_forks_do_not_share_catalog_or_rows() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute("CREATE TABLE t (n NUMBER PRIMARY KEY)", &[])
         .unwrap();
@@ -140,11 +140,11 @@ fn memory_template_forks_do_not_share_catalog_or_rows() {
 
     let first = template.fork().unwrap();
     let second = template.fork().unwrap();
-    let mut first_session = first.session();
+    let mut first_session = first.session().unwrap();
     first_session.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
     first_session.execute("CREATE TABLE only_first (n NUMBER)", &[]).unwrap();
 
-    let mut second_session = second.session();
+    let mut second_session = second.session().unwrap();
     assert!(rows(&mut second_session, "SELECT n FROM v").is_empty());
     assert!(second_session.execute("SELECT n FROM only_first", &[]).is_err());
 }

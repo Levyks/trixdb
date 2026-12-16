@@ -18,7 +18,7 @@ async fn run() -> Result<()> {
     println!("tables,capture_us,fork_us");
     for &tables in &[1usize, 100, 1000] {
         let db = trixdb::Database::in_memory()?;
-        let mut session = db.session();
+        let mut session = db.session().unwrap();
         for index in 0..tables {
             session
                 .execute(

@@ -14,7 +14,7 @@
 //!
 //! # fn main() -> Result<(), DbError> {
 //! let db = Database::in_memory()?;
-//! let mut s = db.session();
+//! let mut s = db.session()?;
 //! s.execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])?;
 //!
 //! // One prepared handle, changing bind sets, mutation counts per execution.
@@ -47,11 +47,63 @@
 //! let template = db.memory_template()?;
 //! drop(db);
 //! let child = template.fork()?;
-//! let mut check = child.session();
+//! let mut check = child.session()?;
 //! let rows = check.query("SELECT COUNT(*) FROM items", &[])?;
 //! assert_eq!(rows.into_rows()?[0].values[0], Value::Int64(2));
 //! # Ok(())
 //! # }
+//! ```
+//!
+//! # Borrowing rules the types enforce (G18.B)
+//!
+//! A transaction guard owns the session until it settles:
+//!
+//! ```compile_fail,E0499
+//! let db = trixdb::Database::in_memory().unwrap();
+//! let mut session = db.session().unwrap();
+//! let tx = trixdb::TransactionGuard::begin(&mut session).unwrap();
+//! let other = &mut session;
+//! other.commit().unwrap();
+//! tx.commit().unwrap();
+//! ```
+//!
+//! A settled guard is consumed:
+//!
+//! ```compile_fail,E0382
+//! let db = trixdb::Database::in_memory().unwrap();
+//! let mut session = db.session().unwrap();
+//! let tx = trixdb::TransactionGuard::begin(&mut session).unwrap();
+//! tx.commit().unwrap();
+//! tx.rollback().unwrap();
+//! ```
+//!
+//! A guard does not dereference to the raw session:
+//!
+//! ```compile_fail,E0599
+//! let db = trixdb::Database::in_memory().unwrap();
+//! let mut session = db.session().unwrap();
+//! let mut tx = trixdb::TransactionGuard::begin(&mut session).unwrap();
+//! tx.set_autocommit(true);
+//! ```
+//!
+//! One connection has one transaction authority, so a session cannot be cloned:
+//!
+//! ```compile_fail,E0599
+//! let db = trixdb::Database::in_memory().unwrap();
+//! let session = db.session().unwrap();
+//! let second = session.clone();
+//! ```
+//!
+//! A lent row cannot outlive the next advance:
+//!
+//! ```compile_fail,E0499
+//! let db = trixdb::Database::in_memory().unwrap();
+//! let mut session = db.session().unwrap();
+//! let cursor = session.query("SELECT 1 FROM DUAL", &[]).unwrap();
+//! let mut lending = trixdb::LendingCursor::new(cursor);
+//! let first = lending.next_ref().unwrap();
+//! let second = lending.next_ref().unwrap();
+//! drop((first, second));
 //! ```
 
 pub mod typed;
@@ -76,7 +128,7 @@ pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
 pub use trixdb_engine::{
     BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam, Cancel, CancelHandle,
     CancelSignal, CatalogHeader, CatalogInspection, Description, EngineOptions, FetchLimits,
-    FetchedBatch, LanguageState, MutationResult, OpenOptions as SessionOptions, Outcome, OwnedRowIter,
+    FetchedBatch, LanguageState, MutationResult, Outcome, OwnedRowIter,
     ParameterMeta, Prepared, Program, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig,
     SessionStatus, StatementExecution as Execution, StatementKind, StatementRef, SweepReport,
     TxnState,
@@ -477,19 +529,11 @@ impl Database {
         Ok(())
     }
 
-    /// Open a trusted embedded session with explicit [`SessionOptions`]
-    /// (G18.B). Existing `SessionConfig` values convert losslessly. Options
-    /// are validated; a shut-down engine returns a structured error instead of
-    /// an unusable session.
-    pub fn session_with(
-        &self,
-        options: impl Into<SessionOptions>,
-    ) -> Result<Session, DbError> {
-        let options = options.into();
-        let cfg = options.to_session_config()?;
-        let mut session = self.engine.try_session(cfg)?;
-        session.set_read_only(options.read_only);
-        Ok(session)
+    /// Open a trusted embedded session with explicit options (G18.B).
+    /// Options are validated; a shut-down database returns an error.
+    pub fn session_with(&self, config: SessionConfig) -> Result<Session, DbError> {
+        config.validate()?;
+        self.engine.try_session(config)
     }
 
     /// Open or create a persistent database rooted at `path` using validated
@@ -562,20 +606,18 @@ impl Database {
 
     /// Start a trusted owner session with the default Oracle profile. One
     /// session owns one mutable transaction context and is exclusively
-    /// borrowed per operation; there is no hidden global session.
-    pub fn session(&self) -> Session {
-        self.engine.session(SessionConfig::oracle())
+    /// borrowed per operation; there is no hidden global session. A shut-down
+    /// database refuses.
+    pub fn session(&self) -> Result<Session, DbError> {
+        self.engine.try_session(SessionConfig::oracle())
     }
 
     /// Start a trusted embedded session for the user named by
-    /// `options.schema`. A user created with `CREATE USER` is subject to its
+    /// `config.schema`. A user created with `CREATE USER` is subject to its
     /// grants; see [`Engine::login`]. Options are validated before opening.
-    pub fn login(&self, options: impl Into<SessionOptions>) -> Result<Session, DbError> {
-        let options = options.into();
-        let config = options.to_session_config()?;
-        let mut session = self.engine.login(config)?;
-        session.set_read_only(options.read_only);
-        Ok(session)
+    pub fn login(&self, config: SessionConfig) -> Result<Session, DbError> {
+        config.validate()?;
+        self.engine.login(config)
     }
 
     /// Verify a catalog user's password and return an opaque principal lease
@@ -591,13 +633,10 @@ impl Database {
     pub fn session_authenticated(
         &self,
         lease: PrincipalLease,
-        options: impl Into<SessionOptions>,
+        config: SessionConfig,
     ) -> Result<Session, DbError> {
-        let options = options.into();
-        let config = options.to_session_config()?;
-        let mut session = self.engine.open_authenticated(lease, config)?;
-        session.set_read_only(options.read_only);
-        Ok(session)
+        config.validate()?;
+        self.engine.open_authenticated(lease, config)
     }
 
     /// Open the kind of session a protocol verified (catalog lease or
@@ -605,13 +644,10 @@ impl Database {
     pub fn session_verified(
         &self,
         identity: AuthenticatedIdentity,
-        options: impl Into<SessionOptions>,
+        config: SessionConfig,
     ) -> Result<Session, DbError> {
-        let options = options.into();
-        let config = options.to_session_config()?;
-        let mut session = self.engine.open_session(identity, config)?;
-        session.set_read_only(options.read_only);
-        Ok(session)
+        config.validate()?;
+        self.engine.open_session(identity, config)
     }
 
     /// Create a bootstrap `DBA` user with `password` if `user` does not yet

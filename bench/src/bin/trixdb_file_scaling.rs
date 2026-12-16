@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use anyhow::Result;
-use trixdb_sql::{prepared::Outcome as Outcome, SessionConfig};
+use trixdb_sql::{Outcome, SessionConfig};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()

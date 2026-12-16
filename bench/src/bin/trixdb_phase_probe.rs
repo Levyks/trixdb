@@ -21,7 +21,7 @@ fn main() -> Result<()> {
     } else {
         trixdb::Database::in_memory_with_options(options)?
     };
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
 
     let point_sql = "SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1";
     let insert_sql =

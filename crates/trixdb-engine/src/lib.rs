@@ -10,14 +10,13 @@
 
 pub mod classify;
 pub mod invocation;
-pub mod lifecycle;
 
 use trixdb_core::{DbError, Diagnostic, Dialect, Fault, Row, Value};
 use trixdb_storage::{Storage, Transaction};
 
 pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
 pub use invocation::{Invocation, MAX_NESTED_INVOCATION_DEPTH};
-pub use lifecycle::{OpenOptions, Scope, ScopeId, TxnState};
+pub use trixdb_core::{Scope, ScopeId, TxnState};
 
 // Re-export the engine runtime types owned by the engine layer.
 pub use trixdb_catalog::{

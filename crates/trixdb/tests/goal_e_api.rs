@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use trixdb::{
     params, params_bound, query_one, query_optional, query_optional_scalar, query_scalar,
     BatchMode, BindKind, BoundParam, DataType, Database, DbError, Decimal, Domain, Durability,
-    LendingCursor, MemoryTemplate, OwnedBind, Param, Prepared, Program, SessionOptions, Value,
+    LendingCursor, MemoryTemplate, OwnedBind, Param, Prepared, Program, SessionConfig, Value,
     ValueRef,
 };
 
@@ -41,7 +41,7 @@ fn builder_validates_defaults_and_shortcuts_are_coherent() {
 fn clone_shares_state_while_template_fork_is_independent() {
     let db = Database::builder().in_memory().unwrap();
     {
-        let mut s = db.session();
+        let mut s = db.session().unwrap();
         s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY, v NUMBER)", &[])
             .unwrap();
         s.execute("INSERT INTO t VALUES (1, 10)", &[]).unwrap();
@@ -50,10 +50,10 @@ fn clone_shares_state_while_template_fork_is_independent() {
     let alias = db.clone();
     let template = db.memory_template().unwrap();
     let child = template.fork().unwrap();
-    let mut parent = alias.session();
+    let mut parent = alias.session().unwrap();
     parent.execute("UPDATE t SET v = 99 WHERE id = 1", &[]).unwrap();
     parent.commit().unwrap();
-    let mut alias_view = db.session();
+    let mut alias_view = db.session().unwrap();
     let parent_value: i64 = query_scalar(
         &mut alias_view,
         "SELECT v FROM t WHERE id = 1",
@@ -61,7 +61,7 @@ fn clone_shares_state_while_template_fork_is_independent() {
     )
     .unwrap();
     assert_eq!(parent_value, 99);
-    let mut child_view = child.session();
+    let mut child_view = child.session().unwrap();
     let child_value: i64 = query_scalar(
         &mut child_view,
         "SELECT v FROM t WHERE id = 1",
@@ -75,21 +75,21 @@ fn clone_shares_state_while_template_fork_is_independent() {
 fn close_flushes_but_keeps_live_handles_and_shutdown_stops_new_sessions() {
     let db = Database::builder().in_memory().unwrap();
     let alias = db.clone();
-    let mut live = db.session();
+    let mut live = db.session().unwrap();
     live.execute("CREATE TABLE c (id NUMBER)", &[]).unwrap();
     live.execute("INSERT INTO c VALUES (1)", &[]).unwrap();
     live.commit().unwrap();
     db.close().unwrap();
     assert!(!alias.is_shutdown());
     let mut still = alias
-        .session_with(SessionOptions::oracle("DEFAULT"))
+        .session_with(SessionConfig::oracle())
         .unwrap();
     let count: i64 = query_scalar(&mut still, "SELECT COUNT(*) FROM c", params!()).unwrap();
     assert_eq!(count, 1);
 
     let db2 = Database::builder().in_memory().unwrap();
     let clone2 = db2.clone();
-    let mut opened = db2.session();
+    let mut opened = db2.session().unwrap();
     opened
         .execute("CREATE TABLE s (id NUMBER PRIMARY KEY)", &[])
         .unwrap();
@@ -98,7 +98,7 @@ fn close_flushes_but_keeps_live_handles_and_shutdown_stops_new_sessions() {
     db2.shutdown().unwrap();
     assert!(clone2.is_shutdown());
     assert!(matches!(
-        clone2.session_with(SessionOptions::oracle("DEFAULT")),
+        clone2.session_with(SessionConfig::oracle()),
         Err(DbError::Unsupported(_))
     ));
     // An already-open session keeps its authoritative transaction state.
@@ -114,23 +114,23 @@ fn session_options_and_authenticated_principal_api() {
     assert_eq!(lease.user(), "ADMIN");
     assert!(db.authenticate("ADMIN", "wrong").is_err());
     let mut admin = db
-        .session_authenticated(lease, SessionOptions::oracle("ADMIN"))
+        .session_authenticated(lease, SessionConfig { schema: "ADMIN".into(), ..SessionConfig::oracle() })
         .unwrap();
     let one: i64 = query_scalar(&mut admin, "SELECT 1 FROM DUAL", params!()).unwrap();
     assert_eq!(one, 1);
 
     let mut read_only = db
-        .session_with(SessionOptions {
+        .session_with(SessionConfig {
             read_only: true,
-            ..SessionOptions::oracle("DEFAULT")
+            ..SessionConfig::oracle()
         })
         .unwrap();
     assert!(read_only.config().schema == "DEFAULT");
     assert!(read_only.execute("CREATE TABLE nope (id NUMBER)", &[]).is_err());
     assert!(matches!(
-        db.session_with(SessionOptions {
+        db.session_with(SessionConfig {
             schema: String::new(),
-            ..SessionOptions::oracle("DEFAULT")
+            ..SessionConfig::oracle()
         }),
         Err(DbError::TypeMismatch(_))
     ));
@@ -167,7 +167,7 @@ fn seed_people(session: &mut trixdb::Session) {
 #[test]
 fn bind_metadata_preserves_exact_kinds_and_typed_null_domains() {
     let db = Database::builder().in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     seed_people(&mut session);
 
     let repeated = session.prepare("SELECT :x + :x + :x FROM DUAL").unwrap();
@@ -254,7 +254,7 @@ fn bind_metadata_preserves_exact_kinds_and_typed_null_domains() {
         .to_bound_param();
     assert_eq!(decimal.value, Value::Decimal(Decimal::from(12345678901234567890u64)));
 
-    let null_domain = Domain::from_data_type(&DataType::Int64);
+    let null_domain = Domain::from_data_type(&DataType::Int64).unwrap();
     let typed_null = Param::Null(null_domain.clone()).to_bound_param();
     assert!(typed_null.value.is_null());
     assert_eq!(typed_null.null_domain, Some(null_domain.clone()));
@@ -281,7 +281,7 @@ fn bind_metadata_preserves_exact_kinds_and_typed_null_domains() {
 #[test]
 fn query_helpers_distinguish_cardinality_and_absent_from_null() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     seed_people(&mut session);
 
     let row = query_one(
@@ -395,7 +395,7 @@ fn query_helpers_distinguish_cardinality_and_absent_from_null() {
 #[test]
 fn streaming_batch_has_explicit_atomic_and_chunk_commit_modes() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute("CREATE TABLE batch_tbl (id NUMBER PRIMARY KEY, v NUMBER)", &[])
         .unwrap();
@@ -405,7 +405,7 @@ fn streaming_batch_has_explicit_atomic_and_chunk_commit_modes() {
 
     let atomic_rows = (1..=5).map(|id| Ok::<_, DbError>(vec![Value::Int64(id), Value::Int64(id)]));
     let result = session
-        .execute_many_stream(&insert, atomic_rows, BatchMode::Atomic)
+        .execute_many_stream(&insert, atomic_rows, BatchMode::atomic())
         .unwrap();
     assert_eq!(result.affected, 5);
     session.commit().unwrap();
@@ -420,7 +420,7 @@ fn streaming_batch_has_explicit_atomic_and_chunk_commit_modes() {
         Ok(vec![Value::Int64(10), Value::Int64(1)]),
     ];
     let failure = session
-        .execute_many_stream(&insert, failing.clone(), BatchMode::Atomic)
+        .execute_many_stream(&insert, failing.clone(), BatchMode::atomic())
         .unwrap_err();
     assert_eq!(failure.row, 2);
     let count: i64 =
@@ -454,7 +454,16 @@ fn streaming_batch_has_explicit_atomic_and_chunk_commit_modes() {
         .execute_many_stream(&insert, late_failure, chunk)
         .unwrap_err();
     assert_eq!(failure.row, 3);
+    assert_eq!(failure.committed_rows, 2);
     session.rollback().unwrap();
+
+    // An atomic batch past its buffer ceiling executes nothing.
+    let oversized = (200..=300).map(|id| Ok::<_, DbError>(vec![Value::Int64(id), Value::Int64(id)]));
+    let failure = session
+        .execute_many_stream(&insert, oversized, BatchMode::Atomic { max_bytes: 128 })
+        .unwrap_err();
+    assert!(matches!(failure.error, DbError::ResourceExceeded(_)));
+    assert_eq!(failure.committed_rows, 0);
     let count: i64 =
         query_scalar(&mut session, "SELECT COUNT(*) FROM batch_tbl", params!()).unwrap();
     assert_eq!(count, 12, "first chunk committed; failing chunk undone");
@@ -478,7 +487,7 @@ fn streaming_batch_has_explicit_atomic_and_chunk_commit_modes() {
 #[test]
 fn open_cursor_keeps_its_cut_across_later_statements_and_commit() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     seed_people(&mut session);
     let mut cursor = session
         .query("SELECT id FROM ppl ORDER BY id", &[])
@@ -499,20 +508,20 @@ fn shutdown_refuses_every_way_of_opening_a_session() {
     let survivor = db.clone();
     db.shutdown().unwrap();
     assert!(matches!(
-        survivor.login(SessionOptions::oracle("ADMIN")),
+        survivor.login(SessionConfig { schema: "ADMIN".into(), ..SessionConfig::oracle() }),
         Err(DbError::Unsupported(_))
     ));
     assert!(matches!(
-        survivor.session_authenticated(lease, SessionOptions::oracle("ADMIN")),
+        survivor.session_authenticated(lease, SessionConfig { schema: "ADMIN".into(), ..SessionConfig::oracle() }),
         Err(DbError::Unsupported(_))
     ));
-    assert!(survivor.session().execute("SELECT 1 FROM DUAL", &[]).is_err());
+    assert!(survivor.session().is_err());
 }
 
 #[test]
 fn transaction_guard_accepts_an_empty_bind_literal() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute("CREATE TABLE g (id NUMBER)", &[])
         .unwrap();
@@ -526,7 +535,7 @@ fn transaction_guard_accepts_an_empty_bind_literal() {
 #[test]
 fn streaming_cursor_outlives_its_session_and_database() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     seed_people(&mut session);
     let cursor = session
         .query("SELECT id FROM ppl ORDER BY id", &[])
@@ -534,4 +543,64 @@ fn streaming_cursor_outlives_its_session_and_database() {
     drop(session);
     drop(db);
     assert_eq!(cursor.into_rows().unwrap().len(), 3);
+}
+
+#[test]
+fn declared_bind_types_named_binds_and_typed_null_macro() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session().unwrap();
+    session
+        .execute("CREATE TABLE n (id NUMBER PRIMARY KEY, ts TIMESTAMP(6), note VARCHAR2(10))", &[])
+        .unwrap();
+
+    // INSERT and UPDATE slots are typed from the columns they meet.
+    let insert = session
+        .prepare("INSERT INTO n (id, ts, note) VALUES (:id, :ts, :note)")
+        .unwrap();
+    assert!(insert.describe().parameters.iter().all(|p| p.data_type.is_some()));
+    let update = session.prepare("UPDATE n SET note = :1 WHERE id = :2").unwrap();
+    assert!(update.describe().parameters.iter().all(|p| p.data_type.is_some()));
+
+    // Names, not positions, select the slots.
+    let ordered = insert
+        .describe()
+        .order_named([
+            ("note", BoundParam::value(Value::Varchar("a".into()))),
+            (":ID", BoundParam::value(Value::Int64(1))),
+            ("ts", BoundParam::value(Value::Null)),
+        ])
+        .unwrap();
+    session.execute_prepared_bound(&insert, &ordered).unwrap();
+    assert!(insert
+        .describe()
+        .order_named([("nope", BoundParam::value(Value::Int64(1)))])
+        .is_err());
+
+    // A value finer than its declared type is refused, not rounded.
+    let lossy = BoundParam::value(Value::Timestamp(1)).with_data_type(DataType::Date);
+    let select = session.prepare("SELECT id FROM n WHERE ts = :1").unwrap();
+    assert!(matches!(
+        session.execute_prepared_bound(&select, &[lossy]),
+        Err(DbError::TypeMismatch(_))
+    ));
+
+    // `params!` carries a typed NULL's domain.
+    let domain = Domain::from_data_type(&DataType::Bytes).unwrap();
+    let binds: Vec<OwnedBind> = params![Param::Null(domain.clone())];
+    assert_eq!(binds[0].null_domain, Some(domain));
+    assert!(session.execute_prepared_typed(&select, &binds).is_err());
+}
+
+#[test]
+fn insert_ignore_counts_warnings() {
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session_with(SessionConfig::mysql()).unwrap();
+    session.execute("CREATE TABLE w (id INT PRIMARY KEY)", &[]).unwrap();
+    session.execute("INSERT INTO w VALUES (1)", &[]).unwrap();
+    let execution = session
+        .execute("INSERT IGNORE INTO w VALUES (1), (2)", &[])
+        .unwrap();
+    assert_eq!(execution.status.warning_count, 1);
+    let next = session.execute("INSERT INTO w VALUES (3)", &[]).unwrap();
+    assert_eq!(next.status.warning_count, 0);
 }

@@ -680,6 +680,10 @@ pub(crate) fn insert_tracked(
                 &row,
                 &mut affected,
             )? {
+                // INSERT IGNORE skipping a conflicting row is a warning.
+                if changed == 0 && matches!(upsert, crate::upsert::Upsert::Ignore) {
+                    sequence_currval.warnings = sequence_currval.warnings.saturating_add(1);
+                }
                 affected += changed;
                 continue;
             }

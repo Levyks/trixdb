@@ -2,6 +2,7 @@
 
 mod account;
 mod admission;
+mod bind_types;
 mod block;
 mod mysql_stmt;
 pub mod execute;
@@ -334,6 +335,7 @@ impl Engine {
             config.user = config.schema.clone();
         }
         let opened_dialect = config.dialect;
+        let read_only = config.read_only;
         let closed = self
             .inner
             .lifecycle
@@ -384,7 +386,7 @@ impl Engine {
             temp_rows: Default::default(),
             dbms_output: crate::plsql::DbmsOutputBuffer::new(),
             block_cancel: None,
-            read_only: false,
+            read_only,
             txn_read_only: false,
             definer_frames: Vec::new(),
         }

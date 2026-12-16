@@ -452,7 +452,7 @@ fn provision(db: &Database, profile: &Profile) -> Result<(), String> {
             .ensure_bootstrap_admin(SCHEMA, WIRE_PASSWORD)
             .map_err(|e| format!("provision {SCHEMA}: {e}"));
     }
-    let mut admin = db.session();
+    let mut admin = db.session().unwrap();
     let create = format!("CREATE USER \"{SCHEMA}\" IDENTIFIED BY \"{WIRE_PASSWORD}\"");
     admin.execute(&create, &[]).map_err(|e| format!("provision {SCHEMA}: `{create}`: {e}"))?;
     for grant in CORPUS_GRANTS {

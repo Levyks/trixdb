@@ -13,7 +13,7 @@ async fn main() {
             } else {
                 trixdb::Database::open(dir.path().join("t.redb")).unwrap()
             };
-            let mut session = db.session();
+            let mut session = db.session().unwrap();
             session
                 .execute("CREATE TABLE payload_t(id NUMBER PRIMARY KEY, v VARCHAR(5000))", &[])
                 .unwrap();

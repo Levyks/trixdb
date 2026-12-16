@@ -125,6 +125,48 @@ impl Description {
         self.parameters.get(slot)
     }
 
+    /// Arrange named binds into slot order (G19.A). Unquoted names compare
+    /// case-insensitively and a repeated name is one slot; a quoted Oracle
+    /// name must match exactly. Unknown, repeated and missing names are
+    /// errors, as is a statement with a slot that is not named.
+    pub fn order_named<N: AsRef<str>>(
+        &self,
+        params: impl IntoIterator<Item = (N, BoundParam)>,
+    ) -> Result<Vec<BoundParam>, DbError> {
+        let mut slots: Vec<Option<BoundParam>> = vec![None; self.parameters.len()];
+        for (name, param) in params {
+            let name = name.as_ref();
+            let name = name.strip_prefix(':').unwrap_or(name);
+            let index = self
+                .parameters
+                .iter()
+                .position(|meta| match &meta.kind {
+                    BindKind::Named { name: bound, quoted: true } => bound == name,
+                    BindKind::Named { name: bound, quoted: false } => {
+                        bound.eq_ignore_ascii_case(name)
+                    }
+                    _ => false,
+                })
+                .ok_or_else(|| {
+                    DbError::TypeMismatch(format!("statement has no bind named `{name}`"))
+                })?;
+            if slots[index].replace(param).is_some() {
+                return Err(DbError::TypeMismatch(format!(
+                    "bind `{name}` was supplied twice"
+                )));
+            }
+        }
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                slot.ok_or_else(|| {
+                    DbError::TypeMismatch(format!("bind slot {index} was not supplied by name"))
+                })
+            })
+            .collect()
+    }
+
     /// Validate a supplied argument count against this description. The
     /// description is populated from the compiler's lexical bind layout, so
     /// named, numbered and anonymous slots all enforce the same exact arity.
@@ -308,14 +350,29 @@ impl<'a> From<&'a Prepared> for StatementRef<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchMode {
     /// Buffer the whole streamed input and execute it in one atomic statement
-    /// scope. A failure at any row leaves no batch effect behind.
-    Atomic,
+    /// scope. A failure at any row leaves no batch effect behind. Input whose
+    /// buffered size passes `max_bytes` is refused before anything executes.
+    Atomic {
+        max_bytes: usize,
+    },
     /// Commit after each chunk of at most `max_rows` rows. Earlier chunks
     /// remain committed if a later chunk fails. Requires no pre-existing
     /// active transaction so unrelated work is never committed by a chunk.
     ChunkCommit {
         max_rows: std::num::NonZeroUsize,
     },
+}
+
+impl BatchMode {
+    /// Default ceiling on the buffered input of an atomic batch.
+    pub const DEFAULT_ATOMIC_BYTES: usize = 64 * 1024 * 1024;
+
+    /// An atomic batch under the default buffer ceiling.
+    pub fn atomic() -> Self {
+        Self::Atomic {
+            max_bytes: Self::DEFAULT_ATOMIC_BYTES,
+        }
+    }
 }
 
 /// The outcome of one mutation.
@@ -919,6 +976,20 @@ impl IntoIterator for QueryCursor {
 pub struct BatchFailure {
     pub row: usize,
     pub error: DbError,
+    /// Leading input rows that stay committed despite the failure. Always zero
+    /// for an atomic batch; a chunk-commit batch counts its finished chunks.
+    pub committed_rows: usize,
+}
+
+impl BatchFailure {
+    /// A failure with nothing committed.
+    pub fn new(row: usize, error: DbError) -> Self {
+        Self {
+            row,
+            error,
+            committed_rows: 0,
+        }
+    }
 }
 
 impl std::fmt::Display for BatchFailure {
