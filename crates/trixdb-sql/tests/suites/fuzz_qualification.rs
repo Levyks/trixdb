@@ -1134,3 +1134,6 @@ fn resource_limits_reject_adversarial_inputs_without_panicking() {
         Err(_) => panic!("fetch_bounded panicked on hard cap"),
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

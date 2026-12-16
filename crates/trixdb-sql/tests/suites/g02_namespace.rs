@@ -200,3 +200,6 @@ fn drop_database_midway_failure_changes_nothing() {
     assert_eq!(count(&mut s, "SELECT * FROM mid.p_parent"), 1);
     assert_eq!(count(&mut s, "SELECT * FROM mid.z_child"), 0);
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -133,3 +133,6 @@ fn correlated_subquery_in_projection_still_correct() {
         Err(e) => panic!("correlated projection failed: {e}"),
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

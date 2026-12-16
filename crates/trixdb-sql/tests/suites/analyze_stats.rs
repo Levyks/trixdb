@@ -403,3 +403,6 @@ fn join_search_preserves_outer_join_barriers() {
         vec![vec![Value::Int64(0), Value::Int64(0), Value::Int64(0)]]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

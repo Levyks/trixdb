@@ -186,3 +186,6 @@ async fn ok_packets_carry_warnings_and_matched_or_changed_rows() {
     drop(found);
     handle.stop().await;
 }
+
+
+use trixdb_sql::EngineExt as _;

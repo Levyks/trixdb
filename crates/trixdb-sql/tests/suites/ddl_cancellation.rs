@@ -170,3 +170,6 @@ fn cancelled_drop_table_is_all_or_nothing() {
             .unwrap();
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

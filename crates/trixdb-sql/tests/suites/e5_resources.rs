@@ -214,3 +214,6 @@ fn writer_leases_are_counted_until_released() {
         "a dropped session must not leak its writer lease"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -985,3 +985,6 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
         .unwrap();
     assert!(rows(&mut bob, "SHOW TABLES").is_empty());
 }
+
+
+use trixdb_sql::EngineExt as _;

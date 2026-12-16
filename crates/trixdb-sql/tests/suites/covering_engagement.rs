@@ -401,3 +401,6 @@ fn covering_respects_uncommitted_overlay() {
         .unwrap();
     assert_eq!(scalar(result), Value::Int64(0));
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -126,3 +126,6 @@ fn decimals() {
     let mut s = e.session(SessionConfig::oracle());
     q(&mut s, "SELECT TRUNC(1.1,30) FROM dual");
 }
+
+
+use trixdb_sql::EngineExt as _;

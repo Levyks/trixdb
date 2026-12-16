@@ -101,3 +101,6 @@ fn distinct_over_grouping_columns_returns_each_group_once() {
         1
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -66,3 +66,6 @@ fn a_projected_bind_reports_its_declared_type() {
         .unwrap();
     assert_eq!(cursor.schema()[0].data_type, DataType::Int64);
 }
+
+
+

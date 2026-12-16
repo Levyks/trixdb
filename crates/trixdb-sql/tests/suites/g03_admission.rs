@@ -2291,3 +2291,6 @@ mod recorded {
         );
     }
 }
+
+
+use trixdb_sql::{EngineAuthExt as _, EngineExt as _};

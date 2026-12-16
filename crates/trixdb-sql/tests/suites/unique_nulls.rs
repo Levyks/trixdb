@@ -109,3 +109,6 @@ fn policy_applies_to_updates_and_backfill() {
         "backfill over duplicate partial-null keys must fail under Oracle policy"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

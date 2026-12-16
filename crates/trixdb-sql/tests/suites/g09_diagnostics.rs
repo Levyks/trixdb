@@ -811,3 +811,6 @@ fn mysql_text_for_range_and_length_without_a_column_carries_no_oracle_wording() 
         &context,
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

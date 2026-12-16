@@ -93,3 +93,6 @@ fn declared_types_type_expressions_set_operations_and_returning() {
         DataType::Timestamp { .. } | DataType::Date
     ));
 }
+
+
+

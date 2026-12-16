@@ -17,6 +17,7 @@ pub mod cursor;
 pub mod db_upgrade;
 pub mod dialect;
 pub mod dml;
+pub mod engine;
 pub mod expr;
 pub mod password;
 pub mod result;
@@ -30,6 +31,10 @@ pub use auth::{
     PrincipalLease, is_literal_loopback, next_engine_id, validate_listener_bind,
 };
 pub use config::{CreationContextExt, EngineOptions, LanguageState, SessionConfig};
+pub use engine::{
+    Engine, EngineInner, EngineInnerToken, ReadAdmissionGuard, SchemaAdmissionGate,
+    SweepBarrierSlot, SweepReport, WriteAdmissionGuard,
+};
 pub use db_upgrade::upgrade_database_catalog;
 #[cfg(feature = "redb")]
 pub use db_upgrade::{

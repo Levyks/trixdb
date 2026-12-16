@@ -327,3 +327,6 @@ fn correlated_fast_path_matches_unindexed_and_covers_nulls_composite_binds() {
         );
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

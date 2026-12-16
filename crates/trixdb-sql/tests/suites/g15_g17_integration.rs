@@ -123,3 +123,6 @@ fn late_mutation_error_rolls_back_rows_and_indexes() {
         .unwrap();
     assert!(c_idx.next_row().unwrap().is_none());
 }
+
+
+use trixdb_sql::EngineExt as _;

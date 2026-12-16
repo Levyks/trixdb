@@ -185,3 +185,6 @@ fn union_inside_refcursor_block() {
     // Cursor borrow: collect via a fresh execution Ã¢â‚¬â€ verify row count through schema only.
     assert_eq!(cursor.schema().len(), 1);
 }
+
+
+use trixdb_sql::EngineExt as _;

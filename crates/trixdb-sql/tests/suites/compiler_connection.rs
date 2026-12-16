@@ -295,3 +295,6 @@ fn prepared_program_is_revalidated_reauthorized_and_rebound_on_schema_change() {
         vec![vec![Value::Varchar("recreated".into())]]
     );
 }
+
+
+use trixdb_sql::{EngineAuthExt as _, EngineExt as _};

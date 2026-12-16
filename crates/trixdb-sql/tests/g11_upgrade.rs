@@ -158,3 +158,6 @@ fn same_count_index_corruption_is_detected() {
     assert!(error.to_string().contains("index"), "{error}");
     assert!(inspect_catalog(&dest).unwrap().incomplete_copy);
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -225,3 +225,6 @@ fn dropping_unique_index_releases_value_guards() {
         .unwrap();
     assert_eq!(count(&mut session, "SELECT COUNT(*) FROM du"), 2);
 }
+
+
+use trixdb_sql::EngineExt as _;

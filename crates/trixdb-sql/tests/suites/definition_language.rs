@@ -295,3 +295,6 @@ fn stored_expressions_refuse_the_frontends_nondeterministic_builtins() {
             .is_err()
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

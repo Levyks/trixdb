@@ -656,3 +656,6 @@ fn insert_ignore_counts_warnings() {
     let next = session.execute("INSERT INTO w VALUES (3)", &[]).unwrap();
     assert_eq!(next.status.warning_count, 0);
 }
+
+
+

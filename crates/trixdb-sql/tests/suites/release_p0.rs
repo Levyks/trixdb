@@ -400,3 +400,6 @@ fn finding_c_commit_drop_settles_not_invalidates() {
         "batch must be all-or-nothing across a dropped commit, got {visible:?}"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

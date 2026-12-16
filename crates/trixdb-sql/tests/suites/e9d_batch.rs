@@ -179,3 +179,6 @@ fn batch_then_rollback_undoes_everything() {
     let rows = rows_of(session.execute("SELECT COUNT(*) FROM b", &[]).unwrap());
     assert_eq!(rows[0].values[0], Value::Int64(0));
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -128,3 +128,6 @@ fn user_ids_survive_rollback_of_object_creation() {
     let zzz = user_id_of(&mut session, "ZZZ");
     assert!(mmm != bbb && bbb != zzz && mmm != zzz, "ids must be unique");
 }
+
+
+use trixdb_sql::EngineExt as _;

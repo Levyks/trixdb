@@ -381,3 +381,6 @@ fn a_parent_removed_after_the_child_was_checked_still_fails_the_commit() {
     assert_eq!(val_i64(&mut child, "SELECT COUNT(*) FROM p"), 0);
     assert!(child.commit().is_err());
 }
+
+
+use trixdb_sql::EngineExt as _;

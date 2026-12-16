@@ -140,3 +140,6 @@ async fn hostile_frame_closes_only_its_connection_and_listener_keeps_serving() {
 
     handle.stop().await;
 }
+
+
+use trixdb_sql::EngineExt as _;

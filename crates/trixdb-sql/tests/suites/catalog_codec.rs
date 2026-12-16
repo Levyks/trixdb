@@ -477,3 +477,6 @@ fn case_insensitive_column_collation_is_refused_on_decode() {
     table.columns[1].domain_provenance = DomainProvenance::LegacyUnknown;
     assert!(decode_table(&encode_table(&table)).is_err());
 }
+
+
+use trixdb_sql::EngineExt as _;

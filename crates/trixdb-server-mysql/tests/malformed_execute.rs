@@ -210,3 +210,6 @@ async fn malformed_execute_parameters_return_errors_without_killing_the_connecti
     assert_eq!(report.outstanding_workers, 0);
     assert_eq!(report.errors, 0, "malformed inputs must not panic tasks");
 }
+
+
+use trixdb_sql::EngineExt as _;

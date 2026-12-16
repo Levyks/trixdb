@@ -507,3 +507,6 @@ fn date_descending_index_column() {
         "Jan-1 and the whole-second Jan-2 rows are both below Jan-2 10:00:00.5"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

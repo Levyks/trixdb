@@ -140,3 +140,6 @@ fn plain_select_type_baseline() {
     let rows = query_ids(&mut session, "SELECT ID FROM E1 ORDER BY ID");
     println!("plain: {:?}", rows);
 }
+
+
+use trixdb_sql::EngineExt as _;

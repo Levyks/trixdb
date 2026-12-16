@@ -181,3 +181,6 @@ fn default_on_null_replaces_a_supplied_null() {
         Value::Int64(42)
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

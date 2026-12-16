@@ -212,3 +212,6 @@ fn repeated_updates_and_rollback_preserve_shape() {
     );
     assert_eq!(physical_counts(&engine, 0), (1, 1, 1));
 }
+
+
+use trixdb_sql::EngineExt as _;

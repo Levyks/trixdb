@@ -277,3 +277,6 @@ fn interval_create_versus_drop_table() {
         .execute("CREATE TABLE post (id INTEGER PRIMARY KEY)", &[])
         .unwrap();
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -38,3 +38,6 @@ fn every_kind_of_statement_accepts_leading_comments() {
         );
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

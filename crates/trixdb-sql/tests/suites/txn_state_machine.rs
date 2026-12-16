@@ -282,3 +282,6 @@ fn oracle_implicit_transactions_keep_existing_semantics() {
     };
     assert_eq!(seen, vec![vec![Value::Int64(11)]]);
 }
+
+
+use trixdb_sql::EngineExt as _;

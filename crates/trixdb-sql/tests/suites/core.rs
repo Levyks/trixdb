@@ -874,3 +874,6 @@ fn stored_view_sql_reparses_oracle_literals() {
         vec![vec![Value::Int64(2), Value::Varchar("it's after".into())]]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

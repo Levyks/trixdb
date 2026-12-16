@@ -9,6 +9,7 @@
 //! capped oversized row (G20.B).
 
 #![allow(clippy::result_large_err)]
+use trixdb_sql::EngineAuthExt as _;
 use std::collections::HashMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1202,6 +1203,7 @@ mod tests {
     //! The handshake (`authenticate`) and the lazy open (`session`) are the
     //! two real steps of a login; the races between them run through both.
 
+    use trixdb_sql::EngineExt as _;
     use sha1::{Digest, Sha1};
     use trixdb_sql::{DevCredentials, ListenerAuth};
 
@@ -1462,3 +1464,6 @@ mod tests {
         assert!(!gate.take(&token));
     }
 }
+
+
+

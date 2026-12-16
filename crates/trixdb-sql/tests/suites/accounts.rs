@@ -457,3 +457,6 @@ fn a_login_session_follows_its_principal_not_its_name() {
     let mut again = engine.login(config("BOB")).unwrap();
     assert_eq!(values(&mut again, "SELECT sal FROM scott.emp").len(), 1);
 }
+
+
+use trixdb_sql::{EngineAuthExt as _, EngineExt as _};

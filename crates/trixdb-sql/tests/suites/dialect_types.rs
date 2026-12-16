@@ -265,3 +265,6 @@ fn timestamp_with_local_time_zone_follows_the_session() {
         ["TIMESTAMP(3) WITH LOCAL TIME ZONE"]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

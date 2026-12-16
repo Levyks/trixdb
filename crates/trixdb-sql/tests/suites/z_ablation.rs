@@ -369,3 +369,6 @@ fn scan_ablation() {
     });
     println!("J scan_each full-width decode: {} ns/row", per_row(best));
 }
+
+
+use trixdb_sql::EngineExt as _;

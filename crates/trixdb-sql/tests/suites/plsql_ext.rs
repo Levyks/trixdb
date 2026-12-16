@@ -622,3 +622,6 @@ fn staged_zero_divide_reraise_dbms_lob_stats_and_compile_errors() {
     assert!(matches!(err, DbError::PlsqlCompile(_)));
     assert_eq!(trixdb_sql::dialect::oracle::code(&err), 6550);
 }
+
+
+use trixdb_sql::EngineExt as _;

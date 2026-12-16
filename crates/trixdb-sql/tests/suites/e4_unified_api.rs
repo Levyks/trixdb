@@ -220,3 +220,6 @@ fn text_cache_eviction_is_lru_and_bounded() {
         "evicted statement must re-parse"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

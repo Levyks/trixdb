@@ -11,6 +11,7 @@ mod guard;
 mod session;
 mod workers;
 
+use trixdb_sql::EngineAuthExt as _;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -519,6 +520,7 @@ mod tests {
     //! (`TrixdbBackendFactory::open_typed`) are the two real steps a login
     //! passes; the races between them are driven here through both.
 
+    use trixdb_sql::EngineExt as _;
     use std::net::SocketAddr;
 
     use tnswire::backend::LoginContext;
@@ -730,3 +732,6 @@ mod tests {
         refused(open(&engine, &dev(), context));
     }
 }
+
+
+

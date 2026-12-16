@@ -242,3 +242,6 @@ fn cliff(session: &mut Session, backend: &str, rounds: usize) {
         }
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

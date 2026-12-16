@@ -91,3 +91,6 @@ fn nonunique_build_tracks_nothing_and_allows_duplicates() {
         .expect("nonunique build with duplicates and zero budget must succeed");
     session.commit().unwrap();
 }
+
+
+use trixdb_sql::EngineExt as _;

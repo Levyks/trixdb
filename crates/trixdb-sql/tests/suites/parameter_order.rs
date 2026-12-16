@@ -389,3 +389,6 @@ fn mysql_anonymous_binds_share_the_same_layout_rules() {
         .unwrap();
     assert_eq!(rows(result), vec![vec![Value::Int64(42)]]);
 }
+
+
+use trixdb_sql::EngineExt as _;

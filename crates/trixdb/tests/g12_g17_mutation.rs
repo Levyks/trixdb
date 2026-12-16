@@ -210,3 +210,6 @@ fn insert_and_merge_report_matched_and_changed_rows() {
     };
     assert_eq!((merged.matched, merged.changed), (Some(1), Some(0)));
 }
+
+
+

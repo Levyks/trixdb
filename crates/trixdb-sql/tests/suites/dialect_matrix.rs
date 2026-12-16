@@ -230,3 +230,6 @@ fn lossy_input_is_rejected_in_both_dialects() {
         session.execute("SELECT 1", &[]).ok();
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

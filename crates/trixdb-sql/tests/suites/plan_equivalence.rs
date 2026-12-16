@@ -550,3 +550,6 @@ fn using_key_in_group_by() {
         "SELECT k, COUNT(*) FROM lft JOIN rgt USING(k) GROUP BY k",
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

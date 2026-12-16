@@ -311,3 +311,6 @@ fn budget_bounded_level_generator_streams_all_rows() {
         Err(e) => panic!("unexpected error class: {e}"),
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

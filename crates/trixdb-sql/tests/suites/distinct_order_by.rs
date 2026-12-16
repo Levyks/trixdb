@@ -137,3 +137,6 @@ fn non_distinct_order_by_source_column_still_works() {
     let rows = rows(result);
     assert_eq!(rows[0][0], Value::Varchar("b-asset".into()));
 }
+
+
+use trixdb_sql::EngineExt as _;

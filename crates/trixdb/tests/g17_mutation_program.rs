@@ -184,3 +184,6 @@ fn a_mysql_session_calls_stored_oracle_units() {
     run(&mut mysql, "CALL put(21)");
     assert_eq!(column(&mut mysql, "SELECT twice(v) FROM t"), ints(&[42]));
 }
+
+
+

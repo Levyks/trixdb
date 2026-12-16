@@ -46,3 +46,6 @@ fn memory_template_fork_preserves_user_ids() {
     );
     assert_eq!(user_id(&db, "AAA"), before, "parent image untouched");
 }
+
+
+

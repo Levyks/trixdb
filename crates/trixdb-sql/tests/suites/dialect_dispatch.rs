@@ -122,3 +122,6 @@ fn oracle_partition_syntax_not_preprocessed_in_mysql() {
         "Oracle partition DDL must fail in MySQL mode"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

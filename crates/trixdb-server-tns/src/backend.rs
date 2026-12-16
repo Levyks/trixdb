@@ -1,3 +1,4 @@
+use trixdb_sql::EngineAuthExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -468,6 +469,8 @@ pub(crate) fn alter_session_setting(oracle_sql: &str) -> Option<String> {
 mod tests {
     use super::{CancelClaims, StatementCache, alter_session_setting};
     use std::sync::Arc;
+    use trixdb_sql::EngineExt as _;
+
 
     #[test]
     fn statement_cache_is_bounded_by_bytes_as_well_as_entries() {
@@ -531,3 +534,6 @@ mod tests {
         assert_eq!(cache.len(), 1, "an oversized statement is not cached");
     }
 }
+
+
+

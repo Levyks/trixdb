@@ -314,3 +314,6 @@ fn mysql_coalesce_untyped_null_keeps_numeric_type() {
         trixdb_core::DataType::Int64
     ));
 }
+
+
+use trixdb_sql::EngineExt as _;

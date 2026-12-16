@@ -148,3 +148,6 @@ fn literal_only_point_queries_share_cached_plan_and_preserve_oracle_nulls() {
         Value::Int64(6)
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -115,3 +115,6 @@ fn aliasless_derived_table_is_oracle_legal() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], Value::Int64(3));
 }
+
+
+use trixdb_sql::EngineExt as _;

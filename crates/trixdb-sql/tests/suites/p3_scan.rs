@@ -180,3 +180,6 @@ fn limit_independent_of_table_size_correctness() {
         assert_eq!(rows.last().unwrap().values[0], Value::Int64(expect_last));
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

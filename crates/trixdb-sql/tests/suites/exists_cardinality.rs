@@ -164,3 +164,6 @@ fn exists_over_set_operation() {
         }
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

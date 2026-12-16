@@ -247,3 +247,6 @@ fn shared_prepared_handle_evaluates_runtime_slots_per_session() {
     assert_eq!(r1.values[0], Value::Varchar("S1_U".into()));
     assert_eq!(r2.values[0], Value::Varchar("S2_U".into()));
 }
+
+
+use trixdb_sql::{EngineAuthExt as _, EngineExt as _};

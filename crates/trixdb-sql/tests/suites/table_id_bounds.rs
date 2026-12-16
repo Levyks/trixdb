@@ -75,3 +75,6 @@ fn counter_never_wraps_at_u64_extreme() {
         "expected exhaustion/overflow error, got: {text}"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

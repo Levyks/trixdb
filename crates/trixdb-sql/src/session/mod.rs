@@ -18,167 +18,22 @@ pub(crate) use execute::statement_kind_name;
 pub(crate) use prepared::TextCache;
 use txn::CommitSettlement;
 
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 
 use trixdb_core::DbError;
-use trixdb_storage::{Storage, key_codec};
+use trixdb_storage::Storage;
 
-use crate::catalog::{Catalog, delete_partition_bucket_guard, scan_partitions};
+use trixdb_catalog::CatalogState;
 use crate::config::{EngineOptions, LanguageState, SessionConfig};
-use trixdb_rowstore::partition_runtime::{expired_partitions, retention_cutoff};
 
-pub(crate) type EngineInnerToken = EngineInner;
-
-pub(crate) struct EngineInner {
-    pub(super) engine_id: u64,
-    pub(super) storage: Storage,
-    pub(super) catalog: Arc<Catalog>,
-    /// Frontend compiler injected by the composition root. The engine never
-    /// owns parser or dialect semantics; it compiles source through this port.
-    pub(super) compiler: Arc<dyn trixdb_compiler_port::Compiler>,
-    pub(super) retention_lock: Arc<StdMutex<()>>,
-    /// Schema admission gate. Destructive DDL takes it exclusive for the
-    /// whole statement â€” pre-snapshot, backfill and commit â€” so no row write
-    /// can commit between the backfill snapshot and publication. DML commits
-    /// take it shared across generation recheck and commit publication, so a
-    /// DDL cannot slip a destructive change between validation and apply.
-    /// The coordinator never touches this gate.
-    pub(super) schema_admission: Arc<SchemaAdmissionGate>,
-    /// Monotonic destructive schema generation. In-memory by design:
-    /// staleness is an intra-instance interleaving property, and no
-    /// transaction can span a reopen. Bumped only while exclusive admission
-    /// is held, never decremented or reused.
-    pub(super) schema_generation: Arc<std::sync::atomic::AtomicU64>,
-    janitor: StdMutex<Option<JanitorHandle>>,
-    /// Explicit lifecycle state (G18.A/B): shutdown stops new sessions and
-    /// maintenance; storage itself stays alive while any Engine clone
-    /// (including a live Session) remains.
-    lifecycle: EngineLifecycle,
-    pub(super) unique_build_budget: usize,
-    pub(super) sweep_barrier: std::sync::Arc<SweepBarrierSlot>,
-}
-
-struct EngineLifecycle {
-    closed: std::sync::atomic::AtomicBool,
-    active_sessions: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct JanitorHandle {
-    stop: Arc<(StdMutex<bool>, std::sync::Condvar)>,
-    join: std::thread::JoinHandle<()>,
-}
-
-#[derive(Default)]
-struct GateState {
-    readers: usize,
-    writer: bool,
-    waiting_writers: usize,
-}
-
-/// Fair, `Send + 'static` reader/writer admission gate using pure `std::sync`.
-pub(super) struct SchemaAdmissionGate {
-    state: StdMutex<GateState>,
-    cvar: std::sync::Condvar,
-}
-
-impl SchemaAdmissionGate {
-    fn new() -> Self {
-        Self {
-            state: StdMutex::new(GateState::default()),
-            cvar: std::sync::Condvar::new(),
-        }
-    }
-
-    fn read_owned(self: &Arc<Self>) -> ReadAdmissionGuard {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while state.writer || state.waiting_writers > 0 {
-            state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        state.readers += 1;
-        ReadAdmissionGuard(Arc::clone(self))
-    }
-
-    fn write_owned(self: &Arc<Self>) -> WriteAdmissionGuard {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.waiting_writers += 1;
-        while state.writer || state.readers > 0 {
-            state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        state.waiting_writers -= 1;
-        state.writer = true;
-        WriteAdmissionGuard(Arc::clone(self))
-    }
-}
-
-pub(super) struct ReadAdmissionGuard(Arc<SchemaAdmissionGate>);
-impl Drop for ReadAdmissionGuard {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.readers -= 1;
-        if state.readers == 0 {
-            self.0.cvar.notify_all();
-        }
-    }
-}
-
-pub(super) struct WriteAdmissionGuard(Arc<SchemaAdmissionGate>);
-impl Drop for WriteAdmissionGuard {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.writer = false;
-        self.0.cvar.notify_all();
-    }
-}
-
-impl EngineInner {
-    /// Stop and join the background maintenance janitor once. Idempotent and
-    /// safe to call from close/shutdown and from final drop.
-    fn stop_janitor(&self) {
-        if let Some(handle) = self
-            .janitor
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
-            let (lock, cvar) = &*handle.stop;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cvar.notify_all();
-            let _ = handle.join.join();
-        }
-    }
-}
-
-impl Drop for EngineInner {
-    fn drop(&mut self) {
-        self.stop_janitor();
-        // Close redb partition handles deterministically when the final Engine
-        // clone is dropped. This is especially important on Windows, where a
-        // lingering file lock prevents immediate reopening of the database.
-        let _ = self.storage.close();
-    }
-}
+pub use trixdb_engine::{
+    Engine, EngineInner, EngineInnerToken, ReadAdmissionGuard, SchemaAdmissionGate, SweepReport,
+    SweepBarrierSlot, WriteAdmissionGuard,
+};
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.engine
-            .inner
-            .lifecycle
-            .active_sessions
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-#[derive(Clone)]
-pub struct Engine {
-    inner: Arc<EngineInner>,
-}
-
-impl std::fmt::Debug for Engine {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Engine")
-            .field("engine_id", &self.inner.engine_id)
-            .finish_non_exhaustive()
+        self.engine.release_session();
     }
 }
 
@@ -186,116 +41,73 @@ fn default_compiler() -> Arc<dyn trixdb_compiler_port::Compiler> {
     Arc::new(crate::compiler::SqlCompiler)
 }
 
-impl Engine {
-    pub fn in_memory() -> Result<Self, DbError> {
-        Self::in_memory_with_compiler(default_compiler())
-    }
-
-    pub fn in_memory_with_compiler(
+/// Composition-root constructors and session opening for the engine-owned
+/// `Engine`. The SQL frontend supplies the default compiler and constructs the
+/// parser-aware `Session`; the engine owns storage, catalog, lifecycle and all
+/// runtime state.
+pub trait EngineExt: Sized {
+    fn in_memory() -> Result<Self, DbError>;
+    fn in_memory_with_compiler(
         compiler: Arc<dyn trixdb_compiler_port::Compiler>,
-    ) -> Result<Self, DbError> {
-        Self::new_with_options_and_compiler(Storage::in_memory()?, EngineOptions::default(), compiler)
-    }
-
-    pub fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError> {
-        Self::in_memory_with_options_and_compiler(options, default_compiler())
-    }
-
-    pub fn in_memory_with_options_and_compiler(
+    ) -> Result<Self, DbError>;
+    fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError>;
+    fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError>;
+    fn open_with_options(
+        path: impl AsRef<std::path::Path>,
         options: EngineOptions,
+    ) -> Result<Self, DbError>;
+    fn new(storage: Storage) -> Result<Self, DbError>;
+    fn from_template_child(
+        storage: Storage,
+        options: EngineOptions,
+        catalog_state: Arc<CatalogState>,
+    ) -> Result<Self, DbError>;
+    fn session(&self, config: SessionConfig) -> Session;
+    fn try_session(&self, config: SessionConfig) -> Result<Session, DbError>;
+}
+
+impl EngineExt for Engine {
+    fn in_memory() -> Result<Self, DbError> {
+        Engine::in_memory_with_compiler(default_compiler())
+    }
+
+    fn in_memory_with_compiler(
         compiler: Arc<dyn trixdb_compiler_port::Compiler>,
     ) -> Result<Self, DbError> {
-        Self::new_with_options_and_compiler(Storage::in_memory()?, options, compiler)
+        Engine::in_memory_with_options_and_compiler(EngineOptions::default(), compiler)
+    }
+
+    fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError> {
+        Engine::in_memory_with_options_and_compiler(options, default_compiler())
     }
 
     #[cfg(feature = "redb")]
-    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
-        let options = EngineOptions::default();
-        Self::open_with_options(path, options)
+    fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError> {
+        Engine::open_with_options_and_compiler(
+            path,
+            EngineOptions::default(),
+            default_compiler(),
+        )
     }
 
     #[cfg(feature = "redb")]
-    pub fn open_with_options(
+    fn open_with_options(
         path: impl AsRef<std::path::Path>,
         options: EngineOptions,
     ) -> Result<Self, DbError> {
-        Self::open_with_options_and_compiler(path, options, default_compiler())
+        Engine::open_with_options_and_compiler(path, options, default_compiler())
     }
 
-    #[cfg(feature = "redb")]
-    pub fn open_with_options_and_compiler(
-        path: impl AsRef<std::path::Path>,
-        options: EngineOptions,
-        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
-    ) -> Result<Self, DbError> {
-        let (storage, _) =
-            Storage::open_persistent(path, options.storage_layout, options.redb_durability)?;
-        Self::new_with_options_and_compiler(storage, options, compiler)
+    fn new(storage: Storage) -> Result<Self, DbError> {
+        Engine::new_with_options_and_compiler(storage, EngineOptions::default(), default_compiler())
     }
 
-    /// Persistent storage layout selected for this engine, or `None` for
-    /// memory/custom backends.
-    pub fn storage_layout(&self) -> Option<trixdb_storage::StorageLayout> {
-        self.inner.storage.layout()
-    }
-
-    pub fn new(storage: Storage) -> Result<Self, DbError> {
-        Self::new_with_options_and_compiler(storage, EngineOptions::default(), default_compiler())
-    }
-
-    pub fn new_with_options(storage: Storage, options: EngineOptions) -> Result<Self, DbError> {
-        Self::new_with_options_and_compiler(storage, options, default_compiler())
-    }
-
-    pub fn new_with_options_and_compiler(
+    fn from_template_child(
         storage: Storage,
         options: EngineOptions,
-        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
+        catalog_state: Arc<CatalogState>,
     ) -> Result<Self, DbError> {
-        let mut catalog = Catalog::load(&storage)?;
-        if crate::catalog::assign_missing_owners(&storage, &catalog.pin())? != 0 {
-            catalog = Catalog::load(&storage)?;
-        }
-        Ok(Self::with_catalog(storage, options, catalog, compiler))
-    }
-
-    /// Capture the committed catalog pin and the storage memory image as one
-    /// consistent cut (M2.3): both are captured inside the C3 publication
-    /// gate, so a concurrent commit is either wholly before or wholly after
-    /// the pair. Only valid for in-memory backends â€” the storage image
-    /// capture is the backend's own check.
-    pub fn memory_template_cut(
-        &self,
-    ) -> Result<
-        (
-            trixdb_storage::MemoryImage,
-            Arc<crate::catalog::CatalogState>,
-        ),
-        DbError,
-    > {
-        let catalog = self.inner.catalog.clone();
-        let kv = self.inner.storage.kv();
-        let (_, (image, pin)) = self.inner.storage.begin_with(|| {
-            let image = kv.memory_image();
-            // Statistics and compiled caches are filled after publication;
-            // the template takes its own so later parent activity cannot
-            // reach it.
-            let pin = Arc::new(catalog.pin().forked());
-            (image, pin)
-        })?;
-        Ok((image?, pin))
-    }
-
-    /// Build an engine around caller-provided storage with a prebuilt
-    /// catalog, skipping the storage decode walk (M2.3). The catalog must
-    /// be initialized from the template's pinned state; storage contents and
-    /// catalog definitions are the same committed cut by construction.
-    pub fn from_template_child(
-        storage: Storage,
-        options: EngineOptions,
-        catalog_state: Arc<crate::catalog::CatalogState>,
-    ) -> Result<Self, DbError> {
-        Self::from_template_child_with_compiler(
+        Engine::from_template_child_with_compiler(
             storage,
             options,
             catalog_state,
@@ -303,113 +115,14 @@ impl Engine {
         )
     }
 
-    pub fn from_template_child_with_compiler(
-        storage: Storage,
-        options: EngineOptions,
-        catalog_state: Arc<crate::catalog::CatalogState>,
-        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
-    ) -> Result<Self, DbError> {
-        let catalog = Catalog::from_pinned_state(catalog_state);
-        Ok(Self::with_catalog(storage, options, catalog, compiler))
-    }
-
-    fn with_catalog(
-        storage: Storage,
-        options: EngineOptions,
-        catalog: Catalog,
-        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
-    ) -> Self {
-        let inner = Arc::new(EngineInner {
-            engine_id: crate::auth::next_engine_id(),
-            storage,
-            catalog: Arc::new(catalog),
-            compiler,
-            retention_lock: Arc::new(StdMutex::new(())),
-            schema_admission: Arc::new(SchemaAdmissionGate::new()),
-            schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            janitor: StdMutex::new(None),
-            lifecycle: EngineLifecycle {
-                closed: std::sync::atomic::AtomicBool::new(false),
-                active_sessions: std::sync::atomic::AtomicUsize::new(0),
-            },
-            unique_build_budget: options.unique_build_budget,
-            sweep_barrier: std::sync::Arc::new(StdMutex::new(None)),
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(period) = options.retention_janitor_interval {
-            let storage = inner.storage.clone();
-            let catalog = inner.catalog.clone();
-            let retention_lock = inner.retention_lock.clone();
-            let schema_admission = inner.schema_admission.clone();
-            let schema_generation = inner.schema_generation.clone();
-            let sweep_barrier = inner.sweep_barrier.clone();
-            let stop = Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
-            let stop_worker = Arc::clone(&stop);
-            if let Ok(join) = std::thread::Builder::new()
-                .name("trixdb-janitor".into())
-                .spawn(move || {
-                    let (lock, cvar) = &*stop_worker;
-                    loop {
-                        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if *stopped {
-                            break;
-                        }
-                        let (guard, _) = cvar
-                            .wait_timeout(stopped, period)
-                            .unwrap_or_else(|e| e.into_inner());
-                        stopped = guard;
-                        if *stopped {
-                            break;
-                        }
-                        drop(stopped);
-                        if let Err(error) = run_retention_pass(
-                            &storage,
-                            catalog.as_ref(),
-                            retention_lock.as_ref(),
-                            &schema_admission,
-                            &schema_generation,
-                            trixdb_core::datetime::now_micros(),
-                        ) {
-                            tracing::warn!(%error, "background retention pass failed");
-                        }
-                        if let Err(error) = sweep_guard_debt(
-                            &storage,
-                            catalog.as_ref(),
-                            SWEEP_BATCH_LIMIT,
-                            &sweep_barrier,
-                        ) {
-                            tracing::warn!(%error, "background guard-debt sweep failed");
-                        }
-                    }
-                })
-            {
-                *inner
-                    .janitor
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) =
-                    Some(JanitorHandle { stop, join });
-            }
-        }
-        Self { inner }
-    }
-
-    /// Open the embedded owner's session: it is not subject to privileges.
-    /// See [`Engine::login`] for a created user.
-    pub fn session(&self, mut config: SessionConfig) -> Session {
+    fn session(&self, mut config: SessionConfig) -> Session {
         if config.user.is_empty() {
             config.user = config.schema.clone();
         }
         let opened_dialect = config.dialect;
         let read_only = config.read_only;
-        let closed = self
-            .inner
-            .lifecycle
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire);
-        self.inner
-            .lifecycle
-            .active_sessions
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let closed = self.is_shutdown();
+        self.register_session();
         let language = LanguageState::from_config(&config);
         let mut session = Session {
             engine: self.clone(),
@@ -444,321 +157,35 @@ impl Engine {
         session
     }
 
-    /// Open a trusted session unless the engine has been shut down. Existing
-    /// sessions and cursors opened before shutdown continue; new sessions are
-    /// refused with a structured error.
-    pub fn try_session(&self, config: SessionConfig) -> Result<Session, DbError> {
+    fn try_session(&self, config: SessionConfig) -> Result<Session, DbError> {
         self.ensure_open()?;
         Ok(self.session(config))
     }
-
-    /// Refuse to open a session on a shut-down engine.
-    pub(super) fn ensure_open(&self) -> Result<(), DbError> {
-        if self.is_shutdown() {
-            return Err(DbError::Unsupported(
-                "database has been shut down; no new sessions can be opened".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Whether explicit shutdown has stopped new sessions on this engine.
-    pub fn is_shutdown(&self) -> bool {
-        self.inner
-            .lifecycle
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Number of live [`Session`] handles on this engine.
-    pub fn active_sessions(&self) -> usize {
-        self.inner
-            .lifecycle
-            .active_sessions
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Flush volatile committed state and stop background maintenance
-    /// (G18.A). Idempotent; does not cancel sessions, close storage or close
-    /// admission. Storage closes when the last handle/session drops.
-    pub fn close(&self) -> Result<(), DbError> {
-        self.inner.stop_janitor();
-        self.inner.storage.sync()
-    }
-
-    /// Explicit shutdown (G18.A): stop background maintenance, flush volatile
-    /// committed state, and refuse new sessions on this engine. Existing
-    /// sessions and cursors keep their snapshots and can finish or roll back;
-    /// the final handle drop closes the backend. Idempotent.
-    pub fn shutdown(&self) -> Result<(), DbError> {
-        self.inner.stop_janitor();
-        let result = self.inner.storage.sync();
-        self.inner
-            .lifecycle
-            .closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        result
-    }
-
-    /// Run interval-partition retention once. Returns the number of dropped
-    /// partitions. Physical removal is deliberately performed only after the
-    /// catalog-removal commit succeeds; redb unlinks files when the last old
-    /// snapshot handle is dropped.
-    pub fn run_retention_now(&self) -> Result<u64, DbError> {
-        self.run_retention_at(trixdb_core::datetime::now_micros())
-    }
-
-    /// Run one retention pass with an explicit clock reading, in microseconds
-    /// UTC. Tests use this to control the cutoff deterministically; production
-    /// entry points pass the current time.
-    pub fn run_retention_at(&self, now_utc_micros: i64) -> Result<u64, DbError> {
-        run_retention_pass(
-            &self.inner.storage,
-            self.inner.catalog.as_ref(),
-            self.inner.retention_lock.as_ref(),
-            &self.inner.schema_admission,
-            &self.inner.schema_generation,
-            now_utc_micros,
-        )
-    }
-
-    /// Install a one-shot pre-commit barrier for this engine's guard
-    /// sweeper (test-support only). The barrier fires at most once, inside
-    /// this engine's next sweep batch commit, and never inside another
-    /// engine's sweep.
-    #[cfg(feature = "test-support")]
-    pub fn install_sweep_pre_commit_barrier(&self, barrier: impl Fn() + Send + 'static) {
-        *self
-            .inner
-            .sweep_barrier
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(barrier));
-    }
-
-    /// Clear any installed sweep barrier on this engine (test-support only).
-    #[cfg(feature = "test-support")]
-    pub fn clear_sweep_pre_commit_barrier(&self) {
-        *self
-            .inner
-            .sweep_barrier
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-    }
-
-    /// Run one incremental guard-debt sweep with the production batch limit
-    /// (C4.2). Returns inspection and reclamation counts; rows decoded is
-    /// always zero because sweeping never enumerates row payloads.
-    pub fn sweep_guards_now(&self) -> Result<SweepReport, DbError> {
-        sweep_guard_debt(
-            &self.inner.storage,
-            &self.inner.catalog,
-            SWEEP_BATCH_LIMIT,
-            &self.inner.sweep_barrier,
-        )
-    }
-
-    pub fn storage(&self) -> &Storage {
-        &self.inner.storage
-    }
-
-    pub fn catalog(&self) -> &Catalog {
-        &self.inner.catalog
-    }
-
-    /// Flush backend-level volatile committed state. With the default
-    /// immediate durability mode this is a no-op; with redb volatile commits it
-    /// performs a durable empty redb commit per open partition file.
-    pub fn sync(&self) -> Result<(), DbError> {
-        self.inner.storage.sync()
-    }
 }
 
-/// Outcome of one guard-debt sweep invocation (C4.2). `rows_decoded` is
-/// always zero by construction: the sweeper never enumerates row payloads â€”
-/// it validates owner identity keys only.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct SweepReport {
-    pub inspected: usize,
-    pub reclaimed: usize,
-    /// Key + value bytes inspected while sweeping.
-    pub bytes_inspected: usize,
-    pub rows_decoded: usize,
-}
-
-/// Maximum guard keys inspected per sweeper transaction (C4.2).
-const SWEEP_BATCH_LIMIT: usize = 1024;
-
-/// One-shot pre-commit sweep barrier slot, scoped to one engine.
-type SweepBarrierSlot = StdMutex<Option<Box<dyn Fn() + Send>>>;
-
-/// Incrementally reclaim retired-owner uniqueness guard debt (C4.2). Scans
-/// the partition-zero guard namespace in key order with a resumable cursor,
-/// revalidating every candidate inside the sweeper transaction's own
-/// snapshot: a guard is debt only when its owner row is unreachable because
-/// the table is gone, the owner partition is retired in the committed
-/// catalog, or the row is physically absent. Live replacements are never
-/// deleted â€” a replacement committing after the sweeper's snapshot conflicts
-/// the delete through ordinary physical-key OCC validation, aborting the
-/// batch into a fresh retry. Idempotent across reopen and safe to run
-/// concurrently with writers.
-fn sweep_guard_debt(
-    storage: &Storage,
-    catalog: &Catalog,
-    batch_limit: usize,
-    barrier_slot: &SweepBarrierSlot,
-) -> Result<SweepReport, DbError> {
-    let mut report = SweepReport::default();
-    let scan_end = vec![key_codec::META_TABLE_CATALOG];
-    // Cursor resume position: the last processed key with one zero byte
-    // appended is the smallest key strictly after it.
-    let mut cursor = vec![0u8];
-    loop {
-        let state = catalog.pin();
-        let mut txn = storage.begin()?;
-        let scanned = txn.scan(0, &cursor, &scan_end)?;
-        if scanned.is_empty() {
-            txn.rollback();
-            break;
-        }
-        let mut last_key = cursor.clone();
-        let mut batch = 0usize;
-        let mut debt: Vec<Vec<u8>> = Vec::new();
-        for (key, value) in scanned {
-            last_key = key.clone();
-            // Guard keys are <table be32><kind><values> with kind 0x03/0x04;
-            // anything else in this range is not sweepable state.
-            if key.len() < 6 || !matches!(key[4], 0x03 | 0x04) {
-                batch += 1;
-                if batch >= batch_limit {
-                    break;
-                }
-                continue;
-            }
-            batch += 1;
-            report.inspected += 1;
-            report.bytes_inspected += key.len() + value.len();
-            let table_id = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
-            let (owner_partition, _generation, pk_suffix) =
-                crate::keyutil::decode_guard_owner(&value)?;
-            let table = state.tables().find(|table| table.id == table_id).cloned();
-            let is_debt = match table {
-                None => true,
-                Some(table) => {
-                    let retired_partition = table.partition.is_some()
-                        && !state
-                            .partitions(table_id)
-                            .iter()
-                            .any(|part| part.id == owner_partition);
-                    if retired_partition {
-                        true
-                    } else {
-                        let owner_row_key =
-                            crate::keyutil::row_key_for_pk_suffix(table_id, pk_suffix);
-                        txn.get(owner_partition, &owner_row_key)?.is_none()
-                    }
-                }
-            };
-            if is_debt {
-                debt.push(key.clone());
-            }
-            if batch >= batch_limit {
-                break;
-            }
-        }
-        let exhausted = batch < batch_limit;
-        for key in &debt {
-            txn.delete(0, key.clone());
-        }
-        {
-            let barrier = barrier_slot
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take();
-            if let Some(barrier) = barrier {
-                barrier();
-            }
-        }
-        match txn.commit() {
-            Ok(_) => {
-                report.reclaimed += debt.len();
-            }
-            Err(DbError::SerializationConflict) => {
-                // A concurrent writer touched a key in this batch â€” possibly
-                // replacing a guard we meant to delete. Revalidate from the
-                // same cursor in a fresh snapshot; live replacements survive.
-                std::thread::yield_now();
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-        if exhausted {
-            break;
-        }
-        cursor = last_key;
-        cursor.push(0);
-    }
-    Ok(report)
-}
-
-fn run_retention_pass(
-    storage: &Storage,
-    catalog: &Catalog,
-    retention_lock: &StdMutex<()>,
-    schema_admission: &Arc<SchemaAdmissionGate>,
-    schema_generation_arc: &Arc<std::sync::atomic::AtomicU64>,
-    now: i64,
-) -> Result<u64, DbError> {
-    let _guard = retention_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let _schema_write = schema_admission.write_owned();
-    let mut dropped = 0u64;
-    for table in catalog.tables() {
-        let Some(spec) = &table.partition else {
-            continue;
-        };
-        let Some((unit, count)) = spec.retention else {
-            continue;
-        };
-        let cutoff = retention_cutoff(now, unit, count)?;
-        let mut txn = storage.begin()?;
-        let parts = scan_partitions(&txn, table.id)?;
-        let expired = expired_partitions(&parts, cutoff);
-        if expired.is_empty() {
-            txn.rollback();
-            continue;
-        }
-        for partition in &expired {
-            // C4: no row enumeration. Row and index entries die wholesale
-            // with the physical partition, and the uniqueness guards their
-            // rows owned become retired-owner debt the moment membership
-            // publishes: guard validation resolves liveness in the reader's
-            // catalog cut, so a guard whose owner partition is no longer a
-            // live member is reclaimable without touching physical bytes.
-            // The incremental sweeper reclaims the debt keys afterwards.
-            crate::catalog::delete_partition_metadata(&mut txn, table.id, partition.id);
-            delete_partition_bucket_guard(&mut txn, table.id, partition);
-        }
-        // Retention publishes its catalog diff atomically with the commit
-        // and bumps the destructive generation in the same cut (C3), exactly
-        // like DDL: a transaction beginning after this commit can never mix
-        // pre-drop definitions with post-drop rows.
-        let diff = crate::catalog::CatalogDiff::from_write_buf(&txn.context().write_buf)?;
-        let completion = diff.map(|diff| {
-            let catalog = catalog.clone();
-            let schema_generation = schema_generation_arc.clone();
-            Box::new(move || {
-                catalog.publish_diff(diff);
-                schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            }) as trixdb_storage::CommitCompletion
-        });
-        txn.commit_with(completion)?;
-        for partition in expired {
-            if partition.id != 0 {
-                storage.mark_partition_dropped(partition.id)?;
-                dropped += 1;
-            }
-        }
-    }
-    Ok(dropped)
+pub trait EngineAuthExt {
+    fn verifiers(&self, user: &str) -> Result<Option<crate::password::PasswordVerifiers>, DbError>;
+    fn verify_password(&self, user: &str, password: &str) -> Result<bool, DbError>;
+    fn login_ticket(&self, user: &str) -> Result<Option<crate::auth::LoginTicket>, DbError>;
+    fn authenticate(
+        &self,
+        user: &str,
+        password: &str,
+    ) -> Result<crate::auth::PrincipalLease, DbError>;
+    fn open_session(
+        &self,
+        identity: crate::auth::AuthenticatedIdentity,
+        config: SessionConfig,
+    ) -> Result<Session, DbError>;
+    fn open_authenticated(
+        &self,
+        lease: crate::auth::PrincipalLease,
+        config: SessionConfig,
+    ) -> Result<Session, DbError>;
+    fn check_lease(&self, lease: &crate::auth::PrincipalLease) -> Result<(), DbError>;
+    fn open_development(&self, user: &str, config: SessionConfig) -> Result<Session, DbError>;
+    fn ensure_bootstrap_admin(&self, user: &str, password: &str) -> Result<(), DbError>;
+    fn login(&self, config: SessionConfig) -> Result<Session, DbError>;
 }
 
 /// How a transaction reads. The state machine itself is [`trixdb_core::TxnState`].

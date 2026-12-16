@@ -302,3 +302,6 @@ fn replacement_inside_sweep_window_never_deleted() {
         "replacement guard still enforces uniqueness"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

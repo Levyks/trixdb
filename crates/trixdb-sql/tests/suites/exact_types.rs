@@ -306,3 +306,6 @@ fn oracle_interval_columns_can_be_declared() {
             .is_err()
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

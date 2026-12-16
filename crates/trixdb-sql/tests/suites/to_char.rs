@@ -96,3 +96,6 @@ fn to_char_in_nvl_idiom() {
         "none",
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

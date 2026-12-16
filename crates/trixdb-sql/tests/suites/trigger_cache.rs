@@ -117,3 +117,6 @@ fn invalid_trigger_body_is_scoped_to_its_own_table() {
         .unwrap();
     assert_eq!(rows[0].values[0], trixdb_core::Value::Int64(2));
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -201,3 +201,6 @@ fn in_subquery_respects_operator_budget() {
         "expected ResourceExceeded for oversized IN subquery, got {err:?}"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

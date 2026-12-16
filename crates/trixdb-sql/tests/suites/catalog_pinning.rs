@@ -145,3 +145,6 @@ fn reopened_engine_publishes_consistent_state() {
     let mut session = engine.session(SessionConfig::oracle());
     assert_eq!(count(&mut session, "SELECT COUNT(*) FROM ro"), 1);
 }
+
+
+use trixdb_sql::EngineExt as _;

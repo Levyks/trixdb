@@ -347,3 +347,6 @@ fn oracle_default_minmax_materialize_in_dictionary() {
     );
     assert_eq!(explicit, vec![vec![Value::Int64(5), Value::Int64(50)]]);
 }
+
+
+use trixdb_sql::EngineExt as _;

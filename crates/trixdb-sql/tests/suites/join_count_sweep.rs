@@ -296,3 +296,6 @@ fn rows_query(session: &mut Session, sql: &str) -> Vec<trixdb_core::Row> {
     };
     rows.into_rows().unwrap()
 }
+
+
+use trixdb_sql::EngineExt as _;

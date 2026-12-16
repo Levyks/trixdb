@@ -186,3 +186,6 @@ fn group_by_trunc_expression() {
     // Two day-groups: (23rd, fa<=2) and (24th, fa=3).
     assert_eq!(rows.len(), 2, "one row per truncated day: {rows:?}");
 }
+
+
+use trixdb_sql::EngineExt as _;

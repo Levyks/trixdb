@@ -84,3 +84,6 @@ fn pushed_columns_and_filters_match_an_unpushed_scan() {
         vec![vec![text("B")]]
     );
 }
+
+
+

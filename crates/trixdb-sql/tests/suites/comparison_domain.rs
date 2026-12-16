@@ -748,3 +748,6 @@ fn mixed_representation_join_lookup_finds_all_representations() {
         "join across representations must match all five keys"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -135,3 +135,6 @@ fn read_only_transactions_refuse_dml() {
     }
     assert_eq!(session.isolation_level(), IsolationLevel::ReadCommitted);
 }
+
+
+use trixdb_sql::EngineExt as _;

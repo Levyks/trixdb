@@ -341,3 +341,6 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
         Some(("DEFAULT".into(), "T1".into()))
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

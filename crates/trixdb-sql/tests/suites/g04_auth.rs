@@ -859,3 +859,6 @@ fn uncertain_commit_fences_the_session_and_reopen_recovers_the_durable_row() {
         "the durable commit whose acknowledgement was lost is recovered"
     );
 }
+
+
+use trixdb_sql::{EngineAuthExt as _, EngineExt as _};

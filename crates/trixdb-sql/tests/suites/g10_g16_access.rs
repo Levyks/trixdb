@@ -149,3 +149,6 @@ fn a_column_to_column_comparison_stays_residual() {
     let same = run(&mut session, "SELECT id FROM codes WHERE id = other", &[]);
     assert_eq!(same, vec![vec![Value::Int64(150)]]);
 }
+
+
+use trixdb_sql::EngineExt as _;

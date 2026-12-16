@@ -278,3 +278,6 @@ fn forced_merge_large_interleaved_correctness() {
         }
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

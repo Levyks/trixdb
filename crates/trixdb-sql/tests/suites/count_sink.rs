@@ -255,3 +255,6 @@ fn count_join_group_by_and_distinct_unaffected() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].values[1], Value::Int64(2));
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -184,3 +184,6 @@ fn deferred_cursor_batch_survives_intervening_work_and_reset_refusal() {
     drop(cursor);
     session.reset().unwrap();
 }
+
+
+

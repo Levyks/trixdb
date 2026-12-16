@@ -1161,3 +1161,6 @@ fn oracle_date_expressions_describe_as_date() {
         );
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

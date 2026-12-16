@@ -916,3 +916,6 @@ impl Database {
         self.engine.sweep_guards_now()
     }
 }
+
+
+use trixdb_sql::{EngineAuthExt as _, EngineExt as _};

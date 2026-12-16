@@ -144,3 +144,6 @@ fn eliminated_filter_still_correct_under_projection() {
         ]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -323,3 +323,6 @@ fn fetch_budgets_are_enforced() {
     }
     assert_eq!(remaining, 5); // 9 rows total minus 4 fetched
 }
+
+
+use trixdb_sql::EngineExt as _;

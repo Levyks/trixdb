@@ -143,3 +143,6 @@ fn update_keeping_unique_value_does_not_self_conflict() {
         .expect("update keeping the unique value must not self-conflict");
     session.commit().unwrap();
 }
+
+
+use trixdb_sql::EngineExt as _;

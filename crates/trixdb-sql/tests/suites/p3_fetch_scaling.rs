@@ -108,3 +108,6 @@ fn first_batch_cost_tracks_requested_size() {
         "batch of 1000 ({t1000}Âµs) must be far below full-scan cost ({t_full}Âµs)"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

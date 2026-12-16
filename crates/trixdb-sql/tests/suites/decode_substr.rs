@@ -86,3 +86,6 @@ fn decode_nested_in_driver_shape() {
         "NUMBER decodes to jdbc type 2, got {v:?}"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

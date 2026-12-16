@@ -601,3 +601,6 @@ fn large_outer_scale_correct_bags() {
         );
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

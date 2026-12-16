@@ -163,3 +163,6 @@ fn a_cached_default_follows_the_variable_it_reads() {
         .unwrap();
     assert_ne!(rows[0].values[0], rows[1].values[0]);
 }
+
+
+

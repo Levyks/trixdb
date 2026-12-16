@@ -64,7 +64,9 @@ pub type VarValue = trixdb_dialect_oracle::plsql::VarValue<trixdb_engine::cursor
 pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
 pub use prepared::{Prepared, StatementRef};
 pub use session::prepared::validate_bound_params;
-pub use session::{Engine, IsolationLevel, Session, SweepReport};
+pub use session::{
+    Engine, EngineAuthExt, EngineExt, IsolationLevel, Session, SweepReport,
+};
 pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
 pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
 #[cfg(feature = "redb")]

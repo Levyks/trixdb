@@ -219,3 +219,6 @@ pub fn login_as(
 ) -> Result<Session, DbError> {
     engine.open_authenticated(engine.authenticate(user, password)?, config)
 }
+
+
+use trixdb_sql::{EngineAuthExt as _, EngineExt as _};

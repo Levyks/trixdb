@@ -306,3 +306,6 @@ fn retention(backend: &str, txns: i64) {
     churn(&mut writer);
     report("released", started);
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -268,3 +268,6 @@ fn concurrent_ddl_statements_serialize_cleanly() {
         vec![2]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

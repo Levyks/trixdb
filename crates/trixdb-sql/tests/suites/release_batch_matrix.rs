@@ -118,3 +118,6 @@ fn batch_success_commits_once_under_autocommit() {
         );
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

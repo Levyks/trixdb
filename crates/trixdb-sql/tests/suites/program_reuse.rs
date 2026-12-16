@@ -488,3 +488,6 @@ fn direct_plans_match_the_generic_program() {
         rows(&mut generic, sql, &[Value::Int64(6)]),
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

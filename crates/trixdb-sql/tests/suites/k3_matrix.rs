@@ -347,3 +347,6 @@ fn hidden_ids_and_guard_lifecycle_survive_reopen() {
         drop(engine);
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

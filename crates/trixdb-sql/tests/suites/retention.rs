@@ -37,3 +37,6 @@ fn retention_drops_expired_partition_metadata() {
     assert!(scan_partitions(&txn, table.id).unwrap().is_empty());
     txn.rollback();
 }
+
+
+use trixdb_sql::EngineExt as _;

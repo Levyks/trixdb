@@ -375,3 +375,6 @@ fn exclusive_and_contradictory_scan_bounds_return_exact_rows() {
         .is_empty()
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

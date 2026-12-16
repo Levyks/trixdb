@@ -72,3 +72,6 @@ fn oracle_checks_keys_at_statement_end_and_mysql_per_row() {
     let per_row = mysql.execute("UPDATE t SET id = id + 1", &[]).map(|_| ());
     assert!(matches!(per_row, Err(DbError::UniqueViolation(_))));
 }
+
+
+

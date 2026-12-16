@@ -194,3 +194,6 @@ fn constraints_behave_identically_from_either_session() {
         ]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

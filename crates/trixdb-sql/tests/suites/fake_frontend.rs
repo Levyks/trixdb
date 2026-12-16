@@ -155,3 +155,6 @@ fn frontend_mysql_profile_session_drives_same_contract() {
     };
     assert_eq!(rows.into_rows().unwrap().len(), 1);
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -655,3 +655,6 @@ fn lazy_dictionary_streaming_supports_early_close_on_large_catalog() {
     );
     assert_eq!(limited.len(), 5);
 }
+
+
+use trixdb_sql::EngineExt as _;

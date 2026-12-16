@@ -189,3 +189,6 @@ fn grouped_aggregation_still_correct() {
         assert_eq!(sum, expected, "group {k}");
     }
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -145,3 +145,6 @@ fn pk_point_and_range_access_still_exact_without_secondary() {
         Value::Int64(3)
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -176,3 +176,6 @@ fn null_ordering_applies_before_direction_for_non_null_pairs() {
         vec![None, None, Some(30), Some(20), Some(10)]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

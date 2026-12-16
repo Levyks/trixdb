@@ -1199,3 +1199,6 @@ fn covering_join_lookup_reconstructs_exact_index_values() {
         ]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

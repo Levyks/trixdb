@@ -156,3 +156,6 @@ fn enforcement_identical_regardless_of_provenance() {
     };
     assert!(violated, "bare unique index must enforce uniqueness");
 }
+
+
+use trixdb_sql::EngineExt as _;

@@ -132,3 +132,6 @@ fn distinct_exact_decimal_sum() {
     // Sum of 1..100 with scale 2 arithmetic must equal 5050 exactly.
     assert_eq!(row.values[1], Value::Int64(5050));
 }
+
+
+use trixdb_sql::EngineExt as _;

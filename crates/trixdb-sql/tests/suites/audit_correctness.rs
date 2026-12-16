@@ -309,3 +309,6 @@ fn bind_dependent_result_type_matches_between_planned_and_generic_execution() {
     let fetched = cursor.fetch(10, 1 << 20).unwrap();
     assert_eq!(fetched[0].values, vec![Value::Int64(42)]);
 }
+
+
+use trixdb_sql::EngineExt as _;

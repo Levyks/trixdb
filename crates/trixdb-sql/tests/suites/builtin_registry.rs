@@ -208,3 +208,6 @@ fn oracle_to_date_is_dialect_scoped() {
         "mysql must reject oracle TO_DATE: {message}"
     );
 }
+
+
+use trixdb_sql::EngineExt as _;

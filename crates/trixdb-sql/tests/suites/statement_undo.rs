@@ -170,3 +170,6 @@ fn autocommit_failures_leave_no_residue() {
     let got = rows(result);
     assert_eq!(got[0][0], Value::Int64(2));
 }
+
+
+use trixdb_sql::EngineExt as _;

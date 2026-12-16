@@ -144,3 +144,6 @@ fn oracle_sequence_option_order_and_cycle_are_honored() {
         vec![vec![Value::Int64(1)]]
     );
 }
+
+
+use trixdb_sql::EngineExt as _;
