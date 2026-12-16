@@ -8,19 +8,21 @@ The Rust [memory template and fork API](crates/trixdb/src/lib.rs) already exists
 
 ## Current position
 
-**B1–B4 complete (with two B3 engine requests recorded); starting B5.** Branch `bindings` based on `c9bea31` (with `../tnswire` at `b17cff6c54f06025a0bb4ace2e47c4018aeb5d34`).
+**B1–B5 complete (all 28 Java tests + 1 Rust test passing); B6–B8 remaining.** Branch `bindings` based on `c9bea31` (with `../tnswire` at `b17cff6c54f06025a0bb4ace2e47c4018aeb5d34`).
 
-- **B1 (Done):** `crates/trixdb-ffi` (`boltffi = "=0.32.1"` + CLI `0.32.1`, public `trixdb` only) and `bindings/java/trixdb-native` pass Rust (`1/1`) and Java (`B1NativeBridgeTest`, `5/5`) across Oracle and MySQL profiles; listener-free dependency closure verified.
-- **B2 (Done):** `bindings/java/trixdb-jdbc` passes `B2JdbcDriverTest` (`12/12`) across Oracle and MySQL profiles plus standalone external-JAR `DriverManager` discovery (`JAR_SMOKE_OK: TrixDB from-jar`).
-- **B3 (Done except Engine Requests #3–#4):** `bindings/java/trixdb-spring-test` (`B3SpringHibernateTest`, `2/2`) runs the same Spring Boot 3.4.3 + HikariCP + Hibernate ORM 6.6.8.Final application with explicit `org.hibernate.dialect.MySQLDialect` and `org.hibernate.dialect.OracleDialect`: `ddl-auto=create` and `ddl-auto=validate`, CRUD, `@OneToMany`, `SEQUENCE` ID generation (plus MySQL `AUTO_INCREMENT` in B2), `SELECT ... FOR UPDATE`, `@Version` optimistic conflict (`ObjectOptimisticLockingFailureException`), rollback, literal dialect pagination, and HikariCP pool reuse.
-- **B4 (Done; Flyway seed repeat pending B5):** `B4MemoryTemplateTest` (`4/4`) proves committed-only capture, parent/template drop independence, 16-worker parallel fork isolation with child DML & DDL, Oracle sequence independence, and persistent-DB rejection.
-- **MSVC note:** `boltffi pack java --deny-skipped` on Windows MSVC currently requires `LINK=/FORCE:MULTIPLE` due to `/WHOLEARCHIVE:trixdb_ffi.lib` hitting duplicate `api-ms-win-core-synch-l1-2-0.dll` import descriptors from `windows-sys`.
+- **B1 (Done, `4174024`):** `crates/trixdb-ffi` (`boltffi = "=0.32.1"` + CLI `0.32.1`, public `trixdb` only) and `bindings/java/trixdb-native` pass Rust (`1/1`) and Java (`B1NativeBridgeTest`, `5/5`) across Oracle and MySQL profiles; listener-free dependency closure verified.
+- **B2 (Done, `027acad`):** `bindings/java/trixdb-jdbc` passes `B2JdbcDriverTest` (`12/12`) across Oracle and MySQL profiles plus standalone external-JAR `DriverManager` discovery (`JAR_SMOKE_OK: TrixDB from-jar`).
+- **B3 (Done except Engine Requests #3–#4, `460fa97`):** `bindings/java/trixdb-spring-test` (`B3SpringHibernateTest`, `2/2`) passes on Spring Boot 3.4.3 + HikariCP + Hibernate ORM 6.6.8.Final with explicit `MySQLDialect` and `OracleDialect` (`ddl-auto=create`/`validate`, CRUD, `@OneToMany`, `SEQUENCE`, `FOR UPDATE`, `@Version` optimistic conflict, rollback, literal pagination, pool reset).
+- **B4 (Done, `460fa97` + B5 Flyway seed repeat):** `B4MemoryTemplateTest` (`4/4`) passes (committed-only cut, parent/template drop independence, 16-worker parallel fork isolation with child DML & DDL, Oracle sequence independence, persistent-DB rejection). Flyway-seeded template fork verified in `B5MetadataAndFlywayTest`.
+- **B5 (Done):** `bindings/java/trixdb-flyway` (`TrixDatabaseType` plugin for demonstrated `Unsupported Database: TrixDB 0.1` gap) and `B5MetadataAndFlywayTest` (`5/5`) pass (multi-user Oracle `CREATE USER`/`GRANT SELECT` catalog visibility, Flyway migrate/validate/upgrade/repeatable/repair/recovery/repeated-startup on MySQL & Oracle, Spring Boot auto-Flyway + Hibernate `validate` + B4 Flyway-seeded template fork).
+- **B6–B8 (Remaining):** B6 transport benchmarks & native distribution packaging; B7 migration fingerprinting, resource packaging, and Rust/Gradle/Maven build tooling (pending Engine Request #2 for logical image format); B8 integrated qualification & release checks.
+- **MSVC note:** `boltffi pack java --deny-skipped` on Windows MSVC requires `LINK=/FORCE:MULTIPLE` (due to `/WHOLEARCHIVE:trixdb_ffi.lib` hitting duplicate `api-ms-win-core-synch-l1-2-0.dll` import descriptors from `windows-sys`) and `JAVA_HOME=C:\tools\sdkman\candidates\java\21.0.11-tem` inside `vcvars64.bat`.
 - **Outstanding engine facade / behavior requests:**
-  1. **Diagnostic renderer:** Export `DbError`/`Fault -> Diagnostic` on `trixdb::*` so vendor error codes/SQLSTATE stay single-source-of-truth with the engine.
-  2. **Portable image API (B7):** Export logical image serialization/deserialization on `Database` / `MemoryTemplate`.
-  3. **Dynamic bound `LIMIT ?` / `FETCH FIRST ? ROWS ONLY` in `Session::prepare` (B3):** Hibernate 6.6 `Pageable` emits `select ... order by id limit ?` (MySQL) and `... fetch first ? rows only` (Oracle). Currently `Session::prepare` rejects unbound limit placeholders with `DbError::TypeMismatch("LIMIT/FETCH FIRST must be a non-negative integer")` before bind values are supplied. Expected: defer limit evaluation to execution time when bound.
-  4. **Oracle `GENERATED BY DEFAULT AS IDENTITY` `MutationResult.generated_id` (B3):** Inserting into an Oracle identity column succeeds, but `MutationResult.generated_id` returns `None`, causing Hibernate `GenerationType.IDENTITY` on `OracleDialect` to report no generated key. Expected: populate `MutationResult.generated_id` consistently with MySQL `AUTO_INCREMENT`.
-- **Next action:** Implement B5 (`TrixDatabaseMetaData` multi-user catalog parity + `trixdb-flyway` plugin for the demonstrated Flyway `Unsupported Database: TrixDB 0.1` discovery gap, plus B4 repeat with Flyway seeds).
+  1. **Diagnostic renderer:** Export `DbError`/`Fault -> Diagnostic` on `trixdb::*`.
+  2. **Portable image API (B7):** Export logical image export/import on `Database` / `MemoryTemplate`.
+  3. **Dynamic bound `LIMIT ?` / `FETCH FIRST ? ROWS ONLY` in `Session::prepare` (B3):** Hibernate 6.6 `Pageable` fails at `prepare()` with `DbError::TypeMismatch("LIMIT/FETCH FIRST must be a non-negative integer")`.
+  4. **Oracle `GENERATED BY DEFAULT AS IDENTITY` `MutationResult.generated_id` (B3):** Returns `None` on Oracle inserts, breaking Hibernate `GenerationType.IDENTITY` on `OracleDialect`.
+- **Next action:** Start B6 (transport benchmarks: JNI calls, bytes, allocations, cold start, batch sizes 1/16/64/512/1024; ABI mismatch & clean-host packaging), then B7 and B8.
 
 ## Independent campaign
 
