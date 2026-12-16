@@ -115,7 +115,7 @@ pub struct ColumnChange {
 pub enum ColumnEdit {
     NotNull,
     Null,
-    Default(Expr),
+    Default(Box<Expr>),
 }
 
 pub fn lower_change<'a>(
@@ -132,7 +132,7 @@ pub fn lower_change<'a>(
             ColumnOption::Null => edits.push(ColumnEdit::Null),
             ColumnOption::Default(expr) => {
                 reject_parameters(expr, "stored column defaults")?;
-                edits.push(ColumnEdit::Default(expr.clone()));
+                edits.push(ColumnEdit::Default(Box::new(expr.clone())));
             }
             ColumnOption::DialectSpecific(_) => {}
             other => {

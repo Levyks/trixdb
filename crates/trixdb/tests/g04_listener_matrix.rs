@@ -266,6 +266,7 @@ enum Bind {
 }
 
 /// Outcome of trying to start one listener.
+#[allow(dead_code)]
 enum Started {
     Up(u16, Option<std::thread::JoinHandle<()>>, Option<smol::channel::Sender<()>>, Option<Box<dyn std::any::Any + Send>>),
     Err(String),

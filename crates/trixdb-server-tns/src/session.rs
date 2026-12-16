@@ -195,6 +195,7 @@ fn returning_reply(cursor: QueryCursor, caps: DescribeCaps) -> Result<Reply> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_typed_reply<R: AsyncRuntime>(
     outcome: Outcome,
     caps: DescribeCaps,

@@ -169,10 +169,11 @@ fn validate_check(
                     failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
                 }
             }
-            Expr::Identifier(ident) if ident.quote_style.is_none() => {
-                if frontend.is_system_value(&ident.value.to_ascii_uppercase()) {
-                    failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
-                }
+            Expr::Identifier(ident)
+                if ident.quote_style.is_none()
+                    && frontend.is_system_value(&ident.value.to_ascii_uppercase()) =>
+            {
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
             }
             _ => {}
         }
@@ -286,7 +287,7 @@ fn foreign_key(
         .find(|slots: &Vec<usize>| {
             slots.len() == referenced.len() && slots.iter().all(|slot| referenced.contains(slot))
         })
-        .ok_or_else(|| DbError::Rule(trixdb_core::Rule::ForeignKeyNoMatchingKey))?;
+        .ok_or(DbError::Rule(trixdb_core::Rule::ForeignKeyNoMatchingKey))?;
     let columns: Vec<usize> = key_order
         .iter()
         .map(|slot| columns[referenced.iter().position(|r| r == slot).expect("checked")])

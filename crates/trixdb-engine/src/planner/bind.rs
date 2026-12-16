@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator,
-    LimitClause, ObjectName, OrderByKind, Query, Select, SelectItem,
+    LimitClause, OrderByKind, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableFactor,
     Value as AstValue, visit_expressions,
 };
@@ -20,7 +20,6 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::ViewDef;
 use trixdb_core::Dialect;
-use crate::config::LanguageState;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
@@ -610,6 +609,7 @@ fn unify_branch_type(
     Ok((widened, lc, rc))
 }
 
+#[allow(clippy::type_complexity)]
 fn bind_set_branch<'t>(
     body: &SetExpr,
     ctx: &ReadContext<'_, 't>,
@@ -1845,7 +1845,6 @@ fn bind_lateral_join<'t>(
             left: Box::new(left.plan),
             right: std::sync::Arc::new(super::recursive::Member {
                 query: subquery.clone(),
-                usage,
                 program,
             }),
             left_scope: left.scope,

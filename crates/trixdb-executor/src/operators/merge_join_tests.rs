@@ -1,4 +1,3 @@
-    use super::*;
     use crate::operators::{MergeJoinExec, VecExec};
     use crate::volcano::Executor;
     use trixdb_core::numeric::NumericDomain;

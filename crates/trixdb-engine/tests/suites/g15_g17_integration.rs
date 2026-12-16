@@ -79,8 +79,10 @@ fn indexed_vs_forced_generic_parity_with_path_witness() {
     assert_eq!(r_idx.values, vec![Value::Int64(7)]);
 
     // Forced-generic execution via PlanControls
-    let mut controls = PlanControls::default();
-    controls.generic_only = true;
+    let controls = PlanControls {
+        generic_only: true,
+        ..PlanControls::default()
+    };
     s.set_plan_controls(controls);
     let mut c_gen = s
         .query("SELECT id FROM items WHERE id = 7", &[])

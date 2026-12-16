@@ -7,6 +7,8 @@
 //! commit, startup recovery replays incomplete records idempotently, and the
 //! metadata operations plus WAL deletion finish in one final redb transaction.
 
+type KvVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), DbError> + 'a;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -1665,7 +1667,7 @@ impl Transaction {
     pub fn for_each_key(
         &self,
         partition: PartitionId,
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+        visitor: &mut KvVisitor<'_>,
     ) -> Result<(), DbError> {
         let snapshot = self
             .ctx

@@ -546,7 +546,7 @@ impl Domain {
                     // Numeric zero is the zero year, not two-digit 2000. A
                     // domain without it rejects the value in `enforce`.
                     0 => 0,
-                    0..=69 => 2000 + v,
+                    1..=69 => 2000 + v,
                     70..=99 => 1900 + v,
                     other => other,
                 };

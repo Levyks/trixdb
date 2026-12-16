@@ -527,7 +527,7 @@ fn drop_owned_objects(
         .cloned()
         .collect();
     if !cascade && (owned.iter().any(|(_, names)| !names.is_empty()) || !units.is_empty()) {
-        return Err(crate::dialect::oracle::raise::cascade_required(&owner));
+        return Err(crate::dialect::oracle::raise::cascade_required(owner));
     }
     // Stored units go with their owner: left behind, they would run
     // unrestricted once the owner has no principal record any more.

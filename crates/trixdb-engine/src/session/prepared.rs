@@ -1296,12 +1296,12 @@ pub fn validate_bound_params(
                     "bind slot {index} carries a NULL domain but the value is not NULL"
                 )));
             }
-            if let Some(expected) = &meta.data_type {
-                if !trixdb_core::Domain::from_data_type(expected)?.accepts_null_from(domain) {
-                    return Err(DbError::TypeMismatch(format!(
-                        "typed NULL {domain:?} is not valid for parameter {index} ({expected:?})"
-                    )));
-                }
+            if let Some(expected) = &meta.data_type
+                && !trixdb_core::Domain::from_data_type(expected)?.accepts_null_from(domain)
+            {
+                return Err(DbError::TypeMismatch(format!(
+                    "typed NULL {domain:?} is not valid for parameter {index} ({expected:?})"
+                )));
             }
         }
         if matches!(param.value, Value::Float64(value) if !value.is_finite()) {
@@ -1453,33 +1453,33 @@ fn declared_value(param: &crate::prepared::BoundParam) -> Result<Value, DbError>
 
 fn value_matches_declared_type(value: &Value, data_type: &trixdb_core::DataType) -> bool {
     use trixdb_core::DataType;
-    match (value, data_type) {
-        (Value::Null, _) => true,
-        (Value::Bool(_), DataType::Bool) => true,
-        (
-            Value::Int64(_),
-            DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. },
-        ) => true,
-        (Value::Decimal(_), DataType::Decimal { .. } | DataType::Unsigned { .. }) => true,
-        (Value::Float64(_), DataType::Float64) => true,
-        (
-            Value::Varchar(_),
-            DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. },
-        ) => true,
-        (Value::Bytes(_), DataType::Bytes | DataType::Blob) => true,
-        (
-            Value::Timestamp(_),
-            DataType::Date
-            | DataType::DateOnly
-            | DataType::Timestamp { .. }
-            | DataType::TimestampLtz { .. },
-        ) => true,
-        (Value::TimestampTz { .. }, DataType::TimestampTz { .. }) => true,
-        (Value::Time(_), DataType::Time { .. }) => true,
-        (Value::IntervalYm(_), DataType::IntervalYm { .. }) => true,
-        (Value::IntervalDs(_), DataType::IntervalDs { .. }) => true,
-        _ => false,
-    }
+    matches!(
+        (value, data_type),
+        (Value::Null, _)
+            | (Value::Bool(_), DataType::Bool)
+            | (
+                Value::Int64(_),
+                DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. }
+            )
+            | (Value::Decimal(_), DataType::Decimal { .. } | DataType::Unsigned { .. })
+            | (Value::Float64(_), DataType::Float64)
+            | (
+                Value::Varchar(_),
+                DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. }
+            )
+            | (Value::Bytes(_), DataType::Bytes | DataType::Blob)
+            | (
+                Value::Timestamp(_),
+                DataType::Date
+                    | DataType::DateOnly
+                    | DataType::Timestamp { .. }
+                    | DataType::TimestampLtz { .. }
+            )
+            | (Value::TimestampTz { .. }, DataType::TimestampTz { .. })
+            | (Value::Time(_), DataType::Time { .. })
+            | (Value::IntervalYm(_), DataType::IntervalYm { .. })
+            | (Value::IntervalDs(_), DataType::IntervalDs { .. })
+    )
 }
 
 /// Record the catalog objects a prepared statement resolved (and the names it

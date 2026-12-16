@@ -1078,6 +1078,20 @@ impl std::fmt::Debug for Prepared {
     }
 }
 
+impl trixdb_dialect_oracle::plsql::HostCursor for QueryCursor {
+    fn schema(&self) -> &[ColumnMeta] {
+        QueryCursor::schema(self)
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        QueryCursor::next_row(self)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1244,19 +1258,5 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(matches!(&items[0], Ok(row) if row == &int_row(1)));
         assert!(matches!(&items[1], Err(DbError::Cancelled)));
-    }
-}
-
-impl trixdb_dialect_oracle::plsql::HostCursor for QueryCursor {
-    fn schema(&self) -> &[ColumnMeta] {
-        QueryCursor::schema(self)
-    }
-
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
-        QueryCursor::next_row(self)
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
-        self
     }
 }

@@ -304,13 +304,14 @@ pub(super) fn random_uuid() -> [u8; 16] {
     hasher.write_u64(nanos);
     let mut state = hasher.finish();
     let mut bytes = [0u8; 16];
-    for chunk in bytes.chunks_exact_mut(8) {
+    let (chunks, _) = bytes.as_chunks_mut::<8>();
+    for chunk in chunks {
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
-        chunk.copy_from_slice(&z.to_le_bytes());
+        *chunk = z.to_le_bytes();
     }
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;

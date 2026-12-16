@@ -187,6 +187,7 @@ pub struct PlanStatsSnapshot {
 /// execution. Internal: public sessions interact only through the feature-gated
 /// accessors on `Session`.
 #[doc(hidden)]
+#[derive(Default)]
 pub struct PlanInstrumentation {
     pub controls: PlanControls,
     pub stats: PlanStats,

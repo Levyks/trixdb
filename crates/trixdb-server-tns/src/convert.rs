@@ -235,10 +235,12 @@ impl ColumnEncoder {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn oracle_type(&self) -> u8 {
         self.oracle_type
     }
 
+    #[cfg(test)]
     pub(crate) fn heading(&self) -> &str {
         &self.heading
     }
@@ -415,6 +417,23 @@ pub(crate) fn db_fault(error: trixdb_core::DbError, context: trixdb_core::FaultC
 /// An error mapper for one request phase.
 pub(crate) fn in_phase(phase: trixdb_core::Phase) -> impl Fn(trixdb_core::DbError) -> Error + Copy {
     move |error| db_fault(error, trixdb_core::FaultContext::in_phase(phase))
+}
+
+/// The Oracle protocol error for a failed batch. Number and text come from the
+/// Oracle renderer with the failing row in the fault context.
+///
+/// tnswire's `Error::Ora` has no field for the batch-error row offset, so the
+/// zero-based row is appended to the rendered text until the contract gains
+/// one (needed hook: `Error::Ora { batch_row: Option<u32> }` mapped to the
+/// batch-error offset of the response).
+pub(crate) fn batch_failure_error(failure: &trixdb_engine::BatchFailure) -> Error {
+    let fault = failure.fault();
+    let diagnostic = trixdb_engine::oracle::render(&fault, &Default::default());
+    Error::Ora {
+        code: diagnostic.code,
+        message: format!("{} (batch row {})", diagnostic.text, failure.row),
+        position: None,
+    }
 }
 
 #[cfg(test)]
@@ -605,19 +624,3 @@ mod tests {
     }
 }
 
-/// The Oracle protocol error for a failed batch. Number and text come from the
-/// Oracle renderer with the failing row in the fault context.
-///
-/// tnswire's `Error::Ora` has no field for the batch-error row offset, so the
-/// zero-based row is appended to the rendered text until the contract gains
-/// one (needed hook: `Error::Ora { batch_row: Option<u32> }` mapped to the
-/// batch-error offset of the response).
-pub(crate) fn batch_failure_error(failure: &trixdb_engine::BatchFailure) -> Error {
-    let fault = failure.fault();
-    let diagnostic = trixdb_engine::oracle::render(&fault, &Default::default());
-    Error::Ora {
-        code: diagnostic.code,
-        message: format!("{} (batch row {})", diagnostic.text, failure.row),
-        position: None,
-    }
-}

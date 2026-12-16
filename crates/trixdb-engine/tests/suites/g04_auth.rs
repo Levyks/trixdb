@@ -537,7 +537,8 @@ fn refused(result: Result<impl std::fmt::Debug, DbError>, label: &str) {
 #[test]
 fn a_dead_principal_can_only_roll_back_and_every_commit_route_rolls_back_and_refuses() {
     let exec = |sql: &'static str| move |s: &mut Session| s.execute(sql, &[]).map(|_| ());
-    let oracle: Vec<(&str, Box<dyn Fn(&mut Session) -> Result<(), DbError>>)> = vec![
+    type Route = Box<dyn Fn(&mut Session) -> Result<(), DbError>>;
+    let oracle: Vec<(&str, Route)> = vec![
         ("SQL COMMIT", Box::new(exec("COMMIT"))),
         ("Session::commit", Box::new(|s| s.commit())),
         ("DDL pre-commit", Box::new(exec("CREATE TABLE made (id INTEGER)"))),
@@ -556,7 +557,7 @@ fn a_dead_principal_can_only_roll_back_and_every_commit_route_rolls_back_and_ref
         alice.execute("ROLLBACK", &[]).unwrap();
         alice.rollback().unwrap();
     }
-    let mysql: Vec<(&str, Box<dyn Fn(&mut Session) -> Result<(), DbError>>)> = vec![
+    let mysql: Vec<(&str, Route)> = vec![
         ("MySQL START TRANSACTION", Box::new(exec("START TRANSACTION"))),
         ("MySQL SET autocommit=1", Box::new(exec("SET autocommit = 1"))),
         ("MySQL SET autocommit=0", Box::new(exec("SET autocommit = 0"))),
@@ -630,7 +631,7 @@ fn a_development_session_dies_when_its_name_becomes_an_account_and_reset_keeps_i
     run(&mut admin, "CREATE USER zed IDENTIFIED BY \"pw\"");
     refused(zed.execute("INSERT INTO mine VALUES (3)", &[]), "DML");
     refused(zed.execute("SELECT 1 FROM dual", &[]), "SELECT");
-    refused(zed.commit().map(|()| ()), "commit");
+    refused(zed.commit(), "commit");
     zed.reset().unwrap();
     refused(zed.execute("SELECT 1 FROM dual", &[]), "after reset");
     zed.execute("ROLLBACK", &[]).unwrap();

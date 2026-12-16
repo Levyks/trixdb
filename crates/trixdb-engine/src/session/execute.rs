@@ -1015,8 +1015,10 @@ impl Session {
             let fast_plan = precompiled_plan.clone().or_else(|| {
                 self.simple_plan_cached(sql, query, &parsed.bind_layout, &pinned)
             });
-            if let Some(plan) = fast_plan {
-                if handle_valid_on_cut && plan.catalog_generation == pinned.generation() {
+            if let Some(plan) = fast_plan
+                && handle_valid_on_cut
+                && plan.catalog_generation == pinned.generation()
+            {
                     if let Some(st_entry_end) = st_clock()
                         && let Some(start) = st_entry_start
                     {
@@ -1060,7 +1062,6 @@ impl Session {
                         st_add(&ST_CLOSE, st_elapsed(st_exec_end));
                         return Ok(out);
                     }
-                }
             }
         }
         self.ensure_txn()?;
@@ -1240,7 +1241,7 @@ impl Session {
                 self.note(AdmissionEvent::FirstEffect);
             }
             let mut newly_compiled_program: Option<Option<Arc<QueryProgram>>> = None;
-            let mut failed_row = None;
+            let failed_row;
             let statement_slots = self.capture_runtime_slots();
             // Only trigger bodies read the session's `CURRVAL` through here.
             let nested = std::cell::RefCell::new(if crate::trigger::any_triggers(&pinned) {
@@ -2497,7 +2498,8 @@ impl Session {
     }
 
 
-    fn execute_statement(
+    #[allow(clippy::too_many_arguments)]
+fn execute_statement(
         env: &StatementEnv<'_>,
         authorized: &Authorized<'_>,
         txn: &mut Transaction,
@@ -2877,7 +2879,7 @@ impl Session {
                         after,
                     )
                 } else {
-                    let mut lines = vec![format!("TRIXDB QUERY PLAN v1")];
+                    let mut lines = vec!["TRIXDB QUERY PLAN v1".to_string()];
                     if *verbose {
                         lines.push(format!("STATEMENT {}", statement));
                     }

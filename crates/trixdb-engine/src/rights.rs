@@ -438,7 +438,7 @@ impl RightsContext {
     /// The context of a stored function called from SQL.
     pub(crate) fn sql_call(&self) -> Result<Arc<Self>, DbError> {
         if self.rights.sql_calls >= MAX_SQL_NESTING {
-            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(MAX_SQL_NESTING as u32)));
+            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(MAX_SQL_NESTING)));
         }
         let mut rights = self.rights.clone();
         rights.sql_calls += 1;
@@ -460,7 +460,7 @@ impl RightsContext {
         self.rights
             .check_execute(&self.security, &unit.owner, &unit.name)?;
         if self.rights.units >= MAX_UNIT_NESTING {
-            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(MAX_UNIT_NESTING as u32)));
+            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(MAX_UNIT_NESTING)));
         }
         let mut rights = if unit.invoker_rights() {
             self.rights.clone()

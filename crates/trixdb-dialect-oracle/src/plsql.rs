@@ -4203,7 +4203,7 @@ mod staged {
         };
         match rt.call_stored(name, &call_args, true) {
             Ok(Some(value)) => Ok(value),
-            Ok(None) => Err(crate::raise::not_a_valid_subprogram(&name)),
+            Ok(None) => Err(crate::raise::not_a_valid_subprogram(name)),
             Err(ExecSignal::CompileErr(e)) => {
                 rt.report_origin();
                 Err(e)

@@ -24,7 +24,7 @@ use crate::plsql::{StoredCode, UnitIdentity};
 /// the routine's qualified name as a string literal.
 pub const MARKER: &str = "TRIXDB$ROUTINE";
 
-fn function_name(expr: &Expr, dialect: Dialect) -> Option<Vec<String>> {
+fn function_name(expr: &Expr, _dialect: Dialect) -> Option<Vec<String>> {
     let Expr::Function(function) = expr else {
         return None;
     };

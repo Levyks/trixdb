@@ -10,7 +10,7 @@ use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
 use trixdb_core::{ColumnMeta, DbError, Row, Rule};
 
 use super::{
-    CteRows, QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, bind,
+    CteRows, QueryProgram, ReadContext, analyze_query_column_usage, bind,
     collect_planned,
 };
 use crate::dialect::normalize_ident;
@@ -47,7 +47,6 @@ fn branches<'q>(body: &'q SetExpr, out: &mut Vec<&'q SetExpr>) -> Result<(), DbE
 /// One body opened during execution.
 pub(crate) struct Member {
     pub(super) query: Query,
-    pub(super) usage: QueryColumnUsage,
     /// `None` when every evaluation has to bind the syntax tree.
     pub(super) program: Option<QueryProgram>,
 }
@@ -76,11 +75,7 @@ impl Member {
                 (logical.output_schema, logical.used_outer)
             }
         };
-        let member = Self {
-            query,
-            usage,
-            program,
-        };
+        let member = Self { query, program };
         Ok((member, columns, used_outer))
     }
 

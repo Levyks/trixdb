@@ -70,7 +70,7 @@ fn parser_and_bind_scanner_never_panic_on_fuzzed_sql() {
         let mut sql = String::new();
         for _ in 0..parts {
             sql.push_str(fragments[rng.next() as usize % fragments.len()]);
-            if rng.next() % 3 == 0 {
+            if rng.next().is_multiple_of(3) {
                 sql.push(' ');
             }
         }

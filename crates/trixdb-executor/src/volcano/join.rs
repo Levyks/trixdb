@@ -317,8 +317,6 @@ impl<E: VolcanoExpr> Executor for JoinExec::<E> {
 /// planner eligibility restricts probe types
 /// (`lookup_types_exactly_compatible`); the residual evaluates over every
 /// combined row. NULL keys never match under inner-join equality.
-
-
 pub struct IndexedNestedLoopExec<E: VolcanoExpr> {
     left: Box<dyn Executor + 'static>,
     access: Box<dyn InlAccess>,
@@ -380,7 +378,6 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec::<E> {
 
 
     #[allow(clippy::too_many_arguments)]
-
     pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
@@ -499,7 +496,6 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec::<E> {
     /// tree descent per key when the keys are dense. The sweep gives up after
     /// passing [`SWEEP_SKIPS_PER_KEY`] unwanted entries per key and seeks the
     /// remaining keys one by one, so sparse keys waste only a bounded amount.
-
     /// Re-verify the probed right row's keys in domain space, exactly like
     /// the hash join's key match. The probe predicate is only an access
     /// restriction — conjuncts the chosen access path cannot use (say an
@@ -894,9 +890,6 @@ enum SplitTruth {
 }
 
 #[inline]
-
-#[inline]
-
 fn push_bucket(span_opt: Option<&mut BucketSpan>, next: &mut [u32], row_u32: u32) -> Option<BucketSpan> {
     if let Some(span) = span_opt {
         next[span.tail as usize] = row_u32;

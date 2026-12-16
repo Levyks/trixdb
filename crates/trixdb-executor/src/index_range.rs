@@ -183,7 +183,7 @@ impl IndexWalk {
         &mut self,
         read: PointRead<'_>,
         cancel: &Cancel,
-        on_row: &mut dyn FnMut(&[u8]) -> Result<ControlFlow<()>, DbError>,
+        on_row: &mut RowVisitor<'_>,
     ) -> Result<(), DbError> {
         if self.done {
             return Ok(());
@@ -304,6 +304,8 @@ pub fn collect_index_range<D: RowDecoder>(
 
 /// Lazy index range over a frozen view. Batches grow so a short fetch reads
 /// little and a long drain makes few walks.
+type RowVisitor<'a> = dyn FnMut(&[u8]) -> Result<ControlFlow<()>, DbError> + 'a;
+
 pub struct IndexRangeExec<D> {
     view: Arc<FrozenReadView>,
     walk: IndexWalk,

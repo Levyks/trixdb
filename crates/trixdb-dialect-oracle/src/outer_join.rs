@@ -270,7 +270,7 @@ fn lower_outer_joins(select: &mut Select, shapes: &impl RelationShapes) -> Resul
                     .0
                     .last()
                     .and_then(|p| p.as_ident())
-                    .map(|i| normalize_ident(i)),
+                    .map(normalize_ident),
                 TableFactor::Table {
                     alias: Some(alias), ..
                 }

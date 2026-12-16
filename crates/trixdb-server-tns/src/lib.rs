@@ -286,10 +286,12 @@ impl std::fmt::Display for TnsShutdownReport {
 /// zero-grace server cancellation and logs any blocking workers still alive;
 /// a blocking worker cannot be awaited from `Drop`, so only `shutdown(grace)`
 /// returns an accountable settlement report.
+type SleepFn = Box<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 pub struct TnsHandle {
     server: Option<tnswire::server::ServerHandle>,
     active_workers: Arc<std::sync::atomic::AtomicUsize>,
-    sleep: Box<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    sleep: SleepFn,
 }
 
 impl Drop for TnsHandle {

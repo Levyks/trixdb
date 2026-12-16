@@ -38,12 +38,11 @@ use trixdb_frontend_support::CatalogScope;
 use crate::config::LanguageState;
 use crate::dialect::{object_name_parts, resolve_schema_name};
 use crate::dialect::normalize_ident;
-use trixdb_executor::operators::{Executor, collect};
+use trixdb_executor::operators::collect;
 use trixdb_executor::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalQuery, PlannedQuery,
     build_query_executor,
 };
-use trixdb_ir::expr::BoundExpr;
 use trixdb_planner::logical::{self, PlanPayload};
 
 use trixdb_ir::expr::map_bound_children;

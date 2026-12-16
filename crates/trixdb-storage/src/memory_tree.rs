@@ -12,6 +12,8 @@
 //! iteration independent of any sibling links — there are deliberately no
 //! cross-version sibling pointers.
 
+type VisitFn<'a, E> = dyn FnMut(&[u8], &[u8]) -> Result<(), E> + 'a;
+
 use std::sync::Arc;
 
 pub type Bytes = Arc<[u8]>;
@@ -282,11 +284,11 @@ impl Tree {
     /// see keys that have no representable exclusive end.
     pub fn for_each<E>(
         &self,
-        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), E>,
+        f: &mut VisitFn<'_, E>,
     ) -> Result<(), E> {
         fn walk<E>(
             node: &Node,
-            f: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), E>,
+            f: &mut VisitFn<'_, E>,
         ) -> Result<(), E> {
             match node {
                 Node::Leaf(entries) => {

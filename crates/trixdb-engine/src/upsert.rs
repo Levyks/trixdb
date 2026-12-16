@@ -96,6 +96,7 @@ pub(crate) fn compile(
 /// MySQL reports when the row was handled here, or `None` when the caller
 /// should insert it (after `REPLACE` removed the rows in its way, with their
 /// number added to `removed`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(
     upsert: &Upsert,
     txn: &mut Transaction,

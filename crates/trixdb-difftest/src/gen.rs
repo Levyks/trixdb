@@ -130,6 +130,7 @@ pub const HOLDOUT_SHAPES: [&str; 12] = [
 ];
 
 struct Built {
+    #[allow(dead_code)]
     tag: &'static str,
     case: Case,
 }
@@ -386,6 +387,7 @@ mod tests {
 
     #[test]
     fn mysql_workloads_use_no_oracle_only_syntax() {
+        let number = regex::Regex::new(r"\bNUMBER\b").unwrap();
         for holdout in [false, true] {
             for seed in 0..20 {
                 let g = generate(Dialect::Mysql, seed, 60, holdout);
@@ -395,7 +397,7 @@ mod tests {
                     Step::Run(s) | Step::Tolerated(s) | Step::Concurrent(s) | Step::Hold(s) => s.as_str(),
                 })));
                 for sql in all {
-                    assert!(!regex::Regex::new(r"\bNUMBER\b").unwrap().is_match(sql), "NUMBER in {sql}");
+                    assert!(!number.is_match(sql), "NUMBER in {sql}");
                     for banned in ["VARCHAR2", "NVL(", "ROWNUM", "MINUS", "NULLS FIRST", "NULLS LAST", "(+)", ":1", "\""] {
                         assert!(!sql.contains(banned), "{banned} in {sql}");
                     }

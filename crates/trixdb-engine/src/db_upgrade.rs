@@ -104,6 +104,7 @@ fn derive_row(
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn scan_rows(
     txn: &Transaction,
     table: &TableDef,
@@ -611,10 +612,7 @@ pub fn upgrade_database_directory(
     let from = open_snapshot(&snapshot)?;
     let built = build_copy(&from, &partial);
     let closed = from.close();
-    let report = match built.and_then(|report| closed.map(|()| report)) {
-        Ok(report) => report,
-        Err(error) => return Err(error),
-    };
+    let report = built.and_then(|report| closed.map(|()| report))?;
 
     if dest_existed_empty {
         // Publish over an empty directory only after proving it is still

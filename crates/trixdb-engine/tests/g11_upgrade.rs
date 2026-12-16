@@ -138,7 +138,7 @@ fn same_count_index_corruption_is_detected() {
     cleanup.commit().unwrap();
 
     let dest = Storage::in_memory().unwrap();
-    let error = upgrade_database_catalog(&source, &dest).err().expect("corrupt index must fail");
+    let error = upgrade_database_catalog(&source, &dest).expect_err("corrupt index must fail");
     assert!(error.to_string().contains("index"), "{error}");
     assert!(inspect_catalog(&dest).unwrap().incomplete_copy);
 }

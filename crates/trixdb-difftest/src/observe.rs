@@ -243,7 +243,7 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn unhex(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(format!("odd-length hex {text:?}"));
     }
     (0..text.len())
@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(d.plain(), "-1.500");
         assert_eq!(d.minimal().plain(), "-1.5");
         assert_ne!(Decimal::parse("1.5").unwrap(), Decimal::parse("1.50").unwrap());
-        assert_eq!(Decimal::parse("-0.00").unwrap().negative, false);
+        assert!(!Decimal::parse("-0.00").unwrap().negative);
         assert_eq!(Decimal::parse("1E+2").unwrap().minimal().plain(), "100");
         assert_eq!(Decimal::parse("0.05").unwrap().plain(), "0.05");
         assert!(Decimal::parse("abc").is_err() && Decimal::parse("").is_err());

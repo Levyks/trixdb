@@ -455,11 +455,12 @@ fn outcome_unknown_and_retry_are_semantic_for_ambiguous_commits() {
 }
 
 fn drain(session: &mut Session, sql: &str) {
-    match session.execute(sql, &[]).unwrap_or_else(|e| panic!("`{sql}`: {e}")).outcome {
-        Outcome::Rows(rows) => {
-            rows.into_rows().unwrap();
-        }
-        _ => {}
+    if let Outcome::Rows(rows) = session
+        .execute(sql, &[])
+        .unwrap_or_else(|e| panic!("`{sql}`: {e}"))
+        .outcome
+    {
+        rows.into_rows().unwrap();
     }
 }
 
@@ -642,7 +643,9 @@ fn mysql_text_for_range_and_length_without_a_column_carries_no_oracle_wording() 
         assert!(!text.contains("NUMBER") && !text.contains("ORA-"), "{text}");
     }
     // Row arithmetic saturates instead of overflowing.
-    let mut context = FaultContext::default();
-    context.row = Some(u64::MAX);
+    let context = FaultContext {
+        row: Some(u64::MAX),
+        ..FaultContext::default()
+    };
     let _ = mysql_diag(&DbError::ColumnCountMismatch { found: 1, expected: 2 }, &context);
 }

@@ -24,9 +24,9 @@ pub use transform::*;
 
 use std::sync::Arc;
 
-use trixdb_core::{DataType, DbError, Row, Value};
+use trixdb_core::{DbError, Row, Value};
 
-use crate::{BinaryOp, SortSpec, UnaryOp};
+use crate::SortSpec;
 pub use crate::spec::{AggregateFunc, FrameBound, KeepInner, WindowFrame};
 
 /// The one resolved ORDER BY key shared by the planner and the executor.

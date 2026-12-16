@@ -16,7 +16,6 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
 use crate::dialect::normalize_ident;
-use trixdb_core::Dialect;
 use crate::config::CreationContext;
 use trixdb_catalog::ObjectRef;
 pub use trixdb_catalog::{
@@ -776,11 +775,6 @@ fn trigger_table_schema(
         _ => return Err(DbError::Syntax("invalid trigger table name".into())),
     };
     Ok(catalog.resolve_object_name(&schema, &table).0)
-}
-
-/// Whether statements in this dialect can carry account syntax.
-pub(crate) fn account_dialect(dialect: Dialect) -> bool {
-    crate::dialect::Frontend::for_dialect(dialect).supports_account_statements()
 }
 
 /// The system privileges that create a program unit in the user's own schema,

@@ -119,7 +119,7 @@ pub fn lower(
                     match expr {
                         Expr::Identifier(ident) => consumed.push(normalize_ident(ident)),
                         Expr::CompoundIdentifier(parts) => {
-                            consumed.extend(parts.last().map(|p| normalize_ident(p)));
+                            consumed.extend(parts.last().map(normalize_ident));
                         }
                         _ => {}
                     }

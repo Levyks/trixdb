@@ -48,7 +48,6 @@ use trixdb_dialect_oracle::ddl::{
 };
 use trixdb_dialect_oracle::partition::PartitionClause;
 use crate::dialect::{object_name_parts, resolve_schema_name};
-use crate::dialect::BindConfig as _;
 use crate::planner::{ReadContext, collect_planned_maybe_deferred, plan_query};
 use crate::rowstore::drop_partition_data_and_metadata;
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
@@ -60,6 +59,7 @@ use trixdb_executor::{
 
 /// The edges other objects draw to tables: views through their queries,
 /// triggers through their target and routines through the names in their text.
+#[allow(clippy::type_complexity)]
 fn external_edges(
     catalog: &CatalogState,
 ) -> Result<BTreeMap<(String, String), BTreeSet<(DependencyKind, String)>>, DbError> {
@@ -156,6 +156,7 @@ struct PendingVirtualCol {
     expr: Expr,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn create_table(
     txn: &mut Transaction,
     storage: &Storage,
@@ -512,7 +513,6 @@ pub fn create_table_with_hints(
         reject_zoned_key(&columns, unique.iter().copied())?;
     }
 
-    let has_user_pk = has_enabled_pk;
     let mut primary_key = declared_pk_cols.clone().unwrap_or_default();
     if !has_enabled_pk {
         columns.push(ColumnDef::hidden_rowid());
@@ -874,10 +874,11 @@ fn validate_virtual_expr(
                     failure = Some(DbError::Rule(trixdb_core::Rule::ImpureExpression));
                 }
             }
-            Expr::Identifier(ident) if ident.quote_style.is_none() => {
-                if frontend.is_system_value(&ident.value.to_ascii_uppercase()) {
-                    failure = Some(DbError::Rule(trixdb_core::Rule::ImpureExpression));
-                }
+            Expr::Identifier(ident)
+                if ident.quote_style.is_none()
+                    && frontend.is_system_value(&ident.value.to_ascii_uppercase()) =>
+            {
+                failure = Some(DbError::Rule(trixdb_core::Rule::ImpureExpression));
             }
             _ => {}
         }
@@ -892,6 +893,7 @@ fn validate_virtual_expr(
 }
 
 /// Execute `CREATE [GLOBAL TEMPORARY] TABLE ... AS SELECT ...` inside `txn`.
+#[allow(clippy::too_many_arguments)]
 pub fn create_table_as_select(
     txn: &mut Transaction,
     storage: &Storage,
@@ -1128,6 +1130,7 @@ pub fn create_table_as_select(
         .map(|(_, state)| state.normalized())
         .unwrap_or(ConstraintState::ENABLED_VALIDATED);
     let has_enabled_pk = declared_pk.as_ref().is_some_and(|(_, state)| state.enabled);
+    let has_user_pk = has_enabled_pk;
     if has_enabled_pk {
         for index in declared_pk_cols.as_deref().unwrap_or_default() {
             columns[*index].nullable = false;
@@ -1141,7 +1144,6 @@ pub fn create_table_as_select(
         reject_zoned_key(&columns, unique.iter().copied())?;
     }
 
-    let has_user_pk = has_enabled_pk;
     let mut primary_key = declared_pk_cols.clone().unwrap_or_default();
     if !has_enabled_pk {
         columns.push(ColumnDef::hidden_rowid());
@@ -1777,8 +1779,6 @@ pub fn create_index(
     persist_table(txn, &table)?;
     Ok(Some((table, index)))
 }
-
-/// Name prefix of the hidden virtual columns that back function-based indexes.
 
 fn normalized_expr_text(expr: &str) -> String {
     expr.chars()
@@ -2861,7 +2861,7 @@ pub fn alter_table(
                     .iter()
                     .find(|i| i.constraint == Some(ConstraintProvenance::PrimaryKey))
                     .map(|i| i.name.clone())
-                    .ok_or_else(|| DbError::ConstraintMissing { name: None, action: ConstraintAction::Drop })?;
+                    .ok_or(DbError::ConstraintMissing { name: None, action: ConstraintAction::Drop })?;
                 alter_drop_constraint(txn, storage, catalog, &mut table, &pk_name, false, cascade)?;
                 modified_table = true;
             }
@@ -3307,7 +3307,7 @@ fn table_has_any_rows(txn: &Transaction, table: &TableDef) -> Result<bool, DbErr
 fn eval_default_for_existing_row(
     storage: &Storage,
     catalog: &CatalogState,
-    table: &TableDef,
+    _table: &TableDef,
     default_sql: Option<&str>,
     creation: &crate::config::CreationContext,
     target_column: &ColumnDef,
@@ -3355,6 +3355,7 @@ fn shift_slots_for_insert(table: &mut TableDef, insert_pos: usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn alter_add_columns(
     txn: &mut Transaction,
     storage: &Storage,
@@ -4428,6 +4429,7 @@ fn alter_modify_columns(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn alter_column_op(
     txn: &mut Transaction,
     _catalog: &CatalogState,

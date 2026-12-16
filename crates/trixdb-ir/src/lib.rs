@@ -469,9 +469,9 @@ impl Validity {
         engine_id: u64,
         bind: &BindKey,
         pinned_generation: u64,
-        mut object_matches: impl FnMut(&ObjectVersion) -> bool,
+        object_matches: impl FnMut(&ObjectVersion) -> bool,
     ) -> bool {
         self.matches(engine_id, bind, pinned_generation)
-            && self.objects.iter().all(|object| object_matches(object))
+            && self.objects.iter().all(object_matches)
     }
 }

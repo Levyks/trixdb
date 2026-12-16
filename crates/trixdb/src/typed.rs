@@ -58,7 +58,6 @@ pub enum ValueRef<'a> {
         day_precision: Option<u8>,
         fraction_precision: Option<u8>,
     },
-    Other(&'a Value),
 }
 
 impl<'a> ValueRef<'a> {
@@ -98,7 +97,6 @@ impl<'a> ValueRef<'a> {
                 day_precision: None,
                 fraction_precision: None,
             },
-            other => Self::Other(other),
         }
     }
 
@@ -165,7 +163,7 @@ impl<'a> ValueRef<'a> {
             }
             Self::Float64(f) => (Value::Float64(*f), Some(DataType::Float64)),
             Self::Decimal(d) => (
-                Value::Decimal((*d).clone()),
+                Value::Decimal(**d),
                 Some(DataType::Decimal {
                     precision: None,
                     scale: None,
@@ -224,7 +222,6 @@ impl<'a> ValueRef<'a> {
                     _ => None,
                 },
             ),
-            Self::Other(v) => ((*v).clone(), None),
         }
     }
 }
@@ -720,7 +717,7 @@ impl<'r> FromCell<'r> for Vec<u8> {
 impl<'r> FromCell<'r> for Decimal {
     fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
         match value {
-            ValueRef::Decimal(d) => Ok(d.clone()),
+            ValueRef::Decimal(d) => Ok(*d),
             ValueRef::Int64(i) => Ok(Decimal::from(i)),
             ValueRef::Unsigned(u) => Ok(Decimal::from(u)),
             ValueRef::Null => Err(DbError::TypeMismatch(format!(

@@ -2,7 +2,7 @@
 //! only safe with a proof.
 
 use trixdb_core::DataType;
-use trixdb_ir::expr::{BoundExpr, ExprKind};
+use trixdb_ir::expr::ExprKind;
 
 use crate::logical::{LogicalPlan, PlanPayload};
 

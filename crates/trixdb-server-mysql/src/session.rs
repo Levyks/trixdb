@@ -8,6 +8,7 @@
 //! protocol: at most one queued and one writing batch, plus one separately
 //! capped oversized row (G20.B).
 
+#![allow(clippy::result_large_err)]
 use std::collections::HashMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -408,7 +409,7 @@ impl TrixdbShim {
         }
         let identity = lock(&self.authenticated)
             .clone()
-            .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::Unauthenticated))?;
+            .ok_or(DbError::Identity(trixdb_core::IdentityFault::Unauthenticated))?;
         // The initial database is applied by `on_init` through `USE`, which
         // validates it; a refused name never becomes the session's schema.
         let config = SessionConfig::mysql();
@@ -856,7 +857,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 trixdb_engine::ListenerAuth::CatalogOnly => None,
                 trixdb_engine::ListenerAuth::DevelopmentLoopback(dev) => dev
                     .verify_mysql_native(salt, auth_data)
-                    .then(|| trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback {
+                    .then_some(trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback {
                         user: key,
                     }),
             },

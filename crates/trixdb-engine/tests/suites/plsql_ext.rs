@@ -7,7 +7,7 @@
 
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_dialect_oracle::plsql::{
-    DbmsOutputBuffer, HostCursor, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host,
+    DbmsOutputBuffer, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host,
 };
 use trixdb_engine::{Engine, Outcome, Session, SessionConfig};
 

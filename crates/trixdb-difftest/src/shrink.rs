@@ -83,14 +83,11 @@ fn split_top(text: &str, sep: &str) -> Vec<String> {
     let words = top_level_words(text);
     let word_at = |i: usize| words.iter().find(|(p, _)| *p == i).map(|(_, w)| w.as_str());
     for (i, &b) in bytes.iter().enumerate() {
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
-                continue;
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
             }
-            None => {}
+            continue;
         }
         match b {
             b'\'' | b'"' | b'`' => quote = Some(b),
@@ -176,7 +173,7 @@ pub fn reductions(sql: &str) -> Vec<String> {
         if items.len() > 1 {
             for skip in 0..items.len() {
                 let kept: Vec<&str> = items.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, x)| x.as_str()).collect();
-                out.push(format!("{} {lead}{} {}", &sql[..s + 6].trim_end(), kept.join(", "), sql[f..].trim_start()));
+                out.push(format!("{} {lead}{} {}", sql[..s + 6].trim_end(), kept.join(", "), sql[f..].trim_start()));
             }
         }
     }

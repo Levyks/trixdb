@@ -4,8 +4,8 @@ use trixdb_frontend_support::CatalogScope;
 use crate::config::CreationContextExt as _;
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,
-    MergeInsertKind, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject,
-    TableWithJoins, Update,
+    MergeInsertKind, ObjectName, SelectItem, SetExpr, TableFactor, TableObject, TableWithJoins,
+    Update,
 };
 use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_storage::FrozenReadView;
@@ -23,10 +23,7 @@ use crate::dialect::normalize_ident;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
 use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
 use crate::dialect::{object_name_parts, resolve_schema_name};
-use crate::dialect::BindConfig as _;
-use crate::planner::{
-    ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred,
-};
+use crate::planner::{ReadContext, collect_planned_maybe_deferred};
 use crate::rowstore::find_or_create_partition;
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;

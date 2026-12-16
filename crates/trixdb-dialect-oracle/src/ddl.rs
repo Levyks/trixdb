@@ -1140,12 +1140,13 @@ fn collect_constraint_state_hints(
                 continue;
             }
             let next = item.get(i + 1);
-            if !w.quoted && w.upper == "CONSTRAINT" {
-                if let Some(name) = next {
-                    pending_name = Some(name.upper.clone());
-                    i += 2;
-                    continue;
-                }
+            if !w.quoted
+                && w.upper == "CONSTRAINT"
+                && let Some(name) = next
+            {
+                pending_name = Some(name.upper.clone());
+                i += 2;
+                continue;
             }
             let mut started = None;
             if !w.quoted {
@@ -1282,8 +1283,10 @@ pub fn preprocess_oracle_ddl(sql: &str) -> Result<Option<PreprocessedOracleDdl>,
     }
 
     let mut bytes = sql.as_bytes().to_vec();
-    let mut hints = OracleCreateHints::default();
-    hints.constraint_states = collect_constraint_state_hints(&words)?;
+    let mut hints = OracleCreateHints {
+        constraint_states: collect_constraint_state_hints(&words)?,
+        ..OracleCreateHints::default()
+    };
     let mut changed = !hints.constraint_states.is_empty();
 
     // Track column name at start of each depth-1 item for DEFAULT ON NULL /

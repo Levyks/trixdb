@@ -15,7 +15,6 @@ use trixdb_frontend_support::lower::{
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
-    ExprKind,
     AggregateFunc, AggregateSpec, BoundExpr, ConcatMode, JsonFunc, MySqlBasic, MySqlFunc,
     OrderedAggregate,
     ScalarFunc, TimeUnit, WindowOrderKey,

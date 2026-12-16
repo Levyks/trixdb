@@ -6,7 +6,7 @@ use super::ReadContext;
 use super::compiled::{Node, ScanNode};
 use super::program::Frame;
 use crate::catalog::TableDef;
-use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
+use trixdb_ir::expr::{ExprKind, ExprRef};
 
 /// Relative costs, calibrated on the join probe (`examples/join_lab.rs`): one
 /// index probe per outer row, one row reached through it, one inner row read

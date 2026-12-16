@@ -543,6 +543,7 @@ impl OwnedServer {
         Ok(port)
     }
 
+    #[cfg(test)]
     pub fn product(&self) -> Product {
         self.image.product
     }
@@ -727,12 +728,11 @@ impl Backend for DockerBackend {
         let mut args: Vec<&str> =
             vec!["create", "--pull", "never", "--label", "trixdb.difftest=1", "--label", &label, "-p", &port];
         let secret = spec.root.expose();
-        let env: Vec<(&str, &str)>;
-        if spec.image.product.is_oracle() {
+        let env: Vec<(&str, &str)> = if spec.image.product.is_oracle() {
             // No host path and no named volume: the image's anonymous data
             // volume is removed with the container (`rm --volumes`).
             args.extend(["-e", "ORACLE_PASSWORD", "-e", "ORACLE_PWD"]);
-            env = vec![("ORACLE_PASSWORD", secret), ("ORACLE_PWD", secret)];
+            vec![("ORACLE_PASSWORD", secret), ("ORACLE_PWD", secret)]
         } else {
             args.extend([
                 "--tmpfs",
@@ -746,8 +746,8 @@ impl Backend for DockerBackend {
                 "-e",
                 "MYSQL_ROOT_HOST=%",
             ]);
-            env = vec![("MARIADB_ROOT_PASSWORD", secret), ("MYSQL_ROOT_PASSWORD", secret)];
-        }
+            vec![("MARIADB_ROOT_PASSWORD", secret), ("MYSQL_ROOT_PASSWORD", secret)]
+        };
         args.push(spec.image.reference);
         docker(&args, &env, DOCKER_TIMEOUT)
     }
@@ -1337,7 +1337,7 @@ mod tests {
             );
             assert!(fake.ops().iter().all(allowed));
             assert!(!fake.ops().iter().any(|op| matches!(op, ListDatabases | CreateRunner(_) | CreateFixture(_) | DropFixture(_))));
-            assert_eq!(server.product().is_oracle(), true);
+            assert!(server.product().is_oracle());
             assert!(server.version.to_ascii_lowercase().contains("oracle"));
             server.cleanup().unwrap();
             assert_eq!(fake.with(|s| s.removed.clone()), vec![ID_A.to_string()], "{image}");

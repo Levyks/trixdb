@@ -20,7 +20,7 @@ fn tuples_arrays_and_slices_bind_positionally() {
     )
     .unwrap();
     assert_eq!(by_tuple, 1);
-    let ids = vec![1_i64, 2_i64];
+    let ids = [1_i64, 2_i64];
     for count in [
         query_scalar::<_, _, i64>(&mut s, "SELECT COUNT(*) FROM t WHERE id IN (:1, :2)", [1_i64, 2])
             .unwrap(),

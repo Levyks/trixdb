@@ -318,6 +318,15 @@ pub fn opaque_key_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Convert an exact [`Number`] into `Value::Int64` when it is an exact integer
+/// fitting `i64`, otherwise `Value::Decimal`.
+pub fn number_value(decimal: crate::Decimal) -> crate::Value {
+    match decimal.to_i64() {
+        Some(small) if decimal.is_integer() => crate::Value::Int64(small),
+        _ => crate::Value::Decimal(decimal),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,14 +410,5 @@ mod tests {
         assert!(opaque_key_eq(&dec("1.0"), &dec("1.00")));
         assert!(!opaque_key_eq(&Value::Null, &Value::Int64(0)));
         assert!(opaque_key_eq(&Value::Null, &Value::Null));
-    }
-}
-
-/// Convert an exact [`Number`] into `Value::Int64` when it is an exact integer
-/// fitting `i64`, otherwise `Value::Decimal`.
-pub fn number_value(decimal: crate::Decimal) -> crate::Value {
-    match decimal.to_i64() {
-        Some(small) if decimal.is_integer() => crate::Value::Int64(small),
-        _ => crate::Value::Decimal(decimal),
     }
 }

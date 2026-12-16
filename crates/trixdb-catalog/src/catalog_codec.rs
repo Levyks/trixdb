@@ -18,7 +18,6 @@ use trixdb_core::{
     PartitionMeta, PartitionSpec,
 };
 
-use trixdb_core::UniqueNulls;
 use crate::catalog::{
     CheckDef, ColumnDef, ColumnExtras, DeleteRule, DependencyKind, ForeignKeyDef, IdentityDef,
     IdentityGeneration, IndexColumnDef, IndexDef, ObjectDependency, SequenceDef, TableDef,
@@ -702,7 +701,7 @@ pub fn encode_domain(domain: &Domain) -> Vec<u8> {
 
 pub fn decode_domain(data: &[u8]) -> Result<Domain, DbError> {
     use domain_tags::*;
-    use trixdb_core::domain::{CollationId, FloatWidth, IntervalSpec, Pad, SpecialPolicy, ZonePolicy};
+    use trixdb_core::domain::{CollationId, FloatWidth, IntervalSpec, SpecialPolicy, ZonePolicy};
     let r = TlvReader::parse(data)?;
     let tag = r.u8f(1)?;
     let domain = match tag {

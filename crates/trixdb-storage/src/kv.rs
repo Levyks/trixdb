@@ -47,6 +47,8 @@ pub enum Visit {
 /// send network data or retain the slices after returning.
 pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<Visit, DbError> + 'a;
 
+type KvVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), DbError> + 'a;
+
 pub trait KvSnapshot: Send + Sync {
     fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError>;
 
@@ -125,7 +127,7 @@ pub trait KvSnapshot: Send + Sync {
     fn for_each(
         &self,
         partition: PartitionId,
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+        visitor: &mut KvVisitor<'_>,
     ) -> Result<(), DbError> {
         let _ = (partition, visitor);
         Err(DbError::Unsupported(
@@ -353,7 +355,7 @@ impl KvSnapshot for InMemorySnapshot {
     fn for_each(
         &self,
         partition: PartitionId,
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+        visitor: &mut KvVisitor<'_>,
     ) -> Result<(), DbError> {
         let Some(tree) = self.partitions.get(&partition) else {
             return Ok(());
@@ -1548,7 +1550,7 @@ impl KvSnapshot for RedbSnapshot {
     fn for_each(
         &self,
         partition: PartitionId,
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), DbError>,
+        visitor: &mut KvVisitor<'_>,
     ) -> Result<(), DbError> {
         let Some(partition) = self.partitions.get(&partition) else {
             return Ok(());

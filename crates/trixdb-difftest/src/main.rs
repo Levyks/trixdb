@@ -534,10 +534,7 @@ fn coverage_report(args: &Args, index: &std::path::Path) -> Result<bool, String>
     let ledgers: Vec<_> = ["expected-failures.oracle-23.txt", "expected-failures.oracle-11.txt", "expected-failures.mysql-8.txt"]
         .iter()
         .filter_map(|f| std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(f)).ok())
-        .map(|t| {
-            let ids = coverage::ledger_ids(&t);
-            ids
-        })
+        .map(|t| coverage::ledger_ids(&t))
         .collect();
     let valid: Vec<String> = valid_targets(Dialect::Oracle).into_iter().chain(valid_targets(Dialect::Mysql)).collect();
     let valid: Vec<&str> = valid.iter().map(String::as_str).collect();

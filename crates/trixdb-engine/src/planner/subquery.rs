@@ -7,7 +7,7 @@ use trixdb_core::{DataType, DbError};
 
 use trixdb_executor::operators::ScalarSubqueryEvaluator;
 use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSubquerySpec};
-use trixdb_ir::expr::{BoundExpr, SubqueryHandle};
+use trixdb_ir::expr::SubqueryHandle;
 use crate::expr::ScalarSubqueryCapture;
 
 use super::semijoin::SemiJoinPlan;

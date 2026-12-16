@@ -1,6 +1,6 @@
 //! Hash semi-join and anti-join for equality-correlated `EXISTS` / `IN`.
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row};
 
 use super::{Executor, FxHashSet, OperatorLimits, RowBuf, VolcanoExpr};
 

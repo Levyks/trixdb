@@ -94,7 +94,7 @@
    "category": "module-edge",
    "from": "dml",
    "to": "planner",
-   "sites": 5,
+   "sites": 4,
    "files": [
     "crates/trixdb-engine/src/dml.rs"
    ],
@@ -297,7 +297,7 @@
    "category": "module-edge",
    "from": "planner::bind",
    "to": "config",
-   "sites": 2,
+   "sites": 1,
    "files": [
     "crates/trixdb-engine/src/planner/bind.rs"
    ],
@@ -323,7 +323,7 @@
    "category": "module-edge",
    "from": "planner::recursive",
    "to": "planner",
-   "sites": 6,
+   "sites": 5,
    "files": [
     "crates/trixdb-engine/src/planner/recursive.rs"
    ],
@@ -375,7 +375,7 @@
    "category": "module-external",
    "from": "dml",
    "to": "sqlparser",
-   "sites": 22,
+   "sites": 20,
    "files": [
     "crates/trixdb-engine/src/dml.rs"
    ],

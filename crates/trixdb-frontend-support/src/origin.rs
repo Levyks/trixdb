@@ -216,40 +216,6 @@ pub fn relocate_message(message: String, rewritten: &str, original: &str) -> Str
     format!("{head} at Line: {line}, Column: {column}")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn untouched_bytes_keep_their_origin_across_edits() {
-        let original = "SELECT _rowid, 'é' FROM t ORDER SIBLINGS BY x";
-        let rewritten = "SELECT \"_ROWID\", 'é' FROM t ORDER BY \"TRIXDB$SIBLINGS\", x";
-        let map = OriginMap::between(rewritten, original);
-        for word in ["SELECT", "'é'", "FROM", "ORDER"] {
-            assert_eq!(
-                map.to_original(rewritten.find(word).unwrap()),
-                original.find(word).unwrap(),
-                "{word}"
-            );
-        }
-        assert_eq!(
-            map.to_original(rewritten.len() - 1),
-            original.len() - 1,
-            "the last column keeps its position"
-        );
-    }
-
-    #[test]
-    fn a_parser_position_is_reported_in_the_original() {
-        let message = relocate_message(
-            "sql parser error: Expected x at Line: 1, Column: 12".into(),
-            "SELECT a b c",
-            "SELECT\na b c",
-        );
-        assert!(message.ends_with("at Line: 2, Column: 5"), "{message}");
-    }
-}
-
 /// Where in a stored definition's SQL a bind failure points: the first token
 /// spelling the missing table or column, else the whole text.
 pub fn source_span(
@@ -305,3 +271,38 @@ fn byte_offset(sql: &str, line: u64, column: u64) -> Option<usize> {
                 .map_or(rest.len(), |(at, _)| at),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untouched_bytes_keep_their_origin_across_edits() {
+        let original = "SELECT _rowid, 'é' FROM t ORDER SIBLINGS BY x";
+        let rewritten = "SELECT \"_ROWID\", 'é' FROM t ORDER BY \"TRIXDB$SIBLINGS\", x";
+        let map = OriginMap::between(rewritten, original);
+        for word in ["SELECT", "'é'", "FROM", "ORDER"] {
+            assert_eq!(
+                map.to_original(rewritten.find(word).unwrap()),
+                original.find(word).unwrap(),
+                "{word}"
+            );
+        }
+        assert_eq!(
+            map.to_original(rewritten.len() - 1),
+            original.len() - 1,
+            "the last column keeps its position"
+        );
+    }
+
+    #[test]
+    fn a_parser_position_is_reported_in_the_original() {
+        let message = relocate_message(
+            "sql parser error: Expected x at Line: 1, Column: 12".into(),
+            "SELECT a b c",
+            "SELECT\na b c",
+        );
+        assert!(message.ends_with("at Line: 2, Column: 5"), "{message}");
+    }
+}
+

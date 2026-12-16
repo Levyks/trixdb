@@ -187,7 +187,7 @@ pub(crate) fn instantiate_default(
                     frame.clock_offset_minutes = config.offset_at(clock);
                     frame
                 });
-                Ok(BoundExpr::literal(frame.resolve(&slot)))
+                Ok(BoundExpr::literal(frame.resolve(slot)))
             }
             _ => trixdb_ir::expr::map_bound_children(&expr, |child| {
                 fill(child.to_expr(), frame, config, clock)
