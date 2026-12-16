@@ -14,9 +14,9 @@ use super::{
 use crate::operators::{
     SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
 };
-use crate::spill::SpillScope;
+use crate::spill::{SpillFile, SpillFileReader, SpillScope};
 use trixdb_ir::expr::{BoundExpr, SortKey};
-use trixdb_ir::spec::{AggregateSpec, FrameBound, WindowFunc, WindowSpec};
+use trixdb_ir::spec::{AggregateFunc, AggregateSpec, FrameBound, WindowFunc, WindowSpec};
 
 pub struct WindowExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
@@ -80,58 +80,6 @@ impl<E: VolcanoExpr> WindowExec<E> {
 }
 
 impl<E: VolcanoExpr> WindowExec<E> {
-    fn flush_window_sorted(
-        scope: &Arc<SpillScope>,
-        rows: &mut Vec<Row>,
-        runs: &mut Vec<SpillRun>,
-        keys: &[SortKey],
-        domains: &[Option<Domain>],
-        limits: &mut OperatorLimits,
-    ) -> Result<(), DbError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        sort_window_rows(rows, keys, domains)?;
-        let mut writer = SpillRunWriter::new(Arc::clone(scope));
-        for row in rows.iter() {
-            limits.cancel.check()?;
-            writer.push(row)?;
-        }
-        runs.push(SpillRun {
-            files: writer.finish()?,
-        });
-        for row in rows.iter() {
-            limits.release_workspace(estimate_row_bytes(row));
-        }
-        rows.clear();
-        Ok(())
-    }
-
-    fn flush_window_partition(
-        &mut self,
-        spec: &WindowSpec<E>,
-        partition_rows: &mut Vec<Row>,
-        writer: &mut SpillRunWriter,
-    ) -> Result<(), DbError> {
-        if partition_rows.is_empty() {
-            return Ok(());
-        }
-        let mut base_rows = Vec::with_capacity(partition_rows.len());
-        for stored in partition_rows.iter() {
-            base_rows.push(Row::new(stored.values[1..].to_vec()));
-        }
-        let values = evaluate(spec, &base_rows, &mut self.limits)?;
-        for (stored, value) in partition_rows.iter().zip(values) {
-            let mut values = stored.values.clone();
-            values.push(value);
-            writer.push(&Row::new(values))?;
-        }
-        let released: u64 = partition_rows.iter().map(estimate_row_bytes).sum();
-        self.limits.release_workspace(released);
-        partition_rows.clear();
-        Ok(())
-    }
-
     fn materialize_spilled(&mut self, mut input: Box<dyn Executor>) -> Result<(), DbError> {
         let scope = Arc::clone(
             self.limits
@@ -256,7 +204,7 @@ impl<E: VolcanoExpr> WindowExec<E> {
                     if !tuple_rows.is_empty()
                         && self.limits.charged_bytes().saturating_add(bytes) > budget
                     {
-                        Self::flush_window_sorted(
+                        flush_window_sorted(
                             &scope,
                             &mut tuple_rows,
                             &mut sorted_runs,
@@ -277,7 +225,7 @@ impl<E: VolcanoExpr> WindowExec<E> {
                     tuple_rows.push(tuple_row);
                 }
             }
-            Self::flush_window_sorted(
+            flush_window_sorted(
                 &scope,
                 &mut tuple_rows,
                 &mut sorted_runs,
@@ -297,6 +245,7 @@ impl<E: VolcanoExpr> WindowExec<E> {
             let mut writer = SpillRunWriter::new(Arc::clone(&scope));
             let mut current_partition: Option<Vec<Value>> = None;
             let mut partition_rows: Vec<Row> = Vec::new();
+            let mut partition_writer: Option<SpillRunWriter> = None;
             while let Some(tuple) = merge.next_row(&key_specs, &key_domains)? {
                 self.limits.cancel.check()?;
                 let partition_key = tuple.values[..partition_count].to_vec();
@@ -306,16 +255,54 @@ impl<E: VolcanoExpr> WindowExec<E> {
                 });
                 if !same {
                     if current_partition.is_some() {
-                        self.flush_window_partition(&spec, &mut partition_rows, &mut writer)?;
+                        finish_window_partition(
+                            &spec,
+                            &scope,
+                            stored_width,
+                            &mut partition_rows,
+                            &mut partition_writer,
+                            &mut writer,
+                            &mut self.limits,
+                        )?;
                     }
                     current_partition = Some(partition_key);
                 }
-                let bytes = estimate_row_bytes(&stored);
-                self.limits.charge_workspace(bytes, "window")?;
-                partition_rows.push(stored);
+                if let Some(partition_writer) = partition_writer.as_mut() {
+                    partition_writer.push(&stored)?;
+                } else {
+                    let bytes = estimate_row_bytes(&stored);
+                    let exceeded = self.limits.charged_bytes().saturating_add(bytes) > budget;
+                    if !partition_rows.is_empty() && exceeded {
+                        self.limits.cancel.check()?;
+                        let released: u64 = partition_rows.iter().map(estimate_row_bytes).sum();
+                        self.limits.release_workspace(released);
+                        let mut next = SpillRunWriter::new(Arc::clone(&scope));
+                        for row in partition_rows.drain(..) {
+                            next.push(&row)?;
+                        }
+                        next.push(&stored)?;
+                        partition_writer = Some(next);
+                    } else if partition_rows.is_empty() && exceeded {
+                        self.limits.cancel.check()?;
+                        let mut next = SpillRunWriter::new(Arc::clone(&scope));
+                        next.push(&stored)?;
+                        partition_writer = Some(next);
+                    } else {
+                        self.limits.charge_workspace(bytes, "window")?;
+                        partition_rows.push(stored);
+                    }
+                }
             }
             if current_partition.is_some() {
-                self.flush_window_partition(&spec, &mut partition_rows, &mut writer)?;
+                finish_window_partition(
+                    &spec,
+                    &scope,
+                    stored_width,
+                    &mut partition_rows,
+                    &mut partition_writer,
+                    &mut writer,
+                    &mut self.limits,
+                )?;
             }
             drop(merge);
             let output_files = writer.finish()?;
@@ -344,7 +331,7 @@ impl<E: VolcanoExpr> WindowExec<E> {
                 if !index_rows.is_empty()
                     && self.limits.charged_bytes().saturating_add(bytes) > budget
                 {
-                    Self::flush_window_sorted(
+                    flush_window_sorted(
                         &scope,
                         &mut index_rows,
                         &mut index_runs,
@@ -357,7 +344,7 @@ impl<E: VolcanoExpr> WindowExec<E> {
                 index_rows.push(row);
             }
         }
-        Self::flush_window_sorted(
+        flush_window_sorted(
             &scope,
             &mut index_rows,
             &mut index_runs,
@@ -403,6 +390,571 @@ fn flush_unsorted_window_rows(
     }
     rows.clear();
     Ok(())
+}
+
+fn flush_window_sorted(
+    scope: &Arc<SpillScope>,
+    rows: &mut Vec<Row>,
+    runs: &mut Vec<SpillRun>,
+    keys: &[SortKey],
+    domains: &[Option<Domain>],
+    limits: &mut OperatorLimits,
+) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    sort_window_rows(rows, keys, domains)?;
+    let mut writer = SpillRunWriter::new(Arc::clone(scope));
+    for row in rows.iter() {
+        limits.cancel.check()?;
+        writer.push(row)?;
+    }
+    runs.push(SpillRun {
+        files: writer.finish()?,
+    });
+    for row in rows.iter() {
+        limits.release_workspace(estimate_row_bytes(row));
+    }
+    rows.clear();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_window_partition<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    scope: &Arc<SpillScope>,
+    stored_width: usize,
+    partition_rows: &mut Vec<Row>,
+    partition_writer: &mut Option<SpillRunWriter>,
+    writer: &mut SpillRunWriter,
+    limits: &mut OperatorLimits,
+) -> Result<(), DbError> {
+    if let Some(partition_writer) = partition_writer.take() {
+        let run = SpillRun {
+            files: partition_writer.finish()?,
+        };
+        return evaluate_spilled_partition(spec, &run, stored_width, scope, writer, limits);
+    }
+    if partition_rows.is_empty() {
+        return Ok(());
+    }
+    let mut base_rows = Vec::with_capacity(partition_rows.len());
+    for stored in partition_rows.iter() {
+        base_rows.push(Row::new(stored.values[1..].to_vec()));
+    }
+    let values = evaluate(spec, &base_rows, limits)?;
+    for (stored, value) in partition_rows.iter().zip(values) {
+        let mut values = stored.values.clone();
+        values.push(value);
+        writer.push(&Row::new(values))?;
+    }
+    let released: u64 = partition_rows.iter().map(estimate_row_bytes).sum();
+    limits.release_workspace(released);
+    partition_rows.clear();
+    Ok(())
+}
+
+/// Sequential scanner over an owned spill run without consuming its files, so
+/// the same run can be replayed by several bounded-memory passes.
+struct RunScanner<'a> {
+    files: &'a [SpillFile],
+    next_file: usize,
+    current: Option<SpillFileReader>,
+    width: usize,
+}
+
+impl<'a> RunScanner<'a> {
+    fn new(files: &'a [SpillFile], width: usize) -> Self {
+        Self {
+            files,
+            next_file: 0,
+            current: None,
+            width,
+        }
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        loop {
+            if let Some(reader) = self.current.as_mut() {
+                if let Some(row) = reader.next_row()? {
+                    return Ok(Some(row));
+                }
+                self.current = None;
+            }
+            let Some(file) = self.files.get(self.next_file) else {
+                return Ok(None);
+            };
+            self.next_file += 1;
+            self.current = Some(SpillFileReader::open(file, self.width)?);
+        }
+    }
+}
+
+fn for_each_run_row(
+    run: &SpillRun,
+    width: usize,
+    limits: &mut OperatorLimits,
+    mut visit: impl FnMut(usize, &Row, &mut OperatorLimits) -> Result<(), DbError>,
+) -> Result<usize, DbError> {
+    let mut scanner = RunScanner::new(&run.files, width);
+    let mut index = 0usize;
+    while let Some(row) = scanner.next_row()? {
+        limits.cancel.check()?;
+        visit(index, &row, limits)?;
+        index += 1;
+    }
+    Ok(index)
+}
+
+fn count_run_rows(
+    run: &SpillRun,
+    width: usize,
+    limits: &mut OperatorLimits,
+) -> Result<usize, DbError> {
+    for_each_run_row(run, width, limits, |_, _, _| Ok(()))
+}
+
+fn window_base_row(stored: &Row) -> Row {
+    Row::new(stored.values[1..].to_vec())
+}
+
+fn window_order_domains<E: VolcanoExpr>(spec: &WindowSpec<E>) -> Vec<Option<Domain>> {
+    spec.order
+        .iter()
+        .map(|key| sort_domain(&key.expr.expr_type()))
+        .collect()
+}
+
+fn window_order_values<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    row: &Row,
+) -> Result<Vec<Value>, DbError> {
+    spec.order
+        .iter()
+        .map(|key| key.expr.eval_row(row))
+        .collect()
+}
+
+fn order_values_equal(left: &[Value], right: &[Value], domains: &[Option<Domain>]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).zip(domains).all(|((a, b), domain)| {
+            compare_keys_for_sort(domain.as_ref(), a, b, false, false) == Ordering::Equal
+        })
+}
+
+fn window_frame_bounds<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    i: usize,
+    n: usize,
+    peer_start: usize,
+    peer_end: usize,
+) -> (usize, usize) {
+    match &spec.frame {
+        Some(frame) => {
+            let at = |bound: FrameBound, is_start: bool| -> usize {
+                let position = match bound {
+                    FrameBound::UnboundedPreceding => 0,
+                    FrameBound::UnboundedFollowing => n as i64,
+                    FrameBound::CurrentRow if frame.rows => i as i64 + i64::from(!is_start),
+                    FrameBound::CurrentRow if is_start => peer_start as i64,
+                    FrameBound::CurrentRow => peer_end as i64,
+                    FrameBound::Preceding(k) => i as i64 - k as i64 + i64::from(!is_start),
+                    FrameBound::Following(k) => {
+                        i as i64 + (k as i64).min(n as i64) + i64::from(!is_start)
+                    }
+                };
+                position.clamp(0, n as i64) as usize
+            };
+            let (lo, hi) = (at(frame.start, true), at(frame.end, false));
+            (lo, hi.max(lo))
+        }
+        None if spec.order.is_empty() => (0, n),
+        None => (0, peer_end),
+    }
+}
+
+fn frame_uses_peers<E: VolcanoExpr>(spec: &WindowSpec<E>) -> bool {
+    match &spec.frame {
+        Some(frame) => {
+            !frame.rows
+                && (matches!(frame.start, FrameBound::CurrentRow)
+                    || matches!(frame.end, FrameBound::CurrentRow))
+        }
+        None => !spec.order.is_empty(),
+    }
+}
+
+fn push_window_result(
+    writer: &mut SpillRunWriter,
+    stored_values: &[Value],
+    value: Value,
+) -> Result<(), DbError> {
+    let mut values = Vec::with_capacity(stored_values.len() + 1);
+    values.extend_from_slice(stored_values);
+    values.push(value);
+    writer.push(&Row::new(values))
+}
+
+struct GroupCollector {
+    rows: Vec<Row>,
+    retained_bytes: u64,
+    charged_bytes: u64,
+    spill: Option<SpillRunWriter>,
+    width: usize,
+    scope: Arc<SpillScope>,
+}
+
+impl GroupCollector {
+    fn new(width: usize, scope: Arc<SpillScope>) -> Self {
+        Self {
+            rows: Vec::new(),
+            retained_bytes: 0,
+            charged_bytes: 0,
+            spill: None,
+            width,
+            scope,
+        }
+    }
+
+    fn push(&mut self, row: Row, limits: &mut OperatorLimits) -> Result<(), DbError> {
+        limits.cancel.check()?;
+        let bytes = estimate_row_bytes(&row);
+        if let Some(writer) = self.spill.as_mut() {
+            return writer.push(&row);
+        }
+        let over_retained = !self.rows.is_empty()
+            && self.retained_bytes.saturating_add(bytes) > limits.budget_bytes;
+        let over_charged = !self.rows.is_empty()
+            && limits.charged_bytes().saturating_add(bytes) > limits.budget_bytes;
+        if over_retained || over_charged {
+            let existing = std::mem::take(&mut self.rows);
+            let charged = self.charged_bytes;
+            self.charged_bytes = 0;
+            self.retained_bytes = 0;
+            limits.release_workspace(charged);
+            let mut writer = SpillRunWriter::new(Arc::clone(&self.scope));
+            for row in existing {
+                writer.push(&row)?;
+            }
+            writer.push(&row)?;
+            self.spill = Some(writer);
+            return Ok(());
+        }
+        if bytes <= limits.budget_bytes
+            && limits.charged_bytes().saturating_add(bytes) <= limits.budget_bytes
+        {
+            limits.charge_workspace(bytes, "window")?;
+            self.charged_bytes += bytes;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn finish(self, limits: &mut OperatorLimits) -> Result<GroupRows, DbError> {
+        let GroupCollector {
+            rows,
+            charged_bytes,
+            spill,
+            width,
+            ..
+        } = self;
+        if let Some(writer) = spill {
+            let files = writer.finish()?;
+            limits.release_workspace(charged_bytes);
+            Ok(GroupRows::Spilled { files, width })
+        } else {
+            Ok(GroupRows::Memory {
+                rows,
+                charged: charged_bytes,
+            })
+        }
+    }
+}
+
+enum GroupRows {
+    Memory { rows: Vec<Row>, charged: u64 },
+    Spilled { files: Vec<SpillFile>, width: usize },
+}
+
+impl GroupRows {
+    fn for_each(
+        &self,
+        mut visit: impl FnMut(usize, &Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        match self {
+            Self::Memory { rows, .. } => {
+                for (index, row) in rows.iter().enumerate() {
+                    visit(index, row)?;
+                }
+            }
+            Self::Spilled { files, width } => {
+                let mut scanner = RunScanner::new(files, *width);
+                let mut index = 0usize;
+                while let Some(row) = scanner.next_row()? {
+                    visit(index, &row)?;
+                    index += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release(self, limits: &mut OperatorLimits) {
+        if let Self::Memory { charged, .. } = self {
+            limits.release_workspace(charged);
+        }
+    }
+}
+
+fn for_each_peer_group<E, F>(
+    spec: &WindowSpec<E>,
+    run: &SpillRun,
+    stored_width: usize,
+    scope: &Arc<SpillScope>,
+    limits: &mut OperatorLimits,
+    mut handle: F,
+) -> Result<(), DbError>
+where
+    E: VolcanoExpr,
+    F: FnMut(usize, usize, &GroupRows, &mut OperatorLimits) -> Result<(), DbError>,
+{
+    let domains = window_order_domains(spec);
+    let mut scanner = RunScanner::new(&run.files, stored_width);
+    let mut active_key: Option<Vec<Value>> = None;
+    let mut collector: Option<GroupCollector> = None;
+    let mut group_start = 0usize;
+    let mut index = 0usize;
+    while let Some(stored) = scanner.next_row()? {
+        limits.cancel.check()?;
+        let base = window_base_row(&stored);
+        let key = window_order_values(spec, &base)?;
+        let starts_new_group = active_key
+            .as_ref()
+            .is_some_and(|current| !order_values_equal(current, &key, &domains));
+        if starts_new_group {
+            let finished = collector
+                .take()
+                .expect("active peer group collector")
+                .finish(limits)?;
+            let result = limits
+                .cancel
+                .check()
+                .and_then(|()| handle(group_start, index, &finished, limits));
+            finished.release(limits);
+            result?;
+            group_start = index;
+            active_key = Some(key);
+            let mut next = GroupCollector::new(stored_width, Arc::clone(scope));
+            next.push(stored, limits)?;
+            collector = Some(next);
+        } else {
+            if active_key.is_none() {
+                active_key = Some(key);
+                collector = Some(GroupCollector::new(stored_width, Arc::clone(scope)));
+            }
+            collector
+                .as_mut()
+                .expect("active peer group collector")
+                .push(stored, limits)?;
+        }
+        index += 1;
+    }
+    if let Some(collector) = collector {
+        let finished = collector.finish(limits)?;
+        let result = limits
+            .cancel
+            .check()
+            .and_then(|()| handle(group_start, index, &finished, limits));
+        finished.release(limits);
+        result?;
+    }
+    Ok(())
+}
+
+fn window_lookup_keys() -> Vec<SortKey> {
+    vec![SortKey {
+        expr: BoundExpr::column(0, DataType::Int64, String::new()),
+        desc: false,
+        nulls_first: true,
+    }]
+}
+
+fn window_lookup_domains() -> Vec<Option<Domain>> {
+    vec![sort_domain(&DataType::Int64)]
+}
+
+struct WindowRequestSorter {
+    scope: Arc<SpillScope>,
+    rows: Vec<Row>,
+    runs: Vec<SpillRun>,
+    keys: Vec<SortKey>,
+    domains: Vec<Option<Domain>>,
+    width: usize,
+}
+
+impl WindowRequestSorter {
+    fn new(scope: Arc<SpillScope>, width: usize) -> Self {
+        Self {
+            scope,
+            rows: Vec::new(),
+            runs: Vec::new(),
+            keys: window_lookup_keys(),
+            domains: window_lookup_domains(),
+            width,
+        }
+    }
+
+    fn push(&mut self, row: Row, limits: &mut OperatorLimits) -> Result<(), DbError> {
+        let bytes = estimate_row_bytes(&row);
+        if !self.rows.is_empty()
+            && limits.charged_bytes().saturating_add(bytes) > limits.budget_bytes
+        {
+            self.flush(limits)?;
+        }
+        if self.rows.is_empty()
+            && limits.charged_bytes().saturating_add(bytes) > limits.budget_bytes
+        {
+            let mut writer = SpillRunWriter::new(Arc::clone(&self.scope));
+            limits.cancel.check()?;
+            writer.push(&row)?;
+            self.runs.push(SpillRun {
+                files: writer.finish()?,
+            });
+            return Ok(());
+        }
+        limits.charge_workspace(bytes, "window")?;
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn flush(&mut self, limits: &mut OperatorLimits) -> Result<(), DbError> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        sort_window_rows(&mut self.rows, &self.keys, &self.domains)?;
+        let mut writer = SpillRunWriter::new(Arc::clone(&self.scope));
+        for row in self.rows.iter() {
+            limits.cancel.check()?;
+            writer.push(row)?;
+        }
+        self.runs.push(SpillRun {
+            files: writer.finish()?,
+        });
+        for row in self.rows.iter() {
+            limits.release_workspace(estimate_row_bytes(row));
+        }
+        self.rows.clear();
+        Ok(())
+    }
+
+    fn finish(mut self, limits: &mut OperatorLimits) -> Result<Option<SpillMerge>, DbError> {
+        self.flush(limits)?;
+        if self.runs.is_empty() {
+            return Ok(None);
+        }
+        let keys = std::mem::take(&mut self.keys);
+        let domains = std::mem::take(&mut self.domains);
+        let runs = std::mem::take(&mut self.runs);
+        let width = self.width;
+        let runs = compact_spill_runs(
+            Arc::clone(&self.scope),
+            runs,
+            width,
+            &keys,
+            &domains,
+            &limits.cancel,
+        )?;
+        Ok(Some(SpillMerge::new(runs, width)?))
+    }
+}
+
+fn resolve_window_lookups<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    run: &SpillRun,
+    stored_width: usize,
+    limits: &mut OperatorLimits,
+    writer: &mut SpillRunWriter,
+    request_merge: Option<SpillMerge>,
+) -> Result<(), DbError> {
+    let Some(mut merge) = request_merge else {
+        return Ok(());
+    };
+    let keys = window_lookup_keys();
+    let domains = window_lookup_domains();
+    let mut targets = RunScanner::new(&run.files, stored_width);
+    let mut next_target = 0usize;
+    let mut loaded: Option<(usize, Row)> = None;
+    while let Some(request) = merge.next_row(&keys, &domains)? {
+        limits.cancel.check()?;
+        let target = match request.values.first() {
+            Some(Value::Int64(target)) => usize::try_from(*target)
+                .map_err(|_| DbError::Internal(format!("invalid window lookup target {target}")))?,
+            _ => {
+                return Err(DbError::Internal(
+                    "window lookup request is missing an integer target".into(),
+                ));
+            }
+        };
+        if loaded.as_ref().is_none_or(|(index, _)| *index != target) {
+            if loaded.as_ref().is_some_and(|(index, _)| target < *index) {
+                return Err(DbError::Internal(
+                    "window lookup requests are out of order".into(),
+                ));
+            }
+            loop {
+                let stored = targets.next_row()?.ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "window lookup target {target} is past the partition end"
+                    ))
+                })?;
+                let index = next_target;
+                next_target += 1;
+                if index == target {
+                    loaded = Some((target, window_base_row(&stored)));
+                    break;
+                }
+            }
+        }
+        let target_row = &loaded.as_ref().expect("lookup target loaded").1;
+        let value = argument(spec, 0, target_row)?;
+        push_window_result(writer, &request.values[1..], value)?;
+    }
+    Ok(())
+}
+
+fn drive_window_rows<E, F>(
+    spec: &WindowSpec<E>,
+    run: &SpillRun,
+    stored_width: usize,
+    scope: &Arc<SpillScope>,
+    limits: &mut OperatorLimits,
+    mut process: F,
+) -> Result<(), DbError>
+where
+    E: VolcanoExpr,
+    F: FnMut(usize, usize, usize, &Row, &mut OperatorLimits) -> Result<(), DbError>,
+{
+    if frame_uses_peers(spec) {
+        for_each_peer_group(
+            spec,
+            run,
+            stored_width,
+            scope,
+            limits,
+            |start, end, group, limits| {
+                group.for_each(|offset, stored| {
+                    limits.cancel.check()?;
+                    process(start + offset, start, end, stored, limits)
+                })
+            },
+        )
+    } else {
+        for_each_run_row(run, stored_width, limits, |index, stored, limits| {
+            process(index, 0, 0, stored, limits)
+        })
+        .map(|_| ())
+    }
 }
 
 fn sort_window_rows(
@@ -760,6 +1312,357 @@ fn partition_values<E: VolcanoExpr>(
                 }
                 filled = filled.max(hi);
                 out[partition[i].index] = state.finish()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_spilled_partition<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    run: &SpillRun,
+    stored_width: usize,
+    scope: &Arc<SpillScope>,
+    writer: &mut SpillRunWriter,
+    limits: &mut OperatorLimits,
+) -> Result<(), DbError> {
+    match &spec.func {
+        WindowFunc::RowNumber => {
+            for_each_run_row(run, stored_width, limits, |index, stored, _limits| {
+                push_window_result(writer, &stored.values, Value::Int64(index as i64 + 1))
+            })?;
+        }
+        WindowFunc::Rank | WindowFunc::DenseRank | WindowFunc::PercentRank => {
+            let domains = window_order_domains(spec);
+            let total = if matches!(&spec.func, WindowFunc::PercentRank) {
+                count_run_rows(run, stored_width, limits)?
+            } else {
+                0
+            };
+            let mut scanner = RunScanner::new(&run.files, stored_width);
+            let mut index = 0usize;
+            let mut group_start = 0usize;
+            let mut dense = 0i64;
+            let mut previous: Option<Vec<Value>> = None;
+            while let Some(stored) = scanner.next_row()? {
+                limits.cancel.check()?;
+                let base = window_base_row(&stored);
+                let key = window_order_values(spec, &base)?;
+                let starts_new_group = previous
+                    .as_ref()
+                    .is_none_or(|current| !order_values_equal(current, &key, &domains));
+                if starts_new_group {
+                    group_start = index;
+                    dense += 1;
+                }
+                let value = match &spec.func {
+                    WindowFunc::Rank => Value::Int64(group_start as i64 + 1),
+                    WindowFunc::DenseRank => Value::Int64(dense),
+                    WindowFunc::PercentRank => Value::Float64(if total == 1 {
+                        0.0
+                    } else {
+                        group_start as f64 / (total - 1) as f64
+                    }),
+                    _ => unreachable!("ranking window dispatch"),
+                };
+                push_window_result(writer, &stored.values, value)?;
+                previous = Some(key);
+                index += 1;
+            }
+        }
+        WindowFunc::CumeDist => {
+            let total = count_run_rows(run, stored_width, limits)?;
+            for_each_peer_group(
+                spec,
+                run,
+                stored_width,
+                scope,
+                limits,
+                |_, end, group, limits| {
+                    let value = Value::Float64(end as f64 / total as f64);
+                    group.for_each(|_, stored| {
+                        limits.cancel.check()?;
+                        push_window_result(writer, &stored.values, value.clone())
+                    })
+                },
+            )?;
+        }
+        WindowFunc::Ntile => {
+            let mut first_argument = None;
+            let total = for_each_run_row(run, stored_width, limits, |index, stored, _limits| {
+                if index == 0 {
+                    let base = window_base_row(stored);
+                    first_argument = Some(argument(spec, 0, &base)?);
+                }
+                Ok(())
+            })?;
+            let Some(argument_value) = first_argument else {
+                return Ok(());
+            };
+            if argument_value.is_null() {
+                for_each_run_row(run, stored_width, limits, |_, stored, _limits| {
+                    push_window_result(writer, &stored.values, Value::Null)
+                })?;
+                return Ok(());
+            }
+            let buckets_value = E::value_to_i64(&argument_value, "NTILE")?;
+            if buckets_value <= 0 {
+                return Err(DbError::InvalidBucketCount {
+                    requested: buckets_value,
+                });
+            }
+            let buckets = usize::try_from(buckets_value).unwrap_or(usize::MAX);
+            let size = total / buckets;
+            let extra = total % buckets;
+            let boundary = extra * (size + 1);
+            for_each_run_row(run, stored_width, limits, |index, stored, _limits| {
+                let bucket = if index < boundary {
+                    index / (size + 1)
+                } else {
+                    extra + (index - boundary) / size.max(1)
+                };
+                push_window_result(writer, &stored.values, Value::Int64(bucket as i64 + 1))
+            })?;
+        }
+        WindowFunc::Lag | WindowFunc::Lead => {
+            let total = count_run_rows(run, stored_width, limits)?;
+            let mut requests = WindowRequestSorter::new(Arc::clone(scope), 1 + stored_width);
+            for_each_run_row(run, stored_width, limits, |index, stored, limits| {
+                let base = window_base_row(stored);
+                let offset = match spec.args.get(1) {
+                    Some(_) => {
+                        let value = argument(spec, 1, &base)?;
+                        if value.is_null() {
+                            return push_window_result(writer, &stored.values, Value::Null);
+                        }
+                        E::value_to_i64(&value, "LAG/LEAD")?
+                    }
+                    None => 1,
+                };
+                let target = if matches!(spec.func, WindowFunc::<E>::Lag) {
+                    (index as i64).checked_sub(offset)
+                } else {
+                    (index as i64).checked_add(offset)
+                };
+                match target.filter(|target| (0..total as i64).contains(target)) {
+                    Some(target) => {
+                        let mut values = Vec::with_capacity(1 + stored.values.len());
+                        values.push(Value::Int64(target));
+                        values.extend_from_slice(&stored.values);
+                        requests.push(Row::new(values), limits)
+                    }
+                    None => {
+                        let value = argument(spec, 2, &base)?;
+                        push_window_result(writer, &stored.values, value)
+                    }
+                }
+            })?;
+            let merge = requests.finish(limits)?;
+            resolve_window_lookups(spec, run, stored_width, limits, writer, merge)?;
+        }
+        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
+            let total = count_run_rows(run, stored_width, limits)?;
+            let mut requests = WindowRequestSorter::new(Arc::clone(scope), 1 + stored_width);
+            let process = |index: usize,
+                           peer_start: usize,
+                           peer_end: usize,
+                           stored: &Row,
+                           limits: &mut OperatorLimits|
+             -> Result<(), DbError> {
+                let (lo, hi) = window_frame_bounds(spec, index, total, peer_start, peer_end);
+                let target = match &spec.func {
+                    WindowFunc::FirstValue => Some(lo),
+                    WindowFunc::LastValue => hi.checked_sub(1),
+                    WindowFunc::NthValue => {
+                        let base = window_base_row(stored);
+                        let value = argument(spec, 1, &base)?;
+                        let k = E::value_to_i64(&value, "NTH_VALUE")?;
+                        usize::try_from(k - 1).ok().map(|k| lo + k)
+                    }
+                    _ => unreachable!("value window dispatch"),
+                };
+                if let Some(target) = target.filter(|target| (lo..hi).contains(target)) {
+                    let mut values = Vec::with_capacity(1 + stored.values.len());
+                    values.push(Value::Int64(target as i64));
+                    values.extend_from_slice(&stored.values);
+                    requests.push(Row::new(values), limits)
+                } else {
+                    push_window_result(writer, &stored.values, Value::Null)
+                }
+            };
+            drive_window_rows(spec, run, stored_width, scope, limits, process)?;
+            let merge = requests.finish(limits)?;
+            resolve_window_lookups(spec, run, stored_width, limits, writer, merge)?;
+        }
+        WindowFunc::RatioToReport => {
+            let mut total = 0.0;
+            for_each_run_row(run, stored_width, limits, |_, stored, _limits| {
+                let base = window_base_row(stored);
+                let value = argument(spec, 0, &base)?;
+                if !value.is_null() {
+                    total += E::value_to_f64(&value, "RATIO_TO_REPORT")?;
+                }
+                Ok(())
+            })?;
+            for_each_run_row(run, stored_width, limits, |_, stored, _limits| {
+                let base = window_base_row(stored);
+                let value = argument(spec, 0, &base)?;
+                let result = if !value.is_null() && total != 0.0 {
+                    Value::Float64(E::value_to_f64(&value, "RATIO_TO_REPORT")? / total)
+                } else {
+                    Value::Null
+                };
+                push_window_result(writer, &stored.values, result)
+            })?;
+        }
+        WindowFunc::Aggregate(aggregate) => {
+            evaluate_spilled_aggregate(spec, aggregate, run, stored_width, scope, limits, writer)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_spilled_aggregate<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    aggregate: &AggregateSpec<E>,
+    run: &SpillRun,
+    stored_width: usize,
+    scope: &Arc<SpillScope>,
+    limits: &mut OperatorLimits,
+    writer: &mut SpillRunWriter,
+) -> Result<(), DbError> {
+    if (aggregate.distinct && aggregate.arg.is_some())
+        || matches!(
+            aggregate.func,
+            AggregateFunc::ListAgg | AggregateFunc::Percentile { .. }
+        )
+    {
+        return Err(DbError::ResourceExceeded(
+            "window aggregate requires unbounded frame state for an oversized partition".into(),
+        ));
+    }
+    let total = count_run_rows(run, stored_width, limits)?;
+    let growing = spec
+        .frame
+        .is_none_or(|frame| frame.start == FrameBound::UnboundedPreceding);
+    if growing {
+        let mut state = AggState::<E>::new(aggregate);
+        let mut filled = 0usize;
+        let mut frame_scanner = RunScanner::new(&run.files, stored_width);
+        let process = |index: usize,
+                       peer_start: usize,
+                       peer_end: usize,
+                       stored: &Row,
+                       limits: &mut OperatorLimits|
+         -> Result<(), DbError> {
+            let (_, hi) = window_frame_bounds(spec, index, total, peer_start, peer_end);
+            while filled < hi {
+                let row = frame_scanner.next_row()?.ok_or_else(|| {
+                    DbError::Internal("window frame read past partition end".into())
+                })?;
+                limits.cancel.check()?;
+                let base = window_base_row(&row);
+                state.update(aggregate, &base)?;
+                filled += 1;
+            }
+            let value = state.finish()?;
+            push_window_result(writer, &stored.values, value)
+        };
+        drive_window_rows(spec, run, stored_width, scope, limits, process)?;
+    } else {
+        let mut frame_rows: VecDeque<Row> = VecDeque::new();
+        let mut buf_start = 0usize;
+        let mut source_pos = 0usize;
+        let mut source_scanner = RunScanner::new(&run.files, stored_width);
+        let mut rescan = false;
+        let process = |index: usize,
+                       peer_start: usize,
+                       peer_end: usize,
+                       stored: &Row,
+                       limits: &mut OperatorLimits|
+         -> Result<(), DbError> {
+            let (lo, hi) = window_frame_bounds(spec, index, total, peer_start, peer_end);
+            let mut state = AggState::<E>::new(aggregate);
+            if !rescan {
+                while buf_start < lo && buf_start < source_pos {
+                    let row = frame_rows.pop_front().expect("buffered frame row");
+                    limits.release_workspace(estimate_row_bytes(&row));
+                    buf_start += 1;
+                }
+                let mut skipped = 0usize;
+                while buf_start < lo {
+                    let _ = source_scanner.next_row()?.ok_or_else(|| {
+                        DbError::Internal("window frame skip past partition end".into())
+                    })?;
+                    source_pos += 1;
+                    buf_start += 1;
+                    skipped += 1;
+                    if skipped.is_multiple_of(256) {
+                        limits.cancel.check()?;
+                    }
+                }
+                let mut filled = 0usize;
+                while source_pos < hi {
+                    let row = source_scanner.next_row()?.ok_or_else(|| {
+                        DbError::Internal("window frame read past partition end".into())
+                    })?;
+                    let bytes = estimate_row_bytes(&row);
+                    if limits.charged_bytes().saturating_add(bytes) > limits.budget_bytes {
+                        rescan = true;
+                        break;
+                    }
+                    limits.charge_workspace(bytes, "window")?;
+                    frame_rows.push_back(row);
+                    source_pos += 1;
+                    filled += 1;
+                    if filled.is_multiple_of(256) {
+                        limits.cancel.check()?;
+                    }
+                }
+                if !rescan {
+                    for (position, row) in frame_rows.iter().enumerate() {
+                        if position % 256 == 0 {
+                            limits.cancel.check()?;
+                        }
+                        let base = window_base_row(row);
+                        state.update(aggregate, &base)?;
+                    }
+                    let value = state.finish()?;
+                    return push_window_result(writer, &stored.values, value);
+                }
+                for row in frame_rows.drain(..) {
+                    limits.release_workspace(estimate_row_bytes(&row));
+                }
+            }
+            let mut scanner = RunScanner::new(&run.files, stored_width);
+            for skipped in 0..lo {
+                let _ = scanner.next_row()?.ok_or_else(|| {
+                    DbError::Internal("window frame skip past partition end".into())
+                })?;
+                if skipped % 256 == 0 {
+                    limits.cancel.check()?;
+                }
+            }
+            let mut work = 0usize;
+            for _ in lo..hi {
+                let row = scanner.next_row()?.ok_or_else(|| {
+                    DbError::Internal("window frame read past partition end".into())
+                })?;
+                work += 1;
+                if work.is_multiple_of(256) {
+                    limits.cancel.check()?;
+                }
+                let base = window_base_row(&row);
+                state.update(aggregate, &base)?;
+            }
+            let value = state.finish()?;
+            push_window_result(writer, &stored.values, value)
+        };
+        drive_window_rows(spec, run, stored_width, scope, limits, process)?;
+        if !rescan {
+            for row in frame_rows.iter() {
+                limits.release_workspace(estimate_row_bytes(row));
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Opt-in private spill through the session API: bounded external sort,
 //! checked runs, quota enforcement, unavailable directories and cleanup.
 
-use trixdb_core::{DbError, Value};
+use trixdb_core::{DbError, Row, Value};
 use trixdb_engine::{Engine, Session, SessionConfig, SpillPolicy};
 
 fn spill_config(directory: &std::path::Path) -> SessionConfig {
@@ -619,6 +619,211 @@ fn spilled_hash_join_partitions_inner_and_outer_rows() {
     assert!(
         root_entries(temp.path()).is_empty(),
         "join spill must clean up: {:?}",
+        root_entries(temp.path())
+    );
+}
+
+fn window_spill_config(directory: &std::path::Path, budget: u64) -> SessionConfig {
+    let mut policy = SpillPolicy::new(directory);
+    policy.max_file_bytes = 512;
+    policy.max_total_bytes = 4_000_000;
+    policy.max_files = 1024;
+    policy.merge_fan_in = 4;
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = budget;
+    config.spill = Some(policy);
+    config
+}
+
+fn window_fixture(config: SessionConfig, rows: i64) -> Session {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(config);
+    session
+        .execute(
+            "CREATE TABLE t (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)",
+            &[],
+        )
+        .unwrap();
+    let insert = session.prepare("INSERT INTO t VALUES (?, ?, ?)").unwrap();
+    let batch: Vec<Vec<Value>> = (0..rows)
+        .map(|id| vec![Value::Int64(id), Value::Int64(id % 5), Value::Int64(id)])
+        .collect();
+    session.execute_many(&insert, &batch).unwrap();
+    session.commit().unwrap();
+    session
+}
+
+fn window_row(rows: &[Row], id: i64) -> Vec<Value> {
+    rows.iter()
+        .find(|row| matches!(row.values.first(), Some(Value::Int64(value)) if *value == id))
+        .unwrap_or_else(|| panic!("missing row id {id}"))
+        .values
+        .clone()
+}
+
+#[test]
+fn spilled_oversized_window_partition_frames_match_memory() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = "SELECT id, \
+               ROW_NUMBER() OVER (ORDER BY k, id) AS rn, \
+               SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS normal, \
+               SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total, \
+               SUM(v) OVER (ORDER BY k) AS ordered, \
+               SUM(v) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS ranged \
+               FROM t";
+    let mut spilled = window_fixture(window_spill_config(temp.path(), 256), 64);
+    let spilled_rows = spilled.query(sql, &[]).unwrap().into_rows().unwrap();
+    drop(spilled);
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "window spill must clean up: {:?}",
+        root_entries(temp.path())
+    );
+    let mut memory = window_fixture(SessionConfig::oracle(), 64);
+    let memory_rows = memory.query(sql, &[]).unwrap().into_rows().unwrap();
+    assert_eq!(spilled_rows, memory_rows);
+    assert_eq!(spilled_rows.len(), 64);
+    assert_eq!(
+        window_row(&spilled_rows, 0),
+        vec![
+            Value::Int64(0),
+            Value::Int64(1),
+            Value::Int64(0),
+            Value::Int64(2016),
+            Value::Int64(390),
+            Value::Int64(2016),
+        ]
+    );
+    assert_eq!(
+        window_row(&spilled_rows, 31),
+        vec![
+            Value::Int64(31),
+            Value::Int64(20),
+            Value::Int64(61),
+            Value::Int64(2016),
+            Value::Int64(793),
+            Value::Int64(1626),
+        ]
+    );
+    assert_eq!(
+        window_row(&spilled_rows, 59),
+        vec![
+            Value::Int64(59),
+            Value::Int64(64),
+            Value::Int64(117),
+            Value::Int64(2016),
+            Value::Int64(2016),
+            Value::Int64(378),
+        ]
+    );
+}
+
+#[test]
+fn spilled_oversized_window_partition_ranking_and_value_windows_match_memory() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = "SELECT id, \
+               ROW_NUMBER() OVER (ORDER BY id) AS rn, \
+               RANK() OVER (ORDER BY k) AS rnk, \
+               DENSE_RANK() OVER (ORDER BY k) AS dense, \
+               PERCENT_RANK() OVER (ORDER BY k) AS percent, \
+               CUME_DIST() OVER (ORDER BY k) AS cume, \
+               NTILE(4) OVER (ORDER BY id) AS tile, \
+               LAG(v, 2, -1) OVER (ORDER BY id) AS lagv, \
+               LEAD(v, 3, -1) OVER (ORDER BY id) AS leadv, \
+               FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS fv, \
+               LAST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS lv, \
+               NTH_VALUE(v, 2) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS nthv, \
+               RATIO_TO_REPORT(v) OVER () AS ratio \
+               FROM t";
+    let mut spilled = window_fixture(window_spill_config(temp.path(), 512), 50);
+    let spilled_rows = spilled.query(sql, &[]).unwrap().into_rows().unwrap();
+    drop(spilled);
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "window spill must clean up: {:?}",
+        root_entries(temp.path())
+    );
+    let mut memory = window_fixture(SessionConfig::oracle(), 50);
+    let memory_rows = memory.query(sql, &[]).unwrap().into_rows().unwrap();
+    assert_eq!(spilled_rows, memory_rows);
+    assert_eq!(spilled_rows.len(), 50);
+
+    let first = window_row(&spilled_rows, 0);
+    assert_eq!(
+        first[1..4],
+        [Value::Int64(1), Value::Int64(1), Value::Int64(1)]
+    );
+    assert_eq!(
+        first[6..12],
+        [
+            Value::Int64(1),
+            Value::Int64(-1),
+            Value::Int64(3),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(1),
+        ]
+    );
+    let last = window_row(&spilled_rows, 49);
+    assert_eq!(
+        last[1..4],
+        [Value::Int64(50), Value::Int64(41), Value::Int64(5),]
+    );
+    assert_eq!(
+        last[6..12],
+        [
+            Value::Int64(4),
+            Value::Int64(47),
+            Value::Int64(-1),
+            Value::Int64(47),
+            Value::Int64(49),
+            Value::Int64(49),
+        ]
+    );
+}
+
+#[test]
+fn spilled_window_quota_failure_cleans_up_files() {
+    let sql = "SELECT id, \
+               SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
+               FROM t";
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = window_spill_config(temp.path(), 256);
+    {
+        let policy = config.spill.as_mut().unwrap();
+        policy.max_file_bytes = 180;
+        policy.max_total_bytes = 180;
+    }
+    let mut session = window_fixture(config, 64);
+    let execution = session.query(sql, &[]).expect("query planning succeeds");
+    let error = execution
+        .into_rows()
+        .expect_err("spill byte quota must fail the window query");
+    assert!(
+        matches!(error, DbError::ResourceExceeded(_)),
+        "got {error:?}"
+    );
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "failed window spill must clean up: {:?}",
+        root_entries(temp.path())
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = window_spill_config(temp.path(), 256);
+    config.spill.as_mut().unwrap().max_files = 1;
+    let mut session = window_fixture(config, 64);
+    let execution = session.query(sql, &[]).expect("query planning succeeds");
+    let error = execution
+        .into_rows()
+        .expect_err("spill file quota must fail the window query");
+    assert!(
+        matches!(error, DbError::ResourceExceeded(_)),
+        "got {error:?}"
+    );
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "failed window spill must clean up: {:?}",
         root_entries(temp.path())
     );
 }
