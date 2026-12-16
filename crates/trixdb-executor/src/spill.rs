@@ -19,10 +19,414 @@ use trixdb_core::{DbError, Row};
 
 pub use trixdb_ir::SpillPolicy;
 
+const OWNER_MARKER_NAME: &str = ".trixdb-spill-owner";
+const OWNER_MARKER_VERSION: &str = "v1";
+
+/// Restrict a freshly created spill directory/file to its owner. Unix uses
+/// 0700/0600 creation modes; Windows sets a protected owner/system/admin DACL.
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)?;
+    windows_private::restrict_dir(path)
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    windows_private::restrict_file(path)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+mod windows_private {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(
+            filename: *const u16,
+            security_information: u32,
+            security_descriptor: *const c_void,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    fn apply(path: &Path, sddl_text: &str) -> io::Result<()> {
+        let sddl: Vec<u16> = sddl_text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let mut size = 0u32;
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                &mut size,
+            )
+        };
+        if converted == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let applied =
+            unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) };
+        unsafe {
+            LocalFree(descriptor);
+        }
+        if applied == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn restrict_dir(path: &Path) -> io::Result<()> {
+        apply(path, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    }
+
+    pub(super) fn restrict_file(path: &Path) -> io::Result<()> {
+        apply(path, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)")
+    }
+
+    pub(super) fn restrict(path: &Path) -> io::Result<()> {
+        if path.is_dir() {
+            restrict_dir(path)
+        } else {
+            restrict_file(path)
+        }
+    }
+
+    pub(super) fn process_is_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            false
+        } else {
+            unsafe {
+                CloseHandle(handle);
+            }
+            true
+        }
+    }
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    windows_private::process_is_alive(pid)
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let result = unsafe { kill(pid as i32, 0) };
+    result == 0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_is_alive(pid: u32) -> bool {
+    pid == std::process::id()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl DirIdentity {
+    fn of(path: &Path) -> Result<Self, DbError> {
+        let metadata = std::fs::symlink_metadata(path).map_err(spill_io)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill path {} is not a private directory",
+                path.display()
+            )));
+        }
+        Ok(Self::from_metadata(&metadata))
+    }
+
+    #[cfg(unix)]
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            created: metadata.created().ok(),
+        }
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+                *self == Self::from_metadata(&metadata)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn spill_io(error: std::io::Error) -> DbError {
+    DbError::ResourceExceeded(format!("spill I/O failed: {error}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Result<Self, DbError> {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(DbError::Storage("spill path is not a regular file".into()));
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            dev: {
+                use std::os::unix::fs::MetadataExt as _;
+                metadata.dev()
+            },
+            #[cfg(unix)]
+            ino: {
+                use std::os::unix::fs::MetadataExt as _;
+                metadata.ino()
+            },
+            #[cfg(not(unix))]
+            created: metadata.created().ok(),
+        })
+    }
+}
+
+fn file_identity(file: &File) -> Result<FileIdentity, DbError> {
+    let metadata = file.metadata().map_err(spill_io)?;
+    FileIdentity::from_metadata(&metadata)
+}
+
+struct OwnedRoot {
+    path: PathBuf,
+    identity: DirIdentity,
+    marker: String,
+}
+
+impl OwnedRoot {
+    fn marker_path(path: &Path) -> PathBuf {
+        path.join(OWNER_MARKER_NAME)
+    }
+
+    fn verify(&self) -> Result<(), DbError> {
+        if !self.identity.matches(&self.path) {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill directory {} was replaced or linked; refusing to use it",
+                self.path.display()
+            )));
+        }
+        let marker_path = Self::marker_path(&self.path);
+        let metadata = std::fs::symlink_metadata(&marker_path).map_err(|_| {
+            DbError::ResourceExceeded(format!(
+                "spill directory {} lost its ownership marker",
+                self.path.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill ownership marker {} is not a regular file",
+                marker_path.display()
+            )));
+        }
+        let content = std::fs::read_to_string(&marker_path).map_err(spill_io)?;
+        if content != self.marker {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill ownership marker {} does not match this scope",
+                marker_path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn marker_text(pid: u32, id: u64, token: &str) -> String {
+    format!("trixdb-spill-owner\n{OWNER_MARKER_VERSION}\n{pid}\n{id}\n{token}\n")
+}
+
+fn parse_scope_dir_name(name: &str) -> Option<(u32, u64)> {
+    let rest = name.strip_prefix("trixdb-spill-")?;
+    let (pid, id) = rest.split_once('-')?;
+    if pid.is_empty() || id.is_empty() {
+        return None;
+    }
+    if !pid.bytes().all(|byte| byte.is_ascii_digit())
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((pid.parse().ok()?, id.parse().ok()?))
+}
+
+fn is_run_file_name(name: &str) -> bool {
+    name.strip_prefix("run-")
+        .and_then(|rest| rest.strip_suffix(".spill"))
+        .is_some_and(|digits| digits.len() == 8 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Clean only stale spill directories created by this implementation whose
+/// owner process is gone and whose marker matches the directory name. Foreign
+/// or live directories, symlinks and unknown entries are never touched.
+fn cleanup_stale_spill_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((pid, id)) = parse_scope_dir_name(name) else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        if process_is_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        let marker_path = path.join(OWNER_MARKER_NAME);
+        let Ok(marker_meta) = std::fs::symlink_metadata(&marker_path) else {
+            continue;
+        };
+        if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&marker_path) else {
+            continue;
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        if lines.len() != 5
+            || lines[0] != "trixdb-spill-owner"
+            || lines[1] != OWNER_MARKER_VERSION
+            || lines[2] != pid.to_string()
+            || lines[3] != id.to_string()
+            || lines[4].is_empty()
+        {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        let mut owned_children = Vec::new();
+        let mut foreign = false;
+        for child in children.flatten() {
+            let child_name = child.file_name();
+            let Some(child_name) = child_name.to_str() else {
+                foreign = true;
+                break;
+            };
+            let child_path = child.path();
+            let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
+                foreign = true;
+                break;
+            };
+            if child_name == OWNER_MARKER_NAME || is_run_file_name(child_name) {
+                // A symlink planted at an owned run-file name is unlinked
+                // itself (remove_file never follows it); the target is safe.
+                if child_meta.file_type().is_symlink() || child_meta.is_file() {
+                    owned_children.push(child_path);
+                    continue;
+                }
+                foreign = true;
+                break;
+            }
+            foreign = true;
+            break;
+        }
+        if foreign {
+            continue;
+        }
+        let mut removed_all = true;
+        for child in owned_children {
+            if std::fs::remove_file(&child).is_err() {
+                removed_all = false;
+                break;
+            }
+        }
+        if removed_all {
+            let _ = std::fs::remove_dir(&path);
+        }
+    }
+}
+
 /// Shared query/statement spill ownership and quotas.
 pub struct SpillScope {
     policy: SpillPolicy,
-    root: Mutex<Option<PathBuf>>,
+    root: Mutex<Option<OwnedRoot>>,
     next_id: AtomicU64,
     files: AtomicUsize,
     bytes: AtomicU64,
@@ -43,33 +447,97 @@ impl SpillScope {
         &self.policy
     }
 
+    fn owned_root_path(&self) -> Result<PathBuf, DbError> {
+        let guard = self.root.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(root) = guard.as_ref() else {
+            return Err(DbError::ResourceExceeded(
+                "spill scope has no private directory".into(),
+            ));
+        };
+        root.verify()?;
+        Ok(root.path.clone())
+    }
+
     fn ensure_root(&self) -> Result<PathBuf, DbError> {
         let mut guard = self.root.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(path) = guard.as_ref() {
-            return Ok(path.clone());
+        if let Some(root) = guard.as_ref() {
+            root.verify()?;
+            return Ok(root.path.clone());
         }
-        std::fs::create_dir_all(&self.policy.directory).map_err(|error| {
+        let base = &self.policy.directory;
+        if !base.exists() {
+            std::fs::create_dir_all(base).map_err(|error| {
+                DbError::ResourceExceeded(format!(
+                    "spill directory {} is unavailable: {error}",
+                    base.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(windows)]
+            {
+                let _ = windows_private::restrict(base);
+            }
+        }
+        let metadata = std::fs::symlink_metadata(base).map_err(|error| {
             DbError::ResourceExceeded(format!(
                 "spill directory {} is unavailable: {error}",
-                self.policy.directory.display()
+                base.display()
             ))
         })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill directory {} is unavailable: not a directory or is linked",
+                base.display()
+            )));
+        }
+        cleanup_stale_spill_dirs(base);
         loop {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let candidate = self
-                .policy
-                .directory
-                .join(format!("trixdb-spill-{}-{id}", std::process::id()));
-            match std::fs::create_dir(&candidate) {
+            let pid = std::process::id();
+            let candidate = base.join(format!("trixdb-spill-{pid}-{id}"));
+            match create_private_dir(&candidate) {
                 Ok(()) => {
-                    *guard = Some(candidate.clone());
+                    let token = format!(
+                        "{}-{}-{}",
+                        pid,
+                        id,
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| duration.as_nanos())
+                            .unwrap_or(0)
+                    );
+                    let marker = marker_text(pid, id, &token);
+                    let marker_path = OwnedRoot::marker_path(&candidate);
+                    let written = create_private_file(&marker_path).and_then(|mut file| {
+                        file.write_all(marker.as_bytes())?;
+                        file.flush()
+                    });
+                    if let Err(error) = written {
+                        let _ = std::fs::remove_file(&marker_path);
+                        let _ = std::fs::remove_dir(&candidate);
+                        return Err(DbError::ResourceExceeded(format!(
+                            "spill ownership marker cannot be created: {error}"
+                        )));
+                    }
+                    let identity = DirIdentity::of(&candidate)?;
+                    let root = OwnedRoot {
+                        path: candidate.clone(),
+                        identity,
+                        marker,
+                    };
+                    root.verify()?;
+                    *guard = Some(root);
                     return Ok(candidate);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
                     return Err(DbError::ResourceExceeded(format!(
                         "spill directory {} cannot be created: {error}",
-                        self.policy.directory.display()
+                        base.display()
                     )));
                 }
             }
@@ -88,20 +556,19 @@ impl SpillScope {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!("run-{id:08}.spill"));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => Ok((
-                SpillFile {
-                    path,
-                    scope: Arc::clone(self),
-                    bytes: 0,
-                },
-                file,
-            )),
+        match create_private_file(&path) {
+            Ok(file) => {
+                let identity = file_identity(&file)?;
+                Ok((
+                    SpillFile {
+                        path,
+                        scope: Arc::clone(self),
+                        bytes: 0,
+                        identity,
+                    },
+                    file,
+                ))
+            }
             Err(error) => {
                 self.files.fetch_sub(1, Ordering::AcqRel);
                 Err(DbError::ResourceExceeded(format!(
@@ -152,10 +619,48 @@ impl SpillScope {
 impl Drop for SpillScope {
     fn drop(&mut self) {
         let mut guard = self.root.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(path) = guard.take() {
-            // Best effort: the private directory is ours and disappears with
-            // the scope even if an earlier cleanup failed.
-            let _ = std::fs::remove_dir_all(path);
+        let Some(root) = guard.take() else {
+            return;
+        };
+        if root.verify().is_err() {
+            // The path was replaced or linked: never follow or clean it.
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&root.path) else {
+            return;
+        };
+        let mut owned = Vec::new();
+        let mut foreign = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                foreign = true;
+                break;
+            };
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                foreign = true;
+                break;
+            };
+            if name == OWNER_MARKER_NAME || is_run_file_name(name) {
+                if metadata.file_type().is_symlink() || metadata.is_file() {
+                    owned.push(path);
+                    continue;
+                }
+                foreign = true;
+                break;
+            }
+            foreign = true;
+            break;
+        }
+        if foreign {
+            return;
+        }
+        for path in owned {
+            let _ = std::fs::remove_file(path);
+        }
+        if root.identity.matches(&root.path) {
+            let _ = std::fs::remove_dir(&root.path);
         }
     }
 }
@@ -167,6 +672,7 @@ pub struct SpillFile {
     path: PathBuf,
     scope: Arc<SpillScope>,
     bytes: u64,
+    identity: FileIdentity,
 }
 
 impl SpillFile {
@@ -176,6 +682,34 @@ impl SpillFile {
 
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    fn verify_still_owned(&self) -> Result<(), DbError> {
+        let owned_path = self.scope.owned_root_path()?;
+        if self.path.parent() != Some(owned_path.as_path()) {
+            return Err(DbError::ResourceExceeded(
+                "spill file is outside its owning private directory".into(),
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&self.path).map_err(|_| {
+            DbError::ResourceExceeded(format!(
+                "spill file {} was removed or replaced",
+                self.path.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill file {} was replaced by a link or non-file",
+                self.path.display()
+            )));
+        }
+        if FileIdentity::from_metadata(&metadata)? != self.identity {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill file {} was replaced by a different file",
+                self.path.display()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -190,7 +724,16 @@ impl std::fmt::Debug for SpillFile {
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.verify_still_owned().is_ok() {
+            let _ = std::fs::remove_file(&self.path);
+        } else if self.scope.owned_root_path().is_ok()
+            && std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            // The parent directory is still ours; unlink only the planted
+            // symlink, never its target.
+            let _ = std::fs::remove_file(&self.path);
+        }
         self.scope.release_file(self.bytes);
     }
 }
@@ -229,6 +772,7 @@ fn corrupt(reason: impl Into<String>) -> DbError {
 pub struct SpillWriter {
     writer: Option<BufWriter<File>>,
     owned: Option<SpillFile>,
+    failed: bool,
 }
 
 impl Drop for SpillWriter {
@@ -245,6 +789,7 @@ impl SpillWriter {
         Ok(Self {
             writer: Some(BufWriter::new(file)),
             owned: Some(owned),
+            failed: false,
         })
     }
 
@@ -253,6 +798,11 @@ impl SpillWriter {
     }
 
     pub fn write_row(&mut self, row: &Row) -> Result<(), DbError> {
+        if self.failed {
+            return Err(DbError::ResourceExceeded(
+                "spill writer failed on an earlier write".into(),
+            ));
+        }
         let payload = encode_row(row)?;
         let length = u32::try_from(payload.len()).map_err(|_| {
             DbError::ResourceExceeded("spill record exceeds the 4 GiB framing limit".into())
@@ -287,6 +837,7 @@ impl SpillWriter {
             });
         if let Err(error) = result {
             owned.scope.release_bytes(record_bytes);
+            self.failed = true;
             return Err(DbError::ResourceExceeded(format!(
                 "spill write failed: {error}"
             )));
@@ -297,16 +848,24 @@ impl SpillWriter {
 
     /// Flush and close the file, returning its owned handle for reading.
     pub fn finish(mut self) -> Result<SpillFile, DbError> {
+        if self.failed {
+            return Err(DbError::ResourceExceeded(
+                "spill writer failed on an earlier write".into(),
+            ));
+        }
         if let Some(mut writer) = self.writer.take() {
             let flushed = writer.flush();
             drop(writer);
             if let Err(error) = flushed {
+                self.failed = true;
                 return Err(DbError::ResourceExceeded(format!(
                     "spill flush failed: {error}"
                 )));
             }
         }
-        Ok(self.owned.take().expect("spill writer owns file"))
+        let owned = self.owned.take().expect("spill writer owns file");
+        owned.verify_still_owned()?;
+        Ok(owned)
     }
 }
 
@@ -347,21 +906,73 @@ pub(crate) struct SpillFileReader {
 }
 
 impl SpillFileReader {
-    pub(crate) fn open(file: &SpillFile, width: usize) -> Result<Self, DbError> {
-        Self::open_path(file.path(), file.bytes(), width)
+    fn validate_owned_parent(path: &Path) -> Result<(), DbError> {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(DbError::ResourceExceeded(
+                "spill path has no valid file name".into(),
+            ));
+        };
+        if !is_run_file_name(name) {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill path {name:?} is not an owned run file"
+            )));
+        }
+        let Some(parent) = path.parent() else {
+            return Err(DbError::ResourceExceeded(
+                "spill path has no owning directory".into(),
+            ));
+        };
+        let Some((pid, id)) = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(parse_scope_dir_name)
+        else {
+            return Err(DbError::ResourceExceeded(
+                "spill file is outside an owned private directory".into(),
+            ));
+        };
+        let metadata = std::fs::symlink_metadata(parent).map_err(spill_io)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill parent {} is not a private directory",
+                parent.display()
+            )));
+        }
+        let marker_path = OwnedRoot::marker_path(parent);
+        let marker_meta = std::fs::symlink_metadata(&marker_path).map_err(|_| {
+            DbError::ResourceExceeded(format!(
+                "spill directory {} has no ownership marker",
+                parent.display()
+            ))
+        })?;
+        if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+            return Err(DbError::ResourceExceeded(
+                "spill ownership marker is not a regular file".into(),
+            ));
+        }
+        let content = std::fs::read_to_string(&marker_path).map_err(spill_io)?;
+        let lines: Vec<&str> = content.lines().collect();
+        if lines.len() != 5
+            || lines[0] != "trixdb-spill-owner"
+            || lines[1] != OWNER_MARKER_VERSION
+            || lines[2] != pid.to_string()
+            || lines[3] != id.to_string()
+            || lines[4].is_empty()
+        {
+            return Err(DbError::ResourceExceeded(
+                "spill ownership marker does not match its directory".into(),
+            ));
+        }
+        Ok(())
     }
 
-    pub(crate) fn open_path(
-        path: &std::path::Path,
+    fn from_handle(
+        handle: File,
+        metadata: &std::fs::Metadata,
         expected_bytes: u64,
         width: usize,
     ) -> Result<Self, DbError> {
-        let handle = File::open(path)
-            .map_err(|error| DbError::ResourceExceeded(format!("spill read failed: {error}")))?;
-        let actual = handle
-            .metadata()
-            .map_err(|error| DbError::ResourceExceeded(format!("spill metadata failed: {error}")))?
-            .len();
+        let actual = metadata.len();
         if actual != expected_bytes {
             return Err(corrupt(format!(
                 "file length {actual} does not match recorded {expected_bytes} bytes"
@@ -374,6 +985,56 @@ impl SpillFileReader {
             consumed: 0,
             done: false,
         })
+    }
+
+    pub(crate) fn open(file: &SpillFile, width: usize) -> Result<Self, DbError> {
+        file.verify_still_owned()?;
+        let handle = File::open(&file.path)
+            .map_err(|error| DbError::ResourceExceeded(format!("spill read failed: {error}")))?;
+        let metadata = handle.metadata().map_err(|error| {
+            DbError::ResourceExceeded(format!("spill metadata failed: {error}"))
+        })?;
+        if FileIdentity::from_metadata(&metadata)? != file.identity {
+            return Err(DbError::ResourceExceeded(
+                "spill file changed identity between verification and open".into(),
+            ));
+        }
+        Self::from_handle(handle, &metadata, file.bytes, width)
+    }
+
+    pub(crate) fn open_path(
+        path: &std::path::Path,
+        expected_bytes: u64,
+        width: usize,
+    ) -> Result<Self, DbError> {
+        Self::validate_owned_parent(path)?;
+        let before = std::fs::symlink_metadata(path).map_err(|error| {
+            DbError::ResourceExceeded(format!("spill metadata failed: {error}"))
+        })?;
+        if before.file_type().is_symlink() || !before.is_file() {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill file {} is not a regular file",
+                path.display()
+            )));
+        }
+        let expected_identity = FileIdentity::from_metadata(&before)?;
+        if before.len() != expected_bytes {
+            return Err(corrupt(format!(
+                "file length {} does not match recorded {expected_bytes} bytes",
+                before.len()
+            )));
+        }
+        let handle = File::open(path)
+            .map_err(|error| DbError::ResourceExceeded(format!("spill read failed: {error}")))?;
+        let metadata = handle.metadata().map_err(|error| {
+            DbError::ResourceExceeded(format!("spill metadata failed: {error}"))
+        })?;
+        if FileIdentity::from_metadata(&metadata)? != expected_identity {
+            return Err(DbError::ResourceExceeded(
+                "spill file was replaced while opening it".into(),
+            ));
+        }
+        Self::from_handle(handle, &metadata, expected_bytes, width)
     }
 
     pub(crate) fn next_row(&mut self) -> Result<Option<Row>, DbError> {
@@ -542,5 +1203,197 @@ mod tests {
         drop(first);
         drop(scope);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spill_directory_and_files_are_private_under_permissive_parent() {
+        let parent = std::env::temp_dir().join(format!(
+            "trixdb-spill-permissive-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        let root = parent.join("spill-root");
+        let scope = Arc::new(SpillScope::new(SpillPolicy::new(&root)));
+        let mut writer = SpillWriter::create(&scope).unwrap();
+        writer.write_row(&Row::new(vec![Value::Int64(1)])).unwrap();
+        let file = writer.finish().unwrap();
+        let dir = file.path().parent().unwrap().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(file.path()).unwrap().permissions().mode() & 0o777;
+            let root_mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "spill directory must be private");
+            assert_eq!(file_mode, 0o600, "spill file must be private");
+            assert_eq!(root_mode, 0o700, "created spill root must be private");
+        }
+        #[cfg(windows)]
+        {
+            // The protected DACL must reject the built-in Everyone/Users
+            // groups. icacls output is localized, so check SID forms too.
+            if let Ok(output) = std::process::Command::new("icacls").arg(&dir).output() {
+                let text = String::from_utf8_lossy(&output.stdout).to_ascii_uppercase();
+                if output.status.success() {
+                    assert!(
+                        !text.contains("S-1-1-0") && !text.contains("EVERYONE"),
+                        "spill directory ACL leaks Everyone: {text}"
+                    );
+                    assert!(
+                        !text.contains("S-1-5-32-545") && !text.contains("BUILTIN\\USERS"),
+                        "spill directory ACL leaks Users: {text}"
+                    );
+                }
+            }
+        }
+        drop(file);
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn linked_or_replaced_spill_paths_are_rejected_without_touching_third_parties() {
+        let (root, policy) = test_policy();
+        let scope = Arc::new(SpillScope::new(policy));
+        let mut writer = SpillWriter::create(&scope).unwrap();
+        writer
+            .write_row(&Row::new(vec![Value::Varchar("secret".into())]))
+            .unwrap();
+        let file = writer.finish().unwrap();
+        let path = file.path().to_path_buf();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"do not read or remove").unwrap();
+        let moved_file = root.join("moved.spill");
+        std::fs::rename(&path, &moved_file).unwrap();
+        std::fs::hard_link(&victim, &path).unwrap();
+        // Reading through the substituted link must fail.
+        let error = SpillReader::open(file, 1)
+            .err()
+            .expect("substituted hard link must be rejected");
+        assert!(matches!(error, DbError::ResourceExceeded(_)), "{error:?}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do not read or remove");
+
+        // Directory replacement: a third-party directory at the same path is
+        // neither cleaned nor followed by file/scope cleanup.
+        let mut writer = SpillWriter::create(&scope).unwrap();
+        writer.write_row(&Row::new(vec![Value::Int64(2)])).unwrap();
+        let second = writer.finish().unwrap();
+        let second_path = second.path().to_path_buf();
+        let second_dir = second_path.parent().unwrap().to_path_buf();
+        let moved_dir = root.join("moved-spill-dir");
+        std::fs::rename(&second_dir, &moved_dir).unwrap();
+        std::fs::create_dir(&second_dir).unwrap();
+        let third_party = second_dir.join("third-party.txt");
+        std::fs::write(&third_party, b"keep").unwrap();
+        drop(second);
+        drop(scope);
+        assert_eq!(
+            std::fs::read(&third_party).unwrap(),
+            b"keep",
+            "replaced spill directory must not be cleaned"
+        );
+        // The moved original directory is still ours; remove it in the test.
+        let _ = std::fs::remove_dir_all(&moved_dir);
+        let _ = std::fs::remove_file(&moved_file);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_cleanup_removes_only_dead_owned_directories() {
+        let (root, policy) = test_policy();
+        std::fs::create_dir_all(&root).unwrap();
+        let dead_pid: u32 = 0x7fff_fff0;
+        let stale = root.join(format!("trixdb-spill-{dead_pid}-7"));
+        std::fs::create_dir(&stale).unwrap();
+        let marker = marker_text(dead_pid, 7, "token-dead");
+        std::fs::write(stale.join(OWNER_MARKER_NAME), marker).unwrap();
+        std::fs::write(stale.join("run-00000001.spill"), b"stale bytes").unwrap();
+
+        // A similarly named directory without a valid marker is foreign and
+        // must survive cleanup.
+        let foreign = root.join(format!("trixdb-spill-{dead_pid}-8"));
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("keep.txt"), b"foreign").unwrap();
+        // A live scope's directory in the same process must survive.
+        let live_scope = Arc::new(SpillScope::new(policy.clone()));
+        let mut live_writer = SpillWriter::create(&live_scope).unwrap();
+        live_writer
+            .write_row(&Row::new(vec![Value::Int64(9)]))
+            .unwrap();
+        let live_file = live_writer.finish().unwrap();
+        let live_dir = live_file.path().parent().unwrap().to_path_buf();
+        assert!(live_dir.exists());
+
+        // Creating a new scope triggers stale cleanup.
+        let scope = Arc::new(SpillScope::new(policy));
+        let mut writer = SpillWriter::create(&scope).unwrap();
+        writer.write_row(&Row::new(vec![Value::Int64(1)])).unwrap();
+        let file = writer.finish().unwrap();
+        assert!(
+            !stale.exists(),
+            "dead owned spill directory must be cleaned"
+        );
+        assert_eq!(
+            std::fs::read(foreign.join("keep.txt")).unwrap(),
+            b"foreign",
+            "foreign directory must not be cleaned"
+        );
+        assert!(
+            live_dir.exists(),
+            "live owned directory must not be cleaned"
+        );
+        drop(file);
+        drop(scope);
+        drop(live_file);
+        drop(live_scope);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unavailable_root_and_quota_failures_leave_foreign_entries_untouched() {
+        let parent = std::env::temp_dir().join(format!(
+            "trixdb-spill-unavailable-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        let blocked = parent.join("not-a-directory");
+        std::fs::write(&blocked, b"keep-this-file").unwrap();
+        let scope = Arc::new(SpillScope::new(SpillPolicy::new(&blocked)));
+        let error = SpillWriter::create(&scope)
+            .err()
+            .expect("file as spill root must fail");
+        assert!(matches!(error, DbError::ResourceExceeded(_)), "{error:?}");
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"keep-this-file");
+
+        let root = parent.join("spill");
+        let mut policy = SpillPolicy::new(&root);
+        policy.max_file_bytes = 64;
+        policy.max_total_bytes = 64;
+        let scope = Arc::new(SpillScope::new(policy));
+        let mut writer = SpillWriter::create(&scope).unwrap();
+        let error = writer
+            .write_row(&Row::new(vec![Value::Varchar("x".repeat(128))]))
+            .err()
+            .expect("quota must reject oversized row");
+        assert!(matches!(error, DbError::ResourceExceeded(_)), "{error:?}");
+        // The failed file is still owned and is cleaned on drop.
+        let owned = writer.owned.take().unwrap();
+        let path = owned.path().to_path_buf();
+        assert!(path.exists());
+        drop(owned);
+        assert!(!path.exists(), "failed spill file must be removed");
+        drop(writer);
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }
