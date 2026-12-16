@@ -14,6 +14,13 @@ expected per dialect next to this schema:
 `inventory` records are authored from source tracing and independent reference
 observations. They are not generated from a TrixDB pass/fail count.
 
+Provisional expectations in `crates/trixdb-difftest/corpus/oracle_probes.sql`
+are authored from the pinned Oracle 11g/23 manuals, not observed on a pinned
+server; the same rule applies to any MySQL manual expectations. Until a real
+reference run produces checksummed artifacts, the affected profile remains
+`unverified` with blockers, entries keep `evidence: []` and no entry may claim
+`Reference verified` or `Qualified`.
+
 ## Validate
 
 ```sh
