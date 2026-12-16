@@ -165,7 +165,8 @@ Baseline provenance is checked from Git tree objects, not from a base label or a
   match the measured engine and harness trees, and the sibling must be clean at the recorded wire pin.
 * `verify` rejects missing artifacts/reports, failed commands/checksums, workload/settings/seed/ops/row differences,
   dirty engine/harness/sibling trees, wrong clean wire pins and revision mismatch. `run` refuses to promote unless
-  verification and all rejection-path tests pass.
+  verification and all rejection-path tests pass. The Wave 1 final wire pin expected by default is
+  `166f3fdad39368161eda5b94521ee77e22ac4a3e` (override with `--expected-wire-pin` only for explicit diagnostics).
 * `publication_lock_duration_ns` is the publication lock-held span (`Stage::Publication`). The publication-lock
   acquisition wait is a separate, currently unavailable counter (null with hook request) and is recorded distinctly in
   `provenance.json`.
