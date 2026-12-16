@@ -244,11 +244,10 @@ mod staged {
 
     use sqlparser::ast::{
         Expr as AstExpr, SelectItem, SetExpr, Statement as AstStatement,
-        TableFactor, Value as AstValue, ValueWithSpan, visit_expressions_mut,
+        TableFactor, Value as AstValue, visit_expressions,
     };
     use sqlparser::dialect::OracleDialect;
     use sqlparser::parser::Parser as SqlParser;
-    use sqlparser::tokenizer::Span;
     use trixdb_core::{ColumnMeta, DbError, Decimal, Row, Value};
 
     use super::{PlsqlOutBind, TriggerEvent, TriggerHeader, TriggerTiming, VarValue, is_word_byte, utf8_len};
@@ -5202,20 +5201,20 @@ mod staged {
 
         fn try_augment_cursor_for_locator(&mut self, select_sql: &str) -> Option<(String, LocatorPlan)> {
             let pre = preprocess_rowid_word(select_sql);
-            let mut stmts = SqlParser::parse_sql(&OracleDialect {}, &pre).ok()?;
+            let stmts = SqlParser::parse_sql(&OracleDialect {}, &pre).ok()?;
             if stmts.len() != 1 {
                 return None;
             }
-            let AstStatement::Query(ref mut query) = stmts[0] else {
+            let AstStatement::Query(query) = &stmts[0] else {
                 return None;
             };
-            let SetExpr::Select(ref mut select) = *query.body else {
+            let SetExpr::Select(select) = query.body.as_ref() else {
                 return None;
             };
             if select.from.len() != 1 {
                 return None;
             }
-            let TableFactor::Table { ref name, ref alias, .. } = select.from[0].relation else {
+            let TableFactor::Table { name, alias, .. } = &select.from[0].relation else {
                 return None;
             };
             let table_sql = name.to_string();
@@ -5231,48 +5230,27 @@ mod staged {
                 .query_rows(&format!("SELECT \"_ROWID\" FROM {table_sql} WHERE 1 = 0"), &[])
                 .is_ok()
             {
-                let item_sql = format!("{qualifier}.\"_ROWID\" AS \"__PLSQL_ROWID\"");
-                let item_stmts =
-                    SqlParser::parse_sql(&OracleDialect {}, &format!("SELECT {item_sql}")).ok()?;
-                if let AstStatement::Query(q) = &item_stmts[0]
-                    && let SetExpr::Select(s) = &*q.body
-                    && let Some(item) = s.projection.first().cloned()
-                {
-                    // Avoid expanding `*` ambiguously if `qualifier.*` vs `SELECT *`:
-                    // Note: in SELECT *, adding qualifier."_ROWID" is valid if not bare `*`,
-                    // or we expand/use `qualifier.*`!
-                    if select.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(_)))
-                        && let Some(SelectItem::Wildcard(_)) = select.projection.first()
-                    {
-                        // Replace bare `*` with `qualifier.*` so `SELECT t.*, t."_ROWID"` is valid
-                        let star_stmts = SqlParser::parse_sql(
-                            &OracleDialect {},
-                            &format!("SELECT {qualifier}.*"),
-                        )
+                let item = format!("{qualifier}.\"_ROWID\" AS \"__PLSQL_ROWID\"");
+                // A bare `*` cannot be followed by another item.
+                let starred = matches!(select.projection.first(), Some(SelectItem::Wildcard(_)));
+                let has_wildcard = select.projection.iter().any(|p| {
+                    matches!(
+                        p,
+                        SelectItem::QualifiedWildcard(_, _) | SelectItem::Wildcard(_)
+                    )
+                });
+                let visible_len = if has_wildcard || starred {
+                    let (w_schema, _) = self
+                        .host
+                        .query_rows(&format!("SELECT * FROM {table_sql} WHERE 1 = 0"), &[])
                         .ok()?;
-                        if let AstStatement::Query(sq) = &star_stmts[0]
-                            && let SetExpr::Select(ss) = &*sq.body
-                            && let Some(qstar) = ss.projection.first().cloned()
-                        {
-                            select.projection[0] = qstar;
-                        }
-                    }
-                    // Strip `FOR UPDATE` before re-rendering if parser has it in locks;
-                    // locks stay fine in trixdb-sql too.
-                    select.projection.push(item);
-                    let visible_len = if select.projection.iter().any(|p| matches!(p, SelectItem::QualifiedWildcard(_, _) | SelectItem::Wildcard(_))) {
-                        // Unknown wildcard width until query runs; use schema.len() - 1!
-                        // Handled below by probing width? Wait: we can query `SELECT * FROM table WHERE 1 = 0`!
-                        let (w_schema, _) = self
-                            .host
-                            .query_rows(&format!("SELECT * FROM {table_sql} WHERE 1 = 0"), &[])
-                            .ok()?;
-                        w_schema.len() + (base_col_count - 1)
-                    } else {
-                        base_col_count
-                    };
-                    return Some((stmts[0].to_string(), LocatorPlan::HiddenRowid(visible_len)));
-                }
+                    w_schema.len() + (base_col_count - 1)
+                } else {
+                    base_col_count
+                };
+                let star = starred.then(|| format!("{qualifier}.*"));
+                let augmented = add_projection_items(select_sql, star.as_deref(), &[item])?;
+                return Some((augmented, LocatorPlan::HiddenRowid(visible_len)));
             }
 
             // 2. Fall back to Primary Key columns from USER_CONS_COLUMNS
@@ -5288,35 +5266,23 @@ mod staged {
             {
                 let mut key_cols = Vec::with_capacity(pk_rows.len());
                 let mut visible_len = base_col_count;
+                let mut star = None;
                 if select.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(_)))
                     && let Ok((w_schema, _)) = self
                         .host
                         .query_rows(&format!("SELECT * FROM {table_sql} WHERE 1 = 0"), &[])
                 {
                     visible_len = w_schema.len() + (base_col_count - 1);
-                    if let Ok(star_stmts) = SqlParser::parse_sql(
-                        &OracleDialect {},
-                        &format!("SELECT {qualifier}.*"),
-                    ) && let AstStatement::Query(sq) = &star_stmts[0]
-                        && let SetExpr::Select(ss) = &*sq.body
-                        && let Some(qstar) = ss.projection.first().cloned()
-                    {
-                        select.projection[0] = qstar;
-                    }
+                    star = Some(format!("{qualifier}.*"));
                 }
+                let mut items = Vec::with_capacity(pk_rows.len());
                 for (i, r) in pk_rows.iter().enumerate() {
                     let col = value_to_plain_string(&r.values[0])?;
-                    let item_sql = format!("SELECT {qualifier}.\"{col}\" AS \"__PLSQL_PK_{i}\"");
-                    let item_stmts = SqlParser::parse_sql(&OracleDialect {}, &item_sql).ok()?;
-                    if let AstStatement::Query(q) = &item_stmts[0]
-                        && let SetExpr::Select(s) = &*q.body
-                        && let Some(item) = s.projection.first().cloned()
-                    {
-                        select.projection.push(item);
-                        key_cols.push((col, visible_len + i));
-                    }
+                    items.push(format!("{qualifier}.\"{col}\" AS \"__PLSQL_PK_{i}\""));
+                    key_cols.push((col, visible_len + i));
                 }
-                return Some((stmts[0].to_string(), LocatorPlan::KeyCols(key_cols)));
+                let augmented = add_projection_items(select_sql, star.as_deref(), &items)?;
+                return Some((augmented, LocatorPlan::KeyCols(key_cols)));
             }
 
             None
@@ -6757,71 +6723,100 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                     stmts.len()
                 ))));
             }
-            let mut stmt = stmts.remove(0);
+            let stmt = stmts.remove(0);
+            let lines = crate::params::LineIndex::new(&pre);
+            let offset = |location| lines.byte_offset(&pre, location);
             let mut sql_binds: Vec<Value> = Vec::new();
+            // (start, end) in `pre` of each replaced reference, with its bind.
+            let mut edits: Vec<(usize, usize, usize)> = Vec::new();
+            let mut unplaced = false;
             let mut failure: Option<ExecSignal> = None;
 
-            let _ = visit_expressions_mut(&mut stmt, |expr| {
+            let _ = visit_expressions(&stmt, |expr| {
                 if failure.is_some() {
                     return std::ops::ControlFlow::<()>::Continue(());
                 }
-                match expr {
+                // The value a reference stands for and where it is written.
+                let found: Option<(Value, Option<(usize, usize)>)> = match expr {
                     AstExpr::Identifier(ident) if ident.quote_style.is_none() => {
                         let key = ident.value.to_uppercase();
-                        if let Some(slot) = self.lookup_var(&key) {
-                            match &slot.val {
-                                RuntimeVal::Scalar(v) => {
-                                    sql_binds.push(v.clone());
-                                    *expr = make_placeholder(sql_binds.len());
-                                }
-                                RuntimeVal::Record(_) | RuntimeVal::RefCursor(_) => {
-                                    failure = Some(ExecSignal::CompileErr(DbError::Unsupported(
-                                        format!(
-                                            "PL/SQL composite/cursor `{key}` cannot be substituted directly into SQL"
-                                        ),
-                                    )));
-                                }
+                        match self.lookup_var(&key).map(|slot| &slot.val) {
+                            Some(RuntimeVal::Scalar(v)) => {
+                                let range = offset(ident.span.start).and_then(|start| {
+                                    Some((start, written_name_end(&pre, start)?))
+                                });
+                                Some((v.clone(), range))
                             }
+                            Some(RuntimeVal::Record(_) | RuntimeVal::RefCursor(_)) => {
+                                failure = Some(ExecSignal::CompileErr(DbError::Unsupported(
+                                    format!(
+                                        "PL/SQL composite/cursor `{key}` cannot be substituted directly into SQL"
+                                    ),
+                                )));
+                                None
+                            }
+                            None => None,
                         }
                     }
                     AstExpr::CompoundIdentifier(idents)
                         if idents.len() == 2 && idents[0].quote_style.is_none() =>
                     {
                         let rec_key = idents[0].value.to_uppercase();
-                        if let Some(slot) = self.lookup_var(&rec_key)
-                            && let RuntimeVal::Record(rec) = &slot.val
-                        {
-                            let col_key = if idents[1].quote_style.is_some() {
-                                idents[1].value.clone()
-                            } else {
-                                idents[1].value.to_uppercase()
-                            };
-                            match rec.get(&col_key) {
-                                Ok(v) => {
-                                    sql_binds.push(v.clone());
-                                    *expr = make_placeholder(sql_binds.len());
-                                }
-                                Err(e) => {
-                                    failure = Some(ExecSignal::CompileErr(e));
+                        match self.lookup_var(&rec_key).map(|slot| &slot.val) {
+                            Some(RuntimeVal::Record(rec)) => {
+                                let col_key = if idents[1].quote_style.is_some() {
+                                    idents[1].value.clone()
+                                } else {
+                                    idents[1].value.to_uppercase()
+                                };
+                                match rec.get(&col_key) {
+                                    Ok(v) => {
+                                        let range = offset(idents[0].span.start).and_then(|start| {
+                                            let field = offset(idents[1].span.start)?;
+                                            Some((start, written_name_end(&pre, field)?))
+                                        });
+                                        Some((v.clone(), range))
+                                    }
+                                    Err(e) => {
+                                        failure = Some(ExecSignal::CompileErr(e));
+                                        None
+                                    }
                                 }
                             }
+                            _ => None,
                         }
                     }
-                    AstExpr::Value(v) => {
-                        if let AstValue::Placeholder(text) = &v.value {
+                    AstExpr::Value(v) => match &v.value {
+                        AstValue::Placeholder(text) => {
                             let label = text.strip_prefix(':').unwrap_or(text.as_str());
                             match eval_bind_value(label, self.binds) {
-                                Ok(bval) => {
-                                    sql_binds.push(bval);
-                                    *expr = make_placeholder(sql_binds.len());
+                                Ok(value) => {
+                                    let range = offset(v.span.start).and_then(|start| {
+                                        let name = pre.get(start..)?.strip_prefix(':')?;
+                                        let name_at = pre.len() - name.len();
+                                        Some((start, written_name_end(&pre, name_at)?))
+                                    });
+                                    Some((value, range))
                                 }
                                 Err(e) => {
                                     failure = Some(ExecSignal::from(e));
+                                    None
                                 }
                             }
                         }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match found {
+                    Some((value, Some((start, end)))) => {
+                        if !edits.iter().any(|edit| edit.0 == start) {
+                            sql_binds.push(value);
+                            edits.push((start, end, sql_binds.len()));
+                        }
                     }
-                    _ => {}
+                    Some((_, None)) => unplaced = true,
+                    None => {}
                 }
                 std::ops::ControlFlow::<()>::Continue(())
             });
@@ -6829,7 +6824,26 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             if let Some(err) = failure {
                 return Err(err);
             }
-            Ok((stmt.to_string(), sql_binds))
+            if unplaced {
+                return self.prepare_sql_token_fallback(sql);
+            }
+            // Positions are in `pre`; the statement that runs is the written one.
+            let origin = crate::origin::OriginMap::between(&pre, sql);
+            edits.sort_unstable();
+            let mut out = String::with_capacity(sql.len() + edits.len() * 4);
+            let mut copied = 0usize;
+            for (start, end, bind) in edits {
+                let start = origin.to_original(start);
+                let end = origin.to_original(end - 1) + 1;
+                let Some(before) = sql.get(copied..start) else {
+                    return self.prepare_sql_token_fallback(sql);
+                };
+                out.push_str(before);
+                out.push_str(&format!(":{bind}"));
+                copied = end;
+            }
+            out.push_str(sql.get(copied..).unwrap_or_default());
+            Ok((out, sql_binds))
         }
 
         fn prepare_sql_token_fallback(&self, sql: &str) -> Result<(String, Vec<Value>), ExecSignal> {
@@ -6904,11 +6918,45 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
     // Pure Helper Functions
     // ------------------------------------------------------------------------
 
-    fn make_placeholder(one_based: usize) -> AstExpr {
-        AstExpr::Value(ValueWithSpan {
-            value: AstValue::Placeholder(format!(":{one_based}")),
-            span: Span::empty(),
-        })
+    /// The end of the name or number written at `start`.
+    fn written_name_end(sql: &str, start: usize) -> Option<usize> {
+        let rest = sql.get(start..)?;
+        let length = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.find('"')? + 2
+        } else {
+            rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
+                .unwrap_or(rest.len())
+        };
+        (length > 0).then_some(start + length)
+    }
+
+    /// The written query with `items` added to its select list, and a bare
+    /// `*` replaced by `star`.
+    fn add_projection_items(sql: &str, star: Option<&str>, items: &[String]) -> Option<String> {
+        let tokens = s_lex(sql).ok()?;
+        let mut depth = 0usize;
+        let mut star_at = None;
+        let mut from_at = None;
+        for token in &tokens {
+            match &sql[token.start..token.end] {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                "*" if depth == 0 && star_at.is_none() => star_at = Some((token.start, token.end)),
+                word if depth == 0 && word.eq_ignore_ascii_case("FROM") => {
+                    from_at = Some(token.start);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let from = from_at?;
+        let mut head = sql[..from].trim_end().to_string();
+        if let Some(star) = star {
+            let (start, end) = star_at?;
+            head.replace_range(start..end, star);
+        }
+        // A new line ends a trailing line comment.
+        Some(format!("{head}\n, {} {}", items.join(", "), &sql[from..]))
     }
 
     fn preprocess_rowid_word(sql: &str) -> String {

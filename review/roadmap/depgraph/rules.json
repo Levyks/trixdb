@@ -490,6 +490,8 @@
       "mutation_program": "engine",
       "definitions": "engine",
       "catalog_scope": "engine",
+      "origin": "frontend-support",
+      "stored_text": "engine",
       "planner::bind": "frontend-support",
       "planner::logical": "ir",
       "planner::pivot": "frontend-support",

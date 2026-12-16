@@ -389,6 +389,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         .finish());
     }
     let original = sql;
+    reject_reserved_markers(original, dialect)?;
     let sql = match dialect {
         Dialect::Oracle => without_returning_into(sql)?,
         Dialect::MySql => sql,
@@ -438,7 +439,14 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         };
         parsed
             .map(|statements| (statements, scanned.layout))
-            .map_err(|error| DbError::Syntax(error.to_string()))
+            .map_err(|error| {
+                // Positions name the text the client sent, not the rewritten one.
+                DbError::Syntax(crate::origin::relocate_message(
+                    error.to_string(),
+                    text,
+                    original,
+                ))
+            })
     };
     let (mut statements, bind_layout, partition_clause, for_update_wait) = match &frontend {
         crate::dialect::Frontend::Oracle(_) => {
@@ -488,6 +496,39 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         write_program: Default::default(),
     }
     .finish())
+}
+
+/// Refuse client text that spells a name the grammar passes add for themselves:
+/// accepted, it would be read as the engine's own marker.
+fn reject_reserved_markers(sql: &str, dialect: Dialect) -> Result<(), DbError> {
+    if !sql
+        .as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"TRIX"))
+        && !sql.contains("__NEW_ROW")
+    {
+        return Ok(());
+    }
+    for token in crate::params::scan_statement(sql, dialect)?.tokens {
+        let reserved = match &token.token {
+            Token::Word(word) => {
+                let name = word.value.to_ascii_uppercase();
+                ["TRIXDB$", "TRIX$", "__TRIXDB_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    || name == "__NEW_ROW"
+            }
+            Token::SingleQuotedString(text) => text.starts_with(trixdb_ir::json_spec::MARK),
+            _ => false,
+        };
+        if reserved {
+            return Err(DbError::Syntax(format!(
+                "`{}` is a reserved name",
+                token.token
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A client's `RETURNING <items> INTO <binds>` without its `INTO` list. The
@@ -566,6 +607,20 @@ fn without_returning_into(sql: &str) -> Result<&str, DbError> {
 mod tests {
     use super::*;
     use trixdb_core::Dialect;
+
+    #[test]
+    fn client_text_cannot_spell_a_grammar_marker() {
+        for sql in [
+            "SELECT 1 AS \"TRIXDB$ROUTINE\" FROM dual",
+            "SELECT x FROM t ORDER BY \"TRIXDB$SIBLINGS\", x",
+            "SELECT CAST(x AS TRIX$IDS) FROM t",
+            "SELECT JSON_VALUE(d, '$.a', 'TRIX$JSON:x') FROM t",
+        ] {
+            let error = parse_statement(sql, Dialect::Oracle).unwrap_err();
+            assert!(error.to_string().contains("reserved"), "{sql}: {error}");
+        }
+        parse_statement("SELECT 'TRIXDB$x' AS trixdb_note FROM dual", Dialect::Oracle).unwrap();
+    }
 
     #[test]
     fn splits_semicolons_outside_strings() {

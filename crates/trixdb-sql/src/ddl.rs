@@ -175,8 +175,9 @@ pub fn create_table(
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateTable,
     partition_clause: Option<&PartitionClause>,
+    source: &str,
 ) -> Result<Option<TableDef>, DbError> {
-    create_table_with_hints(txn, storage, catalog, config, rights, create, partition_clause, None)
+    create_table_with_hints(txn, storage, catalog, config, rights, create, partition_clause, None, source)
 }
 
 /// `CREATE TABLE` with optional Oracle preprocessor hints (`DEFAULT ON NULL`,
@@ -191,9 +192,10 @@ pub fn create_table_with_hints(
     create: &CreateTable,
     partition_clause: Option<&PartitionClause>,
     hints: Option<&OracleCreateHints>,
+    source: &str,
 ) -> Result<Option<TableDef>, DbError> {
     if create.query.is_some() {
-        return create_table_as_select(txn, storage, catalog, config, rights, create, partition_clause);
+        return create_table_as_select(txn, storage, catalog, config, rights, create, partition_clause, source);
     }
     if create.or_replace
         || create.external
@@ -280,7 +282,12 @@ pub fn create_table_with_hints(
                             "parameters are not supported in stored column defaults".into(),
                         ));
                     }
-                    default_sql = Some(serialized);
+                    default_sql = Some(crate::stored_text::expression(
+                        source,
+                        Some(&ast_column.name.value),
+                        expr,
+                        config,
+                    ));
                 }
                 ColumnOption::Generated {
                     generated_as,
@@ -513,7 +520,12 @@ pub fn create_table_with_hints(
                 .columns
                 .entry(pending.col_name.clone())
                 .or_default();
-            column_extras.generated_expr_sql = Some(pending.expr.to_string());
+            column_extras.generated_expr_sql = Some(crate::stored_text::expression(
+                source,
+                Some(&pending.col_name),
+                &pending.expr,
+                config,
+            ));
             column_extras.generated_creation =
                 Some(crate::config::CreationContext::capture(config));
         }
@@ -693,7 +705,7 @@ pub fn create_table_with_hints(
         definition_version: 0,
         dependencies: Vec::new(),
     };
-    crate::constraints::define(&mut table, declared, catalog, config)?;
+    crate::constraints::define(&mut table, declared, catalog, config, source)?;
     crate::catalog::ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
     persist_table_extras(txn, &table.schema, table.id, &table_extras)?;
@@ -806,6 +818,7 @@ pub fn create_table_as_select(
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateTable,
     partition_clause: Option<&PartitionClause>,
+    source: &str,
 ) -> Result<Option<TableDef>, DbError> {
     if create.or_replace
         || create.external
@@ -922,7 +935,12 @@ pub fn create_table_as_select(
                                     "parameters are not supported in stored column defaults".into(),
                                 ));
                             }
-                            col_default = Some(serialized);
+                            col_default = Some(crate::stored_text::expression(
+                                source,
+                                Some(&ast_col.name.value),
+                                expr,
+                                config,
+                            ));
                         }
                         ColumnOption::PrimaryKey(pk) => {
                             check_characteristics(pk.characteristics.as_ref())?;
@@ -1183,7 +1201,7 @@ pub fn create_table_as_select(
         definition_version: 0,
         dependencies: Vec::new(),
     };
-    crate::constraints::define(&mut table, declared, catalog, config)?;
+    crate::constraints::define(&mut table, declared, catalog, config, source)?;
     ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
     let extras = TableExtras {
@@ -1307,6 +1325,7 @@ pub fn create_materialized_view(
     config: &LanguageState,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateView,
+    source: &str,
 ) -> Result<(), DbError> {
     if create.or_replace
         || create.if_not_exists
@@ -1319,7 +1338,7 @@ pub fn create_materialized_view(
             "unsupported CREATE MATERIALIZED VIEW form".into(),
         ));
     }
-    let query_sql = create.query.to_string();
+    let query_sql = crate::stored_text::view_query(source, &create.query, config.dialect);
     let parsed = crate::parser::parse_statement(
         &format!("CREATE TABLE {} AS {query_sql}", create.name),
         config.dialect,
@@ -1329,7 +1348,7 @@ pub fn create_materialized_view(
             "materialized view build did not parse as CREATE TABLE".into(),
         ));
     };
-    let Some(built) = create_table_as_select(txn, storage, catalog, config, rights, &table, None)? else {
+    let Some(built) = create_table_as_select(txn, storage, catalog, config, rights, &table, None, source)? else {
         return Ok(());
     };
     let extras = TableExtras {
@@ -1352,6 +1371,7 @@ pub fn create_view(
     config: &LanguageState,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateView,
+    source: &str,
 ) -> Result<Option<ViewDef>, DbError> {
     if create.or_alter
         || create.materialized
@@ -1392,8 +1412,7 @@ pub fn create_view(
     // within the CREATE statement itself, and the stored text is re-parsed
     // standalone at every use. The control-character spelling is the precise
     // serialization marker of an internal occurrence.
-    let view_query_sql = create.query.to_string();
-    if view_query_sql.contains('\u{1}') {
+    if create.query.to_string().contains('\u{1}') {
         return Err(DbError::Unsupported(
             "parameters are not supported in stored view definitions".into(),
         ));
@@ -1497,7 +1516,7 @@ pub fn create_view(
         schema,
         spelling: view_spelling.unwrap_or_default(),
         name,
-        query_sql: view_query_sql,
+        query_sql: crate::stored_text::view_query(source, &create.query, config.dialect),
         columns,
         creation: crate::config::CreationContext::capture(config),
         definition_version: 0,
@@ -1586,6 +1605,7 @@ pub fn create_index(
     create: &CreateIndex,
     unique_build_budget: usize,
     cancel: &trixdb_core::cancel::Cancel,
+    source: &str,
 ) -> Result<Option<(TableDef, IndexDef)>, DbError> {
     if create.concurrently
         || !create.include.is_empty()
@@ -1631,6 +1651,7 @@ pub fn create_index(
             &mut table,
             &mut extras,
             &index_column.column.expr,
+            source,
         )?;
         extras_changed = true;
         index_column.column.expr = Expr::Identifier(Ident::with_quote('"', hidden));
@@ -1753,6 +1774,7 @@ fn function_index_column(
     table: &mut TableDef,
     extras: &mut TableExtras,
     expr: &Expr,
+    source: &str,
 ) -> Result<String, DbError> {
     let wanted = normalized_expr_text(&expr.to_string());
     for column in &table.columns {
@@ -1762,7 +1784,11 @@ fn function_index_column(
                 .columns
                 .get(&column.name)
                 .and_then(|ext| ext.generated_expr_sql.as_deref())
-                .is_some_and(|sql| normalized_expr_text(sql) == wanted)
+                .is_some_and(|sql| {
+                    crate::dml::parse_default_expr(sql, config).is_ok_and(|parsed| {
+                        normalized_expr_text(&parsed.to_string()) == wanted
+                    })
+                })
         {
             return Ok(column.name.clone());
         }
@@ -1784,7 +1810,7 @@ fn function_index_column(
     };
     {
         let column_extras = extras.columns.entry(name.clone()).or_default();
-        column_extras.generated_expr_sql = Some(expr.to_string());
+        column_extras.generated_expr_sql = Some(crate::stored_text::expression(source, None, expr, config));
         column_extras.generated_creation =
             Some(crate::config::CreationContext::capture(config));
     }
@@ -2662,6 +2688,7 @@ pub fn alter_table(
     catalog: &CatalogState,
     config: &LanguageState,
     alter: &AlterTable,
+    source: &str,
 ) -> Result<Vec<u64>, DbError> {
     if alter.operations.is_empty() {
         return Err(DbError::Syntax("ALTER TABLE requires an operation".into()));
@@ -2733,6 +2760,7 @@ pub fn alter_table(
                     &mut table,
                     &mut extras,
                     &[(column_def.clone(), false)],
+                    source,
                 )?;
                 modified_table = true;
             }
@@ -2752,6 +2780,7 @@ pub fn alter_table(
                     config,
                     &mut table,
                     std::slice::from_ref(constraint),
+                    source,
                 )?;
                 modified_table = true;
             }
@@ -2846,11 +2875,12 @@ pub fn alter_table(
                     &mut table,
                     &mut extras,
                     &[m],
+                    source,
                 )?;
                 modified_table = true;
             }
             AlterTableOperation::AlterColumn { column_name, op } => {
-                alter_column_op(txn, catalog, config, &mut table, &mut extras, column_name, op)?;
+                alter_column_op(txn, catalog, config, &mut table, &mut extras, column_name, op, source)?;
                 modified_table = true;
             }
             AlterTableOperation::RenameColumn {
@@ -2901,6 +2931,7 @@ pub fn alter_table_oracle(
     catalog: &CatalogState,
     config: &LanguageState,
     alter: &OracleAlterTable,
+    source: &str,
 ) -> Result<Vec<u64>, DbError> {
     if alter.operations.is_empty() {
         return Err(DbError::Syntax("ALTER TABLE requires an operation".into()));
@@ -2928,6 +2959,7 @@ pub fn alter_table_oracle(
                     &mut table,
                     &mut extras,
                     &[(column.clone(), *default_on_null)],
+                    source,
                 )?;
             }
             OracleAlterTableOp::AddConstraint(constraint) => {
@@ -2938,10 +2970,11 @@ pub fn alter_table_oracle(
                     config,
                     &mut table,
                     std::slice::from_ref(constraint),
+                    source,
                 )?;
             }
             OracleAlterTableOp::ModifyColumns(cols) => {
-                alter_modify_columns(txn, catalog, config, &mut table, &mut extras, cols)?;
+                alter_modify_columns(txn, catalog, config, &mut table, &mut extras, cols, source)?;
             }
             OracleAlterTableOp::DropColumns { columns, cascade } => {
                 let parts = alter_drop_columns(
@@ -3080,6 +3113,7 @@ fn alter_add_columns(
     table: &mut TableDef,
     extras: &mut TableExtras,
     items: &[(AstColumnDef, bool)],
+    source: &str,
 ) -> Result<(), DbError> {
     for (ast_col, default_on_null) in items {
         let col_name = normalize_ident(&ast_col.name, config.dialect);
@@ -3111,7 +3145,12 @@ fn alter_add_columns(
                             "parameters are not supported in stored column defaults".into(),
                         ));
                     }
-                    default_sql = Some(serialized);
+                    default_sql = Some(crate::stored_text::expression(
+                        source,
+                        Some(&ast_col.name.value),
+                        expr,
+                        config,
+                    ));
                 }
                 ColumnOption::PrimaryKey(pk) => {
                     check_characteristics(pk.characteristics.as_ref())?;
@@ -3241,7 +3280,12 @@ fn alter_add_columns(
         if let Some(expr) = &virtual_expr {
             validate_virtual_expr(expr, &table.scope(None), config)?;
             let column_extras = extras.columns.entry(col_name.clone()).or_default();
-            column_extras.generated_expr_sql = Some(expr.to_string());
+            column_extras.generated_expr_sql = Some(crate::stored_text::expression(
+                source,
+                Some(&ast_col.name.value),
+                expr,
+                config,
+            ));
             column_extras.generated_creation =
                 Some(crate::config::CreationContext::capture(config));
         }
@@ -3316,7 +3360,7 @@ fn alter_add_columns(
                 index_options: vec![],
                 characteristics: None,
             });
-            alter_add_constraints(txn, storage, catalog, config, table, &[constraint])?;
+            alter_add_constraints(txn, storage, catalog, config, table, &[constraint], source)?;
         }
         if let Some(cname) = unique_name {
             let constraint = TableConstraint::Unique(sqlparser::ast::UniqueConstraint {
@@ -3339,7 +3383,7 @@ fn alter_add_columns(
                 characteristics: None,
                 nulls_distinct: sqlparser::ast::NullsDistinctOption::None,
             });
-            alter_add_constraints(txn, storage, catalog, config, table, &[constraint])?;
+            alter_add_constraints(txn, storage, catalog, config, table, &[constraint], source)?;
         }
         for (cname, mut chk) in inline_checks {
             chk.name = cname.map(Ident::new);
@@ -3350,6 +3394,7 @@ fn alter_add_columns(
                 config,
                 table,
                 &[TableConstraint::Check(chk)],
+                source,
             )?;
         }
         for (cname, mut fk) in inline_fks {
@@ -3362,6 +3407,7 @@ fn alter_add_columns(
                 config,
                 table,
                 &[TableConstraint::ForeignKey(fk)],
+                source,
             )?;
         }
     }
@@ -3473,6 +3519,7 @@ fn alter_add_constraints(
     config: &LanguageState,
     table: &mut TableDef,
     constraints: &[TableConstraint],
+    source: &str,
 ) -> Result<(), DbError> {
     let _ = storage;
     for constraint in constraints {
@@ -3588,6 +3635,7 @@ fn alter_add_constraints(
                     }],
                     catalog,
                     config,
+                    source,
                 )?;
                 let mut new_check = temp.checks.remove(0);
                 if chk.name.is_none() {
@@ -3641,6 +3689,7 @@ fn alter_add_constraints(
                     }],
                     catalog,
                     config,
+                    source,
                 )?;
                 let mut new_fk = temp.foreign_keys.remove(0);
                 if fk.name.is_none() {
@@ -4119,6 +4168,7 @@ fn alter_modify_columns(
     table: &mut TableDef,
     extras: &mut TableExtras,
     mods: &[OracleModifyColumn],
+    source: &str,
 ) -> Result<(), DbError> {
     for item in mods {
         let col_name = normalize_ident(&item.name, config.dialect);
@@ -4219,7 +4269,12 @@ fn alter_modify_columns(
                             "parameters are not supported in stored column defaults".into(),
                         ));
                     }
-                    table.columns[col_idx].default_sql = Some(serialized);
+                    table.columns[col_idx].default_sql = Some(crate::stored_text::expression(
+                        source,
+                        Some(&item.name.value),
+                        expr,
+                        config,
+                    ));
                     table.columns[col_idx].default_creation =
                         Some(crate::config::CreationContext::capture(config));
                 }
@@ -4250,6 +4305,7 @@ fn alter_column_op(
     extras: &mut TableExtras,
     column_name: &Ident,
     op: &AlterColumnOperation,
+    source: &str,
 ) -> Result<(), DbError> {
     let col_name = normalize_ident(column_name, config.dialect);
     let col_idx = table
@@ -4267,7 +4323,7 @@ fn alter_column_op(
                 }],
                 default_on_null: false,
             };
-            alter_modify_columns(txn, _catalog, config, table, extras, &[m])
+            alter_modify_columns(txn, _catalog, config, table, extras, &[m], source)
         }
         AlterColumnOperation::DropNotNull => {
             let m = OracleModifyColumn {
@@ -4279,7 +4335,7 @@ fn alter_column_op(
                 }],
                 default_on_null: false,
             };
-            alter_modify_columns(txn, _catalog, config, table, extras, &[m])
+            alter_modify_columns(txn, _catalog, config, table, extras, &[m], source)
         }
         AlterColumnOperation::SetDefault { value } => {
             let serialized = value.to_string();
@@ -4288,7 +4344,12 @@ fn alter_column_op(
                     "parameters are not supported in stored column defaults".into(),
                 ));
             }
-            table.columns[col_idx].default_sql = Some(serialized);
+            table.columns[col_idx].default_sql = Some(crate::stored_text::expression(
+                source,
+                Some(&column_name.value),
+                value,
+                config,
+            ));
             table.columns[col_idx].default_creation =
                 Some(crate::config::CreationContext::capture(config));
             Ok(())
@@ -4308,7 +4369,7 @@ fn alter_column_op(
                 options: Vec::new(),
                 default_on_null: false,
             };
-            alter_modify_columns(txn, _catalog, config, table, extras, &[m])
+            alter_modify_columns(txn, _catalog, config, table, extras, &[m], source)
         }
         other => Err(DbError::Unsupported(format!(
             "unsupported ALTER COLUMN operation `{other}`"
@@ -4421,6 +4482,7 @@ pub fn execute_oracle_ddl_command(
     catalog: &CatalogState,
     config: &LanguageState,
     command: &OracleDdlCommand,
+    source: &str,
 ) -> Result<Vec<u64>, DbError> {
     match command {
         OracleDdlCommand::CommentOnTable { target, comment } => {
@@ -4454,7 +4516,7 @@ pub fn execute_oracle_ddl_command(
             Ok(Vec::new())
         }
         OracleDdlCommand::AlterTable(alter) => {
-            alter_table_oracle(txn, storage, catalog, config, alter)
+            alter_table_oracle(txn, storage, catalog, config, alter, source)
         }
         OracleDdlCommand::CreateProgramUnit {
             or_replace,
@@ -4644,7 +4706,7 @@ pub fn try_handle_oracle_ddl(
     let Some(cmd) = parse_oracle_ddl_statement(sql)? else {
         return Ok(None);
     };
-    let partitions = execute_oracle_ddl_command(txn, storage, catalog, config, &cmd)?;
+    let partitions = execute_oracle_ddl_command(txn, storage, catalog, config, &cmd, sql)?;
     Ok(Some(partitions))
 }
 
@@ -4663,7 +4725,7 @@ mod tests {
         let mut txn = storage.begin().unwrap();
         let state = catalog.pin();
         if let Some(cmd) = parse_oracle_ddl_statement(sql).unwrap() {
-            execute_oracle_ddl_command(&mut txn, storage, &state, cfg, &cmd).unwrap();
+            execute_oracle_ddl_command(&mut txn, storage, &state, cfg, &cmd, sql).unwrap();
         } else {
             let eff = preprocess_oracle_ddl(sql).unwrap();
             let text = eff.as_ref().map(|p| p.sql.as_str()).unwrap_or(sql);
@@ -4671,10 +4733,10 @@ mod tests {
             let parsed = parse_statement(text, cfg.dialect).unwrap();
             match &parsed.statement {
                 sqlparser::ast::Statement::CreateTable(c) => {
-                    create_table_with_hints(&mut txn, storage, &state, cfg, &crate::rights::RightsContext::trusted(state.clone()), c, parsed.partition_clause.as_ref(), hints).unwrap();
+                    create_table_with_hints(&mut txn, storage, &state, cfg, &crate::rights::RightsContext::trusted(state.clone()), c, parsed.partition_clause.as_ref(), hints, sql).unwrap();
                 }
                 sqlparser::ast::Statement::AlterTable(a) => {
-                    alter_table(&mut txn, storage, &state, cfg, a).unwrap();
+                    alter_table(&mut txn, storage, &state, cfg, a, sql).unwrap();
                 }
                 sqlparser::ast::Statement::Comment { object_type, object_name, comment, .. } => {
                     execute_comment(&mut txn, &state, cfg, object_type, object_name, comment.as_deref()).unwrap();

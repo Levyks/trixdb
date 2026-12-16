@@ -11,8 +11,6 @@ use crate::security::CatalogPrivileges as _;
 use std::sync::Arc;
 
 use sqlparser::ast::{Expr, visit_expressions};
-use sqlparser::dialect::{MySqlDialect, OracleDialect};
-use sqlparser::parser::Parser;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row, Value};
 
 use crate::catalog::{
@@ -1144,15 +1142,9 @@ fn check_constraint_columns(table_def: &TableDef, check: &CheckDef) -> Vec<Strin
         .as_ref()
         .unwrap_or(&table_def.creation)
         .dialect;
-    let parsed = match dialect {
-        Dialect::Oracle => Parser::new(&OracleDialect {})
-            .try_with_sql(&check.expr_sql)
-            .and_then(|mut parser| parser.parse_expr()),
-        Dialect::MySql => Parser::new(&MySqlDialect {})
-            .try_with_sql(&check.expr_sql)
-            .and_then(|mut parser| parser.parse_expr()),
-    };
-    let Ok(expr) = parsed else {
+    let creation = check.creation.as_ref().unwrap_or(&table_def.creation);
+    let Ok(expr) = crate::dml::parse_default_expr(&check.expr_sql, &creation.binding_config())
+    else {
         return Vec::new();
     };
     let mut cols = Vec::new();

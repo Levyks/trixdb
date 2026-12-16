@@ -269,8 +269,11 @@ Items that need a live reference run before they can be claimed; until then they
   - Gap: no written inventory or end-to-end trace, and no `Parsed` value with extension side structure or origin map.
 - [ ] **G14.B** Frontend dispatch and binding
   - Gap: bind scanning, statement classification, account grammar, `INSERT ALL`, MySQL session commands, type mapping and coercion remain in `trixdb-sql` with `Dialect` matches in shared code.
-- [ ] **G14.C** Source fidelity and parameter order
-  - Gap: stored definitions are reformatted ASTs, Oracle text rewrites have no origin map and reserved markers are not rejected.
+- [x] **G14.C** Source fidelity and parameter order
+  - Path `parse_statement` keeps `original_sql` and the lexical `BindLayout`, refuses client text spelling a grammar marker (`reject_reserved_markers`) and reports parser positions in the client text (`origin::OriginMap`). DDL stores defaults, checks, generated and index expressions, view and materialized queries cut from the original statement and verified by reading them back (`stored_text`). PL/SQL substitutes variables and adds cursor locator columns by splicing the written statement (`prepare_sql_with_vars`, `add_projection_items`).
+  - Previous Stored definitions were `to_string()` of the tree, grammar markers could be typed by a client, parser positions named rewritten text, and PL/SQL re-parsed formatted trees.
+  - Witness `stored_text` and `origin` unit tests, `client_text_cannot_spell_a_grammar_marker`, `crates/trixdb/tests/g14_source.rs`; all unrun. Extensions stay side structures keyed by statement or column name; a definition with no source text (engine-built identity defaults) is formatted. Records written by earlier builds keep their formatted text.
+  - Review SOURCE crates/trixdb-sql/src/stored_text.rs expression
 - [ ] **G14.D** Typed virtual relations
   - Gap: no filter pushdown; providers stay in `trixdb-sql/src/sysrel`.
 

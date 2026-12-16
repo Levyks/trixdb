@@ -82,6 +82,7 @@ pub(crate) fn define(
     declared: Vec<Declared<'_>>,
     catalog: &CatalogState,
     config: &LanguageState,
+    source: &str,
 ) -> Result<(), DbError> {
     let mut names: HashSet<String> = table.indexes.iter().map(|i| i.name.clone()).collect();
     for other in catalog.tables().filter(|t| t.schema == table.schema) {
@@ -116,11 +117,21 @@ pub(crate) fn define(
                         "disabled constraints are not supported".into(),
                     ));
                 }
+                // The text is looked for under the constraint's name, or the
+                // column that declares it.
+                let written_name = name
+                    .clone()
+                    .or_else(|| column.map(|slot| table.columns[slot].display_spelling().to_string()));
                 let name = claim(name, format!("SYS_C{}_C{}", table.id, checks.len()))?;
                 validate_check(table, column, &check.expr, config)?;
                 checks.push(CheckDef {
                     name,
-                    expr_sql: check.expr.to_string(),
+                    expr_sql: crate::stored_text::expression(
+                        source,
+                        written_name.as_deref(),
+                        &check.expr,
+                        config,
+                    ),
                     creation: Some(crate::config::CreationContext::capture(config)),
                 });
             }

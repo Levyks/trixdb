@@ -2552,6 +2552,7 @@ impl Session {
                     catalog_state,
                     config,
                     command,
+                    &parsed.original_sql,
                 )?;
                 return Ok((
                     StatementOutput::Done(DoneOutput::Affected(0)),
@@ -2947,6 +2948,7 @@ impl Session {
                     create,
                     parsed.partition_clause.as_ref(),
                     Some(&parsed.create_hints),
+                    &parsed.original_sql,
                 )?;
                 // The cache is rebuilt from committed catalog state after the
                 // implicit DDL commit. Installing objects here would expose
@@ -2961,6 +2963,7 @@ impl Session {
                     config,
                     &authorized.context(),
                     create,
+                    &parsed.original_sql,
                 )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
@@ -2972,6 +2975,7 @@ impl Session {
                     config,
                     &authorized.context(),
                     create,
+                    &parsed.original_sql,
                 )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
@@ -2983,6 +2987,7 @@ impl Session {
                     create,
                     engine.inner.unique_build_budget,
                     &env.cancel,
+                    &parsed.original_sql,
                 )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
@@ -3040,6 +3045,7 @@ impl Session {
                     catalog_state,
                     config,
                     alter,
+                    &parsed.original_sql,
                 )?;
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(0)),
