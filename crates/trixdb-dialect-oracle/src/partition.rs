@@ -6,7 +6,7 @@ use trixdb_core::{DbError, IntervalUnit};
 
 use crate::grammar::is_ident_byte;
 
-// h
+/// One explicit range partition listed after `INTERVAL`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitialPartitionClause {
     pub name: String,
@@ -93,7 +93,7 @@ fn find_top_level_partition_by(sql: &str) -> Option<usize> {
     None
 }
 
-fn word_at(text: &str, pos: usize, word: &str) -> bool {
+pub(crate) fn word_at(text: &str, pos: usize, word: &str) -> bool {
     let end = pos.saturating_add(word.len());
     if end > text.len() || !text[pos..end].eq_ignore_ascii_case(word) {
         return false;

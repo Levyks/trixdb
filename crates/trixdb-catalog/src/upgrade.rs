@@ -282,6 +282,7 @@ pub mod tag_registry {
         TagDoc { tag: 2, name: "rights", note: "1 Definer, 2 CurrentUser" },
         TagDoc { tag: 3, name: "owner_id", note: "u64 principal id; 0 none" },
         TagDoc { tag: 4, name: "source", note: "CREATE text" },
+        TagDoc { tag: 5, name: "definition_version", note: "u64; absent = legacy version 0" },
     ];
 
     pub const TABLE_FIELDS: &[TagDoc] = &[

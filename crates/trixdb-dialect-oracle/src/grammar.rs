@@ -8,7 +8,7 @@ use trixdb_core::DbError;
 use trixdb_core::sqltext::{INTERVAL_DS_TYPE, INTERVAL_YM_TYPE, LOCAL_TIMESTAMP_TYPE};
 
 use crate::json_clause;
-use crate::partition::{PartitionClause, extract_partition_clause, skip_ws};
+use crate::partition::{PartitionClause, extract_partition_clause, skip_ws, word_at};
 
 /// What the Oracle grammar read from one statement. `L` is whatever the
 /// caller's tokenizer produced alongside the parse (the bind layout).
