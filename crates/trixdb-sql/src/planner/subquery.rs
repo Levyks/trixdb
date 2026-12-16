@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use sqlparser::ast::Expr;
 use trixdb_core::{DataType, DbError};
 
-use crate::executor::ScalarSubqueryEvaluator;
+use trixdb_executor::operators::ScalarSubqueryEvaluator;
 use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSubquerySpec};
 use trixdb_ir::expr::{BoundExpr, SubqueryHandle};
 use crate::expr::ScalarSubqueryCapture;

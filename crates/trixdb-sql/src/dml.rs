@@ -2323,7 +2323,7 @@ impl<'a> DmlSubqueryEval<'a> {
             slots: None,
         };
         let planned = spec.open(&ctx)?;
-        let mut limits = crate::executor::OperatorLimits::new(
+        let mut limits = trixdb_executor::operators::OperatorLimits::new(
             self.cancel.clone(),
             self.config.operator_budget_bytes,
         );
@@ -2331,7 +2331,7 @@ impl<'a> DmlSubqueryEval<'a> {
         let mut values = Vec::new();
         while let Some(r) = exec.next_row()? {
             limits.poll_cancel(values.len() as u64)?;
-            limits.charge_workspace(crate::executor::estimate_row_bytes(&r), "IN subquery")?;
+            limits.charge_workspace(trixdb_executor::operators::estimate_row_bytes(&r), "IN subquery")?;
             values.push(r.values.into_iter().next().unwrap_or(Value::Null));
         }
         if !self.specs[slot].correlated {

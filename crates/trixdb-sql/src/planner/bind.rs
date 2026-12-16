@@ -28,7 +28,7 @@ use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::{fold_unquoted, normalize_ident};
 
 use trixdb_planner::logical::{
-    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate, LogicalSetOpKind,
+    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate,
     LogicalSysRelScan, LogicalTableScan, RowLockWait,
 };
 use super::map_bound_children;
@@ -713,7 +713,7 @@ fn bind_set_operation_body<'t>(
             let union_all = LogicalPlan::SetOp {
                 left: Box::new(left_plan),
                 right: Box::new(right_plan),
-                op: LogicalSetOpKind::UnionAll,
+                op: trixdb_ir::spec::SetOperator::UnionAll,
                 left_coercions,
                 right_coercions,
                 output_schema: output_schema.clone(),
@@ -731,7 +731,7 @@ fn bind_set_operation_body<'t>(
         SetOperator::Intersect => LogicalPlan::SetOp {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
-            op: LogicalSetOpKind::Intersect,
+            op: trixdb_ir::spec::SetOperator::Intersect,
             left_coercions,
             right_coercions,
             output_schema: output_schema.clone(),
@@ -739,7 +739,7 @@ fn bind_set_operation_body<'t>(
         SetOperator::Except | SetOperator::Minus => LogicalPlan::SetOp {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
-            op: LogicalSetOpKind::Except,
+            op: trixdb_ir::spec::SetOperator::Except,
             left_coercions,
             right_coercions,
             output_schema: output_schema.clone(),
@@ -1802,7 +1802,7 @@ fn bind_lateral_join<'t>(
         &all_columns,
         &super::program::Frame::new(ctx),
     )?;
-    let mut left_exec = super::physical::build_query_executor(physical, ctx)?.exec;
+    let mut left_exec = super::build_operators(physical, ctx)?.exec;
     let mut left_rows = Vec::new();
     while let Some(row) = left_exec.next_row()? {
         ctx.cancel.check()?;
@@ -1827,7 +1827,7 @@ fn bind_lateral_join<'t>(
                         "sequence-carrying LATERAL subquery reached the row loop".into(),
                     ));
                 }
-                crate::executor::collect(planned.exec)?
+                trixdb_executor::operators::collect(planned.exec)?
             }
             None => super::collect_planned(subquery, &row_ctx)?,
         };

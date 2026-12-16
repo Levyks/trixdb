@@ -1,51 +1,95 @@
-//! Mechanical `PhysicalQuery -> Box<dyn Executor>` instantiation.
+//! The physical plan of one statement and the operators it is built into.
+//! Planning decides every access path, join algorithm and order; building only
+//! opens what the plan names.
 
 use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row};
-
-use crate::catalog::{CatalogState, TableDef};
-use crate::executor::{
-    CoerceExec, ConcatExec, ConnectByExec, DistinctExec, Executor, FilterExec, HashAggregateExec,
-    HashJoinExec, IndexedNestedLoopExec, JoinExec, LimitExec, LookupJoinExec, MergeJoinExec,
-    OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SemiJoinExec, SetOpExec, SetOpKind,
-    SortExec, UsingCoalesceExec, VecExec,
-};
-use trixdb_ir::spec::JoinType;
-use trixdb_ir::expr::{AggregateSpec, BoundExpr, SortKey};
+use trixdb_catalog::{CatalogState, TableDef};
+use trixdb_core::cancel::Cancel;
 use trixdb_core::numeric::NumericDomain;
-use trixdb_executor::{LazyScan, ScanExec, ScanInlAccess, UniqueKey, UniqueProbe};
+use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row};
 use trixdb_ir::access::{AccessPath, ProbeShape};
+use trixdb_ir::controls::PlanInstrumentation;
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, SortKey, map_bound_children};
+use trixdb_ir::spec::{JoinType, SetOperator};
+use trixdb_storage::FrozenReadView;
 
-use trixdb_planner::logical::LogicalSetOpKind;
-use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children};
+use crate::operators::{
+    CoerceExec, ConcatExec, ConnectByExec, DistinctExec, Executor, FilterExec, ForUpdateExec,
+    HashAggregateExec, HashJoinExec, IndexedNestedLoopExec, JoinExec, LimitExec, LookupJoinExec,
+    MergeJoinExec, OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, ScanExec,
+    SemiJoinExec, SetOpExec, SetOpKind, SortExec, UsingCoalesceExec, VecExec, WindowExec,
+};
+use crate::{LazyScan, RowLocation, ScanInlAccess, UniqueKey, UniqueProbe};
 
-pub(crate) struct PhysicalQuery {
-    pub(crate) plan: PhysicalPlan,
-    pub(crate) output_schema: Vec<ColumnMeta>,
-    pub(crate) deferred_projection: Option<Vec<BoundExpr>>,
+/// What building operators needs from the statement being executed.
+pub struct BuildContext<'a> {
+    pub frozen: &'a Arc<FrozenReadView>,
+    pub catalog: &'a CatalogState,
+    pub cancel: Cancel,
+    pub operator_budget_bytes: u64,
+    pub instr: Option<Arc<PlanInstrumentation>>,
+    pub for_update: Option<&'a ForUpdateRuntime>,
+}
+
+/// The locking handle and wait policy of `SELECT ... FOR UPDATE`.
+#[derive(Clone)]
+pub struct ForUpdateRuntime {
+    pub wait_secs: Option<u64>,
+    pub lock_handle: trixdb_storage::TxnLockHandle,
+    pub snapshot_seq: u64,
+    pub storage: trixdb_storage::Storage,
+    pub retry_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub own_write_keys: Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
+}
+
+/// A sequence-carrying final projection evaluated after the synchronous
+/// pipeline drains. Rows flow through scan/filter/sort/limit in input layout;
+/// allocation happens per materialized row at the statement boundary, then
+/// references materialize to literals and the projection evaluates. ORDER BY
+/// keys are rebound against the input scope at plan time, so no operator below
+/// ever observes a sequence reference.
+pub struct DeferredProjection {
+    /// Projection expressions over executor output rows, with sequence
+    /// identities resolved against the catalog.
+    pub exprs: Vec<BoundExpr>,
+    pub schema: Vec<ColumnMeta>,
+}
+
+pub struct PlannedQuery {
+    pub exec: Box<dyn Executor>,
+    /// Present when the outermost projection contains sequence pseudocolumn
+    /// references. `exec` then produces pre-projection input rows and the
+    /// caller must perform allocation + projection per row.
+    pub deferred: Option<DeferredProjection>,
+}
+
+pub struct PhysicalQuery {
+    pub plan: PhysicalPlan,
+    pub output_schema: Vec<ColumnMeta>,
+    pub deferred_projection: Option<Vec<BoundExpr>>,
 }
 
 /// One base-table read as planned: nothing is opened until the operators are
 /// built.
-pub(crate) struct PhysicalScanSpec {
-    pub(crate) table: Arc<TableDef>,
-    pub(crate) partitions: Vec<PartitionMeta>,
-    pub(crate) path: AccessPath,
-    pub(crate) reverse: bool,
-    pub(crate) needed_columns: Option<Vec<bool>>,
+pub struct PhysicalScanSpec {
+    pub table: Arc<TableDef>,
+    pub partitions: Vec<PartitionMeta>,
+    pub path: AccessPath,
+    pub reverse: bool,
+    pub needed_columns: Option<Vec<bool>>,
     /// Which columns reach the output, when canonical covering decode is
     /// permitted.
-    pub(crate) output_reachable: Option<Vec<bool>>,
-    pub(crate) schema: Vec<ColumnMeta>,
+    pub output_reachable: Option<Vec<bool>>,
+    pub schema: Vec<ColumnMeta>,
     /// What the rows of this scan are filtered by, for order planning.
-    pub(crate) predicate: Option<BoundExpr>,
+    pub predicate: Option<BoundExpr>,
     /// The part of that filtering the scan itself applies.
-    pub(crate) filter: Option<BoundExpr>,
+    pub filter: Option<BoundExpr>,
 }
 
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum PhysicalPlan {
+pub enum PhysicalPlan {
     Window {
         input: Box<PhysicalPlan>,
         specs: Vec<trixdb_ir::expr::WindowSpec>,
@@ -62,10 +106,8 @@ pub(crate) enum PhysicalPlan {
         schema: Vec<ColumnMeta>,
     },
     Scan(PhysicalScanSpec),
-    SysRel {
-        parts: Vec<String>,
-        columns: Vec<ColumnMeta>,
-    },
+    /// An operator the frontend built itself, such as a system relation.
+    Source(Box<dyn Executor>),
     Filter {
         input: Box<PhysicalPlan>,
         predicate: BoundExpr,
@@ -189,7 +231,7 @@ pub(crate) enum PhysicalPlan {
     SetOp {
         left: Box<PhysicalPlan>,
         right: Box<PhysicalPlan>,
-        op: LogicalSetOpKind,
+        op: SetOperator,
         left_coercions: Option<Vec<DataType>>,
         right_coercions: Option<Vec<DataType>>,
         output_schema: Vec<ColumnMeta>,
@@ -217,13 +259,10 @@ pub(crate) enum PhysicalPlan {
 }
 
 impl PhysicalPlan {
-    pub(crate) fn output_schema(&self) -> &[ColumnMeta] {
+    pub fn output_schema(&self) -> &[ColumnMeta] {
         match self {
+            Self::Source(exec) => exec.schema(),
             Self::Dual { output_schema }
-            | Self::SysRel {
-                columns: output_schema,
-                ..
-            }
             | Self::Filter { output_schema, .. }
             | Self::SemiJoin { output_schema, .. }
             | Self::Rownum { output_schema, .. }
@@ -253,9 +292,9 @@ impl PhysicalPlan {
     }
 }
 
-pub(crate) fn build_query_executor(
+pub fn build_query_executor(
     physical: PhysicalQuery,
-    ctx: &ReadContext<'_, '_>,
+    ctx: &BuildContext<'_>,
 ) -> Result<PlannedQuery, DbError> {
     let exec = build_node(physical.plan, ctx, None)?;
     let deferred = match physical.deferred_projection {
@@ -270,10 +309,10 @@ pub(crate) fn build_query_executor(
 
 fn build_node(
     plan: PhysicalPlan,
-    ctx: &ReadContext<'_, '_>,
-    row_loc_tracker: Option<&std::sync::Arc<std::sync::Mutex<Option<trixdb_executor::RowLocation>>>>,
+    ctx: &BuildContext<'_>,
+    row_loc_tracker: Option<&std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>>,
 ) -> Result<Box<dyn Executor>, DbError> {
-    let limits = || OperatorLimits::new(ctx.cancel.clone(), ctx.config.operator_budget_bytes);
+    let limits = || OperatorLimits::new(ctx.cancel.clone(), ctx.operator_budget_bytes);
     Ok(match plan {
         PhysicalPlan::Dual { output_schema } => {
             Box::new(VecExec::new(output_schema, vec![Row::new(Vec::new())]))
@@ -302,24 +341,7 @@ fn build_node(
             }
             Box::new(exec)
         }
-        PhysicalPlan::SysRel { parts, columns } => {
-            let resolved = crate::sysrel::resolve(ctx.config.dialect, &parts, ctx.config)
-                .ok_or_else(|| DbError::TableNotFound(parts.join(".")))?;
-            let scan_ctx = crate::sysrel::ScanContext {
-                catalog: ctx.catalog,
-                txn: ctx.txn,
-                session: ctx.config,
-                catalog_pin: ctx.catalog_pin.clone(),
-                cancel: ctx.cancel.clone(),
-                explain_only: ctx.explain_only,
-                rights: std::sync::Arc::clone(&ctx.rights),
-            };
-            let rows = resolved.relation.scan(&scan_ctx, None)?;
-            Box::new(
-                crate::sysrel::SystemRelationExec::new(columns, rows)
-                    .with_cancel(ctx.cancel.clone()),
-            )
-        }
+        PhysicalPlan::Source(exec) => exec,
         PhysicalPlan::Filter {
             input, predicate, ..
         } => match *input {
@@ -553,7 +575,7 @@ fn build_node(
             output_schema,
         } => {
             let child = build_node(*input, ctx, None)?;
-            Box::new(crate::executor::WindowExec::new(
+            Box::new(WindowExec::new(
                 child,
                 specs,
                 output_schema,
@@ -585,14 +607,14 @@ fn build_node(
                 right_exec = Box::new(CoerceExec::new(right_exec, coerced, output_schema.clone()));
             }
             match op {
-                LogicalSetOpKind::UnionAll => Box::new(
+                SetOperator::UnionAll => Box::new(
                     ConcatExec::new(left_exec, right_exec, output_schema).with_limits(limits()),
                 ),
-                LogicalSetOpKind::Intersect => Box::new(
+                SetOperator::Intersect => Box::new(
                     SetOpExec::new(SetOpKind::Intersect, left_exec, right_exec, output_schema)
                         .with_limits(limits()),
                 ),
-                LogicalSetOpKind::Except => Box::new(
+                SetOperator::Except => Box::new(
                     SetOpExec::new(SetOpKind::Except, left_exec, right_exec, output_schema)
                         .with_limits(limits()),
                 ),
@@ -625,11 +647,11 @@ fn build_node(
         PhysicalPlan::ForUpdate {
             input, mode, wait, ..
         } => {
-            if let Some(fu) = &ctx.for_update {
+            if let Some(fu) = ctx.for_update {
                 let tracker =
                     std::sync::Arc::new(std::sync::Mutex::new(None));
                 let child = build_node(*input, ctx, Some(&tracker))?;
-                Box::new(crate::executor::ForUpdateExec::new(
+                Box::new(ForUpdateExec::new(
                     child,
                     tracker,
                     fu.storage.clone(),
@@ -649,7 +671,7 @@ fn build_node(
 
 /// Whether an expression reads nothing but the current row: no subqueries,
 /// sequences or aggregates, whose evaluation has effects or needs other state.
-pub(crate) fn is_row_local(expr: &BoundExpr) -> bool {
+pub fn is_row_local(expr: &BoundExpr) -> bool {
     !matches!(
         expr,
         BoundExpr::SequenceRef { .. }

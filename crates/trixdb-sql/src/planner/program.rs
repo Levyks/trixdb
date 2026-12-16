@@ -8,6 +8,7 @@
 
 use sqlparser::ast::Query;
 use trixdb_core::{ColumnMeta, DbError, Value};
+use trixdb_executor::PlannedQuery;
 use trixdb_planner::simplify;
 
 use crate::config::LanguageState;
@@ -17,8 +18,8 @@ use trixdb_ir::expr::{
 };
 
 use super::{
-    LogicalQuery, PlannedQuery, QueryColumnUsage, ReadContext, access_path, bind,
-    map_bound_children, physical,
+    LogicalQuery, QueryColumnUsage, ReadContext, access_path, bind,
+    build_operators, map_bound_children,
 };
 
 pub(crate) struct QueryProgram {
@@ -67,7 +68,7 @@ impl QueryProgram {
         &self,
         ctx: &ReadContext<'_, '_>,
         frame: &Frame<'_>,
-    ) -> Result<physical::PhysicalQuery, DbError> {
+    ) -> Result<trixdb_executor::PhysicalQuery, DbError> {
         access_path::lower_query(&self.logical, ctx, &self.usage, frame)
     }
 
@@ -86,7 +87,7 @@ impl QueryProgram {
     }
 
     /// Build the operators of one execution.
-    pub(crate) fn open(&self, ctx: &ReadContext<'_, '_>) -> Result<PlannedQuery, DbError> {
+    pub(crate) fn open(&self, ctx: &ReadContext<'_, '_>) -> Result<DbError> {
         let captured;
         let slots = match ctx.slots {
             Some(slots) => slots,
@@ -105,7 +106,7 @@ impl QueryProgram {
             instr.stats.count(&instr.stats.program_opens, 1);
         }
         let physical = access_path::lower_query(&self.logical, ctx, &self.usage, &frame)?;
-        physical::build_query_executor(physical, ctx)
+        build_operators(physical, ctx)
     }
 }
 

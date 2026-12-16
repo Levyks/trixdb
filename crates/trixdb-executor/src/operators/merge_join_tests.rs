@@ -1,5 +1,6 @@
     use super::*;
-    use crate::executor::VecExec;
+    use crate::operators::{MergeJoinExec, VecExec};
+    use crate::volcano::Executor;
     use trixdb_core::numeric::NumericDomain;
     use trixdb_core::{ColumnMeta, Row, Value};
 

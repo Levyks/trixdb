@@ -1,6 +1,6 @@
 //! Query planning pipeline: AST -> [`LogicalQuery`] ->
 //! [`trixdb_planner::simplify::optimize_logical`]
-//! -> [`PhysicalQuery`] -> [`physical::build_executor`] (`Box<dyn Executor>`).
+//! -> [`PhysicalQuery`] -> [`build_query_executor`] (`Box<dyn Executor>`).
 //!
 //! * [`bind`]: Name resolution, dialect rules, view expansion, type checking,
 //!   and AST-to-`LogicalPlan` lowering (zero storage or executor coupling).
@@ -10,13 +10,12 @@
 //!   paths (`trixdb_planner::access`), partition pruning, join
 //!   algorithm selection (`MergeJoin`, `IndexedNestedLoop`, `HashJoin`,
 //!   `NestedLoop`), and sort elimination.
-//! * [`physical`]: Mechanical `PhysicalPlan -> Box<dyn Executor>` instantiation.
+//! * `trixdb_executor::PhysicalPlan`: the decided plan and its operators.
 //! * [`program`]: The bound and rewritten form kept for repeated execution.
 
 pub(crate) mod access_path;
 pub(crate) mod bind;
 mod cost;
-pub(crate) mod physical;
 pub(crate) mod program;
 mod recursive;
 mod pivot;
@@ -35,7 +34,11 @@ use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
 use crate::config::LanguageState;
-use crate::executor::{Executor, collect};
+use trixdb_executor::operators::{Executor, collect};
+use trixdb_executor::{
+    BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalQuery, PlannedQuery,
+    build_query_executor,
+};
 use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
 use trixdb_planner::logical::{self, PlanPayload};
@@ -186,16 +189,6 @@ impl<'a, 't> ReadContext<'a, 't> {
     }
 }
 
-#[derive(Clone)]
-pub struct ForUpdateRuntime {
-    pub wait_secs: Option<u64>,
-    pub lock_handle: trixdb_storage::TxnLockHandle,
-    pub snapshot_seq: u64,
-    pub storage: trixdb_storage::Storage,
-    pub retry_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub own_write_keys: std::sync::Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionScanTrace {
     pub schema: String,
@@ -204,27 +197,6 @@ pub struct PartitionScanTrace {
     pub selected_partition_names: Vec<String>,
     pub selected_partitions: usize,
     pub total_partitions: usize,
-}
-
-/// A sequence-carrying final projection evaluated after the synchronous
-/// pipeline drains (Q2.2). Rows flow through scan/filter/sort/limit in input
-/// layout; allocation happens per materialized row at the statement boundary,
-/// then references materialize to literals and the projection evaluates.
-/// ORDER BY keys are rebound against the input scope at plan time, so no
-/// operator below ever observes a sequence reference.
-pub struct DeferredProjection {
-    /// Projection expressions over executor output rows, with sequence
-    /// identities resolved against the catalog.
-    pub exprs: Vec<BoundExpr>,
-    pub schema: Vec<ColumnMeta>,
-}
-
-pub struct PlannedQuery {
-    pub exec: Box<dyn Executor>,
-    /// Present when the outermost projection contains sequence pseudocolumn
-    /// references. `exec` then produces pre-projection input rows and the
-    /// caller must perform allocation + projection per row.
-    pub deferred: Option<DeferredProjection>,
 }
 
 /// Entrypoint for full query planning: runs AST -> LogicalPlan -> Optimization
@@ -243,7 +215,25 @@ pub(crate) fn plan_query_with_column_usage<'t>(
     let optimized = trixdb_planner::simplify::optimize_logical(logical);
     let physical =
         access_path::lower_query(&optimized, ctx, column_usage, &program::Frame::new(ctx))?;
-    physical::build_query_executor(physical, ctx)
+    build_operators(physical, ctx)
+}
+
+/// Open the operators of a lowered statement.
+pub(crate) fn build_operators(
+    physical: PhysicalQuery,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<PlannedQuery, DbError> {
+    build_query_executor(
+        physical,
+        &BuildContext {
+            frozen: ctx.frozen,
+            catalog: ctx.catalog,
+            cancel: ctx.cancel.clone(),
+            operator_budget_bytes: ctx.config.operator_budget_bytes,
+            instr: ctx.instr.clone(),
+            for_update: ctx.for_update.as_ref(),
+        },
+    )
 }
 
 pub fn collect_planned(

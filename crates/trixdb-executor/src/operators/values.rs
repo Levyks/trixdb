@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use trixdb_core::{ColumnMeta, DbError, Row};
 
-use super::{Executor, RowBuf};
+use crate::volcano::{Executor, RowBuf};
 
 pub struct VecExec {
     schema: Vec<ColumnMeta>,

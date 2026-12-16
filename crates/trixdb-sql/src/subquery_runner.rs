@@ -70,7 +70,7 @@ impl ScalarSubquerySpec {
     pub(crate) fn open(
         &self,
         ctx: &crate::planner::ReadContext<'_, '_>,
-    ) -> Result<crate::planner::PlannedQuery, DbError> {
+    ) -> Result<trixdb_executor::PlannedQuery, DbError> {
         match &self.program {
             Some(program) if program.is_current(ctx.catalog.generation()) => program.open(ctx),
             _ => crate::planner::plan_query_with_column_usage(&self.query, ctx, &self.column_usage),
@@ -78,8 +78,8 @@ impl ScalarSubquerySpec {
     }
 
     /// The executor-visible shape of this slot.
-    pub(crate) fn shape(&self) -> crate::executor::SubqueryShape {
-        crate::executor::SubqueryShape {
+    pub(crate) fn shape(&self) -> trixdb_executor::operators::SubqueryShape {
+        trixdb_executor::operators::SubqueryShape {
             data_type: self.data_type.clone(),
             correlated: self.correlated,
             first_row_only: self.first_row_only,

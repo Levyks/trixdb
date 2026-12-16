@@ -172,12 +172,12 @@ impl SystemRelationExec {
     }
 }
 
-impl crate::executor::Executor for SystemRelationExec {
+impl trixdb_executor::operators::Executor for SystemRelationExec {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
 
-    fn next_into(&mut self, out: &mut crate::executor::RowBuf) -> Result<bool, DbError> {
+    fn next_into(&mut self, out: &mut trixdb_executor::operators::RowBuf) -> Result<bool, DbError> {
         if self.poll_counter.is_multiple_of(256) {
             self.cancel.check()?;
         }

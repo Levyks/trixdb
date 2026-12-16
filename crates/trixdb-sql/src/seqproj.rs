@@ -13,7 +13,7 @@ use trixdb_storage::Storage;
 
 use crate::catalog::next_sequence_value_committed;
 use trixdb_ir::expr::{materialize_sequence_refs, nextval_sequences_in_order};
-use crate::planner::DeferredProjection;
+use trixdb_executor::DeferredProjection;
 
 /// Session CURRVAL state keyed by sequence catalog id. Keys by id rather than
 /// name so values can never leak across a drop/recreate that reuses the name.

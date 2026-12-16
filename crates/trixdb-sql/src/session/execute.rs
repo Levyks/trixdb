@@ -11,7 +11,7 @@ use crate::ddl::{
     create_index, create_sequence, create_view, drop_object, truncate_table_partitions,
 };
 use crate::dml::{delete_tracked, insert_tracked, update_tracked};
-use crate::executor::collect;
+use trixdb_executor::operators::collect;
 use crate::parser::{ParsedStatement, StatementExtension, split_statements};
 use crate::planner::{
     QueryColumnUsage, QueryProgram, ReadContext, plan_query,
@@ -47,7 +47,7 @@ pub(crate) enum StatementOutput {
     Done(DoneOutput),
     Stream {
         cancel: Option<crate::prepared::CursorCancelGuard>,
-        exec: Box<dyn crate::executor::Executor>,
+        exec: Box<dyn trixdb_executor::operators::Executor>,
         schema: Vec<trixdb_core::ColumnMeta>,
     },
 }
@@ -82,7 +82,7 @@ impl PreparedQuery<'_> {
         self,
         query: &sqlparser::ast::Query,
         ctx: &ReadContext<'_, '_>,
-    ) -> Result<crate::planner::PlannedQuery, DbError> {
+    ) -> Result<trixdb_executor::PlannedQuery, DbError> {
         let generation = ctx.catalog.generation();
         if let Some(program) = self
             .query_program
@@ -2579,7 +2579,7 @@ impl Session {
                                 .collect(),
                         )
                     };
-                    crate::planner::ForUpdateRuntime {
+                    trixdb_executor::ForUpdateRuntime {
                         wait_secs: parsed.for_update_wait,
                         lock_handle: handle.clone(),
                         snapshot_seq: env.snapshot_seq,
@@ -2614,7 +2614,7 @@ impl Session {
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
                         let planned = prepared_query.plan(query, &ctx)?;
-                        let crate::planner::PlannedQuery { exec, deferred } = planned;
+                        let trixdb_executor::PlannedQuery { exec, deferred } = planned;
                         if let Some(deferred) = deferred {
                             let (_, input_rows) = collect(exec)?;
                             let rows = crate::seqproj::evaluate_deferred_projection(
@@ -2645,7 +2645,7 @@ impl Session {
                     };
                 }
                 let planned = prepared_query.plan(query, &ctx)?;
-                let crate::planner::PlannedQuery { exec, deferred } = planned;
+                let trixdb_executor::PlannedQuery { exec, deferred } = planned;
                 if let Some(deferred) = deferred {
                     // Sequence-projection queries allocate values across the
                     // whole input before projecting; they stay materialized.

@@ -169,3 +169,11 @@ pub struct FetchWindow {
     /// Also keep the rows whose sort keys equal those of the last one.
     pub ties: bool,
 }
+
+/// The set operation combining two query blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOperator {
+    UnionAll,
+    Intersect,
+    Except,
+}

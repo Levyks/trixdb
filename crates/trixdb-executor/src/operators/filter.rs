@@ -5,7 +5,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use trixdb_ir::expr::{BoundExpr, SubqueryValues};
 use trixdb_ir::SubqueryRunner;
-use super::{Executor, OperatorLimits, RowBuf};
+use crate::volcano::{Executor, OperatorLimits, RowBuf, estimate_row_bytes};
 
 pub struct FilterExec {
     input: Box<dyn Executor>,
@@ -24,7 +24,7 @@ impl FilterExec {
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -283,7 +283,7 @@ impl ScalarSubqueryEvaluator {
         let mut values = Vec::new();
         self.runner.rows(slot, row, &mut |result| {
             limits.poll_cancel(values.len() as u64)?;
-            limits.charge_workspace(super::estimate_row_bytes(&result), "IN subquery")?;
+            limits.charge_workspace(estimate_row_bytes(&result), "IN subquery")?;
             values.push(result.values.into_iter().next().unwrap_or(Value::Null));
             Ok(())
         })?;
@@ -494,7 +494,7 @@ impl RownumFilterExec {
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -589,7 +589,7 @@ impl ConcatExec {
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -629,7 +629,7 @@ impl Executor for ConcatExec {
 pub struct ForUpdateExec {
     inner: Box<dyn Executor>,
     schema: Vec<ColumnMeta>,
-    loc_tracker: std::sync::Arc<std::sync::Mutex<Option<trixdb_executor::RowLocation>>>,
+    loc_tracker: std::sync::Arc<std::sync::Mutex<Option<crate::RowLocation>>>,
     storage: trixdb_storage::Storage,
     lock_handle: trixdb_storage::TxnLockHandle,
     mode: trixdb_storage::LockMode,
@@ -641,9 +641,9 @@ pub struct ForUpdateExec {
 
 impl ForUpdateExec {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         inner: Box<dyn Executor>,
-        loc_tracker: std::sync::Arc<std::sync::Mutex<Option<trixdb_executor::RowLocation>>>,
+        loc_tracker: std::sync::Arc<std::sync::Mutex<Option<crate::RowLocation>>>,
         storage: trixdb_storage::Storage,
         lock_handle: trixdb_storage::TxnLockHandle,
         mode: trixdb_storage::LockMode,

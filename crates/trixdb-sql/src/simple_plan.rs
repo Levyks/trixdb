@@ -25,7 +25,7 @@ use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
 use crate::catalog::TableDef;
 use crate::config::LanguageState;
 use crate::controls::PlanInstrumentation;
-use crate::executor::{Executor, compare_values_for_sort};
+use trixdb_executor::operators::{Executor, compare_values_for_sort};
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::Scope;
 use crate::ident::normalize_ident;
@@ -1303,7 +1303,7 @@ pub(crate) fn execute_simple_select_with_outer(
         // workspace; charge them against the operator budget exactly as the
         // generic sort executor would.
         if sorting {
-            charged += crate::executor::estimate_row_bytes(&row);
+            charged += trixdb_executor::operators::estimate_row_bytes(&row);
             if charged > config.operator_budget_bytes {
                 return Err(DbError::ResourceExceeded(format!(
                     "sort materialization exceeds the operator budget of {} bytes",

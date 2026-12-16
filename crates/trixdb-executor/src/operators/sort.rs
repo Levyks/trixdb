@@ -6,7 +6,8 @@ use trixdb_core::{Decimal, ColumnMeta, DbError, Row, Value};
 
 use trixdb_core::numeric::NumericDomain;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
-use super::{
+use crate::volcano::{
+    compare_values_for_sort,
     Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
     key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,
 };
@@ -49,7 +50,7 @@ impl DistinctExec {
     }
 
     /// Attach cancellation and a byte budget over the dedup workspace.
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -147,7 +148,7 @@ impl SetOpExec {
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -270,13 +271,13 @@ impl SortExec {
         }
     }
 
-    pub(crate) fn with_window(mut self, window: Option<FetchWindow>) -> Self {
+    pub fn with_window(mut self, window: Option<FetchWindow>) -> Self {
         self.window = window;
         self
     }
 
     /// Keep only the first `top` rows in sort order, in O(`top`) memory.
-    pub(crate) fn with_top(mut self, top: Option<u64>) -> Self {
+    pub fn with_top(mut self, top: Option<u64>) -> Self {
         self.top = top.map(|top| usize::try_from(top).unwrap_or(usize::MAX));
         self
     }
@@ -364,7 +365,7 @@ impl SortExec {
     }
 
     /// Attach cancellation and a byte budget over the materialized input.
-    pub(crate) fn with_limits(mut self, limits: OperatorLimits) -> Self {
+    pub fn with_limits(mut self, limits: OperatorLimits) -> Self {
         self.limits = limits;
         self
     }
@@ -424,19 +425,6 @@ impl Executor for SortExec {
             None => Ok(false),
         }
     }
-}
-
-/// Compare two key values for sorting. NULL placement is positional and
-/// already resolved by the planner — explicit syntax first, otherwise the
-/// dialect default — so it is applied before, and never reversed by, the
-/// direction of the non-null comparison (D3.4).
-pub(crate) fn compare_values_for_sort(
-    av: &Value,
-    bv: &Value,
-    desc: bool,
-    nulls_first: bool,
-) -> std::cmp::Ordering {
-    trixdb_executor::volcano::compare_values_for_sort(av, bv, desc, nulls_first)
 }
 
 fn compare_rows_for_sort(

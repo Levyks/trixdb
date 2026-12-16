@@ -13,7 +13,7 @@ use trixdb_catalog::{TableDef, ViewDef};
 use trixdb_core::{ColumnMeta, DataType};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, HierarchyExtras, SortKey, WindowSpec};
-use trixdb_ir::spec::JoinType;
+use trixdb_ir::spec::{JoinType, SetOperator};
 
 /// The frontend values a logical tree carries without reading them.
 pub trait PlanPayload: Debug + Clone + Copy {
@@ -21,13 +21,6 @@ pub trait PlanPayload: Debug + Clone + Copy {
     type Subquery: Debug + Clone;
     /// The binding environment of an expanded view body.
     type ViewEnv: Debug + Clone;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogicalSetOpKind {
-    UnionAll,
-    Intersect,
-    Except,
 }
 
 /// Row-lock specification from `SELECT ... FOR UPDATE / SHARE`.
@@ -218,7 +211,7 @@ pub enum LogicalPlan<P: PlanPayload> {
     SetOp {
         left: Box<LogicalPlan<P>>,
         right: Box<LogicalPlan<P>>,
-        op: LogicalSetOpKind,
+        op: SetOperator,
         left_coercions: Option<Vec<DataType>>,
         right_coercions: Option<Vec<DataType>>,
         output_schema: Vec<ColumnMeta>,

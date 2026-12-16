@@ -507,7 +507,7 @@ pub struct QueryCursor {
 enum CursorSource {
     Materialized(VecDeque<Row>),
     Streaming {
-        exec: Box<dyn crate::executor::Executor>,
+        exec: Box<dyn trixdb_executor::operators::Executor>,
         /// One pulled row held back because it did not fit the byte budget
         /// of the fetch that produced it — the row is never dropped and
         /// never re-examined.
@@ -619,7 +619,7 @@ impl QueryCursor {
 
     pub(crate) fn streaming(
         schema: Vec<ColumnMeta>,
-        exec: Box<dyn crate::executor::Executor>,
+        exec: Box<dyn trixdb_executor::operators::Executor>,
         cancel: Option<CursorCancelGuard>,
     ) -> Self {
         Self {
@@ -720,7 +720,7 @@ impl QueryCursor {
                 if let Some(row) = pending {
                     out.push(row);
                 }
-                let mut buf = crate::executor::RowBuf::with_capacity(schema.len());
+                let mut buf = trixdb_executor::operators::RowBuf::with_capacity(schema.len());
                 while exec.next_into(&mut buf)? {
                     out.push(buf.to_row());
                 }
@@ -814,7 +814,7 @@ impl QueryCursor {
                     bytes = bytes.saturating_add(row_bytes);
                     out.push(row);
                 }
-                let mut buf = crate::executor::RowBuf::with_capacity(self.schema.len());
+                let mut buf = trixdb_executor::operators::RowBuf::with_capacity(self.schema.len());
                 while out.len() < max_rows {
                     match exec.next_into(&mut buf) {
                         Ok(false) => {
@@ -1039,12 +1039,12 @@ mod tests {
         items: std::collections::VecDeque<Result<Row, DbError>>,
     }
 
-    impl crate::executor::Executor for ScriptedExec {
+    impl trixdb_executor::operators::Executor for ScriptedExec {
         fn schema(&self) -> &[ColumnMeta] {
             &self.schema
         }
 
-        fn next_into(&mut self, out: &mut crate::executor::RowBuf) -> Result<bool, DbError> {
+        fn next_into(&mut self, out: &mut trixdb_executor::operators::RowBuf) -> Result<bool, DbError> {
             match self.items.pop_front() {
                 None => Ok(false),
                 Some(Ok(row)) => {

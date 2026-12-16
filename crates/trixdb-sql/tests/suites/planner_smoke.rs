@@ -2,7 +2,7 @@ use sqlparser::ast::Statement;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_sql::catalog::{Catalog, ColumnDef, TableDef};
 use trixdb_sql::config::CreationContextExt as _;
-use trixdb_sql::executor::collect;
+use trixdb_executor::operators::collect;
 use trixdb_sql::parser::parse_statement;
 use trixdb_sql::planner::{ReadContext, plan_query};
 use trixdb_sql::rowstore::write_row_and_indexes;

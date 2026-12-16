@@ -21,10 +21,16 @@ use trixdb_storage::Transaction;
 
 mod index_range;
 mod inl;
+mod physical;
 mod scan;
+pub mod operators;
 pub mod volcano;
 
 pub use inl::ScanInlAccess;
+pub use physical::{
+    BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalPlan, PhysicalQuery,
+    PhysicalScanSpec, PlannedQuery, build_query_executor,
+};
 pub use scan::{
     LazyScan, LocatedRow, RawEvalResult, RowLocation, ScanExec, UniqueKey, UniqueProbe,
     partitions_for_scan, scan_table_rows,

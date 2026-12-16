@@ -15,7 +15,10 @@ use trixdb_ir::expr::{BoundExpr, child_exprs};
 use trixdb_ir::Scope;
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::Domain;
-use trixdb_executor::{UniqueKey, partitions_for_scan};
+use trixdb_executor::operators::Executor;
+use trixdb_executor::{
+    PhysicalPlan, PhysicalQuery, PhysicalScanSpec, UniqueKey, partitions_for_scan,
+};
 use trixdb_ir::access::AccessPath;
 use trixdb_planner::access::{
     ScanOrderKey, choose_access, equality_key_ordering, exactly_enforced, ordered_access,
@@ -28,7 +31,6 @@ use trixdb_planner::logical::{
     RowLockWait,
 };
 use super::{LogicalPlan, LogicalQuery, LogicalSubqueryBatch};
-use super::physical::{PhysicalPlan, PhysicalQuery, PhysicalScanSpec};
 use super::subquery::build_subquery_evaluator;
 use super::{
     PartitionScanTrace, QueryColumnUsage, ReadContext,
@@ -289,10 +291,7 @@ fn lower_node(
         }),
         LogicalPlan::TableScan(scan) => lower_table_scan(scan, ctx, frame),
         LogicalPlan::SysRelScan(sys) => Ok(LoweredNode {
-            plan: PhysicalPlan::SysRel {
-                parts: sys.parts.clone(),
-                columns: sys.columns.clone(),
-            },
+            plan: PhysicalPlan::Source(system_relation(&sys.parts, sys.columns.clone(), ctx)?),
             enforced_conjuncts: Vec::new(),
             scan_ordering: None,
             scan_enforced_selection: false,
@@ -691,6 +690,29 @@ fn lower_node(
             })
         }
     }
+}
+
+/// The rows of a dictionary relation as this statement sees them.
+fn system_relation(
+    parts: &[String],
+    columns: Vec<ColumnMeta>,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<Box<dyn Executor>, DbError> {
+    let resolved = crate::sysrel::resolve(ctx.config.dialect, parts, ctx.config)
+        .ok_or_else(|| DbError::TableNotFound(parts.join(".")))?;
+    let scan_ctx = crate::sysrel::ScanContext {
+        catalog: ctx.catalog,
+        txn: ctx.txn,
+        session: ctx.config,
+        catalog_pin: ctx.catalog_pin.clone(),
+        cancel: ctx.cancel.clone(),
+        explain_only: ctx.explain_only,
+        rights: Arc::clone(&ctx.rights),
+    };
+    let rows = resolved.relation.scan(&scan_ctx, None)?;
+    Ok(Box::new(
+        crate::sysrel::SystemRelationExec::new(columns, rows).with_cancel(ctx.cancel.clone()),
+    ))
 }
 
 fn force_base_scan(ctx: &ReadContext<'_, '_>) -> bool {
