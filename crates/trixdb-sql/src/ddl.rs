@@ -2533,7 +2533,7 @@ pub fn alter_table(
                     catalog,
                     config,
                     &mut table,
-                    std::slice::from_ref(constraint),
+                    &[config.frontend().lower_constraint(constraint)?],
                     source,
                 )?;
                 modified_table = true;
@@ -2723,7 +2723,7 @@ pub fn alter_table_oracle(
                     catalog,
                     config,
                     &mut table,
-                    std::slice::from_ref(constraint),
+                    &[config.frontend().lower_constraint(constraint)?],
                     source,
                 )?;
             }
