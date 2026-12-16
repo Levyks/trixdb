@@ -358,7 +358,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
         let mut config = SessionConfig::oracle();
         // Oracle's USER and default SCHEMA are the same namespace. Fold
         // unquoted names to uppercase.
-        let username = trixdb_sql::ident::fold_unquoted(
+        let username = trixdb_engine::fold_unquoted(
             login.username.trim(),
             trixdb_core::Dialect::Oracle,
         );
@@ -378,16 +378,16 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             .and_then(|proof| proof.downcast_ref::<crate::TnsLoginProof>())
         {
             Some(crate::TnsLoginProof::Catalog(lease)) if lease.user() == username => {
-                trixdb_sql::auth::AuthenticatedIdentity::Catalog(lease.clone())
+                trixdb_engine::AuthenticatedIdentity::Catalog(lease.clone())
             }
             Some(crate::TnsLoginProof::Development { user })
                 if *user == username
                     && matches!(
                         self.auth,
-                        trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(_)
+                        trixdb_engine::ListenerAuth::DevelopmentLoopback(_)
                     ) =>
             {
-                trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback {
+                trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback {
                     user: user.clone(),
                 }
             }

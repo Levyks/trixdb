@@ -815,7 +815,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let Ok(user) = std::str::from_utf8(username) else {
             return false;
         };
-        let key = trixdb_sql::ident::fold_unquoted(user, trixdb_core::Dialect::Oracle);
+        let key = trixdb_engine::fold_unquoted(user, trixdb_core::Dialect::Oracle);
         // One consistent read of the principal and its verifiers; only a
         // successful verification against it yields the identity.
         let identity = match self.engine.login_ticket(&key) {
@@ -825,12 +825,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 .verify_mysql_native(salt, auth_data)
                 .and_then(|lease| self.engine.check_lease(&lease).map(|()| lease))
                 .ok()
-                .map(trixdb_sql::auth::AuthenticatedIdentity::Catalog),
+                .map(trixdb_engine::AuthenticatedIdentity::Catalog),
             Ok(None) => match &self.options.auth {
-                trixdb_sql::auth::ListenerAuth::CatalogOnly => None,
-                trixdb_sql::auth::ListenerAuth::DevelopmentLoopback(dev) => dev
+                trixdb_engine::ListenerAuth::CatalogOnly => None,
+                trixdb_engine::ListenerAuth::DevelopmentLoopback(dev) => dev
                     .verify_mysql_native(salt, auth_data)
-                    .then(|| trixdb_sql::auth::AuthenticatedIdentity::DevelopmentLoopback {
+                    .then(|| trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback {
                         user: key,
                     }),
             },
@@ -1146,7 +1146,7 @@ mod tests {
     //! two real steps of a login; the races between them run through both.
 
     use sha1::{Digest, Sha1};
-    use trixdb_sql::auth::{DevCredentials, ListenerAuth};
+    use trixdb_engine::{DevCredentials, ListenerAuth};
 
     use super::*;
 

@@ -4,7 +4,7 @@
 //! Paths are `$` followed by `.name`, `."quoted name"`, `.*`, `[n]` or `[*]`.
 
 use serde_json::Value as Json;
-use trixdb_core::{DbError, Row, Value};
+use trixdb_core::{DbError, FunctionFault, Row, Value};
 
 use super::BoundExpr;
 
@@ -56,10 +56,7 @@ enum CmpOp {
 }
 
 fn invalid_path(path: &str) -> DbError {
-    DbError::Oracle {
-        code: 40442,
-        message: format!("JSON path expression syntax error: {path}"),
-    }
+    DbError::Function(FunctionFault::JsonPath(path.to_string()))
 }
 
 fn parse_path(path: &str) -> Result<Vec<Step>, DbError> {
@@ -318,10 +315,7 @@ fn select<'a>(doc: &'a Json, steps: &[Step]) -> Vec<&'a Json> {
 pub(crate) fn canonical(text: &str) -> Result<String, DbError> {
     serde_json::from_str::<Json>(text)
         .map(|doc| doc.to_string())
-        .map_err(|_| DbError::Oracle {
-            code: 40441,
-            message: "JSON syntax error".into(),
-        })
+        .map_err(|_| DbError::Function(FunctionFault::JsonSyntax))
 }
 
 /// MySQL renders a space after every `:` and `,`.
@@ -361,13 +355,6 @@ fn unquote(text: &str) -> String {
         return plain;
     }
     text.to_string()
-}
-
-fn json_error(code: u32, message: &str) -> DbError {
-    DbError::Oracle {
-        code,
-        message: message.into(),
-    }
 }
 
 /// `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` with their clauses: the third
@@ -425,7 +412,7 @@ fn eval_spec(
     }
     let steps = parse_path(&texts[1])?;
     let Ok(doc) = serde_json::from_str::<Json>(&texts[0]) else {
-        return fail(on_error, default_error, json_error(40441, "JSON syntax error")).map(Some);
+        return fail(on_error, default_error, DbError::Function(FunctionFault::JsonSyntax)).map(Some);
     };
     let matches = select(&doc, &steps);
     let value = match func {
@@ -434,7 +421,7 @@ fn eval_spec(
             [] => fail(
                 on_empty,
                 default_empty,
-                json_error(40462, &format!("{name} evaluated to no value")),
+                DbError::Function(FunctionFault::JsonNoValue(name.to_string())),
             )?,
             [Json::String(s)] => Value::Varchar(s.clone()),
             [Json::Number(n)] => Value::Varchar(n.to_string()),
@@ -443,12 +430,12 @@ fn eval_spec(
             [_] => fail(
                 on_error,
                 default_error,
-                json_error(40456, &format!("{name} evaluated to non-scalar value")),
+                DbError::Function(FunctionFault::JsonNonScalar(name.to_string())),
             )?,
             _ => fail(
                 on_error,
                 default_error,
-                json_error(40470, &format!("{name} evaluated to multiple values")),
+                DbError::Function(FunctionFault::JsonMultipleValues(name.to_string())),
             )?,
         },
         JsonFunc::Query => {
@@ -462,7 +449,7 @@ fn eval_spec(
                 (_, []) => fail(
                     on_empty,
                     default_empty,
-                    json_error(40462, &format!("{name} evaluated to no value")),
+                    DbError::Function(FunctionFault::JsonNoValue(name.to_string())),
                 )?,
                 (_, [one]) => Value::Varchar(match one {
                     Json::String(text) => text.clone(),
@@ -471,7 +458,7 @@ fn eval_spec(
                 _ => fail(
                     on_error,
                     default_error,
-                    json_error(40480, "result of JSON_QUERY cannot be returned without array wrapper"),
+                    DbError::Function(FunctionFault::JsonWrapperRequired),
                 )?,
             }
         }

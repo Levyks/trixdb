@@ -394,7 +394,7 @@ pub(crate) fn db_error(error: trixdb_core::DbError) -> Error {
 /// The Oracle protocol error for a condition surfaced in `context`. The
 /// number and text come from the Oracle renderer; nothing here chooses them.
 pub(crate) fn db_fault(error: trixdb_core::DbError, context: trixdb_core::FaultContext) -> Error {
-    let diagnostic = trixdb_dialect_oracle::diagnose(&error, &context, &Default::default());
+    let diagnostic = trixdb_engine::oracle::diagnose(&error, &context, &Default::default());
     Error::Ora {
         code: diagnostic.code,
         message: diagnostic.text,
@@ -602,9 +602,9 @@ mod tests {
 /// zero-based row is appended to the rendered text until the contract gains
 /// one (needed hook: `Error::Ora { batch_row: Option<u32> }` mapped to the
 /// batch-error offset of the response).
-pub(crate) fn batch_failure_error(failure: &trixdb_sql::prepared::BatchFailure) -> Error {
+pub(crate) fn batch_failure_error(failure: &trixdb_engine::BatchFailure) -> Error {
     let fault = failure.fault();
-    let diagnostic = trixdb_dialect_oracle::render(&fault, &Default::default());
+    let diagnostic = trixdb_engine::oracle::render(&fault, &Default::default());
     Error::Ora {
         code: diagnostic.code,
         message: format!("{} (batch row {})", diagnostic.text, failure.row),

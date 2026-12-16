@@ -379,5 +379,8 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         // No established MySQL number for these two; present behavior kept.
         DbError::StaleStatement(StaleReason::CutMismatch) => plain(1105),
         DbError::WrongEngine(_) => plain(1105),
+        // No MySQL number has a reference for these; the generic error carries
+        // the condition's own words.
+        DbError::Function(_) => plain(1105),
     }
 }

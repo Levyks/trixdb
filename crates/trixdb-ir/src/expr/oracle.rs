@@ -8,22 +8,19 @@ use std::cell::RefCell;
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
 use regex::{Regex, RegexBuilder};
 use crate::value::{NumericOp, numeric_binary, value_to_display_string};
-use trixdb_core::{Decimal, DbError, RoundingStrategy, Row, Value};
+use trixdb_core::{Decimal, DbError, FunctionFault, RoundingStrategy, Row, Value};
 
 use super::coerce::{value_to_i64, value_to_timestamp_micros};
 use super::{BoundExpr, OracleFunc};
 
-fn oracle(code: u32, message: &str) -> DbError {
-    DbError::Oracle {
-        code,
-        message: message.to_string(),
-    }
+fn fault(fault: FunctionFault) -> DbError {
+    DbError::Function(fault)
 }
 
 fn datetime(micros: i64) -> Result<NaiveDateTime, DbError> {
     DateTime::from_timestamp_micros(micros)
         .map(|dt| dt.naive_utc())
-        .ok_or_else(|| oracle(1841, "(full) year must be between -4713 and +9999"))
+        .ok_or_else(|| fault(FunctionFault::YearOutOfRange))
 }
 
 fn micros(dt: NaiveDateTime) -> Value {
@@ -131,7 +128,7 @@ fn num_to_interval(values: &[Value], day_second: bool) -> Result<Value, DbError>
         (true, "SECOND") => 1_000_000,
         (false, "YEAR") => 12,
         (false, "MONTH") => 1,
-        _ => return Err(oracle(1760, "illegal argument for function")),
+        _ => return Err(fault(FunctionFault::IllegalArgument)),
     };
     let amount = numeric_binary(&values[0], &Value::Int64(scale), NumericOp::Mul)?;
     let out_of_range = || DbError::OutOfRange {
@@ -216,12 +213,12 @@ fn next_day(values: &[Value]) -> Result<Value, DbError> {
     let target = DAYS
         .iter()
         .position(|day| name == *day || name == day[..3])
-        .ok_or_else(|| oracle(1846, "not a valid day of the week"))?;
+        .ok_or_else(|| fault(FunctionFault::NotDayOfWeek))?;
     let today = from.weekday().num_days_from_monday() as usize;
     let ahead = (target + 6 - today) % 7 + 1;
     from.checked_add_days(Days::new(ahead as u64))
         .map(micros)
-        .ok_or_else(|| oracle(1841, "(full) year must be between -4713 and +9999"))
+        .ok_or_else(|| fault(FunctionFault::YearOutOfRange))
 }
 
 fn translate(values: &[Value]) -> Result<Value, DbError> {
@@ -276,7 +273,7 @@ fn round_half_even(value: Decimal) -> Option<Decimal> {
 }
 
 fn hex_to_raw(hex: &str) -> Result<Value, DbError> {
-    let invalid = || oracle(1465, "invalid hex number");
+    let invalid = || fault(FunctionFault::InvalidHex);
     let padded = if hex.len() % 2 == 1 {
         format!("0{hex}")
     } else {
@@ -312,12 +309,12 @@ fn compile(pattern: &str, flags: &str) -> Result<Regex, DbError> {
                 'n' => builder.dot_matches_new_line(true),
                 'm' => builder.multi_line(true),
                 'x' => builder.ignore_whitespace(true),
-                _ => return Err(oracle(1760, "illegal argument for function")),
+                _ => return Err(fault(FunctionFault::IllegalArgument)),
             };
         }
         let regex = builder
             .build()
-            .map_err(|_| oracle(12725, "unmatched parentheses or unsupported regular expression"))?;
+            .map_err(|_| fault(FunctionFault::UnsupportedRegex))?;
         if cache.len() == 8 {
             cache.remove(0);
         }
@@ -329,7 +326,7 @@ fn compile(pattern: &str, flags: &str) -> Result<Regex, DbError> {
 /// Byte offset of a one-based character position, `None` when past the end.
 fn start_byte(source: &str, position: i64) -> Result<Option<usize>, DbError> {
     if position < 1 {
-        return Err(oracle(1428, "argument is out of range"));
+        return Err(fault(FunctionFault::ArgumentOutOfRange));
     }
     Ok(source
         .char_indices()
@@ -347,7 +344,7 @@ fn regexp_locate(values: &[Value], instr: bool) -> Result<Value, DbError> {
     let occurrence = optional_int(values, 3, 1)?;
     let group = optional_int(values, 5 + shift, 0)?;
     if occurrence < 1 || group < 0 {
-        return Err(oracle(1428, "argument is out of range"));
+        return Err(fault(FunctionFault::ArgumentOutOfRange));
     }
     let found = start_byte(&source, position)?.and_then(|start| {
         regex
@@ -473,7 +470,7 @@ fn unit_floor(dt: NaiveDateTime, unit: &str) -> Option<(NaiveDateTime, NaiveDate
 pub(super) fn trunc_datetime(value: i64, unit: Option<&str>) -> Result<i64, DbError> {
     let unit = unit.unwrap_or("DD").to_uppercase();
     let (floor, _) = unit_floor(datetime(value)?, &unit)
-        .ok_or_else(|| oracle(1898, "too many precision specifiers"))?;
+        .ok_or_else(|| fault(FunctionFault::PrecisionSpecifier))?;
     Ok(floor.and_utc().timestamp_micros())
 }
 
@@ -481,7 +478,7 @@ pub(super) fn round_datetime(value: i64, unit: Option<&str>) -> Result<i64, DbEr
     let unit = unit.unwrap_or("DD").to_uppercase();
     let dt = datetime(value)?;
     let (floor, next) =
-        unit_floor(dt, &unit).ok_or_else(|| oracle(1898, "too many precision specifiers"))?;
+        unit_floor(dt, &unit).ok_or_else(|| fault(FunctionFault::PrecisionSpecifier))?;
     // Oracle rounds calendar units at fixed calendar points.
     let up = match unit.as_str() {
         "SYYYY" | "YYYY" | "YEAR" | "SYEAR" | "YYY" | "YY" | "Y" => dt.month() >= 7,
@@ -547,7 +544,7 @@ pub(super) fn format_datetime(
             .iter()
             .chain(&DATE_SHORT_ELEMENTS)
             .find(|e| rest.get(..e.len()).is_some_and(|p| p.eq_ignore_ascii_case(e)))
-            .ok_or_else(|| oracle(1821, "date format not recognized"))?;
+            .ok_or_else(|| fault(FunctionFault::DateFormat))?;
         let written = &rest[..element.len()];
         rest = &rest[element.len()..];
         let number = |v: i64, width: usize, fill: bool| {
@@ -573,7 +570,7 @@ pub(super) fn format_datetime(
         match *element {
             "FM" => fill = !fill,
             "TZH" | "TZM" => {
-                let zone = zone.ok_or_else(|| oracle(1821, "date format not recognized"))?;
+                let zone = zone.ok_or_else(|| fault(FunctionFault::DateFormat))?;
                 let minutes = zone.unsigned_abs();
                 if *element == "TZH" {
                     out.push(if zone < 0 { '-' } else { '+' });
@@ -630,7 +627,7 @@ pub(super) fn format_datetime(
 
 /// TO_CHAR(number, format) for the `9 0 . D , G $ S MI PR FM` elements.
 pub(super) fn format_number(value: Decimal, format: &str) -> Result<String, DbError> {
-    let invalid = || oracle(1481, "invalid number format model");
+    let invalid = || fault(FunctionFault::NumberFormat);
     let mut model = format.to_ascii_uppercase();
     let take = |model: &mut String, prefix: &str, suffix: &str| {
         let at_start = !prefix.is_empty() && model.starts_with(prefix);
@@ -781,10 +778,7 @@ fn rowid_encode(values: &[Value]) -> Result<Value, DbError> {
 }
 
 fn rowid_decode(values: &[Value]) -> Result<Value, DbError> {
-    let invalid = || DbError::Oracle {
-        code: 1410,
-        message: "invalid ROWID".into(),
-    };
+    let invalid = || DbError::Function(FunctionFault::InvalidRowId);
     if values[0].is_null() {
         return Ok(Value::Null);
     }
@@ -823,10 +817,7 @@ fn at_time_zone(values: &[Value]) -> Result<Value, DbError> {
         Value::TimestampTz { utc_micros, .. } => *utc_micros,
         Value::Timestamp(micros) => *micros,
         other => {
-            return Err(DbError::Oracle {
-                code: 30084,
-                message: format!("invalid data type for datetime primary: {other:?}"),
-            });
+            return Err(fault(FunctionFault::NotDatetime(format!("{other:?}"))));
         }
     };
     let zone = text(&values[1])?;
@@ -835,10 +826,7 @@ fn at_time_zone(values: &[Value]) -> Result<Value, DbError> {
     } else if let Some(minutes) = crate::zone::zone_offset(&zone) {
         minutes
     } else {
-        crate::zone::region_offset_minutes(&zone, utc_micros).ok_or_else(|| DbError::Oracle {
-            code: 1882,
-            message: "timezone region not found".into(),
-        })?
+        crate::zone::region_offset_minutes(&zone, utc_micros).ok_or_else(|| fault(FunctionFault::UnknownRegion))?
     };
     Ok(Value::TimestampTz {
         utc_micros,

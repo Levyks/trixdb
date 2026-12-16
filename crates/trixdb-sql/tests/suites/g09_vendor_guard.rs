@@ -10,7 +10,7 @@
 //! - the frontend crates `trixdb-dialect-oracle` and `trixdb-dialect-mysql`
 //!   (unbounded);
 //! - `ORACLE_LANGUAGE`: modules that implement Oracle-only language features
-//!   (SQL function library, JSON clauses, outer-join and recursive-WITH
+//!   (outer-join and recursive-WITH
 //!   rewrites) and raise conditions that exist nowhere else;
 //! - no list of producers still to be migrated: every other module raises
 //!   structured conditions only, and only `RAISE_USERS` may call the
@@ -22,8 +22,6 @@ use std::path::{Path, PathBuf};
 /// helpers that build them) are legal here until the Oracle frontend becomes
 /// its own crate. Caps are the actual counts; they only go down.
 const ORACLE_LANGUAGE: &[(&str, usize)] = &[
-    ("trixdb-ir/src/expr/oracle.rs", 18),
-    ("trixdb-ir/src/expr/json.rs", 9),
     ("trixdb-sql/src/planner/rewrite.rs", 11),
     ("trixdb-sql/src/planner/recursive.rs", 7),
 ];
@@ -128,7 +126,7 @@ fn raw_sites(text: &str) -> usize {
     for needle in ["DbError::Oracle", "DbError::Mysql"] {
         count += text.matches(needle).count();
     }
-    for helper in ["oracle(", "ora(", "my(", "json_error("] {
+    for helper in ["oracle(", "ora(", "my("] {
         for line in text.lines() {
             if line.contains("fn ") {
                 continue;

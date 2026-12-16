@@ -44,12 +44,9 @@ Manifest edges against the G08 table:
 | Edge | Status |
 |---|---|
 | storage, ir -> core; planner -> core, ir, catalog; executor -> core, ir, rowstore, catalog, storage; rowstore -> core, storage, catalog, ir; frontends -> core, ir, catalog, sqlparser | As specified |
-| catalog -> ir | Forbidden; unused in source, drop with the lockfile regeneration |
-| `trixdb-sql` -> all components and both frontends | Legacy owner of binder, lowering, sessions, DML and PL/SQL |
-| engine -> `trixdb-sql` | Legacy; engine re-exports |
-| servers -> `trixdb-sql`; TNS -> `sqlparser` | Forbidden |
-| facade -> storage | Outside the table |
+| servers -> engine, core | As specified; diagnostics, parser helpers and authentication come through `trixdb-engine` |
+| facade -> engine, core, optional servers | As specified; storage is a dev-dependency only |
 
-`trixdb-ir` builds Oracle-numbered errors in `expr/{oracle,json}.rs`. The graph checker was not run, so exception counts in `review/roadmap/graph-exceptions.json` may be stale in either direction.
+`trixdb-ir` raises `DbError::Function`; only the Oracle renderer numbers it. `.github/workflows/architecture.yml` runs the graph check, every facade feature set and the facade surface test. The graph checker was not run. Epoch 5 of `review/roadmap/graph-exceptions.json` was edited by hand, so module-edge and module-external entries may be stale or missing.
 
 Deferred to stabilization: every compile, lint and feature build (default, minimal, redb, tns, tns-smol, mysql, all, wasm32); all test binaries including `integration` and `integration_test_support`; driver clients; live reference runs; G07 measurements; the three round lines. Start with the action named in the work record.

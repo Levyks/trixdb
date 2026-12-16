@@ -10,8 +10,8 @@ use tnswire::server::OracleVersion;
 use tnswire::wire::BindValue;
 use tnswire::credentials::AuthProof;
 use trixdb_server_tns::{TnsLoginProof, TokioRuntime, TrixdbBackend, TrixdbBackendFactory};
-use trixdb_sql::Engine;
-use trixdb_sql::auth::{DevCredentials, ListenerAuth};
+use trixdb_engine::Engine;
+use trixdb_engine::{DevCredentials, ListenerAuth};
 
 /// A factory for a listener that accepts the development credential.
 fn dev_factory(engine: Engine) -> TrixdbBackendFactory<TokioRuntime> {
@@ -381,9 +381,9 @@ async fn wire_extras_are_truncated_at_the_adapter() {
 async fn read_only_backend_permits_reads_and_blocks_mutations_with_ora_01031() {
     let engine = Engine::in_memory().unwrap();
     {
-        let mut s = engine.session(trixdb_sql::SessionConfig {
+        let mut s = engine.session(trixdb_engine::SessionConfig {
             schema: "SCOTT".into(),
-            ..trixdb_sql::SessionConfig::oracle()
+            ..trixdb_engine::SessionConfig::oracle()
         });
         s.execute("CREATE TABLE ro_items (id NUMBER PRIMARY KEY, v NUMBER)", &[])
             .unwrap();
@@ -466,7 +466,7 @@ async fn read_only_backend_permits_reads_and_blocks_mutations_with_ora_01031() {
 async fn catalog_user_lacking_create_session_is_denied_ora_01045() {
     let engine = Engine::in_memory().unwrap();
     {
-        let mut s = engine.session(trixdb_sql::SessionConfig::oracle());
+        let mut s = engine.session(trixdb_engine::SessionConfig::oracle());
         s.execute("CREATE USER locked_u IDENTIFIED BY pw", &[]).unwrap();
     }
     let lease = engine.authenticate("LOCKED_U", "pw").unwrap();

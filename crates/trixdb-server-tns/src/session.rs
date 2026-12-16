@@ -21,7 +21,7 @@ use tnswire::contract::{BackendSession, Input, Reply, Request, Statement};
 use tnswire::error::Error;
 use tnswire::runtime::{AsyncJoinHandle, AsyncRuntime};
 use tnswire::wire::ColumnMeta;
-use trixdb_sql::prepared::Outcome;
+use trixdb_engine::Outcome;
 
 use crate::Result;
 use crate::backend::{CancelClaims, TrixdbBackend, TrixdbLimits, execute_batch_cached};
@@ -112,18 +112,18 @@ fn settles_transaction(sql: &str) -> bool {
 
 fn check_read_only(sql: &str) -> Result<()> {
     if crate::backend::alter_session_setting(sql.trim()).is_some()
-        || trixdb_sql::plsql::is_plsql_block(sql)
+        || trixdb_engine::is_plsql_block(sql)
     {
         return Ok(());
     }
-    let Ok(statements) = trixdb_sql::parser::split_statements(sql) else {
+    let Ok(statements) = trixdb_engine::split_statements(sql) else {
         if looks_mutating_keyword(sql) {
             return Err(read_only_error());
         }
         return Ok(());
     };
     for stmt in statements {
-        match trixdb_sql::parser::parse_statement(&stmt, trixdb_core::Dialect::Oracle) {
+        match trixdb_engine::parse_statement(&stmt, trixdb_core::Dialect::Oracle) {
             Ok(parsed) if parsed.is_read_only() => {}
             Ok(_) => return Err(read_only_error()),
             Err(_) if looks_mutating_keyword(&stmt) => return Err(read_only_error()),
@@ -165,7 +165,7 @@ fn restore_bind_names(name: &str, labels: &[(usize, String)]) -> String {
 
 fn returns_without_into(sql: &str) -> bool {
     sql.to_ascii_uppercase().contains("RETURNING")
-        && trixdb_sql::parser::parse_statement(sql, trixdb_core::Dialect::Oracle)
+        && trixdb_engine::parse_statement(sql, trixdb_core::Dialect::Oracle)
             .is_ok_and(|parsed| parsed.has_returning())
 }
 
@@ -251,10 +251,10 @@ fn build_typed_reply<R: AsyncRuntime>(
                         )
                     })?;
                 let value = match bind.value {
-                    trixdb_sql::plsql::VarValue::Null => {
+                    trixdb_engine::VarValue::Null => {
                         tnswire::contract::PlsqlOutValue::Scalar(None)
                     }
-                    trixdb_sql::plsql::VarValue::Scalar(value) => {
+                    trixdb_engine::VarValue::Scalar(value) => {
                         let oracle_type = match &value {
                             trixdb_core::Value::Varchar(_) => 1,
                             trixdb_core::Value::Timestamp(_) => 180,
@@ -266,7 +266,7 @@ fn build_typed_reply<R: AsyncRuntime>(
                         let encoded = encode_value(&value, oracle_type, caps.oci)?;
                         tnswire::contract::PlsqlOutValue::Scalar(encoded)
                     }
-                    trixdb_sql::plsql::VarValue::Cursor(cursor) => {
+                    trixdb_engine::VarValue::Cursor(cursor) => {
                         let mut columns = Vec::with_capacity(cursor.schema().len());
                         let mut encoders = Vec::with_capacity(cursor.schema().len());
                         // A REF CURSOR is fetched without LOB locators.
@@ -539,7 +539,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             .map_err(|e| Error::DataConversionError(e.to_string()))?;
         // The `:NEW`/`:OLD` references of a stored program unit's body are not
         // binds; its text is kept as written.
-        let sql = if trixdb_sql::parser::is_program_unit_ddl(&request.statement.sql) {
+        let sql = if trixdb_engine::is_program_unit_ddl(&request.statement.sql) {
             request.statement.sql.to_string()
         } else {
             layout

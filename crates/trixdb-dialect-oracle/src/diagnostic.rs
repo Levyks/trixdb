@@ -8,7 +8,7 @@
 
 use trixdb_core::{
     DbError, Diagnostic, Fault, FaultContext, IdentityFault, LengthUnit, ObjectKind, RangeDomain, ReferencedTarget,
-    Rule, SequenceFault, StaleReason, TemporalFault, Vendor,
+    Rule, SequenceFault, StaleReason, TemporalFault, Vendor, FunctionFault,
 };
 
 /// Version and mode inputs of the Oracle renderer. Empty today; every Oracle
@@ -293,8 +293,49 @@ fn classify(error: &DbError) -> (u32, String) {
         DbError::StaleStatement(StaleReason::ContextChanged) => plain(3001),
         DbError::StaleStatement(_) => plain(600),
         DbError::WrongEngine(_) => plain(600),
+        DbError::Function(fault) => ora(function_code(fault), fault),
+    }
+}
+
+/// The number Oracle gives each built-in function failure.
+fn function_code(fault: &FunctionFault) -> u32 {
+    match fault {
+        FunctionFault::IllegalArgument => 1760,
+        FunctionFault::NotDayOfWeek => 1846,
+        FunctionFault::YearOutOfRange => 1841,
+        FunctionFault::InvalidHex => 1465,
+        FunctionFault::UnsupportedRegex => 12725,
+        FunctionFault::ArgumentOutOfRange => 1428,
+        FunctionFault::PrecisionSpecifier => 1898,
+        FunctionFault::DateFormat => 1821,
+        FunctionFault::NumberFormat => 1481,
+        FunctionFault::InvalidRowId => 1410,
+        FunctionFault::NotDatetime(_) => 30084,
+        FunctionFault::UnknownRegion => 1882,
+        FunctionFault::JsonPath(_) => 40442,
+        FunctionFault::JsonSyntax => 40441,
+        FunctionFault::JsonNoValue(_) => 40462,
+        FunctionFault::JsonNonScalar(_) => 40456,
+        FunctionFault::JsonMultipleValues(_) => 40470,
+        FunctionFault::JsonWrapperRequired => 40480,
     }
 }
 
 #[allow(dead_code)]
 const _UNITS: [LengthUnit; 2] = [LengthUnit::Characters, LengthUnit::Bytes];
+
+#[cfg(test)]
+mod function_fault_tests {
+    use super::*;
+
+    #[test]
+    fn value_function_failures_keep_their_oracle_numbers() {
+        for (fault, text) in [
+            (FunctionFault::InvalidRowId, "ORA-01410: invalid ROWID"),
+            (FunctionFault::JsonSyntax, "ORA-40441: JSON syntax error"),
+            (FunctionFault::NumberFormat, "ORA-01481: invalid number format model"),
+        ] {
+            assert_eq!(sqlerrm(&DbError::Function(fault)), text);
+        }
+    }
+}

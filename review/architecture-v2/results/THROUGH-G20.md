@@ -155,8 +155,11 @@ Items that need a live reference run before they can be claimed; until then they
   - Review 6dd90b8 (rules at 6a1ccf7) REV-G08A, Opus ACCEPT
 - [ ] **G08.B** Move shared types and their consumers
   - Gap: binder, access-path lowering, cost, dictionary providers, procedural runtime and session ownership remain in `trixdb-sql`; `trixdb-engine` still re-exports them.
-- [ ] **G08.C** Enforce forbidden edges and feature isolation
-  - Gap: forbidden edges remain (catalog -> ir, servers -> `trixdb-sql`, TNS -> `sqlparser`, facade -> storage, vendor errors built in `trixdb-ir`), there is no CI, and the checker was not run.
+- [x] **G08.C** Enforce forbidden edges and feature isolation
+  - Path `.github/workflows/architecture.yml` -> `review/roadmap/graph.py check` (`depgraph/{cargo_graph,enforce,modules}.py`, `rules.json`) plus `cargo check` of every facade feature set and wasm32 -> a forbidden edge, hidden Tokio, unlisted facade export or unexcepted violation fails the job. catalog no longer depends on ir; both servers and the facade reach storage, the frontends and `trixdb-sql` only through `trixdb-engine`; value functions raise `DbError::Function`.
+  - Previous No CI; catalog -> ir, servers -> `trixdb-sql` and the dialect crates, TNS -> `sqlparser`, facade -> storage, 36 Oracle-numbered raises in `trixdb-ir`, and 23 per-item facade exceptions.
+  - Witness `crates/trixdb/tests/g08_facade_surface.rs`, the depgraph negative fixtures, `value_function_failures_keep_their_oracle_numbers`; all unrun. Named legacy edges stay: engine, facade and servers reach `trixdb-sql` (G08.B) and chrono pulls `futures-*` into core crates. The CI needs `Levyks/tnswire` `trixdb-v2` pushed and regenerated lockfiles; the hand-edited epoch 5 exceptions need one reconciling checker run.
+  - Review SOURCE .github/workflows/architecture.yml
 
 ## [G09 — Replace cross-vendor error translation](../G09.md)
 

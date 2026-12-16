@@ -29,8 +29,11 @@ pub use trixdb_ir::controls::{PlanControls, PlanInstrumentation, PlanStats};
 pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
 pub use trixdb_sql::auth::{
     AuthenticatedIdentity, DevCredentials, ListenerAuth, LoginTicket, PrincipalLease,
-    validate_listener_bind,
+    is_literal_loopback, validate_listener_bind,
 };
+pub use trixdb_sql::ident::fold_unquoted;
+pub use trixdb_sql::parser::{is_program_unit_ddl, parse_statement, split_statements};
+pub use trixdb_sql::plsql::{VarValue, is_plsql_block};
 pub use trixdb_sql::prepared::{
     BatchFailure, BatchMode, BindKind, BoundParam, Description,
     Execution as StatementExecution, FetchLimits, FetchedBatch, MutationResult, Outcome,
@@ -44,6 +47,17 @@ pub use trixdb_sql::{
     Engine, EngineOptions, IsolationLevel, LanguageState, Session, SessionConfig,
 };
 pub use trixdb_sql::session::SweepReport;
+pub use trixdb_storage::{MemoryImage, RedbDurability as Durability};
+
+/// Oracle client rendering of semantic conditions, for protocol adapters.
+pub mod oracle {
+    pub use trixdb_dialect_oracle::{diagnose, render};
+}
+
+/// MySQL client rendering of semantic conditions, for protocol adapters.
+pub mod mysql {
+    pub use trixdb_dialect_mysql::{EMITTED_CODES, diagnose, render, sqlstate};
+}
 
 /// Inspect a persisted storage catalog read-only through `trixdb-catalog` (G11.C).
 pub fn inspect_database_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> {

@@ -136,7 +136,7 @@ pub use trixdb_engine::{
 };
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 pub use trixdb_engine::ListenerAuth;
-pub use trixdb_storage::RedbDurability as Durability;
+pub use trixdb_engine::Durability;
 pub use typed::{
     BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,
     execute_returning, query_one, query_optional, query_optional_scalar, query_scalar,
@@ -198,7 +198,7 @@ pub struct Database {
 /// file-backed databases are rejected with [`DbError::Unsupported`].
 #[derive(Clone)]
 pub struct MemoryTemplate {
-    image: trixdb_storage::MemoryImage,
+    image: trixdb_engine::MemoryImage,
     /// Immutable committed catalog cut captured atomically with the storage
     /// image (M2.3). Children initialize their own publication cell from
     /// this shared immutable state instead of re-decoding every catalog

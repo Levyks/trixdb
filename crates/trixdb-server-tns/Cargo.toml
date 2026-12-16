@@ -7,12 +7,9 @@ license.workspace = true
 [dependencies]
 trixdb-core.workspace = true
 trixdb-engine.workspace = true
-trixdb-dialect-oracle.workspace = true
-trixdb-sql.workspace = true
 tnswire = { workspace = true, features = ["tcps"] }
 async-trait.workspace = true
 chrono.workspace = true
-sqlparser.workspace = true
 tokio = { workspace = true, optional = true }
 tracing.workspace = true
 

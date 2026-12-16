@@ -273,6 +273,68 @@ pub enum DbError {
     /// A handle or token was issued by another engine instance.
     #[error("{0}")]
     WrongEngine(String),
+    /// A built-in value function rejected an argument or could not produce a
+    /// result. Raised by the shared evaluator; each renderer numbers it.
+    #[error("{0}")]
+    Function(FunctionFault),
+}
+
+/// Why a built-in value function failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionFault {
+    IllegalArgument,
+    NotDayOfWeek,
+    YearOutOfRange,
+    InvalidHex,
+    UnsupportedRegex,
+    ArgumentOutOfRange,
+    PrecisionSpecifier,
+    DateFormat,
+    NumberFormat,
+    InvalidRowId,
+    /// The operand of a time-zone conversion is not a datetime; carries the
+    /// offending value.
+    NotDatetime(String),
+    UnknownRegion,
+    /// A JSON path expression does not parse; carries the path.
+    JsonPath(String),
+    JsonSyntax,
+    /// The named JSON function selected nothing.
+    JsonNoValue(String),
+    JsonNonScalar(String),
+    JsonMultipleValues(String),
+    JsonWrapperRequired,
+}
+
+impl std::fmt::Display for FunctionFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IllegalArgument => f.write_str("illegal argument for function"),
+            Self::NotDayOfWeek => f.write_str("not a valid day of the week"),
+            Self::YearOutOfRange => f.write_str("(full) year must be between -4713 and +9999"),
+            Self::InvalidHex => f.write_str("invalid hex number"),
+            Self::UnsupportedRegex => {
+                f.write_str("unmatched parentheses or unsupported regular expression")
+            }
+            Self::ArgumentOutOfRange => f.write_str("argument is out of range"),
+            Self::PrecisionSpecifier => f.write_str("too many precision specifiers"),
+            Self::DateFormat => f.write_str("date format not recognized"),
+            Self::NumberFormat => f.write_str("invalid number format model"),
+            Self::InvalidRowId => f.write_str("invalid ROWID"),
+            Self::NotDatetime(value) => {
+                write!(f, "invalid data type for datetime primary: {value}")
+            }
+            Self::UnknownRegion => f.write_str("timezone region not found"),
+            Self::JsonPath(path) => write!(f, "JSON path expression syntax error: {path}"),
+            Self::JsonSyntax => f.write_str("JSON syntax error"),
+            Self::JsonNoValue(name) => write!(f, "{name} evaluated to no value"),
+            Self::JsonNonScalar(name) => write!(f, "{name} evaluated to non-scalar value"),
+            Self::JsonMultipleValues(name) => write!(f, "{name} evaluated to multiple values"),
+            Self::JsonWrapperRequired => {
+                f.write_str("result of JSON_QUERY cannot be returned without array wrapper")
+            }
+        }
+    }
 }
 
 /// Why an identity was refused.

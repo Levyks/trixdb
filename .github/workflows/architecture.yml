@@ -1,0 +1,74 @@
+# Enforces the component boundaries of review/architecture-v2/G08.md.
+name: architecture
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  graph:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: trixdb
+          # The exception ratchet compares against committed history.
+          fetch-depth: 0
+      # The workspace depends on the sibling checkout at ../tnswire.
+      - uses: actions/checkout@v4
+        with:
+          repository: Levyks/tnswire
+          ref: trixdb-v2
+          path: tnswire
+      - name: Add the wasm target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Checker self-test
+        working-directory: trixdb
+        run: python3 -B review/roadmap/graph.py selftest
+      - name: Package, module, closure and facade rules
+        working-directory: trixdb
+        run: python3 -B review/roadmap/graph.py check
+
+  features:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flags:
+          - "--no-default-features"
+          - "--no-default-features --features redb"
+          - ""
+          - "--features tns"
+          - "--no-default-features --features tns-smol"
+          - "--features mysql"
+          - "--all-features"
+          - "--no-default-features --target wasm32-unknown-unknown"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: trixdb
+      - uses: actions/checkout@v4
+        with:
+          repository: Levyks/tnswire
+          ref: trixdb-v2
+          path: tnswire
+      - name: Add the wasm target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Build the facade under this feature set
+        working-directory: trixdb
+        run: cargo check --locked -p trixdb ${{ matrix.flags }}
+
+  facade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: trixdb
+      - uses: actions/checkout@v4
+        with:
+          repository: Levyks/tnswire
+          ref: trixdb-v2
+          path: tnswire
+      - name: Facade surface
+        working-directory: trixdb
+        run: cargo test --locked -p trixdb --test g08_facade_surface

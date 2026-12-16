@@ -41,7 +41,7 @@ use trixdb_engine::Engine;
 #[derive(Clone)]
 pub struct TnsOptions {
     /// Listener authentication policy. Defaults to
-    /// [`ListenerAuth::CatalogOnly`](trixdb_sql::auth::ListenerAuth): only
+    /// [`ListenerAuth::CatalogOnly`](trixdb_engine::ListenerAuth): only
     /// catalog users with a stored verifier and `CREATE SESSION` log in.
     /// `DevelopmentLoopback` is an explicit opt-in and is refused unless the
     /// socket is actually bound to a loopback address.
@@ -165,7 +165,7 @@ pub fn ensure_bootstrap_admin(
 pub enum TnsLoginProof {
     /// The engine verified the client's password against the stored verifiers
     /// of a ticket read when the handshake began, and issued this lease.
-    Catalog(trixdb_sql::auth::PrincipalLease),
+    Catalog(trixdb_engine::PrincipalLease),
     /// The login is verified against the development credential. The name
     /// was not a catalog principal then; opening refuses it if it is one by
     /// then.
@@ -181,7 +181,7 @@ impl TnsLoginProof {
 
 /// Runs the recovered plaintext password through the engine's check of the
 /// ticket the wire's secret was taken from.
-struct TicketVerification(trixdb_sql::auth::LoginTicket);
+struct TicketVerification(trixdb_engine::LoginTicket);
 
 impl PasswordVerification for TicketVerification {
     fn verify(&self, password: &[u8]) -> Option<AuthProof> {
@@ -209,7 +209,7 @@ impl CredentialSource for TrixdbCredentialSource {
 
     fn resolve(&self, user: &str) -> Option<ResolvedAuth> {
         let normalized =
-            trixdb_sql::ident::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
+            trixdb_engine::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         match self.engine.login_ticket(&normalized) {
             Ok(Some(ticket)) => {
                 let v = ticket.oracle_verifier();
@@ -497,8 +497,8 @@ mod tests {
 
     use tnswire::backend::LoginContext;
     use tnswire::profile::WireProfile;
-    use trixdb_sql::SessionConfig;
-    use trixdb_sql::auth::{DevCredentials, ListenerAuth};
+    use trixdb_engine::SessionConfig;
+    use trixdb_engine::{DevCredentials, ListenerAuth};
 
     use super::*;
 

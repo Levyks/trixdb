@@ -1,12 +1,12 @@
 //! One loopback rule: `trixdb-sql` cannot depend on `tnswire`, so the two
-//! implementations (`trixdb_sql::auth::is_literal_loopback`, used by the
+//! implementations (`trixdb_engine::is_literal_loopback`, used by the
 //! listener policy, and `tnswire::credentials::is_literal_loopback`, used by
 //! the wire server's own development-credential guard) are run over the same
 //! address table here and must agree with each other and the expectation.
 
 use std::net::{IpAddr, SocketAddr};
 
-use trixdb_sql::auth::{ListenerAuth, validate_listener_bind};
+use trixdb_engine::{ListenerAuth, validate_listener_bind};
 
 #[test]
 fn both_loopback_functions_agree_on_one_address_table() {
@@ -27,7 +27,7 @@ fn both_loopback_functions_agree_on_one_address_table() {
         ("::2", false),
     ] {
         let ip: IpAddr = ip.parse().unwrap();
-        assert_eq!(trixdb_sql::auth::is_literal_loopback(ip), loopback, "sql {ip}");
+        assert_eq!(trixdb_engine::is_literal_loopback(ip), loopback, "sql {ip}");
         assert_eq!(tnswire::credentials::is_literal_loopback(ip), loopback, "wire {ip}");
         let addr = SocketAddr::new(ip, 1521);
         assert_eq!(validate_listener_bind(addr, &development).is_ok(), loopback, "policy {ip}");

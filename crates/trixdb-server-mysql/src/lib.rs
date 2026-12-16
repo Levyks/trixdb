@@ -53,11 +53,11 @@ pub(crate) struct WorkerAccounting {
 #[derive(Clone)]
 pub struct MysqlOptions {
     /// Listener authentication policy. Defaults to
-    /// [`ListenerAuth::CatalogOnly`](trixdb_sql::auth::ListenerAuth): only
+    /// [`ListenerAuth::CatalogOnly`](trixdb_engine::ListenerAuth): only
     /// catalog users with a stored verifier and `CREATE SESSION` log in.
     /// `DevelopmentLoopback` is an explicit opt-in and is refused unless the
     /// socket is actually bound to a loopback address.
-    pub auth: trixdb_sql::auth::ListenerAuth,
+    pub auth: trixdb_engine::ListenerAuth,
     /// The version string clients see in the handshake.
     pub server_version: String,
     /// Reject statements that change data or schema with error 1290.

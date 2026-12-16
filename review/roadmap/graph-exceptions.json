@@ -4,15 +4,15 @@
  "g42_requirement": "G42 runs the graph check with no exceptions: this file must be empty then.",
  "max": {
   "package-edge": 4,
-  "external-dependency": 1,
+  "external-dependency": 0,
   "closure-forbidden": 12,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 78,
-  "module-external": 10,
+  "module-edge": 57,
+  "module-external": 8,
   "scan-gap": 0,
   "unmapped-package": 0,
-  "facade-reexport": 23
+  "facade-reexport": 0
  },
  "exceptions": [
   {
@@ -20,8 +20,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-core",
    "to": "futures-core",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -29,8 +29,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-core",
    "to": "futures-io",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -38,8 +38,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-core",
    "to": "futures-task",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -47,8 +47,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-core",
    "to": "futures-util",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -56,8 +56,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-ir",
    "to": "futures-core",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -65,8 +65,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-ir",
    "to": "futures-io",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -74,8 +74,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-ir",
    "to": "futures-task",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -83,8 +83,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-ir",
    "to": "futures-util",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -92,8 +92,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-storage",
    "to": "futures-core",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -101,8 +101,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-storage",
    "to": "futures-io",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -110,8 +110,8 @@
    "category": "closure-forbidden",
    "from": "trixdb-storage",
    "to": "futures-task",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
   },
   {
@@ -119,225 +119,9 @@
    "category": "closure-forbidden",
    "from": "trixdb-storage",
    "to": "futures-util",
-   "owner_goal": "G10",
-   "removal_milestone": "G10 complete: datetime and clock ownership leaves trixdb-core without chrono",
+   "owner_goal": "G42",
+   "removal_milestone": "chrono wasm clock binding no longer pulls futures-* into core crates",
    "reason": "futures-* arrive through chrono -> js-sys (chrono wasm clock binding), not through an async runtime"
-  },
-  {
-   "id": "external-dependency:trixdb-server-tns->sqlparser",
-   "category": "external-dependency",
-   "from": "trixdb-server-tns",
-   "to": "sqlparser",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: servers consume the engine surface only",
-   "reason": "parser crate below the compiler (component server)"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_mysql::MysqlHandle",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_mysql::MysqlHandle",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_mysql::MysqlOptions",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_mysql::MysqlOptions",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_tns::AsyncRuntime",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_tns::AsyncRuntime",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_tns::SmolRuntime",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_tns::SmolRuntime",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_tns::SmolTcpListener",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_tns::SmolTcpListener",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_tns::TnsError",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_tns::TnsError",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_tns::TnsHandle",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_tns::TnsHandle",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_tns::TnsOptions",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_tns::TnsOptions",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_tns::TokioRuntime",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_tns::TokioRuntime",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_server_tns::TokioTcpListener",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_server_tns::TokioTcpListener",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::EngineOptions",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::EngineOptions",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::Execution",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::Execution",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::MutationResult",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::MutationResult",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::Outcome",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::Outcome",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::QueryCursor",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::QueryCursor",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::Session",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::Session",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::SessionConfig",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::SessionConfig",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::StatementKind",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::StatementKind",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::auth::ListenerAuth",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::auth::ListenerAuth",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::dialect::mysql",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::dialect::mysql",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "embedded rendering entry until the G18 facade exposes it directly"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::dialect::oracle",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::dialect::oracle",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "embedded rendering entry until the G18 facade exposes it directly"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_sql::prepared",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_sql::prepared",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
-  },
-  {
-   "id": "facade-reexport:trixdb->trixdb_storage::RedbDurability",
-   "category": "facade-reexport",
-   "from": "trixdb",
-   "to": "trixdb_storage::RedbDurability",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "public re-export of an internal item"
   },
   {
    "id": "module-edge:account->config",
@@ -574,19 +358,6 @@
    "reason": "executor -> engine"
   },
   {
-   "id": "module-edge:expr->executor",
-   "category": "module-edge",
-   "from": "expr",
-   "to": "executor",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "ir -> executor"
-  },
-  {
    "id": "module-edge:expr->expr::bind",
    "category": "module-edge",
    "from": "expr",
@@ -600,71 +371,6 @@
    "reason": "ir -> frontend-support"
   },
   {
-   "id": "module-edge:expr->expr::coerce",
-   "category": "module-edge",
-   "from": "expr",
-   "to": "expr::coerce",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "ir -> executor"
-  },
-  {
-   "id": "module-edge:expr->expr::eval",
-   "category": "module-edge",
-   "from": "expr",
-   "to": "expr::eval",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "ir -> executor"
-  },
-  {
-   "id": "module-edge:expr->expr::json",
-   "category": "module-edge",
-   "from": "expr",
-   "to": "expr::json",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "ir -> executor"
-  },
-  {
-   "id": "module-edge:expr->expr::mysql",
-   "category": "module-edge",
-   "from": "expr",
-   "to": "expr::mysql",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: MySQL frontend extracted behind engine dispatch",
-   "reason": "ir -> dialect-mysql"
-  },
-  {
-   "id": "module-edge:expr->expr::mysql_basic",
-   "category": "module-edge",
-   "from": "expr",
-   "to": "expr::mysql_basic",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: MySQL frontend extracted behind engine dispatch",
-   "reason": "ir -> dialect-mysql"
-  },
-  {
    "id": "module-edge:expr::bind->config",
    "category": "module-edge",
    "from": "expr::bind",
@@ -676,58 +382,6 @@
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
    "reason": "frontend-support -> engine"
-  },
-  {
-   "id": "module-edge:expr::bind->expr::eval",
-   "category": "module-edge",
-   "from": "expr::bind",
-   "to": "expr::eval",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/expr/bind.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "frontend-support -> executor"
-  },
-  {
-   "id": "module-edge:expr::bind->expr::functions",
-   "category": "module-edge",
-   "from": "expr::bind",
-   "to": "expr::functions",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/bind.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "frontend-support -> executor"
-  },
-  {
-   "id": "module-edge:expr::bind->expr::json",
-   "category": "module-edge",
-   "from": "expr::bind",
-   "to": "expr::json",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/expr/bind.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "frontend-support -> executor"
-  },
-  {
-   "id": "module-edge:expr::bind->expr::mysql",
-   "category": "module-edge",
-   "from": "expr::bind",
-   "to": "expr::mysql",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/bind.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: MySQL frontend extracted behind engine dispatch",
-   "reason": "frontend-support -> dialect-mysql"
   },
   {
    "id": "module-edge:expr::bind->mysql_vars",
@@ -796,19 +450,6 @@
    "reason": "planner -> engine"
   },
   {
-   "id": "module-edge:planner->controls",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "controls",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/planner/mod.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "planner -> engine"
-  },
-  {
    "id": "module-edge:planner->ddl",
    "category": "module-edge",
    "from": "planner",
@@ -820,22 +461,6 @@
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
    "reason": "planner -> engine"
-  },
-  {
-   "id": "module-edge:planner->executor",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "executor",
-   "sites": 32,
-   "files": [
-    "crates/trixdb-sql/src/planner/access_path.rs",
-    "crates/trixdb-sql/src/planner/mod.rs",
-    "crates/trixdb-sql/src/planner/physical.rs",
-    "crates/trixdb-sql/src/planner/subquery.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "planner -> executor"
   },
   {
    "id": "module-edge:planner->params",
@@ -920,19 +545,6 @@
    "reason": "planner -> rowstore"
   },
   {
-   "id": "module-edge:planner->simple_plan",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "simple_plan",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/planner/subquery.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "planner -> executor"
-  },
-  {
    "id": "module-edge:planner->subquery_runner",
    "category": "module-edge",
    "from": "planner",
@@ -970,19 +582,6 @@
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
    "reason": "frontend-support -> engine"
-  },
-  {
-   "id": "module-edge:planner::bind->executor",
-   "category": "module-edge",
-   "from": "planner::bind",
-   "to": "executor",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-sql/src/planner/bind.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "frontend-support -> executor"
   },
   {
    "id": "module-edge:planner::bind->planner",
@@ -1141,58 +740,6 @@
    "reason": "dialect-mysql -> engine"
   },
   {
-   "id": "module-edge:simple_plan->config",
-   "category": "module-edge",
-   "from": "simple_plan",
-   "to": "config",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/simple_plan.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
-  },
-  {
-   "id": "module-edge:simple_plan->controls",
-   "category": "module-edge",
-   "from": "simple_plan",
-   "to": "controls",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-sql/src/simple_plan.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
-  },
-  {
-   "id": "module-edge:simple_plan->params",
-   "category": "module-edge",
-   "from": "simple_plan",
-   "to": "params",
-   "sites": 8,
-   "files": [
-    "crates/trixdb-sql/src/simple_plan.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
-   "reason": "executor -> frontend-support"
-  },
-  {
-   "id": "module-edge:simple_plan->planner",
-   "category": "module-edge",
-   "from": "simple_plan",
-   "to": "planner",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/simple_plan.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: planner/executor split along the IR",
-   "reason": "executor -> planner"
-  },
-  {
    "id": "module-edge:statistics->rowstore",
    "category": "module-edge",
    "from": "statistics",
@@ -1323,45 +870,6 @@
    "reason": "executor -> planner"
   },
   {
-   "id": "module-edge:values->catalog",
-   "category": "module-edge",
-   "from": "values",
-   "to": "catalog",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/values.rs"
-   ],
-   "owner_goal": "G11",
-   "removal_milestone": "G11 complete: trixdb-catalog owns neutral schema records and persistence",
-   "reason": "core -> catalog"
-  },
-  {
-   "id": "module-edge:values->expr::json",
-   "category": "module-edge",
-   "from": "values",
-   "to": "expr::json",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/values.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "core -> executor"
-  },
-  {
-   "id": "module-edge:values->mysql_type",
-   "category": "module-edge",
-   "from": "values",
-   "to": "mysql_type",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/values.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: MySQL frontend extracted behind engine dispatch",
-   "reason": "core -> dialect-mysql"
-  },
-  {
    "id": "module-external:constraints->sqlparser",
    "category": "module-external",
    "from": "constraints",
@@ -1427,19 +935,6 @@
    "reason": "catalog -> external"
   },
   {
-   "id": "module-external:planner->DbError::Oracle",
-   "category": "module-external",
-   "from": "planner",
-   "to": "DbError::Oracle",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/planner/recursive.rs"
-   ],
-   "owner_goal": "G09",
-   "removal_milestone": "G09 complete: semantic conditions replace vendor DbError::Oracle/Mysql below the compiler",
-   "reason": "planner -> external"
-  },
-  {
    "id": "module-external:planner->sqlparser",
    "category": "module-external",
    "from": "planner",
@@ -1454,19 +949,6 @@
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
    "reason": "planner -> external"
-  },
-  {
-   "id": "module-external:simple_plan->sqlparser",
-   "category": "module-external",
-   "from": "simple_plan",
-   "to": "sqlparser",
-   "sites": 16,
-   "files": [
-    "crates/trixdb-sql/src/simple_plan.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "executor -> external"
   },
   {
    "id": "module-external:upsert->sqlparser",
@@ -1504,13 +986,13 @@
    "reason": "facade -> sql-monolith is not an allowed edge"
   },
   {
-   "id": "package-edge:trixdb->trixdb-storage",
+   "id": "package-edge:trixdb-engine->trixdb-sql",
    "category": "package-edge",
-   "from": "trixdb",
-   "to": "trixdb-storage",
-   "owner_goal": "G18",
-   "removal_milestone": "G18 complete: facade exposes only the redesigned public API",
-   "reason": "facade -> storage is not an allowed edge"
+   "from": "trixdb-engine",
+   "to": "trixdb-sql",
+   "owner_goal": "G08",
+   "removal_milestone": "G08.B complete: session, binder and lowering ownership leaves trixdb-sql",
+   "reason": "engine still forwards to the legacy aggregate that owns sessions and compilation"
   },
   {
    "id": "package-edge:trixdb-server-mysql->trixdb-sql",
@@ -1531,7 +1013,7 @@
    "reason": "server -> sql-monolith is not an allowed edge"
   }
  ],
- "epoch": 4,
+ "epoch": 5,
  "resets": [
   {
    "epoch": 2,
@@ -1544,6 +1026,10 @@
   {
    "epoch": 4,
    "reason": "embedded rendering entry until the G18 facade exposes it directly (exceptions: facade-reexport trixdb->trixdb_sql::dialect::mysql and ::oracle, owner G18). Also: trixdb_core Diagnostic, Fault, FaultContext, Phase, Retry and Vendor added to the facade public_items allowlist as semantic value types."
+  },
+  {
+   "epoch": 5,
+   "reason": "G08.C closure: servers and facade consume trixdb-engine only, so one direct edge (trixdb-engine -> trixdb-sql, G08.B) replaces their direct dependencies on the aggregate; the facade public surface moved from per-item exceptions into rules.json public_items; entries for deleted modules and removed edges were dropped. Edited by hand without running the checker: the first run must reconcile module-edge and module-external entries with shrink-exceptions."
   }
  ]
 }
