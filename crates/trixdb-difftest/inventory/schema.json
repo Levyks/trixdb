@@ -1,0 +1,795 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trixdb.invalid/crates/trixdb-difftest/inventory/schema.json",
+  "title": "TrixDB dialect compatibility inventory",
+  "description": "Versioned machine-readable coverage inventory for a dialect. One record file exists per dialect alongside crates/trixdb-difftest: oracle.json and mysql.json. The structural JSON Schema is complemented by review/roadmap/inventory.py, which enforces corpus existence, source-reference reachability, state/disposition evidence rules, ledger provenance and cross-profile coverage using the x-* metadata below.",
+  "x-schema-version": "1.0.0",
+  "x-states": [
+    "Unassessed",
+    "Missing",
+    "Partial",
+    "Implemented",
+    "Tested",
+    "Reference verified",
+    "Qualified"
+  ],
+  "x-dispositions": [
+    "in_scope",
+    "outside_boundary",
+    "version_inapplicable",
+    "approved_divergence"
+  ],
+  "x-source-kinds": [
+    "parser_branch",
+    "explicit_refusal",
+    "silent_default_or_todo",
+    "grammar_extension",
+    "advertised_variable_or_capability",
+    "builtin",
+    "dictionary_view_or_column",
+    "codec",
+    "stored_call",
+    "adapter_command"
+  ],
+  "x-trace-kinds": [
+    "callsite",
+    "parser",
+    "grammar_extension",
+    "refusal",
+    "parsed_ignored",
+    "recorded_only",
+    "silent_default",
+    "todo",
+    "unreachable",
+    "advertised_capability",
+    "builtin",
+    "dictionary_view",
+    "codec",
+    "stored_call",
+    "adapter_command",
+    "missing_consumer",
+    "source_comment"
+  ],
+  "x-open-trace-kinds": [
+    "parsed_ignored",
+    "recorded_only",
+    "silent_default",
+    "todo",
+    "unreachable",
+    "missing_consumer"
+  ],
+  "x-dialects": {
+    "oracle": {
+      "families": [
+        "OR01",
+        "OR02",
+        "OR03",
+        "OR04",
+        "OR05",
+        "OR06",
+        "OR07",
+        "OR08",
+        "OR09",
+        "OR10",
+        "OR11",
+        "OR12",
+        "OR13",
+        "OR14",
+        "OR15",
+        "OR16",
+        "OR17",
+        "OR18",
+        "OR19",
+        "OR20",
+        "OR21",
+        "OR22",
+        "OR23",
+        "OR24",
+        "OR25",
+        "OR26",
+        "OR27",
+        "OR28",
+        "OR29",
+        "OR30"
+      ],
+      "required_profiles": [
+        "oracle-11g",
+        "oracle-23free"
+      ],
+      "corpus_glob": "*.sql"
+    },
+    "mysql": {
+      "families": [
+        "MY01",
+        "MY02",
+        "MY03",
+        "MY04",
+        "MY05",
+        "MY06",
+        "MY07",
+        "MY08",
+        "MY09",
+        "MY10",
+        "MY11",
+        "MY12",
+        "MY13",
+        "MY14",
+        "MY15",
+        "MY16",
+        "MY17",
+        "MY18",
+        "MY19",
+        "MY20",
+        "MY21",
+        "MY22",
+        "MY23",
+        "MY24",
+        "MY25",
+        "MY26",
+        "MY27",
+        "MY28",
+        "MY29",
+        "MY30",
+        "MY31",
+        "MY32",
+        "MY33",
+        "MY34"
+      ],
+      "required_profiles": [
+        "mysql-8.4"
+      ],
+      "corpus_glob": "mysql/*.sql"
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "dialect",
+    "implementation_revision",
+    "evidence_manifest_revision",
+    "profiles",
+    "manual_sections",
+    "entries",
+    "source_inventory",
+    "ledger_sources"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "dialect": {
+      "enum": [
+        "oracle",
+        "mysql"
+      ]
+    },
+    "implementation_revision": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Binary/source revision whose behavior the inventory describes. A documentation-only change must not alter this field."
+    },
+    "evidence_manifest_revision": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Revision of the evidence manifest/inventory record itself, tracked separately from implementation_revision."
+    },
+    "profiles": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/profile"
+      }
+    },
+    "manual_sections": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/manual_section"
+      }
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    },
+    "source_inventory": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/source_surface"
+      }
+    },
+    "ledger_sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ledger_source"
+      }
+    }
+  },
+  "$defs": {
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "release",
+        "edition",
+        "compatibility",
+        "manual",
+        "platform",
+        "settings",
+        "image",
+        "driver",
+        "reference"
+      ],
+      "properties": {
+        "release": {
+          "type": "string",
+          "minLength": 1
+        },
+        "edition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "compatibility": {
+          "type": "string",
+          "minLength": 1
+        },
+        "manual": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "title",
+            "revision",
+            "url"
+          ],
+          "properties": {
+            "title": {
+              "type": "string",
+              "minLength": 1
+            },
+            "revision": {
+              "type": "string",
+              "minLength": 1
+            },
+            "url": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        },
+        "settings": {
+          "type": "object",
+          "minProperties": 1
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ref",
+            "digest"
+          ],
+          "properties": {
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            },
+            "digest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "driver": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "build"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "build": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "reference": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "banner",
+            "probe_command",
+            "artifact_directory",
+            "artifacts",
+            "blockers"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "available",
+                "unavailable",
+                "unverified"
+              ]
+            },
+            "banner": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "probe_command": {
+              "type": "string",
+              "minLength": 1
+            },
+            "artifact_directory": {
+              "type": "string",
+              "minLength": 1
+            },
+            "artifacts": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "blockers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "manual_section": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "profile",
+        "title",
+        "url"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "source_ref": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?![/\\\\])(?!.*\\.\\.).+$"
+    },
+    "trace_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "ref"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "callsite",
+            "parser",
+            "grammar_extension",
+            "refusal",
+            "parsed_ignored",
+            "recorded_only",
+            "silent_default",
+            "todo",
+            "unreachable",
+            "advertised_capability",
+            "builtin",
+            "dictionary_view",
+            "codec",
+            "stored_call",
+            "adapter_command",
+            "missing_consumer",
+            "source_comment"
+          ]
+        },
+        "ref": {
+          "$ref": "#/$defs/source_ref"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "probe_id",
+        "outcome"
+      ],
+      "properties": {
+        "probe_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "reference_release",
+        "reference_banner",
+        "image_digest",
+        "driver",
+        "command",
+        "artifact",
+        "checksum",
+        "implementation_revision",
+        "evidence_manifest_revision",
+        "observations"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "reference",
+            "independent_model",
+            "fault_oracle"
+          ]
+        },
+        "reference_release": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reference_banner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "image_digest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "driver": {
+          "type": "string",
+          "minLength": 1
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifact": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checksum": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "implementation_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence_manifest_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "wire_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/observation"
+          }
+        }
+      }
+    },
+    "disposition_justification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "reference",
+        "user_visible_behavior",
+        "approval",
+        "rejection_tests"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reference": {
+          "type": "string",
+          "minLength": 1
+        },
+        "user_visible_behavior": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approval": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rejection_tests": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "ledger_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "line",
+        "case_id"
+      ],
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "family",
+        "profile",
+        "state",
+        "disposition",
+        "contract",
+        "owner",
+        "paths",
+        "manual_section",
+        "source_ref",
+        "case_ids",
+        "zero_case",
+        "evidence",
+        "implementation_trace",
+        "gap"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(OR|MY)[0-9]{2}\\.[a-z0-9_]+(\\.[a-z0-9_]+)*$"
+        },
+        "family": {
+          "type": "string",
+          "pattern": "^(OR|MY)[0-9]{2}$"
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "enum": [
+            "Unassessed",
+            "Missing",
+            "Partial",
+            "Implemented",
+            "Tested",
+            "Reference verified",
+            "Qualified"
+          ]
+        },
+        "disposition": {
+          "enum": [
+            "in_scope",
+            "outside_boundary",
+            "version_inapplicable",
+            "approved_divergence"
+          ]
+        },
+        "contract": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-z][a-z0-9-]+$"
+          }
+        },
+        "manual_section": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_ref": {
+          "$ref": "#/$defs/source_ref"
+        },
+        "case_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "zero_case": {
+          "type": "boolean"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        },
+        "implementation_trace": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/trace_item"
+          }
+        },
+        "gap": {
+          "type": "string",
+          "minLength": 1
+        },
+        "disposition_justification": {
+          "$ref": "#/$defs/disposition_justification"
+        },
+        "ledger_refs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ledger_ref"
+          }
+        }
+      }
+    },
+    "source_surface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "ref",
+        "entry_ids",
+        "reachable"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "parser_branch",
+            "explicit_refusal",
+            "silent_default_or_todo",
+            "grammar_extension",
+            "advertised_variable_or_capability",
+            "builtin",
+            "dictionary_view_or_column",
+            "codec",
+            "stored_call",
+            "adapter_command"
+          ]
+        },
+        "ref": {
+          "$ref": "#/$defs/source_ref"
+        },
+        "entry_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "reachable": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "ledger_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "profile",
+        "attribution"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "type": "string",
+          "minLength": 1
+        },
+        "historical_format": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
