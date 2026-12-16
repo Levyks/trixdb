@@ -1059,7 +1059,10 @@ impl Session {
     /// The active scope identity, if any. One session has at most one active
     /// transaction scope; guards and SQL settlement refer to this same state.
     pub fn active_scope_id(&self) -> Option<trixdb_core::ScopeId> {
-        self.txn_scope.active_scope_id()
+        match self.txn_scope {
+            trixdb_core::TxnState::Active { scope_id, .. } => Some(scope_id),
+            _ => None,
+        }
     }
 
     /// Begin one explicit transaction scope for an owning guard (G18.B/C).
@@ -1075,8 +1078,7 @@ impl Session {
             ));
         }
         self.enter_explicit_scope()?;
-        self.txn_scope
-            .active_scope_id()
+        self.active_scope_id()
             .ok_or_else(|| DbError::Internal("explicit scope did not become active".into()))
     }
 
