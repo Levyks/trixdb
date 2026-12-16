@@ -673,16 +673,17 @@ pub(crate) fn access_plan(
 ) -> trixdb_compiler_port::AccessPlan {
     let mut plan = trixdb_compiler_port::AccessPlan::default();
     for (schema, name) in relations(statement, context) {
-        if let Some(target) =
-            resolved_relation_target(catalog, &schema, &name, trixdb_compiler_port::AccessAction::Select)
+        if let Some(target) = resolved_relation_target(
+            catalog,
+            &schema,
+            &name,
+            trixdb_compiler_port::AccessAction::Select,
+        ) && !plan
+            .relations
+            .iter()
+            .any(|seen| seen.schema == target.schema && seen.name == target.name)
         {
-            if !plan
-                .relations
-                .iter()
-                .any(|seen| seen.schema == target.schema && seen.name == target.name)
-            {
-                plan.relations.push(target);
-            }
+            plan.relations.push(target);
         }
     }
     for (schema, name) in sequences(statement, context) {

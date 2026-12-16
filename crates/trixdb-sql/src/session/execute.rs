@@ -1457,7 +1457,7 @@ impl Session {
                                 error,
                                 DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                             ) {
-                                self.mark_invalidated(&error);
+                                self.mark_invalidated(error);
                             }
                             return Err(ddl_commit.expect_err("error branch"));
                         }
@@ -1753,14 +1753,13 @@ impl Session {
                 slots: Some(&statement_slots),
             };
             let planned = query_program.open(&ctx);
-            planned.map(|planned| {
+            planned.inspect(|_planned| {
                 // Locking reads complete and adopt locks before publishing rows.
                 if let Some(handle) = Some(lock_handle)
-                    && let Some(_) = ctx.for_update
+                    && ctx.for_update.is_some()
                 {
                     let _ = handle;
                 }
-                planned
             })
         };
         let result = result.and_then(|planned| {

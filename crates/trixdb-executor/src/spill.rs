@@ -30,10 +30,15 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(path)?;
     windows_private::restrict_dir(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
 }
 
 #[cfg(unix)]
@@ -47,7 +52,7 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn create_private_file(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -56,6 +61,15 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
         .open(path)?;
     windows_private::restrict_file(path)?;
     Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 #[cfg(windows)]

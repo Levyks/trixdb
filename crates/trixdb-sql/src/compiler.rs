@@ -106,6 +106,7 @@ impl Compiler for SqlCompiler {
             .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_column_default(
         &self,
         catalog: &trixdb_catalog::CatalogState,
@@ -773,11 +774,7 @@ fn compile_query(input: CompileInput<'_>) -> Result<Arc<Program>, DbError> {
         language_epoch: 1,
         modes: trixdb_ir::ModeBits(input.context.modes.into()),
         collation: input.context.collation_version,
-        bind_types: input
-            .parameters
-            .iter()
-            .cloned()
-            .collect::<Vec<Option<DataType>>>(),
+        bind_types: input.parameters.to_vec(),
     };
     let objects = collect_objects(&parsed.statement, &bind_config, catalog);
     let validity = Validity {

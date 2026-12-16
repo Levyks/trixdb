@@ -200,7 +200,7 @@ impl Session {
                     DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                 ) =>
             {
-                self.mark_invalidated(&error);
+                self.mark_invalidated(error);
             }
             Err(_) => {
                 let _ = self
@@ -272,7 +272,7 @@ impl Session {
                     DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
                 ) =>
             {
-                self.mark_invalidated(&error);
+                self.mark_invalidated(error);
             }
             Err(_) => {
                 let _ = self

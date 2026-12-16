@@ -1662,6 +1662,7 @@ pub fn create_table_as_select(
 /// `CREATE MATERIALIZED VIEW name AS query`: a table holding the query's rows,
 /// with the query kept so `DBMS_MVIEW.REFRESH` can rebuild them. The view is
 /// never refreshed on its own: it is the `ON DEMAND` kind.
+#[allow(clippy::too_many_arguments)]
 pub fn create_materialized_view(
     txn: &mut Transaction,
     storage: &Storage,
@@ -3412,6 +3413,7 @@ fn validate_unique_constraint_rows(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn alter_set_constraint_state(
     txn: &mut Transaction,
     storage: &Storage,
@@ -3966,6 +3968,7 @@ fn backfill_index_entries_only(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn alter_add_constraints(
     txn: &mut Transaction,
     storage: &Storage,

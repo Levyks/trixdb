@@ -1299,10 +1299,15 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
         .create(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
     windows_private::restrict_dir(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
 }
 
 #[cfg(unix)]
@@ -1311,10 +1316,15 @@ fn create_private_staging_dir(path: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn create_private_staging_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir(path)?;
     windows_private::restrict_dir(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_private_staging_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)
 }
 
 #[cfg(unix)]
@@ -1327,7 +1337,7 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn create_private_file(path: &Path) -> std::io::Result<File> {
     let file = fs::OpenOptions::new()
         .write(true)
@@ -1335,6 +1345,14 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
         .open(path)?;
     windows_private::restrict_file(path)?;
     Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 #[cfg(windows)]

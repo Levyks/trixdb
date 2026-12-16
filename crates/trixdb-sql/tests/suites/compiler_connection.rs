@@ -57,6 +57,7 @@ impl Compiler for CountingCompiler {
         self.inner.compile_generated_column(catalog, table, column, sql, creation)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_column_default(
         &self,
         catalog: &trixdb_catalog::CatalogState,

@@ -190,6 +190,7 @@ pub trait Compiler: Send + Sync {
 
     /// Bind and instantiate one column default for this statement clock and
     /// caller session configuration.
+    #[allow(clippy::too_many_arguments)]
     fn compile_column_default(
         &self,
         catalog: &CatalogState,

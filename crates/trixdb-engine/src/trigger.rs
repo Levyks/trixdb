@@ -106,6 +106,7 @@ pub fn header(
 }
 
 /// Compile and cache the body of a stored trigger on first use.
+#[allow(clippy::result_large_err)]
 pub fn body(
     unit: &ProgramUnitDef,
     compiler: &dyn TriggerCompiler,

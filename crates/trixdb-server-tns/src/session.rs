@@ -456,10 +456,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                 .map_err(db_error)?
         };
 
-        if self.read_only {
-            if matches!(request.input, Input::Batch(_)) || !analysis.read_only {
-                return Err(read_only_error());
-            }
+        if self.read_only
+            && (matches!(request.input, Input::Batch(_)) || !analysis.read_only)
+        {
+            return Err(read_only_error());
         }
 
         // Named binds only: a numeric label is already what the engine shows.

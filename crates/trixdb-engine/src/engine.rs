@@ -60,6 +60,12 @@ pub struct SchemaAdmissionGate {
     cvar: std::sync::Condvar,
 }
 
+impl Default for SchemaAdmissionGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SchemaAdmissionGate {
     pub fn new() -> Self {
         Self {

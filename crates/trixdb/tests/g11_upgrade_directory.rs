@@ -146,12 +146,12 @@ fn inspection_is_non_mutating_and_aliases_are_rejected() {
 }
 
 fn set_tree_readonly(root: &Path, readonly: bool) {
-    fn walk(root: &Path, dir: &Path, readonly: bool) {
+    fn walk(_root: &Path, dir: &Path, readonly: bool) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
             if path.is_dir() {
-                walk(root, &path, readonly);
+                walk(_root, &path, readonly);
             }
             let mut permissions = std::fs::metadata(&path).unwrap().permissions();
             #[cfg(unix)]
