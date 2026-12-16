@@ -163,3 +163,27 @@ fn reset_keeps_a_host_read_only_restriction() {
     s.reset().unwrap();
     assert!(s.execute("INSERT INTO t VALUES (1)", &[]).is_err());
 }
+
+/// INSERT and MERGE report matched and changed rows too (unrun, G20.C).
+#[test]
+fn insert_and_merge_report_matched_and_changed_rows() {
+    let db = trixdb::Database::in_memory().unwrap();
+    let mut session = db.session_with(trixdb::SessionConfig::oracle()).unwrap();
+    session.execute("CREATE TABLE m (id INT PRIMARY KEY, v INT)", &[]).unwrap();
+    let inserted = session.execute("INSERT INTO m VALUES (1, 1)", &[]).unwrap();
+    let trixdb::Outcome::Mutation(inserted) = inserted.outcome else {
+        panic!("mutation outcome")
+    };
+    assert_eq!((inserted.matched, inserted.changed), (Some(1), Some(1)));
+    let merged = session
+        .execute(
+            "MERGE INTO m USING (SELECT 1 AS id FROM dual) s ON (m.id = s.id) \
+             WHEN MATCHED THEN UPDATE SET m.v = 1",
+            &[],
+        )
+        .unwrap();
+    let trixdb::Outcome::Mutation(merged) = merged.outcome else {
+        panic!("mutation outcome")
+    };
+    assert_eq!((merged.matched, merged.changed), (Some(1), Some(0)));
+}
