@@ -247,7 +247,8 @@ pub fn scan_table_rows(
                 if let Some(instr) = instr {
                     instr.stats.count(&instr.stats.index_scans, 1);
                 }
-                scan_index_range(view, table, partition.id, index, (start, end), read, &mut out)?;
+                let range = (start.as_slice(), end.as_slice());
+                scan_index_range(view, table, partition.id, index, range, read, &mut out)?;
             }
         }
     }
