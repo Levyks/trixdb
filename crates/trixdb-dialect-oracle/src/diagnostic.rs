@@ -13,7 +13,7 @@ use trixdb_core::{
 
 /// Version and mode inputs of the Oracle renderer. Empty today; every Oracle
 /// number below is the one the current profile reports.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OracleProfile;
 

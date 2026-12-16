@@ -137,7 +137,7 @@ pub struct JoinExec<E: VolcanoExpr> {
     examined: u64,
 }
 
-impl<E: VolcanoExpr> JoinExec<E> {
+impl<E: VolcanoExpr> JoinExec::<E> {
     pub fn new(
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
@@ -228,7 +228,7 @@ impl<E: VolcanoExpr> JoinExec<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for JoinExec<E> {
+impl<E: VolcanoExpr> Executor for JoinExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -346,7 +346,7 @@ const JOIN_CHUNK_BYTES: usize = 256 * 1024;
 /// stops and seeks. A skipped entry costs a few percent of a seek.
 pub(crate) const SWEEP_SKIPS_PER_KEY: u64 = 4;
 
-impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
+impl<E: VolcanoExpr> IndexedNestedLoopExec::<E> {
     pub fn new(
         left: Box<dyn Executor + 'static>,
         access: Box<dyn InlAccess>,
@@ -536,7 +536,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec<E> {
+impl<E: VolcanoExpr> Executor for IndexedNestedLoopExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -675,7 +675,7 @@ pub struct MergeJoinExec<E: VolcanoExpr> {
     examined: u64,
 }
 
-impl<E: VolcanoExpr> MergeJoinExec<E> {
+impl<E: VolcanoExpr> MergeJoinExec::<E> {
     pub fn new(
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
@@ -792,7 +792,7 @@ impl<E: VolcanoExpr> MergeJoinExec<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for MergeJoinExec<E> {
+impl<E: VolcanoExpr> Executor for MergeJoinExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -1017,7 +1017,7 @@ pub struct HashJoinExec<E: VolcanoExpr> {
     examined: u64,
 }
 
-impl<E: VolcanoExpr> HashJoinExec<E> {
+impl<E: VolcanoExpr> HashJoinExec::<E> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         left: Box<dyn Executor>,
@@ -1275,7 +1275,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
+impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }

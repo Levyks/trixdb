@@ -32,7 +32,7 @@ pub struct SemiJoinExec<E: VolcanoExpr> {
     examined: u64,
 }
 
-impl<E: VolcanoExpr> SemiJoinExec<E> {
+impl<E: VolcanoExpr> SemiJoinExec::<E> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         input: Box<dyn Executor>,
@@ -158,7 +158,7 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for SemiJoinExec<E> {
+impl<E: VolcanoExpr> Executor for SemiJoinExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         self.input.schema()
     }

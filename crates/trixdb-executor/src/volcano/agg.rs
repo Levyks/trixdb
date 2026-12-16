@@ -27,7 +27,7 @@ pub struct HashAggregateExec<E: VolcanoExpr> {
     limits: OperatorLimits,
 }
 
-impl<E: VolcanoExpr> HashAggregateExec<E> {
+impl<E: VolcanoExpr> HashAggregateExec::<E> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         input: Box<dyn Executor>,
@@ -109,7 +109,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 return Ok(());
             }
             let mut row_count = 0usize;
-            let mut states: Vec<AggState<E>> = self.aggregates.iter().map(AggState<E>::new).collect();
+            let mut states: Vec<AggState<E>> = self.aggregates.iter().map(AggState::<E>::new).collect();
             let mut base_row = Row::new(vec![Value::Null; self.input_width]);
             let mut saw_row = false;
             // Drain pushes rows through the input — scans reuse one scratch
@@ -147,7 +147,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             // for an empty input: COUNT(*) is zero, everything else NULL.
             let aggregate_values = states
                 .iter()
-                .map(AggState<E>::finish)
+                .map(AggState::<E>::finish)
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(having) = &self.having
                 && having.eval_group(&base_row, &aggregate_values)?.truthy() != Some(true)
@@ -288,7 +288,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                             groups.push((
                                 vec![Value::Int64(key)],
                                 representative,
-                                aggregates.iter().map(AggState<E>::new).collect(),
+                                aggregates.iter().map(AggState::<E>::new).collect(),
                             ));
                             int_map.insert(key, index);
                             index
@@ -303,7 +303,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                             groups.push((
                                 vec![Value::Null],
                                 representative,
-                                aggregates.iter().map(AggState<E>::new).collect(),
+                                aggregates.iter().map(AggState::<E>::new).collect(),
                             ));
                             null_group = Some(index);
                             index
@@ -329,7 +329,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                             groups.push((
                                 vec![owned_key],
                                 representative,
-                                aggregates.iter().map(AggState<E>::new).collect(),
+                                aggregates.iter().map(AggState::<E>::new).collect(),
                             ));
                             str_map.insert(s.clone(), index);
                             index
@@ -344,7 +344,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                             groups.push((
                                 vec![Value::Null],
                                 representative,
-                                aggregates.iter().map(AggState<E>::new).collect(),
+                                aggregates.iter().map(AggState::<E>::new).collect(),
                             ));
                             null_group = Some(index);
                             index
@@ -369,7 +369,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                                 groups.push((
                                     key,
                                     representative,
-                                    aggregates.iter().map(AggState<E>::new).collect(),
+                                    aggregates.iter().map(AggState::<E>::new).collect(),
                                 ));
                                 hash_table.entry(hash).or_default().push(index);
                                 index
@@ -400,7 +400,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                         groups.push((
                             key,
                             representative,
-                            aggregates.iter().map(AggState<E>::new).collect(),
+                            aggregates.iter().map(AggState::<E>::new).collect(),
                         ));
                         hash_table.entry(hash).or_default().push(index);
                         index
@@ -421,7 +421,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             groups.push((
                 Vec::new(),
                 base,
-                self.aggregates.iter().map(AggState<E>::new).collect(),
+                self.aggregates.iter().map(AggState::<E>::new).collect(),
             ));
         }
         let _ = row_count;
@@ -429,7 +429,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
         for (_, base_row, states) in groups {
             let aggregate_values = states
                 .iter()
-                .map(AggState<E>::finish)
+                .map(AggState::<E>::finish)
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(having) = &self.having
                 && having.eval_group(&base_row, &aggregate_values)?.truthy() != Some(true)
@@ -450,7 +450,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for HashAggregateExec<E> {
+impl<E: VolcanoExpr> Executor for HashAggregateExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -515,7 +515,7 @@ struct KeepState<E: VolcanoExpr> {
     inner: AggState<E>,
 }
 
-impl<E: VolcanoExpr> KeepState<E> {
+impl<E: VolcanoExpr> KeepState::<E> {
     fn update(&mut self, spec: &AggregateSpec<E>, row: &Row) -> Result<(), DbError> {
         let Some(ordered) = spec.ordered.as_deref() else {
             return Ok(());
@@ -544,7 +544,7 @@ impl<E: VolcanoExpr> KeepState<E> {
             ordering == std::cmp::Ordering::Greater
         } || self.best.is_none();
         if better {
-            self.inner = AggState<E>::new(&self.inner_spec);
+            self.inner = AggState::<E>::new(&self.inner_spec);
             self.best = Some(keys);
         } else if ordering != std::cmp::Ordering::Equal {
             return Ok(());
@@ -562,7 +562,7 @@ struct OrderedState<E: VolcanoExpr> {
 /// Oracle's `VARCHAR2` limit on a `LISTAGG` result.
 const LISTAGG_LIMIT: usize = 4000;
 
-impl<E: VolcanoExpr> OrderedState<E> {
+impl<E: VolcanoExpr> OrderedState::<E> {
     fn sorted(&self) -> Vec<&(Vec<Value>, Value)> {
         let mut items: Vec<_> = self.items.iter().collect();
         let domains: Vec<_> = self
@@ -631,21 +631,21 @@ impl<E: VolcanoExpr> OrderedState<E> {
     }
 }
 
-impl<E: VolcanoExpr> AggState<E> {
+impl<E: VolcanoExpr> AggState::<E> {
     pub(super) fn new(spec: &AggregateSpec<E>) -> Self {
         let input_column = spec.arg.as_ref().map(|arg| arg.column_index());
         let keep = match spec.func {
             AggregateFunc::Keep { first, inner } => {
-                let inner_spec = AggregateSpec<E> {
+                let inner_spec = AggregateSpec::<E> {
                     func: inner.aggregate(),
                     arg: spec.arg.clone(),
                     distinct: spec.distinct,
                     ordered: None,
                 };
-                Some(Box::new(KeepState<E> {
+                Some(Box::new(KeepState::<E> {
                     first,
                     best: None,
-                    inner: AggState<E>::new(&inner_spec),
+                    inner: AggState::<E>::new(&inner_spec),
                     inner_spec,
                 }))
             }
@@ -669,7 +669,7 @@ impl<E: VolcanoExpr> AggState<E> {
             distinct_seen: Vec::new(),
             distinct_buckets: FxHashMap::default(),
             ordered: spec.ordered.as_deref().map(|ordered| {
-                Box::new(OrderedState<E> {
+                Box::new(OrderedState::<E> {
                     spec: ordered.clone(),
                     items: Vec::new(),
                 })

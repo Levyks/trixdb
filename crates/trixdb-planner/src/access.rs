@@ -527,7 +527,7 @@ fn enforced(
 ) -> bool {
     let mut stats = ExactStats::default();
     if force_base
-        || !collect_exact(predicate, table, exact, &mut stats)
+        || !collect_exact(predicate.as_ref(), table, exact, &mut stats)
         || stats.total == 0
         || stats.columns.len() != 1
     {

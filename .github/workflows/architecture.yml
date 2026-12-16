@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Levyks/tnswire
-          ref: trixdb-v2
+          ref: b80b4617d590c49cea44458c291b5d900126369d
           path: tnswire
       - name: Add the wasm target
         run: rustup target add wasm32-unknown-unknown
@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Levyks/tnswire
-          ref: trixdb-v2
+          ref: b80b4617d590c49cea44458c291b5d900126369d
           path: tnswire
       - name: Add the wasm target
         run: rustup target add wasm32-unknown-unknown
@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Levyks/tnswire
-          ref: trixdb-v2
+          ref: b80b4617d590c49cea44458c291b5d900126369d
           path: tnswire
       - name: Facade surface
         working-directory: trixdb

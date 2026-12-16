@@ -7668,7 +7668,7 @@ crate::raise::user_exception_with_code(code, exc_name)
             assert!(matches!(&out[0].value, VarValue::Scalar(Value::Varchar(s)) if s == "two"));
 
             let err_block = "DECLARE n INT := 9; BEGIN CASE n WHEN 1 THEN NULL; END CASE; END;";
-            let err = execute_block_with_host(&mut host, err_block, &[]).unwrap_err();
+            let err = execute_block_with_host(&mut host, err_block, &[]).err().unwrap();
             assert_eq!(crate::code(&err), 6592);
         }
 

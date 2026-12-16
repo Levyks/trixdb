@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 trixdb-core.workspace = true
-trixdb-engine = { workspace = true, default-features = false }
+trixdb-engine.workspace = true
 
 [dependencies.trixdb-server-tns]
 workspace = true

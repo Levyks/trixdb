@@ -11,7 +11,7 @@ pub use trixdb_ir::dialect::{
 
 use std::borrow::Cow;
 
-use sqlparser::ast::{BinaryOperator, Expr, Ident, Query};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, TableFactor};
 use trixdb_core::Dialect;
 use trixdb_frontend_support::script::ProceduralEntry;
 use trixdb_frontend_support::ddl::{ColumnChange, ColumnSpec, ConstraintSpec};
@@ -165,6 +165,18 @@ impl Frontend {
                 }
             }
             Self::MySql(_) => Ok(Cow::Borrowed(query)),
+        }
+    }
+
+    /// The derived table a table factor lowers to in this frontend.
+    pub fn lower_table_factor<S: RelationShapes>(
+        &self,
+        factor: &TableFactor,
+        shapes: &S,
+    ) -> Result<Option<TableFactor>, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::pivot::lower(factor, shapes),
+            Self::MySql(_) => Ok(None),
         }
     }
 

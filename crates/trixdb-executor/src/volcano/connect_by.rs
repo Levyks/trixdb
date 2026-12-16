@@ -54,7 +54,7 @@ struct ConnectByFrame {
     path_values: Vec<Value>,
 }
 
-impl<E: VolcanoExpr> ConnectByExec<E> {
+impl<E: VolcanoExpr> ConnectByExec::<E> {
     pub fn new(
         input: Box<dyn Executor>,
         condition: E,
@@ -216,9 +216,9 @@ impl<E: VolcanoExpr> ConnectByExec<E> {
             .enumerate()
             .map(|(at, path)| {
                 Ok(match (path, parent) {
-                    (HierarchyPath<E>::Root(_), Some(parent)) => parent[at].clone(),
-                    (HierarchyPath<E>::Root(expr), None) => expr.eval_row(base)?,
-                    (HierarchyPath<E>::Path(expr, separator), parent) => {
+                    (HierarchyPath::<E>::Root(_), Some(parent)) => parent[at].clone(),
+                    (HierarchyPath::<E>::Root(expr), None) => expr.eval_row(base)?,
+                    (HierarchyPath::<E>::Path(expr, separator), parent) => {
                         let mut text = match parent {
                             Some(parent) => E::display(&parent[at]),
                             None => String::new(),
@@ -320,7 +320,7 @@ impl<E: VolcanoExpr> ConnectByExec<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for ConnectByExec<E> {
+impl<E: VolcanoExpr> Executor for ConnectByExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }

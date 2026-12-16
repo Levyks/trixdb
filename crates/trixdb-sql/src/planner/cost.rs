@@ -72,7 +72,7 @@ fn estimate_scan(
             (BinaryOp::And, _, _) => pending.extend([left, right]),
             (BinaryOp::Eq, ExprKind::Column { index, data_type, .. }, ExprKind::Literal(value))
             | (BinaryOp::Eq, ExprKind::Literal(value), ExprKind::Column { index, data_type, .. }) => {
-                if let Some(column) = stats.columns.get(*index) {
+                if let Some(column) = stats.columns.get(index) {
                     let value = trixdb_core::Domain::from_data_type(data_type)
                         .ok()
                         .and_then(|domain| trixdb_core::probe_domain_key(data_type, &domain, value));

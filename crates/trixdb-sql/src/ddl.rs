@@ -1281,7 +1281,7 @@ pub fn create_view(
         }
         let mut column =
             ColumnDef::visible(column_name.clone(), runtime.data_type.clone(), runtime.nullable)?;
-        if mysql_inferred && runtime.name != column_name {
+        if inferred_fold && runtime.name != column_name {
             column.spelling = runtime.name.clone();
         }
         columns.push(column);

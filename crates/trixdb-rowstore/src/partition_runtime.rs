@@ -12,8 +12,8 @@ use trixdb_core::{DbError, IntervalUnit, PartitionMeta};
 pub const MICROS_PER_HOUR: i64 = 3_600_000_000;
 /// Microseconds in one UTC day. TrixDB timestamps do not model leap seconds.
 pub const MICROS_PER_DAY: i64 = 86_400_000_000;
-const MICROS_PER_MINUTE: i64 = 60_000_000;
-const MICROS_PER_SECOND: i64 = 1_000_000;
+pub const MICROS_PER_MINUTE: i64 = 60_000_000;
+pub const MICROS_PER_SECOND: i64 = 1_000_000;
 const EPOCH_YEAR: i64 = 1970;
 
 fn partition_error(message: impl Into<String>) -> DbError {
@@ -359,7 +359,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 
 /// Converts a proleptic Gregorian civil date to days since 1970-01-01.
 /// The caller is responsible for ensuring that the date is valid.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let adjusted_year = if month <= 2 { year - 1 } else { year };
     let era = adjusted_year.div_euclid(400);
     let year_of_era = adjusted_year - era * 400;

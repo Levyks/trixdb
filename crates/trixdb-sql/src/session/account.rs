@@ -303,7 +303,7 @@ impl Session {
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;
         self.stat_savepoints.clear();
-        self.session_isolation = self.config.semantics().default_isolation;
+        self.session_isolation = self.language.semantics().default_isolation;
         self.txn_isolation = None;
         self.txn_read_only = false;
         self.temp_rows.clear();

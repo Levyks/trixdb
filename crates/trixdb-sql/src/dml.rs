@@ -2469,10 +2469,10 @@ impl<'a> DmlSubqueryEval<'a> {
         Ok(values)
     }
 
-    fn eval<'a>(
+    fn eval<'e>(
         &mut self,
         txn: &Transaction,
-        expr: impl Into<ExprRef<'a>>,
+        expr: impl Into<ExprRef<'e>>,
         row: &Row,
     ) -> Result<Value, DbError> {
         let expr = expr.into();

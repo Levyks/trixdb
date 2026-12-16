@@ -1050,7 +1050,7 @@ impl Domain {
     /// Equality of two already-coerced grouping or join keys in this domain.
     pub fn eq_grouped(&self, left: &Value, right: &Value) -> bool {
         match (left.is_null(), right.is_null()) {
-            (true, true) => true,
+            (true, true) => return true,
             (false, false) => {}
             _ => return false,
         }

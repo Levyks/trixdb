@@ -746,10 +746,8 @@ impl Session {
             }
         };
         if let Some(plan) = &prepared_simple {
-            for (meta, data_type) in parameters
-                .iter_mut()
-                .zip(plan.bind_data_types(parameters.len()))
-            {
+            let inferred_types = plan.bind_data_types(parameters.len());
+            for (meta, data_type) in parameters.iter_mut().zip(inferred_types) {
                 if meta.data_type.is_none() {
                     meta.data_type = data_type;
                 }

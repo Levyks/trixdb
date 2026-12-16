@@ -6,6 +6,7 @@ use sqlparser::ast::{
     BinaryOperator, DataType as SqlDataType, Expr, UnaryOperator, Value as SqlValue,
 };
 use trixdb_core::{DbError, IntervalUnit, PartitionMeta};
+use trixdb_ir::CompareOp;
 pub use trixdb_rowstore::partition_runtime::*;
 
 /// Extracts safe partition-pruning bounds from a complete WHERE expression.

@@ -1567,8 +1567,6 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "opensrv-mysql"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148ab944991b0a33be74d2636a815268974578812a9e4cf7dc785325e858154"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -2687,9 +2685,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "trixdb-core",
+ "trixdb-engine",
  "trixdb-server-mysql",
  "trixdb-server-tns",
- "trixdb-sql",
  "trixdb-storage",
 ]
 
@@ -2699,7 +2697,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "trixdb-core",
- "trixdb-ir",
  "trixdb-storage",
 ]
 
@@ -2719,6 +2716,7 @@ dependencies = [
  "sqlparser",
  "trixdb-catalog",
  "trixdb-core",
+ "trixdb-frontend-support",
  "trixdb-ir",
 ]
 
@@ -2729,6 +2727,7 @@ dependencies = [
  "sqlparser",
  "trixdb-catalog",
  "trixdb-core",
+ "trixdb-frontend-support",
  "trixdb-ir",
 ]
 
@@ -2758,6 +2757,7 @@ dependencies = [
  "trixdb-dialect-mysql",
  "trixdb-dialect-oracle",
  "trixdb-executor",
+ "trixdb-frontend-support",
  "trixdb-ir",
  "trixdb-planner",
  "trixdb-rowstore",
@@ -2777,10 +2777,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-frontend-support"
+version = "0.1.0"
+dependencies = [
+ "sqlparser",
+ "trixdb-core",
+ "trixdb-ir",
+]
+
+[[package]]
 name = "trixdb-ir"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "chrono-tz",
+ "getrandom 0.2.17",
+ "rand 0.8.8",
+ "regex",
  "serde",
+ "serde_json",
  "trixdb-core",
 ]
 
@@ -2817,7 +2832,7 @@ dependencies = [
  "tokio",
  "tracing",
  "trixdb-core",
- "trixdb-sql",
+ "trixdb-engine",
 ]
 
 [[package]]
@@ -2826,12 +2841,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "sqlparser",
  "tnswire",
  "tokio",
  "tracing",
  "trixdb-core",
- "trixdb-sql",
+ "trixdb-engine",
 ]
 
 [[package]]
@@ -2840,14 +2854,12 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "chrono",
- "chrono-tz",
  "getrandom 0.2.17",
  "pbkdf2",
  "postcard",
  "rand 0.8.8",
  "regex",
  "serde",
- "serde_json",
  "sha1",
  "sha2",
  "sqlparser",
@@ -2859,6 +2871,7 @@ dependencies = [
  "trixdb-dialect-mysql",
  "trixdb-dialect-oracle",
  "trixdb-executor",
+ "trixdb-frontend-support",
  "trixdb-ir",
  "trixdb-planner",
  "trixdb-rowstore",

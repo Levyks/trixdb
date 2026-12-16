@@ -116,7 +116,7 @@ pub(crate) fn reduce_outer_joins<P: PlanPayload>(
     let rejected = |from: usize, to: usize| {
         filters
             .iter()
-            .any(|filter| rejects_nulls(filter, &|column| (from..to).contains(&column)))
+            .any(|filter| rejects_nulls(*filter, &|column| (from..to).contains(&column)))
     };
     *join_type = match *join_type {
         JoinType::Left if rejected(middle, end) => JoinType::Inner,

@@ -23,7 +23,7 @@ use trixdb_core::Dialect;
 use crate::config::LanguageState;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::spec::JoinType;
-use trixdb_ir::expr::{AggregateSpec, BoundExpr, ExprRef, collect_aggregates, contains_aggregate};
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
 use crate::expr::Binder;
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;

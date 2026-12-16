@@ -13,7 +13,7 @@ use trixdb_core::{
 
 /// Mode inputs of the MySQL renderer. Empty today: strict-versus-warning
 /// decisions are made during binding and execution, not while rendering.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MysqlProfile;
 

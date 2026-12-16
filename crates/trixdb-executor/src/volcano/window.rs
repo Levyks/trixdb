@@ -20,7 +20,7 @@ pub struct WindowExec<E: VolcanoExpr> {
     limits: OperatorLimits,
 }
 
-impl<E: VolcanoExpr> WindowExec<E> {
+impl<E: VolcanoExpr> WindowExec::<E> {
     pub fn new(
         input: Box<dyn Executor>,
         specs: Vec<WindowSpec<E>>,
@@ -59,7 +59,7 @@ impl<E: VolcanoExpr> WindowExec<E> {
     }
 }
 
-impl<E: VolcanoExpr> Executor for WindowExec<E> {
+impl<E: VolcanoExpr> Executor for WindowExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
     }
@@ -225,21 +225,21 @@ fn partition_values<E: VolcanoExpr>(
 
     let mut dense = 0;
     match &spec.func {
-        WindowFunc<E>::RowNumber
-        | WindowFunc<E>::Rank
-        | WindowFunc<E>::DenseRank
-        | WindowFunc<E>::PercentRank
-        | WindowFunc<E>::CumeDist => {
+        WindowFunc::<E>::RowNumber
+        | WindowFunc::<E>::Rank
+        | WindowFunc::<E>::DenseRank
+        | WindowFunc::<E>::PercentRank
+        | WindowFunc::<E>::CumeDist => {
             for i in 0..n {
                 tick(1)?;
                 if peers[i].0 == i {
                     dense += 1;
                 }
                 out[partition[i].index] = match spec.func {
-                    WindowFunc<E>::RowNumber => Value::Int64(i as i64 + 1),
-                    WindowFunc<E>::Rank => Value::Int64(peers[i].0 as i64 + 1),
-                    WindowFunc<E>::DenseRank => Value::Int64(dense),
-                    WindowFunc<E>::PercentRank => Value::Float64(if n == 1 {
+                    WindowFunc::<E>::RowNumber => Value::Int64(i as i64 + 1),
+                    WindowFunc::<E>::Rank => Value::Int64(peers[i].0 as i64 + 1),
+                    WindowFunc::<E>::DenseRank => Value::Int64(dense),
+                    WindowFunc::<E>::PercentRank => Value::Float64(if n == 1 {
                         0.0
                     } else {
                         peers[i].0 as f64 / (n - 1) as f64
@@ -248,7 +248,7 @@ fn partition_values<E: VolcanoExpr>(
                 };
             }
         }
-        WindowFunc<E>::Ntile => {
+        WindowFunc::<E>::Ntile => {
             let first = &rows[partition[0].index];
             let value = argument(spec, 0, first)?;
             if value.is_null() {
@@ -271,7 +271,7 @@ fn partition_values<E: VolcanoExpr>(
                 out[partition[i].index] = Value::Int64(bucket as i64 + 1);
             }
         }
-        WindowFunc<E>::Lag | WindowFunc<E>::Lead => {
+        WindowFunc::<E>::Lag | WindowFunc::<E>::Lead => {
             for i in 0..n {
                 tick(1)?;
                 let row = &rows[partition[i].index];
@@ -285,7 +285,7 @@ fn partition_values<E: VolcanoExpr>(
                     }
                     None => 1,
                 };
-                let target = if matches!(spec.func, WindowFunc<E>::Lag) {
+                let target = if matches!(spec.func, WindowFunc::<E>::Lag) {
                     (i as i64).checked_sub(offset)
                 } else {
                     (i as i64).checked_add(offset)
@@ -296,13 +296,13 @@ fn partition_values<E: VolcanoExpr>(
                 };
             }
         }
-        WindowFunc<E>::FirstValue | WindowFunc<E>::LastValue | WindowFunc<E>::NthValue => {
+        WindowFunc::<E>::FirstValue | WindowFunc::<E>::LastValue | WindowFunc::<E>::NthValue => {
             for i in 0..n {
                 tick(1)?;
                 let (lo, hi) = frame(i);
                 let target = match spec.func {
-                    WindowFunc<E>::FirstValue => Some(lo),
-                    WindowFunc<E>::LastValue => hi.checked_sub(1),
+                    WindowFunc::<E>::FirstValue => Some(lo),
+                    WindowFunc::<E>::LastValue => hi.checked_sub(1),
                     _ => {
                         let value = argument(spec, 1, &rows[partition[i].index])?;
                         let k = E::value_to_i64(&value, "NTH_VALUE")?;
@@ -314,7 +314,7 @@ fn partition_values<E: VolcanoExpr>(
                 }
             }
         }
-        WindowFunc<E>::RatioToReport => {
+        WindowFunc::<E>::RatioToReport => {
             let mut total = 0.0;
             for key in partition {
                 let value = argument(spec, 0, &rows[key.index])?;
@@ -332,16 +332,16 @@ fn partition_values<E: VolcanoExpr>(
                 }
             }
         }
-        WindowFunc<E>::Aggregate(aggregate) => {
+        WindowFunc::<E>::Aggregate(aggregate) => {
             let aggregate: &AggregateSpec<E> = aggregate;
             // Frames that only grow reuse one running state.
             let growing = spec.frame.is_none_or(|f| f.start == FrameBound::UnboundedPreceding);
-            let mut state = AggState<E>::new(aggregate);
+            let mut state = AggState::<E>::new(aggregate);
             let mut filled = 0;
             for i in 0..n {
                 let (lo, hi) = frame(i);
                 if !growing {
-                    state = AggState<E>::new(aggregate);
+                    state = AggState::<E>::new(aggregate);
                     filled = lo;
                 }
                 for key in &partition[filled.min(hi)..hi] {

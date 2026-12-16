@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use sqlparser::ast::{
     Expr, ObjectName, Query, Statement, Visit, Visitor, visit_expressions,
 };
+use sqlparser::dialect::OracleDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use trixdb_core::{DbError, Dialect, Span};
 use trixdb_ir::expr::{BoundExpr, ExprKind};
