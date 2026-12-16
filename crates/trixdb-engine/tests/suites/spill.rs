@@ -480,3 +480,60 @@ fn spilled_hash_aggregate_groups_sorted_runs() {
         root_entries(temp.path())
     );
 }
+
+
+#[test]
+fn spilled_window_partitions_and_frames_preserve_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = spill_config(temp.path());
+    config.operator_budget_bytes = 512;
+    let mut session = Engine::in_memory().unwrap().session(config);
+    session
+        .execute(
+            "CREATE TABLE t (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)",
+            &[],
+        )
+        .unwrap();
+    let insert = session.prepare("INSERT INTO t VALUES (?, ?, ?)").unwrap();
+    let batch: Vec<Vec<Value>> = (0..96)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Int64(id % 32),
+                Value::Int64(id),
+            ]
+        })
+        .collect();
+    session.execute_many(&insert, &batch).unwrap();
+    session.commit().unwrap();
+    let rows = session
+        .query(
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn, \
+             SUM(v) OVER (PARTITION BY k ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s \
+             FROM t",
+            &[],
+        )
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    assert_eq!(rows.len(), 96);
+    for (position, row) in rows.iter().enumerate() {
+        let id = position as i64;
+        let expected_rn = id / 32 + 1;
+        let expected_sum = id + if id >= 32 { id - 32 } else { 0 };
+        assert_eq!(
+            row.values,
+            vec![
+                Value::Int64(id),
+                Value::Int64(expected_rn),
+                Value::Int64(expected_sum),
+            ],
+            "row {position}"
+        );
+    }
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "window spill must clean up: {:?}",
+        root_entries(temp.path())
+    );
+}

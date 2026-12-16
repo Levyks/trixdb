@@ -13,7 +13,7 @@ mod merge_join_tests;
 pub use filter::*;
 pub use sort::*;
 pub(crate) use sort::{
-    SpillMerge, SpillRun, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
+    SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
 };
 pub use values::*;
 

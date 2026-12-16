@@ -2,11 +2,18 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DbError, Domain, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 use super::agg::AggState;
+use trixdb_ir::expr::{BoundExpr, SortKey};
 use trixdb_ir::spec::{AggregateSpec, FrameBound, WindowFunc, WindowSpec};
+use crate::operators::{
+    SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs,
+    compare_rows_for_sort,
+};
+use crate::spill::SpillScope;
 use super::{
     Executor, OperatorLimits, RowBuf, VolcanoExpr, compare_keys_for_sort, estimate_row_bytes,
     sort_domain,
@@ -16,8 +23,13 @@ pub struct WindowExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
     specs: Vec<WindowSpec<E>>,
     schema: Vec<ColumnMeta>,
+    input_width: usize,
     rows: VecDeque<Row>,
     limits: OperatorLimits,
+    spilled_active: bool,
+    spilled_merge: Option<SpillMerge>,
+    spilled_index_keys: Vec<SortKey>,
+    spilled_index_domains: Vec<Option<Domain>>,
 }
 
 impl<E: VolcanoExpr> WindowExec::<E> {
@@ -27,16 +39,25 @@ impl<E: VolcanoExpr> WindowExec::<E> {
         schema: Vec<ColumnMeta>,
         limits: OperatorLimits,
     ) -> Self {
+        let input_width = input.schema().len();
         Self {
             input: Some(input),
             specs,
             schema,
+            input_width,
             rows: VecDeque::new(),
             limits,
+            spilled_active: false,
+            spilled_merge: None,
+            spilled_index_keys: Vec::new(),
+            spilled_index_domains: Vec::new(),
         }
     }
 
     fn materialize(&mut self, mut input: Box<dyn Executor>) -> Result<(), DbError> {
+        if !self.specs.is_empty() && self.limits.spill_scope().is_some() {
+            return self.materialize_spilled(input);
+        }
         let mut rows = Vec::new();
         let mut buf = RowBuf::with_capacity(input.schema().len());
         while input.next_into(&mut buf)? {
@@ -59,6 +80,369 @@ impl<E: VolcanoExpr> WindowExec::<E> {
     }
 }
 
+impl<E: VolcanoExpr> WindowExec::<E> {
+    fn flush_window_sorted(
+        scope: &Arc<SpillScope>,
+        rows: &mut Vec<Row>,
+        runs: &mut Vec<SpillRun>,
+        keys: &[SortKey],
+        domains: &[Option<Domain>],
+        limits: &mut OperatorLimits,
+    ) -> Result<(), DbError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        sort_window_rows(rows, keys, domains)?;
+        let mut writer = SpillRunWriter::new(Arc::clone(scope));
+        for row in rows.iter() {
+            limits.cancel.check()?;
+            writer.push(row)?;
+        }
+        runs.push(SpillRun {
+            files: writer.finish()?,
+        });
+        for row in rows.iter() {
+            limits.release_workspace(estimate_row_bytes(row));
+        }
+        rows.clear();
+        Ok(())
+    }
+
+    fn flush_window_partition(
+        &mut self,
+        spec: &WindowSpec<E>,
+        partition_rows: &mut Vec<Row>,
+        writer: &mut SpillRunWriter,
+    ) -> Result<(), DbError> {
+        if partition_rows.is_empty() {
+            return Ok(());
+        }
+        let mut base_rows = Vec::with_capacity(partition_rows.len());
+        for stored in partition_rows.iter() {
+            base_rows.push(Row::new(stored.values[1..].to_vec()));
+        }
+        let values = evaluate(spec, &base_rows, &mut self.limits)?;
+        for (stored, value) in partition_rows.iter().zip(values) {
+            let mut values = stored.values.clone();
+            values.push(value);
+            writer.push(&Row::new(values))?;
+        }
+        let released: u64 = partition_rows
+            .iter()
+            .map(estimate_row_bytes)
+            .sum();
+        self.limits.release_workspace(released);
+        partition_rows.clear();
+        Ok(())
+    }
+
+    fn materialize_spilled(&mut self, mut input: Box<dyn Executor>) -> Result<(), DbError> {
+        let scope = Arc::clone(
+            self.limits
+                .spill_scope()
+                .expect("caller checked spill scope"),
+        );
+        let budget = self.limits.budget_bytes;
+        let mut initial_rows: Vec<Row> = Vec::new();
+        let mut current_runs: Vec<SpillRun> = Vec::new();
+        let mut spilled = false;
+        let mut index = 0i64;
+        let mut buf = RowBuf::with_capacity(self.input_width);
+        while input.next_into(&mut buf)? {
+            self.limits.poll_cancel(index as u64 + 1)?;
+            let mut values = Vec::with_capacity(1 + buf.values().len());
+            values.push(Value::Int64(index));
+            values.extend_from_slice(buf.values());
+            index += 1;
+            let row = Row::new(values);
+            let row_bytes = estimate_row_bytes(&row);
+            if !initial_rows.is_empty()
+                && self.limits.charged_bytes().saturating_add(row_bytes) > budget
+            {
+                flush_unsorted_window_rows(
+                    &scope,
+                    &mut initial_rows,
+                    &mut current_runs,
+                    &mut self.limits,
+                )?;
+                spilled = true;
+            }
+            if initial_rows.is_empty() && row_bytes > budget {
+                let mut writer = SpillRunWriter::new(Arc::clone(&scope));
+                writer.push(&row)?;
+                current_runs.push(SpillRun {
+                    files: writer.finish()?,
+                });
+                spilled = true;
+                continue;
+            }
+            self.limits.charge_workspace(row_bytes, "window")?;
+            initial_rows.push(row);
+        }
+        if !spilled {
+            for row in &initial_rows {
+                self.limits.release_workspace(estimate_row_bytes(row));
+            }
+            let mut rows: Vec<Row> = initial_rows
+                .into_iter()
+                .map(|stored| Row::new(stored.values[1..].to_vec()))
+                .collect();
+            let mut columns = Vec::with_capacity(self.specs.len());
+            for spec in &self.specs {
+                columns.push(evaluate(spec, &rows, &mut self.limits)?);
+            }
+            for column in columns {
+                for (row, value) in rows.iter_mut().zip(column) {
+                    row.values.push(value);
+                }
+            }
+            self.rows = rows.into();
+            return Ok(());
+        }
+        flush_unsorted_window_rows(
+            &scope,
+            &mut initial_rows,
+            &mut current_runs,
+            &mut self.limits,
+        )?;
+        let mut stored_width = 1 + self.input_width;
+        for spec_index in 0..self.specs.len() {
+            let spec = self.specs[spec_index].clone();
+            let partition_count = spec.partition.len();
+            let key_count = partition_count + spec.order.len();
+            let mut key_specs: Vec<SortKey> = spec
+                .partition
+                .iter()
+                .enumerate()
+                .map(|(position, key)| SortKey {
+                    expr: BoundExpr::column(position, key.expr_type(), String::new()),
+                    desc: false,
+                    nulls_first: false,
+                })
+                .collect();
+            key_specs.extend(
+                spec.order
+                    .iter()
+                    .enumerate()
+                    .map(|(position, key)| SortKey {
+                        expr: BoundExpr::column(
+                            partition_count + position,
+                            key.expr.expr_type(),
+                            String::new(),
+                        ),
+                        desc: key.desc,
+                        nulls_first: key.nulls_first,
+                    }),
+            );
+            let key_domains: Vec<Option<Domain>> = key_specs
+                .iter()
+                .map(|key| sort_domain(&key.expr.expr_type()))
+                .collect();
+            let partition_domains = &key_domains[..partition_count];
+            let tuple_width = key_count + stored_width;
+            let mut tuple_rows: Vec<Row> = Vec::new();
+            let mut sorted_runs: Vec<SpillRun> = Vec::new();
+            for run in current_runs.drain(..) {
+                let mut reader = SpillRunReader::new(run.files, stored_width)?;
+                while let Some(stored) = reader.next_row()? {
+                    self.limits.cancel.check()?;
+                    let base_row = Row::new(stored.values[1..].to_vec());
+                    let mut tuple = Vec::with_capacity(tuple_width);
+                    for key in &spec.partition {
+                        tuple.push(key.eval_row(&base_row)?);
+                    }
+                    for key in &spec.order {
+                        tuple.push(key.expr.eval_row(&base_row)?);
+                    }
+                    tuple.extend_from_slice(&stored.values);
+                    let tuple_row = Row::new(tuple);
+                    let bytes = estimate_row_bytes(&tuple_row);
+                    if !tuple_rows.is_empty()
+                        && self.limits.charged_bytes().saturating_add(bytes) > budget
+                    {
+                        Self::flush_window_sorted(
+                            &scope,
+                            &mut tuple_rows,
+                            &mut sorted_runs,
+                            &key_specs,
+                            &key_domains,
+                            &mut self.limits,
+                        )?;
+                    }
+                    if tuple_rows.is_empty() && bytes > budget {
+                        let mut writer = SpillRunWriter::new(Arc::clone(&scope));
+                        writer.push(&tuple_row)?;
+                        sorted_runs.push(SpillRun {
+                            files: writer.finish()?,
+                        });
+                        continue;
+                    }
+                    self.limits
+                        .charge_workspace(bytes, "window")?;
+                    tuple_rows.push(tuple_row);
+                }
+            }
+            Self::flush_window_sorted(
+                &scope,
+                &mut tuple_rows,
+                &mut sorted_runs,
+                &key_specs,
+                &key_domains,
+                &mut self.limits,
+            )?;
+            let sorted_runs = compact_spill_runs(
+                Arc::clone(&scope),
+                sorted_runs,
+                tuple_width,
+                &key_specs,
+                &key_domains,
+                &self.limits.cancel,
+            )?;
+            let mut merge = SpillMerge::new(sorted_runs, tuple_width)?;
+            let mut writer = SpillRunWriter::new(Arc::clone(&scope));
+            let mut current_partition: Option<Vec<Value>> = None;
+            let mut partition_rows: Vec<Row> = Vec::new();
+            while let Some(tuple) = merge.next_row(&key_specs, &key_domains)? {
+                self.limits.cancel.check()?;
+                let partition_key = tuple.values[..partition_count].to_vec();
+                let stored = Row::new(tuple.values[key_count..].to_vec());
+                let same = current_partition.as_ref().is_some_and(|current| {
+                    partition_values_equal(current, &partition_key, partition_domains)
+                });
+                if !same {
+                    if current_partition.is_some() {
+                        self.flush_window_partition(&spec, &mut partition_rows, &mut writer)?;
+                    }
+                    current_partition = Some(partition_key);
+                }
+                let bytes = estimate_row_bytes(&stored);
+                self.limits.charge_workspace(bytes, "window")?;
+                partition_rows.push(stored);
+            }
+            if current_partition.is_some() {
+                self.flush_window_partition(&spec, &mut partition_rows, &mut writer)?;
+            }
+            drop(merge);
+            let output_files = writer.finish()?;
+            current_runs = if output_files.is_empty() {
+                Vec::new()
+            } else {
+                vec![SpillRun {
+                    files: output_files,
+                }]
+            };
+            stored_width += 1;
+        }
+        let index_keys = vec![SortKey {
+            expr: BoundExpr::column(0, DataType::Int64, String::new()),
+            desc: false,
+            nulls_first: true,
+        }];
+        let index_domains = vec![sort_domain(&DataType::Int64)];
+        let mut index_rows: Vec<Row> = Vec::new();
+        let mut index_runs: Vec<SpillRun> = Vec::new();
+        for run in current_runs {
+            let mut reader = SpillRunReader::new(run.files, stored_width)?;
+            while let Some(row) = reader.next_row()? {
+                self.limits.cancel.check()?;
+                let bytes = estimate_row_bytes(&row);
+                if !index_rows.is_empty()
+                    && self.limits.charged_bytes().saturating_add(bytes) > budget
+                {
+                    Self::flush_window_sorted(
+                        &scope,
+                        &mut index_rows,
+                        &mut index_runs,
+                        &index_keys,
+                        &index_domains,
+                        &mut self.limits,
+                    )?;
+                }
+                self.limits.charge_workspace(bytes, "window")?;
+                index_rows.push(row);
+            }
+        }
+        Self::flush_window_sorted(
+            &scope,
+            &mut index_rows,
+            &mut index_runs,
+            &index_keys,
+            &index_domains,
+            &mut self.limits,
+        )?;
+        let index_runs = compact_spill_runs(
+            Arc::clone(&scope),
+            index_runs,
+            stored_width,
+            &index_keys,
+            &index_domains,
+            &self.limits.cancel,
+        )?;
+        self.spilled_index_keys = index_keys;
+        self.spilled_index_domains = index_domains;
+        self.spilled_merge = Some(SpillMerge::new(index_runs, stored_width)?);
+        self.spilled_active = true;
+        Ok(())
+    }
+}
+
+fn flush_unsorted_window_rows(
+    scope: &Arc<SpillScope>,
+    rows: &mut Vec<Row>,
+    runs: &mut Vec<SpillRun>,
+    limits: &mut OperatorLimits,
+) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut writer = SpillRunWriter::new(Arc::clone(scope));
+    for row in rows.iter() {
+        limits.cancel.check()?;
+        writer.push(row)?;
+    }
+    runs.push(SpillRun {
+        files: writer.finish()?,
+    });
+    for row in rows.iter() {
+        limits.release_workspace(estimate_row_bytes(row));
+    }
+    rows.clear();
+    Ok(())
+}
+
+fn sort_window_rows(
+    rows: &mut [Row],
+    keys: &[SortKey],
+    domains: &[Option<Domain>],
+) -> Result<(), DbError> {
+    let mut error = None;
+    rows.sort_by(|left, right| {
+        if error.is_some() {
+            return Ordering::Equal;
+        }
+        compare_rows_for_sort(left, right, keys, domains).unwrap_or_else(|err| {
+            error = Some(err);
+            Ordering::Equal
+        })
+    });
+    error.map_or(Ok(()), Err)
+}
+
+fn partition_values_equal(
+    left: &[Value],
+    right: &[Value],
+    domains: &[Option<Domain>],
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .zip(domains)
+            .all(|((a, b), domain)| {
+                compare_keys_for_sort(domain.as_ref(), a, b, false, false) == Ordering::Equal
+            })
+}
+
 impl<E: VolcanoExpr> Executor for WindowExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
@@ -67,6 +451,32 @@ impl<E: VolcanoExpr> Executor for WindowExec::<E> {
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if let Some(input) = self.input.take() {
             self.materialize(input)?;
+        }
+        if self.spilled_active {
+            let next = {
+                let merge = self
+                    .spilled_merge
+                    .as_mut()
+                    .expect("spilled window merge active");
+                merge.next_row(&self.spilled_index_keys, &self.spilled_index_domains)
+            };
+            return match next {
+                Ok(Some(stored)) => {
+                    self.limits.cancel.check()?;
+                    out.set_from_slice(&stored.values[1..]);
+                    Ok(true)
+                }
+                Ok(None) => {
+                    self.spilled_active = false;
+                    self.spilled_merge = None;
+                    Ok(false)
+                }
+                Err(error) => {
+                    self.spilled_active = false;
+                    self.spilled_merge = None;
+                    Err(error)
+                }
+            };
         }
         match self.rows.pop_front() {
             Some(row) => {

@@ -831,14 +831,14 @@ impl SpillRunWriter {
     }
 }
 
-struct SpillRunReader {
+pub(crate) struct SpillRunReader {
     pending: std::collections::VecDeque<SpillFile>,
     current: Option<SpillReader>,
     width: usize,
 }
 
 impl SpillRunReader {
-    fn new(files: Vec<SpillFile>, width: usize) -> Result<Self, DbError> {
+    pub(crate) fn new(files: Vec<SpillFile>, width: usize) -> Result<Self, DbError> {
         let mut pending = std::collections::VecDeque::from(files);
         let current = pending
             .pop_front()
@@ -851,7 +851,7 @@ impl SpillRunReader {
         })
     }
 
-    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    pub(crate) fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         loop {
             if let Some(reader) = self.current.as_mut() {
                 if let Some(row) = reader.next_row()? {
