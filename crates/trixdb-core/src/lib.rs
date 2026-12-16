@@ -18,7 +18,7 @@ pub use domain::{
     CoercionPlan, CollationId, Comparison, ComparisonDomain, Domain, DomainProvenance, OwnedBind,
 };
 pub use error::{
-    ConstraintAction, DbError, DevelopmentRefusal, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, LengthUnit, NotNullColumn, ObjectKind,
+    definition_suffix, ConstraintAction, DbError, DefinitionFrame, DevelopmentRefusal, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, LengthUnit, MAX_DEFINITION_FRAMES, NotNullColumn, ObjectKind,
     Phase, RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault,
     Span, StaleReason, TemporalFault, UniqueKey, Vendor, WriteKind,
 };

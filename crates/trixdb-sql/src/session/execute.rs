@@ -250,7 +250,9 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             output,
             instr: Arc::new(crate::controls::PlanInstrumentation::new()),
         };
-        let result = crate::plsql::run_trigger(&mut host, header, event, old, new);
+        let definition = format!("{}.{}", unit.schema, unit.name);
+        let result =
+            crate::plsql::run_trigger(&mut host, header, event, old, new, &definition);
         {
             let mut nested = self.env.nested.borrow_mut();
             nested.output = host.output;
@@ -420,6 +422,14 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
     fn leave_routine(&mut self) {
         self.frames.leave();
     }
+
+    fn note_origin(&mut self, frame: trixdb_core::DefinitionFrame) {
+        self.authorized.context().output.note_origin(frame);
+    }
+
+    fn clear_origin(&mut self) {
+        self.authorized.context().output.clear_origin();
+    }
 }
 
 /// One statement-boundary snapshot of dynamic session values. Prepared
@@ -471,6 +481,7 @@ impl Session {
         binds: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
         self.begin_call();
+        self.forget_origin();
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
@@ -502,6 +513,14 @@ impl Session {
             Precompiled::default(),
         )?;
         Ok(self.execution_of(&parsed, result))
+    }
+
+    /// Drop the definition frames of an earlier request. A statement inside a
+    /// block keeps them: its failure may still travel outward.
+    fn forget_origin(&mut self) {
+        if self.block_cancel.is_none() {
+            self.function_output.clear_origin();
+        }
     }
 
     /// Wrap a finished statement's output as the public result.
@@ -591,6 +610,7 @@ impl Session {
         binds: &[Value],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
         self.begin_call();
+        self.forget_origin();
         // MySQL SHOW/DESCRIBE row statements are session read commands that
         // execute before the ordinary parser path. Preflight the keyword
         // first so SET/USE never executes through query(); only a row result
@@ -842,6 +862,7 @@ impl Session {
         let in_block = self.block_cancel.is_some();
         if !in_block {
             self.last_fault_row = None;
+            self.function_output.clear_origin();
         }
         let (cancel, slot_guard) = match self.block_cancel.clone() {
             Some(cancel) => (cancel, CancelSlotGuard(None)),
@@ -1488,6 +1509,7 @@ impl Session {
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
         self.begin_call();
+        self.forget_origin();
         self.repair_pending_statement()?;
         self.execute_prepared_inner(stmt, args)
     }
@@ -1701,6 +1723,7 @@ impl Session {
         rows: &[Vec<Value>],
     ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
         self.begin_call();
+        self.forget_origin();
         use crate::prepared::StatementKind;
         if !matches!(stmt.describe().kind, StatementKind::Mutation) {
             return Err(crate::prepared::BatchFailure {

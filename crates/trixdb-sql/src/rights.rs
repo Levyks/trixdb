@@ -311,9 +311,30 @@ pub struct RightsContext {
 /// session next reads or merges its buffer. A function may run while a cursor
 /// is fetched, after its statement returned.
 #[derive(Debug, Default)]
-pub struct FunctionOutput(Mutex<Vec<crate::plsql::DbmsOutputBuffer>>);
+pub struct FunctionOutput(
+    Mutex<Vec<crate::plsql::DbmsOutputBuffer>>,
+    /// The definitions the running statement's failure has left so far.
+    Mutex<Vec<trixdb_core::DefinitionFrame>>,
+);
 
 impl FunctionOutput {
+    pub(crate) fn note_origin(&self, frame: trixdb_core::DefinitionFrame) {
+        let mut origin = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        if origin.len() < trixdb_core::MAX_DEFINITION_FRAMES {
+            origin.push(frame);
+        }
+    }
+
+    /// Forget the frames of a failure that was handled, or of an earlier
+    /// statement.
+    pub(crate) fn clear_origin(&self) {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub(crate) fn origin(&self) -> Vec<trixdb_core::DefinitionFrame> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub(crate) fn deliver(&self, written: crate::plsql::DbmsOutputBuffer) {
         if written.is_empty() {
             return;

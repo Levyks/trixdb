@@ -604,7 +604,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         let executed = session.run_cancellable(worker_token.request(), |session| {
                             session.execute(&sql, &values)
                         });
-                        let reply = match executed.map_err(db_error) {
+                        let executed = executed.map_err(|error| {
+                            crate::convert::db_fault(error, session.last_fault_context())
+                        });
+                        let reply = match executed {
                             Ok(execution) => match execution.outcome {
                                 Outcome::Rows(cursor) if out_binds.is_some() => {
                                     returning_reply(cursor, describe)

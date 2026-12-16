@@ -980,6 +980,7 @@ impl Session {
     pub fn last_fault_context(&self) -> trixdb_core::FaultContext {
         let mut context = trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Execute);
         context.row = self.last_fault_row;
+        context.origin = self.function_output.origin();
         context
     }
 

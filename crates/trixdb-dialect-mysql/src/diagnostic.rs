@@ -26,7 +26,8 @@ pub fn render(fault: &Fault, profile: &MysqlProfile) -> Diagnostic {
 pub fn diagnose(error: &DbError, context: &FaultContext, _profile: &MysqlProfile) -> Diagnostic {
     // MySQL numbers rows from one in message text; the context is zero-based.
     let row = context.row.map_or(1, |row| row.saturating_add(1));
-    let (code, text) = classify(error, row);
+    let (code, mut text) = classify(error, row);
+    text.push_str(&trixdb_core::definition_suffix(&text, &context.origin));
     Diagnostic {
         vendor: Vendor::Mysql,
         code: u32::from(code),
