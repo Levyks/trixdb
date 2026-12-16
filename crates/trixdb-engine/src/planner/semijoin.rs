@@ -13,10 +13,8 @@ use trixdb_ir::Scope;
 use super::access_path::lookup_types_exactly_compatible;
 use super::bind::collect_ast_conjuncts;
 use super::subquery::expr_has_subquery_syntax;
-use super::{
-    QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, object_name_parts,
-    resolve_schema_name,
-};
+use super::{QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage};
+use crate::dialect::{object_name_parts, resolve_schema_name};
 
 /// A subquery predicate expressed as "read `query` once, then look outer rows
 /// up in the result".

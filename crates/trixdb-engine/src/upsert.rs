@@ -14,7 +14,8 @@ use crate::dml::{TableWriter, WriteEnv};
 use crate::expr::Binder;
 use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
-use crate::planner::object_name_parts;
+use crate::dialect::object_name_parts;
+use crate::dialect::BindConfig as _;
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
 use trixdb_rowstore::values::coerce_column;
 

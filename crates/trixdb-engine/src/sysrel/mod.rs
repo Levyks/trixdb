@@ -131,7 +131,7 @@ impl RelationHost for Host<'_, '_> {
     fn check_columns(&self, table: &TableDef, check: &CheckDef) -> Vec<String> {
         let creation = check.creation.as_ref().unwrap_or(&table.creation);
         let Ok(expr) =
-            crate::dml::parse_default_expr(&check.expr_sql, &creation.binding_config())
+            creation.binding_config().frontend().parse_scalar_expression(&check.expr_sql)
         else {
             return Vec::new();
         };

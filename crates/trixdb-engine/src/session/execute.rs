@@ -319,10 +319,10 @@ impl TriggerHost<'_, '_> {
         if !mutating.is_empty() {
             let mut offending = None;
             let _ = sqlparser::ast::visit_relations(&parsed.statement, |name| {
-                let Ok(parts) = crate::planner::object_name_parts(name, &def_config) else {
+                let Ok(parts) = crate::dialect::object_name_parts(name, &def_config) else {
                     return std::ops::ControlFlow::<()>::Continue(());
                 };
-                let (schema, table) = crate::planner::resolve_schema_name(&parts, &def_config);
+                let (schema, table) = crate::dialect::resolve_schema_name(&parts, &def_config);
                 let (schema, table) = self.env.catalog.resolve_object_name(&schema, &table);
                 if mutating.iter().any(|(s, t)| *s == schema && *t == table) {
                     offending = Some(format!("{schema}.{table}"));
@@ -3679,10 +3679,10 @@ fn insert_target_triggered(
     let sqlparser::ast::TableObject::TableName(name) = &insert.table else {
         return true;
     };
-    let Ok(parts) = crate::planner::object_name_parts(name, config) else {
+    let Ok(parts) = crate::dialect::object_name_parts(name, config) else {
         return true;
     };
-    let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
+    let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
     let (schema, object) = catalog.resolve_object_name(&schema, &object);
     crate::trigger::may_fire_on(catalog, &schema, &object)
 }
@@ -3696,8 +3696,8 @@ fn instead_of_targets(
     let sqlparser::ast::TableObject::TableName(name) = &insert.table else {
         return Ok(None);
     };
-    let parts = crate::planner::object_name_parts(name, config)?;
-    let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
+    let parts = crate::dialect::object_name_parts(name, config)?;
+    let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
     let (schema, object) = catalog.resolve_object_name(&schema, &object);
     if catalog.view(&schema, &object).is_none() {
         return Ok(None);
@@ -3727,8 +3727,8 @@ fn instead_of_view_target(
     let sqlparser::ast::TableFactor::Table { name, .. } = &table.relation else {
         return Ok(None);
     };
-    let parts = crate::planner::object_name_parts(name, config)?;
-    let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
+    let parts = crate::dialect::object_name_parts(name, config)?;
+    let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
     let (schema, object) = catalog.resolve_object_name(&schema, &object);
     if catalog.view(&schema, &object).is_none() {
         return Ok(None);
@@ -3872,7 +3872,7 @@ fn instead_of_update(
         let sqlparser::ast::AssignmentTarget::ColumnName(object) = &assignment.target else {
             return Err(DbError::Unsupported("tuple UPDATE assignments are not supported".into()));
         };
-        let parts = crate::planner::object_name_parts(object, env.config)?;
+        let parts = crate::dialect::object_name_parts(object, env.config)?;
         let col_name = parts.last().cloned().unwrap_or_default();
         let index = view
             .columns
@@ -4032,7 +4032,7 @@ fn instead_of_insert(
             .columns
             .iter()
             .map(|ident| {
-                let parts = crate::planner::object_name_parts(ident, env.config)?;
+                let parts = crate::dialect::object_name_parts(ident, env.config)?;
                 let wanted = parts.last().cloned().unwrap_or_default();
                 view.columns
                     .iter()

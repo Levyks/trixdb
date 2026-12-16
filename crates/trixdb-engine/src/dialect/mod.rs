@@ -11,7 +11,7 @@ pub use trixdb_ir::dialect::{
 
 use std::borrow::Cow;
 
-use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, TableFactor};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectName, Query, TableFactor};
 use trixdb_core::Dialect;
 use trixdb_frontend_support::script::ProceduralEntry;
 use trixdb_frontend_support::ddl::{ColumnChange, ColumnSpec, ConstraintSpec};
@@ -59,8 +59,8 @@ impl Frontend {
     /// The `sqlparser` grammar and tokenizer of this frontend.
     pub fn grammar(&self) -> &'static dyn sqlparser::dialect::Dialect {
         match self {
-            Self::Oracle(_) => &sqlparser::dialect::OracleDialect {},
-            Self::MySql(_) => &sqlparser::dialect::MySqlDialect {},
+            Self::Oracle(_) => trixdb_dialect_oracle::grammar_dialect(),
+            Self::MySql(_) => trixdb_dialect_mysql::grammar_dialect(),
         }
     }
 
@@ -91,6 +91,51 @@ impl Frontend {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::naming::fold_unquoted(name),
             Self::MySql(_) => trixdb_dialect_mysql::naming::fold_unquoted(name),
+        }
+    }
+
+    /// The normalized parts of a possibly qualified object name.
+    pub fn object_name_parts(
+        &self,
+        name: &ObjectName,
+    ) -> Result<Vec<String>, trixdb_core::DbError> {
+        let mut out = Vec::new();
+        for part in &name.0 {
+            let Some(ident) = part.as_ident() else {
+                return Err(trixdb_core::DbError::Unsupported(
+                    "dynamic object name parts are not supported".into(),
+                ));
+            };
+            out.push(self.normalize_ident(ident));
+        }
+        Ok(out)
+    }
+
+    /// Split an object name into `(schema, object)` with a session default.
+    pub fn resolve_schema_name(&self, parts: &[String], default_schema: &str) -> (String, String) {
+        match parts {
+            [name] => (default_schema.to_string(), name.clone()),
+            [schema, name] => (schema.clone(), name.clone()),
+            _ => (
+                default_schema.to_string(),
+                parts.last().cloned().unwrap_or_default(),
+            ),
+        }
+    }
+
+    /// Parse one SELECT query into its frontend AST.
+    pub fn parse_select_query(&self, sql: &str) -> Result<Query, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::statement::parse_select_query(sql),
+            Self::MySql(_) => trixdb_dialect_mysql::statement::parse_select_query(sql),
+        }
+    }
+
+    /// Parse one scalar SQL expression with trailing-clause rejection.
+    pub fn parse_scalar_expression(&self, sql: &str) -> Result<Expr, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::statement::parse_scalar_expression(sql),
+            Self::MySql(_) => trixdb_dialect_mysql::statement::parse_scalar_expression(sql),
         }
     }
 
@@ -339,6 +384,27 @@ impl Frontend {
     pub fn supports_account_statements(&self) -> bool {
         matches!(self, Self::Oracle(_))
     }
+}
+
+/// Normalize a possibly qualified object name under a session's frontend.
+pub fn object_name_parts(
+    name: &ObjectName,
+    config: &dyn BindConfig,
+) -> Result<Vec<String>, trixdb_core::DbError> {
+    config.frontend().object_name_parts(name)
+}
+
+/// Normalize an object name under an explicit dialect.
+pub fn object_name_parts_for_dialect(
+    name: &ObjectName,
+    dialect: Dialect,
+) -> Result<Vec<String>, trixdb_core::DbError> {
+    Frontend::for_dialect(dialect).object_name_parts(name)
+}
+
+/// Split normalized name parts into `(schema, object)`.
+pub fn resolve_schema_name(parts: &[String], config: &dyn BindConfig) -> (String, String) {
+    config.frontend().resolve_schema_name(parts, config.schema())
 }
 
 /// Convenience helper retaining closed semantics dispatch for callers.

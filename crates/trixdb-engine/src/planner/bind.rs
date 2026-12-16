@@ -37,9 +37,9 @@ use super::subquery::expr_has_subquery_syntax;
 use super::{
     LogicalPlan, LogicalQuery, LogicalSubqueryBatch, LogicalViewScan, QueryColumnUsage,
     ReadContext, analyze_query_column_usage, needed_columns_for_table,
-    object_name_parts, object_name_parts_for_dialect, output_reachability_for_table,
-    resolve_schema_name,
+    output_reachability_for_table,
 };
+use crate::dialect::{object_name_parts, object_name_parts_for_dialect, resolve_schema_name};
 
 struct BoundRelation {
     plan: LogicalPlan,

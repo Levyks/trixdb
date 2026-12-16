@@ -19,12 +19,12 @@ use crate::expr::{Binder, ScalarSubqueryCapture};
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;
-use crate::parser::parse_statement;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
 use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
+use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::dialect::BindConfig as _;
 use crate::planner::{
-    ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred, object_name_parts,
-    resolve_schema_name,
+    ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred,
 };
 use crate::rowstore::find_or_create_partition;
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
@@ -1507,38 +1507,6 @@ fn insert_input_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn parse_default_expr(sql: &str, config: &LanguageState) -> Result<Expr, DbError> {
-    // Parenthesize the expression so a trailing token from the surrounding
-    // DDL clause (for example `NOT` in `DEFAULT 1 + 2 NOT NULL`) cannot be
-    // parsed as a select-item alias and silently accepted. Unwrap exactly the
-    // wrapper's own Nested node, preserving parentheses written by the client.
-    let parsed = parse_statement(&format!("SELECT ({sql})"), config.dialect)?;
-    let Statement::Query(query) = parsed.statement else {
-        return Err(DbError::Internal("default did not parse as a query".into()));
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return Err(DbError::Internal("default did not parse as SELECT".into()));
-    };
-    // A MySQL heading pin wraps the expression in an alias.
-    let Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) =
-        select.projection.first()
-    else {
-        return Err(DbError::Unsupported(
-            "default expression must be a single scalar expression".into(),
-        ));
-    };
-    if select.projection.len() != 1 {
-        return Err(DbError::Unsupported(
-            "default expression must be a single scalar expression".into(),
-        ));
-    }
-    Ok(match expr {
-        Expr::Nested(inner) => inner.as_ref().clone(),
-        other => other.clone(),
-    })
-}
-
 pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
     for (index, column) in table.columns.iter().enumerate() {
         if !column.nullable && row.get(index).is_none_or(Value::is_null) {
@@ -2961,10 +2929,10 @@ fn materialize_merge_source(
     cancel: &trixdb_core::cancel::Cancel,
     rights: &std::sync::Arc<crate::rights::RightsContext>,
 ) -> Result<MergeSource, DbError> {
-    let dummy_parsed = parse_statement("SELECT * FROM DUAL", config.dialect)?;
-    let Statement::Query(mut dummy_query) = dummy_parsed.statement else {
-        return Err(DbError::Internal("synthetic MERGE source query failed".into()));
-    };
+    let mut dummy_query = config
+        .frontend()
+        .parse_select_query("SELECT * FROM DUAL")
+        .map_err(|_| DbError::Internal("synthetic MERGE source query failed".into()))?;
     let SetExpr::Select(select) = dummy_query.body.as_mut() else {
         return Err(DbError::Internal("synthetic MERGE source SELECT failed".into()));
     };

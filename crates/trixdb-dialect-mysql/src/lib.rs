@@ -25,6 +25,11 @@ use trixdb_ir::dialect::DialectSemantics;
 use trixdb_ir::NullPlacement;
 
 pub use diagnostic::{EMITTED_CODES, MysqlProfile, code, diagnose, render, sqlstate};
+
+/// The sqlparser grammar for MySQL source text.
+pub fn grammar_dialect() -> &'static dyn sqlparser::dialect::Dialect {
+    &sqlparser::dialect::MySqlDialect {}
+}
 pub use mysql_type::*;
 
 /// MySQL dialect semantics value.

@@ -47,9 +47,9 @@ use trixdb_dialect_oracle::ddl::{
     OracleCreateHints, OracleDdlCommand, parse_oracle_ddl_statement,
 };
 use trixdb_dialect_oracle::partition::PartitionClause;
-use crate::planner::{
-    ReadContext, collect_planned_maybe_deferred, object_name_parts, plan_query, resolve_schema_name,
-};
+use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::dialect::BindConfig as _;
+use crate::planner::{ReadContext, collect_planned_maybe_deferred, plan_query};
 use crate::rowstore::drop_partition_data_and_metadata;
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;
@@ -1807,7 +1807,7 @@ fn function_index_column(
                 .get(&column.name)
                 .and_then(|ext| ext.generated_expr_sql.as_deref())
                 .is_some_and(|sql| {
-                    crate::dml::parse_default_expr(sql, config).is_ok_and(|parsed| {
+                    config.frontend().parse_scalar_expression(sql).is_ok_and(|parsed| {
                         normalized_expr_text(&parsed.to_string()) == wanted
                     })
                 })
@@ -3317,7 +3317,7 @@ fn eval_default_for_existing_row(
         return Ok(Value::Null);
     };
     let creation_config = creation.binding_config();
-    let expr = crate::dml::parse_default_expr(sql, &creation_config)?;
+    let expr = creation_config.frontend().parse_scalar_expression(sql)?;
     let mut binder = Binder::new(&[], &creation_config, trixdb_frontend_support::bind::BindLayout::empty());
     binder.allow_sequence_refs = true;
     let bound = binder.bind(&expr, &Scope::default())?;

@@ -51,7 +51,7 @@ pub(crate) fn column_expression(
 ) -> Result<Arc<Expr>, DbError> {
     catalog
         .definitions()
-        .get_or_try_init(key, || crate::dml::parse_default_expr(sql, config))
+        .get_or_try_init(key, || config.frontend().parse_scalar_expression(sql))
 }
 
 /// Name the definition a bind failure of stored text came out of, in the
@@ -381,7 +381,7 @@ fn resolve_query(
     let _ = query.visit(&mut relations);
     let mut valid = true;
     for name in &relations.names {
-        let Ok(parts) = crate::planner::object_name_parts(name, &config) else {
+        let Ok(parts) = crate::dialect::object_name_parts(name, &config) else {
             valid = false;
             continue;
         };
@@ -390,7 +390,7 @@ fn resolve_query(
         {
             continue;
         }
-        let (schema, object) = crate::planner::resolve_schema_name(&parts, &config);
+        let (schema, object) = crate::dialect::resolve_schema_name(&parts, &config);
         let (schema, object) = catalog.resolve_object_name(&schema, &object);
         if let Some(table) = catalog.table(&schema, &object) {
             if !tables.iter().any(|seen| seen.id == table.id) {

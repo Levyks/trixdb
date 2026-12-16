@@ -31,7 +31,8 @@ use crate::config::LanguageState;
 use crate::expr::Binder;
 use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
-use crate::planner::{object_name_parts, resolve_schema_name};
+use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::dialect::BindConfig as _;
 use trixdb_executor::{LocatedRow, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;
 
@@ -454,7 +455,9 @@ fn bind_checks(
                 .unwrap_or(&table.creation)
                 .binding_config();
             let mut binder = Binder::new(&[], &config, trixdb_frontend_support::bind::BindLayout::empty());
-            let expr = crate::dml::parse_default_expr(&check.expr_sql, &config)
+            let expr = config
+                .frontend()
+                .parse_scalar_expression(&check.expr_sql)
                 .and_then(|expr| binder.bind(&expr, &table.scope(None)))
                 .map_err(|error| {
                     crate::definitions::note_definition(

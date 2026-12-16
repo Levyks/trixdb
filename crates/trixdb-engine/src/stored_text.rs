@@ -124,7 +124,7 @@ fn written_expression(
     let lexemes = lex(source, config.dialect)?;
     let from = anchor(&lexemes, name);
     let reads_back = |text: &str| {
-        crate::dml::parse_default_expr(text, config).is_ok_and(|parsed| parsed == *expr)
+        config.frontend().parse_scalar_expression(text).is_ok_and(|parsed| parsed == *expr)
     };
     for starts in [follows_keyword, starts_item] {
         for at in (from..lexemes.len()).filter(|&at| starts(&lexemes, at)) {
@@ -212,7 +212,7 @@ mod tests {
     use super::*;
 
     fn written(source: &str, name: Option<&str>, expr_sql: &str, config: &LanguageState) -> String {
-        let expr = crate::dml::parse_default_expr(expr_sql, config).unwrap();
+        let expr = config.frontend().parse_scalar_expression(expr_sql).unwrap();
         expression(source, name, &expr, config)
     }
 

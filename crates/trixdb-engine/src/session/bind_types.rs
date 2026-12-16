@@ -35,8 +35,8 @@ pub(super) fn infer(
         return;
     }
     let resolve = |name: &ObjectName| -> Option<Arc<TableDef>> {
-        let parts = crate::planner::object_name_parts(name, config).ok()?;
-        let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
+        let parts = crate::dialect::object_name_parts(name, config).ok()?;
+        let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
         let (schema, object) = catalog.resolve_object_name(&schema, &object);
         catalog.table(&schema, &object)
     };
@@ -129,7 +129,7 @@ pub(super) fn infer(
 
 impl Target<'_> {
     fn column_named(&self, name: &ObjectName) -> Option<usize> {
-        let parts = crate::planner::object_name_parts(name, self.config).ok()?;
+        let parts = crate::dialect::object_name_parts(name, self.config).ok()?;
         self.table.column_index(parts.last()?)
     }
 

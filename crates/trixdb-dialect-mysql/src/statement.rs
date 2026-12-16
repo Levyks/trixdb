@@ -1,7 +1,7 @@
 //! One MySQL statement, from client text to tree, bind layout and
 //! classification (G14.B).
 
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use trixdb_core::DbError;
@@ -15,6 +15,40 @@ pub struct MysqlStatement {
     pub statement: Statement,
     pub bind_layout: BindLayout,
     pub class: Classification,
+}
+
+/// Parse `sql` as a single query statement.
+pub fn parse_select_query(sql: &str) -> Result<Query, DbError> {
+    let statement = parse(sql)?.statement;
+    let Statement::Query(query) = statement else {
+        return Err(DbError::Internal("expected a query statement".into()));
+    };
+    Ok(*query)
+}
+
+/// Parse one scalar SQL expression by wrapping it in a single-item select,
+/// rejecting trailing clause tokens that would parse as an alias.
+pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
+    let query = parse_select_query(&format!("SELECT ({sql})"))?;
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(DbError::Internal("default did not parse as SELECT".into()));
+    };
+    let Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) =
+        select.projection.first()
+    else {
+        return Err(DbError::Unsupported(
+            "default expression must be a single scalar expression".into(),
+        ));
+    };
+    if select.projection.len() != 1 {
+        return Err(DbError::Unsupported(
+            "default expression must be a single scalar expression".into(),
+        ));
+    }
+    Ok(match expr {
+        Expr::Nested(inner) => inner.as_ref().clone(),
+        other => other.clone(),
+    })
 }
 
 /// Parse the one statement `sql` holds, without leading comments.

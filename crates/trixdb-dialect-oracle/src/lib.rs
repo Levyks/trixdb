@@ -33,6 +33,11 @@ use trixdb_ir::NullPlacement;
 
 pub use diagnostic::{OracleProfile, code, diagnose, render, sqlerrm};
 
+/// The sqlparser grammar for Oracle source text.
+pub fn grammar_dialect() -> &'static dyn sqlparser::dialect::Dialect {
+    &sqlparser::dialect::OracleDialect {}
+}
+
 /// Oracle dialect semantics value.
 pub const SEMANTICS: DialectSemantics = DialectSemantics {
     dialect: Dialect::Oracle,

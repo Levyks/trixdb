@@ -36,13 +36,14 @@ use trixdb_storage::Transaction;
 
 use crate::CatalogScope;
 use crate::config::LanguageState;
+use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::ident::normalize_ident;
 use trixdb_executor::operators::{Executor, collect};
 use trixdb_executor::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalQuery, PlannedQuery,
     build_query_executor,
 };
 use trixdb_ir::expr::BoundExpr;
-use crate::ident::normalize_ident;
 use trixdb_planner::logical::{self, PlanPayload};
 
 use trixdb_ir::expr::map_bound_children;
@@ -530,40 +531,6 @@ pub(crate) fn needed_columns_for_table(
         })
         .collect::<Vec<_>>();
     Some(needed)
-}
-
-pub fn object_name_parts(
-    name: &sqlparser::ast::ObjectName,
-    config: &LanguageState,
-) -> Result<Vec<String>, DbError> {
-    object_name_parts_for_dialect(name, config.dialect)
-}
-
-pub fn object_name_parts_for_dialect(
-    name: &sqlparser::ast::ObjectName,
-    dialect: trixdb_core::Dialect,
-) -> Result<Vec<String>, DbError> {
-    let mut out = Vec::new();
-    for part in &name.0 {
-        let Some(ident) = part.as_ident() else {
-            return Err(DbError::Unsupported(
-                "dynamic object name parts are not supported".into(),
-            ));
-        };
-        out.push(normalize_ident(ident, dialect));
-    }
-    Ok(out)
-}
-
-pub fn resolve_schema_name(parts: &[String], config: &LanguageState) -> (String, String) {
-    match parts {
-        [name] => (config.schema.clone(), name.clone()),
-        [schema, name] => (schema.clone(), name.clone()),
-        _ => (
-            config.schema.clone(),
-            parts.last().cloned().unwrap_or_default(),
-        ),
-    }
 }
 
 /// The row address of a base table: its key columns and indexed expressions.

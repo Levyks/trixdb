@@ -1511,7 +1511,7 @@ pub(super) fn collect_object_versions(
                 parts.push(crate::ident::normalize_ident(ident, config.dialect));
             }
         }
-        let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
+        let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
         if !(name.0.len() == 1 && local_ctes.contains(&object)) {
             relations.push((schema, object));
         }
