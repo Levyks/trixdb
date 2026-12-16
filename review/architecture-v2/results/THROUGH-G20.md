@@ -298,7 +298,7 @@ Items that need a live reference run before they can be claimed; until then they
 - [ ] **G15.B** Operator coverage from scans through recursion
   - Gap: every family is bound into `LogicalPlan`, but captured subquery bodies still carry parser syntax and there are no per-family verifiers.
 - [ ] **G15.C** Property inference and safe rewrites
-  - Gap: property inference is one `DISTINCT` rewrite; no ordering, bound or required-column inference.
+  - Gap: property inference is key derivation for `DISTINCT` removal and null rejection for outer-join reduction (`d37b4c8`, unrun); no ordering, bound, effect or required-column inference. See `reports/goal-p-arena.md`.
 
 ## [G16 — Compile reusable physical programs](../G16.md)
 
