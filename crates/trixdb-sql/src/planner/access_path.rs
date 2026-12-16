@@ -5,7 +5,6 @@
 use crate::CatalogScope;
 use std::sync::Arc;
 
-use sqlparser::ast::Expr;
 use trixdb_ir::BinaryOp;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta};
 
@@ -18,9 +17,8 @@ use trixdb_core::numeric::NumericDomain;
 use trixdb_core::Domain;
 use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
 
-use super::bind::collect_ast_conjuncts;
 use super::logical::{
-    LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSubqueryBatch, LogicalTableScan,
+    ConjunctId, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSubqueryBatch, LogicalTableScan,
 };
 use super::physical::{PhysicalPlan, PhysicalQuery, PhysicalScanSpec};
 use super::subquery::build_subquery_evaluator;
@@ -30,7 +28,7 @@ use super::{
 
 struct LoweredNode {
     plan: PhysicalPlan,
-    enforced_conjuncts: Vec<Expr>,
+    enforced_conjuncts: Vec<ConjunctId>,
     scan_ordering: Option<(Vec<usize>, bool)>,
     scan_enforced_selection: bool,
 }
@@ -693,26 +691,20 @@ fn lower_table_scan(
         None
     };
 
-    let enforced_conjuncts = match scan.extracted_selection.as_ref() {
-        Some(extracted) if !scan.owns_selection => {
-            let mut conjuncts = Vec::new();
-            collect_ast_conjuncts(extracted, &mut conjuncts);
-            let exactly_enforced = conjuncts.len() == 1
+    let enforced_conjuncts = scan
+        .pushed_conjunct
+        .filter(|_| {
+            !scan.owns_selection
                 && scan_predicate.is_some_and(|predicate| {
                     crate::rowstore::scan_exactly_enforces(
                         predicate,
                         &scan.table,
                         ctx.instr.as_deref(),
                     )
-                });
-            if exactly_enforced {
-                conjuncts.into_iter().cloned().collect()
-            } else {
-                Vec::new()
-            }
-        }
-        _ => Vec::new(),
-    };
+                })
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
 
     let plan = if let Some(lazy) = lazy_scan {
         PhysicalPlan::Scan(PhysicalScanSpec {
@@ -1545,7 +1537,7 @@ fn combine_and(left: Option<BoundExpr>, right: Option<BoundExpr>) -> Option<Boun
 
 fn drop_bound_enforced_conjuncts(
     conjuncts: Vec<super::logical::LogicalConjunct>,
-    enforced: &[Expr],
+    enforced: &[ConjunctId],
 ) -> Option<BoundExpr> {
     if enforced.is_empty() {
         let mut combined = None;
@@ -1554,13 +1546,9 @@ fn drop_bound_enforced_conjuncts(
         }
         return combined;
     }
-    let mut remaining: Vec<&Expr> = enforced.iter().collect();
     let mut combined = None;
     for c in conjuncts {
-        if let Some(ast) = &c.ast
-            && let Some(pos) = remaining.iter().position(|cand| **cand == *ast)
-        {
-            remaining.remove(pos);
+        if enforced.contains(&c.id) {
             continue;
         }
         combined = combine_and(combined, Some(c.expr));

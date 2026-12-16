@@ -28,7 +28,7 @@ use crate::expr::{
 use crate::ident::{fold_unquoted, normalize_ident};
 
 use super::logical::{
-    LogicalConjunct, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSetOpKind,
+    ConjunctId, LogicalConjunct, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSetOpKind,
     LogicalSubqueryBatch, LogicalSysRelScan, LogicalTableScan, LogicalViewScan,
 };
 use super::subquery::{expr_has_subquery_syntax, map_bound_children_pub};
@@ -872,10 +872,10 @@ fn bind_select<'t>(
         let mut ast_conjuncts = Vec::new();
         collect_ast_conjuncts(selection, &mut ast_conjuncts);
         let mut bound_conjuncts = Vec::with_capacity(ast_conjuncts.len());
-        for ast in ast_conjuncts {
+        for (position, ast) in ast_conjuncts.into_iter().enumerate() {
             match binder.bind(ast, &relation.scope) {
                 Ok(expr) => bound_conjuncts.push(LogicalConjunct {
-                    ast: Some(ast.clone()),
+                    id: ConjunctId(position as u32),
                     expr,
                 }),
                 Err(error) => {
@@ -2005,16 +2005,20 @@ fn extract_scan_pushdown(
     selection: &Expr,
     qualifier: &str,
     dialect: trixdb_core::Dialect,
-) -> Option<Expr> {
+) -> (Option<Expr>, Option<ConjunctId>) {
     let mut conjuncts = Vec::new();
     collect_ast_conjuncts(selection, &mut conjuncts);
     let mut extracted = None;
-    for conjunct in conjuncts {
+    let mut taken = 0usize;
+    let mut only = None;
+    for (position, conjunct) in conjuncts.into_iter().enumerate() {
         if simple_local_scan_predicate(conjunct, qualifier, dialect) {
             extracted = combine_ast_conjunct(extracted, conjunct.clone());
+            taken += 1;
+            only = Some(ConjunctId(position as u32));
         }
     }
-    extracted
+    (extracted, only.filter(|_| taken == 1))
 }
 
 fn bind_table_factor<'t>(
@@ -2123,10 +2127,11 @@ fn bind_table_factor<'t>(
         .as_ref()
         .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
         .unwrap_or_else(|| table_name.clone());
-    let extracted_selection = if mode.owns_selection {
-        None
-    } else {
-        selection.and_then(|expr| extract_scan_pushdown(expr, &qualifier, ctx.config.dialect))
+    let (extracted_selection, pushed_conjunct) = match selection {
+        Some(expr) if !mode.owns_selection => {
+            extract_scan_pushdown(expr, &qualifier, ctx.config.dialect)
+        }
+        _ => (None, None),
     };
     let scan_selection = if mode.owns_selection {
         selection
@@ -2196,7 +2201,7 @@ fn bind_table_factor<'t>(
                 scan_schema: scan_schema.clone(),
                 scan_predicate: scan_bound,
                 bound_filter: None,
-                extracted_selection,
+                pushed_conjunct,
                 owns_selection: mode.owns_selection,
                 needs_rownum: mode.needs_rownum,
                 desc_order_hint: mode.desc_order_hint,
