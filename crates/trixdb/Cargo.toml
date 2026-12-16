@@ -8,6 +8,7 @@ description = "Synchronous embedded OLTP database facade with Oracle and MySQL f
 
 [dependencies]
 trixdb-core.workspace = true
+trixdb-engine.workspace = true
 trixdb-sql.workspace = true
 
 [dependencies.trixdb-server-tns]

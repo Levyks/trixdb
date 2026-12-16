@@ -12,6 +12,7 @@
 pub mod bind;
 pub mod bind_config;
 pub mod compiler;
+pub mod cursor;
 pub mod effects;
 pub mod profile;
 pub mod query;
@@ -23,6 +24,7 @@ pub use bind_config::BindConfig;
 pub use compiler::{
     BindType, CatalogRead, CompileInput, Compiler, Program, ResolutionContext, Source,
 };
+pub use cursor::HostCursor;
 pub use effects::Effects;
 pub use profile::{
     AccessAction, AccessPlan, AccessTarget, Command, DialectPolicy, DialectPolicyOp,

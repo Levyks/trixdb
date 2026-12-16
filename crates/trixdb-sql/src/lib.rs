@@ -60,13 +60,13 @@ pub use trixdb_catalog::{
 pub use trixdb_dialect_oracle::script::{is_plsql_block, is_program_unit_ddl, split_statements};
 pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
 /// One OUT value of a procedural block, with the session's cursor type.
-pub type VarValue = trixdb_dialect_oracle::plsql::VarValue<prepared::QueryCursor>;
+pub type VarValue = trixdb_dialect_oracle::plsql::VarValue<trixdb_engine::cursor::QueryCursor>;
 pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
 pub use prepared::{
     BatchFailure, BatchMode, BindKind, BoundParam, Description, Execution,
-    Execution as StatementExecution, FetchLimits, FetchedBatch, MutationResult, Outcome,
-    OwnedRowIter, ParameterMeta, Prepared, QueryCursor, ResultColumn, SessionStatus, StatementKind,
-    StatementRef, value_cost,
+    Execution as StatementExecution, MutationResult, Outcome,
+    ParameterMeta, Prepared, ResultColumn, SessionStatus, StatementKind,
+    StatementRef,
 };
 pub use session::prepared::validate_bound_params;
 pub use session::{Engine, IsolationLevel, Session, SweepReport};

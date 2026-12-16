@@ -6,7 +6,8 @@ use tnswire::error::Result;
 use tnswire::runtime::AsyncRuntime;
 use trixdb_core::DbError;
 use trixdb_core::cancel::{Cancel, CancelFlag, CancelSignal};
-use trixdb_sql::{BatchFailure, Engine, MutationResult, Prepared, Session, SessionConfig};
+use trixdb_engine::cursor::BatchFailure;
+use trixdb_sql::{Engine, MutationResult, Prepared, Session, SessionConfig};
 
 use crate::workers::Workers;
 

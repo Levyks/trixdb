@@ -8,6 +8,7 @@ description = "Oracle TNS/TTI wire listener adapter for TrixDB over Tokio or smo
 
 [dependencies]
 trixdb-core.workspace = true
+trixdb-engine.workspace = true
 trixdb-sql.workspace = true
 tnswire = { workspace = true, features = ["tcps"] }
 futures-io = "0.3"

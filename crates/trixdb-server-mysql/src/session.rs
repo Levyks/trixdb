@@ -26,8 +26,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
+use trixdb_engine::cursor::FetchLimits;
 use trixdb_sql::{
-    Engine, FetchLimits, MutationResult, Outcome, Prepared, Session, SessionConfig, SessionStatus,
+    Engine, MutationResult, Outcome, Prepared, Session, SessionConfig, SessionStatus,
 };
 
 use crate::convert::{ResultMode, RowEncoder, param_value, wire_error, wire_fault};
@@ -613,11 +614,11 @@ fn collect_params(
     };
     if let Some(oversize) = binds
         .iter()
-        .find(|value| trixdb_sql::value_cost(value) > max_packet_bytes)
+        .find(|value| trixdb_engine::cursor::value_cost(value) > max_packet_bytes)
     {
         return Err(DbError::ResourceExceeded(format!(
             "parameter value exceeds MySQL packet limit {max_packet_bytes}: {}",
-            trixdb_sql::value_cost(oversize)
+            trixdb_engine::cursor::value_cost(oversize)
         )));
     }
     Ok(binds)

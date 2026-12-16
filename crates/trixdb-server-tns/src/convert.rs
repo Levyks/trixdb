@@ -419,7 +419,7 @@ pub(crate) fn in_phase(phase: trixdb_core::Phase) -> impl Fn(trixdb_core::DbErro
 /// zero-based row is appended to the rendered text until the contract gains
 /// one (needed hook: `Error::Ora { batch_row: Option<u32> }` mapped to the
 /// batch-error offset of the response).
-pub(crate) fn batch_failure_error(failure: &trixdb_sql::BatchFailure) -> Error {
+pub(crate) fn batch_failure_error(failure: &trixdb_engine::cursor::BatchFailure) -> Error {
     let fault = failure.fault();
     let diagnostic = trixdb_sql::oracle::render(&fault, &Default::default());
     Error::Ora {

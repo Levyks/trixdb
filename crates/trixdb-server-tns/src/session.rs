@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use trixdb_core::cancel::CancelFlag;
-use trixdb_sql::{FetchLimits, QueryCursor};
+use trixdb_engine::cursor::{FetchLimits, QueryCursor};
 
 use tnswire::backend::{DescribeCaps, OracleCursor};
 use tnswire::contract::{BackendSession, Input, Reply, Request, Statement};
@@ -405,7 +405,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
         let active = self.workers.admit().await;
         let joined = self
             .runtime
-            .spawn_blocking(move || -> Result<trixdb_sql::FetchedBatch> {
+            .spawn_blocking(move || -> Result<trixdb_engine::cursor::FetchedBatch> {
                 let _active = active;
                 if worker_token.is_cancelled() {
                     return Err(db_error(trixdb_core::DbError::Cancelled));
@@ -414,7 +414,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let Some(cursor) = guard.as_mut() else {
-                    return Ok(trixdb_sql::FetchedBatch {
+                    return Ok(trixdb_engine::cursor::FetchedBatch {
                         rows: Vec::new(),
                         bytes: 0,
                         eof: true,
@@ -425,7 +425,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                     if let Some(cursor) = guard.take() {
                         let _ = cursor.close();
                     }
-                    return Ok(trixdb_sql::FetchedBatch {
+                    return Ok(trixdb_engine::cursor::FetchedBatch {
                         rows: Vec::new(),
                         bytes: 0,
                         eof: true,

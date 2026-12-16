@@ -2329,6 +2329,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "trixdb-core",
+ "trixdb-engine",
  "trixdb-server-mysql",
  "trixdb-server-tns",
  "trixdb-sql",
@@ -2382,6 +2383,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-frontend-support",
  "trixdb-ir",
@@ -2502,6 +2504,7 @@ dependencies = [
  "tokio",
  "tracing",
  "trixdb-core",
+ "trixdb-engine",
  "trixdb-sql",
 ]
 
@@ -2516,6 +2519,7 @@ dependencies = [
  "tokio",
  "tracing",
  "trixdb-core",
+ "trixdb-engine",
  "trixdb-sql",
 ]
 

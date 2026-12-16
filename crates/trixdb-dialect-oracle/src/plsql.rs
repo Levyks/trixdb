@@ -9,13 +9,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
-
-/// The result set behind a `REF CURSOR`, supplied by the host.
-pub trait HostCursor: Any {
-    fn schema(&self) -> &[ColumnMeta];
-    fn next_row(&mut self) -> Result<Option<Row>, DbError>;
-    fn into_any(self: Box<Self>) -> Box<dyn Any>;
-}
+pub use trixdb_compiler_port::HostCursor;
 
 /// A cursor over rows already read, for a host without streaming cursors.
 #[derive(Debug)]

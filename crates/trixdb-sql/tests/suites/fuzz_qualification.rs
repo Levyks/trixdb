@@ -16,8 +16,9 @@ use trixdb_sql::catalog_codec::{
     decode_table, decode_table_extras, decode_view, encode_domain, encode_table,
 };
 use trixdb_sql::keyutil::{decode_canonical_key_component, decode_exact_key_component};
+use trixdb_engine::cursor::FetchLimits;
 use trixdb_sql::{
-    Engine, FetchLimits, Outcome, Session, SessionConfig, classify_for_guard, enforce_guard_sql,
+    Engine, Outcome, Session, SessionConfig, classify_for_guard, enforce_guard_sql,
     is_plsql_block, is_program_unit_ddl, parse_statement, split_statements, validate_bound_params,
 };
 use trixdb_storage::key_codec::{

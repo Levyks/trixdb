@@ -3,9 +3,8 @@
 
 use trixdb_core::domain::Domain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Decimal, OwnedBind, Row, Value};
-use trixdb_sql::{
-    BoundParam, FetchLimits, FetchedBatch, Outcome, QueryCursor, Session, StatementRef,
-};
+use trixdb_engine::cursor::{FetchLimits, FetchedBatch, QueryCursor};
+use trixdb_sql::{BoundParam, Outcome, Session, StatementRef};
 
 /// Borrowed reference to one canonical cell value or bound value (G19.A).
 ///
