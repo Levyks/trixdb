@@ -73,6 +73,11 @@ impl Session {
             Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
             None => self.open_statement_cancel()?,
         };
+        // A guarded scope must survive a failing block, so the block savepoint
+        // is taken even when the guard has run no statement yet.
+        if self.guarded() {
+            self.ensure_txn()?;
+        }
         let started_in = self.txn.as_ref().map(|txn| txn.txn_id());
         if started_in.is_some() {
             self.savepoint(BLOCK_SAVEPOINT)?;

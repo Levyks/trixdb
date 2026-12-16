@@ -15,6 +15,7 @@ pub use admission::{AdmissionEvent, BatchPath};
 pub use admission::AdmissionRecorder;
 pub(crate) use execute::statement_kind_name;
 use admission::{Authorized, Permit};
+use txn::CommitSettlement;
 pub(crate) use prepared::TextCache;
 
 use std::sync::{Arc, Mutex as StdMutex};
@@ -380,6 +381,7 @@ impl Engine {
             pending_stat_churn: std::collections::BTreeMap::new(),
             saved_stat_churn: None,
             stat_savepoints: Vec::new(),
+            guard_scope: None,
             session_isolation: IsolationLevel::default_for(opened_dialect),
             txn_isolation: None,
             temp_rows: Default::default(),
@@ -844,6 +846,10 @@ pub struct Session {
     /// Deleting `trixdb_core::TxnState` stops these transitions.
     pub(super) txn_scope: trixdb_core::TxnState,
     pub(super) scope_seq: u64,
+    /// The scope an embedding guard owns (G18.C). While it is the active
+    /// scope, nothing but the guard may commit or roll it back, whether the
+    /// request arrives as SQL, from stored code or through this API.
+    pub(super) guard_scope: Option<trixdb_core::ScopeId>,
     pub(super) txn: Option<Transaction>,
     /// Proof token of a statement frame left behind when an execute future is
     /// dropped mid-statement. Repaired synchronously at the entry of the next
@@ -1132,6 +1138,74 @@ impl Session {
         self.enter_explicit_scope()?;
         self.active_scope_id()
             .ok_or_else(|| DbError::Internal("explicit scope did not become active".into()))
+    }
+
+    /// Begin the explicit scope a transaction guard owns (G18.C). Until
+    /// [`Session::commit_guarded`] or [`Session::rollback_guarded`] settles
+    /// it, every other way of ending it is refused.
+    pub fn begin_guarded_transaction(&mut self) -> Result<trixdb_core::ScopeId, DbError> {
+        let scope = self.begin_explicit_transaction()?;
+        self.guard_scope = Some(scope);
+        Ok(scope)
+    }
+
+    /// Commit the guarded scope `scope`. An error that left the transaction
+    /// open keeps the scope guarded, so the guard can still roll it back.
+    pub fn commit_guarded(
+        &mut self,
+        scope: trixdb_core::ScopeId,
+    ) -> Result<CommitSettlement, DbError> {
+        self.repair_pending_statement()?;
+        if self.active_scope_id() != Some(scope) {
+            return Err(DbError::Internal(
+                "the guarded transaction scope is no longer active".into(),
+            ));
+        }
+        self.guard_scope = None;
+        let outcome = self.commit_outcome();
+        if outcome.is_err() && self.in_transaction() {
+            self.guard_scope = Some(scope);
+        }
+        outcome
+    }
+
+    /// Roll back the guarded scope `scope`. A rollback that cannot complete
+    /// invalidates the session instead of leaving a half-undone transaction
+    /// usable. A scope that already ended is left alone.
+    pub fn rollback_guarded(&mut self, scope: trixdb_core::ScopeId) -> Result<(), DbError> {
+        if self.guard_scope == Some(scope) {
+            self.guard_scope = None;
+        }
+        if self.active_scope_id().is_some_and(|active| active != scope) {
+            return Ok(());
+        }
+        let result = self.rollback();
+        if let Err(error) = &result {
+            self.invalidate(format!("guarded rollback failed: {error}"));
+        }
+        result
+    }
+
+    /// Fence the session after a cleanup that could not complete (G18.C).
+    pub fn invalidate(&mut self, reason: impl Into<String>) {
+        self.txn_scope.mark_invalidated(reason);
+    }
+
+    /// Whether the active scope belongs to a transaction guard.
+    pub(super) fn guarded(&self) -> bool {
+        self.guard_scope.is_some() && self.active_scope_id() == self.guard_scope
+    }
+
+    /// Refuse an attempt to end a guarded scope other than through its guard.
+    pub(super) fn refuse_if_guarded(&self) -> Result<(), DbError> {
+        if self.guarded() {
+            return Err(DbError::Unsupported(
+                "the transaction is owned by a Transaction guard; COMMIT, ROLLBACK and \
+                 implicit-commit statements are refused until the guard settles it"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Configured autocommit setting, without transaction or batch scope (D3.6).

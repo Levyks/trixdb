@@ -282,7 +282,7 @@ impl super::Session {
         if self.identity_is_live() {
             return Ok(());
         }
-        let _ = self.rollback();
+        let _ = self.rollback_scope();
         Err(self.dead_identity_error())
     }
 
@@ -496,6 +496,7 @@ impl super::Session {
     /// MySQL implicitly commits before DDL, also when the statement then
     /// fails, as documented.
     pub(super) fn precommit_before_ddl(&mut self, always: bool) -> Result<(), DbError> {
+        self.refuse_if_guarded()?;
         if always || self.txn.is_some() {
             self.note(AdmissionEvent::PreCommit);
             self.commit()?;
@@ -522,7 +523,10 @@ impl super::Session {
         self.pending_stat_churn.clear();
         self.saved_stat_churn = None;
         self.stat_savepoints.clear();
-        self.end_txn_scope();
+        // A guarded scope was opened by the guard, not by this statement.
+        if !self.guarded() {
+            self.end_txn_scope();
+        }
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }

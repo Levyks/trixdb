@@ -345,7 +345,7 @@ impl<'s> TransactionGuard<'s> {
         // The session owns the single transaction authority: the guard's
         // scope id is the session's actual explicit scope id, not a second
         // tracking counter that could drift from TxnState.
-        let scope_id = session.begin_explicit_transaction()?;
+        let scope_id = session.begin_guarded_transaction()?;
         session.set_autocommit(false);
         Ok(Self {
             session,
@@ -404,7 +404,7 @@ impl<'s> TransactionGuard<'s> {
 
     /// Create a nested savepoint guard inside this transaction scope (G18.C).
     pub fn savepoint(&mut self, name: &str) -> Result<SavepointGuard<'_>, DbError> {
-        SavepointGuard::new(self.session, name)
+        SavepointGuard::new(self.session, name, 0)
     }
 
     /// Commit the owned transaction scope once, returning a [`CommitReceipt`].
@@ -412,7 +412,7 @@ impl<'s> TransactionGuard<'s> {
     /// receipt unissued. An unknown outcome is settled so `Drop` does not
     /// roll it back, and is still returned as an error.
     pub fn commit(mut self) -> Result<CommitReceipt, DbError> {
-        let outcome = self.session.commit_outcome();
+        let outcome = self.session.commit_guarded(self.scope_id);
         let uncertain = matches!(
             outcome,
             Err(DbError::CommitOutcomeUnknown { .. }) | Err(DbError::RecoveryRequired(_))
@@ -430,7 +430,7 @@ impl<'s> TransactionGuard<'s> {
 
     /// Explicitly roll back the owned transaction scope once.
     pub fn rollback(mut self) -> Result<(), DbError> {
-        let res = self.session.rollback();
+        let res = self.session.rollback_guarded(self.scope_id);
         self.settled = true;
         self.session.set_autocommit(self.prior_autocommit);
         res
@@ -440,31 +440,44 @@ impl<'s> TransactionGuard<'s> {
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            let _ = self.session.rollback();
+            // A failed cleanup invalidates the session inside this call.
+            let _ = self.session.rollback_guarded(self.scope_id);
             self.session.set_autocommit(self.prior_autocommit);
             self.settled = true;
         }
     }
 }
 
-/// Nested savepoint guard inside a [`TransactionGuard`] (G18.C).
+/// Nested savepoint guard inside a [`TransactionGuard`] (G18.C). Guards nest:
+/// each one exclusively borrows its parent. Dropping an unsettled guard undoes
+/// the work done since it was created.
 pub struct SavepointGuard<'t> {
     session: &'t mut Session,
     name: String,
+    depth: usize,
     settled: bool,
 }
 
 impl<'t> SavepointGuard<'t> {
-    fn new(session: &'t mut Session, name: &str) -> Result<Self, DbError> {
+    fn new(session: &'t mut Session, name: &str, depth: usize) -> Result<Self, DbError> {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(DbError::Syntax(format!("invalid savepoint name `{name}`")));
         }
-        session.execute(&format!("SAVEPOINT {name}"), &[])?;
+        // The reserved prefix keeps stored code's savepoints from shadowing a
+        // guard's.
+        let name = format!("TRIXDB$SP{depth}_{name}");
+        session.savepoint(&name)?;
         Ok(Self {
             session,
-            name: name.to_string(),
+            name,
+            depth,
             settled: false,
         })
+    }
+
+    /// A savepoint nested inside this one.
+    pub fn savepoint(&mut self, name: &str) -> Result<SavepointGuard<'_>, DbError> {
+        SavepointGuard::new(self.session, name, self.depth + 1)
     }
 
     pub fn execute(
@@ -480,28 +493,49 @@ impl<'t> SavepointGuard<'t> {
             .outcome)
     }
 
-    pub fn release(mut self) -> Result<(), DbError> {
-        self.settled = true;
-        Ok(())
+    pub fn query(
+        &mut self,
+        sql: &str,
+        params: impl BindParams,
+    ) -> Result<QueryCursor, DbError> {
+        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        let binds = params.into_bound_params();
+        self.session
+            .query_statement_ref(StatementRef::Sql(sql), &binds)
     }
 
-    pub fn rollback(mut self) -> Result<(), DbError> {
-        let res = self
-            .session
-            .execute(&format!("ROLLBACK TO SAVEPOINT {}", self.name), &[])
-            .map(|_| ());
+    /// Keep the work done under this savepoint and discard the savepoint
+    /// (and any nested inside it).
+    pub fn release(mut self) -> Result<(), DbError> {
         self.settled = true;
-        res
+        self.session.release_savepoint(&self.name)
+    }
+
+    /// Undo the work done under this savepoint, then discard it.
+    pub fn rollback(mut self) -> Result<(), DbError> {
+        self.settled = true;
+        self.undo()
+    }
+
+    fn undo(&mut self) -> Result<(), DbError> {
+        let result = self
+            .session
+            .rollback_to_savepoint(&self.name)
+            .and_then(|()| self.session.release_savepoint(&self.name));
+        if let Err(error) = &result {
+            // The transaction may hold work the caller believes undone.
+            self.session
+                .invalidate(format!("savepoint rollback failed: {error}"));
+        }
+        result
     }
 }
 
 impl Drop for SavepointGuard<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            let _ = self
-                .session
-                .execute(&format!("ROLLBACK TO SAVEPOINT {}", self.name), &[]);
             self.settled = true;
+            let _ = self.undo();
         }
     }
 }
