@@ -982,6 +982,7 @@ pub fn create_table_as_select(
             cte_rows: &[],
             rights: std::sync::Arc::clone(rights),
             slots: None,
+            virtual_relation: crate::sysrel::open_relation,
         };
         let (schema_meta, rows, deferred) = collect_planned_maybe_deferred(query, &ctx)?;
         let rows = match deferred {
@@ -1524,6 +1525,7 @@ pub fn create_view(
             cte_rows: &[],
             rights: std::sync::Arc::clone(rights),
             slots: None,
+            virtual_relation: crate::sysrel::open_relation,
         };
         let planned = plan_query(&create.query, &ctx)?;
         if planned.deferred.is_some() {

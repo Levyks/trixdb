@@ -2740,6 +2740,7 @@ impl Session {
                     cte_rows: &[],
                     rights: authorized.context(),
                     slots: Some(env.slots),
+                    virtual_relation: crate::sysrel::open_relation,
                 };
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
@@ -2886,6 +2887,7 @@ impl Session {
                         cte_rows: &[],
                         rights: authorized.context(),
                         slots: Some(env.slots),
+                        virtual_relation: crate::sysrel::open_relation,
                     };
                     if *analyze {
                         if !query.locks.is_empty() {
@@ -3869,6 +3871,7 @@ fn view_rows(
         cte_rows: &[],
         rights: triggers.authorized.context(),
         slots: Some(env.slots),
+        virtual_relation: crate::sysrel::open_relation,
     };
     let (_, rows) = crate::planner::collect_planned(query, &ctx)?;
     Ok(rows.into_iter().map(|row| row.values).collect())
@@ -4159,6 +4162,7 @@ fn instead_of_insert(
                 cte_rows: &[],
                 rights: triggers.authorized.context(),
                 slots: Some(env.slots),
+                virtual_relation: crate::sysrel::open_relation,
             };
             let (_, rows) = crate::planner::collect_planned(source, &ctx)?;
             rows.into_iter().map(|row| row.values).collect()

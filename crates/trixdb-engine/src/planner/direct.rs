@@ -1104,7 +1104,8 @@ fn eval_residual_and_decode(
                     .zip(plan.proj_needed_columns.iter().copied())
                 {
                     if !is_needed {
-                        *value = Value::Bytes(crate::rowstore::OMITTED_SLOT_POISON.to_vec());
+                        *value =
+                            Value::Bytes(trixdb_rowstore::encode::OMITTED_SLOT_POISON.to_vec());
                     }
                 }
             }
@@ -1119,7 +1120,7 @@ fn eval_residual_and_decode(
     } else {
         Some(plan.needed_columns.as_slice())
     };
-    crate::rowstore::decode_scanned_row_into(bytes, needed, instr, row_vals)?;
+    trixdb_rowstore::encode::decode_scanned_row_into(bytes, needed, instr, row_vals)?;
     for &pred_idx in residual_indices {
         if !eval_conjunct_on_row(&plan.predicate[pred_idx], row_vals, binds, config)? {
             return Ok(false);

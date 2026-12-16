@@ -66,6 +66,14 @@ pub(crate) type LogicalQuery = logical::LogicalQuery<SqlPayload>;
 pub(crate) type LogicalSubqueryBatch = logical::LogicalSubqueryBatch<SqlPayload>;
 pub(crate) type LogicalViewScan = logical::LogicalViewScan<SqlPayload>;
 
+pub type VirtualRelationOpener =
+    fn(
+        &[String],
+        Vec<ColumnMeta>,
+        trixdb_catalog::RelationRequest,
+        &ReadContext<'_, '_>,
+    ) -> Result<Box<dyn trixdb_executor::operators::Executor>, DbError>;
+
 pub struct ReadContext<'a, 't> {
     pub txn: &'t Transaction,
     /// Frozen scan read position for this statement (P3.1.3): the snapshot
@@ -136,6 +144,8 @@ pub struct ReadContext<'a, 't> {
     /// security view they were checked on. Always present: a context without a
     /// session behind it says so with [`crate::rights::RightsContext::trusted`].
     pub rights: std::sync::Arc<crate::rights::RightsContext>,
+    /// Engine-provided opener for dictionary virtual relations.
+    pub virtual_relation: VirtualRelationOpener,
     /// Dynamic session values captured once at the statement boundary.
     /// `None` captures from `config` at instantiation.
     pub slots: Option<&'a trixdb_ir::RuntimeSlotFrame>,
@@ -188,6 +198,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             for_update: self.for_update.clone(),
             cte_rows,
             rights: self.rights.clone(),
+            virtual_relation: self.virtual_relation,
             slots: self.slots,
         }
     }

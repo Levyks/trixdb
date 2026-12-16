@@ -726,6 +726,7 @@ impl Session {
                     cte_rows: &[],
                     rights: cut_rights,
                     slots: None,
+                    virtual_relation: crate::sysrel::open_relation,
                 };
                 direct::compile(query, &ctx)
             })
@@ -890,6 +891,7 @@ impl Session {
                     // The probe plans with what running the statement would.
                     rights: self.rights_context(&pin),
                     slots: None,
+                    virtual_relation: crate::sysrel::open_relation,
                 };
                 let usage = Arc::new(analyze_query_column_usage(query, self.language.dialect));
                 // Also kept beside a direct path, for the values it declines.

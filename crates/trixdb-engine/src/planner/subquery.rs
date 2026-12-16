@@ -180,6 +180,7 @@ pub(crate) fn build_subquery_specs(
             cte_rows: &[],
             rights: ctx.rights.clone(),
             slots: None,
+            virtual_relation: ctx.virtual_relation,
         };
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
         let cache_disabled = ctx.instr.as_ref().is_some_and(|i| i.controls.disable_cache);

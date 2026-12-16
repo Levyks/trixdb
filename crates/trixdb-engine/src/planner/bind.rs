@@ -2890,6 +2890,7 @@ fn bind_table_factor<'t>(
             // body need EXECUTE for the owner, not for the caller.
             rights: ctx.rights.view_frame(&view)?,
             slots: None,
+            virtual_relation: ctx.virtual_relation,
         };
         let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect);
         let Some(inner) = bind_query_impl(query, &child_ctx, &view_usage, binder.defer_binds)

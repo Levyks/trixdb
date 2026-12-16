@@ -169,6 +169,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             for_update: None,
             cte_rows: &[],
             slots: Some(&self.runtime.slots),
+            virtual_relation: crate::sysrel::open_relation,
         };
         let planned = spec.open(&ctx)?;
         let mut exec = planned.exec;
@@ -243,6 +244,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             for_update: None,
             cte_rows: &[],
             slots: Some(&self.runtime.slots),
+            virtual_relation: crate::sysrel::open_relation,
         };
         let planned = spec.open(&ctx)?;
         let mut exec = planned.exec;
@@ -381,6 +383,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             cte_rows: &[],
             rights: frame,
             slots: None,
+            virtual_relation: crate::sysrel::open_relation,
         };
         crate::planner::collect_planned(query, &ctx)
     }
@@ -485,6 +488,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             cte_rows: &[],
             rights,
             slots: None,
+            virtual_relation: crate::sysrel::open_relation,
         };
         crate::planner::collect_planned_maybe_deferred(query, &ctx)
     }
@@ -539,6 +543,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 cte_rows: &[],
                 rights: rights.clone(),
                 slots: None,
+                virtual_relation: crate::sysrel::open_relation,
             };
             let usage = analyze_query_column_usage(effective_query, config.dialect);
             let probe_logical =
@@ -634,6 +639,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 cte_rows: &[],
                 rights: self.rights.clone(),
                 slots: Some(&self.slots),
+                virtual_relation: crate::sysrel::open_relation,
             };
             let planned = spec.open(&ctx)?;
             let mut exec = planned.exec;
@@ -712,6 +718,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 cte_rows: &[],
                 rights: self.rights.clone(),
                 slots: None,
+                virtual_relation: crate::sysrel::open_relation,
             };
             let planned = spec.open(&ctx)?;
             let mut exec = planned.exec;
@@ -769,6 +776,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             cte_rows: &[],
             rights: self.rights.clone(),
             slots: None,
+            virtual_relation: crate::sysrel::open_relation,
         };
         let planned = spec.open(&ctx)?;
         let mut limits = trixdb_executor::operators::OperatorLimits::new(

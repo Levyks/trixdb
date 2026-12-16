@@ -310,6 +310,7 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
         cte_rows: &[],
         rights: ctx.rights.definer(&view.schema, view.creation.owner_id),
         slots: None,
+        virtual_relation: crate::sysrel::open_relation,
     };
     let usage = crate::planner::analyze_query_column_usage(query, config.dialect);
     match crate::planner::bind::bind_query_template(query, &read, &usage) {

@@ -175,6 +175,31 @@ pub(crate) fn with_host<T>(
 /// Open `relation` for this statement and wrap it as an operator producing
 /// `schema`. Without a pinned catalog the rows are produced at once, since the
 /// cursor cannot read the borrowed cut after this call.
+pub fn open_relation(
+    parts: &[String],
+    columns: Vec<ColumnMeta>,
+    request: RelationRequest,
+    ctx: &crate::planner::ReadContext<'_, '_>,
+) -> Result<Box<dyn trixdb_executor::operators::Executor>, DbError> {
+    let relation = crate::dialect::Frontend::for_dialect(ctx.config.dialect)
+        .virtual_relation(parts)
+        .ok_or_else(|| DbError::TableNotFound(parts.join(".")))?;
+    let scan_ctx = ScanContext {
+        catalog: ctx.catalog,
+        txn: ctx.txn,
+        session: ctx.config,
+        catalog_pin: ctx.catalog_pin.clone(),
+        cancel: ctx.cancel.clone(),
+        rights: Arc::clone(&ctx.rights),
+    };
+    Ok(Box::new(open(
+        relation.as_ref(),
+        columns,
+        &scan_ctx,
+        request,
+    )?))
+}
+
 pub(crate) fn open(
     relation: &dyn VirtualRelation,
     schema: Vec<ColumnMeta>,

@@ -645,6 +645,7 @@ pub(super) fn view_context<'b, 't>(
         cte_rows: &[],
         rights: ctx.rights.definer(&view.schema, view.creation.owner_id),
         slots: None,
+        virtual_relation: ctx.virtual_relation,
     }
 }
 
@@ -1061,23 +1062,7 @@ fn virtual_relation(
     request: trixdb_catalog::RelationRequest,
     ctx: &ReadContext<'_, '_>,
 ) -> Result<Box<dyn Executor>, DbError> {
-    let relation = crate::dialect::Frontend::for_dialect(ctx.config.dialect)
-        .virtual_relation(parts)
-        .ok_or_else(|| DbError::TableNotFound(parts.join(".")))?;
-    let scan_ctx = crate::sysrel::ScanContext {
-        catalog: ctx.catalog,
-        txn: ctx.txn,
-        session: ctx.config,
-        catalog_pin: ctx.catalog_pin.clone(),
-        cancel: ctx.cancel.clone(),
-        rights: Arc::clone(&ctx.rights),
-    };
-    Ok(Box::new(crate::sysrel::open(
-        relation.as_ref(),
-        columns,
-        &scan_ctx,
-        request,
-    )?))
+    (ctx.virtual_relation)(parts, columns, request, ctx)
 }
 
 fn is_single_scan_chain(plan: &PhysicalPlan) -> bool {
