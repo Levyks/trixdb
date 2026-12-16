@@ -671,7 +671,9 @@ pub(crate) fn apply(
             if catalog.grantee_id(name).is_some() {
                 return Err(DbError::NameConflict(name.clone()));
             }
-            stage_user(txn, name, password.as_ref())?;
+            let id = stage_user(txn, name, password.as_ref())?;
+            // Definitions already stored in this schema become the user's.
+            crate::catalog::assign_definition_owner(txn, catalog, name, id)?;
         }
         AccountStatement::BootstrapAdmin { name, password } => {
             // Whoever holds the exclusive schema admission this runs under
@@ -689,6 +691,7 @@ pub(crate) fn apply(
                 .role_id("DBA")
                 .ok_or_else(|| DbError::Internal("DBA role is predefined".into()))?;
             let id = stage_user(txn, name, Some(password))?;
+            crate::catalog::assign_definition_owner(txn, catalog, name, id)?;
             put_grant(
                 txn,
                 &GrantKey {

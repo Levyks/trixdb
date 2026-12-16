@@ -20,7 +20,7 @@ use crate::values::convert_data_type;
 use super::ScalarSubqueryCapture;
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 use trixdb_ir::expr::{
-    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExtractField, FrameBound, JsonFunc, MySqlFunc,
+    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ConcatMode, ExtractField, FrameBound, JsonFunc, MySqlFunc,
     OrderedAggregate, ScalarFunc, SequenceOp, TimeUnit, TrimSide, WindowFrame, WindowFunc,
     WindowOrderKey, WindowSpec, shift_bound_columns, value_to_i64,
 };
@@ -200,6 +200,9 @@ pub struct Binder<'a> {
     /// When true, `USER` / `UID` / `LAST_INSERT_ID` / session zone compile to
     /// runtime slots resolved once from the statement frame, not literals.
     pub capture_bind_slots: bool,
+    /// With `capture_bind_slots`, also keeps MySQL `CURDATE()` and `USER()`
+    /// free of bind-time values, so a column default stays reusable.
+    pub(crate) slot_definition_values: bool,
     /// Set if binding observed constructs whose structure depends on the
     /// execution moment or bind value types (statement clock, temporal `+/-` bind).
     pub template_uncacheable: bool,
@@ -227,6 +230,7 @@ impl<'a> Binder<'a> {
             statement_instant: now_micros(),
             defer_binds: false,
             capture_bind_slots: false,
+            slot_definition_values: false,
             template_uncacheable: false,
         }
     }
@@ -1321,6 +1325,10 @@ impl<'a> Binder<'a> {
             args,
         };
         Ok(Some(match (name, args.len()) {
+            ("CURDATE", 0) if self.slot_definition_values => {
+                let now = self.statement_timestamp();
+                call(MySqlFunc::Date, vec![now])
+            }
             ("CURDATE", 0) => {
                 self.template_uncacheable = true;
                 BoundExpr::Literal(Value::Timestamp(
@@ -1336,6 +1344,20 @@ impl<'a> Binder<'a> {
                 Value::Varchar(self.config.schema.to_lowercase())
             }),
             ("VERSION", 0) => BoundExpr::Literal(Value::Varchar(crate::mysql_vars::SERVER_VERSION.into())),
+            ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0)
+                if self.slot_definition_values =>
+            {
+                BoundExpr::Scalar {
+                    func: ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
+                    args: vec![
+                        BoundExpr::RuntimeSlot {
+                            slot: trixdb_ir::RuntimeSlot::User,
+                            data_type: DataType::Varchar { max_len: None },
+                        },
+                        BoundExpr::Literal(Value::Varchar("@%".into())),
+                    ],
+                }
+            }
             ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
                 self.template_uncacheable = true;
                 BoundExpr::Literal(Value::Varchar(format!("{}@%", self.config.user)))

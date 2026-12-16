@@ -1057,11 +1057,21 @@ impl VirtualColumns {
                         version: table.definition_version,
                         column: *index,
                     };
-                    let expr =
-                        crate::definitions::column_expression(catalog, key, sql, &config)?;
                     let mut binder =
                         Binder::new(&[], &config, crate::params::BindLayout::empty());
-                    Ok((*index, binder.bind(&expr, &scope)?))
+                    let bound = crate::definitions::column_expression(catalog, key, sql, &config)
+                        .and_then(|expr| binder.bind(&expr, &scope))
+                        .map_err(|error| {
+                            crate::definitions::definition_error(
+                                format_args!(
+                                    "generated column {}.{}",
+                                    table.qualified_name(),
+                                    table.columns[*index].name
+                                ),
+                                error,
+                            )
+                        })?;
+                    Ok((*index, bound))
                 })
                 .collect::<Result<Vec<_>, DbError>>()
         })?;
@@ -2696,6 +2706,8 @@ fn compile_insert_program_for_columns(
     config: &LanguageState,
 ) -> Result<InsertProgram, DbError> {
     let mut defaults = Vec::with_capacity(table.columns.len());
+    // One instant for every default of this program.
+    let clock = trixdb_core::datetime::now_micros();
     for (index, column) in table.columns.iter().enumerate() {
         if let Some(default_sql) = &column.default_sql {
             let mut creation_config = column
@@ -2707,21 +2719,32 @@ fn compile_insert_program_for_columns(
             if catalog.column_identity(table.id, &column.name).is_some() {
                 creation_config.dialect = trixdb_core::Dialect::Oracle;
             }
-            let key = DefinitionKey::Default {
-                table: table.id,
-                version: table.definition_version,
-                column: index,
-            };
-            let expr =
-                crate::definitions::column_expression(catalog, key, default_sql, &creation_config)?;
-            let mut binder =
-                Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
-            binder.allow_sequence_refs = true;
-            let bound = binder.bind(&expr, &Scope::default())?;
-            let bound = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
-                .into_iter()
-                .next()
-                .expect("one in one out");
+            let bound = crate::definitions::bound_default(
+                catalog,
+                &table,
+                index,
+                default_sql,
+                &creation_config,
+            )
+            .and_then(|template| {
+                crate::definitions::instantiate_default(&template, &creation_config, clock)
+            })
+            .and_then(|bound| {
+                crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
+            })
+            .map_err(|error| {
+                crate::definitions::definition_error(
+                    format_args!(
+                        "default of {}.{}",
+                        table.qualified_name(),
+                        column.name
+                    ),
+                    error,
+                )
+            })?
+            .into_iter()
+            .next()
+            .expect("one in one out");
             defaults.push(Some(bound));
         } else {
             defaults.push(None);

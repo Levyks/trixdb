@@ -425,11 +425,22 @@ fn bind_checks(table: &TableDef) -> Result<Vec<BoundCheck>, DbError> {
                 .as_ref()
                 .unwrap_or(&table.creation)
                 .binding_config();
-            let expr = crate::dml::parse_default_expr(&check.expr_sql, &config)?;
             let mut binder = Binder::new(&[], &config, crate::params::BindLayout::empty());
+            let expr = crate::dml::parse_default_expr(&check.expr_sql, &config)
+                .and_then(|expr| binder.bind(&expr, &table.scope(None)))
+                .map_err(|error| {
+                    crate::definitions::definition_error(
+                        format_args!(
+                            "check constraint {} on {}",
+                            check.name,
+                            table.qualified_name()
+                        ),
+                        error,
+                    )
+                })?;
             Ok(BoundCheck {
                 name: check.name.clone(),
-                expr: binder.bind(&expr, &table.scope(None))?,
+                expr,
             })
         })
         .collect()

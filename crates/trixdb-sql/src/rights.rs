@@ -40,7 +40,7 @@ use crate::config::CreationContext;
 use crate::config::CreationContextExt as _;
 use crate::effects::Effects;
 use crate::parser::ParsedStatement;
-use crate::security::{Access, PrincipalKind, Subject};
+use crate::security::{Access, Subject};
 use crate::LanguageState;
 
 /// Why these rights apply.
@@ -142,12 +142,12 @@ impl EffectiveRights {
     }
 
     /// The rights of code owned by `owner`, inside the frame these rights
-    /// describe. The restrictions carry over unchanged.
-    pub(crate) fn definer(&self, owner: &str, security: &CatalogState) -> Self {
-        let principal = security
-            .principal(owner)
-            .filter(|principal| principal.kind == PrincipalKind::User)
-            .map(|owner_principal| RightsSubject::new(owner, Some(owner_principal.id)));
+    /// describe. The restrictions carry over unchanged. `owner_id` is the id
+    /// stored with the definition, never looked up by name: zero is a schema no
+    /// user owns (the embedded owner), and the id of a dropped user fails every
+    /// later check.
+    pub(crate) fn definer(&self, owner: &str, owner_id: u64) -> Self {
+        let principal = (owner_id != 0).then(|| RightsSubject::new(owner, Some(owner_id)));
         Self {
             principal,
             basis: RightsBasis::Definer(owner.to_string()),
@@ -368,9 +368,9 @@ impl RightsContext {
     }
 
     /// The context of code owned by `owner` run from this one.
-    pub(crate) fn definer(&self, owner: &str) -> Arc<Self> {
+    pub(crate) fn definer(&self, owner: &str, owner_id: u64) -> Arc<Self> {
         Arc::new(Self {
-            rights: self.rights.definer(owner, &self.security),
+            rights: self.rights.definer(owner, owner_id),
             security: Arc::clone(&self.security),
             output: Arc::clone(&self.output),
         })
@@ -391,16 +391,21 @@ impl RightsContext {
         {
             return Err(no_longer_exists(&view.schema));
         }
-        Ok(self.definer(&view.schema))
+        Ok(self.definer(&view.schema, pinned))
     }
 
     /// The context of a trigger owned by `owner`: definer rights, in the
     /// language it was created in.
-    pub(crate) fn trigger_frame(&self, owner: &str, creation: &CreationContext) -> Arc<Self> {
+    pub(crate) fn trigger_frame(
+        &self,
+        owner: &str,
+        owner_id: u64,
+        creation: &CreationContext,
+    ) -> Arc<Self> {
         Arc::new(Self {
             rights: self
                 .rights
-                .definer(owner, &self.security)
+                .definer(owner, owner_id)
                 .with_language(creation),
             security: Arc::clone(&self.security),
             output: Arc::clone(&self.output),
@@ -447,7 +452,7 @@ impl RightsContext {
             {
                 return Err(no_longer_exists(&unit.owner));
             }
-            self.rights.definer(&unit.owner, &self.security)
+            self.rights.definer(&unit.owner, unit.owner_id)
         }
         .with_language(&unit.creation);
         rights.units += 1;

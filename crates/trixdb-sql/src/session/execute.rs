@@ -233,7 +233,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         let frame = self
             .authorized
             .context()
-            .trigger_frame(&unit.schema, &unit.creation);
+            .trigger_frame(&unit.schema, unit.owner_id, &unit.creation);
         let (output, sequence_currval) = {
             let mut nested = self.env.nested.borrow_mut();
             (
