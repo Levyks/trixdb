@@ -7,7 +7,7 @@ use sqlparser::ast::{
 use trixdb_core::{DataType, Domain};
 
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use trixdb_ir::expr::{BoundExpr, ExprKind};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::Scope;
 
 use super::access_path::lookup_types_exactly_compatible;
@@ -70,7 +70,7 @@ pub(super) fn decorrelate(
             if !matches!(expr.node(), ExprKind::Column { .. }) {
                 return None;
             }
-            (captures.get(*slot)?, Some(expr.as_ref()), *negated)
+            (captures.get(*slot)?, Some(expr), *negated)
         }
         _ => return None,
     };
@@ -83,7 +83,7 @@ pub(super) fn decorrelate(
 
 fn derive(
     capture: &ScalarSubqueryCapture,
-    needle: Option<&BoundExpr>,
+    needle: Option<ExprRef<'_>>,
     negated: bool,
     ctx: &ReadContext<'_, '_>,
 ) -> Option<SemiJoinPlan> {
@@ -216,7 +216,7 @@ fn derive(
                 return None;
             }
             columns.push(SelectItem::UnnamedExpr(expr.clone()));
-            probes.push(needle.clone());
+            probes.push(needle.to_expr());
             let domain = table.columns.get(index)?.domain.clone();
             types.push((data_type, domain));
         }

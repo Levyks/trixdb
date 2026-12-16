@@ -13,7 +13,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_executor::operators::{Executor, compare_keys_for_sort};
 use trixdb_executor::{IndexWalk, RangeBinding, RawEvalResult, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::RangeProgram;
-use trixdb_ir::expr::{ExprKind, AggregateFunc, BoundExpr};
+use trixdb_ir::expr::{ExprKind, AggregateFunc, BoundExpr, ExprRef};
 use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
 use trixdb_planner::simplify;
@@ -344,7 +344,7 @@ impl DirectPlan {
 
         let mut predicate = Vec::new();
         if let Some(filter) = filter {
-            collect_conjuncts(filter, &table, subquery, &mut predicate)?;
+            collect_conjuncts(filter.as_ref(), &table, subquery, &mut predicate)?;
         }
         for conjunct in &predicate {
             for operand in [&conjunct.left, &conjunct.right] {
@@ -426,7 +426,7 @@ impl DirectPlan {
 /// Flatten an `AND` chain of column comparisons, or `None` when any conjunct
 /// is something else.
 fn collect_conjuncts(
-    expr: &BoundExpr,
+    expr: ExprRef<'_>,
     table: &TableDef,
     subquery: bool,
     out: &mut Vec<Conjunct>,
@@ -447,7 +447,7 @@ fn collect_conjuncts(
         BinaryOp::GtEq => CompareOp::GtEq,
         _ => return None,
     };
-    let operand = |expr: &BoundExpr| match expr.node() {
+    let operand = |expr: ExprRef<'_>| match expr.node() {
         ExprKind::Column {
             index,
             data_type,

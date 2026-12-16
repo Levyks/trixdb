@@ -12,7 +12,7 @@ use trixdb_core::{DataType, DbError, Domain};
 use trixdb_executor::UniqueKey;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::Scope;
-use trixdb_ir::expr::{ExprKind, BoundExpr, SortKey};
+use trixdb_ir::expr::{ExprKind, BoundExpr, ExprRef, SortKey};
 use trixdb_ir::spec::JoinType;
 use trixdb_planner::access::{AccessTemplate, ScanOrderKey, equality_key_ordering, probe_shapes};
 use trixdb_planner::logical::{LogicalRightJoinCandidate, LogicalTableScan};
@@ -789,7 +789,10 @@ enum JoinColumnSide {
     Right(usize),
 }
 
-fn join_column_side(expr: &BoundExpr, left_width: usize) -> Option<(JoinColumnSide, &DataType)> {
+fn join_column_side(
+    expr: ExprRef<'_>,
+    left_width: usize,
+) -> Option<(JoinColumnSide, &DataType)> {
     let ExprKind::Column { index, data_type, .. } = expr.node() else {
         return None;
     };
@@ -860,7 +863,7 @@ fn extract_hash_join(
             left_keys.push(left);
             right_keys.push(right);
         } else {
-            residual = combine_and(residual, Some(conjunct.clone()));
+            residual = combine_and(residual, Some(conjunct.to_expr()));
         }
     }
 
@@ -884,9 +887,9 @@ fn resolve_scan_position(
             else {
                 return None;
             };
-            return Some(scan_position);
+            return Some(*scan_position);
         }
         return None;
     }
-    Some(index - output_width)
+    Some(*index - output_width)
 }
