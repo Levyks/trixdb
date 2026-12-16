@@ -1207,6 +1207,19 @@ impl Storage {
         Self::new(Arc::new(crate::kv::RedbKv::open(path)?))
     }
 
+    /// Open persistent storage with an explicitly selected layout. The
+    /// persisted marker and layout id must match; the default [`Storage::redb`]
+    /// remains file-per-partition.
+    #[cfg(feature = "redb")]
+    pub fn redb_with_layout(
+        path: impl AsRef<std::path::Path>,
+        layout: crate::StorageLayout,
+    ) -> Result<Self, DbError> {
+        Self::new(crate::layout_migration::open_persistent_layout(
+            path, layout,
+        )?)
+    }
+
     /// Open persistent redb storage with an explicit ordinary-commit
     /// durability mode. Multi-file atomic commits remain immediately durable;
     /// see [`crate::RedbDurability`] for the exact relaxed-durability contract.

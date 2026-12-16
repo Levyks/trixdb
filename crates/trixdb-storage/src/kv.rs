@@ -169,6 +169,12 @@ pub trait OrderedKv: Send + Sync + 'static {
         Ok(vec![0])
     }
 
+    /// Partitions carrying a committed drop tombstone. They are not live and
+    /// cannot be recreated, so a layout export must preserve them.
+    fn dropped_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
+        Ok(Vec::new())
+    }
+
     /// Capture a frozen committed in-memory image for database fixtures.
     /// Only `InMemoryKv` supports this today; persistent and custom backends
     /// inherit the default unsupported error rather than silently copying a
@@ -1649,6 +1655,17 @@ mod redb_backend {
             if !ids.contains(&0) {
                 ids.push(0);
             }
+            ids.sort_unstable();
+            Ok(ids)
+        }
+
+        fn dropped_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
+            let states = self.lifecycle.read().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<PartitionId> = states
+                .iter()
+                .filter(|(_, state)| **state == PartitionLifecycle::Dropped)
+                .map(|(id, _)| *id)
+                .collect();
             ids.sort_unstable();
             Ok(ids)
         }

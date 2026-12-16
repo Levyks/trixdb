@@ -1048,6 +1048,20 @@ impl OrderedKv for GroupedRedbKv {
         Ok(ids)
     }
 
+    fn dropped_partition_ids(&self) -> Result<Vec<PartitionId>, DbError> {
+        let states = self
+            .lifecycle
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut ids: Vec<PartitionId> = states
+            .iter()
+            .filter(|(_, state)| **state == Lifecycle::Dropped)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
     fn sync(&self) -> Result<(), DbError> {
         let _consistency = self
             .consistency
