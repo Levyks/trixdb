@@ -421,11 +421,14 @@ macro_rules! params_bound {
     };
 }
 
-/// Input accepted by the typed statement and query helpers (G19.A/C).
+/// Input accepted by the typed statement and query helpers (G19.A/B/C).
 ///
-/// Only `Value` has an array-reference implementation, so the empty literal
-/// `&[]` infers without annotation. Pass other bind kinds as a `Vec` (the
-/// `params!` and `params_bound!` forms) or an explicit slice.
+/// Positional parameters come as a tuple (`(1_i64, "a")`), an array of one
+/// Rust type (`[1_i64, 2]`), a slice or `Vec` of one Rust type, the `params!`
+/// and `params_bound!` vectors, or canonical [`Value`]s. Only `Value` has an
+/// array-reference implementation, so the empty literal `&[]` infers without
+/// annotation; pass other references as a slice (`&ids[..]`). Borrowed input
+/// is copied once into the execution frame.
 pub trait BindParams {
     fn into_bound_params(self) -> Vec<BoundParam>;
 }
@@ -504,6 +507,68 @@ impl BindParams for &Vec<Value> {
         self.as_slice().into_bound_params()
     }
 }
+
+/// Rust element types of typed arrays, slices and vectors. `Value`,
+/// `OwnedBind` and `BoundParam` collections have their own implementations.
+pub trait TypedBind: ToParam {}
+
+macro_rules! typed_binds {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl TypedBind for $ty {})+
+    };
+}
+typed_binds!(
+    i8, i16, i32, i64, u8, u16, u32, u64, f64, bool, &str, String, &[u8], Vec<u8>, Decimal,
+);
+impl TypedBind for Param<'_> {}
+
+impl<T: TypedBind> BindParams for &[T] {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.iter()
+            .map(|value| value.to_param().to_bound_param())
+            .collect()
+    }
+}
+
+impl<T: TypedBind, const N: usize> BindParams for [T; N] {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.as_slice().into_bound_params()
+    }
+}
+
+impl<T: TypedBind> BindParams for Vec<T> {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.as_slice().into_bound_params()
+    }
+}
+
+impl BindParams for () {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        Vec::new()
+    }
+}
+
+macro_rules! tuple_binds {
+    ($($name:ident : $index:tt),+) => {
+        impl<$($name: ToParam),+> BindParams for ($($name,)+) {
+            fn into_bound_params(self) -> Vec<BoundParam> {
+                vec![$(self.$index.to_param().to_bound_param()),+]
+            }
+        }
+    };
+}
+tuple_binds!(A: 0);
+tuple_binds!(A: 0, B: 1);
+tuple_binds!(A: 0, B: 1, C: 2);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10, L: 11);
 
 /// Typed extraction from a borrowed cell value (G19.A/B).
 pub trait FromCell<'r>: Sized {

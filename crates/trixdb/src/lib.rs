@@ -138,7 +138,7 @@ pub use trixdb_engine::{
 pub use trixdb_engine::ListenerAuth;
 pub use trixdb_storage::RedbDurability as Durability;
 pub use typed::{
-    BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, ValueRef,
+    BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,
     query_one, query_optional, query_optional_scalar, query_scalar,
 };
 
