@@ -6,15 +6,43 @@
 
 The Rust [memory template and fork API](crates/trixdb/src/lib.rs) already exists. The BoltFFI bridge, Java artifacts, JDBC URLs, image APIs and build plugins below are proposed. Examples describe the intended interface.
 
-## Delivery order
+## Current position
 
-| When | Owner and deliverable | Evidence to proceed |
+**Start B1 now.** Branch `bindings` starts from `2a3d813`. No Java or FFI implementation is claimed. First prove a real prepared lookup through generated Java bindings to an in-memory database. Read [AGENTS.md](AGENTS.md#bindings-campaign) and check Git state first. Preserve this section as the only bindings handoff. Replace it with the next action, tested revisions, evidence and outstanding requests as work progresses.
+
+## Independent campaign
+
+Develop B1–B8 on `bindings` while the engine advances on `v2`. Engine waves describe when the engine team supplies or qualifies shared prerequisites. They do not delay work on this branch. Finish each available path end to end. If one requires a missing engine capability, keep the affected exit open and continue the other paths. Never substitute a mock database for application acceptance.
+
+### Ownership and integration
+
+| Owner | Writes | Boundary |
 |---|---|---|
-| Wave 1 | A reviews the public API for binding requirements. E adds a separate schema scaling experiment | Identify missing facade operations and measure where schema setup time goes. Preserve the frozen baseline. No Java implementation in this wave |
-| Wave 2 | Bindings owner builds the BoltFFI bridge, JDBC and DataSource. Dialect owners fix SQL behavior in their frontends | Real Hibernate transactions with both dialects, embedded memory and file reopen, zero listener dependencies |
-| Wave 2 | Bindings and application owners expose templates, add pooling and verify Flyway | Migrate once, fork per test, prove isolation and schema validation through JDBC |
-| Wave 3 | Storage owner builds portable export/import. Bindings owner packages Rust and JVM resources | Round-trip correctness, stale-image rejection and measured cold-start comparison. Evaluate mapped images separately |
-| Wave 4 | Qualification owner verifies published-artifact layout using local packages | External consumers, native platform matrix, resource limits and failure recovery before [endurance](QUALIFICATION.md#final-endurance-checks) |
+| Bindings lead | `crates/trixdb-ffi/`, `bindings/`, bindings-specific tests, packaging and build configuration, this plan | Own the bridge ABI, generated artifacts, Java APIs and integration branch. Coordinate the minimal workspace member and lockfile changes with the engine manifest owner |
+| Engine team | `crates/trixdb/`, compiler, execution, dialects, catalog, storage, engine dependency rules and CI | Expose missing database operations through reviewed public types and methods. Keep JDBC, JNI and application framework dependencies out of the engine |
+| Storage team | Portable image format, validation, export/import and shared mapping lifetime | Bindings own resource packaging, Java import and build-tool integration over the public API. Never decode private storage bytes in Java |
+
+1. Verify the checkout is on `bindings`. The starting workspace resolves `../tnswire` even when listeners are disabled. The clean commit `b17cff6c54f06025a0bb4ace2e47c4018aeb5d34` contains the exact historical patch over `b80b461`. Use it without reapplying the patch. On a new machine, fetch that revision from [tnswire](https://github.com/Levyks/tnswire) into a dedicated adjacent checkout. Once a newer engine baseline has an accepted pin, reproduce that pair instead. Do not adopt an unreviewed worker tip.
+2. Use the public facade as a downstream Rust consumer. For a missing operation, record a minimal reproducer, expected result, proposed signature, ownership and lifetime, error semantics and affected milestone here. Give the engine supervisor the request through the normal handoff. Keep known failures reproducible, separate engine defects from bridge defects and remove resolved requests after verification.
+3. At coherent integration points, inspect stable `v2` commits. Merge a reviewed passing revision into `bindings` when needed. Never merge unreviewed wave branches. Preserve local commits and generated-source provenance. Reconcile dependency pins and repeat the native smoke, affected Java tests and a clean consumer check before advancing the recorded base.
+4. Keep fixtures, build outputs and ports isolated. Run focused checks per working slice and integration checks per milestone. Keep native builds in the [verification queue](AGENTS.md#verification-cadence). Coordinate exclusive timings with the engine team. Leave the release stress pass and soak to the engine release owner.
+
+## Milestones
+
+The sections below supply the implementation details. These are the acceptance gates. A milestone closes only on the integrated branch with the commands, dependency versions, fixtures and observable results recorded. A generated interface or an example that only compiles is insufficient.
+
+| ID | Deliverable | Demonstrate before accepting |
+|---|---|---|
+| B1 | BoltFFI and native Java API | Pin generator and runtime. Build from clean inputs. A Java process opens real memory and file databases, binds two different keys on one prepared handle, observes a typed NULL and an error, rolls back, commits, reopens and closes. Exercise both profiles. Inspect the dependency closure for internal imports and listeners |
+| B2 | JDBC driver and DataSource | Discover the driver from an external JAR. Use DriverManager and DataSource. Verify parameter metadata, types, batches, result lifetimes, generated keys, cancellation, savepoints, autocommit transitions, late errors and stable exception mapping. Test independent and shared databases |
+| B3 | Hibernate, Spring Boot and pooling | Run the same mapped application with explicit MySQL and Oracle dialects. Check actual emitted SQL, schema validation, CRUD, paging, ID generation, rollback, locks, optimistic conflict and pool reset. Exercise the released JDBC surface without an ORM-specific SQL rewrite |
+| B4 | JVM memory templates | Capture once after committed SQL setup. Prove parallel fork isolation, child writes and DDL, sequence independence, template lifetime and cleanup. Repeat with Flyway seeds after B5 |
+| B5 | Metadata and migrations | Compare visible JDBC metadata to engine catalog behavior under multiple users. Exercise real Flyway migrate, validate, upgrade, failed migration recovery and repeated startup. Verify a second application instance sees the committed schema. Add an adapter only for a demonstrated discovery or behavior gap |
+| B6 | Transport efficiency and distribution | Compare generated values and bounded batches, record JNI calls, bytes, allocations, cold start and end-to-end latency. Qualify native loading and ABI mismatch handling in clean Java and Spring applications. Package runtime and platform artifacts locally |
+| B7 | Portable images and build tools | Consume the engine's public image contract. Generate from migrations with Rust, Gradle and Maven. Validate SQL equivalence, provenance, stale/corrupt image rejection, cold start and mapped alternatives. Until the contract lands, work on reproducible migration inputs and resource packaging without inventing a second format |
+| B8 | Integrated qualification | Repeat the [release checks](#release-checks) on the chosen engine and binding revisions. Compare driver observations with the direct Rust facade and real vendor clients. Report supported configurations and unresolved gaps. Prepare reviewable local artifacts and an integration recommendation |
+
+**Scheduling.** Begin with a small B1 path. After the first real Java lookup, keep one owner on native lifetime and errors, one on JDBC and one on independent application fixtures as capacity allows. B2 needs B1's callable API. B3 and B5 share B2's metadata and transaction behavior. B4 can start directly after B1. B6 measurement needs functioning consumers. B7 packaging can proceed independently of B3. B8 needs the integrated results. Keep one implementation for each contract.
 
 ## 1. Measure schema setup first
 

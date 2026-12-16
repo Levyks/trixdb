@@ -12,11 +12,13 @@ Maintain just these paragraphs at handoff. Record the next executable action, la
 
 ## Parallel execution
 
+The [bindings campaign](BINDINGS.md#independent-campaign) runs on its own branch and checkout. Its [B1–B8 milestones](BINDINGS.md#milestones) proceed independently of these engine waves. The wave references below are coordination points for engine capabilities and integrated review. Keep the engine handoff on `v2` and bindings progress in [BINDINGS.md](BINDINGS.md#current-position).
+
 Follow the [supervisor and worker rules](AGENTS.md#coordinated-parallel-work). The four waves cover the entire plan. Use the requested wave as the stopping point. Independent work within a wave starts together. Integrate small reviewed changes as their dependencies land. Keep one host build queue and reserve exclusive timing windows.
 
 ### Wave 1. Foundations
 
-For [embedded JDBC and fixtures](BINDINGS.md#delivery-order), A reviews facade requirements and E measures schema scaling separately from the frozen baseline. Implementation starts in Wave 2.
+For [embedded JDBC and fixtures](BINDINGS.md#ownership-and-integration), A reviews missing public operations and E measures schema scaling separately from the frozen baseline. The bindings team can already work against the existing facade. Neither team needs to wait for the other to finish its campaign.
 
 These six assignments can start immediately from the same recorded TrixDB base. Where slots are limited, start F, A and B first. Prepare baseline inputs early and schedule C, D and E as capacity opens. The supervisor owns integration and reviews contracts. The letters identify assignments, never production names.
 
@@ -46,14 +48,14 @@ Requires stable Wave 1 ports, identities, publication contracts and inventories.
 | Domain owner defines versioned conversion, collation, hash and key rules | MySQL language and builtin owner, Oracle language and builtin owner |
 | Catalog and mutation owners define identity, DDL, authorization, lock, undo and invocation contracts | MySQL schema and stored-program owner, Oracle PL/SQL and trigger owner |
 | Engine owner defines descriptors, warnings, statement receipts, fetch and cancellation | MySQL protocol owner and Oracle TNS owner. The latter owns direct `tnswire` fixes |
-| Bindings owner consumes the synchronous facade and stable cursor contract | [BoltFFI and embedded JDBC](BINDINGS.md), both Hibernate dialects, pools, Flyway and Java memory templates |
+| Engine owners review public API requests and fix native SQL gaps | Integrate stable engine changes with [embedded JDBC](BINDINGS.md#milestones). Exercise both Hibernate dialects, pools, Flyway and Java memory templates |
 | Evidence owners maintain independent observations and fixtures | Native application journeys and the [mixed-dialect matrix](ARCHITECTURE.md#shared-database-contract) |
 
 **Exit.** Every in-scope native leaf reaches reference verification on each applicable release. Reconcile missing features, client paths and cross-dialect effects. Unavailable environments stay open.
 
 ### Wave 3. Performance and storage selection
 
-Measure [schema construction and cold startup](BINDINGS.md#1-measure-schema-setup-first). Implement [portable images and build tooling](BINDINGS.md#5-portable-images-and-build-tooling) and compare import against SQL replay and template reuse.
+Measure [schema construction and cold startup](BINDINGS.md#1-measure-schema-setup-first). Storage owns [portable image validation and the public import/export contract](BINDINGS.md#5-portable-images-and-build-tooling). Coordinate with B7 on resource packaging and compare import against SQL replay and template reuse.
 
 Use the [performance experiments](PERFORMANCE.md#experiments) and [storage selection](#storage-and-recovery). Assign indexed writes (P01), prepared execution (P02), numeric and batch work (P03/P04), statistics and search (P05), physical operators and spill (P06/P07), commit and layout experiments (P08), and wire encoding (P08) to independent owners. Agree on shared counters, plan properties, operator interfaces and memory reservations first. Reuse the same baseline, correctness oracles and exclusive measurement queue.
 
