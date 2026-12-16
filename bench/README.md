@@ -433,7 +433,7 @@ PK read (`SELECT grp, v ... WHERE id = :1`, seeded ids, identical projection and
 (identical row, index and unique-guard keys through one immediate commit; key set precomputed through the RowStore path and replayed
 verbatim at Redb / OrderedKv / Transaction, state verified key by key afterwards):
 Redb (raw redb file seeded from the engine's own bytes), OrderedKv (`RedbKv` snapshot / `apply_batch`), Transaction,
-RowStore (`scan_table_rows_projected`, `write_row_and_indexes`), Physical (`planner::plan_query` + executor drain from a parsed AST),
+RowStore (`scan_table_rows`, `write_row_and_indexes`), Physical (`planner::plan_query` + executor drain from a parsed AST),
 Session (prepared / unprepared), Wire (loopback `Database::serve_tns` with a catalog user from `bootstrap_admin`, client `oracle-rs`).
 Physical writes are reported unavailable (no public DML entry without a Session). Physical reads cannot separate a cached program
 hit from planning; the sample says so.

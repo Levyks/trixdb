@@ -32,7 +32,8 @@ use crate::expr::Binder;
 use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
-use crate::rowstore::{LocatedRow, partitions_for_scan, scan_table_rows};
+use trixdb_executor::{LocatedRow, partitions_for_scan, scan_table_rows};
+use trixdb_ir::access::AccessPath;
 
 /// Signal namespace: a child row referencing this parent key was written.
 const CHILD_ADDED: u8 = b'C';
@@ -579,11 +580,13 @@ pub(crate) fn orphaned_rows(
     if gone.is_empty() {
         return Ok(Vec::new());
     }
-    let partitions = partitions_for_scan(txn, catalog, child, None)?;
+    let partitions = partitions_for_scan(txn, catalog, child, &[], None)?;
     let located = scan_table_rows(
         &FrozenReadView::capture(txn),
         child,
         &partitions,
+        &AccessPath::Full,
+        None,
         None,
         cancel,
     )?;

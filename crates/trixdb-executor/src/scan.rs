@@ -1,26 +1,23 @@
-//! Access-path analysis, covering layouts, partition pruning, and LazyScan/ScanExec.
+//! Scan execution: encode an [`AccessPath`] into physical key bounds and read
+//! the rows it selects. Which path to take is decided by planning; nothing
+//! here inspects a predicate except to apply it to rows.
 
-use std::collections::BTreeSet;
-
-use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
+use trixdb_catalog::{IndexDef, TableDef};
+use trixdb_catalog::catalog::scan_partitions_visible;
+use trixdb_core::{DbError, PartitionId, PartitionMeta, Value};
+use trixdb_ir::CompareOp;
+use trixdb_ir::access::{AccessPath, KeyBound};
+use trixdb_ir::controls::PlanInstrumentation;
+use trixdb_ir::expr::BoundExpr;
+use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
+use trixdb_rowstore::keyutil::{index_key_pk_suffix, row_key_for_pk_suffix};
+use trixdb_rowstore::partition_runtime::{
+    TimestampComparison, bounds_from_comparisons, prune_partitions,
+};
 use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Transaction};
 
-use crate::catalog::{
-    TableDef, scan_partitions_visible,
-};
-use crate::controls::PlanInstrumentation;
-use trixdb_ir::expr::BoundExpr;
-use crate::keyutil::{
-    index_key_pk_suffix,
-    row_key_for_pk_suffix,
-};
-use trixdb_ir::CompareOp;
-use crate::partition::{
-    TimestampComparison, bounds_from_comparisons, prune_partitions,
-};
-
-use super::{decode_scanned_row, decode_scanned_row_into, probe_column_key};
+use crate::volcano::{Executor, RowBuf};
 
 #[derive(Debug, Clone)]
 pub struct LocatedRow {
@@ -29,355 +26,14 @@ pub struct LocatedRow {
     pub values: Vec<Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RangeOp {
-    Eq,
-    Gt,
-    Gte,
-    Lt,
-    Lte,
-}
-
-#[derive(Default)]
-pub(crate) struct PredicateAnalysis {
-    // Linear-scan small vectors, not hash maps: predicates in practice carry
-    // zero to three column comparisons, where a Vec scan is several times
-    // cheaper than SipHash insert+lookup and never allocates per entry. The
-    // containers are only ever accessed per-column, never iterated as maps.
-    equalities: Vec<(usize, Value)>,
-    ranges: Vec<(usize, Vec<(RangeOp, Value)>)>,
-    partition_comparisons: Vec<TimestampComparison>,
-}
-
-impl PredicateAnalysis {
-    fn equality(&self, column: usize) -> Option<&Value> {
-        self.equalities
-            .iter()
-            .find(|(c, _)| *c == column)
-            .map(|(_, v)| v)
-    }
-
-    fn insert_equality(&mut self, column: usize, value: Value) {
-        if let Some(slot) = self.equalities.iter_mut().find(|(c, _)| *c == column) {
-            slot.1 = value;
-        } else {
-            self.equalities.push((column, value));
-        }
-    }
-
-    fn ranges_for(&self, column: usize) -> Option<&Vec<(RangeOp, Value)>> {
-        self.ranges
-            .iter()
-            .find(|(c, _)| *c == column)
-            .map(|(_, r)| r)
-    }
-
-    fn push_range(&mut self, column: usize, item: (RangeOp, Value)) {
-        if let Some(slot) = self.ranges.iter_mut().find(|(c, _)| *c == column) {
-            slot.1.push(item);
-        } else {
-            self.ranges.push((column, vec![item]));
-        }
-    }
-}
-
-pub(crate) fn analyze_predicate(
-    predicate: Option<&BoundExpr>,
-    table: &TableDef,
-) -> PredicateAnalysis {
-    let mut out = PredicateAnalysis::default();
-    if let Some(predicate) = predicate {
-        collect_predicate(predicate, table, &mut out);
-    }
-    out
-}
-
-fn collect_predicate(expr: &BoundExpr, table: &TableDef, out: &mut PredicateAnalysis) {
-    use trixdb_ir::BinaryOp;
-    match expr {
-        BoundExpr::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => {
-            collect_predicate(left, table, out);
-            collect_predicate(right, table, out);
-        }
-        BoundExpr::Binary { left, op, right } => {
-            let base = match op {
-                BinaryOp::Eq => RangeOp::Eq,
-                BinaryOp::Gt => RangeOp::Gt,
-                BinaryOp::GtEq => RangeOp::Gte,
-                BinaryOp::Lt => RangeOp::Lt,
-                BinaryOp::LtEq => RangeOp::Lte,
-                _ => return,
-            };
-            if let Some((column, literal, range_op)) = normalize_bound_comparison(left, base, right)
-            {
-                record_column_comparison(table, column, literal, range_op, out);
-            }
-        }
-        BoundExpr::Between {
-            expr,
-            negated: false,
-            low,
-            high,
-        } => {
-            let BoundExpr::Column { index, .. } = expr.as_ref() else {
-                return;
-            };
-            if let (BoundExpr::Literal(low), BoundExpr::Literal(high)) =
-                (low.as_ref(), high.as_ref())
-            {
-                record_column_comparison(table, *index, low.clone(), RangeOp::Gte, out);
-                record_column_comparison(table, *index, high.clone(), RangeOp::Lte, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn normalize_bound_comparison(
-    left: &BoundExpr,
-    op: RangeOp,
-    right: &BoundExpr,
-) -> Option<(usize, Value, RangeOp)> {
-    if let (BoundExpr::Column { index, .. }, BoundExpr::Literal(value)) = (left, right) {
-        return Some((*index, value.clone(), op));
-    }
-    if let (BoundExpr::Literal(value), BoundExpr::Column { index, .. }) = (left, right) {
-        let flipped = match op {
-            RangeOp::Eq => RangeOp::Eq,
-            RangeOp::Gt => RangeOp::Lt,
-            RangeOp::Gte => RangeOp::Lte,
-            RangeOp::Lt => RangeOp::Gt,
-            RangeOp::Lte => RangeOp::Gte,
-        };
-        return Some((*index, value.clone(), flipped));
-    }
-    None
-}
-
-#[derive(Default)]
-struct ExactPredicateStats {
-    total: usize,
-    equalities: usize,
-    lower_bounds: usize,
-    upper_bounds: usize,
-    columns: BTreeSet<usize>,
-}
-
-/// Exact probe conversion for an expression type with no column record. See
-/// [`trixdb_rowstore::encode::probe_column_key`].
-pub(crate) fn convert_probe_value(probe: &Value, column_type: &DataType) -> Option<Value> {
-    let domain = trixdb_core::Domain::from_data_type(column_type).ok()?;
-    trixdb_rowstore::encode::probe_domain_key(column_type, &domain, probe)
-}
-
-fn exact_comparison_literal(table: &TableDef, column_idx: usize, value: &Value) -> bool {
-    table
-        .columns
-        .get(column_idx)
-        .is_some_and(|column| probe_column_key(column, value).is_some())
-}
-
-fn record_exact_comparison(stats: &mut ExactPredicateStats, column_idx: usize, op: RangeOp) {
-    stats.total += 1;
-    stats.columns.insert(column_idx);
-    match op {
-        RangeOp::Eq => stats.equalities += 1,
-        RangeOp::Gt | RangeOp::Gte => stats.lower_bounds += 1,
-        RangeOp::Lt | RangeOp::Lte => stats.upper_bounds += 1,
-    }
-}
-
-fn collect_exact_covering_predicate(
-    expr: &BoundExpr,
-    table: &TableDef,
-    stats: &mut ExactPredicateStats,
-) -> bool {
-    use trixdb_ir::BinaryOp;
-    match expr {
-        BoundExpr::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => {
-            collect_exact_covering_predicate(left, table, stats)
-                && collect_exact_covering_predicate(right, table, stats)
-        }
-        BoundExpr::Binary { left, op, right } => {
-            let base = match op {
-                BinaryOp::Eq => RangeOp::Eq,
-                BinaryOp::Gt => RangeOp::Gt,
-                BinaryOp::GtEq => RangeOp::Gte,
-                BinaryOp::Lt => RangeOp::Lt,
-                BinaryOp::LtEq => RangeOp::Lte,
-                _ => return false,
-            };
-            if let (BoundExpr::Column { index, .. }, BoundExpr::Literal(value)) =
-                (left.as_ref(), right.as_ref())
-                && exact_comparison_literal(table, *index, value)
-            {
-                record_exact_comparison(stats, *index, base);
-                return true;
-            }
-            if let (BoundExpr::Literal(value), BoundExpr::Column { index, .. }) =
-                (left.as_ref(), right.as_ref())
-                && exact_comparison_literal(table, *index, value)
-            {
-                let flipped = match base {
-                    RangeOp::Eq => RangeOp::Eq,
-                    RangeOp::Gt => RangeOp::Lt,
-                    RangeOp::Gte => RangeOp::Lte,
-                    RangeOp::Lt => RangeOp::Gt,
-                    RangeOp::Lte => RangeOp::Gte,
-                };
-                record_exact_comparison(stats, *index, flipped);
-                return true;
-            }
-            false
-        }
-        BoundExpr::Between {
-            expr,
-            negated: false,
-            low,
-            high,
-        } => {
-            let (
-                BoundExpr::Column { index, .. },
-                BoundExpr::Literal(low),
-                BoundExpr::Literal(high),
-            ) = (expr.as_ref(), low.as_ref(), high.as_ref())
-            else {
-                return false;
-            };
-            if !exact_comparison_literal(table, *index, low)
-                || !exact_comparison_literal(table, *index, high)
-            {
-                return false;
-            }
-            record_exact_comparison(stats, *index, RangeOp::Gte);
-            record_exact_comparison(stats, *index, RangeOp::Lte);
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Conservative test for predicates whose KV access range is exactly the SQL
-/// predicate, allowing the redundant executor residual filter to be omitted.
-/// Only a single column with at most one lower and one upper bound qualifies;
-/// contradictory or repeated bounds remain correct but residual-filtered.
-pub(crate) fn predicate_exactly_enforced(predicate: &BoundExpr, table: &TableDef) -> bool {
-    let mut stats = ExactPredicateStats::default();
-    if !collect_exact_covering_predicate(predicate, table, &mut stats)
-        || stats.total == 0
-        || stats.columns.len() != 1
-    {
-        return false;
-    }
-    if stats.equalities > 0 {
-        // Multiple equalities can be contradictory; the access-path analysis
-        // intentionally keeps only one equality value, so those need residual
-        // evaluation even though the result is usually empty.
-        if stats.total != 1 {
-            return false;
-        }
-    } else if stats.lower_bounds > 1
-        || stats.upper_bounds > 1
-        || stats.total != stats.lower_bounds + stats.upper_bounds
-    {
-        return false;
-    }
-    let column_idx = stats.columns.iter().next().copied().expect("one column");
-    if table.primary_key.first().copied() == Some(column_idx) {
-        return true;
-    }
-    stats.total == 1
-        && stats.equalities == 1
-        && table.physical_indexes().any(|index| {
-            index
-                .columns
-                .first()
-                .is_some_and(|column| column.column_idx == column_idx)
-        })
-}
-
-/// Whether the scan that [`scan_table_rows_projected`] will actually perform
-/// under these controls exactly enforces the predicate, so the executor may
-/// skip residual filtering. This is the single decision point shared by the
-/// scan operator and every residual-elimination caller: access selection is a
-/// deterministic function of (table, predicate, controls), and a forced base
-/// scan never enforces anything.
-pub(crate) fn scan_exactly_enforces(
-    predicate: &BoundExpr,
-    table: &TableDef,
-    instr: Option<&PlanInstrumentation>,
-) -> bool {
-    if instr.is_some_and(|instr| instr.controls.force_base_scan) {
-        return false;
-    }
-    predicate_exactly_enforced(predicate, table)
-}
-
-fn record_column_comparison(
-    table: &TableDef,
-    column_idx: usize,
-    literal: Value,
-    op: RangeOp,
-    out: &mut PredicateAnalysis,
-) {
-    let Some(column) = table.columns.get(column_idx) else {
-        return;
-    };
-    let Some(value) = probe_column_key(column, &literal) else {
-        return;
-    };
-    if value.is_null() {
-        return;
-    }
-    if op == RangeOp::Eq {
-        out.insert_equality(column_idx, value.clone());
-    }
-    out.push_range(column_idx, (op, value.clone()));
-    if table
-        .partition
-        .as_ref()
-        .is_some_and(|spec| spec.column_idx == column_idx)
-        && let Value::Timestamp(micros) = value
-    {
-        let compare = match op {
-            RangeOp::Eq => CompareOp::Eq,
-            RangeOp::Gt => CompareOp::Gt,
-            RangeOp::Gte => CompareOp::GtEq,
-            RangeOp::Lt => CompareOp::Lt,
-            RangeOp::Lte => CompareOp::LtEq,
-        };
-        out.partition_comparisons
-            .push(TimestampComparison::new(compare, micros));
-    }
-}
-
-/// Load partition metadata visible to this transaction and apply deterministic
-/// constant-predicate pruning. Partition zero represents an unpartitioned table.
+/// Load partition metadata visible to this transaction and prune it by the
+/// comparisons on the partitioning column. `disable_pruning` keeps every
+/// partition. Partition zero represents an unpartitioned table.
 pub fn partitions_for_scan(
     txn: &Transaction,
-    catalog: &crate::catalog::CatalogState,
+    catalog: &trixdb_catalog::CatalogState,
     table: &TableDef,
-    predicate: Option<&BoundExpr>,
-) -> Result<Vec<PartitionMeta>, DbError> {
-    partitions_for_scan_controlled(txn, catalog, table, predicate, None)
-}
-
-/// Instrumented variant of [`partitions_for_scan`]. `disable_pruning` keeps
-/// every partition; otherwise pruning is identical to production behavior and
-/// the number of pruned partitions is counted.
-pub(crate) fn partitions_for_scan_controlled(
-    txn: &Transaction,
-    catalog: &crate::catalog::CatalogState,
-    table: &TableDef,
-    predicate: Option<&BoundExpr>,
+    bounds: &[(CompareOp, i64)],
     instr: Option<&PlanInstrumentation>,
 ) -> Result<Vec<PartitionMeta>, DbError> {
     if table.partition.is_none() {
@@ -389,12 +45,14 @@ pub(crate) fn partitions_for_scan_controlled(
         }]);
     }
     let parts = scan_partitions_visible(txn, catalog, table.id)?;
-    let analysis = analyze_predicate(predicate, table);
-    let bounds = bounds_from_comparisons(&analysis.partition_comparisons);
     if instr.is_some_and(|instr| instr.controls.disable_pruning) {
         return Ok(parts);
     }
-    let pruned = prune_partitions(&parts, &bounds);
+    let comparisons: Vec<TimestampComparison> = bounds
+        .iter()
+        .map(|(op, micros)| TimestampComparison::new(*op, *micros))
+        .collect();
+    let pruned = prune_partitions(&parts, &bounds_from_comparisons(&comparisons));
     if let Some(instr) = instr {
         let dropped = parts.len().saturating_sub(pruned.len()) as u64;
         instr
@@ -405,54 +63,127 @@ pub(crate) fn partitions_for_scan_controlled(
     Ok(pruned)
 }
 
+/// An [`AccessPath`] encoded into the key bytes of one table.
+pub(crate) enum KeyAccess {
+    Point { key: Vec<u8> },
+    RowRange { start: Vec<u8>, end: Vec<u8> },
+    IndexRange {
+        index: IndexDef,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        index_columns: Vec<(trixdb_core::DataType, bool)>,
+    },
+}
 
+pub(crate) fn index_column_types(
+    table: &TableDef,
+    index: &IndexDef,
+) -> Vec<(trixdb_core::DataType, bool)> {
+    index
+        .columns
+        .iter()
+        .map(|column| {
+            (
+                table.columns[column.column_idx].data_type.clone(),
+                column.desc,
+            )
+        })
+        .collect()
+}
+
+/// `start` plus the component of `bound`, moved past it when `past` says so.
+fn bound_key(mut start: Vec<u8>, table: &TableDef, bound: &KeyBound, desc: bool, past: bool) -> Vec<u8> {
+    start.extend_from_slice(&key_codec::encode_key_component(&bound.value, desc));
+    if past {
+        key_codec::prefix_successor(&start).unwrap_or_else(|| key_codec::row_prefix_end(table.id))
+    } else {
+        start
+    }
+}
+
+fn successor_or_end(prefix: &[u8], table: &TableDef) -> Vec<u8> {
+    key_codec::prefix_successor(prefix).unwrap_or_else(|| key_codec::row_prefix_end(table.id))
+}
+
+/// Contradictory bounds select nothing, so a range never ends before it starts.
+fn ordered(start: Vec<u8>, end: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let end = if end < start { start.clone() } else { end };
+    (start, end)
+}
+
+pub(crate) fn encode_access(table: &TableDef, path: &AccessPath) -> Result<KeyAccess, DbError> {
+    Ok(match path {
+        AccessPath::Point(values) => KeyAccess::Point {
+            key: key_codec::row_key(table.id, values),
+        },
+        AccessPath::Full => KeyAccess::RowRange {
+            start: key_codec::row_prefix(table.id),
+            end: key_codec::row_prefix_end(table.id),
+        },
+        AccessPath::PrimaryRange {
+            prefix,
+            lower,
+            upper,
+        } => {
+            let mut base = key_codec::row_prefix(table.id);
+            base.extend_from_slice(&key_codec::encode_composite_key(prefix, &[]));
+            let start = match lower {
+                Some(lower) => bound_key(base.clone(), table, lower, false, !lower.inclusive),
+                None => base.clone(),
+            };
+            let end = match upper {
+                Some(upper) => bound_key(base, table, upper, false, upper.inclusive),
+                None => successor_or_end(&base, table),
+            };
+            let (start, end) = ordered(start, end);
+            KeyAccess::RowRange { start, end }
+        }
+        AccessPath::IndexRange {
+            index_id,
+            lower,
+            upper,
+        } => {
+            let index = table
+                .physical_indexes()
+                .find(|index| index.id == *index_id)
+                .ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "access path names unknown index {index_id} of {}",
+                        table.qualified_name()
+                    ))
+                })?;
+            let desc = index.columns.first().is_some_and(|column| column.desc);
+            let base = key_codec::index_prefix(table.id, index.id);
+            let start = match lower {
+                Some(lower) => bound_key(base.clone(), table, lower, desc, !lower.inclusive),
+                None => base.clone(),
+            };
+            let end = match upper {
+                Some(upper) => bound_key(base, table, upper, desc, upper.inclusive),
+                None => successor_or_end(&base, table),
+            };
+            let (start, end) = ordered(start, end);
+            KeyAccess::IndexRange {
+                index: index.clone(),
+                start,
+                end,
+                index_columns: index_column_types(table, index),
+            }
+        }
+    })
+}
+
+/// Read every row `path` selects in `partitions`, decoding only `needed_columns`
+/// (the row stays full width; `None` decodes everything). Rows are not
+/// filtered: a caller with a predicate applies it.
 pub fn scan_table_rows(
     view: &FrozenReadView,
     table: &TableDef,
     partitions: &[PartitionMeta],
-    predicate: Option<&BoundExpr>,
-    cancel: &trixdb_core::cancel::Cancel,
-) -> Result<Vec<LocatedRow>, DbError> {
-    scan_table_rows_projected(view, table, partitions, predicate, None, None, cancel)
-}
-
-/// Scan a table while decoding only columns proven needed by the query. The
-/// row shape remains full-width; unused positions are SQL NULL placeholders.
-/// Passing `None` retains full decoding and is used by mutation/catalog paths.
-pub fn scan_table_rows_projected(
-    view: &FrozenReadView,
-    table: &TableDef,
-    partitions: &[PartitionMeta],
-    predicate: Option<&BoundExpr>,
+    path: &AccessPath,
     needed_columns: Option<&[bool]>,
     instr: Option<&PlanInstrumentation>,
     cancel: &trixdb_core::cancel::Cancel,
-) -> Result<Vec<LocatedRow>, DbError> {
-    scan_table_rows_reachable(
-        view,
-        table,
-        partitions,
-        predicate,
-        needed_columns,
-        instr,
-        cancel,
-        None,
-    )
-}
-
-/// [`scan_table_rows_projected`] with the planner's output-reachability
-/// mask: columns the query never consumes outside comparison positions may
-/// reconstruct canonically, which is what allows covering decimal keys.
-#[allow(clippy::too_many_arguments)]
-pub fn scan_table_rows_reachable(
-    view: &FrozenReadView,
-    table: &TableDef,
-    partitions: &[PartitionMeta],
-    predicate: Option<&BoundExpr>,
-    needed_columns: Option<&[bool]>,
-    instr: Option<&PlanInstrumentation>,
-    cancel: &trixdb_core::cancel::Cancel,
-    output_reachable: Option<&[bool]>,
 ) -> Result<Vec<LocatedRow>, DbError> {
     if needed_columns.is_some_and(|needed| needed.len() != table.columns.len()) {
         return Err(DbError::Internal(format!(
@@ -461,18 +192,13 @@ pub fn scan_table_rows_reachable(
         )));
     }
     // Full-decode control: ignore the projection mask so scan rows decode
-    // every column. This is strictly a representation change; the executor
-    // receives the same logical values.
+    // every column. This is strictly a representation change.
     let needed_columns = if instr.is_some_and(|instr| instr.controls.full_decode) {
         None
     } else {
         needed_columns
     };
-    // Force-base control: point/index access paths are candidate-discovery
-    // optimizations. Disabling them must leave every row visible exactly once,
-    // which the sequential row scan below satisfies.
-    let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
-    let analysis = analyze_predicate(predicate, table);
+    let access = encode_access(table, path)?;
     let mut out = Vec::new();
     let mut examined = 0u64;
     for partition in partitions {
@@ -482,332 +208,51 @@ pub fn scan_table_rows_reachable(
         if examined.is_multiple_of(256) {
             cancel.check()?;
         }
-        let lookup_key = full_pk_lookup_key(table, &analysis);
-        if !force_base && let Some(key) = lookup_key {
-            if let Some(instr) = instr {
-                instr.stats.count(&instr.stats.point_scans, 1);
+        let read = ScanRead {
+            needed_columns,
+            instr,
+            cancel,
+        };
+        match &access {
+            KeyAccess::Point { key } => {
+                if let Some(instr) = instr {
+                    instr.stats.count(&instr.stats.point_scans, 1);
+                }
+                let mut decoded: Option<Vec<Value>> = None;
+                let found = view.get_with(partition.id, key, &mut |bytes| {
+                    decoded = Some(decode_scanned_row(bytes, needed_columns, instr)?);
+                    Ok(())
+                })?;
+                if found && let Some(values) = decoded {
+                    out.push(LocatedRow {
+                        partition: partition.id,
+                        key: key.clone(),
+                        values,
+                    });
+                }
             }
-            let mut decoded: Option<Vec<Value>> = None;
-            let found = view.get_with(partition.id, &key, &mut |bytes| {
-                decoded = Some(decode_scanned_row(bytes, needed_columns, instr)?);
-                Ok(())
-            })?;
-            if found && let Some(values) = decoded {
-                out.push(LocatedRow {
-                    partition: partition.id,
-                    key,
-                    values,
-                });
+            KeyAccess::RowRange { start, end } => {
+                if let Some(instr) = instr {
+                    if matches!(path, AccessPath::Full) {
+                        instr.stats.count(&instr.stats.full_scans, 1);
+                    } else {
+                        instr.stats.count(&instr.stats.index_scans, 1);
+                    }
+                }
+                scan_row_range(view, partition.id, start, end, read, &mut out)?;
             }
-            continue;
-        }
-
-        if !force_base && let Some((start, end)) = pk_scan_range(table, &analysis) {
-            if let Some(instr) = instr {
-                instr.stats.count(&instr.stats.index_scans, 1);
+            KeyAccess::IndexRange {
+                index, start, end, ..
+            } => {
+                if let Some(instr) = instr {
+                    instr.stats.count(&instr.stats.index_scans, 1);
+                }
+                scan_index_range(view, table, partition.id, index, (start, end), read, &mut out)?;
             }
-            scan_row_range(
-                view,
-                partition.id,
-                &start,
-                &end,
-                ScanRead {
-                    needed_columns,
-                    instr,
-                    cancel,
-                    output_reachable,
-                },
-                &mut out,
-            )?;
-            continue;
         }
-
-        if !force_base && let Some((index, start, end)) = index_scan_range(table, &analysis) {
-            if let Some(instr) = instr {
-                instr.stats.count(&instr.stats.index_scans, 1);
-            }
-            scan_index_range(
-                view,
-                table,
-                partition.id,
-                index,
-                (&start, &end),
-                ScanRead {
-                    needed_columns,
-                    instr,
-                    cancel,
-                    output_reachable,
-                },
-                &mut out,
-            )?;
-            continue;
-        }
-
-        if let Some(instr) = instr {
-            instr.stats.count(&instr.stats.full_scans, 1);
-        }
-        scan_row_range(
-            view,
-            partition.id,
-            &key_codec::row_prefix(table.id),
-            &key_codec::row_prefix_end(table.id),
-            ScanRead {
-                needed_columns,
-                instr,
-                cancel,
-                output_reachable,
-            },
-            &mut out,
-        )?;
     }
     Ok(out)
 }
-
-/// One ORDER BY term over a table column.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ScanOrderKey {
-    pub column: usize,
-    pub desc: bool,
-    pub nulls_first: bool,
-}
-
-/// Whether reading row keys forward (`false`) or backward (`true`) satisfies
-/// `keys`, which must be a primary-key prefix in one direction.
-fn pk_order_direction(table: &TableDef, keys: &[ScanOrderKey]) -> Option<bool> {
-    if keys.len() > table.primary_key.len() {
-        return None;
-    }
-    let reverse = keys.first()?.desc;
-    keys.iter()
-        .zip(&table.primary_key)
-        .all(|(key, column)| key.column == *column && key.desc == reverse)
-        .then_some(reverse)
-}
-
-/// Whether walking `index` forward or backward satisfies `keys`. Leading
-/// index columns pinned by an equality are constants and may be skipped; past
-/// the last index column, entries order by primary key ascending.
-fn index_order_direction(
-    table: &TableDef,
-    index: &crate::catalog::IndexDef,
-    keys: &[ScanOrderKey],
-    analysis: &PredicateAnalysis,
-) -> Option<bool> {
-    let mut position = 0;
-    while position < index.columns.len()
-        && analysis.equality(index.columns[position].column_idx).is_some()
-        && keys
-            .first()
-            .is_some_and(|key| key.column != index.columns[position].column_idx)
-    {
-        position += 1;
-    }
-    let mut pk = table.primary_key.iter();
-    let mut reverse = None;
-    for key in keys {
-        let (column, stored_desc) = match index.columns.get(position) {
-            Some(column) => (column.column_idx, column.desc),
-            None => (*pk.next()?, false),
-        };
-        position += 1;
-        if column != key.column {
-            return None;
-        }
-        let direction = key.desc != stored_desc;
-        if *reverse.get_or_insert(direction) != direction {
-            return None;
-        }
-        // NULL encodes below every value, and a descending column inverts the
-        // bytes, so the scan meets NULLs first exactly when this holds.
-        let definition = table.columns.get(column)?;
-        let never_null = !definition.nullable
-            || analysis.equality(column).is_some()
-            || analysis.ranges_for(column).is_some();
-        if !never_null && key.nulls_first != (stored_desc == direction) {
-            return None;
-        }
-    }
-    reverse
-}
-
-fn full_pk_lookup_key(table: &TableDef, analysis: &PredicateAnalysis) -> Option<Vec<u8>> {
-    if table.primary_key.is_empty() {
-        return None;
-    }
-    let mut values = Vec::with_capacity(table.primary_key.len());
-    for column in &table.primary_key {
-        let value = analysis.equality(*column)?.clone();
-        if value.is_null() {
-            return None;
-        }
-        values.push(value);
-    }
-    Some(key_codec::row_key(table.id, &values))
-}
-
-fn pk_scan_range(table: &TableDef, analysis: &PredicateAnalysis) -> Option<(Vec<u8>, Vec<u8>)> {
-    if table.primary_key.is_empty() {
-        return None;
-    }
-    let mut prefix_values = Vec::new();
-    let mut first_open_column = None;
-    for (position, column_idx) in table.primary_key.iter().enumerate() {
-        if let Some(value) = analysis.equality(*column_idx) {
-            if value.is_null() {
-                return None;
-            }
-            prefix_values.push(value.clone());
-        } else {
-            first_open_column = Some((position, *column_idx));
-            break;
-        }
-    }
-    first_open_column?;
-
-    let equality_prefix = key_codec::encode_composite_key(&prefix_values, &[]);
-    let mut lower = None;
-    let mut upper = None;
-    if let Some((position, column_idx)) = first_open_column
-        && (position == 0 || !prefix_values.is_empty())
-        && let Some(ranges) = analysis.ranges_for(column_idx)
-    {
-        for (op, value) in ranges {
-            match op {
-                RangeOp::Eq => {
-                    lower = Some((value.clone(), true));
-                    upper = Some((value.clone(), true));
-                }
-                RangeOp::Gt => lower = Some((value.clone(), false)),
-                RangeOp::Gte => lower = Some((value.clone(), true)),
-                RangeOp::Lt => upper = Some((value.clone(), false)),
-                RangeOp::Lte => upper = Some((value.clone(), true)),
-            }
-        }
-    }
-
-    let mut constrained_prefix = equality_prefix.clone();
-    if let Some((lower, _)) = &lower {
-        constrained_prefix.extend_from_slice(&key_codec::encode_key_component(lower, false));
-    }
-    let mut start = key_codec::row_prefix(table.id);
-    start.extend_from_slice(&constrained_prefix);
-    if let Some((_, false)) = lower {
-        start = key_codec::prefix_successor(&start)
-            .unwrap_or_else(|| key_codec::row_prefix_end(table.id));
-    }
-
-    let has_upper_target = upper.is_some();
-    let end = if let Some((upper, inclusive)) = upper {
-        let mut upper_prefix = key_codec::row_prefix(table.id);
-        upper_prefix.extend_from_slice(&equality_prefix);
-        upper_prefix.extend_from_slice(&key_codec::encode_key_component(&upper, false));
-        if inclusive {
-            key_codec::prefix_successor(&upper_prefix)
-                .unwrap_or_else(|| key_codec::row_prefix_end(table.id))
-        } else {
-            upper_prefix
-        }
-    } else {
-        let mut end_prefix = key_codec::row_prefix(table.id);
-        end_prefix.extend_from_slice(&equality_prefix);
-        key_codec::prefix_successor(&end_prefix)
-            .unwrap_or_else(|| key_codec::row_prefix_end(table.id))
-    };
-    if start >= end {
-        return Some((start, end));
-    }
-    if constrained_prefix.is_empty() && !has_upper_target {
-        return None; // no usable PK predicate
-    }
-    Some((start, end))
-}
-
-fn index_scan_range<'a>(
-    table: &'a TableDef,
-    analysis: &PredicateAnalysis,
-) -> Option<(&'a crate::catalog::IndexDef, Vec<u8>, Vec<u8>)> {
-    for index in table.physical_indexes() {
-        let Some(first_column) = index.columns.first() else {
-            continue;
-        };
-        let column_idx = first_column.column_idx;
-        let mut lower = analysis
-            .equality(column_idx)
-            .cloned()
-            .map(|value| (value, true));
-        let mut upper = lower.clone();
-        if lower.is_none()
-            && let Some(ranges) = analysis.ranges_for(column_idx)
-        {
-            for (op, value) in ranges {
-                match op {
-                    RangeOp::Eq => {
-                        lower = Some((value.clone(), true));
-                        upper = Some((value.clone(), true));
-                    }
-                    RangeOp::Gt => {
-                        if lower.is_none() {
-                            lower = Some((value.clone(), false));
-                        }
-                    }
-                    RangeOp::Gte => {
-                        if lower.is_none() {
-                            lower = Some((value.clone(), true));
-                        }
-                    }
-                    RangeOp::Lt => {
-                        if upper.is_none() {
-                            upper = Some((value.clone(), false));
-                        }
-                    }
-                    RangeOp::Lte => {
-                        if upper.is_none() {
-                            upper = Some((value.clone(), true));
-                        }
-                    }
-                }
-            }
-        }
-        if lower.is_none() && upper.is_none() {
-            continue;
-        }
-        // Range ordering is only byte-order-preserving for ascending leading
-        // columns. Equality remains exact for DESC because the inverted bytes
-        // are deterministic.
-        if first_column.desc
-            && !matches!((&lower, &upper), (Some((lower, _)), Some((upper, _))) if lower == upper)
-        {
-            continue;
-        }
-        let base = key_codec::index_prefix(table.id, index.id);
-        let mut start = base.clone();
-        if let Some((lower, inclusive)) = lower {
-            start.extend_from_slice(&key_codec::encode_key_component(&lower, first_column.desc));
-            if !inclusive {
-                start = key_codec::prefix_successor(&start)
-                    .unwrap_or_else(|| key_codec::row_prefix_end(table.id));
-            }
-        }
-        let end = if let Some((upper, inclusive)) = upper {
-            let mut upper_prefix = base.clone();
-            upper_prefix
-                .extend_from_slice(&key_codec::encode_key_component(&upper, first_column.desc));
-            if inclusive {
-                key_codec::prefix_successor(&upper_prefix)
-                    .unwrap_or_else(|| key_codec::row_prefix_end(table.id))
-            } else {
-                upper_prefix
-            }
-        } else {
-            key_codec::prefix_successor(&base)?
-        };
-        if start < end {
-            return Some((index, start, end));
-        }
-    }
-    None
-}
-
 
 /// Decode/instrumentation context shared by scan loops.
 #[derive(Clone, Copy)]
@@ -815,7 +260,6 @@ struct ScanRead<'a> {
     needed_columns: Option<&'a [bool]>,
     instr: Option<&'a PlanInstrumentation>,
     cancel: &'a trixdb_core::cancel::Cancel,
-    output_reachable: Option<&'a [bool]>,
 }
 
 fn scan_row_range(
@@ -845,21 +289,12 @@ fn scan_index_range(
     view: &FrozenReadView,
     table: &TableDef,
     partition: PartitionId,
-    index: &crate::catalog::IndexDef,
+    index: &IndexDef,
     range: (&[u8], &[u8]),
     read: ScanRead<'_>,
     out: &mut Vec<LocatedRow>,
 ) -> Result<(), DbError> {
-    let index_columns = index
-        .columns
-        .iter()
-        .map(|column| {
-            (
-                table.columns[column.column_idx].data_type.clone(),
-                column.desc,
-            )
-        })
-        .collect::<Vec<_>>();
+    let index_columns = index_column_types(table, index);
     // Covering reconstruction in the eager path exactly as in the streaming
     // scan (J1): when every needed column decodes from the index key the
     // base-row probe disappears — this path materializes join outer sides,
@@ -869,7 +304,7 @@ fn scan_index_range(
         index,
         &index_columns,
         read.needed_columns,
-        read.output_reachable,
+        None,
     );
     let column_count = table.columns.len();
     let table_id = table.id;
@@ -940,96 +375,6 @@ fn scan_index_range(
     Ok(())
 }
 
-
-pub enum AccessDecision {
-    /// Full-PK equality: one point lookup per partition.
-    Point { key: Vec<u8> },
-    /// PK-prefix or full row-order range scan.
-    RowRange { start: Vec<u8>, end: Vec<u8> },
-    /// Secondary-index range scan with row probes per entry.
-    IndexRange {
-        index: crate::catalog::IndexDef,
-        start: Vec<u8>,
-        end: Vec<u8>,
-        index_columns: Vec<(trixdb_core::DataType, bool)>,
-    },
-}
-
-/// Structural ordering proof shared by lazy and eager scans (J3): when an
-/// access decision is a single-column secondary-index range whose bounds
-/// are exactly one equality class — the start encodes the value and the
-/// end is its prefix successor — every entry in the range shares that
-/// first-column value, so rows physically arrive in ascending primary-key
-/// suffix order. The proof inspects only the encoded bounds, never the
-/// predicate shape, so range constructions that do not match the exact
-/// equality envelope are conservatively rejected. The pk suffix is unique
-/// by definition, making the returned ordering a uniqueness proof as well.
-pub(crate) fn equality_pk_ordering_of(
-    access: &AccessDecision,
-    table: &TableDef,
-) -> Option<Vec<usize>> {
-    let AccessDecision::IndexRange {
-        index, start, end, ..
-    } = access
-    else {
-        return None;
-    };
-    if index.columns.len() != 1 || index.columns[0].desc {
-        return None;
-    }
-    let base = key_codec::index_prefix(table.id, index.id);
-    if start.len() <= base.len() {
-        return None;
-    }
-    if key_codec::prefix_successor(start).as_ref() != Some(end) {
-        return None;
-    }
-    if table.primary_key.is_empty() {
-        return None;
-    }
-    Some(table.primary_key.clone())
-}
-
-/// Decide the access path exactly as the eager scan does. Ordering matches:
-/// point lookup beats PK range beats secondary index beats sequential rows.
-pub(crate) fn decide_access(
-    table: &TableDef,
-    predicate: Option<&BoundExpr>,
-    force_base: bool,
-) -> AccessDecision {
-    let analysis = analyze_predicate(predicate, table);
-    if !force_base {
-        if let Some(key) = full_pk_lookup_key(table, &analysis) {
-            return AccessDecision::Point { key };
-        }
-        if let Some((start, end)) = pk_scan_range(table, &analysis) {
-            return AccessDecision::RowRange { start, end };
-        }
-        if let Some((index, start, end)) = index_scan_range(table, &analysis) {
-            let index_columns = index
-                .columns
-                .iter()
-                .map(|column| {
-                    (
-                        table.columns[column.column_idx].data_type.clone(),
-                        column.desc,
-                    )
-                })
-                .collect::<Vec<_>>();
-            return AccessDecision::IndexRange {
-                index: index.clone(),
-                start,
-                end,
-                index_columns,
-            };
-        }
-    }
-    AccessDecision::RowRange {
-        start: key_codec::row_prefix(table.id),
-        end: key_codec::row_prefix_end(table.id),
-    }
-}
-
 /// Rows pulled per resume cycle. Bounded memory with amortized seek cost: a
 /// scan re-enters the ordered store at the exclusive successor of the last
 /// consumed physical key, never materializing more than one chunk. Chunks
@@ -1053,7 +398,6 @@ enum ScanPhase {
 /// `FETCH FIRST 1` pipeline therefore touches only a bounded prefix of the
 /// first partition regardless of table size. State is plain data — no
 /// self-referential iterators, no borrowed KV slices retained.
-#[doc(hidden)]
 /// Where a covered column's bytes live inside an index key (J1).
 #[derive(Debug, Clone, Copy)]
 enum CoveringSource {
@@ -1111,7 +455,7 @@ fn exact_reconstruction_type(data_type: &trixdb_core::DataType) -> bool {
 /// unknown, which is conservative: only exact types cover.
 pub(crate) fn analyze_covering(
     table: &TableDef,
-    index: &crate::catalog::IndexDef,
+    index: &IndexDef,
     index_columns: &[(trixdb_core::DataType, bool)],
     needed_columns: Option<&[bool]>,
     output_reachable: Option<&[bool]>,
@@ -1190,7 +534,7 @@ pub struct LazyScan {
     partition_list: std::sync::Arc<Vec<PartitionMeta>>,
     partition_pos: usize,
     current_partition: Option<PartitionMeta>,
-    access: AccessDecision,
+    access: KeyAccess,
     needed_columns: Option<Vec<bool>>,
     instr: Option<std::sync::Arc<PlanInstrumentation>>,
     /// Reverse row-range scans walk each partition descending, resuming by
@@ -1248,7 +592,7 @@ pub struct LazyScan {
     last_row_loc: Option<std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>>,
 }
 
-pub(crate) type RowLocation = (trixdb_core::PartitionId, Vec<u8>, Vec<u8>);
+pub type RowLocation = (trixdb_core::PartitionId, Vec<u8>, Vec<u8>);
 
 struct ChunkRow {
     key: Vec<u8>,
@@ -1291,7 +635,7 @@ pub(crate) enum RawSlicePred {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RawEvalResult {
+pub enum RawEvalResult {
     Accept,
     Reject,
     Fallback,
@@ -1556,7 +900,7 @@ fn decode_accepted(
                     {
                         for (value, is_needed) in out.iter_mut().zip(needed_slice.iter().copied()) {
                             if !is_needed {
-                                *value = Value::Bytes(super::OMITTED_SLOT_POISON.to_vec());
+                                *value = Value::Bytes(trixdb_rowstore::encode::OMITTED_SLOT_POISON.to_vec());
                             }
                         }
                     }
@@ -1603,14 +947,14 @@ fn decode_accepted(
 }
 
 /// The unique key a [`UniqueProbe`] looks rows up by.
-pub(crate) enum UniqueKey {
+pub enum UniqueKey {
     Primary,
-    Index(crate::catalog::IndexDef),
+    Index(IndexDef),
 }
 
 /// Point lookups of one unpartitioned table by a unique key, without building
 /// a predicate or a scan per key.
-pub(crate) struct UniqueProbe {
+pub struct UniqueProbe {
     read: std::sync::Arc<FrozenReadView>,
     table: std::sync::Arc<TableDef>,
     key: UniqueKey,
@@ -1621,7 +965,7 @@ pub(crate) struct UniqueProbe {
 }
 
 impl UniqueProbe {
-    pub(crate) fn new(
+    pub fn new(
         read: std::sync::Arc<FrozenReadView>,
         table: std::sync::Arc<TableDef>,
         key: UniqueKey,
@@ -1643,7 +987,7 @@ impl UniqueProbe {
     }
 
     /// Drop probed rows `predicate` (bound over this table) does not accept.
-    pub(crate) fn push_filter(&mut self, predicate: BoundExpr, cancel: trixdb_core::cancel::Cancel) {
+    pub fn push_filter(&mut self, predicate: BoundExpr, cancel: trixdb_core::cancel::Cancel) {
         self.filter = Some(ScanFilter::new(
             predicate,
             self.table.columns.len(),
@@ -1658,7 +1002,7 @@ impl UniqueProbe {
     /// representable in the column's type.
     pub(crate) fn encode(&self, values: &[&Value], out: &mut Vec<u8>) -> bool {
         out.clear();
-        let columns: &[crate::catalog::IndexColumnDef] = match &self.key {
+        let columns: &[trixdb_catalog::IndexColumnDef] = match &self.key {
             UniqueKey::Primary => {
                 out.extend_from_slice(&self.table.id.to_be_bytes());
                 out.push(key_codec::KIND_ROW);
@@ -1675,7 +1019,7 @@ impl UniqueProbe {
                 None => (self.table.primary_key[position], false),
             };
             let column = &self.table.columns[column];
-            let Some(value) = probe_column_key(column, value) else {
+            let Some(value) = column.probe_key(value) else {
                 return false;
             };
             key_codec::encode_composite_key_into(std::slice::from_ref(&value), &[desc], out);
@@ -1737,7 +1081,7 @@ impl LazyScan {
     /// Have the scan drop rows `predicate` does not accept. The predicate is
     /// bound over this table's columns and must not need anything beyond the
     /// row (no subqueries or sequences). Adds to any predicate already set.
-    pub(crate) fn push_filter(&mut self, predicate: BoundExpr, cancel: trixdb_core::cancel::Cancel) {
+    pub fn push_filter(&mut self, predicate: BoundExpr, cancel: trixdb_core::cancel::Cancel) {
         let predicate = match self.filter.take() {
             Some(filter) => BoundExpr::Binary {
                 left: Box::new(filter.predicate),
@@ -1754,148 +1098,32 @@ impl LazyScan {
         ));
     }
 
-    pub(crate) fn has_filter(&self) -> bool {
+    fn has_filter(&self) -> bool {
         self.filter.is_some()
     }
 
-    /// Make the scan yield rows in `keys` order, if a key or index order
-    /// provides it. `predicate` is what the scan's rows are filtered by;
-    /// `limited` says the consumer stops early, which is what makes walking a
-    /// whole index (one row probe per entry) cheaper than scanning and
-    /// sorting. Returns false, leaving the scan unchanged, when it cannot.
-    pub(crate) fn order_by(
-        &mut self,
-        keys: &[ScanOrderKey],
-        predicate: Option<&BoundExpr>,
-        limited: bool,
-    ) -> bool {
-        if keys.is_empty() || self.partition_list.len() != 1 || self.last_row_loc.is_some() {
-            return false;
-        }
-        if self
-            .instr
-            .as_ref()
-            .is_some_and(|instr| instr.controls.force_base_scan)
-        {
-            return false;
-        }
-        let analysis = analyze_predicate(predicate, &self.table);
-        match &self.access {
-            AccessDecision::Point { .. } => true,
-            AccessDecision::RowRange { start, end } => {
-                if let Some(reverse) = pk_order_direction(&self.table, keys) {
-                    self.desc = reverse;
-                    return true;
-                }
-                let full = *start == key_codec::row_prefix(self.table.id)
-                    && *end == key_codec::row_prefix_end(self.table.id);
-                if !full || !limited {
-                    return false;
-                }
-                let found = self.table.physical_indexes().find_map(|index| {
-                    let reverse = index_order_direction(&self.table, index, keys, &analysis)?;
-                    Some((index.clone(), reverse))
-                });
-                let Some((index, reverse)) = found else {
-                    return false;
-                };
-                let start = key_codec::index_prefix(self.table.id, index.id);
-                let Some(end) = key_codec::prefix_successor(&start) else {
-                    return false;
-                };
-                let index_columns = index
-                    .columns
-                    .iter()
-                    .map(|column| {
-                        (
-                            self.table.columns[column.column_idx].data_type.clone(),
-                            column.desc,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                self.covering = analyze_covering(
-                    &self.table,
-                    &index,
-                    &index_columns,
-                    self.needed_columns.as_deref(),
-                    None,
-                )
-                .map(std::sync::Arc::new);
-                self.access = AccessDecision::IndexRange {
-                    index,
-                    start,
-                    end,
-                    index_columns,
-                };
-                self.desc = reverse;
-                true
-            }
-            AccessDecision::IndexRange { index, .. } => {
-                match index_order_direction(&self.table, index, keys, &analysis) {
-                    Some(reverse) => {
-                        self.desc = reverse;
-                        true
-                    }
-                    None => false,
-                }
-            }
-        }
-    }
-    /// Constructor with explicit scan direction. `desc` reverses only
-    /// row-range scans — point lookups are direction-neutral and index
-    /// scans never reverse (their order is index order either way).
-    #[doc(hidden)]
-    pub fn with_direction(
+    /// A scan of the keys `path` selects. `reverse` walks each partition
+    /// descending; a point lookup ignores it. `output_reachable` mirrors the
+    /// needed mask and permits canonical covering decode, see
+    /// [`analyze_covering`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
         read: std::sync::Arc<FrozenReadView>,
         table: std::sync::Arc<TableDef>,
         partitions: Vec<PartitionMeta>,
-        predicate: Option<&BoundExpr>,
+        path: &AccessPath,
+        reverse: bool,
         needed_columns: Option<Vec<bool>>,
+        output_reachable: Option<&[bool]>,
         instr: Option<std::sync::Arc<PlanInstrumentation>>,
-        desc: bool,
-    ) -> Self {
-        let partition_list = std::sync::Arc::new(partitions);
+    ) -> Result<Self, DbError> {
         // Full-decode control: ignore the projection mask so scan rows
-        // decode every column — the same representation-only override the
-        // eager scan path applies. The lazy path is the dominant scan path;
-        // without this the control is silently inert almost everywhere.
-        let instr_ref = instr.as_deref();
-        let needed_columns = if instr_ref.is_some_and(|instr| instr.controls.full_decode) {
-            None
-        } else {
-            needed_columns
-        };
-        let force_base = instr_ref.is_some_and(|instr| instr.controls.force_base_scan);
-        let access = decide_access(&table, predicate, force_base);
-        match &access {
-            AccessDecision::Point { .. } => {
-                if let Some(instr) = instr_ref {
-                    instr.stats.count(&instr.stats.point_scans, 1);
-                }
-            }
-            AccessDecision::RowRange { start, end } => {
-                if let Some(instr) = instr_ref {
-                    let is_full = *start == key_codec::row_prefix(table.id)
-                        && *end == key_codec::row_prefix_end(table.id);
-                    if is_full {
-                        instr.stats.count(&instr.stats.full_scans, 1);
-                    } else {
-                        instr.stats.count(&instr.stats.index_scans, 1);
-                    }
-                }
-            }
-            AccessDecision::IndexRange { .. } => {
-                if let Some(instr) = instr_ref {
-                    instr.stats.count(&instr.stats.index_scans, 1);
-                }
-            }
-        }
-        let desc = desc && matches!(access, AccessDecision::RowRange { .. });
-        // Covering probes are exact-type-only here (J1): no planner
-        // permission means decimal/float columns conservatively count as
-        // representation-sensitive and fall back to base-row probes.
+        // decode every column, a representation-only override.
+        let needed_columns =
+            needed_columns.filter(|_| !instr.as_ref().is_some_and(|i| i.controls.full_decode));
+        let access = encode_access(&table, path)?;
         let covering = match &access {
-            AccessDecision::IndexRange {
+            KeyAccess::IndexRange {
                 index,
                 index_columns,
                 ..
@@ -1904,27 +1132,65 @@ impl LazyScan {
                 index,
                 index_columns,
                 needed_columns.as_deref(),
-                None,
+                output_reachable,
             )
             .map(std::sync::Arc::new),
             _ => None,
         };
-        if covering.is_some()
-            && let Some(instr) = instr_ref
-        {
-            instr.stats.count(&instr.stats.covering_index_scans, 1);
+        Ok(Self::from_access(
+            read,
+            table,
+            partitions,
+            access,
+            reverse,
+            needed_columns,
+            instr,
+            covering,
+        ))
+    }
+
+    /// A scan over an encoded access with its covering plan, counted once.
+    /// `needed_columns` already reflects the full-decode control.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_access(
+        read: std::sync::Arc<FrozenReadView>,
+        table: std::sync::Arc<TableDef>,
+        partitions: Vec<PartitionMeta>,
+        access: KeyAccess,
+        reverse: bool,
+        needed_columns: Option<Vec<bool>>,
+        instr: Option<std::sync::Arc<PlanInstrumentation>>,
+        covering: Option<std::sync::Arc<CoveringLayout>>,
+    ) -> Self {
+        if let Some(instr) = instr.as_deref() {
+            match &access {
+                KeyAccess::Point { .. } => instr.stats.count(&instr.stats.point_scans, 1),
+                KeyAccess::RowRange { start, end } => {
+                    let is_full = *start == key_codec::row_prefix(table.id)
+                        && *end == key_codec::row_prefix_end(table.id);
+                    if is_full {
+                        instr.stats.count(&instr.stats.full_scans, 1);
+                    } else {
+                        instr.stats.count(&instr.stats.index_scans, 1);
+                    }
+                }
+                KeyAccess::IndexRange { .. } => instr.stats.count(&instr.stats.index_scans, 1),
+            }
+            if covering.is_some() {
+                instr.stats.count(&instr.stats.covering_index_scans, 1);
+            }
         }
         Self {
             covering_rows: std::collections::VecDeque::new(),
             covering,
             read,
             table,
-            partition_list,
+            partition_list: std::sync::Arc::new(partitions),
             partition_pos: 0,
             current_partition: None,
             access,
             needed_columns,
-            desc,
+            desc: reverse,
             instr,
             key_scratch: Vec::new(),
             row_chunk: std::collections::VecDeque::new(),
@@ -1943,7 +1209,7 @@ impl LazyScan {
         }
     }
 
-    pub(crate) fn with_row_loc_tracker(
+    fn with_row_loc_tracker(
         mut self,
         tracker: std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>,
     ) -> Self {
@@ -1951,154 +1217,6 @@ impl LazyScan {
         self.covering = None;
         self.last_row_loc = Some(tracker);
         self
-    }
-
-    /// Constructor with a pre-decided access path (J2): callers that probe
-    /// the same predicate shape repeatedly — the indexed nested loop above
-    /// all — pay the analysis once and re-encode only the value-dependent
-    /// key bytes per probe. The decision must be exactly what
-    /// `decide_access` would produce for the probe's predicate; encoding
-    /// parity is the caller's contract.
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_access_decision(
-        read: std::sync::Arc<FrozenReadView>,
-        table: std::sync::Arc<TableDef>,
-        partitions: Vec<PartitionMeta>,
-        access: AccessDecision,
-        needed_columns: Option<Vec<bool>>,
-        instr: Option<std::sync::Arc<PlanInstrumentation>>,
-    ) -> Self {
-        Self::with_access_decision_covering(
-            read,
-            table,
-            partitions,
-            access,
-            needed_columns,
-            instr,
-            None,
-        )
-    }
-
-    /// Full constructor with covering permission (J1). `output_reachable`
-    /// mirrors the needed mask; see [`analyze_covering`] for the exactness
-    /// contract. `None` is conservative — only exact-representation columns
-    /// cover, which is always sound.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_access_decision_covering(
-        read: std::sync::Arc<FrozenReadView>,
-        table: std::sync::Arc<TableDef>,
-        partitions: Vec<PartitionMeta>,
-        access: AccessDecision,
-        needed_columns: Option<Vec<bool>>,
-        instr: Option<std::sync::Arc<PlanInstrumentation>>,
-        output_reachable: Option<Vec<bool>>,
-    ) -> Self {
-        Self::with_covering_layout(
-            read,
-            table,
-            partitions,
-            access,
-            needed_columns,
-            instr,
-            output_reachable,
-            None,
-        )
-    }
-
-    /// Constructor with a caller-supplied covering layout (J1/J2): the
-    /// indexed nested loop computes coverage once per operator and hands
-    /// the shared plan to every probe scan, so per-probe construction pays
-    /// an Arc clone instead of the analysis. `layout_override` must be
-    /// exactly what [`analyze_covering`] would compute for these arguments;
-    /// `None` runs the analysis here.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_covering_layout(
-        read: std::sync::Arc<FrozenReadView>,
-        table: std::sync::Arc<TableDef>,
-        partitions: Vec<PartitionMeta>,
-        access: AccessDecision,
-        needed_columns: Option<Vec<bool>>,
-        instr: Option<std::sync::Arc<PlanInstrumentation>>,
-        output_reachable: Option<Vec<bool>>,
-        layout_override: Option<std::sync::Arc<CoveringLayout>>,
-    ) -> Self {
-        let partition_list = std::sync::Arc::new(partitions);
-        let instr_ref = instr.as_deref();
-        let needed_columns = if instr_ref.is_some_and(|instr| instr.controls.full_decode) {
-            None
-        } else {
-            needed_columns
-        };
-        if let Some(instr) = instr_ref {
-            match &access {
-                AccessDecision::Point { .. } => instr.stats.count(&instr.stats.point_scans, 1),
-                AccessDecision::RowRange { start, end } => {
-                    let is_full = *start == key_codec::row_prefix(table.id)
-                        && *end == key_codec::row_prefix_end(table.id);
-                    if is_full {
-                        instr.stats.count(&instr.stats.full_scans, 1);
-                    } else {
-                        instr.stats.count(&instr.stats.index_scans, 1);
-                    }
-                }
-                AccessDecision::IndexRange { .. } => {
-                    instr.stats.count(&instr.stats.index_scans, 1);
-                }
-            }
-        }
-        let covering = layout_override.or_else(|| match &access {
-            AccessDecision::IndexRange {
-                index,
-                index_columns,
-                ..
-            } => analyze_covering(
-                &table,
-                index,
-                index_columns,
-                needed_columns.as_deref(),
-                output_reachable.as_deref(),
-            )
-            .map(std::sync::Arc::new),
-            _ => None,
-        });
-        if covering.is_some()
-            && let Some(instr) = instr_ref
-        {
-            instr.stats.count(&instr.stats.covering_index_scans, 1);
-        }
-        Self {
-            covering_rows: std::collections::VecDeque::new(),
-            covering,
-            read,
-            table,
-            partition_list,
-            partition_pos: 0,
-            current_partition: None,
-            access,
-            needed_columns,
-            desc: false,
-            instr,
-            key_scratch: Vec::new(),
-            row_chunk: std::collections::VecDeque::new(),
-            spare: Vec::new(),
-            chunk_limit: FIRST_CHUNK,
-            filter: None,
-            keep_keys: false,
-            index_chunk: std::collections::VecDeque::new(),
-            index_range_done: false,
-            resume: None,
-            range_start: None,
-            range_end: Vec::new(),
-            phase: ScanPhase::PartitionDone,
-            point_done: false,
-            last_row_loc: None,
-        }
-    }
-
-    /// Whether this scan yields rows in descending physical key order.
-    pub(crate) fn is_desc(&self) -> bool {
-        self.desc
     }
 
     /// Pull the next row in scan order, or `None` at end of the last
@@ -2207,7 +1325,7 @@ impl LazyScan {
         // one partition says nothing about the next.
         self.index_range_done = false;
         match &self.access {
-            AccessDecision::Point { key } => {
+            KeyAccess::Point { key } => {
                 let key = key.clone();
                 let partition_id = self.current_partition.as_ref().expect("partition").id;
                 let read = std::sync::Arc::clone(&self.read);
@@ -2221,7 +1339,7 @@ impl LazyScan {
                 }
                 self.phase = ScanPhase::PartitionDone;
             }
-            AccessDecision::RowRange { start, end } => {
+            KeyAccess::RowRange { start, end } => {
                 if self.desc {
                     // Reverse chunks resume downward from the range end.
                     self.resume = Some(end.clone());
@@ -2232,7 +1350,7 @@ impl LazyScan {
                 self.range_end = end.clone();
                 self.phase = ScanPhase::Rows;
             }
-            AccessDecision::IndexRange { start, end, .. } => {
+            KeyAccess::IndexRange { start, end, .. } => {
                 if self.desc {
                     self.resume = Some(end.clone());
                     self.range_start = Some(start.clone());
@@ -2258,7 +1376,7 @@ impl LazyScan {
         start: Vec<u8>,
         end: Vec<u8>,
     ) -> Result<(), DbError> {
-        let AccessDecision::IndexRange {
+        let KeyAccess::IndexRange {
             start: access_start,
             end: access_end,
             ..
@@ -2328,11 +1446,11 @@ impl LazyScan {
             IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
         }
         let shape = match &self.access {
-            AccessDecision::Point { key } => AccessShape::Point(key.clone()),
-            AccessDecision::RowRange { start, end } => {
+            KeyAccess::Point { key } => AccessShape::Point(key.clone()),
+            KeyAccess::RowRange { start, end } => {
                 AccessShape::RowRange(start.clone(), end.clone())
             }
-            AccessDecision::IndexRange {
+            KeyAccess::IndexRange {
                 start,
                 end,
                 index_columns,
@@ -2624,7 +1742,7 @@ impl LazyScan {
         // layout does not need are skipped without decoding; dispatch is the
         // precomputed flat slot maps — no per-row lookup construction.
         for (position, (data_type, desc)) in layout.index_columns.iter().enumerate() {
-            let (value, next) = crate::keyutil::decode_canonical_key_component(
+            let (value, next) = trixdb_rowstore::keyutil::decode_canonical_key_component(
                 index_key, pos, data_type, *desc,
             )?;
             if let Some(column) = layout.index_slot_column[position] {
@@ -2635,7 +1753,7 @@ impl LazyScan {
         for (position, data_type) in layout.pk_types.iter().enumerate() {
             // The suffix encodes ascending regardless of index column
             // directions — the pk key order is the row key order.
-            let (value, next) = crate::keyutil::decode_canonical_key_component(
+            let (value, next) = trixdb_rowstore::keyutil::decode_canonical_key_component(
                 index_key, pos, data_type, false,
             )?;
             if let Some(column) = layout.pk_slot_column[position] {
@@ -2667,7 +1785,7 @@ impl LazyScan {
                         self.resume = Some(next);
                     }};
                 }
-                let AccessDecision::IndexRange { index_columns, .. } = &self.access else {
+                let KeyAccess::IndexRange { index_columns, .. } = &self.access else {
                     return Err(DbError::Internal(
                         "index scan phase without index access".into(),
                     ));
@@ -2801,18 +1919,18 @@ impl LazyScan {
     /// replicate the pull path's base-row existence probe unless the scan
     /// is covering, where the atomic index/base commit invariant makes the
     /// entry count exactly the row count.
-    pub(crate) fn count_rows_exact(&mut self) -> Result<u64, DbError> {
+    fn count_rows_exact(&mut self) -> Result<u64, DbError> {
         enum AccessShape {
             Point(Vec<u8>),
             RowRange(Vec<u8>, Vec<u8>),
             IndexRange(Vec<u8>, Vec<u8>, Vec<(trixdb_core::DataType, bool)>),
         }
         let shape = match &self.access {
-            AccessDecision::Point { key } => AccessShape::Point(key.clone()),
-            AccessDecision::RowRange { start, end } => {
+            KeyAccess::Point { key } => AccessShape::Point(key.clone()),
+            KeyAccess::RowRange { start, end } => {
                 AccessShape::RowRange(start.clone(), end.clone())
             }
-            AccessDecision::IndexRange {
+            KeyAccess::IndexRange {
                 start,
                 end,
                 index_columns,
@@ -2869,35 +1987,114 @@ impl LazyScan {
         Ok(total)
     }
 
-    /// Ordering proof for merge joins (J3): when this scan is a
-    /// single-column secondary-index range whose bounds are exactly one
-    /// equality class — the start encodes the value and the end is its
-    /// prefix successor — every entry in the range shares that first-column
-    /// value, so the scan physically yields rows in ascending primary-key
-    /// suffix order. The proof is structural over the encoded bounds, never
-    /// inferred from predicate shape: range constructions that do not match
-    /// the exact equality envelope are conservatively rejected. The pk
-    /// suffix is unique by definition, so the returned ordering is a
-    /// uniqueness proof as well. Multi-column and DESC-leading indexes are
-    /// out of scope for v1 and return None.
-    pub(crate) fn equality_pk_ordering(&self) -> Option<Vec<usize>> {
-        equality_pk_ordering_of(&self.access, &self.table)
-    }
-
-    /// Whether this scan physically yields rows in ascending row-key order.
-    /// Row-range and point scans do; secondary-index scans yield index order
-    /// and must never back a sort-elimination claim.
-    pub(crate) fn produces_row_order(&self) -> bool {
-        matches!(
-            self.access,
-            AccessDecision::RowRange { .. } | AccessDecision::Point { .. }
-        )
+    /// Whether this scan walks secondary index `id`.
+    pub(crate) fn walks_index(&self, id: u32) -> bool {
+        matches!(&self.access, KeyAccess::IndexRange { index, .. } if index.id == id)
     }
 
     fn index_id(&self) -> Result<u32, DbError> {
         match &self.access {
-            AccessDecision::IndexRange { index, .. } => Ok(index.id),
+            KeyAccess::IndexRange { index, .. } => Ok(index.id),
             _ => Err(DbError::Internal("not an index scan".into())),
         }
+    }
+}
+
+impl crate::volcano::UniqueLookup for UniqueProbe {
+    fn encode_key(&self, values: &[&Value], out: &mut Vec<u8>) -> bool {
+        UniqueProbe::encode(self, values, out)
+    }
+
+    fn fetch_row(&mut self, key: &[u8], out: &mut Vec<Value>) -> Result<bool, DbError> {
+        UniqueProbe::fetch(self, key, out)
+    }
+}
+
+/// Executor adapter over [`LazyScan`] (P3.3): yields decoded rows in scan
+/// order with the table's schema. Pulling one row never materializes more
+/// than a bounded chunk of the range behind it.
+pub struct ScanExec {
+    scan: LazyScan,
+    schema: Vec<trixdb_core::ColumnMeta>,
+    cancel: trixdb_core::cancel::Cancel,
+    examined: u64,
+}
+
+impl ScanExec {
+    pub fn with_row_loc_tracker(
+        mut self,
+        tracker: std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>,
+    ) -> Self {
+        self.scan = self.scan.with_row_loc_tracker(tracker);
+        self
+    }
+}
+
+impl ScanExec {
+    pub fn new(
+        scan: LazyScan,
+        schema: Vec<trixdb_core::ColumnMeta>,
+        cancel: trixdb_core::cancel::Cancel,
+    ) -> Self {
+        Self {
+            scan,
+            schema,
+            cancel,
+            examined: 0,
+        }
+    }
+}
+
+impl Executor for ScanExec {
+    fn schema(&self) -> &[trixdb_core::ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        // Cancellation is polled at least every 256 examined rows, counting
+        // every consumed input row — including ones a parent filter will
+        // drop, since the scan itself does the examining here.
+        self.examined += 1;
+        if self.examined.is_multiple_of(256) {
+            self.cancel.check()?;
+        }
+        self.scan.next_row_into(out.values_mut())
+    }
+
+    fn drain(
+        &mut self,
+        sink: &mut dyn FnMut(&mut trixdb_core::Row) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        // Scratch-reusing push walk (P3.2): one row buffer for the whole
+        // scan — no per-row allocation, no chunked intermediate copies, no
+        // per-row virtual dispatch layers. Cancellation counting is
+        // identical to the pull path: every examined row, checked every 256.
+        let mut examined = self.examined;
+        let cancel = self.cancel.clone();
+        self.scan.scan_each(&mut |row: &mut trixdb_core::Row| {
+            examined += 1;
+            if examined.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            sink(row)
+        })?;
+        self.examined = examined;
+        Ok(())
+    }
+
+    /// Scan output counting needs no decode at all (J2): rows the scan
+    /// yields are exactly the visible entries in its ranges — the scan
+    /// count walks them with the same visitors and visibility, counting
+    /// instead of materializing. Predicates the range does not enforce
+    /// never reach this operator as residuals — the planner keeps those in
+    /// a filter above, which does not forward the count.
+    fn count_output_exact(&mut self) -> Result<Option<u64>, DbError> {
+        if self.scan.has_filter() {
+            return Ok(None);
+        }
+        let count = self.scan.count_rows_exact()?;
+        self.examined = self.examined.saturating_add(count);
+        self.cancel.check()?;
+        Ok(Some(count))
     }
 }

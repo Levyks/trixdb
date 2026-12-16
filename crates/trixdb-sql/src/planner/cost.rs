@@ -71,7 +71,9 @@ fn estimate_scan(
             (BinaryOp::Eq, BoundExpr::Column { index, data_type, .. }, BoundExpr::Literal(value))
             | (BinaryOp::Eq, BoundExpr::Literal(value), BoundExpr::Column { index, data_type, .. }) => {
                 if let Some(column) = stats.columns.get(index) {
-                    let value = crate::rowstore::convert_probe_value(value, data_type);
+                    let value = trixdb_core::Domain::from_data_type(data_type)
+                        .ok()
+                        .and_then(|domain| trixdb_core::probe_domain_key(data_type, &domain, value));
                     rows = rows.min(column.equality_rows(stats.rows, value.as_ref()));
                 }
             }

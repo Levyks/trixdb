@@ -20,7 +20,15 @@ use trixdb_ir::expr::{eval_binary, eval_unary};
 use trixdb_storage::Transaction;
 
 mod index_range;
+mod inl;
+mod scan;
 pub mod volcano;
+
+pub use inl::ScanInlAccess;
+pub use scan::{
+    LazyScan, LocatedRow, RawEvalResult, RowLocation, ScanExec, UniqueKey, UniqueProbe,
+    partitions_for_scan, scan_table_rows,
+};
 
 pub use index_range::{
     IndexRangeExec, IndexWalk, RangeBinding, RowDecoder, collect_index_range,
@@ -506,7 +514,7 @@ fn exact_probe_key(
     column: &trixdb_catalog::ColumnDef,
     value: &Value,
 ) -> Result<Value, DbError> {
-    trixdb_rowstore::encode::probe_column_key(column, value).ok_or_else(|| {
+    column.probe_key(value).ok_or_else(|| {
         DbError::Unsupported(
             "program key probe is not exactly representable; use the generic scan".into(),
         )

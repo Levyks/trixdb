@@ -12,3 +12,7 @@ trixdb-storage.workspace = true
 trixdb-catalog.workspace = true
 trixdb-ir.workspace = true
 chrono.workspace = true
+
+[features]
+# Poisons the slots a projected decode omits.
+test-support = ["trixdb-core/test-support"]

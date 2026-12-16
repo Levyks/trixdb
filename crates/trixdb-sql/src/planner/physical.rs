@@ -9,12 +9,13 @@ use crate::executor::{
     CoerceExec, ConcatExec, ConnectByExec, DistinctExec, Executor, FilterExec, HashAggregateExec,
     HashJoinExec, IndexedNestedLoopExec, JoinExec, LimitExec, LookupJoinExec, MergeJoinExec,
     OperatorLimits, ProjectExec, RownumExec, RownumFilterExec, SemiJoinExec, SetOpExec, SetOpKind,
-    SortExec, ScanExec, UsingCoalesceExec, VecExec,
+    SortExec, UsingCoalesceExec, VecExec,
 };
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, SortKey};
 use trixdb_core::numeric::NumericDomain;
-use crate::rowstore::{LazyScan, UniqueKey, UniqueProbe};
+use trixdb_executor::{LazyScan, ScanExec, ScanInlAccess, UniqueKey, UniqueProbe};
+use trixdb_ir::access::{AccessPath, ProbeShape};
 
 use trixdb_planner::logical::LogicalSetOpKind;
 use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children};
@@ -25,11 +26,22 @@ pub(crate) struct PhysicalQuery {
     pub(crate) deferred_projection: Option<Vec<BoundExpr>>,
 }
 
+/// One base-table read as planned: nothing is opened until the operators are
+/// built.
 pub(crate) struct PhysicalScanSpec {
-    pub(crate) scan: Option<LazyScan>,
+    pub(crate) table: Arc<TableDef>,
+    pub(crate) partitions: Vec<PartitionMeta>,
+    pub(crate) path: AccessPath,
+    pub(crate) reverse: bool,
+    pub(crate) needed_columns: Option<Vec<bool>>,
+    /// Which columns reach the output, when canonical covering decode is
+    /// permitted.
+    pub(crate) output_reachable: Option<Vec<bool>>,
     pub(crate) schema: Vec<ColumnMeta>,
     /// What the rows of this scan are filtered by, for order planning.
     pub(crate) predicate: Option<BoundExpr>,
+    /// The part of that filtering the scan itself applies.
+    pub(crate) filter: Option<BoundExpr>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -100,6 +112,7 @@ pub(crate) enum PhysicalPlan {
     },
     IndexedNestedLoop {
         left: Box<PhysicalPlan>,
+        shapes: Vec<ProbeShape>,
         table: Arc<TableDef>,
         partitions: Vec<PartitionMeta>,
         left_keys: Vec<usize>,
@@ -258,7 +271,7 @@ pub(crate) fn build_query_executor(
 fn build_node(
     plan: PhysicalPlan,
     ctx: &ReadContext<'_, '_>,
-    row_loc_tracker: Option<&std::sync::Arc<std::sync::Mutex<Option<crate::rowstore::RowLocation>>>>,
+    row_loc_tracker: Option<&std::sync::Arc<std::sync::Mutex<Option<trixdb_executor::RowLocation>>>>,
 ) -> Result<Box<dyn Executor>, DbError> {
     let limits = || OperatorLimits::new(ctx.cancel.clone(), ctx.config.operator_budget_bytes);
     Ok(match plan {
@@ -269,16 +282,25 @@ fn build_node(
         PhysicalPlan::Materialized { rows, schema } => {
             Box::new(VecExec::new(schema, rows.as_ref().clone()))
         }
-        PhysicalPlan::Scan(mut spec) => {
-            if let Some(scan) = spec.scan.take() {
-                let mut exec = ScanExec::new(scan, spec.schema, ctx.cancel.clone());
-                if let Some(tracker) = row_loc_tracker {
-                    exec = exec.with_row_loc_tracker(Arc::clone(tracker));
-                }
-                Box::new(exec)
-            } else {
-                Box::new(VecExec::new(spec.schema, Vec::new()))
+        PhysicalPlan::Scan(spec) => {
+            let mut scan = LazyScan::new(
+                Arc::clone(ctx.frozen),
+                spec.table,
+                spec.partitions,
+                &spec.path,
+                spec.reverse,
+                spec.needed_columns,
+                spec.output_reachable.as_deref(),
+                ctx.instr.clone(),
+            )?;
+            if let Some(filter) = spec.filter {
+                scan.push_filter(filter, ctx.cancel.clone());
             }
+            let mut exec = ScanExec::new(scan, spec.schema, ctx.cancel.clone());
+            if let Some(tracker) = row_loc_tracker {
+                exec = exec.with_row_loc_tracker(Arc::clone(tracker));
+            }
+            Box::new(exec)
         }
         PhysicalPlan::SysRel { parts, columns } => {
             let resolved = crate::sysrel::resolve(ctx.config.dialect, &parts, ctx.config)
@@ -303,10 +325,8 @@ fn build_node(
         } => match *input {
             // A predicate over one base row is applied by the scan itself,
             // before the rest of a rejected row is ever decoded.
-            PhysicalPlan::Scan(mut spec) if spec.scan.is_some() && is_row_local(&predicate) => {
-                if let Some(scan) = spec.scan.as_mut() {
-                    scan.push_filter(predicate, ctx.cancel.clone());
-                }
+            PhysicalPlan::Scan(mut spec) if spec.filter.is_none() && is_row_local(&predicate) => {
+                spec.filter = Some(predicate);
                 build_node(PhysicalPlan::Scan(spec), ctx, row_loc_tracker)?
             }
             input => {
@@ -379,6 +399,7 @@ fn build_node(
         }
         PhysicalPlan::IndexedNestedLoop {
             left,
+            shapes,
             table,
             partitions,
             left_keys,
@@ -390,15 +411,15 @@ fn build_node(
             output_reachable,
         } => {
             let left_exec = build_node(*left, ctx, None)?;
-            let access = crate::executor::SqlInlAccess::new(
+            let access = ScanInlAccess::new(
                 Arc::clone(ctx.frozen),
                 table,
                 partitions,
-                right_keys.clone(),
+                shapes,
                 needed_columns,
+                &output_reachable,
                 ctx.instr.clone(),
-                Some(output_reachable),
-            );
+            )?;
             Box::new(
                 IndexedNestedLoopExec::new(
                     left_exec,

@@ -29,7 +29,10 @@ use crate::planner::{
     ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred, object_name_parts,
     resolve_schema_name,
 };
-use crate::rowstore::{find_or_create_partition, partitions_for_scan, scan_table_rows};
+use crate::rowstore::find_or_create_partition;
+use trixdb_executor::{partitions_for_scan, scan_table_rows};
+use trixdb_ir::access::AccessPath;
+use trixdb_planner::access::{choose_access, partition_bounds};
 use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
@@ -1571,7 +1574,13 @@ pub(crate) fn update_tracked(
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
     let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
-    let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
+    let partitions = partitions_for_scan(
+        txn,
+        catalog,
+        &table,
+        &partition_bounds(&table, scan_predicate.as_ref()),
+        None,
+    )?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
     let frozen = (!captures.is_empty())
@@ -1609,7 +1618,9 @@ pub(crate) fn update_tracked(
             view,
             &table,
             &partitions,
-            scan_predicate.as_ref(),
+            &choose_access(&table, scan_predicate.as_ref(), false),
+            None,
+            None,
             &env.cancel,
         )?;
         for located in scanned {
@@ -1766,7 +1777,13 @@ pub(crate) fn delete_tracked(
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
     let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
-    let partitions = partitions_for_scan(txn, catalog, &table, scan_predicate.as_ref())?;
+    let partitions = partitions_for_scan(
+        txn,
+        catalog,
+        &table,
+        &partition_bounds(&table, scan_predicate.as_ref()),
+        None,
+    )?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
     let frozen = (!captures.is_empty())
@@ -1804,7 +1821,9 @@ pub(crate) fn delete_tracked(
             view,
             &table,
             &partitions,
-            scan_predicate.as_ref(),
+            &choose_access(&table, scan_predicate.as_ref(), false),
+            None,
+            None,
             cancel,
         )?;
         for located in scanned {
@@ -3010,8 +3029,16 @@ pub(crate) fn merge_tracked(
     };
 
     // Snapshot target rows at statement start.
-    let partitions = partitions_for_scan(txn, env.catalog, &table, None)?;
-    let target_rows = scan_table_rows(&frozen, &table, &partitions, None, &env.cancel)?;
+    let partitions = partitions_for_scan(txn, env.catalog, &table, &[], None)?;
+    let target_rows = scan_table_rows(
+        &frozen,
+        &table,
+        &partitions,
+        &AccessPath::Full,
+        None,
+        None,
+        &env.cancel,
+    )?;
 
     // Join target_rows and source_rows via ON condition.
     let mut target_matches: Vec<Vec<usize>> = vec![Vec::new(); target_rows.len()];

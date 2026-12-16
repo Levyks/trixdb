@@ -2,12 +2,11 @@
 //!
 //! Joins, aggregation, windows, and hierarchical queries are implemented in
 //! `trixdb-executor`. This module keeps the scan, filter, and sort adapters
-//! that still name SQL row access, and monomorphizes the moved operators
+//! that still name SQL subqueries, and monomorphizes the moved operators
 //! over [`trixdb_ir::expr::BoundExpr`]. Deleting `trixdb-executor` stops
 //! `build_query_executor` from constructing those plans.
 
 pub mod filter;
-pub mod inl_access;
 pub mod scan;
 pub mod sort;
 
@@ -15,7 +14,6 @@ pub mod sort;
 mod merge_join_tests;
 
 pub use filter::*;
-pub use inl_access::SqlInlAccess;
 pub use scan::*;
 pub use sort::*;
 
@@ -33,7 +31,7 @@ pub type IndexedNestedLoopExec =
     trixdb_executor::volcano::IndexedNestedLoopExec<trixdb_ir::expr::BoundExpr>;
 pub type LookupJoinExec = trixdb_executor::volcano::LookupJoinExec<
     trixdb_ir::expr::BoundExpr,
-    crate::rowstore::UniqueProbe,
+    trixdb_executor::UniqueProbe,
 >;
 pub type HashAggregateExec = trixdb_executor::volcano::HashAggregateExec<trixdb_ir::expr::BoundExpr>;
 pub type WindowExec = trixdb_executor::volcano::WindowExec<trixdb_ir::expr::BoundExpr>;

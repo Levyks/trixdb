@@ -48,7 +48,9 @@ use crate::parser::PartitionClause;
 use crate::planner::{
     ReadContext, collect_planned_maybe_deferred, object_name_parts, plan_query, resolve_schema_name,
 };
-use crate::rowstore::{drop_partition_data_and_metadata, partitions_for_scan, scan_table_rows};
+use crate::rowstore::drop_partition_data_and_metadata;
+use trixdb_executor::{partitions_for_scan, scan_table_rows};
+use trixdb_ir::access::AccessPath;
 use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
@@ -1678,11 +1680,13 @@ pub fn create_index(
     // Backfill existing rows. `row_and_index_keys` uses the updated index list;
     // the new index is always last, so write only that final key. Uniqueness is
     // checked against rows already present in all table partitions.
-    let partitions = partitions_for_scan(txn, catalog, &table, None)?;
+    let partitions = partitions_for_scan(txn, catalog, &table, &[], None)?;
     let rows = scan_table_rows(
         &trixdb_storage::FrozenReadView::capture(txn),
         &table,
         &partitions,
+        &AccessPath::Full,
+        None,
         None,
         cancel,
     )?;
@@ -3543,6 +3547,8 @@ fn backfill_unique_index(
         &FrozenReadView::capture(txn),
         table,
         &partitions,
+        &AccessPath::Full,
+        None,
         None,
         &trixdb_core::cancel::Cancel::never(),
     )?;

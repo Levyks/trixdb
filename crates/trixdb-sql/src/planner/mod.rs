@@ -7,7 +7,7 @@
 //! * `trixdb_planner::logical` / `simplify`: the parser-free logical tree and
 //!   its algebraic rewrites.
 //! * [`access_path`]: Physical decisions (`LogicalPlan -> PhysicalPlan`): access
-//!   paths (`decide_access`, `analyze_covering`), partition pruning, join
+//!   paths (`trixdb_planner::access`), partition pruning, join
 //!   algorithm selection (`MergeJoin`, `IndexedNestedLoop`, `HashJoin`,
 //!   `NestedLoop`), and sort elimination.
 //! * [`physical`]: Mechanical `PhysicalPlan -> Box<dyn Executor>` instantiation.

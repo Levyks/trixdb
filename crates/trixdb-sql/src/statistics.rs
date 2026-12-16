@@ -33,17 +33,17 @@ pub fn gather(
         needed[*column] = true;
     }
 
-    let partitions =
-        crate::rowstore::partitions_for_scan_controlled(txn, catalog, table, None, None)?;
-    let mut scan = crate::rowstore::LazyScan::with_direction(
+    let partitions = trixdb_executor::partitions_for_scan(txn, catalog, table, &[], None)?;
+    let mut scan = trixdb_executor::LazyScan::new(
         Arc::new(trixdb_storage::FrozenReadView::capture(txn)),
         Arc::clone(table),
         partitions,
-        None,
+        &trixdb_ir::access::AccessPath::Full,
+        false,
         Some(needed),
         None,
-        false,
-    );
+        None,
+    )?;
 
     struct Tally {
         nulls: u64,
@@ -74,7 +74,7 @@ pub fn gather(
             // Key the canonical form of the column type, as the index does: a
             // NUMBER column may hold either representation in its rows.
             let canonical =
-                crate::rowstore::probe_column_key(&table.columns[*column], value);
+                table.columns[*column].probe_key(value);
             let key = ColumnStats::key_of(canonical.as_ref().unwrap_or(value));
             if let Some(count) = tally.values.get_mut(&key) {
                 *count += 1;

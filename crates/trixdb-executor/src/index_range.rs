@@ -83,7 +83,7 @@ impl IndexWalk {
             if value.is_null() {
                 return Ok(None);
             }
-            let Some(canon) = trixdb_rowstore::encode::probe_column_key(column, &value) else {
+            let Some(canon) = column.probe_key(&value) else {
                 return Ok(Some(None));
             };
             let mut key = base.clone();

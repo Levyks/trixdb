@@ -26,7 +26,9 @@ use trixdb_sql::executor::RowBuf;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_sql::parser::parse_statement;
 use trixdb_sql::planner::{ReadContext, plan_query};
-use trixdb_sql::rowstore::{decode_projected_into, partitions_for_scan, scan_table_rows_projected, write_row_and_indexes};
+use trixdb_executor::{partitions_for_scan, scan_table_rows};
+use trixdb_planner::access::{choose_access, partition_bounds};
+use trixdb_sql::rowstore::{decode_projected_into, write_row_and_indexes};
 use trixdb_core::Dialect;
 use trixdb_sql::{Engine, IsolationLevel, Outcome, Session};
 use trixdb_core::PartitionMeta;
@@ -382,13 +384,13 @@ impl Worker for RowStoreRead {
         let (view, parts): (&FrozenReadView, &[PartitionMeta]) = if self.e2e {
             let txn = self.storage.begin()?;
             let view = FrozenReadView::capture(&txn);
-            parts_fresh = partitions_for_scan(&txn, &self.catalog, &self.table, pred)?;
+            parts_fresh = partitions_for_scan(&txn, &self.catalog, &self.table, &partition_bounds(&self.table, pred), None)?;
             fresh = (txn, view);
             (&fresh.1, &parts_fresh)
         } else {
             (&self.held.as_ref().unwrap().1, &self.parts)
         };
-        let located = scan_table_rows_projected(view, &self.table, parts, pred, Some(&self.needed), None, &self.cancel)?;
+        let located = scan_table_rows(view, &self.table, parts, &choose_access(&self.table, pred, false), Some(&self.needed), None, &self.cancel)?;
         let mut out = OpOut::default();
         let mut projected: Vec<Value> = Vec::with_capacity(self.plan.proj.len());
         for row in &located {
@@ -410,7 +412,7 @@ pub fn rowstore_read(env: &Env, plan: &ReadPlan, engine: &Engine, schema: &str, 
     let table = catalog.table(schema, &plan.table.to_uppercase()).ok_or_else(|| anyhow!("table {} not in catalog", plan.table))?;
     let storage = engine.storage().clone();
     let probe = storage.begin()?;
-    let parts = partitions_for_scan(&probe, &catalog, &table, None)?;
+    let parts = partitions_for_scan(&probe, &catalog, &table, &[], None)?;
     drop(probe);
     let mut needed = vec![false; plan.ncols];
     for &c in &plan.proj {

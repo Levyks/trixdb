@@ -15,6 +15,7 @@ use trixdb_ir::{
     UnaryOp, Validity, verify_plan,
 };
 
+pub mod access;
 pub mod logical;
 mod range;
 pub mod simplify;

@@ -2,7 +2,7 @@
 
 
 use trixdb_catalog::{ColumnDef, TableDef};
-use trixdb_core::{DataType, DbError, Domain, Value};
+use trixdb_core::{DbError, Value};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_storage::key_codec;
 
@@ -61,7 +61,7 @@ pub fn decode_scanned_row_into(
 #[cfg(feature = "test-support")]
 pub const OMITTED_SLOT_POISON: &[u8] = b"TRIXDB_OMITTED_SLOT_POISON";
 
-pub(super) fn decode_scanned_row(
+pub fn decode_scanned_row(
     bytes: &[u8],
     needed_columns: Option<&[bool]>,
     instr: Option<&PlanInstrumentation>,
@@ -240,84 +240,6 @@ pub fn row_key_for_pk_values(table: &TableDef, pk_values: &[Value]) -> Result<Ve
     let mut key = Vec::new();
     key_codec::row_key_into(table.id, &canonical, &mut key);
     Ok(key)
-}
-
-/// Whether a literal probe can be used as an exact key constraint for the
-/// column: the SQL comparison domain for the pair must coincide with key
-/// equality of the type-directed conversion.
-fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
-    match column_type {
-        DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
-        DataType::Uuid => matches!(probe, Value::Varchar(_)),
-        // Compared through their text forms, never probed.
-        DataType::Json | DataType::Enum { .. } | DataType::TimestampLtz { .. } => false,
-        DataType::Int64 | DataType::Decimal { .. } => {
-            matches!(probe, Value::Int64(_) | Value::Decimal(_))
-        }
-        DataType::Float64 => matches!(
-            probe,
-            Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
-        ),
-        DataType::Varchar { .. } => matches!(probe, Value::Varchar(_)),
-        DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly => {
-            matches!(probe, Value::Timestamp(_))
-        }
-        DataType::TimestampTz { .. } => matches!(probe, Value::TimestampTz { .. }),
-        DataType::Time { .. } => matches!(probe, Value::Time(_)),
-        DataType::IntervalYm { .. } => matches!(probe, Value::IntervalYm(_)),
-        DataType::IntervalDs { .. } => matches!(probe, Value::IntervalDs(_)),
-        DataType::Bool => matches!(probe, Value::Bool(_)),
-        DataType::Bytes => matches!(probe, Value::Bytes(_)),
-    }
-}
-
-/// Exact probe key conversion for a catalog column, without assignment
-/// rounding. Every access path (compiled PkGet/UniqueGet/IndexRange, direct
-/// point reads, scan range extraction) converts through this, so their keys
-/// match the rowstore write codec while preserving comparison semantics.
-/// Returns `None` when the probe is not exactly representable and the caller
-/// must fall back to a scan.
-pub fn probe_column_key(column: &ColumnDef, probe: &Value) -> Option<Value> {
-    probe_domain_key(&column.data_type, &column.domain, probe)
-}
-
-/// [`probe_column_key`] for callers that hold a resolved type and domain
-/// rather than the column record.
-pub fn probe_domain_key(data_type: &DataType, domain: &Domain, probe: &Value) -> Option<Value> {
-    // MySQL `BOOLEAN` is typed `Bool` but stores integers under `tinyint(1)`.
-    let data_type = match (data_type, domain, probe) {
-        (DataType::Bool, Domain::Signed { .. }, Value::Int64(_) | Value::Decimal(_)) => {
-            &DataType::Int64
-        }
-        _ => data_type,
-    };
-    if probe.is_null() || !probe_exactly_comparable(data_type, probe) {
-        return None;
-    }
-    // Exact lifts that are probe-only. Stored rows are already in the
-    // physical representation; a non-integral decimal is not an integer key.
-    let prepared = match (domain, probe) {
-        (Domain::Signed { .. } | Domain::Year { .. }, Value::Decimal(v)) => {
-            if !v.fract().is_zero() {
-                return None;
-            }
-            Value::Int64(v.to_i64()?)
-        }
-        (Domain::BinaryFloat { .. }, Value::Int64(v)) => Value::Float64(*v as f64),
-        (Domain::BinaryFloat { .. }, Value::Decimal(v)) => {
-            let converted = v.to_f64();
-            if !converted.is_finite() {
-                return None;
-            }
-            Value::Float64(converted)
-        }
-        _ => probe.clone(),
-    };
-    let prepared = domain.normalize_input("", prepared).ok()?;
-    domain
-        .canonical_key(&prepared)
-        .ok()
-        .filter(|value| !value.is_null())
 }
 
 /// Decode only the specified `col_indices` (in the requested order) into `out`,

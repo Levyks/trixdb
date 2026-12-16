@@ -9,14 +9,18 @@ use trixdb_ir::BinaryOp;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta};
 
 use crate::catalog::{TableDef, scan_partitions_visible};
-use crate::config::LanguageState;
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::expr::SortKey;
 use trixdb_ir::expr::{BoundExpr, child_exprs};
 use trixdb_ir::Scope;
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::Domain;
-use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
+use trixdb_executor::{UniqueKey, partitions_for_scan};
+use trixdb_ir::access::AccessPath;
+use trixdb_planner::access::{
+    ScanOrderKey, choose_access, equality_key_ordering, exactly_enforced, ordered_access,
+    partition_bounds, probe_shapes,
+};
 
 use super::program::Frame;
 use trixdb_planner::logical::{
@@ -81,6 +85,7 @@ pub(crate) fn lower_query(
                 &logical.projection,
                 output_width,
                 logical.limit.is_some(),
+                force_base_scan(ctx),
             ));
         if !eliminate {
             plan = PhysicalPlan::Sort {
@@ -138,6 +143,7 @@ fn order_from_scan(
     projection: &[BoundExpr],
     output_width: usize,
     limited: bool,
+    force_base: bool,
 ) -> bool {
     let Some(keys) = keys
         .iter()
@@ -173,10 +179,21 @@ fn order_from_scan(
             | PhysicalPlan::SemiJoin { input, .. }
             | PhysicalPlan::LookupJoin { left: input, .. } => node = input,
             PhysicalPlan::Scan(spec) => {
-                let PhysicalScanSpec { scan, predicate, .. } = spec;
-                return scan
-                    .as_mut()
-                    .is_some_and(|scan| scan.order_by(&keys, predicate.as_ref(), limited));
+                if spec.partitions.len() != 1 || force_base {
+                    return false;
+                }
+                let Some(ordered) = ordered_access(
+                    &spec.table,
+                    &spec.path,
+                    &keys,
+                    spec.predicate.as_ref(),
+                    limited,
+                ) else {
+                    return false;
+                };
+                spec.path = ordered.path;
+                spec.reverse = ordered.reverse;
+                return true;
             }
             _ => return false,
         }
@@ -676,6 +693,27 @@ fn lower_node(
     }
 }
 
+fn force_base_scan(ctx: &ReadContext<'_, '_>) -> bool {
+    ctx.instr
+        .as_ref()
+        .is_some_and(|instr| instr.controls.force_base_scan)
+}
+
+/// The partitions of `table` a scan filtered by `predicate` visits.
+fn scan_partitions(
+    ctx: &ReadContext<'_, '_>,
+    table: &TableDef,
+    predicate: Option<&BoundExpr>,
+) -> Result<Vec<PartitionMeta>, DbError> {
+    partitions_for_scan(
+        ctx.txn,
+        ctx.catalog,
+        table,
+        &partition_bounds(table, predicate),
+        ctx.instr.as_deref(),
+    )
+}
+
 fn lower_table_scan(
     scan: &LogicalTableScan,
     ctx: &ReadContext<'_, '_>,
@@ -683,13 +721,7 @@ fn lower_table_scan(
 ) -> Result<LoweredNode, DbError> {
     let bound_predicate = frame.option(&scan.scan_predicate)?;
     let scan_predicate = bound_predicate.as_ref();
-    let partition_list: Vec<PartitionMeta> = crate::rowstore::partitions_for_scan_controlled(
-        ctx.txn,
-        ctx.catalog,
-        &scan.table,
-        scan_predicate,
-        ctx.instr.as_deref(),
-    )?;
+    let partition_list = scan_partitions(ctx, &scan.table, scan_predicate)?;
     if let Some(trace) = ctx.partition_trace {
         let total_partitions = if scan.table.partition.is_some() {
             scan_partitions_visible(ctx.txn, ctx.catalog, scan.table.id)?.len()
@@ -709,44 +741,16 @@ fn lower_table_scan(
             });
     }
 
-    let scan_enforced_selection = scan.owns_selection
-        && scan_predicate.is_some_and(|pred| {
-            crate::rowstore::scan_exactly_enforces(pred, &scan.table, ctx.instr.as_deref())
-        });
+    let force_base = force_base_scan(ctx);
+    let path = choose_access(&scan.table, scan_predicate, force_base);
+    let exact = scan_predicate
+        .is_some_and(|predicate| exactly_enforced(predicate, &scan.table, force_base));
+    let reverse = scan.desc_order_hint && path.is_row_range();
 
-    let mut lazy_scan = None;
-    if !ctx.explain_only {
-        lazy_scan = Some(LazyScan::with_direction(
-            Arc::clone(ctx.frozen),
-            Arc::clone(&scan.table),
-            partition_list.clone(),
-            scan_predicate,
-            scan.needed_columns.clone(),
-            ctx.instr.clone(),
-            scan.desc_order_hint,
-        ));
-    }
-
-    let has_lazy_scan = lazy_scan.is_some();
-    let row_order_access = lazy_scan
-        .as_ref()
-        .is_some_and(|s| s.produces_row_order());
-    let scan_desc = lazy_scan.as_ref().is_some_and(|s| s.is_desc());
-    let pk_order_proof = lazy_scan
-        .as_ref()
-        .and_then(|s| s.equality_pk_ordering())
-        .or_else(|| {
-            let force_base = ctx
-                .instr
-                .as_ref()
-                .is_some_and(|instr| instr.controls.force_base_scan);
-            let access = crate::rowstore::decide_access(&scan.table, scan_predicate, force_base);
-            crate::rowstore::equality_pk_ordering_of(&access, &scan.table)
-        });
-
-    let arrives_in_access_order = has_lazy_scan || pk_order_proof.is_some();
-    let scan_ordering = if arrives_in_access_order
-        && (row_order_access || pk_order_proof.is_some())
+    // A single-value index range is ordered by primary key; row ranges are
+    // ordered by it whenever the plan reads rows at all.
+    let row_order = !ctx.explain_only && path.yields_row_order();
+    let scan_ordering = if (row_order || equality_key_ordering(&scan.table, &path).is_some())
         && partition_list.len() == 1
         && !scan.table.primary_key.is_empty()
         && scan
@@ -755,43 +759,40 @@ fn lower_table_scan(
             .iter()
             .all(|position| !scan.table.columns[*position].nullable)
     {
-        Some((scan.table.primary_key.clone(), scan_desc))
+        Some((scan.table.primary_key.clone(), !ctx.explain_only && reverse))
     } else {
         None
     };
 
     let enforced_conjuncts = scan
         .pushed_conjunct
-        .filter(|_| {
-            !scan.owns_selection
-                && scan_predicate.is_some_and(|predicate| {
-                    crate::rowstore::scan_exactly_enforces(
-                        predicate,
-                        &scan.table,
-                        ctx.instr.as_deref(),
-                    )
-                })
-        })
+        .filter(|_| !scan.owns_selection && exact)
         .into_iter()
         .collect::<Vec<_>>();
 
-    let plan = if let Some(lazy) = lazy_scan {
-        PhysicalPlan::Scan(PhysicalScanSpec {
-            scan: Some(lazy),
-            schema: scan.scan_schema.clone(),
-            predicate: bound_predicate,
-        })
-    } else {
+    let plan = if ctx.explain_only {
         PhysicalPlan::EmptyVec {
             schema: scan.scan_schema.clone(),
         }
+    } else {
+        PhysicalPlan::Scan(PhysicalScanSpec {
+            table: Arc::clone(&scan.table),
+            partitions: partition_list,
+            path,
+            reverse,
+            needed_columns: scan.needed_columns.clone(),
+            output_reachable: None,
+            schema: scan.scan_schema.clone(),
+            predicate: bound_predicate,
+            filter: None,
+        })
     };
 
     Ok(LoweredNode {
         plan,
         enforced_conjuncts,
         scan_ordering,
-        scan_enforced_selection,
+        scan_enforced_selection: scan.owns_selection && exact,
     })
 }
 
@@ -820,13 +821,7 @@ fn lower_join(
         && let Some(cand) = right_candidate.as_ref()
     {
         if let Some(plan) = check_merge_join(&l.scan_ordering, left_scope, join_type, cand, ctx)? {
-            let partitions = crate::rowstore::partitions_for_scan_controlled(
-                ctx.txn,
-                ctx.catalog,
-                &plan.table,
-                None,
-                ctx.instr.as_deref(),
-            )?;
+            let partitions = scan_partitions(ctx, &plan.table, None)?;
             if partitions.len() != 1 {
                 return Err(DbError::Unsupported(
                     "forced merge join rejected: right table scan spans partitions".into(),
@@ -843,43 +838,25 @@ fn lower_join(
                         .first()
                         .is_some_and(|column| column.column_idx == right_key && !column.desc)
                 })
-                .expect("merge eligibility proved the key index")
-                .clone();
-            let index_columns = index
-                .columns
-                .iter()
-                .map(|column| {
-                    (
-                        plan.table.columns[column.column_idx].data_type.clone(),
-                        column.desc,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let start = trixdb_storage::key_codec::index_prefix(plan.table.id, index.id);
-            let end = trixdb_storage::key_codec::prefix_successor(&start)
-                .unwrap_or_else(|| trixdb_storage::key_codec::row_prefix_end(plan.table.id));
+                .expect("merge eligibility proved the key index");
+            let index_id = index.id;
             let (needed_columns, output_reachable) = right_columns(right, &plan.table);
-            let scan = LazyScan::with_covering_layout(
-                Arc::clone(ctx.frozen),
-                Arc::clone(&plan.table),
-                partitions,
-                AccessDecision::IndexRange {
-                    index,
-                    start,
-                    end,
-                    index_columns,
-                },
-                needed_columns,
-                ctx.instr.clone(),
-                Some(output_reachable),
-                None,
-            );
             let right_scope = plan.table.scope(Some(plan.qualifier.clone()));
             let right_schema = right_scope.column_meta(true);
             let right_plan = PhysicalPlan::Scan(PhysicalScanSpec {
-                scan: Some(scan),
+                table: Arc::clone(&plan.table),
+                partitions,
+                path: AccessPath::IndexRange {
+                    index_id,
+                    lower: None,
+                    upper: None,
+                },
+                reverse: false,
+                needed_columns,
+                output_reachable: Some(output_reachable),
                 schema: right_schema,
                 predicate: None,
+                filter: None,
             });
             let left_domain = Domain::from_data_type(&left_scope.columns[left_key].data_type)?;
             let right_domain =
@@ -907,13 +884,7 @@ fn lower_join(
         if coalesce_pairs.is_empty()
             && let Some(lookup) = check_unique_lookup(left_scope, join_type, cand, ctx)
         {
-            let partitions = crate::rowstore::partitions_for_scan_controlled(
-                ctx.txn,
-                ctx.catalog,
-                &lookup.table,
-                None,
-                ctx.instr.as_deref(),
-            )?;
+            let partitions = scan_partitions(ctx, &lookup.table, None)?;
             if let [partition] = partitions.as_slice() {
                 if let Some(instr) = &ctx.instr {
                     instr.stats.count(&instr.stats.join_lookup_scans, 1);
@@ -960,13 +931,7 @@ fn lower_join(
             if let Some(instr) = &ctx.instr {
                 instr.stats.count(&instr.stats.join_lookup_scans, 1);
             }
-            let partitions = crate::rowstore::partitions_for_scan_controlled(
-                ctx.txn,
-                ctx.catalog,
-                &plan.table,
-                None,
-                ctx.instr.as_deref(),
-            )?;
+            let partitions = scan_partitions(ctx, &plan.table, None)?;
             let (needed_columns, output_reachable) = right_columns(right, &plan.table);
             let left_key_types: Vec<DataType> = plan
                 .left_keys
@@ -974,8 +939,14 @@ fn lower_join(
                 .map(|index| left_scope.columns[*index].data_type.clone())
                 .collect();
             let schema = merged_scope.column_meta(true);
+            let shapes = if force_base_scan(ctx) {
+                Vec::new()
+            } else {
+                probe_shapes(&plan.table, &plan.right_keys)
+            };
             return Ok(LoweredNode {
                 plan: PhysicalPlan::IndexedNestedLoop {
+                    shapes,
                     left: Box::new(l.plan),
                     table: plan.table,
                     partitions,
@@ -1669,6 +1640,3 @@ fn resolve_scan_position(
     }
     Some(index - output_width)
 }
-
-#[allow(dead_code)]
-fn _keep_session_config_used(_: &LanguageState) {}

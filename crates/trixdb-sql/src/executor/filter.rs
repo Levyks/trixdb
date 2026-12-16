@@ -629,7 +629,7 @@ impl Executor for ConcatExec {
 pub struct ForUpdateExec {
     inner: Box<dyn Executor>,
     schema: Vec<ColumnMeta>,
-    loc_tracker: std::sync::Arc<std::sync::Mutex<Option<crate::rowstore::RowLocation>>>,
+    loc_tracker: std::sync::Arc<std::sync::Mutex<Option<trixdb_executor::RowLocation>>>,
     storage: trixdb_storage::Storage,
     lock_handle: trixdb_storage::TxnLockHandle,
     mode: trixdb_storage::LockMode,
@@ -643,7 +643,7 @@ impl ForUpdateExec {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         inner: Box<dyn Executor>,
-        loc_tracker: std::sync::Arc<std::sync::Mutex<Option<crate::rowstore::RowLocation>>>,
+        loc_tracker: std::sync::Arc<std::sync::Mutex<Option<trixdb_executor::RowLocation>>>,
         storage: trixdb_storage::Storage,
         lock_handle: trixdb_storage::TxnLockHandle,
         mode: trixdb_storage::LockMode,

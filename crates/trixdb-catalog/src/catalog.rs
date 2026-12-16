@@ -61,6 +61,12 @@ pub struct ColumnDef {
 }
 
 impl ColumnDef {
+    /// The key a comparison probe of this column equals, if the probe is
+    /// exactly representable. See [`trixdb_core::probe_domain_key`].
+    pub fn probe_key(&self, probe: &trixdb_core::Value) -> Option<trixdb_core::Value> {
+        trixdb_core::probe_domain_key(&self.data_type, &self.domain, probe)
+    }
+
     pub fn visible(
         name: impl Into<String>,
         data_type: DataType,

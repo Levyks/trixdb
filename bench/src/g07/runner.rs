@@ -266,7 +266,7 @@ pub fn read_layers(
                 notes.push("Physical = parse (e2e only) + bind + optimize + lower + instantiate + drain via planner::plan_query; no cached compiled program is reachable without a Session, so program-hit cost is not separable (hook needed: public compiled-program cache lookup + instantiate)".into());
             }
             if layer == Layer::RowStore && plan.keys.is_none() {
-                notes.push("RowStore scan evaluates the predicate in scan_table_rows_projected and the harness folds projected columns from LocatedRow; upper layers add executor projection".into());
+                notes.push("RowStore scan evaluates the predicate in scan_table_rows and the harness folds projected columns from LocatedRow; upper layers add executor projection".into());
             }
             let copied = Some(NO_COMMIT_PATH);
             let end_to_end = e2e;

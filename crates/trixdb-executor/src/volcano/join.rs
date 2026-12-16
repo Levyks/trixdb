@@ -344,7 +344,7 @@ const JOIN_CHUNK_ROWS: usize = 256;
 const JOIN_CHUNK_BYTES: usize = 256 * 1024;
 /// Unwanted index entries the count sweep may pass per chunk key before it
 /// stops and seeks. A skipped entry costs a few percent of a seek.
-const SWEEP_SKIPS_PER_KEY: u64 = 4;
+pub(crate) const SWEEP_SKIPS_PER_KEY: u64 = 4;
 
 impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
     pub fn new(
@@ -486,18 +486,6 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             }
         }
     }
-
-    /// Build the probe scan for one distinct key group. The first probe
-    /// pays the ordinary analysis and caches the resulting access shape;
-    /// every later group with the same value types re-encodes only the
-    /// key bytes (J2). Encoding parity with `decide_access` is exact by
-    /// construction — see the template arms.
-
-    /// The ordinary per-probe path: construct the equality predicate, run
-    /// the access decision exactly like a point or range query and — on the
-    /// first probe — cache the shape. Key encoding and cross-type exactness
-    /// are the scan machinery's own rules; the template never replaces them,
-    /// it only memoizes their value-independent outcome.
 
     /// P8.6: count the whole chunk's matches from index keys alone — no base
     /// read, no key decode, no row, no probe scan. Sound only when an

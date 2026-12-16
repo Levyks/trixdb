@@ -24,7 +24,7 @@ impl VolcanoExpr for BoundExpr {
 
     fn convert_probe(value: &Value, data_type: &DataType) -> Option<Value> {
         let domain = trixdb_core::Domain::from_data_type(data_type).ok()?;
-        trixdb_rowstore::encode::probe_domain_key(data_type, &domain, value)
+        trixdb_core::probe_domain_key(data_type, &domain, value)
     }
 
     fn expr_type(&self) -> DataType {

@@ -30,7 +30,8 @@ use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::Scope;
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
-use crate::rowstore::{RawEvalResult, scan_table_rows_projected};
+use trixdb_executor::{RawEvalResult, partitions_for_scan, scan_table_rows};
+use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
 
 const MAX_MATERIALIZED_SIMPLE_LIMIT: usize = 1024;
 
@@ -1151,9 +1152,9 @@ fn instantiate_predicate(
 }
 
 /// Execute a cached simple plan against the caller's current MVCC transaction.
-/// Scanning re-analyzes the instantiated bounds on every execution, so changing
-/// bind values can choose point/range/index/full-scan access exactly as the
-/// ordinary planner does.
+/// The access path is chosen from the instantiated bounds on every execution,
+/// so changing bind values can choose point/range/index/full-scan access exactly
+/// as the ordinary planner does.
 pub(crate) fn execute_simple_select(
     plan: &SimpleSelectPlan,
     txn: &Transaction,
@@ -1219,11 +1220,11 @@ pub(crate) fn execute_simple_select_with_outer(
         return Ok(fast);
     }
     let predicate = instantiate_predicate(plan, binds, outer_row, config)?;
-    let partition_list = crate::rowstore::partitions_for_scan_controlled(
+    let partition_list = partitions_for_scan(
         txn,
         catalog,
         &plan.table,
-        predicate.as_ref(),
+        &partition_bounds(&plan.table, predicate.as_ref()),
         instr,
     )?;
     let owned_frozen;
@@ -1234,9 +1235,10 @@ pub(crate) fn execute_simple_select_with_outer(
             &owned_frozen
         }
     };
+    let force_base = instr.is_some_and(|instr| instr.controls.force_base_scan);
     let exact = predicate
         .as_ref()
-        .is_some_and(|pred| crate::rowstore::scan_exactly_enforces(pred, &plan.table, instr));
+        .is_some_and(|pred| exactly_enforced(pred, &plan.table, force_base));
     let all_false_needed;
     let needed = if plan.is_count_star && exact {
         all_false_needed = vec![false; plan.table.columns.len()];
@@ -1244,18 +1246,17 @@ pub(crate) fn execute_simple_select_with_outer(
     } else {
         &plan.needed_columns
     };
-    let rows = scan_table_rows_projected(
+    let rows = scan_table_rows(
         frozen,
         &plan.table,
         &partition_list,
-        predicate.as_ref(),
+        &choose_access(&plan.table, predicate.as_ref(), force_base),
         Some(needed),
         instr,
         cancel,
     )?;
-    // The residual filter may only be skipped when the scan actually
-    // performed enforces the predicate exactly; `scan_exactly_enforces` is
-    // the single decision point shared with the scan operator.
+    // The residual filter may only be skipped when the chosen access enforces
+    // the predicate exactly.
     let residual = if exact { None } else { predicate };
 
     if plan.is_count_star {
@@ -1903,7 +1904,7 @@ fn try_execute_direct_point(
                 if raw.is_null() {
                     return Ok(Some((plan.output_schema.clone(), Vec::new())));
                 }
-                let Some(canon) = trixdb_rowstore::encode::probe_domain_key(dt, domain, &raw) else {
+                let Some(canon) = trixdb_core::probe_domain_key(dt, domain, &raw) else {
                     return Ok(None);
                 };
                 pk_vals.push(canon);
@@ -1920,7 +1921,7 @@ fn try_execute_direct_point(
                 if raw.is_null() {
                     return Ok(Some((plan.output_schema.clone(), Vec::new())));
                 }
-                let Some(canon) = trixdb_rowstore::encode::probe_domain_key(dt, domain, &raw) else {
+                let Some(canon) = trixdb_core::probe_domain_key(dt, domain, &raw) else {
                     return Ok(None);
                 };
                 key_vals.push(canon);

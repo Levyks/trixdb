@@ -7,6 +7,7 @@
 //! enums: the single parser-to-IR conversion lives in expression binding, which
 //! rejects any operator the engine cannot evaluate.
 
+pub mod access;
 pub mod controls;
 pub mod dialect;
 pub mod expr;
