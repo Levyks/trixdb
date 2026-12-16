@@ -16,6 +16,8 @@ pub struct TrixdbLimits {
     /// Maximum cached prepared statements per connection. Overflow evicts the
     /// oldest entry; zero disables caching.
     pub max_cached_statements: usize,
+    /// Byte budget of that cache; a statement costing more is run uncached.
+    pub max_statement_bytes: usize,
     /// Maximum rows fetched per backend batch.
     pub max_fetch_rows: usize,
     /// Soft byte budget per fetched batch.
@@ -32,6 +34,7 @@ impl Default for TrixdbLimits {
     fn default() -> Self {
         Self {
             max_cached_statements: 256,
+            max_statement_bytes: 4 * 1024 * 1024,
             max_fetch_rows: 1024,
             max_batch_bytes: 4 * 1024 * 1024,
             max_single_row_bytes: 8 * 1024 * 1024,
@@ -206,17 +209,22 @@ impl CancelClaims {
     }
 }
 
-/// Bounded per-connection prepared statement cache (G20.A). FIFO eviction with
-/// a hit refresh; the cache never outlives the connection or exceeds its cap.
+/// Bounded per-connection prepared statement cache (G20.A, G05.C). FIFO
+/// eviction with a hit refresh; the cache never outlives the connection or
+/// exceeds its entry or byte cap.
 pub(crate) struct StatementCache {
     max: usize,
-    entries: Vec<(String, Prepared)>,
+    max_bytes: usize,
+    bytes: usize,
+    entries: Vec<(String, Prepared, usize)>,
 }
 
 impl StatementCache {
-    pub(crate) fn new(max: usize) -> Self {
+    pub(crate) fn new(max: usize, max_bytes: usize) -> Self {
         Self {
             max,
+            max_bytes,
+            bytes: 0,
             entries: Vec::new(),
         }
     }
@@ -229,22 +237,38 @@ impl StatementCache {
         if self.max == 0 {
             return session.prepare(sql);
         }
-        if let Some(position) = self.entries.iter().position(|(key, _)| key == sql) {
+        if let Some(position) = self.entries.iter().position(|(key, _, _)| key == sql) {
             let entry = self.entries.remove(position);
             let prepared = entry.1.clone();
             self.entries.push(entry);
             return Ok(prepared);
         }
         let prepared = session.prepare(sql)?;
-        if self.entries.len() >= self.max {
-            self.entries.remove(0);
+        let cost = sql.len().saturating_add(prepared.retained_bytes());
+        if cost > self.max_bytes {
+            return Ok(prepared);
         }
-        self.entries.push((sql.to_string(), prepared.clone()));
+        while self.entries.len() >= self.max || self.bytes.saturating_add(cost) > self.max_bytes {
+            if self.entries.is_empty() {
+                break;
+            }
+            let evicted = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(evicted.2);
+        }
+        self.bytes += cost;
+        self.entries.push((sql.to_string(), prepared.clone(), cost));
         Ok(prepared)
     }
 
     pub(crate) fn invalidate(&mut self, sql: &str) {
-        self.entries.retain(|(key, _)| key != sql);
+        let bytes = &mut self.bytes;
+        self.entries.retain(|(key, _, cost)| {
+            let keep = key != sql;
+            if !keep {
+                *bytes = bytes.saturating_sub(*cost);
+            }
+            keep
+        });
     }
 
     #[cfg(test)]
@@ -386,6 +410,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             caps,
             statements: Arc::new(StdMutex::new(StatementCache::new(
                 self.limits.max_cached_statements,
+                self.limits.max_statement_bytes,
             ))),
             claims: Arc::new(CancelClaims::default()),
             workers: self.workers.clone(),
@@ -474,6 +499,22 @@ mod tests {
         first.cancel();
         assert!(!second.token().is_cancelled());
         second.finish();
-        let _ = StatementCache::new(2).len();
+        let _ = StatementCache::new(2, 4096).len();
+    }
+
+    #[test]
+    fn the_statement_cache_is_bounded_by_bytes() {
+        let engine = trixdb_engine::Engine::in_memory().unwrap();
+        let mut session = engine.session(trixdb_engine::SessionConfig::oracle());
+        let one = session.prepare("SELECT 1 FROM dual").unwrap();
+        let cost = "SELECT 1 FROM dual".len() + one.retained_bytes();
+
+        let mut cache = StatementCache::new(16, cost);
+        cache.prepare(&mut session, "SELECT 1 FROM dual").unwrap();
+        cache.prepare(&mut session, "SELECT 2 FROM dual").unwrap();
+        assert_eq!(cache.len(), 1, "the second entry evicted the first");
+        let long = format!("SELECT '{}' FROM dual", "x".repeat(4096));
+        cache.prepare(&mut session, &long).unwrap();
+        assert_eq!(cache.len(), 1, "an oversized statement is not cached");
     }
 }

@@ -59,6 +59,8 @@ pub struct TnsOptions {
     pub max_cursors_per_session: usize,
     /// Maximum cached statements per TNS wire session (G20.A).
     pub max_cached_statements: usize,
+    /// Byte budget of the statement cache per TNS wire session (G05.C).
+    pub max_statement_bytes: usize,
     /// Maximum pending output bytes buffered per TNS wire session (G20.B).
     pub max_pending_output_bytes: usize,
     /// Maximum rows returned by one backend fetch batch (G20.A/B).
@@ -92,6 +94,7 @@ impl Default for TnsOptions {
             max_sessions: Some(256),
             max_cursors_per_session: 64,
             max_cached_statements: 256,
+            max_statement_bytes: 4 * 1024 * 1024,
             max_pending_output_bytes: 4 * 1024 * 1024,
             max_fetch_rows: 1024,
             max_single_row_bytes: 8 * 1024 * 1024,
@@ -115,6 +118,7 @@ impl std::fmt::Debug for TnsOptions {
             .field("max_sessions", &self.max_sessions)
             .field("max_cursors_per_session", &self.max_cursors_per_session)
             .field("max_cached_statements", &self.max_cached_statements)
+            .field("max_statement_bytes", &self.max_statement_bytes)
             .field("max_pending_output_bytes", &self.max_pending_output_bytes)
             .field("max_fetch_rows", &self.max_fetch_rows)
             .field("max_single_row_bytes", &self.max_single_row_bytes)
@@ -415,6 +419,7 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     };
     let limits = TrixdbLimits {
         max_cached_statements: options.max_cached_statements,
+        max_statement_bytes: options.max_statement_bytes,
         max_fetch_rows: options.max_fetch_rows,
         max_batch_bytes: options.max_pending_output_bytes,
         max_single_row_bytes: options.max_single_row_bytes,

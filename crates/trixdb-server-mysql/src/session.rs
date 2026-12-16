@@ -53,6 +53,8 @@ pub struct TrixdbShim {
     /// Statement text kept beside each handle so a catalog change can
     /// prepare it again.
     prepared: HashMap<u32, (String, Prepared)>,
+    /// What `prepared` retains, held under `max_statement_bytes` (G05.C).
+    prepared_bytes: usize,
     next_statement: u32,
     /// Ends the listener's handshake deadline.
     established: Arc<AtomicBool>,
@@ -365,6 +367,7 @@ impl TrixdbShim {
             session: None,
             claims: Arc::new(CancelClaims::default()),
             prepared: HashMap::new(),
+            prepared_bytes: 0,
             next_statement: 0,
             established: Arc::default(),
         }
@@ -403,6 +406,10 @@ impl TrixdbShim {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn statement_cost(text: &str, prepared: &Prepared) -> usize {
+    text.len().saturating_add(prepared.retained_bytes())
 }
 
 fn status_flags(status: SessionStatus) -> StatusFlags {
@@ -876,9 +883,21 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         )),
                     })
                     .collect();
+                let cost = statement_cost(&text, &prepared);
+                if self.prepared_bytes.saturating_add(cost) > self.options.max_statement_bytes {
+                    return info
+                        .error(
+                            ErrorKind::ER_OUT_OF_RESOURCES,
+                            b"Prepared statements of this connection exceed their memory budget",
+                        )
+                        .await;
+                }
                 self.next_statement = self.next_statement.wrapping_add(1).max(1);
                 let id = self.next_statement;
-                self.prepared.insert(id, (text, prepared));
+                self.prepared_bytes += cost;
+                if let Some((text, previous)) = self.prepared.insert(id, (text, prepared)) {
+                    self.prepared_bytes -= statement_cost(&text, &previous);
+                }
                 info.reply(id, &params, &columns).await
             }
             Err(fault) => {
@@ -953,6 +972,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         if let Some(refreshed) = refreshed
                             && let Some(entry) = self.prepared.get_mut(&id)
                         {
+                            self.prepared_bytes = self
+                                .prepared_bytes
+                                .saturating_sub(statement_cost(&entry.0, &entry.1))
+                                .saturating_add(statement_cost(&entry.0, &refreshed));
                             entry.1 = refreshed;
                         }
                         let fetch_rows = self.options.fetch_rows;
@@ -988,7 +1011,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
     where
         W: 'async_trait,
     {
-        self.prepared.remove(&stmt);
+        if let Some((text, prepared)) = self.prepared.remove(&stmt) {
+            self.prepared_bytes = self
+                .prepared_bytes
+                .saturating_sub(statement_cost(&text, &prepared));
+        }
     }
 
     async fn on_query<'a>(

@@ -292,6 +292,26 @@ impl Prepared {
         &self.inner.description
     }
 
+    /// Approximate heap bytes this handle keeps alive, for registries that
+    /// bound what one connection may retain (G05.C). The parse tree and
+    /// compiled artifacts grow with the text; descriptors with their names.
+    pub fn retained_bytes(&self) -> usize {
+        let columns: usize = self
+            .inner
+            .description
+            .columns
+            .iter()
+            .map(|column| column.meta.name.len() + 64)
+            .sum();
+        self.inner
+            .sql
+            .len()
+            .saturating_mul(4)
+            .saturating_add(512)
+            .saturating_add(columns)
+            .saturating_add(self.inner.description.parameters.len() * 64)
+    }
+
     /// The compiler's immutable lexical bind layout (named/numbered/anonymous
     /// occurrence slots and repeated-name rules) this handle was compiled
     /// against. Validation and metadata both derive from this one layout.
