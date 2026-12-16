@@ -1,6 +1,7 @@
 //! Bound expressions: the parser-free, executor-free expression tree, its type
 //! inference and its SQL three-valued evaluation.
 
+mod arena;
 mod builtin;
 mod coerce;
 mod eval;
@@ -11,6 +12,7 @@ mod mysql_basic;
 mod oracle;
 mod transform;
 
+pub use arena::*;
 pub use builtin::*;
 pub use coerce::*;
 pub use eval::*;
@@ -56,131 +58,6 @@ impl PartialEq for SubqueryHandle {
 pub enum SequenceOp {
     Next,
     Current,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum BoundExpr {
-    Literal(Value),
-    /// Placeholder of a compiled query program; lowering fills in the
-    /// execution's bind value before an operator owns the expression.
-    BindSlot {
-        index: usize,
-        data_type: DataType,
-    },
-    /// Correlation: column `index` of the row of the enclosing query block.
-    /// Only a compiled subquery program holds it; opening the program for
-    /// one outer row fills in the value before an operator owns the
-    /// expression.
-    Outer {
-        index: usize,
-        data_type: DataType,
-    },
-    /// Dynamic session value slot resolved per execution from [`crate::RuntimeSlotFrame`]
-    /// (G05.C, D10). Never folded into compiled literals, so prepared handles
-    /// shared across sessions never inherit creator session state.
-    RuntimeSlot {
-        slot: crate::RuntimeSlot,
-        data_type: DataType,
-    },
-    /// Unresolved-at-eval sequence pseudocolumn reference. Binding produces
-    /// these only in legal positions; the execution pipeline resolves the
-    /// catalog identity and materializes per-row values into literals before
-    /// synchronous evaluation (Q2.2). Evaluating one directly is an internal
-    /// error.
-    SequenceRef {
-        /// Catalog identity filled in by resolution; `None` until then.
-        sequence_id: Option<u32>,
-        schema: String,
-        name: String,
-        op: SequenceOp,
-    },
-    Column {
-        index: usize,
-        data_type: DataType,
-        /// MySQL declaration captured from the binder scope. Empty when the
-        /// column has no declaration domain beyond [`DataType`].
-        declared: String,
-    },
-    /// Scalar subquery placeholder. Binding captures the subquery AST into
-    /// the binder's side table and emits this marker; the planner probe-plans
-    /// the capture, rewrites every marker into an ordinary column reference
-    /// against the subquery-eval operator's appended values, and only then
-    /// is the expression evaluable. Evaluating one directly is an internal
-    /// error — exactly like SequenceRef.
-    ScalarSubquery {
-        slot: usize,
-        data_type: DataType,
-    },
-    /// Demand-driven scalar subquery reference: self-contained expression
-    /// node produced by the planner's rewrite pass. Carrying the shared
-    /// evaluator inside the expression makes evaluation lazy by construction
-    /// — the subquery runs exactly when a consuming expression demands the
-    /// value, so CASE/COALESCE branches that are never selected never run
-    /// their subquery (Oracle-verified short-circuit semantics). The
-    /// appended-column machinery does not exist for these.
-    ScalarSubqueryEval {
-        slot: usize,
-        data_type: DataType,
-        evaluator: SubqueryHandle,
-    },
-    /// `expr IN (subquery)`. `list` is the subquery marker, rewritten to a
-    /// [`BoundExpr::ScalarSubqueryEval`] whose capture collects every row.
-    InSubquery {
-        expr: Box<BoundExpr>,
-        list: Box<BoundExpr>,
-        negated: bool,
-    },
-    Unary {
-        op: UnaryOp,
-        expr: Box<BoundExpr>,
-    },
-    Binary {
-        left: Box<BoundExpr>,
-        op: BinaryOp,
-        right: Box<BoundExpr>,
-    },
-    IsNull {
-        expr: Box<BoundExpr>,
-        negated: bool,
-    },
-    IsBool {
-        expr: Box<BoundExpr>,
-        value: bool,
-        negated: bool,
-    },
-    Between {
-        expr: Box<BoundExpr>,
-        negated: bool,
-        low: Box<BoundExpr>,
-        high: Box<BoundExpr>,
-    },
-    InList {
-        expr: Box<BoundExpr>,
-        list: Vec<BoundExpr>,
-        negated: bool,
-    },
-    Like {
-        expr: Box<BoundExpr>,
-        negated: bool,
-        pattern: Box<BoundExpr>,
-        case_insensitive: bool,
-        escape_char: Option<char>,
-    },
-    Scalar {
-        func: ScalarFunc,
-        args: Vec<BoundExpr>,
-    },
-    Cast {
-        expr: Box<BoundExpr>,
-        data_type: DataType,
-    },
-    Case {
-        operand: Option<Box<BoundExpr>>,
-        conditions: Vec<(BoundExpr, BoundExpr)>,
-        else_result: Option<Box<BoundExpr>>,
-    },
-    Aggregate(AggregateSpec),
-    AggregateRef(usize),
 }
 
 pub type WindowSpec = crate::spec::WindowSpec<BoundExpr>;
@@ -339,73 +216,18 @@ pub enum ExtractField {
 /// Collect every input-column index an expression tree references. Used to
 /// retain only the representative-row columns grouping output actually
 /// reads; `AggregateRef` ordinals are not input columns and are skipped.
-pub fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
-    match expr {
-        BoundExpr::Column { index, .. } => out.push(*index),
-        // Plan-time placeholder rewritten into ordinary column references
-        // before execution; no input columns of its own.
-        BoundExpr::ScalarSubquery { .. } | BoundExpr::ScalarSubqueryEval { .. } => {}
-        BoundExpr::Unary { expr, .. } => collect_expr_columns(expr, out),
-        BoundExpr::Binary { left, right, .. } => {
-            collect_expr_columns(left, out);
-            collect_expr_columns(right, out);
-        }
-        BoundExpr::IsNull { expr, .. } | BoundExpr::IsBool { expr, .. } => {
-            collect_expr_columns(expr, out)
-        }
-        BoundExpr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_columns(expr, out);
-            collect_expr_columns(low, out);
-            collect_expr_columns(high, out);
-        }
-        BoundExpr::InList { expr, list, .. } => {
-            collect_expr_columns(expr, out);
-            for item in list {
-                collect_expr_columns(item, out);
+pub fn collect_expr_columns<'a>(expr: impl Into<ExprRef<'a>>, out: &mut Vec<usize>) {
+    let expr = expr.into();
+    match expr.node() {
+        ExprKind::Column { index, .. } => out.push(*index),
+        // An IN list is a plan-time marker with no input columns of its own.
+        ExprKind::InSubquery { expr, .. } => collect_expr_columns(expr, out),
+        // Aggregate inputs are ordinarily replaced by ordinal references
+        // before execution, but retaining their columns costs nothing.
+        _ => {
+            for child in child_exprs(expr) {
+                collect_expr_columns(child, out);
             }
         }
-        BoundExpr::InSubquery { expr, .. } => collect_expr_columns(expr, out),
-        BoundExpr::Like { expr, pattern, .. } => {
-            collect_expr_columns(expr, out);
-            collect_expr_columns(pattern, out);
-        }
-        BoundExpr::Scalar { args, .. } => {
-            for arg in args {
-                collect_expr_columns(arg, out);
-            }
-        }
-        BoundExpr::Cast { expr, .. } => collect_expr_columns(expr, out),
-        BoundExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(operand) = operand {
-                collect_expr_columns(operand, out);
-            }
-            for (condition, result) in conditions {
-                collect_expr_columns(condition, out);
-                collect_expr_columns(result, out);
-            }
-            if let Some(else_result) = else_result {
-                collect_expr_columns(else_result, out);
-            }
-        }
-        BoundExpr::Aggregate(spec) => {
-            // Ordinarily replaced by ordinal references before execution, but
-            // retaining the argument columns costs nothing and keeps a stray
-            // aggregate correct.
-            for input in spec.inputs() {
-                collect_expr_columns(input, out);
-            }
-        }
-        BoundExpr::Literal(_)
-        | BoundExpr::BindSlot { .. }
-        | BoundExpr::RuntimeSlot { .. }
-        | BoundExpr::Outer { .. }
-        | BoundExpr::SequenceRef { .. }
-        | BoundExpr::AggregateRef(_) => {}
     }
 }

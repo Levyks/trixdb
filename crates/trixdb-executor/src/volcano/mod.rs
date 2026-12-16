@@ -13,7 +13,7 @@ pub mod window;
 
 pub use agg::HashAggregateExec;
 pub use connect_by::ConnectByExec;
-pub use expr::{InlAccess, RowProbe, UniqueLookup, VolcanoExpr};
+pub use expr::{InlAccess, RowProbe, UniqueLookup, VolcanoExpr, VolcanoShape};
 pub use join::*;
 pub use runtime::*;
 pub use semi::SemiJoinExec;

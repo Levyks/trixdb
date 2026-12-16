@@ -16,7 +16,8 @@ use trixdb_planner::simplify;
 
 use crate::catalog::TableDef;
 use crate::config::LanguageState;
-use trixdb_ir::expr::{
+use trixdb_ir::expr::{ExprRef, 
+    ExprKind,
     AggregateSpec, BoundExpr, HierarchyExtras, HierarchyPath, SortKey, WindowFunc, WindowSpec,
     child_exprs,
 };
@@ -251,8 +252,8 @@ impl<'a> Frame<'a> {
         access.bind(table, |key| {
             let mut value = self.expr(&key.operand)?;
             crate::expr::normalize_literal(&key.side, &mut value);
-            Ok(match value {
-                BoundExpr::Literal(value) => Some(value),
+            Ok(match value.node() {
+                ExprKind::Literal(value) => Some(value.clone()),
                 _ => None,
             })
         })
@@ -316,12 +317,12 @@ impl<'a> Frame<'a> {
     }
 
     fn fill(&self, expr: BoundExpr) -> Result<BoundExpr, DbError> {
-        if let BoundExpr::BindSlot {
+        if let ExprKind::BindSlot {
             index,
-            ref data_type,
-        } = expr
+            data_type,
+        } = expr.node()
         {
-            let Some(raw) = self.binds.get(index) else {
+            let Some(raw) = self.binds.get(*index) else {
                 return Err(DbError::TypeMismatch(format!(
                     "bind requires value at index {index}, but only {} values were supplied",
                     self.binds.len()
@@ -337,13 +338,13 @@ impl<'a> Frame<'a> {
             let declared = (*data_type != (trixdb_core::DataType::Varchar { max_len: None })).then_some(data_type);
             return Ok(crate::expr::typed_bind(normalized, declared));
         }
-        if let BoundExpr::Outer { index, .. } = expr {
-            let value = self.outer.get(index).cloned().ok_or_else(|| {
+        if let ExprKind::Outer { index, .. } = expr.node() {
+            let value = self.outer.get(*index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("outer column {index} has no value"))
             })?;
-            return Ok(BoundExpr::Literal(value));
+            return Ok(BoundExpr::literal(value));
         }
-        if let BoundExpr::RuntimeSlot { slot, .. } = &expr {
+        if let ExprKind::RuntimeSlot { slot, .. } = expr.node() {
             let captured;
             let slots = match self.slots {
                 Some(slots) => slots,
@@ -360,15 +361,11 @@ impl<'a> Frame<'a> {
                 }
                 _ => trixdb_ir::EvalCtx::EMPTY.with_slots(slots).slot(slot)?,
             };
-            return Ok(BoundExpr::Literal(value));
+            return Ok(BoundExpr::literal(value));
         }
-        let mapped = map_bound_children(expr, |child| self.fill(child))?;
-        Ok(match mapped {
-            BoundExpr::Binary {
-                mut left,
-                op,
-                mut right,
-            } => {
+        let mapped = map_bound_children(&expr, |child| self.fill(child.to_expr()))?;
+        Ok(match mapped.node() {
+            ExprKind::Binary { left, op, right }
                 if matches!(
                     op,
                     trixdb_ir::BinaryOp::Eq
@@ -377,27 +374,26 @@ impl<'a> Frame<'a> {
                         | trixdb_ir::BinaryOp::LtEq
                         | trixdb_ir::BinaryOp::Gt
                         | trixdb_ir::BinaryOp::GtEq
-                ) {
-                    crate::expr::normalize_literal(&left, &mut right);
-                    crate::expr::normalize_literal(&right, &mut left);
-                }
-                BoundExpr::Binary { left, op, right }
+                ) =>
+            {
+                let (mut left, mut right) = (left.to_expr(), right.to_expr());
+                crate::expr::normalize_literal(&left, &mut right);
+                crate::expr::normalize_literal(&right, &mut left);
+                BoundExpr::binary(left, *op, right)
             }
-            BoundExpr::InList {
+            ExprKind::InList {
                 expr: probe,
-                mut list,
+                list,
                 negated,
             } => {
+                let probe = probe.to_expr();
+                let mut list = list.to_vec();
                 for item in &mut list {
                     crate::expr::normalize_literal(&probe, item);
                 }
-                BoundExpr::InList {
-                    expr: probe,
-                    list,
-                    negated,
-                }
+                BoundExpr::in_list(probe, list, *negated)
             }
-            other => other,
+            _ => mapped,
         })
     }
 }
@@ -409,9 +405,10 @@ fn outer_values<'a>(ctx: &'a ReadContext<'_, '_>) -> &'a [Value] {
     }
 }
 
-fn has_slot(expr: &BoundExpr) -> bool {
+fn has_slot<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    let expr = expr.into();
     matches!(
-        expr,
-        BoundExpr::BindSlot { .. } | BoundExpr::Outer { .. } | BoundExpr::RuntimeSlot { .. }
+        expr.node(),
+        ExprKind::BindSlot { .. } | ExprKind::Outer { .. } | ExprKind::RuntimeSlot { .. }
     ) || child_exprs(expr).into_iter().any(has_slot)
 }

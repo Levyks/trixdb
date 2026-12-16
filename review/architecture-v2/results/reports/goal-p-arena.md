@@ -4,6 +4,42 @@ Scope asked: all of G15 (G15.A-C), starting with an expression arena. Source
 inspection and mechanical edit scripts only. No Cargo, compiler, formatter, test
 or server command was run. Nothing here has been compiled; every test is unrun.
 
+## Arena migration (branch `g15-arena`)
+
+Source pass, never compiled. The "not built" and "Arena design" text below
+predates this branch.
+
+### Done
+
+- `trixdb-ir/src/expr/arena.rs`: `BoundExpr(Vec<ExprNode>)`, postorder, root
+  last, one representation. `ExprRef<'a>` is a borrowed subtree slice;
+  `node()` returns `ExprKind<'a>` by value with the old variant and field names,
+  every scalar field a reference. `ExprList` and `Arms` allocate nothing when
+  iterated through `iter()`. Children are back offsets; there is no `args` side
+  vector, so appending rewrites nothing.
+- `BoundExpr` kept as the owned name. Constructors are `BoundExpr::binary(..)`
+  and the like; recursive helpers take `ExprRef` or `impl Into<ExprRef>`.
+- Walkers, evaluator, builtins, planner, executor, frontends, `trixdb-sql` and
+  the g07 bench are moved. `git grep -E "BoundExpr::[A-Z]"` is empty.
+- `VolcanoExpr` has an associated `Shape<'a>` view (`VolcanoShape`) for the
+  join residual walk.
+
+### Next
+
+1. `cargo check` (all targets, all features, `bench/` too) and fix the errors.
+   Expect mostly `&T` versus `T` in match bindings (`*index`, `.clone()`),
+   `ExprRef` passed where `&BoundExpr` is wanted (widen the parameter, or
+   `to_expr()`), `.as_ref()`/`.as_deref()` on children that are already
+   `ExprRef`, borrows of a temporary `node()` in `let ... else`, and missing or
+   unused imports of `ExprKind`/`ExprRef`.
+2. Then `trixdb-ir`, `trixdb-planner`, join, DML subquery and `plan_rewrites`
+   tests. `ExprRef` Debug output must match the old tree's.
+3. Profile evaluation: `node()` builds a view per node visit.
+
+### Not done from the design
+
+`ty` and `span` on nodes, typed ids, and slot ids (relations follow-up).
+
 **G15 is not complete and the arena was not built.** No box was checked. Only two
 safe rewrites (part of G15.C) landed, in `d37b4c8`. The assigned expression
 migration was not started: it touches about 860 sites in some 35 files, and this

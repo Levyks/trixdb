@@ -1,0 +1,886 @@
+//! The expression arena: one owned expression is a postorder node vector with
+//! the root last. Every subtree is a contiguous slice, so borrowing a child
+//! ([`ExprRef`]) and matching a node ([`ExprRef::node`]) allocate nothing, and
+//! appending one arena to another rewrites no node.
+
+use trixdb_core::{DataType, DbError, Value};
+
+use super::{AggregateSpec, ScalarFunc, SequenceOp, SubqueryHandle};
+use crate::{BinaryOp, UnaryOp};
+
+/// An owned bound expression.
+#[derive(Clone, PartialEq)]
+pub struct BoundExpr(Vec<ExprNode>);
+
+/// A borrowed subtree of a [`BoundExpr`].
+#[derive(Clone, Copy)]
+pub struct ExprRef<'a>(&'a [ExprNode]);
+
+#[derive(Clone, PartialEq)]
+struct ExprNode {
+    op: Op,
+    /// Node count of the subtree ending at this node.
+    size: u32,
+}
+
+/// A stored node. A child is the distance back from its parent to its root.
+#[derive(Clone, PartialEq)]
+enum Op {
+    Literal(Value),
+    BindSlot {
+        index: usize,
+        data_type: DataType,
+    },
+    Outer {
+        index: usize,
+        data_type: DataType,
+    },
+    RuntimeSlot {
+        slot: crate::RuntimeSlot,
+        data_type: DataType,
+    },
+    SequenceRef {
+        sequence_id: Option<u32>,
+        schema: String,
+        name: String,
+        op: SequenceOp,
+    },
+    Column {
+        index: usize,
+        data_type: DataType,
+        declared: String,
+    },
+    ScalarSubquery {
+        slot: usize,
+        data_type: DataType,
+    },
+    ScalarSubqueryEval {
+        slot: usize,
+        data_type: DataType,
+        evaluator: SubqueryHandle,
+    },
+    InSubquery {
+        expr: u32,
+        list: u32,
+        negated: bool,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: u32,
+    },
+    Binary {
+        left: u32,
+        op: BinaryOp,
+        right: u32,
+    },
+    IsNull {
+        expr: u32,
+        negated: bool,
+    },
+    IsBool {
+        expr: u32,
+        value: bool,
+        negated: bool,
+    },
+    Between {
+        expr: u32,
+        negated: bool,
+        low: u32,
+        high: u32,
+    },
+    InList {
+        expr: u32,
+        list: Box<[u32]>,
+        negated: bool,
+    },
+    Like {
+        expr: u32,
+        negated: bool,
+        pattern: u32,
+        case_insensitive: bool,
+        escape_char: Option<char>,
+    },
+    Scalar {
+        func: ScalarFunc,
+        args: Box<[u32]>,
+    },
+    Cast {
+        expr: u32,
+        data_type: DataType,
+    },
+    Case {
+        operand: Option<u32>,
+        conditions: Box<[(u32, u32)]>,
+        else_result: Option<u32>,
+    },
+    Aggregate(Box<AggregateSpec>),
+    AggregateRef(usize),
+}
+
+impl Op {
+    /// Visit the child offsets in evaluation order.
+    fn for_each_child(&mut self, mut f: impl FnMut(&mut u32)) {
+        match self {
+            Self::Literal(_)
+            | Self::BindSlot { .. }
+            | Self::Outer { .. }
+            | Self::RuntimeSlot { .. }
+            | Self::SequenceRef { .. }
+            | Self::Column { .. }
+            | Self::ScalarSubquery { .. }
+            | Self::ScalarSubqueryEval { .. }
+            | Self::Aggregate(_)
+            | Self::AggregateRef(_) => {}
+            Self::Unary { expr, .. }
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. } => f(expr),
+            Self::InSubquery { expr, list, .. } => {
+                f(expr);
+                f(list);
+            }
+            Self::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                f(expr);
+                f(low);
+                f(high);
+            }
+            Self::InList { expr, list, .. } => {
+                f(expr);
+                list.iter_mut().for_each(f);
+            }
+            Self::Like { expr, pattern, .. } => {
+                f(expr);
+                f(pattern);
+            }
+            Self::Scalar { args, .. } => args.iter_mut().for_each(f),
+            Self::Case {
+                operand,
+                conditions,
+                else_result,
+            } => {
+                if let Some(operand) = operand {
+                    f(operand);
+                }
+                for (condition, result) in conditions.iter_mut() {
+                    f(condition);
+                    f(result);
+                }
+                if let Some(else_result) = else_result {
+                    f(else_result);
+                }
+            }
+        }
+    }
+}
+
+/// A matched node. Every field is a reference, as matching a borrowed
+/// expression tree would bind it.
+#[derive(Debug, Clone, Copy)]
+pub enum ExprKind<'a> {
+    Literal(&'a Value),
+    /// Placeholder of a compiled query program; lowering fills in the
+    /// execution's bind value before an operator owns the expression.
+    BindSlot {
+        index: &'a usize,
+        data_type: &'a DataType,
+    },
+    /// Correlation: column `index` of the row of the enclosing query block.
+    /// Only a compiled subquery program holds it; opening the program for
+    /// one outer row fills in the value before an operator owns the
+    /// expression.
+    Outer {
+        index: &'a usize,
+        data_type: &'a DataType,
+    },
+    /// Dynamic session value slot resolved per execution from [`crate::RuntimeSlotFrame`]
+    /// (G05.C, D10). Never folded into compiled literals, so prepared handles
+    /// shared across sessions never inherit creator session state.
+    RuntimeSlot {
+        slot: &'a crate::RuntimeSlot,
+        data_type: &'a DataType,
+    },
+    /// Unresolved-at-eval sequence pseudocolumn reference. Binding produces
+    /// these only in legal positions; the execution pipeline resolves the
+    /// catalog identity and materializes per-row values into literals before
+    /// synchronous evaluation (Q2.2). Evaluating one directly is an internal
+    /// error.
+    SequenceRef {
+        /// Catalog identity filled in by resolution; `None` until then.
+        sequence_id: &'a Option<u32>,
+        schema: &'a String,
+        name: &'a String,
+        op: &'a SequenceOp,
+    },
+    Column {
+        index: &'a usize,
+        data_type: &'a DataType,
+        /// MySQL declaration captured from the binder scope. Empty when the
+        /// column has no declaration domain beyond [`DataType`].
+        declared: &'a String,
+    },
+    /// Scalar subquery placeholder. Binding captures the subquery AST into
+    /// the binder's side table and emits this marker; the planner probe-plans
+    /// the capture, rewrites every marker into an ordinary column reference
+    /// against the subquery-eval operator's appended values, and only then
+    /// is the expression evaluable. Evaluating one directly is an internal
+    /// error — exactly like SequenceRef.
+    ScalarSubquery {
+        slot: &'a usize,
+        data_type: &'a DataType,
+    },
+    /// Demand-driven scalar subquery reference: self-contained expression
+    /// node produced by the planner's rewrite pass. Carrying the shared
+    /// evaluator inside the expression makes evaluation lazy by construction
+    /// — the subquery runs exactly when a consuming expression demands the
+    /// value, so CASE/COALESCE branches that are never selected never run
+    /// their subquery (Oracle-verified short-circuit semantics). The
+    /// appended-column machinery does not exist for these.
+    ScalarSubqueryEval {
+        slot: &'a usize,
+        data_type: &'a DataType,
+        evaluator: &'a SubqueryHandle,
+    },
+    /// `expr IN (subquery)`. `list` is the subquery marker, rewritten to a
+    /// [`ExprKind::ScalarSubqueryEval`] whose capture collects every row.
+    InSubquery {
+        expr: ExprRef<'a>,
+        list: ExprRef<'a>,
+        negated: &'a bool,
+    },
+    Unary {
+        op: &'a UnaryOp,
+        expr: ExprRef<'a>,
+    },
+    Binary {
+        left: ExprRef<'a>,
+        op: &'a BinaryOp,
+        right: ExprRef<'a>,
+    },
+    IsNull {
+        expr: ExprRef<'a>,
+        negated: &'a bool,
+    },
+    IsBool {
+        expr: ExprRef<'a>,
+        value: &'a bool,
+        negated: &'a bool,
+    },
+    Between {
+        expr: ExprRef<'a>,
+        negated: &'a bool,
+        low: ExprRef<'a>,
+        high: ExprRef<'a>,
+    },
+    InList {
+        expr: ExprRef<'a>,
+        list: ExprList<'a>,
+        negated: &'a bool,
+    },
+    Like {
+        expr: ExprRef<'a>,
+        negated: &'a bool,
+        pattern: ExprRef<'a>,
+        case_insensitive: &'a bool,
+        escape_char: &'a Option<char>,
+    },
+    Scalar {
+        func: &'a ScalarFunc,
+        args: ExprList<'a>,
+    },
+    Cast {
+        expr: ExprRef<'a>,
+        data_type: &'a DataType,
+    },
+    Case {
+        operand: Option<ExprRef<'a>>,
+        conditions: Arms<'a>,
+        else_result: Option<ExprRef<'a>>,
+    },
+    Aggregate(&'a AggregateSpec),
+    AggregateRef(&'a usize),
+}
+
+/// The variable-length children of a node.
+#[derive(Clone, Copy)]
+pub struct ExprList<'a> {
+    nodes: &'a [ExprNode],
+    offsets: &'a [u32],
+}
+
+impl<'a> ExprList<'a> {
+    /// An argument list with no expressions.
+    pub const EMPTY: ExprList<'static> = ExprList {
+        nodes: &[],
+        offsets: &[],
+    };
+
+    pub fn len(self) -> usize {
+        self.offsets.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.offsets.is_empty()
+    }
+
+    /// The expression at `index`, which must be in bounds.
+    pub fn at(self, index: usize) -> ExprRef<'a> {
+        ExprRef(self.nodes).child(self.offsets[index])
+    }
+
+    pub fn get(self, index: usize) -> Option<ExprRef<'a>> {
+        self.offsets
+            .get(index)
+            .map(|offset| ExprRef(self.nodes).child(*offset))
+    }
+
+    pub fn first(self) -> Option<ExprRef<'a>> {
+        self.get(0)
+    }
+
+    pub fn last(self) -> Option<ExprRef<'a>> {
+        self.len().checked_sub(1).map(|index| self.at(index))
+    }
+
+    /// The expressions in `range`.
+    pub fn range(self, range: impl std::slice::SliceIndex<[u32], Output = [u32]>) -> Self {
+        Self {
+            nodes: self.nodes,
+            offsets: &self.offsets[range],
+        }
+    }
+
+    pub fn iter(self) -> ExprIter<'a> {
+        ExprIter {
+            nodes: self.nodes,
+            offsets: self.offsets.iter(),
+        }
+    }
+
+    pub fn to_vec(self) -> Vec<BoundExpr> {
+        self.iter().map(ExprRef::to_expr).collect()
+    }
+}
+
+impl<'a> IntoIterator for ExprList<'a> {
+    type Item = ExprRef<'a>;
+    type IntoIter = ExprIter<'a>;
+
+    fn into_iter(self) -> ExprIter<'a> {
+        self.iter()
+    }
+}
+
+#[derive(Clone)]
+pub struct ExprIter<'a> {
+    nodes: &'a [ExprNode],
+    offsets: std::slice::Iter<'a, u32>,
+}
+
+impl<'a> Iterator for ExprIter<'a> {
+    type Item = ExprRef<'a>;
+
+    fn next(&mut self) -> Option<ExprRef<'a>> {
+        self.offsets
+            .next()
+            .map(|offset| ExprRef(self.nodes).child(*offset))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.offsets.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for ExprIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.offsets
+            .next_back()
+            .map(|offset| ExprRef(self.nodes).child(*offset))
+    }
+}
+
+impl ExactSizeIterator for ExprIter<'_> {}
+
+impl std::fmt::Debug for ExprList<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// The `WHEN ... THEN` pairs of a CASE.
+#[derive(Clone, Copy)]
+pub struct Arms<'a> {
+    nodes: &'a [ExprNode],
+    offsets: &'a [(u32, u32)],
+}
+
+impl<'a> Arms<'a> {
+    pub fn len(self) -> usize {
+        self.offsets.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.offsets.is_empty()
+    }
+
+    pub fn iter(
+        self,
+    ) -> impl DoubleEndedIterator<Item = (ExprRef<'a>, ExprRef<'a>)> + ExactSizeIterator + Clone
+    {
+        let parent = ExprRef(self.nodes);
+        self.offsets
+            .iter()
+            .map(move |(condition, result)| (parent.child(*condition), parent.child(*result)))
+    }
+}
+
+impl<'a> IntoIterator for Arms<'a> {
+    type Item = (ExprRef<'a>, ExprRef<'a>);
+    type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
+
+    /// Allocates; evaluation uses [`Arms::iter`].
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
+impl std::fmt::Debug for Arms<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<'a> ExprRef<'a> {
+    fn child(self, offset: u32) -> ExprRef<'a> {
+        let end = self.0.len() - offset as usize;
+        ExprRef(&self.0[end - self.0[end - 1].size as usize..end])
+    }
+
+    /// Copy this subtree into its own arena.
+    pub fn to_expr(self) -> BoundExpr {
+        BoundExpr(self.0.to_vec())
+    }
+
+    pub fn node(self) -> ExprKind<'a> {
+        let list = |offsets: &'a [u32]| ExprList {
+            nodes: self.0,
+            offsets,
+        };
+        match &self.0[self.0.len() - 1].op {
+            Op::Literal(value) => ExprKind::Literal(value),
+            Op::BindSlot { index, data_type } => ExprKind::BindSlot { index, data_type },
+            Op::Outer { index, data_type } => ExprKind::Outer { index, data_type },
+            Op::RuntimeSlot { slot, data_type } => ExprKind::RuntimeSlot { slot, data_type },
+            Op::SequenceRef {
+                sequence_id,
+                schema,
+                name,
+                op,
+            } => ExprKind::SequenceRef {
+                sequence_id,
+                schema,
+                name,
+                op,
+            },
+            Op::Column {
+                index,
+                data_type,
+                declared,
+            } => ExprKind::Column {
+                index,
+                data_type,
+                declared,
+            },
+            Op::ScalarSubquery { slot, data_type } => ExprKind::ScalarSubquery { slot, data_type },
+            Op::ScalarSubqueryEval {
+                slot,
+                data_type,
+                evaluator,
+            } => ExprKind::ScalarSubqueryEval {
+                slot,
+                data_type,
+                evaluator,
+            },
+            Op::InSubquery {
+                expr,
+                list,
+                negated,
+            } => ExprKind::InSubquery {
+                expr: self.child(*expr),
+                list: self.child(*list),
+                negated,
+            },
+            Op::Unary { op, expr } => ExprKind::Unary {
+                op,
+                expr: self.child(*expr),
+            },
+            Op::Binary { left, op, right } => ExprKind::Binary {
+                left: self.child(*left),
+                op,
+                right: self.child(*right),
+            },
+            Op::IsNull { expr, negated } => ExprKind::IsNull {
+                expr: self.child(*expr),
+                negated,
+            },
+            Op::IsBool {
+                expr,
+                value,
+                negated,
+            } => ExprKind::IsBool {
+                expr: self.child(*expr),
+                value,
+                negated,
+            },
+            Op::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => ExprKind::Between {
+                expr: self.child(*expr),
+                negated,
+                low: self.child(*low),
+                high: self.child(*high),
+            },
+            Op::InList {
+                expr,
+                list: items,
+                negated,
+            } => ExprKind::InList {
+                expr: self.child(*expr),
+                list: list(items),
+                negated,
+            },
+            Op::Like {
+                expr,
+                negated,
+                pattern,
+                case_insensitive,
+                escape_char,
+            } => ExprKind::Like {
+                expr: self.child(*expr),
+                negated,
+                pattern: self.child(*pattern),
+                case_insensitive,
+                escape_char,
+            },
+            Op::Scalar { func, args } => ExprKind::Scalar {
+                func,
+                args: list(args),
+            },
+            Op::Cast { expr, data_type } => ExprKind::Cast {
+                expr: self.child(*expr),
+                data_type,
+            },
+            Op::Case {
+                operand,
+                conditions,
+                else_result,
+            } => ExprKind::Case {
+                operand: operand.map(|offset| self.child(offset)),
+                conditions: Arms {
+                    nodes: self.0,
+                    offsets: conditions,
+                },
+                else_result: else_result.map(|offset| self.child(offset)),
+            },
+            Op::Aggregate(spec) => ExprKind::Aggregate(spec),
+            Op::AggregateRef(index) => ExprKind::AggregateRef(index),
+        }
+    }
+
+    /// Rebuild this node with every direct child replaced by `f` of it, called
+    /// in evaluation order. Aggregate inputs are not children here.
+    pub fn try_rebuild(
+        self,
+        mut f: impl FnMut(ExprRef<'a>) -> Result<BoundExpr, DbError>,
+    ) -> Result<BoundExpr, DbError> {
+        let mut op = self.0[self.0.len() - 1].op.clone();
+        let mut children = Vec::new();
+        let mut error = None;
+        op.for_each_child(|offset| {
+            if error.is_none() {
+                match f(self.child(*offset)) {
+                    Ok(child) => children.push(child),
+                    Err(e) => error = Some(e),
+                }
+            }
+        });
+        match error {
+            Some(error) => Err(error),
+            None => Ok(BoundExpr::assemble(op, children)),
+        }
+    }
+}
+
+impl<'a> From<&'a BoundExpr> for ExprRef<'a> {
+    fn from(expr: &'a BoundExpr) -> Self {
+        Self(&expr.0)
+    }
+}
+
+impl<'a> From<&'a Box<BoundExpr>> for ExprRef<'a> {
+    fn from(expr: &'a Box<BoundExpr>) -> Self {
+        Self(&expr.0)
+    }
+}
+
+impl From<ExprRef<'_>> for BoundExpr {
+    fn from(expr: ExprRef<'_>) -> Self {
+        expr.to_expr()
+    }
+}
+
+impl From<Box<BoundExpr>> for BoundExpr {
+    fn from(expr: Box<BoundExpr>) -> Self {
+        *expr
+    }
+}
+
+impl PartialEq for ExprRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl std::fmt::Debug for ExprRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.node().fmt(f)
+    }
+}
+
+impl std::fmt::Debug for BoundExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().node().fmt(f)
+    }
+}
+
+impl BoundExpr {
+    /// Join the children's arenas and append the parent. `op` arrives with
+    /// unset child offsets, one per child in evaluation order.
+    fn assemble(mut op: Op, children: impl IntoIterator<Item = BoundExpr>) -> Self {
+        let mut children = children.into_iter();
+        let Some(first) = children.next() else {
+            return Self(vec![ExprNode { op, size: 1 }]);
+        };
+        let mut nodes = first.0;
+        let mut roots = vec![nodes.len() - 1];
+        for mut child in children {
+            nodes.append(&mut child.0);
+            roots.push(nodes.len() - 1);
+        }
+        let at = nodes.len();
+        let mut roots = roots.into_iter();
+        op.for_each_child(|offset| {
+            *offset = roots
+                .next()
+                .map_or(0, |root| u32::try_from(at - root).expect("expression too large"));
+        });
+        let size = u32::try_from(at + 1).expect("expression too large");
+        nodes.push(ExprNode { op, size });
+        Self(nodes)
+    }
+
+    fn leaf(op: Op) -> Self {
+        Self(vec![ExprNode { op, size: 1 }])
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn as_ref(&self) -> ExprRef<'_> {
+        ExprRef(&self.0)
+    }
+
+    pub fn node(&self) -> ExprKind<'_> {
+        self.as_ref().node()
+    }
+
+    /// The value of a literal expression, for rewriting it in place.
+    pub fn literal_mut(&mut self) -> Option<&mut Value> {
+        match self.0.last_mut().map(|node| &mut node.op) {
+            Some(Op::Literal(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The declared type of a bind placeholder, for retyping it in place.
+    pub fn bind_slot_type_mut(&mut self) -> Option<&mut DataType> {
+        match self.0.last_mut().map(|node| &mut node.op) {
+            Some(Op::BindSlot { data_type, .. }) => Some(data_type),
+            _ => None,
+        }
+    }
+
+    pub fn literal(value: Value) -> Self {
+        Self::leaf(Op::Literal(value))
+    }
+
+    pub fn bind_slot(index: usize, data_type: DataType) -> Self {
+        Self::leaf(Op::BindSlot { index, data_type })
+    }
+
+    pub fn outer(index: usize, data_type: DataType) -> Self {
+        Self::leaf(Op::Outer { index, data_type })
+    }
+
+    pub fn runtime_slot(slot: crate::RuntimeSlot, data_type: DataType) -> Self {
+        Self::leaf(Op::RuntimeSlot { slot, data_type })
+    }
+
+    pub fn sequence_ref(
+        sequence_id: Option<u32>,
+        schema: String,
+        name: String,
+        op: SequenceOp,
+    ) -> Self {
+        Self::leaf(Op::SequenceRef {
+            sequence_id,
+            schema,
+            name,
+            op,
+        })
+    }
+
+    pub fn column(index: usize, data_type: DataType, declared: String) -> Self {
+        Self::leaf(Op::Column {
+            index,
+            data_type,
+            declared,
+        })
+    }
+
+    pub fn scalar_subquery(slot: usize, data_type: DataType) -> Self {
+        Self::leaf(Op::ScalarSubquery { slot, data_type })
+    }
+
+    pub fn scalar_subquery_eval(
+        slot: usize,
+        data_type: DataType,
+        evaluator: SubqueryHandle,
+    ) -> Self {
+        Self::leaf(Op::ScalarSubqueryEval {
+            slot,
+            data_type,
+            evaluator,
+        })
+    }
+
+    pub fn in_subquery(expr: impl Into<Self>, list: impl Into<Self>, negated: bool) -> Self {
+        let op = Op::InSubquery {
+            expr: 0,
+            list: 0,
+            negated,
+        };
+        Self::assemble(op, [expr.into(), list.into()])
+    }
+
+    pub fn unary(op: UnaryOp, expr: impl Into<Self>) -> Self {
+        Self::assemble(Op::Unary { op, expr: 0 }, [expr.into()])
+    }
+
+    pub fn binary(left: impl Into<Self>, op: BinaryOp, right: impl Into<Self>) -> Self {
+        let op = Op::Binary {
+            left: 0,
+            op,
+            right: 0,
+        };
+        Self::assemble(op, [left.into(), right.into()])
+    }
+
+    pub fn is_null(expr: impl Into<Self>, negated: bool) -> Self {
+        Self::assemble(Op::IsNull { expr: 0, negated }, [expr.into()])
+    }
+
+    pub fn is_bool(expr: impl Into<Self>, value: bool, negated: bool) -> Self {
+        let op = Op::IsBool {
+            expr: 0,
+            value,
+            negated,
+        };
+        Self::assemble(op, [expr.into()])
+    }
+
+    pub fn between(
+        expr: impl Into<Self>,
+        negated: bool,
+        low: impl Into<Self>,
+        high: impl Into<Self>,
+    ) -> Self {
+        let op = Op::Between {
+            expr: 0,
+            negated,
+            low: 0,
+            high: 0,
+        };
+        Self::assemble(op, [expr.into(), low.into(), high.into()])
+    }
+
+    pub fn in_list(expr: impl Into<Self>, list: Vec<Self>, negated: bool) -> Self {
+        let op = Op::InList {
+            expr: 0,
+            list: vec![0; list.len()].into(),
+            negated,
+        };
+        Self::assemble(op, std::iter::once(expr.into()).chain(list))
+    }
+
+    pub fn like(
+        expr: impl Into<Self>,
+        negated: bool,
+        pattern: impl Into<Self>,
+        case_insensitive: bool,
+        escape_char: Option<char>,
+    ) -> Self {
+        let op = Op::Like {
+            expr: 0,
+            negated,
+            pattern: 0,
+            case_insensitive,
+            escape_char,
+        };
+        Self::assemble(op, [expr.into(), pattern.into()])
+    }
+
+    pub fn scalar(func: ScalarFunc, args: Vec<Self>) -> Self {
+        let op = Op::Scalar {
+            func,
+            args: vec![0; args.len()].into(),
+        };
+        Self::assemble(op, args)
+    }
+
+    pub fn cast(expr: impl Into<Self>, data_type: DataType) -> Self {
+        Self::assemble(Op::Cast { expr: 0, data_type }, [expr.into()])
+    }
+
+    pub fn case(
+        operand: Option<Box<Self>>,
+        conditions: Vec<(Self, Self)>,
+        else_result: Option<Box<Self>>,
+    ) -> Self {
+        let op = Op::Case {
+            operand: operand.is_some().then_some(0),
+            conditions: vec![(0, 0); conditions.len()].into(),
+            else_result: else_result.is_some().then_some(0),
+        };
+        let children = operand
+            .map(|expr| *expr)
+            .into_iter()
+            .chain(conditions.into_iter().flat_map(|(c, r)| [c, r]))
+            .chain(else_result.map(|expr| *expr));
+        Self::assemble(op, children)
+    }
+
+    pub fn aggregate(spec: AggregateSpec) -> Self {
+        Self::leaf(Op::Aggregate(Box::new(spec)))
+    }
+
+    pub fn aggregate_ref(index: usize) -> Self {
+        Self::leaf(Op::AggregateRef(index))
+    }
+}

@@ -3,7 +3,7 @@
 
 use crate::CatalogScope;
 use crate::config::CreationContextExt as _;
-use trixdb_ir::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
+use trixdb_ir::expr::{ExprRef, ExprKind, ScalarFunc, HierarchyPath, WindowOrderKey};
 use trixdb_ir::expr::HierarchyExtras;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
 use trixdb_core::Decimal;
@@ -23,7 +23,7 @@ use trixdb_core::Dialect;
 use crate::config::LanguageState;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::spec::JoinType;
-use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, ExprRef, collect_aggregates, contains_aggregate};
 use crate::expr::Binder;
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::normalize_ident;
@@ -329,10 +329,10 @@ fn rebase_order_key(
     projection: &[BoundExpr],
     output_width: usize,
 ) -> Result<BoundExpr, DbError> {
-    match expr {
-        BoundExpr::Column { index, .. } if index < output_width => {
+    match expr.node() {
+        ExprKind::Column { index, .. } if *index < output_width => {
             let target = projection
-                .get(index)
+                .get(*index)
                 .ok_or_else(|| DbError::Internal("ORDER BY output index out of range".into()))?;
             if trixdb_ir::expr::contains_sequence_ref(target) {
                 return Err(DbError::Unsupported(
@@ -341,17 +341,17 @@ fn rebase_order_key(
             }
             Ok(target.clone())
         }
-        BoundExpr::Column {
+        ExprKind::Column {
             index,
             data_type,
             declared,
-        } if index >= output_width => Ok(BoundExpr::Column {
-            index: index - output_width,
-            data_type,
-            declared,
-        }),
-        other => map_bound_children(other, |child| {
-            rebase_order_key(child, projection, output_width)
+        } if *index >= output_width => Ok(BoundExpr::column(
+            *index - output_width,
+            data_type.clone(),
+            declared.clone(),
+        )),
+        _ => map_bound_children(&expr, |child| {
+            rebase_order_key(child.to_expr(), projection, output_width)
         }),
     }
 }
@@ -370,10 +370,7 @@ fn order_expr_as_usize(expr: &Expr, width: usize) -> Option<usize> {
 /// `ENUM` values sort by their place in the declaration, not by spelling.
 fn by_enum_position(key: BoundExpr) -> BoundExpr {
     match key.data_type() {
-        DataType::Enum { .. } => BoundExpr::Scalar {
-            func: ScalarFunc::EnumOrdinal,
-            args: vec![key],
-        },
+        DataType::Enum { .. } => BoundExpr::scalar(ScalarFunc::EnumOrdinal, vec![key]),
         _ => key,
     }
 }
@@ -391,11 +388,7 @@ fn bind_order_expr(
             .columns
             .get(index)
             .ok_or_else(|| DbError::ColumnNotFound(format!("ORDER BY position {}", index + 1)))?;
-        return Ok(BoundExpr::Column {
-            index,
-            data_type: column.data_type.clone(),
-            declared: column.declared.clone(),
-        });
+        return Ok(BoundExpr::column(index, column.data_type.clone(), column.declared.clone()));
     }
     let mut output_binder = binder.clone();
     match output_binder.bind(expr, output_scope) {
@@ -411,11 +404,7 @@ fn bind_order_expr(
                     && index < output_scope.columns.len()
                 {
                     *binder = trial;
-                    return Ok(BoundExpr::Column {
-                        index,
-                        data_type: output_scope.columns[index].data_type.clone(),
-                        declared: output_scope.columns[index].declared.clone(),
-                    });
+                    return Ok(BoundExpr::column(index, output_scope.columns[index].data_type.clone(), output_scope.columns[index].declared.clone()));
                 }
                 return Err(DbError::DistinctOrderByNotSelected(format!("{expr}")));
             }
@@ -1140,21 +1129,25 @@ fn schema_with_input_carry(
 }
 
 fn aggregate_aware_type(expr: &BoundExpr, specs: &[AggregateSpec]) -> DataType {
-    if let BoundExpr::AggregateRef(index) = expr
+    if let ExprKind::AggregateRef(index) = expr.node()
         && let Some(spec) = specs.get(*index)
     {
-        return BoundExpr::Aggregate(spec.clone()).data_type();
+        return BoundExpr::aggregate(spec.clone()).data_type();
     }
     expr.data_type()
 }
 
-fn grouped_expression_valid(expr: &BoundExpr, group_exprs: &[BoundExpr]) -> bool {
-    if group_exprs.iter().any(|group| group == expr) {
+fn grouped_expression_valid<'a>(
+    expr: impl Into<ExprRef<'a>>,
+    group_exprs: &[BoundExpr],
+) -> bool {
+    let expr = expr.into();
+    if group_exprs.iter().any(|group| group.as_ref() == expr) {
         return true;
     }
-    match expr {
-        BoundExpr::Literal(_) | BoundExpr::Aggregate(_) | BoundExpr::AggregateRef(_) => true,
-        BoundExpr::Column { .. } => false,
+    match expr.node() {
+        ExprKind::Literal(_) | ExprKind::Aggregate(_) | ExprKind::AggregateRef(_) => true,
+        ExprKind::Column { .. } => false,
         _ => trixdb_ir::expr::child_exprs(expr)
             .into_iter()
             .all(|child| grouped_expression_valid(child, group_exprs)),
@@ -1390,10 +1383,14 @@ fn bind_path(
     let [value, separator] = args[..] else {
         return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathArguments));
     };
-    let BoundExpr::Literal(Value::Varchar(separator)) = binder.bind(separator, scope)? else {
+    let separator = binder.bind(separator, scope)?;
+    let ExprKind::Literal(Value::Varchar(separator)) = separator.node() else {
         return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathSeparator));
     };
-    Ok(HierarchyPath::Path(binder.bind(value, scope)?, separator))
+    Ok(HierarchyPath::Path(
+        binder.bind(value, scope)?,
+        separator.clone(),
+    ))
 }
 
 /// Take the `ORDER SIBLINGS BY` keys off a query (see the parser's marker).
@@ -1816,26 +1813,10 @@ fn build_using_predicate(
     for name in columns {
         let l = left.resolve(None, name)?;
         let r = right.resolve(None, name)? + left_width;
-        let equality = BoundExpr::Binary {
-            left: Box::new(BoundExpr::Column {
-                index: l,
-                data_type: left.columns[l].data_type.clone(),
-                declared: left.columns[l].declared.clone(),
-            }),
-            op: trixdb_ir::BinaryOp::Eq,
-            right: Box::new(BoundExpr::Column {
-                index: r,
-                data_type: right.columns[r - left_width].data_type.clone(),
-                declared: right.columns[r - left_width].declared.clone(),
-            }),
-        };
+        let equality = BoundExpr::binary(BoundExpr::column(l, left.columns[l].data_type.clone(), left.columns[l].declared.clone()), trixdb_ir::BinaryOp::Eq, BoundExpr::column(r, right.columns[r - left_width].data_type.clone(), right.columns[r - left_width].declared.clone()));
         predicate = Some(match predicate {
             None => equality,
-            Some(existing) => BoundExpr::Binary {
-                left: Box::new(existing),
-                op: trixdb_ir::BinaryOp::And,
-                right: Box::new(equality),
-            },
+            Some(existing) => BoundExpr::binary(existing, trixdb_ir::BinaryOp::And, equality),
         });
     }
     predicate.ok_or_else(|| DbError::Syntax("empty USING column list".into()))
@@ -2299,7 +2280,7 @@ fn bind_table_factor<'t>(
             && !mode.below_hierarchy
             && let Some(filter) = &bound_filter
         {
-            pushable_filters(filter, &columns, &mut filters);
+            pushable_filters(filter.as_ref(), &columns, &mut filters);
         }
         return Ok(Some(BoundRelation {
             plan: LogicalPlan::SysRelScan(LogicalSysRelScan {
@@ -2345,12 +2326,12 @@ fn needed_columns_for_relation(
 /// The top-level `AND` conjuncts of `filter` that compare a character column
 /// with character literals.
 fn pushable_filters(
-    filter: &BoundExpr,
+    filter: ExprRef<'_>,
     columns: &[ColumnMeta],
     out: &mut Vec<trixdb_catalog::ColumnFilter>,
 ) {
-    let column = |expr: &BoundExpr| match expr {
-        BoundExpr::Column { index, .. }
+    let column = |expr: ExprRef<'_>| match expr.node() {
+        ExprKind::Column { index, .. }
             if columns
                 .get(*index)
                 .is_some_and(|c| matches!(c.data_type, DataType::Varchar { .. })) =>
@@ -2359,14 +2340,14 @@ fn pushable_filters(
         }
         _ => None,
     };
-    let literal = |expr: &BoundExpr| match expr {
-        BoundExpr::Literal(Value::Varchar(text)) if !text.is_empty() && !text.ends_with(' ') => {
+    let literal = |expr: ExprRef<'_>| match expr.node() {
+        ExprKind::Literal(Value::Varchar(text)) if !text.is_empty() && !text.ends_with(' ') => {
             Some(text.clone())
         }
         _ => None,
     };
-    match filter {
-        BoundExpr::Binary {
+    match filter.node() {
+        ExprKind::Binary {
             left,
             op: BinaryOp::And,
             right,
@@ -2374,7 +2355,7 @@ fn pushable_filters(
             pushable_filters(left, columns, out);
             pushable_filters(right, columns, out);
         }
-        BoundExpr::Binary {
+        ExprKind::Binary {
             left,
             op: BinaryOp::Eq,
             right,
@@ -2389,7 +2370,7 @@ fn pushable_filters(
                 });
             }
         }
-        BoundExpr::InList {
+        ExprKind::InList {
             expr,
             list,
             negated: false,

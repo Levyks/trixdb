@@ -9,22 +9,22 @@ use crate::value::{NumericOp, coerce_value, negate_numeric, numeric_binary, valu
 
 use super::coerce::{column_domain, compare_in_domain};
 use super::functions::{eval_scalar, scalar_data_type};
-use super::{AggregateFunc, AggregateSpec, BoundExpr, SequenceOp};
+use super::{AggregateFunc, AggregateSpec, BoundExpr, ExprRef, ExprKind, SequenceOp};
 
 
-impl BoundExpr {
+impl<'a> ExprRef<'a> {
     /// Evaluate for a consumer that only reads the value using the unified D10
     /// [`crate::EvalCtx`] (aggregate values, bind frame, runtime slots,
     /// subquery runner). Column references and literals borrow without allocating.
-    pub fn eval_ref_ctx<'a>(
-        &'a self,
+    pub fn eval_ref_ctx(
+        self,
         row: &'a Row,
         ctx: &crate::EvalCtx<'a>,
     ) -> Result<Cow<'a, Value>, DbError> {
-        match self {
-            Self::Literal(value) => Ok(Cow::Borrowed(value)),
-            Self::BindSlot { index, .. } => ctx.bind(*index).map(Cow::Borrowed),
-            Self::Column { index, .. } => {
+        match self.node() {
+            ExprKind::Literal(value) => Ok(Cow::Borrowed(value)),
+            ExprKind::BindSlot { index, .. } => ctx.bind(*index).map(Cow::Borrowed),
+            ExprKind::Column { index, .. } => {
                 row.values.get(*index).map(Cow::Borrowed).ok_or_else(|| {
                     DbError::Internal(format!("row column index {index} out of bounds"))
                 })
@@ -35,10 +35,10 @@ impl BoundExpr {
 
     /// Evaluate for a consumer that only reads the value: column references
     /// and literals are borrowed, so comparing text allocates nothing.
-    pub fn eval_ref<'a>(&'a self, row: &'a Row) -> Result<Cow<'a, Value>, DbError> {
-        match self {
-            Self::Literal(value) => Ok(Cow::Borrowed(value)),
-            Self::Column { index, .. } => {
+    pub fn eval_ref(self, row: &'a Row) -> Result<Cow<'a, Value>, DbError> {
+        match self.node() {
+            ExprKind::Literal(value) => Ok(Cow::Borrowed(value)),
+            ExprKind::Column { index, .. } => {
                 row.values.get(*index).map(Cow::Borrowed).ok_or_else(|| {
                     DbError::Internal(format!("row column index {index} out of bounds"))
                 })
@@ -49,35 +49,35 @@ impl BoundExpr {
 
     /// Evaluate an expression over a row alone. Operators own expressions whose
     /// binds and session slots were filled in when they were built; use
-    /// [`Self::eval_ctx`] for slots or aggregate references.
-    pub fn eval(&self, row: &Row) -> Result<Value, DbError> {
+    /// [`ExprRef::eval_ctx`] for slots or aggregate references.
+    pub fn eval(self, row: &Row) -> Result<Value, DbError> {
         self.eval_ctx(row, &crate::EvalCtx::EMPTY)
     }
 
     /// Nested evaluation keeps binds, runtime slots, aggregates, and the subquery runner.
-    pub fn eval_ctx(&self, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
-        match self {
-            Self::Literal(value) => Ok(value.clone()),
-            Self::BindSlot { index, .. } => ctx.bind(*index).cloned(),
-            Self::RuntimeSlot { slot, .. } => ctx.slot(slot),
-            Self::Outer { index, .. } => Err(DbError::Internal(format!(
+    pub fn eval_ctx(self, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
+        match self.node() {
+            ExprKind::Literal(value) => Ok(value.clone()),
+            ExprKind::BindSlot { index, .. } => ctx.bind(*index).cloned(),
+            ExprKind::RuntimeSlot { slot, .. } => ctx.slot(slot),
+            ExprKind::Outer { index, .. } => Err(DbError::Internal(format!(
                 "outer column {index} reached evaluation without an outer row"
             ))),
-            Self::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
+            ExprKind::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
                 "sequence reference {schema}.{name} reached scalar evaluation unresolved"
             ))),
-            Self::ScalarSubquery { slot, .. } => ctx.eval_subquery(*slot, row),
-            Self::ScalarSubqueryEval {
+            ExprKind::ScalarSubquery { slot, .. } => ctx.eval_subquery(*slot, row),
+            ExprKind::ScalarSubqueryEval {
                 slot, evaluator, ..
             } => evaluator.0.eval_slot(*slot, row),
-            Self::Column { index, .. } => row.values.get(*index).cloned().ok_or_else(|| {
+            ExprKind::Column { index, .. } => row.values.get(*index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("row column index {index} out of bounds"))
             }),
-            Self::Unary { op, expr } => {
+            ExprKind::Unary { op, expr } => {
                 let value = expr.eval_ctx(row, ctx)?;
                 eval_unary(*op, &value)
             }
-            Self::Binary { left, op, right } => {
+            ExprKind::Binary { left, op, right } => {
                 let a = left.eval_ref_ctx(row, ctx)?;
                 let b = right.eval_ref_ctx(row, ctx)?;
                 let domain = if op.is_comparison() {
@@ -87,11 +87,11 @@ impl BoundExpr {
                 };
                 eval_binary_in(domain.as_ref(), &a, op, &b)
             }
-            Self::IsNull { expr, negated } => {
+            ExprKind::IsNull { expr, negated } => {
                 let is_null = expr.eval_ref_ctx(row, ctx)?.is_null();
                 Ok(Value::Bool(if *negated { !is_null } else { is_null }))
             }
-            Self::IsBool {
+            ExprKind::IsBool {
                 expr,
                 value,
                 negated,
@@ -103,7 +103,7 @@ impl BoundExpr {
                 };
                 Ok(Value::Bool(if *negated { !result } else { result }))
             }
-            Self::Between {
+            ExprKind::Between {
                 expr,
                 negated,
                 low,
@@ -126,7 +126,7 @@ impl BoundExpr {
                     None => Value::Null,
                 })
             }
-            Self::InList {
+            ExprKind::InList {
                 expr,
                 list,
                 negated,
@@ -151,14 +151,14 @@ impl BoundExpr {
                     Ok(Value::Bool(*negated))
                 }
             }
-            Self::InSubquery {
+            ExprKind::InSubquery {
                 expr,
                 list,
                 negated,
             } => {
-                let Self::ScalarSubqueryEval {
+                let ExprKind::ScalarSubqueryEval {
                     slot, evaluator, ..
-                } = list.as_ref()
+                } = list.node()
                 else {
                     return Err(DbError::Internal("IN subquery was not planned".into()));
                 };
@@ -182,7 +182,7 @@ impl BoundExpr {
                     Value::Bool(*negated)
                 })
             }
-            Self::Like {
+            ExprKind::Like {
                 expr,
                 negated,
                 pattern,
@@ -202,21 +202,21 @@ impl BoundExpr {
                     )),
                 }
             }
-            Self::Scalar { func, args } => eval_scalar(*func, args, row, ctx),
-            Self::Cast { expr, data_type } => {
+            ExprKind::Scalar { func, args } => eval_scalar(*func, args, row, ctx),
+            ExprKind::Cast { expr, data_type } => {
                 coerce_value(expr.eval_ctx(row, ctx)?, data_type)
             }
-            Self::Case {
+            ExprKind::Case {
                 operand,
                 conditions,
                 else_result,
             } => {
-                let domain = operand.as_deref().and_then(column_domain);
+                let domain = operand.and_then(column_domain);
                 let operand_value = operand
                     .as_ref()
                     .map(|expr| expr.eval_ctx(row, ctx))
                     .transpose()?;
-                for (condition, result) in conditions {
+                for (condition, result) in conditions.iter() {
                     let matched = if let Some(operand_value) = &operand_value {
                         let condition = condition.eval_ctx(row, ctx)?;
                         compare_in_domain(domain.as_ref(), operand_value, &condition)?
@@ -233,20 +233,20 @@ impl BoundExpr {
                     None => Ok(Value::Null),
                 }
             }
-            Self::Aggregate(_) => Err(DbError::Internal(
+            ExprKind::Aggregate(_) => Err(DbError::Internal(
                 "aggregate evaluated outside aggregate executor".into(),
             )),
-            Self::AggregateRef(index) => ctx.aggregate_values
+            ExprKind::AggregateRef(index) => ctx.aggregate_values
                 .and_then(|values| values.get(*index))
                 .cloned()
                 .ok_or_else(|| DbError::Internal("aggregate reference out of bounds".into())),
         }
     }
 
-    pub fn data_type(&self) -> DataType {
-        match self {
-            Self::SequenceRef { .. } => DataType::Int64,
-            Self::Literal(value) => match value {
+    pub fn data_type(self) -> DataType {
+        match self.node() {
+            ExprKind::SequenceRef { .. } => DataType::Int64,
+            ExprKind::Literal(value) => match value {
                 Value::Null => DataType::Varchar { max_len: None },
                 Value::Bool(_) => DataType::Bool,
                 Value::Int64(_) => DataType::Int64,
@@ -266,16 +266,16 @@ impl BoundExpr {
                 },
                 Value::Bytes(_) => DataType::Bytes,
             },
-            Self::Column { data_type, .. }
-            | Self::BindSlot { data_type, .. }
-            | Self::Outer { data_type, .. }
-            | Self::RuntimeSlot { data_type, .. } => data_type.clone(),
-            Self::ScalarSubqueryEval { data_type, .. } => data_type.clone(),
-            Self::Unary { op, expr } => match op {
+            ExprKind::Column { data_type, .. }
+            | ExprKind::BindSlot { data_type, .. }
+            | ExprKind::Outer { data_type, .. }
+            | ExprKind::RuntimeSlot { data_type, .. } => data_type.clone(),
+            ExprKind::ScalarSubqueryEval { data_type, .. } => data_type.clone(),
+            ExprKind::Unary { op, expr } => match op {
                 UnaryOp::Not => DataType::Bool,
                 _ => expr.data_type(),
             },
-            Self::Binary { left, op, right } => match op {
+            ExprKind::Binary { left, op, right } => match op {
                 BinaryOp::Eq
                 | BinaryOp::NotEq
                 | BinaryOp::Gt
@@ -324,27 +324,27 @@ impl BoundExpr {
                     }
                 }
             },
-            Self::IsNull { .. }
-            | Self::IsBool { .. }
-            | Self::Between { .. }
-            | Self::InList { .. }
-            | Self::InSubquery { .. }
-            | Self::Like { .. } => DataType::Bool,
-            Self::Scalar { func, args } => scalar_data_type(*func, args),
-            Self::ScalarSubquery { data_type, .. } => data_type.clone(),
-            Self::Cast { data_type, .. } => data_type.clone(),
-            Self::Case {
+            ExprKind::IsNull { .. }
+            | ExprKind::IsBool { .. }
+            | ExprKind::Between { .. }
+            | ExprKind::InList { .. }
+            | ExprKind::InSubquery { .. }
+            | ExprKind::Like { .. } => DataType::Bool,
+            ExprKind::Scalar { func, args } => scalar_data_type(*func, args),
+            ExprKind::ScalarSubquery { data_type, .. } => data_type.clone(),
+            ExprKind::Cast { data_type, .. } => data_type.clone(),
+            ExprKind::Case {
                 conditions,
                 else_result,
                 ..
             } => conditions
                 .iter()
                 .map(|(_, result)| result)
-                .chain(else_result.as_deref())
-                .find(|expr| !matches!(expr, Self::Literal(Value::Null)))
-                .map(Self::data_type)
+                .chain(else_result)
+                .find(|expr| !matches!(expr.node(), ExprKind::Literal(Value::Null)))
+                .map(ExprRef::data_type)
                 .unwrap_or(DataType::Varchar { max_len: None }),
-            Self::Aggregate(spec) => match spec.func {
+            ExprKind::Aggregate(spec) => match spec.func {
                 AggregateFunc::Count => DataType::Int64,
                 AggregateFunc::ListAgg => DataType::Varchar { max_len: None },
                 AggregateFunc::Keep { inner, .. } => match inner {
@@ -372,8 +372,38 @@ impl BoundExpr {
                     .as_ref()
                     .map_or(DataType::Varchar { max_len: None }, |arg| arg.data_type()),
             },
-            Self::AggregateRef(_) => DataType::Varchar { max_len: None },
+            ExprKind::AggregateRef(_) => DataType::Varchar { max_len: None },
         }
+    }
+}
+
+impl BoundExpr {
+    /// [`ExprRef::eval_ref_ctx`] of the whole expression.
+    pub fn eval_ref_ctx<'a>(
+        &'a self,
+        row: &'a Row,
+        ctx: &crate::EvalCtx<'a>,
+    ) -> Result<Cow<'a, Value>, DbError> {
+        self.as_ref().eval_ref_ctx(row, ctx)
+    }
+
+    /// [`ExprRef::eval_ref`] of the whole expression.
+    pub fn eval_ref<'a>(&'a self, row: &'a Row) -> Result<Cow<'a, Value>, DbError> {
+        self.as_ref().eval_ref(row)
+    }
+
+    /// [`ExprRef::eval`] of the whole expression.
+    pub fn eval(&self, row: &Row) -> Result<Value, DbError> {
+        self.as_ref().eval(row)
+    }
+
+    /// [`ExprRef::eval_ctx`] of the whole expression.
+    pub fn eval_ctx(&self, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
+        self.as_ref().eval_ctx(row, ctx)
+    }
+
+    pub fn data_type(&self) -> DataType {
+        self.as_ref().data_type()
     }
 }
 
@@ -524,101 +554,71 @@ fn like_match(
 /// Return direct child expressions in deterministic evaluation order. This is
 /// a binder/planner utility; it deliberately includes aggregate arguments so
 /// callers can decide whether to cross aggregate boundaries themselves.
-pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
-    match expr {
-        BoundExpr::SequenceRef { .. }
-        | BoundExpr::ScalarSubquery { .. }
-        | BoundExpr::ScalarSubqueryEval { .. } => vec![],
-        BoundExpr::Unary { expr, .. }
-        | BoundExpr::IsNull { expr, .. }
-        | BoundExpr::IsBool { expr, .. }
-        | BoundExpr::Cast { expr, .. } => vec![expr],
-        BoundExpr::Binary { left, right, .. } => vec![left, right],
-        BoundExpr::Between {
+pub fn child_exprs<'a>(expr: impl Into<ExprRef<'a>>) -> Vec<ExprRef<'a>> {
+    match expr.into().node() {
+        ExprKind::SequenceRef { .. }
+        | ExprKind::ScalarSubquery { .. }
+        | ExprKind::ScalarSubqueryEval { .. } => vec![],
+        ExprKind::Unary { expr, .. }
+        | ExprKind::IsNull { expr, .. }
+        | ExprKind::IsBool { expr, .. }
+        | ExprKind::Cast { expr, .. } => vec![expr],
+        ExprKind::Binary { left, right, .. } => vec![left, right],
+        ExprKind::Between {
             expr, low, high, ..
         } => vec![expr, low, high],
-        BoundExpr::InList { expr, list, .. } => {
+        ExprKind::InList { expr, list, .. } => {
             let mut out = Vec::with_capacity(list.len() + 1);
-            out.push(expr.as_ref());
+            out.push(expr);
             out.extend(list.iter());
             out
         }
-        BoundExpr::Like { expr, pattern, .. } => vec![expr, pattern],
-        BoundExpr::InSubquery { expr, list, .. } => vec![expr, list],
-        BoundExpr::Scalar { args, .. } => args.iter().collect(),
-        BoundExpr::Case {
+        ExprKind::Like { expr, pattern, .. } => vec![expr, pattern],
+        ExprKind::InSubquery { expr, list, .. } => vec![expr, list],
+        ExprKind::Scalar { args, .. } => args.iter().collect(),
+        ExprKind::Case {
             operand,
             conditions,
             else_result,
         } => {
             let mut out = Vec::new();
-            if let Some(operand) = operand {
-                out.push(operand.as_ref());
-            }
-            for (condition, result) in conditions {
+            out.extend(operand);
+            for (condition, result) in conditions.iter() {
                 out.push(condition);
                 out.push(result);
             }
-            if let Some(else_result) = else_result {
-                out.push(else_result.as_ref());
-            }
+            out.extend(else_result);
             out
         }
-        BoundExpr::Aggregate(spec) => spec.inputs().collect(),
-        BoundExpr::Literal(_)
-        | BoundExpr::BindSlot { .. }
-        | BoundExpr::RuntimeSlot { .. }
-        | BoundExpr::Outer { .. }
-        | BoundExpr::Column { .. }
-        | BoundExpr::AggregateRef(_) => Vec::new(),
+        ExprKind::Aggregate(spec) => spec.inputs().map(BoundExpr::as_ref).collect(),
+        ExprKind::Literal(_)
+        | ExprKind::BindSlot { .. }
+        | ExprKind::RuntimeSlot { .. }
+        | ExprKind::Outer { .. }
+        | ExprKind::Column { .. }
+        | ExprKind::AggregateRef(_) => Vec::new(),
     }
 }
 
-pub fn contains_aggregate(expr: &BoundExpr) -> bool {
-    match expr {
-        BoundExpr::Aggregate(_) => true,
-        BoundExpr::Unary { expr, .. }
-        | BoundExpr::IsNull { expr, .. }
-        | BoundExpr::IsBool { expr, .. }
-        | BoundExpr::Cast { expr, .. } => contains_aggregate(expr),
-        BoundExpr::Binary { left, right, .. } => {
-            contains_aggregate(left) || contains_aggregate(right)
-        }
-        BoundExpr::Between {
-            expr, low, high, ..
-        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
-        BoundExpr::InList { expr, list, .. } => {
-            contains_aggregate(expr) || list.iter().any(contains_aggregate)
-        }
-        BoundExpr::Like { expr, pattern, .. } => {
-            contains_aggregate(expr) || contains_aggregate(pattern)
-        }
-        BoundExpr::InSubquery { expr, .. } => contains_aggregate(expr),
-        BoundExpr::Scalar { args, .. } => args.iter().any(contains_aggregate),
-        BoundExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|expr| contains_aggregate(expr))
-                || conditions.iter().any(|(condition, result)| {
-                    contains_aggregate(condition) || contains_aggregate(result)
-                })
-                || else_result
-                    .as_ref()
-                    .is_some_and(|expr| contains_aggregate(expr))
-        }
-        _ => false,
+pub fn contains_aggregate<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    let expr = expr.into();
+    match expr.node() {
+        ExprKind::Aggregate(_) => true,
+        // The IN list is a subquery marker.
+        ExprKind::InSubquery { expr, .. } => contains_aggregate(expr),
+        _ => child_exprs(expr).into_iter().any(contains_aggregate),
     }
 }
 
 /// Replace aggregate subtrees with ordinal references while collecting their
 /// specs in first-use order.
-pub fn collect_aggregates(expr: &BoundExpr, specs: &mut Vec<AggregateSpec>) -> BoundExpr {
-    match expr {
-        BoundExpr::Aggregate(spec) => {
+pub fn collect_aggregates<'a>(
+    expr: impl Into<ExprRef<'a>>,
+    specs: &mut Vec<AggregateSpec>,
+) -> BoundExpr {
+    let expr = expr.into();
+    match expr.node() {
+        ExprKind::Aggregate(spec) => {
             let mut spec = spec.clone();
             if let Some(arg) = &spec.arg {
                 spec.arg = Some(Box::new(collect_aggregates(arg, specs)));
@@ -627,105 +627,20 @@ pub fn collect_aggregates(expr: &BoundExpr, specs: &mut Vec<AggregateSpec>) -> B
                 key.expr = collect_aggregates(&key.expr, specs);
             }
             specs.push(spec);
-            BoundExpr::AggregateRef(specs.len() - 1)
+            BoundExpr::aggregate_ref(specs.len() - 1)
         }
-        BoundExpr::Unary { op, expr } => BoundExpr::Unary {
-            op: *op,
-            expr: Box::new(collect_aggregates(expr, specs)),
-        },
-        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
-            left: Box::new(collect_aggregates(left, specs)),
-            op: op.clone(),
-            right: Box::new(collect_aggregates(right, specs)),
-        },
-        BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
-            expr: Box::new(collect_aggregates(expr, specs)),
-            negated: *negated,
-        },
-        BoundExpr::IsBool {
-            expr,
-            value,
-            negated,
-        } => BoundExpr::IsBool {
-            expr: Box::new(collect_aggregates(expr, specs)),
-            value: *value,
-            negated: *negated,
-        },
-        BoundExpr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => BoundExpr::Between {
-            expr: Box::new(collect_aggregates(expr, specs)),
-            negated: *negated,
-            low: Box::new(collect_aggregates(low, specs)),
-            high: Box::new(collect_aggregates(high, specs)),
-        },
-        BoundExpr::InList {
-            expr,
-            list,
-            negated,
-        } => BoundExpr::InList {
-            expr: Box::new(collect_aggregates(expr, specs)),
-            list: list
-                .iter()
-                .map(|item| collect_aggregates(item, specs))
-                .collect(),
-            negated: *negated,
-        },
-        BoundExpr::Like {
-            expr,
-            negated,
-            pattern,
-            case_insensitive,
-            escape_char,
-        } => BoundExpr::Like {
-            expr: Box::new(collect_aggregates(expr, specs)),
-            negated: *negated,
-            pattern: Box::new(collect_aggregates(pattern, specs)),
-            case_insensitive: *case_insensitive,
-            escape_char: *escape_char,
-        },
-        BoundExpr::Scalar { func, args } => BoundExpr::Scalar {
-            func: *func,
-            args: args
-                .iter()
-                .map(|arg| collect_aggregates(arg, specs))
-                .collect(),
-        },
-        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
-            expr: Box::new(collect_aggregates(expr, specs)),
-            data_type: data_type.clone(),
-        },
-        BoundExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => BoundExpr::Case {
-            operand: operand
-                .as_ref()
-                .map(|expr| Box::new(collect_aggregates(expr, specs))),
-            conditions: conditions
-                .iter()
-                .map(|(condition, result)| {
-                    (
-                        collect_aggregates(condition, specs),
-                        collect_aggregates(result, specs),
-                    )
-                })
-                .collect(),
-            else_result: else_result
-                .as_ref()
-                .map(|expr| Box::new(collect_aggregates(expr, specs))),
-        },
-        other => other.clone(),
+        ExprKind::InSubquery { .. } => expr.to_expr(),
+        _ => {
+            let rebuilt = expr.try_rebuild(|child| Ok(collect_aggregates(child, specs)));
+            rebuilt.unwrap_or_else(|_| expr.to_expr())
+        }
     }
 }
 
 /// True when the expression tree contains any sequence pseudocolumn reference.
-pub fn contains_sequence_ref(expr: &BoundExpr) -> bool {
-    if matches!(expr, BoundExpr::SequenceRef { .. }) {
+pub fn contains_sequence_ref<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    let expr = expr.into();
+    if matches!(expr.node(), ExprKind::SequenceRef { .. }) {
         return true;
     }
     child_exprs(expr).into_iter().any(contains_sequence_ref)
@@ -733,8 +648,9 @@ pub fn contains_sequence_ref(expr: &BoundExpr) -> bool {
 
 /// True when the expression tree contains a value only known once the program
 /// is opened: a bind or an outer column.
-pub fn contains_open_value(expr: &BoundExpr) -> bool {
-    if matches!(expr, BoundExpr::BindSlot { .. } | BoundExpr::Outer { .. }) {
+pub fn contains_open_value<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    let expr = expr.into();
+    if matches!(expr.node(), ExprKind::BindSlot { .. } | ExprKind::Outer { .. }) {
         return true;
     }
     child_exprs(expr).into_iter().any(contains_open_value)
@@ -744,13 +660,13 @@ pub fn contains_open_value(expr: &BoundExpr) -> bool {
 /// (lexical evaluation) order. Per-row allocation follows this order exactly
 /// so duplicate references in one row share a single allocated value (Q2.2).
 pub fn nextval_sequences_in_order(exprs: &[BoundExpr]) -> Vec<(Option<u32>, String, String)> {
-    fn walk(expr: &BoundExpr, out: &mut Vec<(Option<u32>, String, String)>) {
-        if let BoundExpr::SequenceRef {
+    fn walk(expr: ExprRef<'_>, out: &mut Vec<(Option<u32>, String, String)>) {
+        if let ExprKind::SequenceRef {
             sequence_id,
             schema,
             name,
             op,
-        } = expr
+        } = expr.node()
         {
             if *op == SequenceOp::Next {
                 let key = (*sequence_id, schema.clone(), name.clone());
@@ -766,7 +682,7 @@ pub fn nextval_sequences_in_order(exprs: &[BoundExpr]) -> Vec<(Option<u32>, Stri
     }
     let mut out = Vec::new();
     for expr in exprs {
-        walk(expr, &mut out);
+        walk(expr.as_ref(), &mut out);
     }
     out
 }
@@ -776,26 +692,20 @@ pub fn nextval_sequences_in_order(exprs: &[BoundExpr]) -> Vec<(Option<u32>, Stri
 /// is keyed by resolved sequence id; unresolved ids or missing CURRVAL state
 /// are structured errors, exactly as Oracle raises ORA-08002. Aggregates are
 /// never rewritten across: a reference inside one is a binding-time bug.
-pub fn materialize_sequence_refs(
-    expr: &BoundExpr,
+pub fn materialize_sequence_refs<'a>(
+    expr: impl Into<ExprRef<'a>>,
     row_values: &std::collections::HashMap<u32, i64>,
     currval: &std::collections::HashMap<u32, i64>,
 ) -> Result<BoundExpr, DbError> {
-    let m = |inner: &BoundExpr| materialize_sequence_refs(inner, row_values, currval);
-    let b = |inner: &BoundExpr| -> Result<Box<BoundExpr>, DbError> { Ok(Box::new(m(inner)?)) };
-    Ok(match expr {
-        BoundExpr::ScalarSubquery { .. } => expr.clone(),
-        BoundExpr::ScalarSubqueryEval { .. } => expr.clone(),
-        BoundExpr::InSubquery {
+    let expr = expr.into();
+    let m = |inner: ExprRef<'_>| materialize_sequence_refs(inner, row_values, currval);
+    Ok(match expr.node() {
+        ExprKind::InSubquery {
             expr: needle,
             list,
             negated,
-        } => BoundExpr::InSubquery {
-            expr: b(needle)?,
-            list: list.clone(),
-            negated: *negated,
-        },
-        BoundExpr::SequenceRef {
+        } => BoundExpr::in_subquery(m(needle)?, list, *negated),
+        ExprKind::SequenceRef {
             sequence_id,
             schema,
             name,
@@ -818,104 +728,16 @@ pub fn materialize_sequence_refs(
                         DbError::Rule(trixdb_core::Rule::CurrvalBeforeNextval { schema: schema.to_string(), name: name.to_string() })
                     })?,
             };
-            BoundExpr::Literal(Value::Int64(value))
+            BoundExpr::literal(Value::Int64(value))
         }
-        BoundExpr::Literal(_)
-        | BoundExpr::BindSlot { .. }
-        | BoundExpr::RuntimeSlot { .. }
-        | BoundExpr::Outer { .. }
-        | BoundExpr::Column { .. }
-        | BoundExpr::AggregateRef(_) => {
-            expr.clone()
-        }
-        BoundExpr::Unary { op, expr: inner } => BoundExpr::Unary {
-            op: *op,
-            expr: b(inner)?,
-        },
-        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
-            left: b(left)?,
-            op: op.clone(),
-            right: b(right)?,
-        },
-        BoundExpr::IsNull {
-            expr: inner,
-            negated,
-        } => BoundExpr::IsNull {
-            expr: b(inner)?,
-            negated: *negated,
-        },
-        BoundExpr::IsBool {
-            expr: inner,
-            value,
-            negated,
-        } => BoundExpr::IsBool {
-            expr: b(inner)?,
-            value: *value,
-            negated: *negated,
-        },
-        BoundExpr::Between {
-            expr: inner,
-            negated,
-            low,
-            high,
-        } => BoundExpr::Between {
-            expr: b(inner)?,
-            negated: *negated,
-            low: b(low)?,
-            high: b(high)?,
-        },
-        BoundExpr::InList {
-            expr: inner,
-            list,
-            negated,
-        } => BoundExpr::InList {
-            expr: b(inner)?,
-            list: list.iter().map(&m).collect::<Result<Vec<_>, _>>()?,
-            negated: *negated,
-        },
-        BoundExpr::Like {
-            expr: inner,
-            negated,
-            pattern,
-            case_insensitive,
-            escape_char,
-        } => BoundExpr::Like {
-            expr: b(inner)?,
-            negated: *negated,
-            pattern: b(pattern)?,
-            case_insensitive: *case_insensitive,
-            escape_char: *escape_char,
-        },
-        BoundExpr::Scalar { func, args } => BoundExpr::Scalar {
-            func: *func,
-            args: args.iter().map(&m).collect::<Result<Vec<_>, _>>()?,
-        },
-        BoundExpr::Cast {
-            expr: inner,
-            data_type,
-        } => BoundExpr::Cast {
-            expr: b(inner)?,
-            data_type: data_type.clone(),
-        },
-        BoundExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => BoundExpr::Case {
-            operand: operand.as_deref().map(m).transpose()?.map(Box::new),
-            conditions: conditions
-                .iter()
-                .map(|(condition, result)| Ok((m(condition)?, m(result)?)))
-                .collect::<Result<Vec<(BoundExpr, BoundExpr)>, DbError>>()?,
-            else_result: else_result.as_deref().map(m).transpose()?.map(Box::new),
-        },
-        BoundExpr::Aggregate(spec) => {
+        ExprKind::Aggregate(spec) => {
             if spec.inputs().any(contains_sequence_ref) {
                 return Err(DbError::Internal(
                     "sequence reference reached materialization inside an aggregate".into(),
                 ));
             }
-            BoundExpr::Aggregate(spec.clone())
+            expr.to_expr()
         }
+        _ => expr.try_rebuild(m)?,
     })
 }

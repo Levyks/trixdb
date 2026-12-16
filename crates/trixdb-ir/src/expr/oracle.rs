@@ -11,7 +11,7 @@ use crate::value::{NumericOp, numeric_binary, value_to_display_string};
 use trixdb_core::{Decimal, DbError, FunctionFault, RoundingStrategy, Row, Value};
 
 use super::coerce::{value_to_i64, value_to_timestamp_micros};
-use super::{BoundExpr, OracleFunc};
+use super::{ExprList, OracleFunc};
 
 fn fault(fault: FunctionFault) -> DbError {
     DbError::Function(fault)
@@ -29,7 +29,7 @@ fn micros(dt: NaiveDateTime) -> Value {
 
 pub(super) fn eval(
     func: OracleFunc,
-    args: &[BoundExpr],
+    args: ExprList<'_>,
     row: &Row,
     ctx: &crate::EvalCtx<'_>,
 ) -> Result<Value, DbError> {

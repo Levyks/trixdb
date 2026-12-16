@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 
 use trixdb_core::{DataType, DbError, Row, Value};
-use trixdb_ir::expr::{self as coerce, BoundExpr, collect_expr_columns, compare_sql_values};
+use trixdb_ir::expr::{ExprKind, self as coerce, BoundExpr, ExprRef, collect_expr_columns, compare_sql_values};
 use trixdb_ir::value::{NumericOp, numeric_binary, value_to_display_string};
 use trixdb_ir::{BinaryOp, CompareOp, EvalCtx};
 
-use super::VolcanoExpr;
+use super::{VolcanoExpr, VolcanoShape};
 
 impl VolcanoExpr for BoundExpr {
     fn eval_row(&self, row: &Row) -> Result<Value, DbError> {
@@ -31,64 +31,18 @@ impl VolcanoExpr for BoundExpr {
         BoundExpr::data_type(self)
     }
 
-    fn column_index(&self) -> Option<usize> {
-        match self {
-            BoundExpr::Column { index, .. } => Some(*index),
-            _ => None,
-        }
-    }
+    type Shape<'a> = ExprRef<'a>;
 
-    fn literal_value(&self) -> Option<&Value> {
-        match self {
-            BoundExpr::Literal(value) => Some(value),
-            _ => None,
-        }
+    fn shape(&self) -> ExprRef<'_> {
+        self.as_ref()
     }
 
     fn is_aggregate_ref(&self) -> bool {
-        matches!(self, BoundExpr::AggregateRef(_))
+        matches!(self.node(), ExprKind::AggregateRef(_))
     }
 
     fn collect_columns(&self, out: &mut Vec<usize>) {
         collect_expr_columns(self, out);
-    }
-
-    fn null_test(&self) -> Option<(&Self, bool)> {
-        match self {
-            BoundExpr::IsNull { expr, negated } => Some((expr.as_ref(), *negated)),
-            _ => None,
-        }
-    }
-
-    fn logical_and(&self) -> Option<(&Self, &Self)> {
-        match self {
-            BoundExpr::Binary {
-                left,
-                op: BinaryOp::And,
-                right,
-            } => Some((left.as_ref(), right.as_ref())),
-            _ => None,
-        }
-    }
-
-    fn logical_or(&self) -> Option<(&Self, &Self)> {
-        match self {
-            BoundExpr::Binary {
-                left,
-                op: BinaryOp::Or,
-                right,
-            } => Some((left.as_ref(), right.as_ref())),
-            _ => None,
-        }
-    }
-
-    fn comparison(&self) -> Option<(&Self, CompareOp, &Self)> {
-        match self {
-            BoundExpr::Binary { left, op, right } if op.is_comparison() => {
-                Some((left.as_ref(), op.comparison().expect("comparison"), right.as_ref()))
-            }
-            _ => None,
-        }
     }
 
     fn compare_sql(
@@ -124,5 +78,57 @@ impl VolcanoExpr for BoundExpr {
 
     fn num_div(left: &Value, right: &Value) -> Result<Value, DbError> {
         numeric_binary(left, right, NumericOp::Div)
+    }
+}
+
+impl<'a> VolcanoShape<'a> for ExprRef<'a> {
+    fn column_index(self) -> Option<usize> {
+        match self.node() {
+            ExprKind::Column { index, .. } => Some(*index),
+            _ => None,
+        }
+    }
+
+    fn literal_value(self) -> Option<&'a Value> {
+        match self.node() {
+            ExprKind::Literal(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn null_test(self) -> Option<(Self, bool)> {
+        match self.node() {
+            ExprKind::IsNull { expr, negated } => Some((expr, *negated)),
+            _ => None,
+        }
+    }
+
+    fn logical_and(self) -> Option<(Self, Self)> {
+        match self.node() {
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => Some((left, right)),
+            _ => None,
+        }
+    }
+
+    fn logical_or(self) -> Option<(Self, Self)> {
+        match self.node() {
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+            } => Some((left, right)),
+            _ => None,
+        }
+    }
+
+    fn comparison(self) -> Option<(Self, CompareOp, Self)> {
+        match self.node() {
+            ExprKind::Binary { left, op, right } => Some((left, op.comparison()?, right)),
+            _ => None,
+        }
     }
 }

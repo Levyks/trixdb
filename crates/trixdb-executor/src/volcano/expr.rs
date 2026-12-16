@@ -21,14 +21,16 @@ pub trait VolcanoExpr: Clone + Send + 'static {
     /// Type-directed probe conversion used by indexed joins and semi-joins.
     fn convert_probe(value: &Value, data_type: &DataType) -> Option<Value>;
     fn expr_type(&self) -> DataType;
-    fn column_index(&self) -> Option<usize>;
-    fn literal_value(&self) -> Option<&Value>;
+    /// The borrowed view the structural accessors walk.
+    type Shape<'a>: VolcanoShape<'a>
+    where
+        Self: 'a;
+    fn shape(&self) -> Self::Shape<'_>;
+    fn column_index(&self) -> Option<usize> {
+        self.shape().column_index()
+    }
     fn is_aggregate_ref(&self) -> bool;
     fn collect_columns(&self, out: &mut Vec<usize>);
-    fn null_test(&self) -> Option<(&Self, bool)>;
-    fn logical_and(&self) -> Option<(&Self, &Self)>;
-    fn logical_or(&self) -> Option<(&Self, &Self)>;
-    fn comparison(&self) -> Option<(&Self, CompareOp, &Self)>;
 
     fn compare_sql(left: &Value, right: &Value) -> Result<Option<std::cmp::Ordering>, DbError>;
     fn value_to_i64(value: &Value, fn_name: &str) -> Result<i64, DbError>;
@@ -38,6 +40,16 @@ pub trait VolcanoExpr: Clone + Send + 'static {
     fn num_sub(left: &Value, right: &Value) -> Result<Value, DbError>;
     fn num_mul(left: &Value, right: &Value) -> Result<Value, DbError>;
     fn num_div(left: &Value, right: &Value) -> Result<Value, DbError>;
+}
+
+/// The shapes of a borrowed expression an operator recognizes.
+pub trait VolcanoShape<'a>: Copy {
+    fn column_index(self) -> Option<usize>;
+    fn literal_value(self) -> Option<&'a Value>;
+    fn null_test(self) -> Option<(Self, bool)>;
+    fn logical_and(self) -> Option<(Self, Self)>;
+    fn logical_or(self) -> Option<(Self, Self)>;
+    fn comparison(self) -> Option<(Self, CompareOp, Self)>;
 }
 
 /// One probed inner row. The SQL scan adapter converts located rows.

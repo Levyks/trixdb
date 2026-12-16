@@ -7,7 +7,8 @@
 use trixdb_core::{Row, Value};
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{
-    BoundExpr, Evaluation, NullBehavior, ScalarFunc, is_discardable, map_bound_children,
+    ExprKind,
+    BoundExpr, Evaluation, ExprRef, NullBehavior, ScalarFunc, is_discardable, map_bound_children,
 };
 
 use crate::logical::{LogicalPlan, LogicalQuery, PlanPayload};
@@ -141,11 +142,11 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             let mut input = Box::new(optimize_node(*input));
             let direct_filter = direct_filter
                 .map(fold_constants)
-                .filter(|expr| !matches!(expr, BoundExpr::Literal(Value::Bool(true))));
+                .filter(|expr| !matches!(expr.node(), ExprKind::Literal(Value::Bool(true))));
             for c in &mut post_conjuncts {
                 c.expr = fold_constants(c.expr.clone());
             }
-            post_conjuncts.retain(|c| !matches!(c.expr, BoundExpr::Literal(Value::Bool(true))));
+            post_conjuncts.retain(|c| !matches!(c.expr.node(), ExprKind::Literal(Value::Bool(true))));
             // Every filter here applies above the joins of `input`. A row number
             // is appended after their columns and counts only surviving rows.
             let filters: Vec<&BoundExpr> = direct_filter
@@ -253,38 +254,38 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
 /// columns, sequences, subqueries and aggregates; builtin calls fold by their
 /// declared effects (see [`fold_call`]).
 pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
-    match &expr {
-        BoundExpr::Literal(_)
-        | BoundExpr::BindSlot { .. }
-        | BoundExpr::RuntimeSlot { .. }
-        | BoundExpr::Outer { .. }
-        | BoundExpr::Column { .. }
-        | BoundExpr::SequenceRef { .. }
-        | BoundExpr::ScalarSubquery { .. }
-        | BoundExpr::ScalarSubqueryEval { .. }
-        | BoundExpr::InSubquery { .. }
-        | BoundExpr::Aggregate(_)
-        | BoundExpr::AggregateRef(_)
-        | BoundExpr::Case { .. } => return expr,
+    match expr.node() {
+        ExprKind::Literal(_)
+        | ExprKind::BindSlot { .. }
+        | ExprKind::RuntimeSlot { .. }
+        | ExprKind::Outer { .. }
+        | ExprKind::Column { .. }
+        | ExprKind::SequenceRef { .. }
+        | ExprKind::ScalarSubquery { .. }
+        | ExprKind::ScalarSubqueryEval { .. }
+        | ExprKind::InSubquery { .. }
+        | ExprKind::Aggregate(_)
+        | ExprKind::AggregateRef(_)
+        | ExprKind::Case { .. } => return expr,
         _ => {}
     }
 
-    let folded = map_bound_children(expr.clone(), |child| Ok(fold_constants(child)));
+    let folded = map_bound_children(&expr, |child| Ok(fold_constants(child.to_expr())));
     let Ok(folded) = folded else {
         return expr;
     };
-    let folded = match folded {
-        BoundExpr::Scalar { func, args } => fold_call(func, args),
-        other => other,
+    let folded = match folded.node() {
+        ExprKind::Scalar { func, args } => fold_call(*func, args.to_vec()),
+        _ => folded,
     };
 
-    if is_pure_constant(&folded)
+    if is_pure_constant(folded.as_ref())
         && let Ok(value) = folded.eval(&Row::new(Vec::new()))
     {
         match &value {
             Value::Bool(_) | Value::Int64(_) | Value::Float64(_) | Value::Decimal(_) => {
                 let is_null = value.is_null();
-                let lit = BoundExpr::Literal(value);
+                let lit = BoundExpr::literal(value);
                 if is_null || lit.data_type() == folded.data_type() {
                     return lit;
                 }
@@ -298,8 +299,8 @@ pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
 /// Fold a builtin call by its declared properties: its effects, NULL behavior,
 /// evaluation order and parameter classes.
 fn fold_call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
-    let call = BoundExpr::Scalar { func, args };
-    let BoundExpr::Scalar { func, args } = &call else {
+    let call = BoundExpr::scalar(func, args);
+    let ExprKind::Scalar { func, args } = call.node() else {
         unreachable!("built above");
     };
     let effects = func.effects();
@@ -311,11 +312,12 @@ fn fold_call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
     // first one decides.
     if func.evaluation() == Evaluation::ShortCircuit
         && matches!(func, ScalarFunc::Nvl | ScalarFunc::Coalesce)
-        && let Some(first @ BoundExpr::Literal(value)) = args.first()
+        && let Some(first) = args.first()
+        && let ExprKind::Literal(value) = first.node()
         && !value.is_null()
         && first.data_type() == data_type
     {
-        return first.clone();
+        return first.to_expr();
     }
     let params = func.parameters();
     let admitted = args.iter().enumerate().all(|(at, arg)| {
@@ -329,17 +331,14 @@ fn fold_call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
         && args.iter().any(is_null_literal)
         && args.iter().all(is_discardable)
     {
-        return BoundExpr::Cast {
-            expr: Box::new(BoundExpr::Literal(Value::Null)),
-            data_type,
-        };
+        return BoundExpr::cast(BoundExpr::literal(Value::Null), data_type);
     }
     if admitted
-        && args.iter().all(|arg| matches!(arg, BoundExpr::Literal(_)))
+        && args.iter().all(|arg| matches!(arg.node(), ExprKind::Literal(_)))
         && let Ok(value @ (Value::Int64(_) | Value::Varchar(_))) =
             call.eval(&Row::new(Vec::new()))
     {
-        let literal = BoundExpr::Literal(value);
+        let literal = BoundExpr::literal(value);
         // The description of the call is the description of the result.
         if literal.data_type() == data_type {
             return literal;
@@ -348,20 +347,20 @@ fn fold_call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
     call
 }
 
-fn is_null_literal(expr: &BoundExpr) -> bool {
-    matches!(expr, BoundExpr::Literal(Value::Null))
+fn is_null_literal(expr: ExprRef<'_>) -> bool {
+    matches!(expr.node(), ExprKind::Literal(Value::Null))
 }
 
-fn is_pure_constant(expr: &BoundExpr) -> bool {
-    match expr {
-        BoundExpr::Literal(_) => true,
-        BoundExpr::Unary { expr, .. } => is_pure_constant(expr),
-        BoundExpr::Binary { left, op, right } => {
+fn is_pure_constant(expr: ExprRef<'_>) -> bool {
+    match expr.node() {
+        ExprKind::Literal(_) => true,
+        ExprKind::Unary { expr, .. } => is_pure_constant(expr),
+        ExprKind::Binary { left, op, right } => {
             !matches!(op, BinaryOp::Divide | BinaryOp::Modulo)
                 && is_pure_constant(left)
                 && is_pure_constant(right)
         }
-        BoundExpr::IsNull { expr, .. } | BoundExpr::IsBool { expr, .. } => is_pure_constant(expr),
+        ExprKind::IsNull { expr, .. } | ExprKind::IsBool { expr, .. } => is_pure_constant(expr),
         _ => false,
     }
 }
@@ -372,11 +371,11 @@ mod tests {
     use trixdb_core::DataType;
 
     fn call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
-        BoundExpr::Scalar { func, args }
+        BoundExpr::scalar(func, args)
     }
 
     fn text(value: &str) -> BoundExpr {
-        BoundExpr::Literal(Value::Varchar(value.into()))
+        BoundExpr::literal(Value::Varchar(value.into()))
     }
 
     #[test]
@@ -386,16 +385,12 @@ mod tests {
             text("A")
         );
         // Strict: a NULL argument decides, and the description is kept.
-        let column = BoundExpr::Column {
-            index: 0,
-            data_type: DataType::Int64,
-            declared: String::new(),
-        };
+        let column = BoundExpr::column(0, DataType::Int64, String::new());
         let folded = fold_constants(call(
             ScalarFunc::Substr,
-            vec![BoundExpr::Literal(Value::Null), column],
+            vec![BoundExpr::literal(Value::Null), column],
         ));
-        assert!(matches!(folded, BoundExpr::Cast { .. }), "{folded:?}");
+        assert!(matches!(folded.node(), ExprKind::Cast { .. }), "{folded:?}");
         // Entropy is never folded.
         let guid = call(
             ScalarFunc::Oracle(trixdb_ir::expr::OracleFunc::SysGuid),

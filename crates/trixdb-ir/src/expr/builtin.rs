@@ -6,7 +6,7 @@
 use trixdb_core::DataType;
 
 use super::{
-    AggregateFunc, BoundExpr, ConcatMode, ExtremumNullMode, MySqlFunc, OracleFunc, ScalarFunc,
+    ExprRef, ExprKind,    AggregateFunc, ConcatMode, ExtremumNullMode, MySqlFunc, OracleFunc, ScalarFunc,
     TrimSide, WindowFunc,
 };
 
@@ -155,10 +155,10 @@ impl ScalarFunc {
 
 /// Whether evaluating `expr` can be skipped without changing what the statement
 /// does: it neither raises nor draws entropy.
-pub fn is_discardable(expr: &BoundExpr) -> bool {
-    match expr {
-        BoundExpr::Literal(_) | BoundExpr::Column { .. } => true,
-        BoundExpr::Scalar { func, args } => {
+pub fn is_discardable<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    match expr.into().node() {
+        ExprKind::Literal(_) | ExprKind::Column { .. } => true,
+        ExprKind::Scalar { func, args } => {
             let effects = func.effects();
             let params = func.parameters();
             !effects.can_fail

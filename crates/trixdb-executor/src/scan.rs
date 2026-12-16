@@ -8,7 +8,7 @@ use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_ir::CompareOp;
 use trixdb_ir::access::{AccessPath, KeyBound};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::expr::{BoundExpr, ExprRef, ExprKind};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
 use trixdb_rowstore::keyutil::{index_key_pk_suffix, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
@@ -689,15 +689,15 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
             _ => false,
         }
     }
-    fn collect(e: &BoundExpr, out: &mut Vec<RawSlicePred>) -> bool {
-        match e {
-            BoundExpr::Binary {
+    fn collect(e: ExprRef<'_>, out: &mut Vec<RawSlicePred>) -> bool {
+        match e.node() {
+            ExprKind::Binary {
                 left,
                 op: trixdb_ir::BinaryOp::And,
                 right,
             } => collect(left, out) && collect(right, out),
-            BoundExpr::IsNull { expr, negated } => {
-                if let BoundExpr::Column { index, .. } = expr.as_ref() {
+            ExprKind::IsNull { expr, negated } => {
+                if let ExprKind::Column { index, .. } = expr.node() {
                     out.push(RawSlicePred::IsNull {
                         col: *index,
                         negated: *negated,
@@ -707,15 +707,15 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                     false
                 }
             }
-            BoundExpr::Binary { left, op, right } => {
-                match (left.as_ref(), right.as_ref()) {
-                    (BoundExpr::Column { index, data_type, .. }, BoundExpr::Literal(val)) => {
+            ExprKind::Binary { left, op, right } => {
+                match (left.node(), right.node()) {
+                    (ExprKind::Column { index, data_type, .. }, ExprKind::Literal(val)) => {
                         let Some(raw_op) = norm_op(op) else {
                             return false;
                         };
                         push_cmp(*index, data_type, raw_op, val, out)
                     }
-                    (BoundExpr::Literal(val), BoundExpr::Column { index, data_type, .. }) => {
+                    (ExprKind::Literal(val), ExprKind::Column { index, data_type, .. }) => {
                         let Some(raw_op) = flip_op(op) else {
                             return false;
                         };
@@ -724,17 +724,17 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                     _ => false,
                 }
             }
-            BoundExpr::Between {
+            ExprKind::Between {
                 expr,
                 negated: false,
                 low,
                 high,
             } => {
                 if let (
-                    BoundExpr::Column { index, data_type, .. },
-                    BoundExpr::Literal(lo),
-                    BoundExpr::Literal(hi),
-                ) = (expr.as_ref(), low.as_ref(), high.as_ref())
+                    ExprKind::Column { index, data_type, .. },
+                    ExprKind::Literal(lo),
+                    ExprKind::Literal(hi),
+                ) = (expr.node(), low.node(), high.node())
                 {
                     push_cmp(*index, data_type, CompareOp::GtEq, lo, out)
                         && push_cmp(*index, data_type, CompareOp::LtEq, hi, out)
@@ -746,7 +746,7 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
         }
     }
     let mut out = Vec::new();
-    if collect(expr, &mut out) && !out.is_empty() {
+    if collect(expr.as_ref(), &mut out) && !out.is_empty() {
         Some(out)
     } else {
         None
@@ -1088,11 +1088,7 @@ impl LazyScan {
     /// row (no subqueries or sequences). Adds to any predicate already set.
     pub fn push_filter(&mut self, predicate: BoundExpr, cancel: trixdb_core::cancel::Cancel) {
         let predicate = match self.filter.take() {
-            Some(filter) => BoundExpr::Binary {
-                left: Box::new(filter.predicate),
-                op: trixdb_ir::BinaryOp::And,
-                right: Box::new(predicate),
-            },
+            Some(filter) => BoundExpr::binary(filter.predicate, trixdb_ir::BinaryOp::And, predicate),
             None => predicate,
         };
         self.filter = Some(ScanFilter::new(

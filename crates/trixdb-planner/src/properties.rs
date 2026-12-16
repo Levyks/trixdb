@@ -2,7 +2,7 @@
 //! only safe with a proof.
 
 use trixdb_core::DataType;
-use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::expr::{BoundExpr, ExprKind};
 
 use crate::logical::{LogicalPlan, PlanPayload};
 
@@ -49,7 +49,7 @@ pub fn unique_keys<P: PlanPayload>(plan: &LogicalPlan<P>) -> Vec<Vec<usize>> {
                 key.iter()
                     .map(|source| {
                         exprs.iter().position(|expr| {
-                            matches!(expr, BoundExpr::Column { index, .. } if index == source)
+                            matches!(expr.node(), ExprKind::Column { index, .. } if index == source)
                         })
                     })
                     .collect()
@@ -73,7 +73,7 @@ pub fn unique_keys<P: PlanPayload>(plan: &LogicalPlan<P>) -> Vec<Vec<usize>> {
             .map(|group| {
                 // Only a column is read back: any other expression is computed
                 // again over the group's representative row.
-                (matches!(group, BoundExpr::Column { .. }) && compares_exactly(&group.data_type()))
+                (matches!(group.node(), ExprKind::Column { .. }) && compares_exactly(&group.data_type()))
                     .then(|| output_exprs.iter().position(|output| output == group))
                     .flatten()
             })

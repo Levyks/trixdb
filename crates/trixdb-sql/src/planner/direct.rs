@@ -13,7 +13,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_executor::operators::{Executor, compare_keys_for_sort};
 use trixdb_executor::{IndexWalk, RangeBinding, RawEvalResult, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::RangeProgram;
-use trixdb_ir::expr::{AggregateFunc, BoundExpr};
+use trixdb_ir::expr::{ExprKind, AggregateFunc, BoundExpr, ExprRef};
 use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
 use trixdb_planner::simplify;
@@ -281,7 +281,8 @@ impl DirectPlan {
                         && spec.arg.is_none()
                         && !spec.distinct
                         && spec.ordered.is_none())
-                && matches!(output_exprs.as_slice(), [BoundExpr::AggregateRef(0)]) =>
+                && matches!(output_exprs.as_slice(), [output]
+                    if matches!(output.node(), ExprKind::AggregateRef(0))) =>
             {
                 (input, None)
             }
@@ -316,15 +317,15 @@ impl DirectPlan {
             None => projection.push(Projection::CountStar),
             Some(exprs) => {
                 for expr in exprs {
-                    match expr {
+                    match expr.node() {
                         // Positions past the table's columns are row numbers
                         // and other appended values.
-                        BoundExpr::Column { index, .. } if *index < width => {
+                        ExprKind::Column { index, .. } if *index < width => {
                             needed_columns[*index] = true;
                             proj_needed_columns[*index] = true;
                             projection.push(Projection::Column { source_idx: *index });
                         }
-                        BoundExpr::Literal(value) if subquery => {
+                        ExprKind::Literal(value) if subquery => {
                             projection.push(Projection::Literal(value.clone()));
                         }
                         _ => return None,
@@ -343,7 +344,7 @@ impl DirectPlan {
 
         let mut predicate = Vec::new();
         if let Some(filter) = filter {
-            collect_conjuncts(filter, &table, subquery, &mut predicate)?;
+            collect_conjuncts(filter.as_ref(), &table, subquery, &mut predicate)?;
         }
         for conjunct in &predicate {
             for operand in [&conjunct.left, &conjunct.right] {
@@ -360,7 +361,7 @@ impl DirectPlan {
                 return None;
             }
             for key in keys {
-                let BoundExpr::Column { index, .. } = &key.expr else {
+                let ExprKind::Column { index, .. } = key.expr.node() else {
                     return None;
                 };
                 let source_idx = if *index < output_width {
@@ -425,12 +426,12 @@ impl DirectPlan {
 /// Flatten an `AND` chain of column comparisons, or `None` when any conjunct
 /// is something else.
 fn collect_conjuncts(
-    expr: &BoundExpr,
+    expr: ExprRef<'_>,
     table: &TableDef,
     subquery: bool,
     out: &mut Vec<Conjunct>,
 ) -> Option<()> {
-    let BoundExpr::Binary { left, op, right } = expr else {
+    let ExprKind::Binary { left, op, right } = expr.node() else {
         return None;
     };
     let op = match op {
@@ -446,8 +447,8 @@ fn collect_conjuncts(
         BinaryOp::GtEq => CompareOp::GtEq,
         _ => return None,
     };
-    let operand = |expr: &BoundExpr| match expr {
-        BoundExpr::Column {
+    let operand = |expr: ExprRef<'_>| match expr.node() {
+        ExprKind::Column {
             index,
             data_type,
             declared,
@@ -457,9 +458,9 @@ fn collect_conjuncts(
             declared: declared.clone(),
             domain: column.domain.clone(),
         }),
-        BoundExpr::Literal(value) => Some(Operand::Literal(value.clone())),
-        BoundExpr::BindSlot { index, .. } => Some(Operand::Bind { index: *index }),
-        BoundExpr::Outer { index, .. } if subquery => Some(Operand::OuterCol { index: *index }),
+        ExprKind::Literal(value) => Some(Operand::Literal(value.clone())),
+        ExprKind::BindSlot { index, .. } => Some(Operand::Bind { index: *index }),
+        ExprKind::Outer { index, .. } if subquery => Some(Operand::OuterCol { index: *index }),
         _ => None,
     };
     out.push(Conjunct {
@@ -627,11 +628,7 @@ fn operand_bound(
             data_type,
             declared,
             ..
-        } => Ok(BoundExpr::Column {
-            index: *index,
-            data_type: data_type.clone(),
-            declared: declared.clone(),
-        }),
+        } => Ok(BoundExpr::column(*index, data_type.clone(), declared.clone())),
         Operand::OuterCol { index } => {
             let value = outer_row
                 .and_then(|values| values.get(*index))
@@ -641,7 +638,7 @@ fn operand_bound(
                 Value::Varchar(s) if config.empty_string_as_null && s.is_empty() => Value::Null,
                 other => other,
             };
-            Ok(BoundExpr::Literal(value))
+            Ok(BoundExpr::literal(value))
         }
         Operand::Bind { index } => {
             let Some(value) = binds.get(*index) else {
@@ -654,9 +651,9 @@ fn operand_bound(
                 Value::Varchar(s) if config.empty_string_as_null && s.is_empty() => Value::Null,
                 other => other.clone(),
             };
-            Ok(BoundExpr::Literal(value))
+            Ok(BoundExpr::literal(value))
         }
-        Operand::Literal(value) => Ok(BoundExpr::Literal(value.clone())),
+        Operand::Literal(value) => Ok(BoundExpr::literal(value.clone())),
     }
 }
 
@@ -668,18 +665,10 @@ fn instantiate_predicate(
 ) -> Result<Option<BoundExpr>, DbError> {
     let mut predicate = None;
     for comparison in &plan.predicate {
-        let comparison = BoundExpr::Binary {
-            left: Box::new(operand_bound(&comparison.left, binds, outer_row, config)?),
-            op: comparison.op.into(),
-            right: Box::new(operand_bound(&comparison.right, binds, outer_row, config)?),
-        };
+        let comparison = BoundExpr::binary(operand_bound(&comparison.left, binds, outer_row, config)?, comparison.op.into(), operand_bound(&comparison.right, binds, outer_row, config)?);
         predicate = Some(match predicate {
             None => comparison,
-            Some(existing) => BoundExpr::Binary {
-                left: Box::new(existing),
-                op: BinaryOp::And,
-                right: Box::new(comparison),
-            },
+            Some(existing) => BoundExpr::binary(existing, BinaryOp::And, comparison),
         });
     }
     Ok(predicate)

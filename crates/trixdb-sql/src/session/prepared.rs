@@ -812,7 +812,7 @@ impl Session {
         let retyped = projects
             && declared.iter().zip(&values).any(|(data_type, value)| {
                 data_type.as_ref().is_some_and(|data_type| {
-                    trixdb_ir::expr::BoundExpr::Literal(value.clone()).data_type() != *data_type
+                    trixdb_ir::expr::BoundExpr::literal(value.clone()).data_type() != *data_type
                 })
             });
         if retyped {

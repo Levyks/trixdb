@@ -5,13 +5,13 @@ use trixdb_core::{DataType, DbError, Decimal, Domain, Value};
 use trixdb_core::datetime::{parse_timestamp, parse_timestamp_tz};
 use trixdb_core::numeric::parse_exact_decimal;
 
-use super::BoundExpr;
+use super::{ExprList, ExprRef, ExprKind};
 
 /// The domain a column operand is ordered in. ENUM compares by its text, so it
 /// resolves none (and building its domain would copy the member list per row).
-pub(super) fn column_domain(expr: &BoundExpr) -> Option<Domain> {
-    match expr {
-        BoundExpr::Column { data_type, .. } if !matches!(data_type, DataType::Enum { .. }) => {
+pub(super) fn column_domain(expr: ExprRef<'_>) -> Option<Domain> {
+    match expr.node() {
+        ExprKind::Column { data_type, .. } if !matches!(data_type, DataType::Enum { .. }) => {
             Domain::from_data_type(data_type).ok()
         }
         _ => None,
@@ -306,10 +306,10 @@ pub(super) fn widened_numeric_type(types: impl Iterator<Item = DataType>) -> Dat
     }
 }
 
-pub(super) fn common_extremum_type(args: &[BoundExpr]) -> DataType {
+pub(super) fn common_extremum_type(args: ExprList<'_>) -> DataType {
     let mut non_null_types = Vec::new();
     for arg in args {
-        if !matches!(arg, BoundExpr::Literal(Value::Null)) {
+        if !matches!(arg.node(), ExprKind::Literal(Value::Null)) {
             non_null_types.push(arg.data_type());
         }
     }

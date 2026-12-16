@@ -10,7 +10,7 @@ use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, PartitionMeta, Row};
 use trixdb_ir::access::{AccessPath, ProbeShape};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_ir::expr::{AggregateSpec, BoundExpr, SortKey, map_bound_children};
+use trixdb_ir::expr::{ExprKind, AggregateSpec, BoundExpr, ExprRef, SortKey, map_bound_children};
 use trixdb_ir::spec::{JoinType, SetOperator};
 use trixdb_storage::FrozenReadView;
 
@@ -669,15 +669,16 @@ fn build_node(
 
 /// Whether an expression reads nothing but the current row: no subqueries,
 /// sequences or aggregates, whose evaluation has effects or needs other state.
-pub fn is_row_local(expr: &BoundExpr) -> bool {
+pub fn is_row_local<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    let expr = expr.into();
     !matches!(
-        expr,
-        BoundExpr::SequenceRef { .. }
-            | BoundExpr::ScalarSubquery { .. }
-            | BoundExpr::ScalarSubqueryEval { .. }
-            | BoundExpr::InSubquery { .. }
-            | BoundExpr::Aggregate(_)
-            | BoundExpr::AggregateRef(_)
+        expr.node(),
+        ExprKind::SequenceRef { .. }
+            | ExprKind::ScalarSubquery { .. }
+            | ExprKind::ScalarSubqueryEval { .. }
+            | ExprKind::InSubquery { .. }
+            | ExprKind::Aggregate(_)
+            | ExprKind::AggregateRef(_)
     ) && trixdb_ir::expr::child_exprs(expr).into_iter().all(is_row_local)
 }
 
@@ -686,8 +687,8 @@ fn resolve_sequence_identities(
     catalog: &CatalogState,
 ) -> Result<Vec<BoundExpr>, DbError> {
     fn resolve(expr: BoundExpr, catalog: &CatalogState) -> Result<BoundExpr, DbError> {
-        match expr {
-            BoundExpr::SequenceRef {
+        match expr.node() {
+            ExprKind::SequenceRef {
                 sequence_id: None,
                 schema,
                 name,
@@ -697,14 +698,9 @@ fn resolve_sequence_identities(
                 let sequence = catalog
                     .sequence(&schema, &name)
                     .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
-                Ok(BoundExpr::SequenceRef {
-                    sequence_id: Some(sequence.id),
-                    schema,
-                    name,
-                    op,
-                })
+                Ok(BoundExpr::sequence_ref(Some(sequence.id), schema, name, *op))
             }
-            other => map_bound_children(other, |child| resolve(child, catalog)),
+            _ => map_bound_children(&expr, |child| resolve(child.to_expr(), catalog)),
         }
     }
     exprs

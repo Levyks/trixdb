@@ -130,15 +130,7 @@ impl ReadPlan {
 }
 
 fn cmp_pred(col: usize, op: BinaryOp, v: i64) -> BoundExpr {
-    BoundExpr::Binary {
-        left: Box::new(BoundExpr::Column {
-            index: col,
-            data_type: trixdb_core::DataType::Int64,
-            declared: String::new(),
-        }),
-        op,
-        right: Box::new(BoundExpr::Literal(Value::Int64(v))),
-    }
+    BoundExpr::binary(BoundExpr::column(col, trixdb_core::DataType::Int64, String::new()), op, BoundExpr::literal(Value::Int64(v)))
 }
 
 /// `SELECT grp, v FROM g07_pk WHERE id = :1` over seeded random ids.

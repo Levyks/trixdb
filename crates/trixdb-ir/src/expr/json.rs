@@ -6,7 +6,7 @@
 use serde_json::Value as Json;
 use trixdb_core::{DbError, FunctionFault, Row, Value};
 
-use super::BoundExpr;
+use super::{ExprList, ExprRef, ExprKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonFunc {
@@ -361,18 +361,18 @@ fn unquote(text: &str) -> String {
 /// argument is the encoded spec, followed by the `DEFAULT` values it names.
 fn eval_spec(
     func: JsonFunc,
-    args: &[BoundExpr],
+    args: ExprList<'_>,
     row: &Row,
     ctx: &crate::EvalCtx<'_>,
 ) -> Result<Option<Value>, DbError> {
     use crate::json_spec::{Act, Wrapper};
-    let Some(BoundExpr::Literal(Value::Varchar(encoded))) = args.get(2) else {
+    let Some(ExprKind::Literal(Value::Varchar(encoded))) = args.get(2).map(ExprRef::node) else {
         return Ok(None);
     };
     let Some((wrapper, on_empty, on_error)) = crate::json_spec::decode(encoded) else {
         return Ok(None);
     };
-    let mut defaults = args[3..].iter();
+    let mut defaults = args.range(3..).iter();
     let default_empty = (on_empty == Act::Default).then(|| defaults.next()).flatten();
     let default_error = (on_error == Act::Default).then(|| defaults.next()).flatten();
     let name = match func {
@@ -380,7 +380,7 @@ fn eval_spec(
         JsonFunc::Query => "JSON_QUERY",
         _ => "JSON_EXISTS",
     };
-    let fail = |act: Act, default: Option<&BoundExpr>, error: DbError| -> Result<Value, DbError> {
+    let fail = |act: Act, default: Option<ExprRef<'_>>, error: DbError| -> Result<Value, DbError> {
         match act {
             Act::Error => Err(error),
             Act::Default => match default {
@@ -396,7 +396,7 @@ fn eval_spec(
         }
     };
     let mut texts = Vec::with_capacity(2);
-    for arg in &args[..2] {
+    for arg in args.range(..2) {
         match arg.eval_ctx(row, ctx)? {
             Value::Null => {
                 return Ok(Some(if func == JsonFunc::Exists {
@@ -469,7 +469,7 @@ fn eval_spec(
 
 pub(super) fn eval(
     func: JsonFunc,
-    args: &[BoundExpr],
+    args: ExprList<'_>,
     row: &Row,
     ctx: &crate::EvalCtx<'_>,
 ) -> Result<Value, DbError> {

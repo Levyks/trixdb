@@ -12,7 +12,7 @@ use trixdb_core::{DbError, Row};
 use trixdb_storage::Storage;
 
 use crate::catalog::next_sequence_value_committed;
-use trixdb_ir::expr::{materialize_sequence_refs, nextval_sequences_in_order};
+use trixdb_ir::expr::{ExprKind, materialize_sequence_refs, nextval_sequences_in_order};
 use trixdb_executor::DeferredProjection;
 
 /// Session CURRVAL state keyed by sequence catalog id. Keys by id rather than
@@ -154,8 +154,8 @@ pub fn resolve_dml_sequence_refs(
         catalog: &crate::catalog::CatalogState,
     ) -> Result<trixdb_ir::expr::BoundExpr, DbError> {
         use trixdb_ir::expr::BoundExpr;
-        match expr {
-            BoundExpr::SequenceRef {
+        match expr.node() {
+            ExprKind::SequenceRef {
                 sequence_id: None,
                 schema,
                 name,
@@ -165,14 +165,11 @@ pub fn resolve_dml_sequence_refs(
                 let sequence = catalog
                     .sequence(&schema, &name)
                     .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
-                Ok(BoundExpr::SequenceRef {
-                    sequence_id: Some(sequence.id),
-                    schema,
-                    name,
-                    op,
-                })
+                Ok(BoundExpr::sequence_ref(Some(sequence.id), schema, name, *op))
             }
-            other => trixdb_ir::expr::map_bound_children(other, |child| resolve(child, catalog)),
+            _ => trixdb_ir::expr::map_bound_children(&expr, |child| {
+                resolve(child.to_expr(), catalog)
+            }),
         }
     }
     exprs

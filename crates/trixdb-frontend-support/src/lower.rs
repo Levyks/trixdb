@@ -127,14 +127,11 @@ pub fn json_call(
             "wrong number of arguments to {name}"
         )));
     }
-    Ok(BoundExpr::Scalar {
-        func: ScalarFunc::Json(func),
-        args,
-    })
+    Ok(BoundExpr::scalar(ScalarFunc::Json(func), args))
 }
 
 pub fn string_literal(value: impl Into<String>) -> BoundExpr {
-    BoundExpr::Literal(Value::Varchar(value.into()))
+    BoundExpr::literal(Value::Varchar(value.into()))
 }
 
 /// The parts every ordered aggregate is written with.

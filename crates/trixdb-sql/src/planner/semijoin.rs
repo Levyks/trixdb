@@ -7,7 +7,7 @@ use sqlparser::ast::{
 use trixdb_core::{DataType, Domain};
 
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::Scope;
 
 use super::access_path::lookup_types_exactly_compatible;
@@ -47,10 +47,10 @@ pub(super) fn decorrelate(
     captures: &[ScalarSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
 ) -> Option<std::sync::Arc<SemiJoinPlan>> {
-    let (capture, needle, negated) = match conjunct {
+    let (capture, needle, negated) = match conjunct.node() {
         // EXISTS is bound as `(SELECT 1 ...) IS NOT NULL`.
-        BoundExpr::IsNull { expr, negated } => {
-            let BoundExpr::ScalarSubquery { slot, .. } = expr.as_ref() else {
+        ExprKind::IsNull { expr, negated } => {
+            let ExprKind::ScalarSubquery { slot, .. } = expr.node() else {
                 return None;
             };
             let capture = captures.get(*slot)?;
@@ -59,18 +59,18 @@ pub(super) fn decorrelate(
             }
             (capture, None, !*negated)
         }
-        BoundExpr::InSubquery {
+        ExprKind::InSubquery {
             expr,
             list,
             negated,
         } => {
-            let BoundExpr::ScalarSubquery { slot, .. } = list.as_ref() else {
+            let ExprKind::ScalarSubquery { slot, .. } = list.node() else {
                 return None;
             };
-            if !matches!(expr.as_ref(), BoundExpr::Column { .. }) {
+            if !matches!(expr.node(), ExprKind::Column { .. }) {
                 return None;
             }
-            (captures.get(*slot)?, Some(expr.as_ref()), *negated)
+            (captures.get(*slot)?, Some(expr), *negated)
         }
         _ => return None,
     };
@@ -83,7 +83,7 @@ pub(super) fn decorrelate(
 
 fn derive(
     capture: &ScalarSubqueryCapture,
-    needle: Option<&BoundExpr>,
+    needle: Option<ExprRef<'_>>,
     negated: bool,
     ctx: &ReadContext<'_, '_>,
 ) -> Option<SemiJoinPlan> {
@@ -133,8 +133,11 @@ fn derive(
         if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             return None;
         }
-        match Binder::new(ctx.binds, ctx.config, ctx.layout).bind(expr, scope) {
-            Ok(BoundExpr::Column { index, data_type, .. }) => Some((index, data_type)),
+        let bound = Binder::new(ctx.binds, ctx.config, ctx.layout)
+            .bind(expr, scope)
+            .ok()?;
+        match bound.node() {
+            ExprKind::Column { index, data_type, .. } => Some((*index, data_type.clone())),
             _ => None,
         }
     };
@@ -191,11 +194,7 @@ fn derive(
         }
         first_correlated.get_or_insert(inner_index);
         columns.push(SelectItem::UnnamedExpr((**inner_expr).clone()));
-        probes.push(BoundExpr::Column {
-            index: outer_index,
-            data_type: outer_type,
-            declared: capture.outer_scope.columns[outer_index].declared.clone(),
-        });
+        probes.push(BoundExpr::column(outer_index, outer_type, capture.outer_scope.columns[outer_index].declared.clone()));
         let domain = table.columns.get(inner_index)?.domain.clone();
         types.push((inner_type, domain));
     }
@@ -217,7 +216,7 @@ fn derive(
                 return None;
             }
             columns.push(SelectItem::UnnamedExpr(expr.clone()));
-            probes.push(needle.clone());
+            probes.push(needle.to_expr());
             let domain = table.columns.get(index)?.domain.clone();
             types.push((data_type, domain));
         }

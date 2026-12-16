@@ -17,7 +17,7 @@ use trixdb_planner::access::{AccessTemplate, choose_access, partition_bounds};
 use crate::catalog::CatalogState;
 use crate::config::LanguageState;
 use crate::dml::CompiledTarget;
-use trixdb_ir::expr::{BoundExpr, child_exprs};
+use trixdb_ir::expr::{ExprRef, ExprKind, BoundExpr, child_exprs};
 use crate::expr::ScalarSubqueryCapture;
 
 /// The expressions one execution evaluates.
@@ -117,8 +117,9 @@ impl WriteProgram {
     }
 }
 
-fn has_slot(expr: &BoundExpr) -> bool {
-    matches!(expr, BoundExpr::BindSlot { .. } | BoundExpr::RuntimeSlot { .. })
+fn has_slot<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    let expr = expr.into();
+    matches!(expr.node(), ExprKind::BindSlot { .. } | ExprKind::RuntimeSlot { .. })
         || child_exprs(expr).into_iter().any(has_slot)
 }
 
