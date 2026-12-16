@@ -34,11 +34,11 @@ An `@target` suffix narrows the observation to that path. Use the unsuffixed ID 
 | [`intervals::interval_day_to_second_result_column`](corpus/intervals.sql#L71) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
 | [`intervals::interval_year_to_month_result_column`](corpus/intervals.sql#L78) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
 | [`intervals::negative_interval_result_column`](corpus/intervals.sql#L85) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
-| [`oracle_dates::date_literal_roundtrip`](corpus/oracle_dates.sql#L120) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_dates::date_literal_roundtrip`](corpus/oracle_dates.sql#L122) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
 | [`oracle_dates::date_plus_integer`](corpus/oracle_dates.sql#L80) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
 | [`oracle_dates::months_between_shape`](corpus/oracle_dates.sql#L53) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
 | [`oracle_dates::sysdate_returns_a_value`](corpus/oracle_dates.sql#L108) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
-| [`oracle_ddl::default_on_null`](corpus/oracle_ddl.sql#L111) | Locks and constraints | Schema state, row identity and transaction history |
+| [`oracle_ddl::default_on_null`](corpus/oracle_ddl.sql#L113) | Locks and constraints | Schema state, row identity and transaction history |
 | [`oracle_dialect::fetch_first_rows_only`](corpus/oracle_dialect.sql#L81) | SQL and metadata | Source spans, headings, values and diagnostics |
 | [`oracle_dialect::parenthesised_union`](corpus/oracle_dialect.sql#L117) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
 | [`oracle_nvl_decode::nanvl_replaces_nan`](corpus/oracle_nvl_decode.sql#L109) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
