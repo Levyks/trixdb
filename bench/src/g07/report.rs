@@ -74,8 +74,10 @@ pub struct Checksum {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct CommitDelta {
     pub enqueued: u64,
+    pub dequeued: u64,
     pub batches: u64,
     pub batch_transactions: u64,
     pub validations: u64,
@@ -90,6 +92,7 @@ pub struct CommitDelta {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct PlanDelta {
     pub simple_selects: u64,
     pub generic_selects: u64,
@@ -105,6 +108,14 @@ pub struct PlanDelta {
     pub partitions_pruned: u64,
     pub scan_visit_calls: u64,
     pub cost_hash_joins: u64,
+    pub program_executions: u64,
+    pub program_validation_failures: u64,
+    pub program_fallbacks: u64,
+    pub program_compiles: u64,
+    pub program_uncacheable: u64,
+    pub program_opens: u64,
+    pub subquery_compiles: u64,
+    pub plan_lowerings: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +136,7 @@ pub struct StmtSections {
 
 /// Engine counters over the timed region. Each is independently optional.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Counters {
     /// `trixdb_storage::commit_metrics()` delta (process wide atomics).
     pub commit: Option<CommitDelta>,
@@ -140,6 +152,30 @@ pub struct Counters {
     /// Process-wide stage event counts of the timed region (`stage-profile`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<BTreeMap<String, u64>>,
+    /// Rows/cells visited by storage scans. Null with a reason when no producing
+    /// counter exists or the layer does not expose one.
+    pub visited_cells: Option<u64>,
+    /// Columns actually decoded (stage-profile `DecodedColumns`).
+    pub decoded_columns: Option<u64>,
+    /// Rows rejected by predicate evaluation (stage-profile `RawPredicateFailed`).
+    pub rejected_rows: Option<u64>,
+    /// Execution-path variant counts (planner/executor path choices), keyed by name.
+    pub variants: Option<BTreeMap<String, u64>>,
+    /// Direct-access shapes that fell back to the generic planner.
+    pub fallbacks: Option<u64>,
+    /// Compiled programs (query + subquery) over the timed region.
+    pub compile_count: Option<u64>,
+    /// Conflict responses / retries observed by the workload (when it records them).
+    pub conflicts: Option<u64>,
+    pub retries: Option<u64>,
+    /// Wait-stage invocation counts keyed by stage name (`QueueWait`, `ReadGateWait`, ...).
+    pub waits: Option<BTreeMap<String, u64>>,
+    /// Sync/flush calls (`Stage::Sync` when stage-profile is enabled).
+    pub flushes: Option<u64>,
+    /// Bytes physically applied to the KV backend.
+    pub applied_bytes: Option<u64>,
+    /// Time spent holding/acquiring the publication lock in nanoseconds.
+    pub publication_lock_duration_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +193,9 @@ pub struct Sample {
     pub bytes: Option<u64>,
     pub copied: Option<u64>,
     pub high_water: Option<u64>,
+    /// Net bytes allocated minus freed inside the timed scope at scope end.
+    /// Signed because buffers allocated before the scope can be freed inside it.
+    pub retained: Option<i64>,
     pub alloc_threads: Option<Vec<ThreadAlloc>>,
     /// Per-request service latency. When [`Self::roles`] is non-empty this is the primary role only.
     pub latency: Histogram,
@@ -232,6 +271,12 @@ impl<T> Opt<T> {
     }
 }
 
+impl<T> Default for Opt<T> {
+    fn default() -> Self {
+        Opt::none("not recorded by this report producer")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostInfo {
     pub os: String,
@@ -240,6 +285,23 @@ pub struct HostInfo {
     pub cpu_model: Opt<String>,
     pub logical_cpus: Opt<u64>,
     pub ram_bytes: Opt<u64>,
+    #[serde(default)]
+    pub os_version: Opt<String>,
+    #[serde(default)]
+    pub os_build: Opt<String>,
+    #[serde(default)]
+    pub machine_model: Opt<String>,
+    #[serde(default)]
+    pub filesystem: Opt<String>,
+    #[serde(default)]
+    pub device: Opt<String>,
+    #[serde(default)]
+    pub power_policy: Opt<String>,
+    #[serde(default)]
+    pub available_ram_bytes: Opt<u64>,
+    /// Free-form runtime interference facts (process count, CPU load, timing window marker).
+    #[serde(default)]
+    pub background: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,12 +324,23 @@ pub struct WireSourceInfo {
     pub patch_sha256: String,
 }
 
+/// Identity of the benchmark harness/workload generator itself (`bench/`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessSourceInfo {
+    pub revision: String,
+    pub dirty: String,
+    pub diff_sha256: String,
+}
+
 /// Everything two runs must share to be comparable, besides the code revision.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
     pub tool: String,
     pub source: SourceInfo,
     pub tnswire: WireSourceInfo,
+    /// Harness/workload-generator directory state, recorded separately from engine `source`.
+    #[serde(default)]
+    pub harness: HarnessSourceInfo,
     pub rustc: String,
     pub profile: String,
     pub opt_level: String,

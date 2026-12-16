@@ -15,10 +15,10 @@ build = "build.rs"
 default = ["wire"]
 # TNS client/listener for the Wire layer (self-owned loopback listener + oracle-rs client).
 wire = ["trixdb/tns", "dep:oracle-rs"]
-join-profile = ["trixdb-engine/join-profile"]
-# Statement section clocks (trixdb-engine `test-support`). Off by default so Session numbers carry no section
+join-profile = ["trixdb-sql/join-profile", "trixdb-engine/join-profile"]
+# Statement section clocks (trixdb-sql `test-support`). Off by default so Session numbers carry no section
 # timing; build one binary with and one without it for an instrumentation A/B pair.
-instrument = ["trixdb-engine/test-support", "trixdb-core/stage-profile"]
+instrument = ["trixdb-sql/test-support", "trixdb-engine/test-support", "trixdb-core/stage-profile"]
 duckdb = ["dep:duckdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
@@ -34,6 +34,7 @@ trixdb = { path = "../crates/trixdb" }
 # Explicit benchmark dependencies on the lower-level crates: the embedded
 # facade intentionally does not re-export engine internals, and the harness
 # needs durability modes, the parser and the key codec for microbenchmarks.
+trixdb-sql = { path = "../crates/trixdb-sql" }
 trixdb-engine = { path = "../crates/trixdb-engine" }
 trixdb-core = { path = "../crates/trixdb-core" }
 trixdb-ir = { path = "../crates/trixdb-ir" }

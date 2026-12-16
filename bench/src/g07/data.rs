@@ -223,3 +223,49 @@ pub fn num_dataset(seed: u64, rows: u64) -> DatasetEntry {
     ddl.push("-- unsigned table is created in a MySQL-dialect session".into());
     DatasetEntry { name: "numeric".into(), rows, seed, schema_sql: ddl, sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect() }
 }
+
+/// `g07_num` only (the unsigned table is loaded in separate points).
+pub fn num_rows_dataset(seed: u64, rows: u64) -> DatasetEntry {
+    let mut h = Sha256::new();
+    for id in 1..=rows as i64 {
+        for v in num_row(seed, id) {
+            h.update(fold_value(&v).to_le_bytes());
+        }
+    }
+    DatasetEntry {
+        name: "numeric_rows".into(),
+        rows,
+        seed,
+        schema_sql: vec![num_ddl_oracle()],
+        sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
+/// `g07_numu` (MySQL-dialect BIGINT UNSIGNED table).
+pub fn numu_dataset(seed: u64, rows: u64) -> DatasetEntry {
+    let mut h = Sha256::new();
+    for id in 1..=rows as i64 {
+        let (id, sel, u) = numu_row(seed, id);
+        h.update(fold_value(&Value::Int64(id)).to_le_bytes());
+        h.update(fold_value(&Value::Int64(sel)).to_le_bytes());
+        h.update(u.to_le_bytes());
+    }
+    DatasetEntry {
+        name: "numeric_unsigned".into(),
+        rows,
+        seed,
+        schema_sql: vec![NUM_DDL_UNSIGNED.to_string()],
+        sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
+/// SHA-256 over the same value fold used by dataset entries, for rows held in memory.
+pub fn hash_value_rows<'a>(rows: impl IntoIterator<Item = &'a Vec<Value>>) -> String {
+    let mut h = Sha256::new();
+    for row in rows {
+        for value in row {
+            h.update(fold_value(value).to_le_bytes());
+        }
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}

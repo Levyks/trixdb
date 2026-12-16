@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
 use anyhow::{Result, anyhow, bail, ensure};
+use sha2::{Digest, Sha256};
 use trixdb_core::{Number, Value};
-use trixdb_engine::{Engine, IsolationLevel, Outcome, Session};
+use trixdb_sql::{Engine, IsolationLevel, Outcome, Session};
 
 use crate::data::*;
 use crate::fixture::*;
@@ -131,8 +132,7 @@ fn num_load(ctx: &mut Ctx, engine: &Engine, rows: u64) -> Result<()> {
         (1..=rows as i64).map(|id| num_row(ctx.env.seed, id)).collect(),
     )?;
     s.commit()?;
-    let d = num_dataset(ctx.env.seed, rows);
-    ctx.dataset(d);
+    ctx.dataset(num_rows_dataset(ctx.env.seed, rows));
     Ok(())
 }
 
@@ -219,7 +219,7 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
     let seed = ctx.env.seed;
     let dir = ctx.scratch.unique_dir("num-unsigned")?;
     let engine = open_engine(ctx.env.file, &dir, "engine.redb")?;
-    let mut s = engine.session(trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::mysql() });
+    let mut s = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::mysql() });
     s.execute(NUM_DDL_UNSIGNED, &[])?;
     let all: Vec<Vec<Value>> = (1..=rows as i64)
         .map(|id| {
@@ -229,6 +229,7 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
         .collect();
     insert_all(&mut s, "INSERT INTO g07_numu VALUES (?, ?, ?)", all)?;
     s.commit()?;
+    ctx.dataset(numu_dataset(seed, rows));
     let (mut count, mut one) = (0u64, 0u64);
     for id in 1..=rows as i64 {
         let (_, sel, u) = numu_row(seed, id);
@@ -254,7 +255,7 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
     };
     let env = ctx.env.clone();
     let (w, c) = {
-        let session = engine.session(trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::mysql() });
+        let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::mysql() });
         ensure!(session.isolation_level() == IsolationLevel::Snapshot, "mysql session isolation read back {:?}", session.isolation_level());
         session_read_worker_raw(&env, &plan, session)?
     };
@@ -343,6 +344,14 @@ pub fn write_variant_point(ctx: &mut Ctx, variant: &str) -> Result<()> {
         .collect();
     let expected_v: i64 = batches.iter().flatten().map(|r| value_i64(&r[2]).unwrap()).sum();
     let measured = ctx.env.ops * rows_per;
+    let dataset_digest = hash_value_rows(batches.iter().flatten());
+    ctx.dataset(DatasetEntry {
+        name: format!("write_variant_{variant}"),
+        rows: (total * rows_per) as u64,
+        seed,
+        schema_sql: wx_ddl(variant)?,
+        sha256: dataset_digest,
+    });
     let batches = Arc::new(batches);
     let b2 = batches.clone();
     let worker = SessionClosure {
@@ -395,15 +404,13 @@ fn pt_row(seed: u64, id: i64, parts: u64) -> Vec<Value> {
     vec![Value::Int64(id), Value::Timestamp(PT_BASE + day * DAY_MICROS + (id % 3_600) * 1_000_000), Value::Int64((hash64(seed ^ 0x78, id as u64) % 1_000_000) as i64)]
 }
 
-fn pt_engine(ctx: &Ctx, name: &str, parts: u64, rows: u64, retention: Option<i64>) -> Result<(Engine, Session)> {
+fn pt_engine(ctx: &mut Ctx, name: &str, parts: u64, rows: u64, retention: Option<i64>) -> Result<(Engine, Session)> {
     let dir = ctx.scratch.unique_dir(&format!("pt-{name}"))?;
     let engine = open_engine(ctx.env.file, &dir, "engine.redb")?;
     let mut s = open_session(&engine, IsolationLevel::ReadCommitted, true)?;
     let retention_clause = retention.map(|d| format!(" RETENTION (NUMTODSINTERVAL({d}, 'DAY'))")).unwrap_or_default();
-    s.execute(
-        &format!("CREATE TABLE g07_pt (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, v INTEGER) PARTITION BY RANGE (ts) INTERVAL (NUMTODSINTERVAL(1, 'DAY')){retention_clause}"),
-        &[],
-    )?;
+    let ddl = format!("CREATE TABLE g07_pt (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, v INTEGER) PARTITION BY RANGE (ts) INTERVAL (NUMTODSINTERVAL(1, 'DAY')){retention_clause}");
+    s.execute(&ddl, &[])?;
     eprintln!("  pt: table created, loading {rows} rows over {parts} partitions");
     // Engine behavior (see README, "Partitioned insert cost"): inside ONE transaction every row that targets a
     // partition created earlier in that same transaction repeats the partition-creation path (counter commit,
@@ -423,6 +430,19 @@ fn pt_engine(ctx: &Ctx, name: &str, parts: u64, rows: u64, retention: Option<i64
     }
     insert_all(&mut s, PT_INSERT, rest)?;
     s.commit()?;
+    let mut h = Sha256::new();
+    for id in 1..=rows as i64 {
+        for value in pt_row(ctx.env.seed, id, parts) {
+            h.update(fold_value(&value).to_le_bytes());
+        }
+    }
+    ctx.dataset(DatasetEntry {
+        name: format!("partition_p{parts}_r{rows}"),
+        rows,
+        seed: ctx.env.seed,
+        schema_sql: vec![ddl],
+        sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+    });
     eprintln!("  pt: loaded");
     Ok((engine, s))
 }
@@ -474,7 +494,7 @@ pub fn partition_point(ctx: &mut Ctx, parts: u64, touch: &str) -> Result<()> {
         one_sink: Some(one),
         rows_per_op: count,
     };
-    let session = engine.session(trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::oracle() });
+    let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() });
     let env = ctx.env.clone();
     let (w, c) = session_read_worker(&env, &plan, session, false, IsolationLevel::ReadCommitted, true)?;
     drop(setup);
@@ -511,7 +531,7 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
         one_sink: Some(one),
         rows_per_op: count,
     };
-    let session = engine.session(trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::oracle() });
+    let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() });
     let env = ctx.env.clone();
     let (reader, c) = session_read_worker(&env, &plan, session, false, IsolationLevel::ReadCommitted, true)?;
     struct Sweeper {
@@ -677,7 +697,7 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
             // Worker 0 holds one cursor over the whole table while the others commit updates.
             let s = mk(IsolationLevel::ReadCommitted)?;
             let batch = 100usize;
-            let mut cursor: Option<trixdb_engine::QueryCursor> = None;
+            let mut cursor: Option<trixdb_sql::QueryCursor> = None;
             workers.push(Box::new(RoleWorker {
                 role: "reader",
                 inner: Box::new(SessionClosure {
@@ -757,6 +777,24 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
             ensure!(threads <= 64, "burst id stride supports up to 64 workers");
             ddl(&mut check, &write_ddl_vec())?;
             expected = (ops * threads * 50) as u64;
+            let mut h = Sha256::new();
+            for i in 0..per {
+                for t in 0..threads {
+                    let base = WRITE_BASE_ID + ((i * 64 + t) * 50) as i64;
+                    for r in 0..50 {
+                        for value in pk_row(seed, base + r as i64) {
+                            h.update(fold_value(&value).to_le_bytes());
+                        }
+                    }
+                }
+            }
+            ctx.dataset(DatasetEntry {
+                name: "commit_bursts".into(),
+                rows: (per * threads * 50) as u64,
+                seed,
+                schema_sql: write_ddl_vec(),
+                sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+            });
             verify = Box::new(move |s: &mut Session| {
                 let n = scalar_i64(s, "SELECT COUNT(*) FROM g07_wr")?;
                 ensure!(n == (per * threads * 50) as i64, "burst rows stored {n}");
@@ -777,6 +815,10 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
     )?;
     let r = retries.load(Ordering::Relaxed);
     if pattern == "hot_key" || pattern == "skew" {
+        sample.counters.conflicts = Some(conflicts_seen.load(Ordering::Relaxed));
+        sample.counters.retries = Some(r);
+        sample.unavailable.remove("counters.conflicts");
+        sample.unavailable.remove("counters.retries");
         sample.notes.push(format!("conflict_retries={r} (each retry rolls back and re-executes the statement)"));
     }
     if pattern == "long_cursor" {
@@ -888,10 +930,26 @@ fn slow_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
     let dir = ctx.scratch.unique_dir("slow-reader")?;
     let engine = open_engine(ctx.env.file, &dir, "engine.redb")?;
     let mut setup = open_session(&engine, IsolationLevel::ReadCommitted, true)?;
-    load_wide(&mut setup, ctx.env.seed, 12, rows)?;
+    let seed = ctx.env.seed;
+    load_wide(&mut setup, seed, 12, rows)?;
+    ctx.dataset(wide_dataset(seed, 12, rows));
     ddl(&mut setup, &write_ddl_vec())?;
     let plan = scan_plan(&ctx.env, 12, rows, &[0, 2, 3], 10);
-    let seed = ctx.env.seed;
+    let writer_total = (ctx.env.warmup + ctx.env.ops) * 10;
+    let mut h = Sha256::new();
+    for idx in 0..writer_total {
+        let id = WRITE_BASE_ID + idx as i64;
+        for value in pk_row(seed, id) {
+            h.update(fold_value(&value).to_le_bytes());
+        }
+    }
+    ctx.dataset(DatasetEntry {
+        name: "slow_reader_writer".into(),
+        rows: writer_total as u64,
+        seed,
+        schema_sql: write_ddl_vec(),
+        sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+    });
     let reader = open_session(&engine, IsolationLevel::ReadCommitted, true)?;
     let sql = plan.sql.clone();
     let r = SessionClosure {

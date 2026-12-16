@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, ensure};
 use trixdb_core::Value;
-use trixdb_engine::{Engine, IsolationLevel, Session};
+use trixdb_sql::{Engine, IsolationLevel, Session};
 
 use crate::data::*;
 use crate::fixture::*;
@@ -146,11 +146,11 @@ impl ReadFix {
         let db = export_raw_redb(&self.engine.storage().kv(), &self.dir.join("raw.redb"), self.file)?;
         Ok(self.raw.get_or_init(|| db).clone())
     }
-    pub fn table(&self, name: &str) -> Result<Arc<trixdb_engine::catalog::TableDef>> {
+    pub fn table(&self, name: &str) -> Result<Arc<trixdb_sql::catalog::TableDef>> {
         self.engine.catalog().pin().table(&self.schema, &name.to_uppercase()).ok_or_else(|| anyhow!("table {name} missing"))
     }
-    pub fn session_config(&self) -> trixdb_engine::SessionConfig {
-        trixdb_engine::SessionConfig { autocommit: true, ..trixdb_engine::SessionConfig::oracle() }
+    pub fn session_config(&self) -> trixdb_sql::SessionConfig {
+        trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() }
     }
 }
 
@@ -163,10 +163,20 @@ pub fn wire_fixture(ctx: &mut Ctx, dataset: &str, rows: u64) -> Result<Arc<crate
     }
     let fix = Arc::new(WireFixture::start(ctx.env.file)?);
     let mut s = fix.loader(IsolationLevel::ReadCommitted, true)?;
+    let seed = ctx.env.seed;
     match dataset {
-        "pk" => load_pk(&mut s, ctx.env.seed, rows)?,
-        "wide12" => load_wide(&mut s, ctx.env.seed, 12, rows)?,
-        "wide64" => load_wide(&mut s, ctx.env.seed, 64, rows)?,
+        "pk" => {
+            load_pk(&mut s, seed, rows)?;
+            ctx.dataset(pk_dataset(seed, rows));
+        }
+        "wide12" => {
+            load_wide(&mut s, seed, 12, rows)?;
+            ctx.dataset(wide_dataset(seed, 12, rows));
+        }
+        "wide64" => {
+            load_wide(&mut s, seed, 64, rows)?;
+            ctx.dataset(wide_dataset(seed, 64, rows));
+        }
         other => return Err(anyhow!("unknown dataset {other}")),
     }
     ctx.wire_fix.insert(key, fix.clone());
@@ -308,6 +318,15 @@ pub fn write_layers(ctx: &mut Ctx, layers: &[Layer], txn_rows: usize, extra: &BT
     ddl(&mut s, &write_ddl_vec())?;
     let schema = s.config().schema.clone();
     let sets = Arc::new(precompute_writes(ctx.env.seed, txn_rows, total, &scratch_engine, &schema)?);
+    let write_digest = hash_value_rows(sets.iter().flat_map(|set| set.rows.iter()));
+    let write_rows_total = sets.len() as u64 * txn_rows as u64;
+    ctx.dataset(DatasetEntry {
+        name: format!("write_chain_txn{txn_rows}"),
+        rows: write_rows_total,
+        seed: ctx.env.seed,
+        schema_sql: write_ddl_vec(),
+        sha256: write_digest,
+    });
     let expected = write_expected(&sets, ctx.env.warmup);
     for &layer in layers {
         let variants: Vec<Variant> = match layer {
@@ -346,6 +365,13 @@ pub fn write_layers(ctx: &mut Ctx, layers: &[Layer], txn_rows: usize, extra: &BT
             let sample = measure(ctx, layer, "write_chain", variant, params, workers, contract, expected, notes, copied, false);
             match sample {
                 Ok(mut s) => {
+                    if matches!(layer, Layer::Redb | Layer::OrderedKv) {
+                        s.counters.commit = None;
+                        s.unavailable.insert(
+                            "counters.commit".into(),
+                            "no commit coordinator on this raw layer's path; CommitMetrics do not describe it".into(),
+                        );
+                    }
                     if let Err(e) = verify() {
                         s.checksum.ok = false;
                         s.checksum.observed = "state_verification_failed".into();
