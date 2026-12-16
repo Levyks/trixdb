@@ -118,9 +118,17 @@ Use [the case index](crates/trixdb-difftest/CASES.md), all current corpora and t
 ## Qualification
 
 - Fuzz lexical extensions, binds, plans, catalog TLVs, key/row decoders, numeric and temporal operations, protocol frames and resource limits. Save seeds and minimized failures. Compare legal generated histories with an independent model under varied schedules.
-- Run a bounded one-hour stress pass and 24-hour soak on dedicated storage. Vary abandoned cursors, long readers, login failures, DDL churn, hot writers, forks, cancellation and retention. Track leaks, handles, memory, queue depth, stalls, disk growth and recovery after interruption.
 - On Windows and native Linux exchange verified fixtures. Test path encoding, time zones, read-only directories, interrupted sync, disk pressure and failed cleanup. Run workspace tests, strict Clippy, formatting, graph checks, minimum compiler and feature matrix, including default, minimal, redb, Tokio, smol and MySQL. Build wasm32 and run a memory smoke in a supported runner. Compile public examples from an external crate. Inspect docs, package contents, dependency licenses, credentials, transport restrictions and absence of machine-local distribution paths.
 - On the selected revision repeat vendor and driver qualification, crash matrix and full benchmark grid. Include 10k, 1M, beyond-cache and beyond-RAM data, narrow/wide projections, 0/1/10/50/100% selectivity, mixed domains, 1/10/100/1k/10k writes, 0/2/8 indexes, FKs, triggers, 1/2/4/8/16 workers, skew, cold/warm starts, allocator comparison and slow clients. Record omissions and worst regressions.
-- Rehearse clean installation, backup, migration from prior fixtures, interruption, recovery, cutover and rollback. Document lifecycle, cancellation, limits, isolation including write skew, errors, durability and operational recovery. Remove redundant code and temporary exemptions. Prepare a local release candidate with revision, evidence, changelog and explicit ship or hold decision. Publication requires separate authorization.
+- Rehearse clean installation, backup, migration from prior fixtures, interruption, recovery, cutover and rollback. Document lifecycle, cancellation, limits, isolation including write skew, errors, durability and operational recovery. Remove redundant code and temporary exemptions. Complete the final design and code review, apply its fixes and repeat affected checks. Prepare a local release candidate with revision, evidence and changelog.
+
+### Final endurance checks
+
+**The 24-hour soak is the last test in the entire roadmap.** Finish all implementation, experiments, cleanup, review, fixes and every qualification check above before starting either endurance run. If anything is unfinished, failed, skipped or blocked by an unavailable environment, leave both runs pending. Continue other work or record the blocker. Never start a run in the background while finishing other tasks.
+
+1. Run the one-hour stress pass on the frozen release candidate using dedicated disposable storage. Vary abandoned cursors, long readers, login failures, DDL churn, hot writers, forks, cancellation and retention. Track leaks, handles, memory, queue depth, stalls, disk growth and recovery after interruption.
+2. Only after that pass succeeds, confirm the same revision is still under review and the soak is the sole remaining check. Run the 24-hour soak on that revision with the same monitoring. If a defect requires changes, fix it and requalify the revised candidate before starting a new soak.
+
+Record the result and explicit ship or hold decision. Publication requires separate authorization.
 
 **Exit.** Another maintainer can reproduce the supported configuration and its correctness, compatibility and performance claims from a clean checkout. Unresolved integrity, authorization or durability failures block release.
