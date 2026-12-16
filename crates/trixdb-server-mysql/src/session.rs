@@ -37,6 +37,9 @@ const STREAM_MAX_PENDING_BATCHES: usize = 2;
 /// The bounded channel holds one queued batch; the second credit is the batch
 /// currently being written by the connection task.
 const STREAM_CHANNEL_CAPACITY: usize = 1;
+/// Byte ceiling of one connection's open prepared statements. Handles are held
+/// by the client, so a statement over the ceiling is refused, not evicted.
+const MAX_PREPARED_STATEMENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// The shim `opensrv-mysql` drives for one client connection.
 pub struct TrixdbShim {
@@ -52,6 +55,8 @@ pub struct TrixdbShim {
     /// Statement text kept beside each handle so a catalog change can
     /// prepare it again.
     prepared: HashMap<u32, (String, Prepared)>,
+    /// Bytes charged for `prepared` against [`MAX_PREPARED_STATEMENT_BYTES`].
+    prepared_bytes: usize,
     next_statement: u32,
     /// Ends the listener's handshake deadline.
     established: Arc<AtomicBool>,
@@ -364,6 +369,7 @@ impl TrixdbShim {
             session: None,
             claims: Arc::new(CancelClaims::default()),
             prepared: HashMap::new(),
+            prepared_bytes: 0,
             next_statement: 0,
             established: Arc::default(),
         }
@@ -493,6 +499,10 @@ fn settles_transaction(sql: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn statement_bytes(text: &str, prepared: &Prepared) -> usize {
+    text.len() + prepared.retained_bytes()
 }
 
 /// Execute a prepared handle, preparing its text again once when only the
@@ -872,9 +882,21 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         )),
                     })
                     .collect();
+                let cost = statement_bytes(&text, &prepared);
+                if self.prepared_bytes + cost > MAX_PREPARED_STATEMENT_BYTES {
+                    return info
+                        .error(
+                            ErrorKind::ER_MAX_PREPARED_STMT_COUNT_REACHED,
+                            b"Prepared statements of this connection exceed their byte limit",
+                        )
+                        .await;
+                }
                 self.next_statement = self.next_statement.wrapping_add(1).max(1);
                 let id = self.next_statement;
-                self.prepared.insert(id, (text, prepared));
+                self.prepared_bytes += cost;
+                if let Some((text, replaced)) = self.prepared.insert(id, (text, prepared)) {
+                    self.prepared_bytes -= statement_bytes(&text, &replaced);
+                }
                 info.reply(id, &params, &columns).await
             }
             Err(fault) => {
@@ -949,6 +971,9 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         if let Some(refreshed) = refreshed
                             && let Some(entry) = self.prepared.get_mut(&id)
                         {
+                            self.prepared_bytes = (self.prepared_bytes
+                                + refreshed.retained_bytes())
+                            .saturating_sub(entry.1.retained_bytes());
                             entry.1 = refreshed;
                         }
                         let fetch_rows = self.options.fetch_rows;
@@ -984,7 +1009,9 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
     where
         W: 'async_trait,
     {
-        self.prepared.remove(&stmt);
+        if let Some((text, prepared)) = self.prepared.remove(&stmt) {
+            self.prepared_bytes -= statement_bytes(&text, &prepared);
+        }
     }
 
     async fn on_query<'a>(

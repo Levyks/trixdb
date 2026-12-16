@@ -292,6 +292,22 @@ impl Prepared {
         &self.inner.description
     }
 
+    /// Estimated heap bytes this handle keeps alive: its text, the parse tree
+    /// and compiled artifacts derived from it, and its description. Bounded
+    /// statement registries charge this against their byte ceiling.
+    pub fn retained_bytes(&self) -> usize {
+        let compiled = &self.inner;
+        // Parse tree and lowered plan grow with the statement text.
+        const PER_TEXT_BYTE: usize = 16;
+        let fixed = 1024
+            + usize::from(compiled.simple_plan.is_some()) * 1024
+            + usize::from(compiled.query_program.is_some()) * 2048;
+        fixed
+            + compiled.sql.len().saturating_mul(PER_TEXT_BYTE)
+            + compiled.description.columns.len() * 128
+            + compiled.description.parameters.len() * 64
+    }
+
     /// The compiler's immutable lexical bind layout (named/numbered/anonymous
     /// occurrence slots and repeated-name rules) this handle was compiled
     /// against. Validation and metadata both derive from this one layout.

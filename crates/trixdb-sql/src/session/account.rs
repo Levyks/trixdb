@@ -126,6 +126,7 @@ impl Engine {
         }
         let mut session = self.session(config);
         session.identity = SessionIdentity::Principal(lease.id);
+        session.refresh_user_id();
         Ok(session)
     }
 
@@ -184,6 +185,7 @@ impl Engine {
         config.user = name;
         let mut session = self.session(config);
         session.identity = SessionIdentity::Development;
+        session.refresh_user_id();
         Ok(session)
     }
 
@@ -234,6 +236,7 @@ impl Engine {
                 return Err(DbError::CreateSessionDenied(user));
             }
             session.identity = SessionIdentity::Principal(access.id());
+            session.refresh_user_id();
         }
         Ok(session)
     }
@@ -281,6 +284,7 @@ impl Session {
         // package, display params, MySQL user/system variables, autocommit,
         // warning count, LAST_INSERT_ID and ROW_COUNT all return to open.
         self.language = LanguageState::from_config(&self.config);
+        self.refresh_user_id();
         self.definer_frames.clear();
         self.block_cancel = None;
         // `read_only` stays: it is a restriction the host put on this

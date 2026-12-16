@@ -230,9 +230,10 @@ impl Engine {
         let kv = self.inner.storage.kv();
         let (_, (image, pin)) = self.inner.storage.begin_with(|| {
             let image = kv.memory_image();
-            // Statistics are the one mutable part of a catalog state; copy
-            // them here so later parent activity cannot reach the template.
-            let pin = Arc::new(catalog.pin().with_forked_statistics());
+            // Statistics and compiled caches are filled after publication;
+            // the template takes its own so later parent activity cannot
+            // reach it.
+            let pin = Arc::new(catalog.pin().forked());
             (image, pin)
         })?;
         Ok((image?, pin))
@@ -343,7 +344,7 @@ impl Engine {
             .active_sessions
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let language = LanguageState::from_config(&config);
-        Session {
+        let mut session = Session {
             engine: self.clone(),
             identity: SessionIdentity::Owner,
             config,
@@ -389,7 +390,9 @@ impl Engine {
             read_only,
             txn_read_only: false,
             definer_frames: Vec::new(),
-        }
+        };
+        session.refresh_user_id();
+        session
     }
 
     /// Open a trusted session unless the engine has been shut down. Existing

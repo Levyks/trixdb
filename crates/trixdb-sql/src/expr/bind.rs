@@ -963,7 +963,7 @@ impl<'a> Binder<'a> {
                 "CURRENT_TIMESTAMP" => {
                     return Ok(self.zoned_timestamp(self.config.time_zone_minutes));
                 }
-                // A stable numeric id derived from the session user.
+                // The stable catalog id of the session user.
                 "UID" if scope.resolve(None, &name).is_err() => {
                     if self.capture_bind_slots {
                         return Ok(BoundExpr::RuntimeSlot {
@@ -971,12 +971,8 @@ impl<'a> Binder<'a> {
                             data_type: DataType::Int64,
                         });
                     }
-                    let id = self
-                        .config
-                        .user
-                        .bytes()
-                        .fold(0_i64, |acc, b| (acc * 31 + i64::from(b)) % 60_000);
-                    return Ok(BoundExpr::Literal(Value::Int64(100 + id)));
+                    let id = i64::try_from(self.config.user_id).unwrap_or(i64::MAX);
+                    return Ok(BoundExpr::Literal(Value::Int64(id)));
                 }
                 "USER" if scope.resolve(None, &name).is_err() => {
                     if self.capture_bind_slots {

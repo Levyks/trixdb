@@ -206,17 +206,27 @@ impl CancelClaims {
     }
 }
 
+/// Byte ceiling of one connection's cached statements.
+const MAX_CACHED_STATEMENT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Bounded per-connection prepared statement cache (G20.A). FIFO eviction with
-/// a hit refresh; the cache never outlives the connection or exceeds its cap.
+/// a hit refresh; the cache never outlives the connection or exceeds its entry
+/// or byte cap.
 pub(crate) struct StatementCache {
     max: usize,
+    bytes: usize,
     entries: Vec<(String, Prepared)>,
+}
+
+fn cached_bytes(sql: &str, prepared: &Prepared) -> usize {
+    sql.len() + prepared.retained_bytes()
 }
 
 impl StatementCache {
     pub(crate) fn new(max: usize) -> Self {
         Self {
             max,
+            bytes: 0,
             entries: Vec::new(),
         }
     }
@@ -236,15 +246,31 @@ impl StatementCache {
             return Ok(prepared);
         }
         let prepared = session.prepare(sql)?;
-        if self.entries.len() >= self.max {
-            self.entries.remove(0);
+        let cost = cached_bytes(sql, &prepared);
+        // A statement larger than the whole budget is used but not kept.
+        if cost > MAX_CACHED_STATEMENT_BYTES {
+            return Ok(prepared);
         }
+        while self.entries.len() >= self.max
+            || self.bytes + cost > MAX_CACHED_STATEMENT_BYTES
+        {
+            let (key, evicted) = self.entries.remove(0);
+            self.bytes -= cached_bytes(&key, &evicted);
+        }
+        self.bytes += cost;
         self.entries.push((sql.to_string(), prepared.clone()));
         Ok(prepared)
     }
 
     pub(crate) fn invalidate(&mut self, sql: &str) {
-        self.entries.retain(|(key, _)| key != sql);
+        let bytes = &mut self.bytes;
+        self.entries.retain(|(key, prepared)| {
+            let keep = key != sql;
+            if !keep {
+                *bytes -= cached_bytes(key, prepared);
+            }
+            keep
+        });
     }
 
     #[cfg(test)]
@@ -445,6 +471,20 @@ pub(crate) fn alter_session_setting(oracle_sql: &str) -> Option<String> {
 mod tests {
     use super::{alter_session_setting, CancelClaims, StatementCache};
     use std::sync::Arc;
+
+    #[test]
+    fn statement_cache_is_bounded_by_bytes_as_well_as_entries() {
+        let engine = trixdb_engine::Engine::in_memory().unwrap();
+        let mut session = engine.session(trixdb_engine::SessionConfig::oracle());
+        let mut cache = StatementCache::new(1024);
+        let padding = "x".repeat(200_000);
+        for n in 0..16 {
+            let sql = format!("SELECT {n}, '{padding}' FROM DUAL");
+            cache.prepare(&mut session, &sql).unwrap();
+        }
+        assert!(cache.len() < 16);
+        assert!(cache.bytes <= super::MAX_CACHED_STATEMENT_BYTES);
+    }
 
     #[test]
     fn alter_session_current_schema_is_detected_with_or_without_spacing() {

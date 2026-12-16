@@ -550,7 +550,24 @@ impl super::Session {
             &self.language.schema,
         )?;
         self.namespace_ensured = Some(self.language.schema.clone());
+        self.refresh_user_id();
         Ok(())
+    }
+
+    /// Resolve `UID` for the statement about to run. A principal session keeps
+    /// the id it was opened for; other sessions read the id the catalog
+    /// registered for their user name, which never changes while it exists.
+    pub(crate) fn refresh_user_id(&mut self) {
+        self.language.user_id = match self.principal_id() {
+            Some(id) => id,
+            None => self
+                .engine
+                .inner
+                .catalog
+                .pin()
+                .namespace_user_id(&self.language.user)
+                .unwrap_or(0),
+        };
     }
 }
 
