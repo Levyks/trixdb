@@ -55,15 +55,16 @@ Manifest edges against the G08 table:
 
 | Module | Holds | Language split today |
 |---|---|---|
-| `parser.rs::parse_statement` | Splitting, reserved markers, pass order, bind scan, heading pins, effect classification | Closed `Frontend` dispatch; grammar in the dialect crates; account and `INSERT ALL` grammar still in `trixdb-sql` |
+| `parser.rs::parse_statement` | Splitting, reserved markers, pass order, bind scan, heading pins, effect classification | Closed `Frontend` dispatch; grammar in the dialect crates; `INSERT ALL` grammar still in `trixdb-sql` |
 | `trixdb-dialect-oracle::{grammar,ddl,json_clause,partition}`, `trixdb-dialect-mysql::grammar` | Same-language rewrites and fallback parsers | Owned by each frontend |
 | `params.rs` | Placeholder scan and slot assignment | Shared, branches on `Dialect` |
 | `ident.rs`, `dialect/mod.rs` | Name folding, builtins, semantics | Delegate to the frontend crates |
-| `ddl.rs` | DDL lowering, type mapping, stored text | Shared, branches on `Dialect` |
+| `ddl.rs` | DDL lowering, stored text; types come from `trixdb-dialect-{oracle,mysql}::types` | Shared, branches on `Dialect` |
 | `planner/rewrite.rs`, `planner/recursive.rs` | `WITH` inlining, Oracle `(+)`, recursion | Shared and Oracle rules together |
 | `expr/bind.rs`, `planner/bind.rs` | Binding and coercion | Shared, branches on `Dialect` |
-| `sysrel/{oracle,mysql}.rs` | Dictionary providers; names resolve in the dialect crates | Providers in `trixdb-sql` |
-| `session/mysql_stmt.rs`, `mysql_vars.rs`, `account.rs` | MySQL session commands, Oracle account and `ALTER SESSION` grammar | In `trixdb-sql` |
+| `trixdb-dialect-{oracle,mysql}::dictionary` | Typed virtual relations | Owned by each frontend; `trixdb-sql/src/sysrel/mod.rs` is the `RelationHost` |
+| `session/mysql_stmt.rs`, `mysql_vars.rs` | MySQL session commands | In `trixdb-sql` |
+| `trixdb-dialect-oracle::account` | Oracle account and `ALTER SESSION` grammar | Owned by the frontend; `account.rs` in `trixdb-sql` executes |
 | `plsql.rs`, `routine.rs`, `trigger.rs` | Procedural language and dispatch | Oracle, plus MySQL trigger and routine forms, in `trixdb-sql` |
 
 Traces, from the client's bytes (`Session::execute`, `session/execute.rs`):
@@ -72,7 +73,7 @@ Traces, from the client's bytes (`Session::execute`, `session/execute.rs`):
 |---|---|---|
 | `SELECT` | not a block -> `prepare_execution_with_norm` -> `parse_statement` (markers, Oracle passes, `params::scan_statement`, `OracleDialect`, `headings::pin_headings`) -> `execute_parsed_core_with` -> admission and authorization -> `execute_statement` -> `planner` -> executor cursor | `try_mysql_session_statement` declines -> same path with `respell_mod`, JSON arrow repair and MySQL headings |
 | `CREATE TABLE` | as above; `preprocess_oracle_ddl` collects hints -> `Statement::CreateTable` -> `ddl::create_table_with_hints(.., original_sql)` -> `stored_text` -> catalog; extension DDL goes to `execute_oracle_ddl_command` | `Statement::CreateTable` -> the same `create_table_with_hints` |
-| Session setting | `ALTER SESSION`: `account::parse` -> `ParsedStatement::account` -> `execute_account` -> `alter_session` | `SET`: `try_mysql_session_statement` parses with `MySqlDialect` -> `assign_variable`; `SET autocommit` continues to the statement driver |
+| Session setting | `ALTER SESSION`: `Frontend::parse_account` -> `ParsedStatement::account` -> `execute_account` -> `alter_session` | `SET`: `try_mysql_session_statement` parses with `MySqlDialect` -> `assign_variable`; `SET autocommit` continues to the statement driver |
 
 Anonymous blocks and `CALL` leave the path before SQL parsing (`is_plsql_block`, `call_statement_as_block`, `mysql_call_as_block`). Lexical fixtures: `oracle_lexical_fixtures`, `mysql_lexical_fixtures` in `parser.rs`.
 
