@@ -556,6 +556,7 @@ impl CursorRegistry {
 }
 
 /// Held by one live streaming cursor.
+#[derive(Debug)]
 struct CursorRegistration(std::sync::Arc<CursorRegistry>);
 
 impl Drop for CursorRegistration {
