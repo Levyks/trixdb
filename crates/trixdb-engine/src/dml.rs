@@ -23,7 +23,6 @@ use crate::dialect::normalize_ident;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
 use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
 use crate::dialect::{object_name_parts, resolve_schema_name};
-use crate::planner::{ReadContext, collect_planned_maybe_deferred};
 use crate::rowstore::find_or_create_partition;
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;
@@ -1457,29 +1456,19 @@ fn insert_input_rows(
         }
         _ => {
             let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
-            let ctx = ReadContext {
+            let (schema, rows, deferred) = DmlSubqueryEvaluator::plan_query(
                 txn,
-                frozen: &frozen,
+                &frozen,
                 catalog,
                 config,
                 binds,
                 layout,
-                partition_trace: None,
-                explain_only: false,
-                instr: None,
-                view_path: &[],
                 cancel,
-                subquery_outer: None,
-                outer_used_out: None,
-                storage: Some(storage.clone()),
-                catalog_pin: Some(std::sync::Arc::new(catalog.with_security_of(catalog))),
-                pending_stat_churn: None,
-                for_update: None,
-                cte_rows: &[],
-                rights: rights.clone(),
-                slots: None,
-            };
-            let (schema, rows, deferred) = collect_planned_maybe_deferred(source, &ctx)?;
+                rights.clone(),
+                Some(storage.clone()),
+                Some(std::sync::Arc::new(catalog.with_security_of(catalog))),
+                source,
+            )?;
             if schema.len() != width {
                 return Err(insert_arity_error(schema.len(), width));
             }
@@ -1590,7 +1579,7 @@ fn compile_update(
             .map(|a| normalize_ident(&a.name, config.dialect)),
         _ => None,
     };
-    let rowid_address = crate::planner::table_row_address(catalog, &table);
+    let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
     let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table), output)?;
     let table = std::sync::Arc::clone(&target.table);
     let mut binder = Binder::new(inputs.values, config, inputs.layout);
@@ -1698,7 +1687,7 @@ fn compile_delete(
             .map(|a| normalize_ident(&a.name, config.dialect)),
         _ => None,
     };
-    let rowid_address = crate::planner::table_row_address(catalog, &table);
+    let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
     let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table), output)?;
     let mut binder = Binder::new(inputs.values, config, inputs.layout);
     binder.defer_binds = deferred;
@@ -2485,29 +2474,19 @@ fn materialize_merge_source(
         _ => None,
     };
 
-    let ctx = ReadContext {
+    let (schema, rows, deferred) = DmlSubqueryEvaluator::plan_query(
         txn,
         frozen,
         catalog,
         config,
-        binds: inputs.values,
-        layout: inputs.layout,
-        partition_trace: None,
-        explain_only: false,
-        view_path: &[],
-        instr: None,
-        cancel: cancel.clone(),
-        subquery_outer: None,
-        outer_used_out: None,
-        storage: None,
-        catalog_pin: None,
-        pending_stat_churn: None,
-        for_update: None,
-        cte_rows: &[],
-        rights: std::sync::Arc::clone(rights),
-        slots: None,
-    };
-    let (schema, rows, deferred) = collect_planned_maybe_deferred(&dummy_query, &ctx)?;
+        inputs.values,
+        inputs.layout,
+        cancel.clone(),
+        std::sync::Arc::clone(rights),
+        None,
+        None,
+        &dummy_query,
+    )?;
     let rows = match deferred {
         Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
             storage,
@@ -3259,29 +3238,19 @@ pub(crate) fn try_execute_insert_all(
         | MultiTableInsertAst::Conditional { source, .. } => source,
     };
     let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
-    let read_ctx = ReadContext {
+    let (schema, source_rows, deferred) = DmlSubqueryEvaluator::plan_query(
         txn,
-        frozen: &frozen,
-        catalog: env.catalog,
+        &frozen,
+        env.catalog,
         config,
         binds,
-        layout: effective_layout,
-        partition_trace: None,
-        explain_only: false,
-        view_path: &[],
-        instr: None,
-        cancel: env.cancel.clone(),
-        subquery_outer: None,
-        outer_used_out: None,
-        storage: None,
-        catalog_pin: None,
-        pending_stat_churn: None,
-        for_update: None,
-        cte_rows: &[],
-        rights: env.rights.clone(),
-        slots: None,
-    };
-    let (schema, source_rows, deferred) = collect_planned_maybe_deferred(source_query, &read_ctx)?;
+        effective_layout,
+        env.cancel.clone(),
+        env.rights.clone(),
+        None,
+        None,
+        source_query,
+    )?;
     let source_rows = match deferred {
         Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
             env.storage,

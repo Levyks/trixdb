@@ -204,3 +204,42 @@ pub trait RelationShapes {
     /// The column names `query` returns.
     fn output_columns(&self, query: &Query) -> Result<Vec<String>, DbError>;
 }
+
+/// The row address of a base table: its key columns and indexed expressions.
+pub fn table_row_address(
+    catalog: &trixdb_catalog::CatalogState,
+    def: &trixdb_catalog::TableDef,
+) -> Option<RowAddress> {
+    let key: Vec<String> = if def.primary_key.is_empty() {
+        def.columns
+            .iter()
+            .filter(|c| c.hidden && c.name == "_ROWID")
+            .map(|c| c.name.clone())
+            .collect()
+    } else {
+        def.primary_key
+            .iter()
+            .map(|&i| def.columns[i].name.clone())
+            .collect()
+    };
+    let indexed: Vec<(String, String)> = def
+        .columns
+        .iter()
+        .filter(|c| c.hidden && c.name.starts_with(trixdb_catalog::FUNCTION_INDEX_PREFIX))
+        .filter_map(|c| {
+            let sql = catalog.column_generated_expr(def.id, &c.name)?;
+            Some((
+                sql.chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .flat_map(char::to_uppercase)
+                    .collect(),
+                c.name.clone(),
+            ))
+        })
+        .collect();
+    (!key.is_empty() || !indexed.is_empty()).then(|| RowAddress {
+        table: def.name.clone(),
+        key,
+        indexed,
+    })
+}

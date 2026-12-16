@@ -537,47 +537,6 @@ pub(crate) fn needed_columns_for_table(
     Some(needed)
 }
 
-/// The row address of a base table: its key columns and indexed expressions.
-pub(crate) fn table_row_address(
-    catalog: &crate::catalog::CatalogState,
-    def: &crate::catalog::TableDef,
-) -> Option<trixdb_frontend_support::lower::RowAddress> {
-    let key: Vec<String> = if def.primary_key.is_empty() {
-        def.columns
-            .iter()
-            .filter(|c| c.hidden && c.name == "_ROWID")
-            .map(|c| c.name.clone())
-            .collect()
-    } else {
-        def.primary_key
-            .iter()
-            .map(|&i| def.columns[i].name.clone())
-            .collect()
-    };
-    let indexed: Vec<(String, String)> = def
-        .columns
-        .iter()
-        .filter(|c| c.hidden && c.name.starts_with(trixdb_catalog::FUNCTION_INDEX_PREFIX))
-        .filter_map(|c| {
-            let sql = catalog.column_generated_expr(def.id, &c.name)?;
-            Some((
-                sql.chars()
-                    .filter(|ch| !ch.is_whitespace())
-                    .flat_map(char::to_uppercase)
-                    .collect(),
-                c.name.clone(),
-            ))
-        })
-        .collect();
-    (!key.is_empty() || !indexed.is_empty()).then(|| {
-        trixdb_frontend_support::lower::RowAddress {
-            table: def.name.clone(),
-            key,
-            indexed,
-        }
-    })
-}
-
 /// The relations a frontend's query rewrites ask about, on the statement's
 /// catalog cut.
 impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
@@ -606,6 +565,6 @@ impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
         let (schema, table) = resolve_schema_name(&parts, self.config);
         let (schema, table) = self.catalog.resolve_object_name(&schema, &table);
         let def = self.catalog.table(&schema, &table)?;
-        table_row_address(self.catalog, &def)
+        trixdb_frontend_support::lower::table_row_address(self.catalog, &def)
     }
 }

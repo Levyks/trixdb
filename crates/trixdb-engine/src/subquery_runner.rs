@@ -433,6 +433,46 @@ pub(crate) struct DmlSubqueryEvaluator<'a> {
 }
 
 impl<'a> DmlSubqueryEvaluator<'a> {
+    /// Plan and collect one source query under a statement read context.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_query(
+        txn: &Transaction,
+        frozen: &Arc<FrozenReadView>,
+        catalog: &crate::catalog::CatalogState,
+        config: &LanguageState,
+        binds: &[Value],
+        layout: &trixdb_frontend_support::bind::BindLayout,
+        cancel: trixdb_core::cancel::Cancel,
+        rights: Arc<crate::rights::RightsContext>,
+        storage: Option<Storage>,
+        catalog_pin: Option<Arc<crate::catalog::CatalogState>>,
+        query: &sqlparser::ast::Query,
+    ) -> Result<crate::planner::MaybeDeferredRows, DbError> {
+        let ctx = ReadContext {
+            txn,
+            frozen,
+            catalog,
+            config,
+            binds,
+            layout,
+            partition_trace: None,
+            explain_only: false,
+            view_path: &[],
+            instr: None,
+            cancel,
+            subquery_outer: None,
+            outer_used_out: None,
+            storage,
+            catalog_pin,
+            pending_stat_churn: None,
+            for_update: None,
+            cte_rows: &[],
+            rights,
+            slots: None,
+        };
+        crate::planner::collect_planned_maybe_deferred(query, &ctx)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         captures: &[ScalarSubqueryCapture],
