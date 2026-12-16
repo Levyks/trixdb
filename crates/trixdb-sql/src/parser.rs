@@ -102,6 +102,20 @@ impl ParsedStatement {
         }
     }
 
+    /// Whether the statement asks for the rows it writes.
+    pub fn has_returning(&self) -> bool {
+        match &self.statement {
+            Statement::Insert(insert) => insert.returning.is_some(),
+            Statement::Update(update) => update.returning.is_some(),
+            Statement::Delete(delete) => delete.returning.is_some(),
+            Statement::Merge(merge) => matches!(
+                merge.output,
+                Some(sqlparser::ast::OutputClause::Returning { .. })
+            ),
+            _ => false,
+        }
+    }
+
     /// Whether the statement reports a row count.
     pub fn is_dml(&self) -> bool {
         matches!(

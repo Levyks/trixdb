@@ -114,7 +114,8 @@ fn returning_into_sees_the_trigger_adjusted_row() {
          END;",
     );
     assert_eq!(column(&mut s, "SELECT v FROM seen ORDER BY v"), ints(&[101, 102, 102]));
-    assert!(s.execute("INSERT INTO t VALUES (2, 2) RETURNING v", &[]).is_err());
+    // A client receives the trigger-adjusted value as a row.
+    assert_eq!(column(&mut s, "INSERT INTO t VALUES (2, 2) RETURNING v"), ints(&[102]));
 }
 
 #[test]

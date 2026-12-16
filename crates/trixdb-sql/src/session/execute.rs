@@ -1245,7 +1245,7 @@ impl Session {
                 NestedState::default()
             });
             // Outside stored code the client itself receives the rows.
-            let client_returning = self.returning.is_none() && has_returning(&parsed.statement);
+            let client_returning = self.returning.is_none() && parsed.has_returning();
             nested.borrow_mut().returning =
                 (self.returning.is_some() || client_returning).then(Vec::new);
             let result = {
@@ -3293,19 +3293,6 @@ fn give_back(
     }
 }
 
-/// Whether the statement asks for the rows it writes.
-fn has_returning(statement: &Statement) -> bool {
-    match statement {
-        Statement::Insert(insert) => insert.returning.is_some(),
-        Statement::Update(update) => update.returning.is_some(),
-        Statement::Delete(delete) => delete.returning.is_some(),
-        Statement::Merge(merge) => matches!(
-            merge.output,
-            Some(sqlparser::ast::OutputClause::Returning { .. })
-        ),
-        _ => false,
-    }
-}
 
 /// Whether the compiled batch driver must step aside because the insert target
 /// has triggers. A target that cannot be resolved also steps aside, so the

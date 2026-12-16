@@ -163,6 +163,12 @@ fn restore_bind_names(name: &str, labels: &[(usize, String)]) -> String {
     out
 }
 
+fn returns_without_into(sql: &str) -> bool {
+    sql.to_ascii_uppercase().contains("RETURNING")
+        && trixdb_sql::parser::parse_statement(sql, trixdb_core::Dialect::Oracle)
+            .is_ok_and(|parsed| parsed.has_returning())
+}
+
 /// The OUT binds of a `RETURNING ... INTO` statement: for each bind, the value
 /// of every written row.
 fn returning_reply(cursor: QueryCursor, caps: DescribeCaps) -> Result<Reply> {
@@ -564,6 +570,12 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         // engine answers with one column per OUT bind.
         let out_binds = tnswire::wire::split_returning_into(&sql).map(|split| split.out_bind_count);
         let input_slots = layout.slots.saturating_sub(out_binds.unwrap_or(0));
+        // Oracle clients receive returned values through OUT binds only.
+        if out_binds.is_none() && returns_without_into(&sql) {
+            return Err(db_error(trixdb_core::DbError::Unsupported(
+                "RETURNING without INTO".into(),
+            )));
+        }
 
         match request.input {
             Input::Single(values) => {
