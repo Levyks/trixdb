@@ -19,6 +19,7 @@ pub mod outer_join;
 pub mod parameters;
 pub mod raise;
 pub mod relations;
+pub mod routine;
 pub mod rowid;
 pub mod script;
 pub mod types;

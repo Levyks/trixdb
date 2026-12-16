@@ -125,9 +125,15 @@ fn bind_query_typed<'t>(
 ) -> Result<Option<(LogicalQuery, Vec<bool>)>, DbError> {
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Binding);
     let query = &*pin_headings(query, ctx);
-    let query = &*super::rewrite::lower_query(query, ctx)?;
+    let query = &*super::rewrite::lower_query(query, ctx.config.dialect)?;
     let query = &*ctx.config.frontend().lower_query(query, ctx)?;
-    let query = &*crate::routine::lower_query(query, ctx)?;
+    let query = &*trixdb_dialect_oracle::routine::lower_query(
+        query,
+        ctx.catalog,
+        ctx.config.dialect,
+        &ctx.config.schema,
+        ctx.config.routine_package.as_deref(),
+    )?;
     if query.for_clause.is_some() || !query.pipe_operators.is_empty() {
         return Err(DbError::Unsupported(
             "FOR XML/JSON and pipe operators are not supported".into(),
@@ -2557,7 +2563,13 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
     let mentions_with = sqlparser::ast::Visit::visit(query, &mut FindWith).is_break();
     if !mentions_rowid
         && !mentions_with
-        && !crate::routine::mentions_stored_function(query, ctx.catalog, ctx.config)
+        && !trixdb_dialect_oracle::routine::mentions_stored_function(
+            query,
+            ctx.catalog,
+            ctx.config.dialect,
+            &ctx.config.schema,
+            ctx.config.routine_package.as_deref(),
+        )
     {
         return std::borrow::Cow::Borrowed(query);
     }

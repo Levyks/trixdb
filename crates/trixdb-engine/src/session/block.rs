@@ -38,7 +38,7 @@ impl Session {
                 let cut = self.pinned_catalog.clone().unwrap_or_else(|| Arc::clone(&live));
                 let security = cut.with_security_of(&live);
                 if let Some(code) =
-                    crate::routine::resolve_callable(&cut, &self.language.schema, &callee)
+                    trixdb_dialect_oracle::routine::resolve_callable(&cut, &self.language.schema, &callee)
                 {
                     let unit = code.unit();
                     rights.check_execute(&security, &unit.owner, &unit.name)?;
@@ -56,7 +56,7 @@ impl Session {
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        crate::routine::resolve_callable(&catalog, &self.language.schema, name).is_some()
+        trixdb_dialect_oracle::routine::resolve_callable(&catalog, &self.language.schema, name).is_some()
     }
 
     pub(super) fn execute_block(
@@ -305,7 +305,7 @@ impl PlsqlHost for SessionHost<'_> {
             .pinned_catalog
             .clone()
             .unwrap_or_else(|| self.session.engine.inner.catalog.pin());
-        Ok(crate::routine::resolve_callable(
+        Ok(trixdb_dialect_oracle::routine::resolve_callable(
             &catalog,
             &self.session.language.schema,
             &name.to_uppercase(),

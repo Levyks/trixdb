@@ -136,7 +136,113 @@ pub struct LanguageState {
     pub system_variables: BTreeMap<String, Value>,
 }
 
+impl crate::dialect::BindConfig for LanguageState {
+    fn frontend(&self) -> crate::dialect::Frontend {
+        LanguageState::frontend(self)
+    }
+
+    fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
+        LanguageState::semantics(self)
+    }
+
+    fn offset_at(&self, utc_micros: i64) -> i16 {
+        LanguageState::offset_at(self, utc_micros)
+    }
+
+    fn time_zone_minutes(&self) -> i16 {
+        self.time_zone_minutes
+    }
+
+    fn time_zone_region(&self) -> Option<&str> {
+        self.time_zone_region.as_deref()
+    }
+
+    fn last_insert_id(&self) -> u64 {
+        self.last_insert_id
+    }
+
+    fn row_count(&self) -> i64 {
+        self.row_count
+    }
+
+    fn user(&self) -> &str {
+        &self.user
+    }
+
+    fn user_id(&self) -> u64 {
+        self.user_id
+    }
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    fn empty_string_as_null(&self) -> bool {
+        self.empty_string_as_null
+    }
+
+    fn system_variable(&self, name: &str) -> Result<Value, DbError> {
+        LanguageState::system_variable(self, name)
+    }
+
+    fn user_variable(&self, name: &str) -> Value {
+        LanguageState::user_variable(self, name)
+    }
+
+    fn date_format(&self) -> Option<&str> {
+        self.date_format.as_deref()
+    }
+
+    fn timestamp_format(&self) -> Option<&str> {
+        self.timestamp_format.as_deref()
+    }
+}
+
 impl LanguageState {
+    /// One statement-boundary snapshot of dynamic session values. Prepared
+    /// instantiation and nested trigger statements both call this so `USER`,
+    /// `LAST_INSERT_ID` and the statement clock do not move mid-statement.
+    pub fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame {
+        let user_id = i64::try_from(self.user_id).unwrap_or(i64::MAX);
+        let session_time_zone = match &self.time_zone_region {
+            Some(region) => region.clone(),
+            None => {
+                let minutes = self.time_zone_minutes;
+                let sign = if minutes < 0 { '-' } else { '+' };
+                let abs = minutes.unsigned_abs();
+                format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+            }
+        };
+        let mut user_variables = std::collections::HashMap::new();
+        for (name, value) in &self.user_variables {
+            if let Some(variable) = name.strip_prefix('@') {
+                user_variables.insert(variable.to_string(), value.clone());
+            }
+        }
+        let mut system_variables = std::collections::HashMap::new();
+        for (name, value) in &self.system_variables {
+            system_variables.insert(name.clone(), value.clone());
+        }
+        let clock_micros = chrono::Utc::now().timestamp_micros();
+        trixdb_ir::RuntimeSlotFrame {
+            user: self.user.clone(),
+            user_id,
+            current_schema: self.schema.clone(),
+            clock_micros,
+            session_time_zone,
+            time_zone_minutes: self.time_zone_minutes,
+            clock_offset_minutes: self.offset_at(clock_micros),
+            last_insert_id: i64::try_from(self.last_insert_id).unwrap_or(i64::MAX),
+            previous_row_count: self.row_count,
+            user_variables,
+            system_variables,
+        }
+    }
+
     /// The value of the system variable `name` (upper-case, without `@@`).
     pub(crate) fn system_variable(&self, name: &str) -> Result<Value, DbError> {
         trixdb_dialect_mysql::variables::system_variable(

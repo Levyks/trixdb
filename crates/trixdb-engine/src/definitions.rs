@@ -276,7 +276,7 @@ pub(crate) fn instantiate_default(
         match expr.node() {
             ExprKind::RuntimeSlot { slot, .. } => {
                 let frame = frame.get_or_init(|| {
-                    let mut frame = crate::session::execute::capture_runtime_frame(config);
+                    let mut frame = config.capture_runtime_frame();
                     frame.clock_micros = clock;
                     frame.clock_offset_minutes = config.offset_at(clock);
                     frame

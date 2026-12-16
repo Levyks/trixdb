@@ -143,7 +143,7 @@ pub(crate) fn build_subquery_specs(
             continue;
         }
         let kept = capture.compiled.clone();
-        let routine = crate::routine::split_marker(&capture.query);
+        let routine = trixdb_dialect_oracle::routine::split_marker(&capture.query);
         let capture = &match routine.as_ref() {
             Some((_, args)) => ScalarSubqueryCapture {
                 query: Box::new(args.clone()),
@@ -210,7 +210,9 @@ pub(crate) fn build_subquery_specs(
             });
         }
         let data_type = match &routine {
-            Some((name, _)) => crate::routine::return_type(ctx.catalog, ctx.config, name)?,
+            Some((name, _)) => {
+                trixdb_dialect_oracle::routine::return_type(ctx.catalog, &ctx.config.schema, name)?
+            }
             None => probe_schema[0].data_type.clone(),
         };
         let correlated = routine.is_some() || outer_read;
@@ -261,7 +263,7 @@ pub(crate) fn subquery_runtime(ctx: &ReadContext<'_, '_>) -> Result<ScalarSubque
         rights: ctx.rights.clone(),
         slots: match ctx.slots {
             Some(slots) => slots.clone(),
-            None => crate::session::execute::capture_runtime_frame(ctx.config),
+            None => ctx.config.capture_runtime_frame(),
         },
     })
 }

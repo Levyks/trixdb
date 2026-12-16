@@ -282,7 +282,7 @@ impl EffectiveRights {
             )?,
             None => crate::security::authorize(security, who, &parsed.statement, &context)?,
         }
-        for (owner, unit) in crate::routine::called_units(
+        for (owner, unit) in trixdb_dialect_oracle::routine::called_units(
             &parsed.statement,
             security,
             context.dialect,

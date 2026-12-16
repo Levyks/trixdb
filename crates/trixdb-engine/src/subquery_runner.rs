@@ -228,7 +228,7 @@ impl SubqueryRunner for AstSubqueryRunner {
         let mut exec = planned.exec;
         let first = exec.next_row()?;
         if let Some(routine) = &spec.routine {
-            let args = if crate::routine::has_no_args(&spec.query) {
+            let args = if trixdb_dialect_oracle::routine::has_no_args(&spec.query) {
                 Vec::new()
             } else {
                 first.map(|row| row.values).unwrap_or_default()

@@ -2239,6 +2239,9 @@ pub fn commit_metadata_mutation<T>(
 /// reject exhaustion explicitly — counters never wrap.
 pub const MAX_TABLE_ID: u32 = 0x0fff_ffff;
 
+/// Prefix of hidden key columns generated for function-based indexes.
+pub const FUNCTION_INDEX_PREFIX: &str = "SYS_NC";
+
 /// Atomically reserve `count` values from a persistent counter and return the
 /// first reserved value. The counter write is committed in its own retried
 /// mini-transaction, so independent user transactions never inherit an OCC

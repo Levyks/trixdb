@@ -8,7 +8,7 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 47,
+  "module-edge": 41,
   "module-external": 7,
   "scan-gap": 0,
   "unmapped-package": 0,
@@ -224,7 +224,7 @@
    "category": "module-edge",
    "from": "dml",
    "to": "routine",
-   "sites": 5,
+   "sites": 1,
    "files": [
     "crates/trixdb-engine/src/dml.rs"
    ],
@@ -285,19 +285,6 @@
    "reason": "ir -> planner"
   },
   {
-   "id": "module-edge:expr::bind->config",
-   "category": "module-edge",
-   "from": "expr::bind",
-   "to": "config",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/expr/bind.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "frontend-support -> engine"
-  },
-  {
    "id": "module-edge:ident->dialect",
    "category": "module-edge",
    "from": "ident",
@@ -348,19 +335,6 @@
     "crates/trixdb-engine/src/planner/direct.rs",
     "crates/trixdb-engine/src/planner/mod.rs",
     "crates/trixdb-engine/src/planner/program.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "planner -> engine"
-  },
-  {
-   "id": "module-edge:planner->ddl",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "ddl",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/planner/mod.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -424,19 +398,6 @@
    "reason": "planner -> engine"
   },
   {
-   "id": "module-edge:planner->routine",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "routine",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/planner/subquery.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "planner -> engine"
-  },
-  {
    "id": "module-edge:planner->rowstore",
    "category": "module-edge",
    "from": "planner",
@@ -448,20 +409,6 @@
    "owner_goal": "G17",
    "removal_milestone": "G17 complete: one mutation pipeline owns row, index and constraint enforcement",
    "reason": "planner -> rowstore"
-  },
-  {
-   "id": "module-edge:planner->session",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "session",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-engine/src/planner/program.rs",
-    "crates/trixdb-engine/src/planner/subquery.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "planner -> engine"
   },
   {
    "id": "module-edge:planner->subquery_runner",
@@ -542,19 +489,6 @@
    "reason": "frontend-support -> planner"
   },
   {
-   "id": "module-edge:planner::bind->routine",
-   "category": "module-edge",
-   "from": "planner::bind",
-   "to": "routine",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/planner/bind.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "frontend-support -> engine"
-  },
-  {
    "id": "module-edge:planner::recursive->planner",
    "category": "module-edge",
    "from": "planner::recursive",
@@ -562,19 +496,6 @@
    "sites": 6,
    "files": [
     "crates/trixdb-engine/src/planner/recursive.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: planner/executor split along the IR",
-   "reason": "frontend-support -> planner"
-  },
-  {
-   "id": "module-edge:planner::rewrite->planner",
-   "category": "module-edge",
-   "from": "planner::rewrite",
-   "to": "planner",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/planner/rewrite.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",

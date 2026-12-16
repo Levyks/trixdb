@@ -19,6 +19,28 @@ use trixdb_frontend_support::lower::{LowerHost, RelationShapes};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, BuiltinDef};
 
+/// The session/config values the shared expression binder reads. Keeping the
+/// binder behind this port lets frontend-support depend on the language
+/// vocabulary without importing engine session state.
+pub trait BindConfig {
+    fn frontend(&self) -> Frontend;
+    fn dialect(&self) -> Dialect;
+    fn semantics(&self) -> DialectSemantics;
+    fn offset_at(&self, utc_micros: i64) -> i16;
+    fn time_zone_minutes(&self) -> i16;
+    fn time_zone_region(&self) -> Option<&str>;
+    fn last_insert_id(&self) -> u64;
+    fn row_count(&self) -> i64;
+    fn user(&self) -> &str;
+    fn user_id(&self) -> u64;
+    fn schema(&self) -> &str;
+    fn empty_string_as_null(&self) -> bool;
+    fn system_variable(&self, name: &str) -> Result<trixdb_core::Value, trixdb_core::DbError>;
+    fn user_variable(&self, name: &str) -> trixdb_core::Value;
+    fn date_format(&self) -> Option<&str>;
+    fn timestamp_format(&self) -> Option<&str>;
+}
+
 /// Closed dispatch over the supported SQL frontends (G14.B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frontend {

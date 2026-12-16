@@ -344,7 +344,7 @@ impl<'a> Access<'a> {
                 owner.require_view_owner(&base, depth + 1)?;
             }
         }
-        for (unit_owner, unit) in crate::routine::called_units(
+        for (unit_owner, unit) in trixdb_dialect_oracle::routine::called_units(
             &parsed.statement,
             self.catalog,
             definition.creation.dialect,

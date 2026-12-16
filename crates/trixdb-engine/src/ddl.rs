@@ -18,6 +18,7 @@ use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
 use crate::catalog::{
+    FUNCTION_INDEX_PREFIX,
     CatalogState, ColumnDef, ConstraintProvenance, DependencyKind, IdentityDef,
     IdentityGeneration, ObjectDependency,
     IndexColumnDef, IndexDef, IndexKind, SequenceDef, SynonymDef, TableDef, TableExtras,
@@ -1778,7 +1779,6 @@ pub fn create_index(
 }
 
 /// Name prefix of the hidden virtual columns that back function-based indexes.
-pub(crate) const FUNCTION_INDEX_PREFIX: &str = "SYS_NC";
 
 fn normalized_expr_text(expr: &str) -> String {
     expr.chars()

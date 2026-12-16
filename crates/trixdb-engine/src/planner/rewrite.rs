@@ -8,21 +8,20 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     Ident, Query, TableAlias, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
 };
-use trixdb_core::DbError;
+use trixdb_core::{DbError, Dialect};
 
-use super::ReadContext;
 use crate::ident::normalize_ident;
 
 pub(crate) fn lower_query<'a>(
     query: &'a Query,
-    ctx: &ReadContext<'_, '_>,
+    dialect: Dialect,
 ) -> Result<Cow<'a, Query>, DbError> {
     if !needs_lowering(query) {
         return Ok(Cow::Borrowed(query));
     }
     let mut owned = query.clone();
     let mut lowering = Lowering {
-        ctx,
+        dialect,
         frames: Vec::new(),
         error: None,
     };
@@ -53,16 +52,16 @@ struct Cte {
     body: Box<Query>,
 }
 
-struct Lowering<'a, 'c, 't> {
-    ctx: &'a ReadContext<'c, 't>,
+struct Lowering {
+    dialect: Dialect,
     /// One frame per enclosing query, holding the names its `WITH` declares.
     frames: Vec<Vec<Cte>>,
     error: Option<DbError>,
 }
 
-impl Lowering<'_, '_, '_> {
+impl Lowering {
     fn name(&self, ident: &Ident) -> String {
-        normalize_ident(ident, self.ctx.config.dialect)
+        normalize_ident(ident, self.dialect)
     }
 
     fn lookup(&self, name: &str) -> Option<&Cte> {
@@ -79,7 +78,7 @@ impl Lowering<'_, '_, '_> {
     }
 }
 
-impl VisitorMut for Lowering<'_, '_, '_> {
+impl VisitorMut for Lowering {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {

@@ -8,11 +8,11 @@ use sqlparser::ast::{
 use trixdb_core::{DataType, DbError, Value};
 
 use trixdb_core::Dialect;
-use crate::config::LanguageState;
 use trixdb_core::datetime::{
     local_micros, now_micros, parse_interval_ds, parse_interval_ym, parse_timestamp,
     parse_timestamp_tz,
 };
+use crate::dialect::BindConfig;
 use crate::ident::normalize_ident;
 use trixdb_ir::value::{coerce_value, hex_decode};
 
@@ -139,7 +139,7 @@ pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
 #[derive(Clone)]
 pub struct Binder<'a> {
     binds: &'a [Value],
-    config: &'a LanguageState,
+    config: &'a dyn BindConfig,
     /// The frontend of this compilation, chosen once when it starts.
     frontend: crate::dialect::Frontend,
     /// Lexical slot assignment fixed at parse time. The binder never
@@ -204,7 +204,7 @@ pub struct Binder<'a> {
 impl<'a> Binder<'a> {
     pub fn new(
         binds: &'a [Value],
-        config: &'a LanguageState,
+        config: &'a dyn BindConfig,
         layout: &'a trixdb_frontend_support::bind::BindLayout,
     ) -> Self {
         Self {
@@ -234,7 +234,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn dialect(&self) -> Dialect {
-        self.config.dialect
+        self.config.dialect()
     }
 
     /// The statement clock reading substituted for NOW()/SYSDATE/
@@ -639,7 +639,7 @@ impl<'a> Binder<'a> {
     /// ZONE` instant is shown in the session zone.
     pub(crate) fn column_read(&self, index: usize, column: &ScopeColumn) -> BoundExpr {
         let column = BoundExpr::column(index, column.data_type.clone(), column.declared.clone());
-        let minutes = self.config.time_zone_minutes;
+        let minutes = self.config.time_zone_minutes();
         match column.data_type() {
             DataType::TimestampLtz { .. } if minutes != 0 => BoundExpr::scalar(ScalarFunc::LocalTimestamp(minutes), vec![column]),
             _ => column,
@@ -651,7 +651,7 @@ impl<'a> Binder<'a> {
             BoundExpr::runtime_slot(trixdb_ir::RuntimeSlot::LastInsertId, DataType::Int64)
         } else {
             BoundExpr::literal(Value::Int64(
-                i64::try_from(self.config.last_insert_id).unwrap_or(i64::MAX),
+                i64::try_from(self.config.last_insert_id()).unwrap_or(i64::MAX),
             ))
         }
     }
@@ -660,12 +660,12 @@ impl<'a> Binder<'a> {
         if self.capture_bind_slots {
             BoundExpr::runtime_slot(trixdb_ir::RuntimeSlot::PreviousRowCount, DataType::Int64)
         } else {
-            BoundExpr::literal(Value::Int64(self.config.row_count))
+            BoundExpr::literal(Value::Int64(self.config.row_count()))
         }
     }
 
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
-        let name = normalize_ident(ident, self.config.dialect);
+        let name = normalize_ident(ident, self.config.dialect());
         if ident.quote_style.is_none() {
             let frontend = self.frontend.clone();
             if let Some(bound) = frontend.lower_identifier(self, &name, scope)? {
@@ -738,7 +738,7 @@ impl<'a> Binder<'a> {
         let terminal = normalized.last().expect("terminal checked").as_str();
         let sequence_parts = &normalized[..normalized.len() - 1];
         let (schema, name) = match sequence_parts {
-            [name] => (self.config.schema.clone(), name.clone()),
+            [name] => (self.config.schema().to_string(), name.clone()),
             [schema, name] => (schema.clone(), name.clone()),
             _ => {
                 return Err(DbError::Unsupported(
@@ -766,7 +766,7 @@ impl<'a> Binder<'a> {
         }
         let normalized = parts
             .iter()
-            .map(|part| normalize_ident(part, self.config.dialect))
+            .map(|part| normalize_ident(part, self.config.dialect()))
             .collect::<Vec<_>>();
         if normalized
             .last()
@@ -862,7 +862,7 @@ impl<'a> Binder<'a> {
     }
 
     fn normalize_string(&self, value: String) -> Value {
-        if self.config.empty_string_as_null && value.is_empty() {
+        if self.config.empty_string_as_null() && value.is_empty() {
             Value::Null
         } else {
             Value::Varchar(value)
@@ -909,7 +909,7 @@ impl<'a> Binder<'a> {
             )));
         };
         Ok(match value {
-            Value::Varchar(s) if self.config.empty_string_as_null && s.is_empty() => Value::Null,
+            Value::Varchar(s) if self.config.empty_string_as_null() && s.is_empty() => Value::Null,
             other => other.clone(),
         })
     }
@@ -1220,24 +1220,24 @@ impl LowerHost for Binder<'_> {
             SessionValue::LastInsertId => self.last_insert_id(),
             SessionValue::RowCount => self.previous_row_count(),
             SessionValue::UserName if self.capture_bind_slots => slot(RuntimeSlot::User, text),
-            SessionValue::UserName => literal(self.config.user.clone()),
+            SessionValue::UserName => literal(self.config.user().to_string()),
             SessionValue::UserId if self.capture_bind_slots => {
                 slot(RuntimeSlot::UserId, DataType::Int64)
             }
             SessionValue::UserId => BoundExpr::literal(Value::Int64(
-                i64::try_from(self.config.user_id).unwrap_or(i64::MAX),
+                i64::try_from(self.config.user_id()).unwrap_or(i64::MAX),
             )),
             SessionValue::CurrentSchema if self.capture_bind_slots => {
                 slot(RuntimeSlot::CurrentSchema, text)
             }
-            SessionValue::CurrentSchema => literal(self.config.schema.clone()),
+            SessionValue::CurrentSchema => literal(self.config.schema().to_string()),
             SessionValue::TimeZone if self.capture_bind_slots => {
                 slot(RuntimeSlot::SessionTimeZone, text)
             }
-            SessionValue::TimeZone => literal(match &self.config.time_zone_region {
-                Some(region) => region.clone(),
+            SessionValue::TimeZone => literal(match self.config.time_zone_region() {
+                Some(region) => region.to_string(),
                 None => {
-                    let minutes = self.config.time_zone_minutes;
+                    let minutes = self.config.time_zone_minutes();
                     let sign = if minutes < 0 { '-' } else { '+' };
                     let minutes = minutes.unsigned_abs();
                     format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
@@ -1247,11 +1247,11 @@ impl LowerHost for Binder<'_> {
     }
 
     fn user_name(&self) -> &str {
-        &self.config.user
+        self.config.user()
     }
 
     fn schema_name(&self) -> &str {
-        &self.config.schema
+        self.config.schema()
     }
 
     fn defining(&self) -> bool {
@@ -1296,11 +1296,11 @@ impl LowerHost for Binder<'_> {
     }
 
     fn date_format(&self) -> Option<&str> {
-        self.config.date_format.as_deref()
+        self.config.date_format()
     }
 
     fn timestamp_format(&self) -> Option<&str> {
-        self.config.timestamp_format.as_deref()
+        self.config.timestamp_format()
     }
 }
 

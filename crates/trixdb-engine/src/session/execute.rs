@@ -340,7 +340,7 @@ impl TriggerHost<'_, '_> {
             &def_config,
             &parsed,
         )?;
-        let nested_slots = capture_runtime_frame(&def_config);
+        let nested_slots = def_config.capture_runtime_frame();
         let def_env = StatementEnv {
             engine: self.env.engine,
             config: &def_config,
@@ -462,7 +462,7 @@ impl trixdb_dialect_oracle::plsql::PlsqlHost for TriggerHost<'_, '_> {
     }
 
     fn stored_subprogram(&mut self, name: &str) -> Result<Option<trixdb_dialect_oracle::plsql::StoredCode>, DbError> {
-        Ok(crate::routine::resolve_callable(
+        Ok(trixdb_dialect_oracle::routine::resolve_callable(
             self.env.catalog,
             self.frames.schema(&self.env.config.schema),
             &name.to_uppercase(),
@@ -483,46 +483,6 @@ impl trixdb_dialect_oracle::plsql::PlsqlHost for TriggerHost<'_, '_> {
 
     fn clear_origin(&mut self) {
         self.authorized.context().output.clear_origin();
-    }
-}
-
-/// One statement-boundary snapshot of dynamic session values. Prepared
-/// instantiation and nested trigger statements both call this so `USER`,
-/// `LAST_INSERT_ID` and the statement clock do not move mid-statement.
-pub(crate) fn capture_runtime_frame(config: &LanguageState) -> trixdb_ir::RuntimeSlotFrame {
-    let user_id = i64::try_from(config.user_id).unwrap_or(i64::MAX);
-    let session_time_zone = match &config.time_zone_region {
-        Some(region) => region.clone(),
-        None => {
-            let minutes = config.time_zone_minutes;
-            let sign = if minutes < 0 { '-' } else { '+' };
-            let abs = minutes.unsigned_abs();
-            format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
-        }
-    };
-    let mut user_variables = std::collections::HashMap::new();
-    for (name, value) in &config.user_variables {
-        if let Some(variable) = name.strip_prefix('@') {
-            user_variables.insert(variable.to_string(), value.clone());
-        }
-    }
-    let mut system_variables = std::collections::HashMap::new();
-    for (name, value) in &config.system_variables {
-        system_variables.insert(name.clone(), value.clone());
-    }
-    let clock_micros = chrono::Utc::now().timestamp_micros();
-    trixdb_ir::RuntimeSlotFrame {
-        user: config.user.clone(),
-        user_id,
-        current_schema: config.schema.clone(),
-        clock_micros,
-        session_time_zone,
-        time_zone_minutes: config.time_zone_minutes,
-        clock_offset_minutes: config.offset_at(clock_micros),
-        last_insert_id: i64::try_from(config.last_insert_id).unwrap_or(i64::MAX),
-        previous_row_count: config.row_count,
-        user_variables,
-        system_variables,
     }
 }
 
@@ -1956,7 +1916,7 @@ impl Session {
     /// Capture the per-execution dynamic session slot frame once at the
     /// statement boundary (G05.C, D10).
     pub(crate) fn capture_runtime_slots(&self) -> trixdb_ir::RuntimeSlotFrame {
-        capture_runtime_frame(&self.language)
+        self.language.capture_runtime_frame()
     }
 
     fn execute_batch(

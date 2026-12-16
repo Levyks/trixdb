@@ -1593,7 +1593,13 @@ fn bind_dml_expr(
     config: &LanguageState,
     rowid: Option<(&trixdb_frontend_support::lower::RowAddress, Option<&str>)>,
 ) -> Result<trixdb_ir::expr::BoundExpr, DbError> {
-    let routine_lowered = crate::routine::lower_expr(expr, catalog, config);
+    let routine_lowered = trixdb_dialect_oracle::routine::lower_expr(
+        expr,
+        catalog,
+        config.dialect,
+        &config.schema,
+        config.routine_package.as_deref(),
+    );
     let lowered = rowid.map(|(address, alias)| {
         trixdb_dialect_oracle::rowid::lower_table_expr(
             routine_lowered.as_ref(),
@@ -2369,7 +2375,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 specs.push(spec);
                 continue;
             }
-            let routine = crate::routine::split_marker(&capture.query);
+            let routine = trixdb_dialect_oracle::routine::split_marker(&capture.query);
             let routine_name = routine.as_ref().map(|(name, _)| name.clone());
             let effective_query = match &routine {
                 Some((_, args)) => args,
@@ -2412,7 +2418,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 });
             }
             let data_type = match &routine_name {
-                Some(name) => crate::routine::return_type(catalog, config, name)?,
+                Some(name) => trixdb_dialect_oracle::routine::return_type(catalog, &config.schema, name)?,
                 None => probe_schema[0].data_type.clone(),
             };
             let correlated =
@@ -2497,7 +2503,7 @@ impl<'a> DmlSubqueryEval<'a> {
             let planned = spec.open(&ctx)?;
             let mut exec = planned.exec;
             let first = exec.next_row()?;
-            let args = if crate::routine::has_no_args(&spec.query) {
+            let args = if trixdb_dialect_oracle::routine::has_no_args(&spec.query) {
                 Vec::new()
             } else {
                 first.map(|r| r.values).unwrap_or_default()

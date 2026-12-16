@@ -179,7 +179,7 @@ impl QueryProgram {
         let slots = match ctx.slots {
             Some(slots) => slots,
             None => {
-                captured = crate::session::execute::capture_runtime_frame(ctx.config);
+                captured = ctx.config.capture_runtime_frame();
                 &captured
             }
         };
@@ -349,7 +349,7 @@ impl<'a> Frame<'a> {
             let slots = match self.slots {
                 Some(slots) => slots,
                 None => {
-                    captured = crate::session::execute::capture_runtime_frame(self.config);
+                    captured = self.config.capture_runtime_frame();
                     &captured
                 }
             };
