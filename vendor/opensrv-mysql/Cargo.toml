@@ -1,0 +1,27 @@
+# opensrv-mysql 0.7.0 (Apache-2.0, https://github.com/datafuselabs/opensrv),
+# vendored from the registry with the changes listed in PATCHES.md.
+[package]
+name = "opensrv-mysql"
+version = "0.7.0"
+edition = "2021"
+authors = ["Databend Authors <opensource@datafuselabs.com>"]
+license = "Apache-2.0"
+repository = "https://github.com/datafuselabs/opensrv"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+async-trait = "0.1.52"
+byteorder = "1.4.3"
+chrono = "0.4.20"
+mysql_common = { version = "0.32.0", features = ["chrono"] }
+nom = "7.1.0"
+pin-project-lite = { version = "0.2.9", optional = true }
+tokio = { version = "1.17.0", features = ["io-util", "io-std"] }
+tokio-rustls = { version = "0.25", optional = true }
+
+[features]
+default = ["tls"]
+tls = ["tokio-rustls", "pin-project-lite"]
