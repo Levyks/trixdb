@@ -234,3 +234,23 @@ fn one_physical_plan_serves_values_that_hold_and_fail_its_guards() {
         assert_eq!(cached.plan_stats().plan_lowerings, 1, "{sql}");
     }
 }
+
+/// `DISTINCT` over a projection that keeps the whole primary key changes no
+/// row; one that drops it still deduplicates.
+#[test]
+fn distinct_over_a_unique_key_returns_every_row_once() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    for (sql, expected) in [
+        ("SELECT DISTINCT id, grp FROM a WHERE grp >= ?", 40),
+        ("SELECT DISTINCT grp FROM a WHERE grp >= ?", 4),
+        ("SELECT DISTINCT id FROM b WHERE aid >= ? ORDER BY id DESC", 40),
+        ("SELECT DISTINCT aid FROM b WHERE aid >= ? ORDER BY aid", 20),
+    ] {
+        assert_eq!(
+            rows(&mut session, sql, &[Value::Int64(0)]).len(),
+            expected,
+            "{sql}"
+        );
+    }
+}

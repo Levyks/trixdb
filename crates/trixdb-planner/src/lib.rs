@@ -17,6 +17,7 @@ use trixdb_ir::{
 
 pub mod access;
 pub mod logical;
+pub mod properties;
 mod range;
 pub mod simplify;
 

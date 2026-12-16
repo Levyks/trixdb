@@ -1,16 +1,22 @@
 //! Algebraic `LogicalQuery -> LogicalQuery` rewrites.
 //!
-//! Constant folding over closed literal subexpressions and elimination of
-//! filters that are trivially true.
+//! Constant folding over closed literal subexpressions, elimination of
+//! filters that are trivially true, and of `DISTINCT` over rows already proven
+//! unique.
 
 use trixdb_core::{Row, Value};
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{BoundExpr, map_bound_children};
 
 use crate::logical::{LogicalPlan, LogicalQuery, PlanPayload};
+use crate::properties::unique_keys;
 
 pub fn optimize_logical<P: PlanPayload>(mut query: LogicalQuery<P>) -> LogicalQuery<P> {
     query.body = Box::new(optimize_node(*query.body));
+    // A locking read over DISTINCT is refused, which removing it would hide.
+    if query.locks.is_none() {
+        query.body = Box::new(drop_redundant_distinct(*query.body));
+    }
     query.deferred_projection = query.deferred_projection.map(|exprs| {
         exprs
             .into_iter()
@@ -18,6 +24,33 @@ pub fn optimize_logical<P: PlanPayload>(mut query: LogicalQuery<P>) -> LogicalQu
             .collect()
     });
     query
+}
+
+/// `DISTINCT` compares the first `width` columns. When those include a unique
+/// key of its input, no two rows are equal and every row passes.
+fn drop_redundant_distinct<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
+    match plan {
+        LogicalPlan::Distinct {
+            input,
+            width,
+            output_schema,
+        } => {
+            let width = width.unwrap_or(output_schema.len());
+            if unique_keys(&input)
+                .iter()
+                .any(|key| key.iter().all(|position| *position < width))
+            {
+                *input
+            } else {
+                LogicalPlan::Distinct {
+                    input,
+                    width: Some(width),
+                    output_schema,
+                }
+            }
+        }
+        other => other,
+    }
 }
 
 fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
