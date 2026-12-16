@@ -782,6 +782,12 @@ pub struct CatalogState {
     generation: u64,
     /// Advisory optimizer statistics, shared by every later cut.
     statistics: Arc<crate::statistics::StatisticsStore>,
+    /// Artifacts derived from `program_units` (the trigger-by-table index).
+    /// Later cuts share the slot until a program unit changes.
+    unit_index: Arc<crate::creation::CompiledSlot>,
+    /// Parsed forms of stored view queries and column defaults. Later cuts
+    /// share it until a table or a view changes.
+    definitions: Arc<crate::creation::DefinitionCache>,
 }
 
 impl CatalogState {
@@ -804,6 +810,8 @@ impl CatalogState {
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::new(self.statistics.fork_snapshot()),
+            unit_index: Arc::clone(&self.unit_index),
+            definitions: Arc::clone(&self.definitions),
         }
     }
 
@@ -861,6 +869,8 @@ impl CatalogState {
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
+            unit_index: Arc::clone(&self.unit_index),
+            definitions: Arc::clone(&self.definitions),
         })
     }
 
@@ -902,6 +912,8 @@ impl CatalogState {
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
+            unit_index: Arc::clone(&self.unit_index),
+            definitions: Arc::clone(&self.definitions),
         }
     }
 
@@ -1028,6 +1040,26 @@ impl CatalogState {
     /// Every stored program unit.
     pub fn program_units(&self) -> impl Iterator<Item = &Arc<ProgramUnitDef>> + '_ {
         self.program_units.values()
+    }
+
+    /// An artifact derived from this cut's program units, built at most once
+    /// per set of units. One artifact type per catalog.
+    pub fn unit_index<T: std::any::Any + Send + Sync>(
+        &self,
+        build: impl FnOnce(&Self) -> T,
+    ) -> Arc<T> {
+        match self
+            .unit_index
+            .get_or_try_init(|| Ok::<T, std::convert::Infallible>(build(self)))
+        {
+            Ok(index) => index,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Parsed forms of this cut's stored view queries and column defaults.
+    pub fn definitions(&self) -> &crate::creation::DefinitionCache {
+        &self.definitions
     }
 
     /// Every registered synonym.
@@ -1256,6 +1288,8 @@ impl Catalog {
             table_extras: Arc::new(table_extras),
             generation: 0,
             statistics: Arc::default(),
+            unit_index: Arc::default(),
+            definitions: Arc::default(),
         })
     }
 
@@ -1311,6 +1345,8 @@ impl Catalog {
             table_extras: current.table_extras.clone(),
             generation,
             statistics: Arc::clone(&current.statistics),
+            unit_index: Arc::clone(&current.unit_index),
+            definitions: Arc::default(),
         });
     }
 
@@ -2482,6 +2518,19 @@ impl CatalogDiff {
                 }
             }
         }
+        let unit_index = if Arc::ptr_eq(&program_units, &base.program_units) {
+            Arc::clone(&base.unit_index)
+        } else {
+            Arc::default()
+        };
+        let definitions = if Arc::ptr_eq(&tables, &base.tables)
+            && Arc::ptr_eq(&views, &base.views)
+            && Arc::ptr_eq(&table_extras, &base.table_extras)
+        {
+            Arc::clone(&base.definitions)
+        } else {
+            Arc::default()
+        };
         CatalogState {
             tables,
             views,
@@ -2496,6 +2545,8 @@ impl CatalogDiff {
             table_extras,
             generation,
             statistics: Arc::clone(&base.statistics),
+            unit_index,
+            definitions,
         }
     }
 }

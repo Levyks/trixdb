@@ -605,7 +605,10 @@ impl Session {
     ) -> Result<PreparedExecution<'b>, DbError> {
         use std::borrow::Cow;
         if !self.instrumentation.controls.disable_cache {
-            if let Some((parsed, text, norm_binds)) = self.text_cache.probe_with_binds(sql) {
+            if let Some((parsed, text, norm_binds)) = self
+                .text_cache
+                .probe_with_binds(sql, super::prepared::parse_language(&self.language))
+            {
                 self.instrumentation
                     .stats
                     .count(&self.instrumentation.stats.parse_cache_hits, 1);
@@ -635,12 +638,19 @@ impl Session {
                 )
             {
                 self.repair_pending_statement()?;
-                let (parsed, norm_text) = if let Some(hit) = self.text_cache.probe_norm(&norm_sql) {
+                let (parsed, norm_text) = if let Some(hit) = self
+                    .text_cache
+                    .probe_norm(&norm_sql, super::prepared::parse_language(&self.language))
+                {
                     hit
                 } else {
                     let parsed = Arc::new(crate::parser::parse_statement(&norm_sql, self.language.dialect)?);
                     let text = if parsed.account.is_none() {
-                        self.text_cache.insert_norm(&norm_sql, &parsed)
+                        self.text_cache.insert_norm(
+                            &norm_sql,
+                            super::prepared::parse_language(&self.language),
+                            &parsed,
+                        )
                     } else {
                         Arc::from(norm_sql.as_str())
                     };
@@ -649,7 +659,13 @@ impl Session {
                 let nb: Arc<[Value]> = Arc::from(norm_binds.clone());
                 if parsed.account.is_none() {
                     self.text_cache
-                        .insert_normalized_exact(sql, Arc::clone(&norm_text), &parsed, nb);
+                        .insert_normalized_exact(
+                            sql,
+                            super::prepared::parse_language(&self.language),
+                            Arc::clone(&norm_text),
+                            &parsed,
+                            nb,
+                        );
                 }
                 return Ok((norm_text, parsed, Cow::Owned(norm_binds)));
             }
@@ -669,7 +685,9 @@ impl Session {
         // and no string copies. Repair and bind validation below run
         // regardless of hits.
         if !self.instrumentation.controls.disable_cache
-            && let Some((parsed, text)) = self.text_cache.probe(sql)
+            && let Some((parsed, text)) = self
+                .text_cache
+                .probe(sql, super::prepared::parse_language(&self.language))
         {
             self.instrumentation
                 .stats

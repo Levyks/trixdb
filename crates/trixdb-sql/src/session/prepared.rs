@@ -19,7 +19,17 @@ use super::*;
 
 pub(crate) type ExactProbeHit = (Arc<ParsedStatement>, Arc<str>, Option<Arc<[Value]>>);
 
+/// What, besides its text, decides how a statement parses and normalizes. A
+/// session runs stored units in their definition language, so one text can
+/// have two parses.
+pub(crate) type ParseLanguage = (trixdb_core::Dialect, bool);
+
+pub(crate) fn parse_language(config: &LanguageState) -> ParseLanguage {
+    (config.dialect, config.empty_string_as_null)
+}
+
 pub(crate) struct TextCacheEntry {
+    language: ParseLanguage,
     parsed: Arc<ParsedStatement>,
     /// The validated single-statement text of the cached form, shared
     /// allocation-free on hits so hot text execution never copies the SQL.
@@ -38,6 +48,18 @@ pub(crate) struct TextCacheEntry {
     )>,
     tick: u64,
     estimated_bytes: usize,
+}
+
+impl TextCacheEntry {
+    /// Artifacts compiled from another language's parse do not survive it.
+    fn switch_language(&mut self, language: ParseLanguage) {
+        if self.language != language {
+            self.language = language;
+            self.usage = None;
+            self.simple_plan = None;
+            self.logical_template = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -78,20 +100,36 @@ impl TextCache {
         }
     }
 
-    pub(super) fn parsed(&mut self, sql: &str) -> Option<Arc<ParsedStatement>> {
-        self.probe(sql).map(|(parsed, _)| parsed)
+    pub(super) fn parsed(
+        &mut self,
+        sql: &str,
+        language: ParseLanguage,
+    ) -> Option<Arc<ParsedStatement>> {
+        self.probe(sql, language).map(|(parsed, _)| parsed)
     }
 
     /// One hash lookup per probe: parse output and validated statement text
     /// ride the same entry, recency updates through the same mutable visit.
-    pub(super) fn probe(&mut self, sql: &str) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
-        self.probe_with_binds(sql).map(|(p, t, _)| (p, t))
+    pub(super) fn probe(
+        &mut self,
+        sql: &str,
+        language: ParseLanguage,
+    ) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
+        self.probe_with_binds(sql, language).map(|(p, t, _)| (p, t))
     }
 
-    pub(super) fn probe_with_binds(&mut self, sql: &str) -> Option<ExactProbeHit> {
+    pub(super) fn probe_with_binds(
+        &mut self,
+        sql: &str,
+        language: ParseLanguage,
+    ) -> Option<ExactProbeHit> {
         self.tick += 1;
         let tick = self.tick;
-        if let Some(entry) = self.entries.get_mut(sql) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(sql)
+            .filter(|entry| entry.language == language)
+        {
             self.hits += 1;
             entry.tick = tick;
             return Some((
@@ -104,10 +142,18 @@ impl TextCache {
         None
     }
 
-    pub(super) fn probe_norm(&mut self, norm_sql: &str) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
+    pub(super) fn probe_norm(
+        &mut self,
+        norm_sql: &str,
+        language: ParseLanguage,
+    ) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
         self.tick += 1;
         let tick = self.tick;
-        if let Some(entry) = self.norm_entries.get_mut(norm_sql) {
+        if let Some(entry) = self
+            .norm_entries
+            .get_mut(norm_sql)
+            .filter(|entry| entry.language == language)
+        {
             entry.tick = tick;
             return Some((Arc::clone(&entry.parsed), Arc::clone(&entry.text)));
         }
@@ -117,6 +163,7 @@ impl TextCache {
     pub(super) fn insert_norm(
         &mut self,
         norm_sql: &str,
+        language: ParseLanguage,
         parsed: &Arc<ParsedStatement>,
     ) -> Arc<str> {
         let text: Arc<str> = Arc::from(norm_sql);
@@ -128,6 +175,7 @@ impl TextCache {
         self.tick += 1;
         let tick = self.tick;
         if let Some(existing) = self.norm_entries.get_mut(norm_sql) {
+            existing.switch_language(language);
             existing.parsed = Arc::clone(parsed);
             existing.text = Arc::clone(&text);
             existing.tick = tick;
@@ -137,6 +185,7 @@ impl TextCache {
         self.norm_entries.insert(
             norm_sql.to_string(),
             TextCacheEntry {
+                language,
                 parsed: Arc::clone(parsed),
                 text: Arc::clone(&text),
                 norm_binds: None,
@@ -165,6 +214,7 @@ impl TextCache {
     pub(super) fn insert_normalized_exact(
         &mut self,
         exact_sql: &str,
+        language: ParseLanguage,
         norm_text: Arc<str>,
         parsed: &Arc<ParsedStatement>,
         norm_binds: Arc<[Value]>,
@@ -176,6 +226,7 @@ impl TextCache {
         self.tick += 1;
         let tick = self.tick;
         if let Some(existing) = self.entries.get_mut(exact_sql) {
+            existing.switch_language(language);
             existing.parsed = Arc::clone(parsed);
             existing.text = norm_text;
             existing.norm_binds = Some(norm_binds);
@@ -186,6 +237,7 @@ impl TextCache {
         self.entries.insert(
             exact_sql.to_string(),
             TextCacheEntry {
+                language,
                 parsed: Arc::clone(parsed),
                 text: norm_text,
                 norm_binds: Some(norm_binds),
@@ -199,7 +251,13 @@ impl TextCache {
         self.evict_within_limits();
     }
 
-    pub(super) fn insert(&mut self, sql: &str, text: Arc<str>, parsed: &Arc<ParsedStatement>) {
+    pub(super) fn insert(
+        &mut self,
+        sql: &str,
+        language: ParseLanguage,
+        text: Arc<str>,
+        parsed: &Arc<ParsedStatement>,
+    ) {
         let estimated = Self::estimate(sql);
         if estimated > Self::MAX_BYTES {
             return; // oversized keys are never cached
@@ -208,6 +266,7 @@ impl TextCache {
         self.tick += 1;
         let tick = self.tick;
         if let Some(existing) = self.entries.get_mut(sql) {
+            existing.switch_language(language);
             existing.parsed = Arc::clone(parsed);
             existing.text = text;
             existing.norm_binds = None;
@@ -218,6 +277,7 @@ impl TextCache {
         self.entries.insert(
             sql.to_string(),
             TextCacheEntry {
+                language,
                 parsed: Arc::clone(parsed),
                 text,
                 norm_binds: None,
@@ -253,7 +313,9 @@ impl TextCache {
         query: &sqlparser::ast::Query,
         config: &LanguageState,
     ) -> Arc<QueryColumnUsage> {
+        let language = parse_language(config);
         if let Some(entry) = self.entries.get(sql).or_else(|| self.norm_entries.get(sql))
+            && entry.language == language
             && let Some(usage) = &entry.usage
         {
             let usage = Arc::clone(usage);
@@ -359,7 +421,8 @@ impl Session {
         if self.instrumentation.controls.disable_cache {
             return Ok(Arc::new(parse_statement(sql, self.language.dialect)?));
         }
-        if let Some(parsed) = self.text_cache.parsed(key) {
+        let language = parse_language(&self.language);
+        if let Some(parsed) = self.text_cache.parsed(key, language) {
             self.instrumentation
                 .stats
                 .count(&self.instrumentation.stats.parse_cache_hits, 1);
@@ -368,7 +431,7 @@ impl Session {
         let parsed = Arc::new(parse_statement(sql, self.language.dialect)?);
         // Account statements can carry a password; keep no copy of their text.
         if parsed.account.is_none() {
-            self.text_cache.insert(key, Arc::from(sql), &parsed);
+            self.text_cache.insert(key, language, Arc::from(sql), &parsed);
         }
         Ok(parsed)
     }
