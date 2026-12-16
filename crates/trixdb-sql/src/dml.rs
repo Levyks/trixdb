@@ -2062,7 +2062,7 @@ fn strip_subquery_conjuncts(expr: &BoundExpr) -> Option<BoundExpr> {
 /// Reuses the statement transaction and a pre-mutation frozen read view so
 /// subqueries observe statement-start consistency without needing a side txn.
 struct DmlSubqueryEval<'a> {
-    specs: Vec<crate::subquery_runner::ScalarSubquerySpec>,
+    specs: Vec<std::sync::Arc<crate::subquery_runner::ScalarSubquerySpec>>,
     frozen: &'a std::sync::Arc<FrozenReadView>,
     catalog_pin: std::sync::Arc<crate::catalog::CatalogState>,
     storage: Option<&'a Storage>,
@@ -2091,7 +2091,12 @@ impl<'a> DmlSubqueryEval<'a> {
     ) -> Result<Self, DbError> {
         let catalog_pin = std::sync::Arc::new(catalog.with_security_of(catalog));
         let mut specs = Vec::with_capacity(captures.len());
+        let generation = catalog.generation();
         for capture in captures {
+            if let Some(spec) = capture.compiled.spec(generation) {
+                specs.push(spec);
+                continue;
+            }
             let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let probe_ctx = ReadContext {
                 txn: probe_txn,
@@ -2118,7 +2123,7 @@ impl<'a> DmlSubqueryEval<'a> {
             let usage = analyze_query_column_usage(&capture.query, config.dialect);
             let probe_logical = crate::planner::bind::bind_query(&capture.query, &probe_ctx, &usage)?;
             // The probe already reported any bind error.
-            let program = crate::planner::QueryProgram::compile(&capture.query, &probe_ctx, &usage)
+            let program = crate::planner::QueryProgram::compile_body(&capture.query, &probe_ctx, &usage)
                 .ok()
                 .flatten()
                 .map(std::sync::Arc::new);
@@ -2142,7 +2147,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 )
                 .map(std::sync::Arc::new)
             };
-            specs.push(crate::subquery_runner::ScalarSubquerySpec {
+            let spec = std::sync::Arc::new(crate::subquery_runner::ScalarSubquerySpec {
                 routine: None,
                 query: (*capture.query).clone(),
                 outer_scope: capture.outer_scope.clone(),
@@ -2154,6 +2159,8 @@ impl<'a> DmlSubqueryEval<'a> {
                 program,
                 simple_plan,
             });
+            capture.compiled.keep_spec(generation, &spec);
+            specs.push(spec);
         }
         let n = specs.len();
         Ok(Self {

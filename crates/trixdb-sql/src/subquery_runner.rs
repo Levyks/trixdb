@@ -90,13 +90,13 @@ impl ScalarSubquerySpec {
 
 /// The engine implementation of the subquery port.
 pub(crate) struct AstSubqueryRunner {
-    specs: Vec<ScalarSubquerySpec>,
+    specs: Vec<std::sync::Arc<ScalarSubquerySpec>>,
     runtime: ScalarSubqueryRuntime,
     txn: std::sync::Mutex<Option<trixdb_storage::Transaction>>,
 }
 
 impl AstSubqueryRunner {
-    pub(crate) fn new(specs: Vec<ScalarSubquerySpec>, runtime: ScalarSubqueryRuntime) -> Self {
+    pub(crate) fn new(specs: Vec<std::sync::Arc<ScalarSubquerySpec>>, runtime: ScalarSubqueryRuntime) -> Self {
         Self {
             specs,
             runtime,
@@ -107,6 +107,7 @@ impl AstSubqueryRunner {
     fn spec(&self, slot: usize) -> Result<&ScalarSubquerySpec, DbError> {
         self.specs
             .get(slot)
+            .map(|spec| &**spec)
             .ok_or_else(|| DbError::Internal(format!("scalar subquery slot {slot} out of range")))
     }
 }

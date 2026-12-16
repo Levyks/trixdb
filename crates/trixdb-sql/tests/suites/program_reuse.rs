@@ -184,3 +184,16 @@ fn view_and_locking_queries_compile_once_and_see_later_rows() {
         .unwrap();
     assert_ne!(rows(&mut session, count, &[Value::Int64(1)]), before);
 }
+
+#[test]
+fn repeated_executions_reuse_the_compiled_subquery_body() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    for sql in [SUBQUERIES[0], SUBQUERIES[1]] {
+        session.reset_plan_stats();
+        for value in binds() {
+            rows(&mut session, sql, &[value]);
+        }
+        assert_eq!(session.plan_stats().subquery_compiles, 1, "{sql}");
+    }
+}

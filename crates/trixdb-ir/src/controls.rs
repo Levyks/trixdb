@@ -80,6 +80,8 @@ pub struct PlanStats {
     pub program_uncacheable: AtomicU64,
     /// Executions opened from a compiled query program.
     pub program_opens: AtomicU64,
+    /// Captured subquery bodies compiled into a program.
+    pub subquery_compiles: AtomicU64,
 }
 
 impl PlanStats {
@@ -116,7 +118,8 @@ impl PlanStats {
             program_fallbacks,
             program_compiles,
             program_uncacheable,
-            program_opens
+            program_opens,
+            subquery_compiles
         )
     }
 
@@ -142,6 +145,7 @@ impl PlanStats {
             &self.program_compiles,
             &self.program_uncacheable,
             &self.program_opens,
+            &self.subquery_compiles,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -171,6 +175,7 @@ pub struct PlanStatsSnapshot {
     pub program_compiles: u64,
     pub program_uncacheable: u64,
     pub program_opens: u64,
+    pub subquery_compiles: u64,
 }
 
 /// Session-owned instrumentation bundle threaded through planning and scan

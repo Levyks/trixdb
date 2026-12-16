@@ -1,5 +1,7 @@
 //! Subquery AST detection and runtime evaluator construction.
 
+use std::sync::{Arc, OnceLock};
+
 use sqlparser::ast::Expr;
 use trixdb_core::{DataType, DbError};
 
@@ -8,7 +10,59 @@ use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSub
 use trixdb_ir::expr::{BoundExpr, SubqueryHandle};
 use crate::expr::ScalarSubqueryCapture;
 
+use super::semijoin::SemiJoinPlan;
 use super::{QueryProgram, ReadContext, analyze_query_column_usage, bind};
+
+/// Planning results of one captured subquery, each tied to the catalog
+/// generation it was derived under. Clones share it.
+#[derive(Clone, Default)]
+pub(crate) struct CompiledCapture {
+    spec: Arc<OnceLock<(u64, Arc<ScalarSubquerySpec>)>>,
+    semi_join: Arc<OnceLock<(u64, Option<Arc<SemiJoinPlan>>)>>,
+}
+
+impl CompiledCapture {
+    pub(crate) fn spec(&self, generation: u64) -> Option<Arc<ScalarSubquerySpec>> {
+        self.spec
+            .get()
+            .filter(|(compiled, _)| *compiled == generation)
+            .map(|(_, spec)| Arc::clone(spec))
+    }
+
+    /// Keep a spec whose body compiled to a program; any other shape depends
+    /// on the execution that planned it.
+    pub(crate) fn keep_spec(&self, generation: u64, spec: &Arc<ScalarSubquerySpec>) {
+        if spec.program.is_some() {
+            let _ = self.spec.set((generation, Arc::clone(spec)));
+        }
+    }
+
+    /// The semi-join form of this capture, `None` once it is known to have
+    /// none, derived by `derive` when nothing is kept for `generation`.
+    pub(super) fn semi_join(
+        &self,
+        generation: u64,
+        derive: impl FnOnce() -> Option<SemiJoinPlan>,
+    ) -> Option<Arc<SemiJoinPlan>> {
+        if let Some((compiled, plan)) = self.semi_join.get()
+            && *compiled == generation
+        {
+            return plan.clone();
+        }
+        let plan = derive().map(Arc::new);
+        let _ = self.semi_join.set((generation, plan.clone()));
+        plan
+    }
+}
+
+impl std::fmt::Debug for CompiledCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledCapture")
+            .field("spec", &self.spec.get().is_some())
+            .field("semi_join", &self.semi_join.get().is_some())
+            .finish()
+    }
+}
 
 /// Whether an AST expression contains a subquery anywhere.
 pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
@@ -67,7 +121,7 @@ pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
 pub(crate) fn build_subquery_specs(
     captures: &[ScalarSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
-) -> Result<(Vec<ScalarSubquerySpec>, Vec<DataType>), DbError> {
+) -> Result<(Vec<Arc<ScalarSubquerySpec>>, Vec<DataType>), DbError> {
     let storage = ctx.storage.clone().ok_or_else(|| {
         DbError::Unsupported("subqueries are not supported in this execution context".into())
     })?;
@@ -76,7 +130,19 @@ pub(crate) fn build_subquery_specs(
     })?;
     let mut specs = Vec::with_capacity(captures.len());
     let mut slot_types = Vec::with_capacity(captures.len());
+    let generation = ctx.catalog.generation();
+    // Plan controls change how a body compiles; nothing is kept under them.
+    let reusable = !ctx
+        .instr
+        .as_ref()
+        .is_some_and(|i| i.controls.disable_cache || i.controls.force_base_scan);
     for capture in captures {
+        if reusable && let Some(spec) = capture.compiled.spec(generation) {
+            slot_types.push(spec.data_type.clone());
+            specs.push(spec);
+            continue;
+        }
+        let kept = capture.compiled.clone();
         let routine = crate::routine::split_marker(&capture.query);
         let capture = &match routine.as_ref() {
             Some((_, args)) => ScalarSubqueryCapture {
@@ -84,6 +150,7 @@ pub(crate) fn build_subquery_specs(
                 outer_scope: capture.outer_scope.clone(),
                 first_row_only: false,
                 list: false,
+                compiled: Default::default(),
             },
             None => capture.clone(),
         };
@@ -119,11 +186,16 @@ pub(crate) fn build_subquery_specs(
         let program = if cache_disabled {
             None
         } else {
-            QueryProgram::compile(&capture.query, &probe_ctx, &probe_usage)
+            QueryProgram::compile_body(&capture.query, &probe_ctx, &probe_usage)
                 .ok()
                 .flatten()
                 .map(std::sync::Arc::new)
         };
+        if program.is_some()
+            && let Some(instr) = &ctx.instr
+        {
+            instr.stats.count(&instr.stats.subquery_compiles, 1);
+        }
         let (probe_schema, outer_read) = match &program {
             Some(program) => (program.output_schema().to_vec(), program.is_correlated()),
             None => {
@@ -155,7 +227,7 @@ pub(crate) fn build_subquery_specs(
             .map(std::sync::Arc::new)
         };
         slot_types.push(data_type.clone());
-        specs.push(ScalarSubquerySpec {
+        let spec = Arc::new(ScalarSubquerySpec {
             query: (*capture.query).clone(),
             outer_scope: capture.outer_scope.clone(),
             data_type,
@@ -167,6 +239,10 @@ pub(crate) fn build_subquery_specs(
             simple_plan,
             routine: routine.map(|(name, _)| name),
         });
+        if reusable {
+            kept.keep_spec(generation, &spec);
+        }
+        specs.push(spec);
     }
     Ok((specs, slot_types))
 }
@@ -199,7 +275,7 @@ pub(crate) fn build_subquery_evaluator(
     ctx: &ReadContext<'_, '_>,
 ) -> Result<(SubqueryHandle, Vec<DataType>), DbError> {
     let (specs, slot_types) = build_subquery_specs(captures, ctx)?;
-    let shapes = specs.iter().map(ScalarSubquerySpec::shape).collect();
+    let shapes = specs.iter().map(|spec| spec.shape()).collect();
     let runtime = subquery_runtime(ctx)?;
     let (cancel, budget) = (runtime.cancel.clone(), runtime.config.operator_budget_bytes);
     let runner = std::sync::Arc::new(AstSubqueryRunner::new(specs, runtime));

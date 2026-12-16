@@ -22,4 +22,7 @@ pub struct ScalarSubqueryCapture {
     pub first_row_only: bool,
     /// `IN` evaluation: every row of the single output column is wanted.
     pub list: bool,
+    /// What the planner derived from `query`, kept with the program that
+    /// captured it so later executions reuse it.
+    pub(crate) compiled: crate::planner::subquery::CompiledCapture,
 }

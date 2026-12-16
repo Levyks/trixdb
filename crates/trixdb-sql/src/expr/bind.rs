@@ -280,6 +280,7 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: false,
                     list: false,
+                    compiled: Default::default(),
                 });
                 // Type is refined by the planner's probe-plan rewrite before
                 // any consumer can observe it.
@@ -311,6 +312,7 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: false,
                     list: true,
+                    compiled: Default::default(),
                 });
                 Ok(BoundExpr::InSubquery {
                     expr: Box::new(needle),
@@ -373,6 +375,7 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: true,
                     list: false,
+                    compiled: Default::default(),
                 });
                 // EXISTS == the rewritten scalar IS NOT NULL; NOT EXISTS
                 // inverts. Both ride the ordinary IsNull machinery.

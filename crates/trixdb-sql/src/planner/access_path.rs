@@ -443,10 +443,15 @@ fn lower_node(
                             &slot_types,
                             &evaluator,
                         )?;
-                        let usage = super::analyze_query_column_usage(&plan.query, ctx.config.dialect);
-                        let logical = super::bind::bind_query(&plan.query, ctx, &usage)?;
-                        let logical = trixdb_planner::simplify::optimize_logical(logical);
-                        let inner = lower_query(&logical, ctx, &usage, frame)?.plan;
+                        let inner = match &plan.program {
+                            Some(program) => program.lower(ctx, frame)?.plan,
+                            None => {
+                                let logical =
+                                    super::bind::bind_query(&plan.query, ctx, &plan.usage)?;
+                                let logical = trixdb_planner::simplify::optimize_logical(logical);
+                                lower_query(&logical, ctx, &plan.usage, frame)?.plan
+                            }
+                        };
                         semi_joins.push((inner, plan, fallback));
                     }
                 }
@@ -493,8 +498,8 @@ fn lower_node(
                 plan = PhysicalPlan::SemiJoin {
                     input: Box::new(plan),
                     inner: Box::new(inner),
-                    probes: semi.probes,
-                    types: semi.types,
+                    probes: semi.probes.clone(),
+                    types: semi.types.clone(),
                     negated: semi.negated,
                     needle: semi.needle,
                     fallback,

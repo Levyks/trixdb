@@ -35,20 +35,40 @@ impl QueryProgram {
         ctx: &ReadContext<'_, '_>,
         usage: &QueryColumnUsage,
     ) -> Result<Option<Self>, DbError> {
-        let logical = bind::bind_query_template(query, ctx, usage)?;
+        let program = Self::compile_body(query, ctx, usage)?;
         if let Some(instr) = &ctx.instr {
-            let counter = if logical.is_some() {
+            let counter = if program.is_some() {
                 &instr.stats.program_compiles
             } else {
                 &instr.stats.program_uncacheable
             };
             instr.stats.count(counter, 1);
         }
+        Ok(program)
+    }
+
+    /// [`Self::compile`] for a block of an enclosing statement, which is not
+    /// counted as a statement program.
+    pub(crate) fn compile_body(
+        query: &Query,
+        ctx: &ReadContext<'_, '_>,
+        usage: &QueryColumnUsage,
+    ) -> Result<Option<Self>, DbError> {
+        let logical = bind::bind_query_template(query, ctx, usage)?;
         Ok(logical.map(|logical| Self {
             catalog_generation: ctx.catalog.generation(),
             logical: simplify::optimize_logical(logical),
             usage: usage.clone(),
         }))
+    }
+
+    /// The physical plan of one execution inside an enclosing block's plan.
+    pub(crate) fn lower(
+        &self,
+        ctx: &ReadContext<'_, '_>,
+        frame: &Frame<'_>,
+    ) -> Result<physical::PhysicalQuery, DbError> {
+        access_path::lower_query(&self.logical, ctx, &self.usage, frame)
     }
 
     /// Result columns of every execution of this program.

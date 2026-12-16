@@ -14,14 +14,20 @@ use trixdb_ir::Scope;
 use super::access_path::lookup_types_exactly_compatible;
 use super::bind::collect_ast_conjuncts;
 use super::subquery::expr_has_subquery_syntax;
-use super::{ReadContext, object_name_parts, resolve_schema_name};
+use super::{
+    QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, object_name_parts,
+    resolve_schema_name,
+};
 
 /// A subquery predicate expressed as "read `query` once, then look outer rows
 /// up in the result".
-pub(super) struct SemiJoinPlan {
+pub(crate) struct SemiJoinPlan {
     /// The subquery without its correlation: it selects the correlated inner
     /// columns, then the `IN` column.
     pub(super) query: Query,
+    /// `query` compiled once; `None` when each execution has to bind it.
+    pub(super) program: Option<QueryProgram>,
+    pub(super) usage: QueryColumnUsage,
     /// Outer values matched against those columns, position by position.
     pub(super) probes: Vec<BoundExpr>,
     pub(super) types: Vec<DataType>,
@@ -49,7 +55,7 @@ pub(super) fn decorrelate(
     conjunct: &BoundExpr,
     captures: &[ScalarSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
-) -> Option<SemiJoinPlan> {
+) -> Option<std::sync::Arc<SemiJoinPlan>> {
     let (capture, needle, negated) = match conjunct {
         // EXISTS is bound as `(SELECT 1 ...) IS NOT NULL`.
         BoundExpr::IsNull { expr, negated } => {
@@ -77,6 +83,19 @@ pub(super) fn decorrelate(
         }
         _ => return None,
     };
+    capture
+        .compiled
+        .semi_join(ctx.catalog.generation(), || {
+            derive(capture, needle, negated, ctx)
+        })
+}
+
+fn derive(
+    capture: &ScalarSubqueryCapture,
+    needle: Option<&BoundExpr>,
+    negated: bool,
+    ctx: &ReadContext<'_, '_>,
+) -> Option<SemiJoinPlan> {
     let mut query = (*capture.query).clone();
     if query.with.is_some()
         || query.order_by.is_some()
@@ -231,8 +250,15 @@ pub(super) fn decorrelate(
     });
     select.projection = columns;
     select.selection = local;
+    let usage = analyze_query_column_usage(&query, ctx.config.dialect);
+    // A compile error is reported by the bind of the execution that follows.
+    let program = QueryProgram::compile_body(&query, ctx, &usage)
+        .ok()
+        .flatten();
     Some(SemiJoinPlan {
         query,
+        program,
+        usage,
         probes,
         types,
         negated,
