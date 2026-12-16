@@ -2,17 +2,18 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire`, `round2-lang` and `round3-small` were merged and reconciled. 54 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `b80b461` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
+**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire`, `round2-lang` and `round3-small` were merged and reconciled. 57 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `b80b461` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
 
 ## Final state of the source pass
 
 **Nothing in this campaign was compiled, built, formatted, tested, benchmarked, served or checked by script.** A checked box means implemented, reached from a production caller and read in source. It is not runtime evidence. The per-assignment reports in [reports](reports/) are kept as claims; where they disagree with a box or a gap line, this record decides.
 
-- **Checked.** 54 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 36 of the other 52: G05.A-C, G07.B, G07.D, G10.A-C, G11.A-D, G12.A-D, G13.A-C, G17.A-D, G18.A-C, G19.A-D, G20.A, G20.C, F1-F4.
+- **Checked.** 57 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 39 of the other 52: G05.A-C, G07.B, G07.D, G08.C, G10.A-C, G11.A-D, G12.A-D, G13.A-C, G14.A, G14.C, G17.A-D, G18.A-C, G19.A-D, G20.A, G20.C, F1-F4.
 - **Still open from the `cd6c484` handoff.** None. G18.C and G19.B were closed by the round-two language pass; G05.C, G11.C and G20.C by the earlier round-two merges.
 - **Merge review.** G20.B (LOB locators for compact thin clients only) is unchecked; see its gap line.
 - **Earlier approvals.** None reopened. G09.C needed a repair (e115b7c). The 4x and G06 approvals were not re-reviewed line by line.
 - **Pre-G08 revision.** `b773fc0`, with `bench/patches/build-fix-principal-name.patch` and `bench/patches/tools/pre-g08-api.patch`; never built.
+- **Closed after the merges.** G08.C, G14.A and G14.C, in `eeda636`, `a85742c`, `408c911` and `5bf6322`; unrun. New risks: the hand-edited epoch 5 exception baseline, verbatim definition text (dictionary views now show the client's spelling), splicing in PL/SQL embedded SQL, and reserved `TRIX$`/`TRIXDB$` names in client SQL.
 - **Sibling.** `../tnswire`, local branch `trixdb-v2`, commit `b80b461` required (socket write observer on top of `c484b19`: LOB locators and chunked reads; includes `98d81f4`, `ServerConfig::write_timeout` and unarmed `CancelToken`). Not pushed.
 - **Lockfiles.** `Cargo.lock` and `bench/Cargo.lock` do not match the manifests (new crates, dependency edges and the vendored `vendor/opensrv-mysql` path dependency), so `--locked` commands fail until they are regenerated.
 - **Unresolved risks.** (1) No code since `6e61bfe` has been type-checked, so expect compile errors in several crates, most likely around moved modules, async `Send` bounds and borrows. (2) Behavior changes unconfirmed against vendors: `MERGE`/`INSERT ALL` fire triggers, parent-key `UPDATE` no longer cascades deletes, defaults and views follow the caller's NLS settings, views bind as templates. (3) `Domain::enforce` refuses values the old code passed through; reopen of existing data is unexercised. (4) The catalog copy upgrade builds the whole copy in one in-memory transaction, so a store larger than memory cannot be upgraded; it has never run on a real store. (5) `graph-exceptions.json` is unverified. (6) Partitioned inserts repeat partition creation per row (known engine defect). (7) The round-two and round-three merges were reconciled by reading only. (8) The statement registries charge an estimate against a 16 MiB default.
@@ -154,7 +155,7 @@ Items that need a live reference run before they can be claimed; until then they
   - Witness `review/roadmap/depgraph/tests/test_graph.py` (32 tests; include `test_cli_fails_then_passes_with_exceptions_then_stale_and_increase`, `test_forbidden_direct_package_edge`, `test_forbidden_transitive_tokio`, `test_c_backed_engine`, `test_facade_reexport_allowlist`, `test_rules_equal_g08_table`, `test_stale_exception`, `test_count_increase_over_recorded_max`, `test_unmapped_module_fails`) with the negative fixtures under `depgraph/tests/fixtures/`; integrator selftest 32 passed; `graph.py check` exit 0 at 6a1ccf7 with 154 tracked exceptions (package-edge 4, external-dependency 1, closure-forbidden 12, module-edge 102, module-external 12, facade-reexport 23), re-run by the recorder at 6a1ccf7.
   - Review 6dd90b8 (rules at 6a1ccf7) REV-G08A, Opus ACCEPT
 - [ ] **G08.B** Move shared types and their consumers
-  - Gap: binder, access-path lowering, cost, dictionary providers, procedural runtime and session ownership remain in `trixdb-sql`; `trixdb-engine` still re-exports them.
+  - Gap: binder, access-path lowering, cost, dictionary providers, procedural runtime and session ownership remain in `trixdb-sql`; `trixdb-engine` still forwards to it (`package-edge:trixdb-engine->trixdb-sql`). Waits on G14.B and G15/G16.
 - [x] **G08.C** Enforce forbidden edges and feature isolation
   - Path `.github/workflows/architecture.yml` -> `review/roadmap/graph.py check` (`depgraph/{cargo_graph,enforce,modules}.py`, `rules.json`) plus `cargo check` of every facade feature set and wasm32 -> a forbidden edge, hidden Tokio, unlisted facade export or unexcepted violation fails the job. catalog no longer depends on ir; both servers and the facade reach storage, the frontends and `trixdb-sql` only through `trixdb-engine`; value functions raise `DbError::Function`.
   - Previous No CI; catalog -> ir, servers -> `trixdb-sql` and the dialect crates, TNS -> `sqlparser`, facade -> storage, 36 Oracle-numbered raises in `trixdb-ir`, and 23 per-item facade exceptions.
@@ -278,7 +279,7 @@ Items that need a live reference run before they can be claimed; until then they
   - Witness `stored_text` and `origin` unit tests, `client_text_cannot_spell_a_grammar_marker`, `crates/trixdb/tests/g14_source.rs`; all unrun. Extensions stay side structures keyed by statement or column name; a definition with no source text (engine-built identity defaults) is formatted. Records written by earlier builds keep their formatted text.
   - Review SOURCE crates/trixdb-sql/src/stored_text.rs expression
 - [ ] **G14.D** Typed virtual relations
-  - Gap: no filter pushdown; providers stay in `trixdb-sql/src/sysrel`.
+  - Gap: `system_relation` scans with no projection and no filter (`planner/compiled.rs`), and the providers stay in `trixdb-sql/src/sysrel`. Moving them into the frontend crates needs a host port for `security::Access`, view and unit validity, trigger headers and partition scans.
 
 ## [G15 — Finish the typed relational IR](../G15.md)
 
