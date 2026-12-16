@@ -27,11 +27,13 @@ use trixdb_rowstore::values::coerce_column;
 
 #[cfg(feature = "test-support")]
 pub mod stats {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::cell::Cell;
 
-    static INDEX_BUILDS: AtomicU64 = AtomicU64::new(0);
-    static HEADER_COMPILES: AtomicU64 = AtomicU64::new(0);
-    static BODY_COMPILES: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static INDEX_BUILDS: Cell<u64> = const { Cell::new(0) };
+        static HEADER_COMPILES: Cell<u64> = const { Cell::new(0) };
+        static BODY_COMPILES: Cell<u64> = const { Cell::new(0) };
+    }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct TriggerStats {
@@ -41,29 +43,29 @@ pub mod stats {
     }
 
     pub fn reset() {
-        INDEX_BUILDS.store(0, Ordering::Release);
-        HEADER_COMPILES.store(0, Ordering::Release);
-        BODY_COMPILES.store(0, Ordering::Release);
+        INDEX_BUILDS.with(|cell| cell.set(0));
+        HEADER_COMPILES.with(|cell| cell.set(0));
+        BODY_COMPILES.with(|cell| cell.set(0));
     }
 
     pub fn snapshot() -> TriggerStats {
         TriggerStats {
-            index_builds: INDEX_BUILDS.load(Ordering::Acquire),
-            header_compiles: HEADER_COMPILES.load(Ordering::Acquire),
-            body_compiles: BODY_COMPILES.load(Ordering::Acquire),
+            index_builds: INDEX_BUILDS.with(Cell::get),
+            header_compiles: HEADER_COMPILES.with(Cell::get),
+            body_compiles: BODY_COMPILES.with(Cell::get),
         }
     }
 
     pub(super) fn index_built() {
-        INDEX_BUILDS.fetch_add(1, Ordering::AcqRel);
+        INDEX_BUILDS.with(|cell| cell.set(cell.get().saturating_add(1)));
     }
 
     pub(super) fn header_compiled() {
-        HEADER_COMPILES.fetch_add(1, Ordering::AcqRel);
+        HEADER_COMPILES.with(|cell| cell.set(cell.get().saturating_add(1)));
     }
 
     pub(super) fn body_compiled() {
-        BODY_COMPILES.fetch_add(1, Ordering::AcqRel);
+        BODY_COMPILES.with(|cell| cell.set(cell.get().saturating_add(1)));
     }
 }
 
