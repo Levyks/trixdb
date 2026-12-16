@@ -532,7 +532,7 @@ def run(args: argparse.Namespace) -> int:
         "limitations": [
             "Quick and representative measurements are real host measurements, not a full release qualification grid; heavy 1M/10k-row/1000-partition points were not run.",
             "Instrumented build enables trixdb-sql/trixdb-engine test-support and trixdb-core/stage-profile; trixdb-storage join-profile is disabled, so storage_profile remains null with a reason.",
-            "Missing production hooks: visited cells, applied bytes and publication lock acquisition duration have no counter; see missing_counters.",
+            "Missing production hooks: visited cells, applied bytes and publication-lock acquisition wait have no counter; publication-lock-held duration is the stage-profile Publication span; see missing_counters.",
             "p99 verdicts need >=1000 requests per run; quick runs use 40 requests per thread, so the replica comparison is a pipeline/reproducibility check, not a regression claim.",
             "A discarded warmup process precedes the three alternating default/instrument pairs; an earlier attempt without it showed cold/order bias and was discarded.",
             "Power policy and background load were queried at manifest time; other workers may toggle build load outside the short timing window (recorded in host.background).",
