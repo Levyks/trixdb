@@ -694,3 +694,52 @@ mod encoder_tests {
         assert!(ColumnEncoder::new(&meta(&"x".repeat(64 * 1024 + 1), DataType::Int64, true)).is_err());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Byte fixtures for NULL, exact numerics, embedded zeros and a long
+    /// heading (G20.B).
+    #[test]
+    fn descriptors_and_encoded_values_agree_byte_for_byte() {
+        let heading = "h".repeat(300);
+        let schema = [
+            ColumnMeta::new(
+                heading.clone(),
+                DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+                true,
+            ),
+            ColumnMeta::new("b", DataType::Bytes, true),
+        ];
+        let encoder = RowEncoder::new(&schema).unwrap();
+        assert_eq!(encoder.columns()[0].column, heading);
+        assert_eq!(encoder.columns()[0].coltype, ColumnType::MYSQL_TYPE_NEWDECIMAL);
+
+        let exact = "12345678901234567890.000000001";
+        let cells = encoder
+            .encode_row(vec![
+                Value::Decimal(exact.parse().unwrap()),
+                Value::Bytes(vec![0, 1, 0]),
+            ])
+            .unwrap();
+        let mut text = Vec::new();
+        for cell in &cells {
+            cell.to_mysql_text(&mut text).unwrap();
+        }
+        let mut expected = vec![exact.len() as u8];
+        expected.extend_from_slice(exact.as_bytes());
+        expected.extend_from_slice(&[3, 0, 1, 0]);
+        assert_eq!(text, expected);
+
+        let null = encoder.encode_row(vec![Value::Null, Value::Null]).unwrap();
+        let mut bytes = Vec::new();
+        for cell in &null {
+            cell.to_mysql_text(&mut bytes).unwrap();
+        }
+        assert_eq!(bytes, [0xFB, 0xFB]);
+    }
+}
