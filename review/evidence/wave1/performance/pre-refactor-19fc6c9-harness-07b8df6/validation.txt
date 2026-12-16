@@ -1,0 +1,14 @@
+exit_code=0
+stdout:
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\warmup-discarded.json (42 samples, schema 1)
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\quick-default-1.json (42 samples, schema 1)
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\quick-default-2.json (42 samples, schema 1)
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\quick-default-3.json (42 samples, schema 1)
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\quick-instrumented-1.json (42 samples, schema 1)
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\quick-instrumented-2.json (42 samples, schema 1)
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\quick-instrumented-3.json (42 samples, schema 1)
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\quick-memory.json (42 samples, schema 1)
+ok: C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\grid-representative.json (13 samples, schema 1)
+
+stderr:
+

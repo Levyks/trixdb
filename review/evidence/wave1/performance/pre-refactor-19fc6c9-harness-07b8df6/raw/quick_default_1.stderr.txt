@@ -1,0 +1,12 @@
+layer matrix: PK read over 2000 rows
+layer matrix: write chain, 1 row(s) per transaction
+grid point projection=surv10
+grid point numeric=signed
+grid point writes=rows1
+grid point partition=p10_touch1
+  pt: table created, loading 100 rows over 10 partitions
+  pt: loaded
+grid point concurrency=workers2
+grid point environment=warm
+grid point client=embedded_owned
+wrote and re-validated C:\Users\Levyks\dev\libs\trixdb-wave1\workers\E\trixdb\review\evidence\wave1\performance\pre-refactor-19fc6c9-harness-07b8df6\raw\quick-default-1.json (42 samples, 3 unavailable records)

@@ -1,0 +1,147 @@
+{
+ "schema": 1,
+ "kind": "trixdb.wave1.performance-rejection-tests",
+ "generated_at_utc": "2026-12-16T18:49:49.399716+00:00",
+ "all_cases_rejected_as_expected": true,
+ "cases_tested": 13,
+ "cases_passed": 13,
+ "results": [
+  {
+   "case": "dirty_source",
+   "expected_rejection": "dirty-tree",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "dirty-tree: manifest source dirty='true'"
+   ]
+  },
+  {
+   "case": "dirty_harness",
+   "expected_rejection": "dirty-tree",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "dirty-tree: manifest harness dirty='true'"
+   ]
+  },
+  {
+   "case": "dirty_sibling",
+   "expected_rejection": "dirty-tree",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "dirty-tree: manifest tnswire dirty='true'"
+   ]
+  },
+  {
+   "case": "current_tree_dirty_live",
+   "expected_rejection": "dirty-tree",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "dirty-tree: current measured paths (engine+harness) are dirty: ['?? bench/.provenance-dirty-probe.tmp']"
+   ]
+  },
+  {
+   "case": "wire_pin_differs",
+   "expected_rejection": "wire-pin",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "wire-pin: expected clean wire pin '0000000000000000000000000000000000000000' is not a commit in sibling"
+   ]
+  },
+  {
+   "case": "engine_revision_differs_from_frozen_base",
+   "expected_rejection": "engine-delta",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "engine-tree: current HEAD engine paths aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4 differ from frozen base e82e64144bbf81bd0c8bbc37659e1c9288654e8cc33afdbc9feeabf4b6b0bc5e",
+    "engine-delta: warmup_discarded engine paths differ from frozen base 050d1fe3cbbdd9288063644fd5de832a6b707bbb: ['Cargo.lock', 'Cargo.toml', 'crates/trixdb-dialect-mysql/src/frontend_ops.rs', 'crates/trixdb-dialect-mysql/src/lib.rs', 'crates/trixdb-dialect-oracle/src/frontend_ops.rs', 'crates/trixdb-dialect-oracle/src/lib.rs', 'crates/trixdb-difftest/Cargo.toml', 'crates/trixdb-difftest/src/target.rs']",
+    "engine-tree: warmup_discarded engine tree aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4 differs from frozen base e82e64144bbf81bd0c8bbc37659e1c9288654e8cc33afdbc9feeabf4b6b0bc5e",
+    "engine-delta: quick_default_1 engine paths differ from frozen base 050d1fe3cbbdd9288063644fd5de832a6b707bbb: ['Cargo.lock', 'Cargo.toml', 'crates/trixdb-dialect-mysql/src/frontend_ops.rs', 'crates/trixdb-dialect-mysql/src/lib.rs', 'crates/trixdb-dialect-oracle/src/frontend_ops.rs', 'crates/trixdb-dialect-oracle/src/lib.rs', 'crates/trixdb-difftest/Cargo.toml', 'crates/trixdb-difftest/src/target.rs']",
+    "engine-tree: quick_default_1 engine tree aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4 differs from frozen base e82e64144bbf81bd0c8bbc37659e1c9288654e8cc33afdbc9feeabf4b6b0bc5e"
+   ]
+  },
+  {
+   "case": "workload_differs",
+   "expected_rejection": "workload-mismatch",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "workload-mismatch: quick_default_2 workload signature differs from warmup_discarded"
+   ]
+  },
+  {
+   "case": "missing_report",
+   "expected_rejection": "missing-report",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "missing-artifact: report quick_default_2 (review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-default-2.json) is not listed in manifest artifacts",
+    "missing-report: command quick_default_2 report review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-default-2.json does not exist"
+   ]
+  },
+  {
+   "case": "failed_report",
+   "expected_rejection": "failed-report",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "failed-report: command quick_instrumented_2 exit_code=1"
+   ]
+  },
+  {
+   "case": "failed_checksum",
+   "expected_rejection": "failed-report",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "failed-report: quick_default_3 sample Redb/pk_read/close/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10 checksum failed"
+   ]
+  },
+  {
+   "case": "harness_revision_differs",
+   "expected_rejection": "harness-revision",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "revision-mismatch: quick_default_1 harness revision '19fc6c9' differs from manifest measured_harness_revision '07b8df6f47dd871bbee34c5dd93b566a60740c68'",
+    "harness-revision: quick_default_1 harness bench tree 55c34ec857638eefc3d746c4797b2794cf10557d1644a8f41c5fa48e9a67dde3 differs from current clean bench tree 04bdd3c531d1b0106c21bba3cd4b074989ccef571995d68a1079d26e19579707"
+   ]
+  },
+  {
+   "case": "artifact_tamper",
+   "expected_rejection": "checksum: sha256 mismatch",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "checksum: sha256 mismatch review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-default-1.json: f336d57c32b10e96d8864d05b4abbc7339c987ce01bac2c100ea1a1fdf316bac != cdf263284c67122fec19dbb3def2ead9614c55417236c8d96c1eaa91c1659b88",
+    "checksum: size mismatch review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-default-1.json"
+   ]
+  },
+  {
+   "case": "sidecar_tamper",
+   "expected_rejection": "sidecar",
+   "rejected": true,
+   "matched_expected_reason": true,
+   "passed": true,
+   "failure_sample": [
+    "sidecar: manifest sha256 mismatch: ab151a468c4381c467768d46323d59ee76fe1b0537bd128498e251292b5b70c2 != 0000000000000000000000000000000000000000000000000000000000000000"
+   ]
+  }
+ ]
+}
