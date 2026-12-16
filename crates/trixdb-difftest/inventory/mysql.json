@@ -1712,7 +1712,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-ansi-quotes",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "case_ids": [
         "modes::ansi_quotes_default_double_quoted_string",
         "modes::ansi_quotes_enabled_double_quoted_identifier_errors",
@@ -1725,7 +1725,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
           "note": "source trace: SET SESSION sql_mode stores Value in LanguageState.system_variables; no parser/binder consumes sql_mode"
         },
         {
@@ -1756,7 +1756,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-no-backslash-escapes",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "case_ids": [
         "modes::no_backslash_escapes_literal_length",
         "modes::backslash_escapes_default_literal_length",
@@ -1768,7 +1768,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
           "note": "source trace: No sql_mode read in tokenizer; lexical lexis hard-codes backslash_escapes:true"
         },
         {
@@ -1825,7 +1825,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-high-not-precedence",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "case_ids": [
         "modes::high_not_precedence_default",
         "modes::high_not_precedence_enabled"
@@ -1835,7 +1835,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
           "note": "source trace: No mode-dependent parser precedence branch exists"
         }
       ],
@@ -1856,7 +1856,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-ignore-space",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "case_ids": [
         "modes::ignore_space_default_function_call",
         "modes::ignore_space_enabled_function_call"
@@ -1866,7 +1866,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
           "note": "source trace: No lexer/parser IGNORE_SPACE branch"
         }
       ],
@@ -1972,7 +1972,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-no-zero-date-no-zero-in-date",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "case_ids": [
         "modes::no_zero_date_disabled_accepts_zero",
         "modes::no_zero_date_default_rejects_zero",
@@ -1984,7 +1984,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
           "note": "source trace: No sql_mode inspection on date ingestion"
         }
       ],
@@ -2063,7 +2063,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-no-unsigned-subtraction",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "case_ids": [
         "modes::no_unsigned_subtraction_default",
         "modes::no_unsigned_subtraction_enabled"
@@ -2073,7 +2073,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
           "note": "source trace: No mode consumer in numeric binder/executor"
         }
       ],
@@ -2094,7 +2094,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-no-auto-value-on-zero",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "case_ids": [
         "modes::no_auto_value_on_zero_default",
         "modes::no_auto_value_on_zero_enabled"
@@ -2104,7 +2104,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
           "note": "source trace: AUTO_INCREMENT handling does not inspect sql_mode"
         }
       ],
@@ -2171,14 +2171,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "advertised_capability",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
           "note": "source trace: No alias table or expansion in source"
         }
       ],
@@ -2315,7 +2315,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/system-variables-server-system-variable-reference",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:29",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:29",
       "case_ids": [
         "meta::system_var_autocommit",
         "meta::system_var_sql_mode_has_strict",
@@ -2330,7 +2330,7 @@
       "implementation_trace": [
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:29",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:29",
           "note": "source trace: system_variable strips SESSION/GLOBAL/LOCAL prefixes and returns assigned map value or hard-coded defaults including SERVER_VERSION 8.4.0-trixdb"
         }
       ],
@@ -2413,7 +2413,7 @@
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:29",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:29",
           "note": "source trace: set_system_variable strips scope qualifier and writes single map; autocommit effect only in apply_autocommit_values branch"
         }
       ],
@@ -2615,7 +2615,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/10-3-1-character-set-repertoire-10-10-supported-character-sets-and-collations",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:53",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:99",
       "case_ids": [
         "charset::set_names_utf8_alias",
         "charset::set_names_utf8mb3_alias"
@@ -2625,7 +2625,7 @@
       "implementation_trace": [
         {
           "kind": "advertised_capability",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:53",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:99",
           "note": "source trace: No alias table; SET NAMES always writes utf8mb4"
         }
       ],
@@ -3938,7 +3938,7 @@
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:58",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:104",
           "note": "source trace: CollationId has Binary, Utf8mb4GeneralCi, Utf8mb4Bin; 0900 not modeled; default reported string only; MySQL text columns use CollationId::Binary"
         }
       ],
@@ -4161,14 +4161,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/10-10-supported-character-sets-and-collations-10-10-2-choosing-a-collation",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:58",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:104",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:58",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:104",
           "note": "source trace: No collation catalogue or validity table exists; @@collation_connection/server/database hard-coded to utf8mb4_0900_ai_ci"
         }
       ],
@@ -4605,7 +4605,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/7-1-15-mysql-server-time-zone-support-convert-tz-function",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:61",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:107",
       "case_ids": [
         "datetime_more::time_zone_session_offset",
         "datetime_more::convert_tz_function",
@@ -4616,7 +4616,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:61",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:107",
           "note": "source trace: SET time_zone stores system variable only; LanguageState.time_zone_minutes updated by Oracle ALTER SESSION, not MySQL SET; CONVERT_TZ not in MySQL builtin registry"
         },
         {
@@ -7181,7 +7181,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-2-15-10-order-by-clause-13-2-15-11-limit-clause",
-      "source_ref": "crates/trixdb-dialect-mysql/src/lib.rs:37",
+      "source_ref": "crates/trixdb-dialect-mysql/src/lib.rs:35",
       "case_ids": [
         "select::order_by_null_first",
         "select::order_by_null_desc",
@@ -7196,7 +7196,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-dialect-mysql/src/lib.rs:37",
+          "ref": "crates/trixdb-dialect-mysql/src/lib.rs:35",
           "note": "source trace: DialectSemantics null_ordering_ascending First/descending Last; bind_order_limit handles LIMIT/OFFSET binds"
         },
         {
@@ -7517,14 +7517,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-19-aggregate-functions-8-2-1-16-configuring-query-optimizer",
-      "source_ref": "crates/trixdb-sql/src/session/mod.rs:1090",
+      "source_ref": "crates/trixdb-sql/src/session/mod.rs:216",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mod.rs:1090",
+          "ref": "crates/trixdb-sql/src/session/mod.rs:216",
           "note": "source trace: Engine has spill policy/operator budget; corpus variants include fullscan but no MySQL-specific group/window equivalence run recorded"
         }
       ],
@@ -8323,7 +8323,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/auto-increment-handling-in-innodb-server-system-variable-reference",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:45",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:91",
       "case_ids": [
         "writes_advanced::auto_increment_increment_offset"
       ],
@@ -8332,7 +8332,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:45",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:91",
           "note": "source trace: Variables default 1 and assignments stored in generic map; DML identity allocation has no consumer"
         }
       ],
@@ -8496,7 +8496,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/savepoint-rollback-to-savepoint-release-savepoint-statements",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs:586",
+      "source_ref": "crates/trixdb-engine/src/transaction.rs:260",
       "case_ids": [
         "dml::savepoint_rollback",
         "transactions_visibility::savepoint_release_then_rollback",
@@ -8508,7 +8508,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/txn.rs:586",
+          "ref": "crates/trixdb-engine/src/transaction.rs:260",
           "note": "source trace: Session savepoint delegates to txn_scope stack and storage undo log; names uppercased; release truncates stack"
         }
       ],
@@ -8730,7 +8730,7 @@
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/mod.rs:1103",
+          "ref": "crates/trixdb-sql/src/session/mod.rs:470",
           "note": "source trace: DialectSemantics default_isolation Snapshot; effective_isolation uses session/txn isolation; ReadCommitted refreshes cut per statement; ForUpdateRuntime locks rows; other levels rejected"
         },
         {
@@ -8828,14 +8828,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-system-variable-reference-transaction-isolation",
-      "source_ref": "crates/trixdb-dialect-mysql/src/variables.rs:63",
+      "source_ref": "crates/trixdb-compiler-port/src/policy.rs:109",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "advertised_capability",
-          "ref": "crates/trixdb-dialect-mysql/src/variables.rs:63",
+          "ref": "crates/trixdb-compiler-port/src/policy.rs:109",
           "note": "source trace: variables.rs returns constant REPEATABLE-READ; SET TRANSACTION modifies txn_isolation not session variable"
         }
       ],
@@ -10176,7 +10176,7 @@
     {
       "id": "source-0009-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "entry_ids": [
         "MY02.ansi_quotes"
       ],
@@ -10186,7 +10186,7 @@
     {
       "id": "source-0010-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "entry_ids": [
         "MY02.no_backslash_escapes"
       ],
@@ -10206,7 +10206,7 @@
     {
       "id": "source-0012-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "entry_ids": [
         "MY02.high_not_precedence"
       ],
@@ -10216,7 +10216,7 @@
     {
       "id": "source-0013-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "entry_ids": [
         "MY02.ignore_space"
       ],
@@ -10246,7 +10246,7 @@
     {
       "id": "source-0016-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "entry_ids": [
         "MY02.zero_date_modes"
       ],
@@ -10266,7 +10266,7 @@
     {
       "id": "source-0018-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "entry_ids": [
         "MY02.no_unsigned_subtraction"
       ],
@@ -10276,7 +10276,7 @@
     {
       "id": "source-0019-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "entry_ids": [
         "MY02.no_auto_value_on_zero"
       ],
@@ -10296,7 +10296,7 @@
     {
       "id": "source-0021-advertised_variable_or_capability",
       "kind": "advertised_variable_or_capability",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:22",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:22",
       "entry_ids": [
         "MY02.mode_aliases_and_composites"
       ],
@@ -10336,7 +10336,7 @@
     {
       "id": "source-0025-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:29",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:29",
       "entry_ids": [
         "MY03.system_variables_defaults_readback"
       ],
@@ -10416,7 +10416,7 @@
     {
       "id": "source-0033-advertised_variable_or_capability",
       "kind": "advertised_variable_or_capability",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:53",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:99",
       "entry_ids": [
         "MY04.charset_aliases"
       ],
@@ -10776,7 +10776,7 @@
     {
       "id": "source-0069-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:58",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:104",
       "entry_ids": [
         "MY09.remaining_vendor_collations"
       ],
@@ -10866,7 +10866,7 @@
     {
       "id": "source-0078-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:61",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:107",
       "entry_ids": [
         "MY10.time_zones_and_dst"
       ],
@@ -11546,7 +11546,7 @@
     {
       "id": "source-0146-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-dialect-mysql/src/lib.rs:37",
+      "ref": "crates/trixdb-dialect-mysql/src/lib.rs:35",
       "entry_ids": [
         "MY20.ordering_limit_offset_binds"
       ],
@@ -11636,7 +11636,7 @@
     {
       "id": "source-0155-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/mod.rs:1090",
+      "ref": "crates/trixdb-sql/src/session/mod.rs:216",
       "entry_ids": [
         "MY21.aggregate_spill_and_plan_equivalence"
       ],
@@ -11836,7 +11836,7 @@
     {
       "id": "source-0175-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:45",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:91",
       "entry_ids": [
         "MY25.increment_and_offset_settings"
       ],
@@ -11886,7 +11886,7 @@
     {
       "id": "source-0180-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/txn.rs:586",
+      "ref": "crates/trixdb-engine/src/transaction.rs:260",
       "entry_ids": [
         "MY26.savepoints"
       ],
@@ -11976,7 +11976,7 @@
     {
       "id": "source-0189-advertised_variable_or_capability",
       "kind": "advertised_variable_or_capability",
-      "ref": "crates/trixdb-dialect-mysql/src/variables.rs:63",
+      "ref": "crates/trixdb-compiler-port/src/policy.rs:109",
       "entry_ids": [
         "MY27.isolation_variable_reporting"
       ],

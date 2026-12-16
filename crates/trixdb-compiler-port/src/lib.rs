@@ -14,8 +14,6 @@ pub mod bind_config;
 pub mod compiler;
 pub mod cursor;
 pub mod dml;
-pub mod mysql_diagnostics;
-pub mod oracle_diagnostics;
 pub mod effects;
 pub mod plsql;
 pub mod policy;

@@ -59,6 +59,16 @@ pub use trixdb_catalog::{
 pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
 /// One OUT value of a procedural block, with the session's cursor type.
 pub type VarValue = trixdb_dialect_oracle::plsql::VarValue<trixdb_engine::cursor::QueryCursor>;
+// Public result/cursor values owned by the engine, exposed through the SQL
+// facade surface for the existing public API.
+pub use trixdb_engine::cursor::{
+    BatchFailure, FetchLimits, FetchedBatch, OwnedRowIter, QueryCursor, value_cost,
+};
+pub use trixdb_engine::result::{
+    BatchMode, BindKind, BoundParam, ContextFingerprint, Description, Execution, MutationResult,
+    Outcome, ParameterMeta, ResultColumn, SessionStatus, StatementKind,
+};
+
 pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
 pub use prepared::{Prepared, StatementRef};
 pub use session::prepared::validate_bound_params;
@@ -75,14 +85,64 @@ pub use trixdb_storage::{
 
 /// Oracle client rendering of semantic conditions, for protocol adapters.
 pub mod oracle {
-    pub use trixdb_compiler_port::oracle_diagnostics::{code, diagnose, render, sqlerrm};
+    /// Profile marker accepted by the renderer entry points.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct OracleProfile;
+
+    pub fn diagnose(
+        error: &trixdb_core::DbError,
+        context: &trixdb_core::FaultContext,
+        _profile: &OracleProfile,
+    ) -> trixdb_core::Diagnostic {
+        crate::dialect::oracle::diagnose(error, context, &Default::default())
+    }
+
+    pub fn render(
+        fault: &trixdb_core::Fault,
+        _profile: &OracleProfile,
+    ) -> trixdb_core::Diagnostic {
+        crate::dialect::oracle::render(fault, &Default::default())
+    }
+
+    pub fn code(error: &trixdb_core::DbError) -> u32 {
+        crate::dialect::oracle::code(error)
+    }
+
+    pub fn sqlerrm(error: &trixdb_core::DbError) -> String {
+        crate::dialect::oracle::sqlerrm(error)
+    }
 }
 
 /// MySQL client rendering of semantic conditions, for protocol adapters.
 pub mod mysql {
-    pub use trixdb_compiler_port::mysql_diagnostics::{
-        EMITTED_CODES, code, diagnose, render, sqlstate,
-    };
+    /// Profile marker accepted by the renderer entry points.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct MysqlProfile;
+
+    pub const EMITTED_CODES: &[u16] = crate::dialect::mysql::EMITTED_CODES;
+
+    pub fn diagnose(
+        error: &trixdb_core::DbError,
+        context: &trixdb_core::FaultContext,
+        _profile: &MysqlProfile,
+    ) -> trixdb_core::Diagnostic {
+        crate::dialect::mysql::diagnose(error, context, &Default::default())
+    }
+
+    pub fn render(
+        fault: &trixdb_core::Fault,
+        _profile: &MysqlProfile,
+    ) -> trixdb_core::Diagnostic {
+        crate::dialect::mysql::render(fault, &Default::default())
+    }
+
+    pub fn code(error: &trixdb_core::DbError) -> u16 {
+        crate::dialect::mysql::code(error)
+    }
+
+    pub fn sqlstate(code: u16) -> &'static str {
+        crate::dialect::mysql::sqlstate(code)
+    }
 }
 
 /// Inspect a persisted storage catalog read-only through `trixdb-catalog` (G11.C).

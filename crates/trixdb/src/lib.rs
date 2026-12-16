@@ -130,14 +130,7 @@ pub use trixdb_sql::Durability;
 pub use trixdb_sql::LayoutMigrationReport;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 pub use trixdb_sql::ListenerAuth;
-pub use trixdb_engine::cursor::{
-    FetchLimits, FetchedBatch, OwnedRowIter, QueryCursor, value_cost,
-};
-pub use trixdb_engine::result::{
-    BatchFailure, BatchMode, BindKind, BoundParam, Description, Execution, MutationResult, Outcome,
-    ParameterMeta, ResultColumn, SessionStatus, StatementKind,
-};
-pub use trixdb_sql::{AuthenticatedIdentity, BindLabel, BindLayout, Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection, DEFAULT_PERSISTENT_LAYOUT, EngineOptions, LanguageState, Prepared, PrincipalLease, ScopeId, Session, SessionConfig, SpillPolicy, StatementRef, StorageLayout, SweepReport, TxnState, validate_bound_params};
+pub use trixdb_sql::{AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam, Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection, DEFAULT_PERSISTENT_LAYOUT, Description, EngineOptions, Execution, FetchLimits, FetchedBatch, LanguageState, MutationResult, Outcome, OwnedRowIter, ParameterMeta, Prepared, PrincipalLease, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig, SessionStatus, SpillPolicy, StatementKind, StatementRef, StorageLayout, SweepReport, TxnState, validate_bound_params, value_cost};
 pub use typed::{
     BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,
     execute_returning, query_one, query_optional, query_optional_scalar, query_scalar,

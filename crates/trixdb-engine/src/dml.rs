@@ -1888,30 +1888,31 @@ fn compile_insert_program_for_columns(
     for (index, column) in table.columns.iter().enumerate() {
         if let Some(default_sql) = &column.default_sql {
             let creation = column.default_creation.as_ref().unwrap_or(&table.creation);
-            let bound = compiler
-                .compile_column_default(
-                    catalog,
-                    &table,
-                    index,
-                    default_sql,
-                    creation,
-                    config,
-                    clock,
-                )
-                .map_err(|fault| {
-                    output.note_definition(
-                        format_args!("default of {}.{}", table.qualified_name(), column.name),
+            let bound = (|| -> Result<Vec<BoundExpr>, DbError> {
+                let bound = compiler
+                    .compile_column_default(
+                        catalog,
+                        &table,
+                        index,
                         default_sql,
-                        creation.dialect,
-                        fault.condition,
+                        creation,
+                        config,
+                        clock,
                     )
-                })
-                .and_then(|bound| {
-                    trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
-                })?
-                .into_iter()
-                .next()
-                .expect("one in one out");
+                    .map_err(|fault| fault.condition)?;
+                trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
+            })()
+            .map_err(|error| {
+                output.note_definition(
+                    format_args!("default of {}.{}", table.qualified_name(), column.name),
+                    default_sql,
+                    creation.dialect,
+                    error,
+                )
+            })?
+            .into_iter()
+            .next()
+            .expect("one in one out");
             defaults.push(Some(bound));
         } else {
             defaults.push(None);

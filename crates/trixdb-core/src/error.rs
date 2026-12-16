@@ -123,6 +123,9 @@ pub enum DbError {
     /// bounds where it may be constructed.
     #[error("ORA-{code:05}: {message}")]
     Oracle { code: u32, message: String },
+    /// MySQL system variable name that is not registered (ER_UNKNOWN_SYSTEM_VARIABLE).
+    #[error("unknown system variable: {0}")]
+    UnknownSystemVariable(String),
     /// Frontend-owned raw MySQL error; the mirror of [`DbError::Oracle`] for
     /// conditions that exist in the MySQL language alone (SIGNAL, MySQL-only
     /// statements and system variables).
