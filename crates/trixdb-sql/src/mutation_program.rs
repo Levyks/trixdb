@@ -3,8 +3,8 @@
 //!
 //! Parameters and dynamic session values stay as slots and are filled per
 //! execution. A statement whose binding reads something that moves between
-//! executions (the statement clock, a user variable) is remembered as such and
-//! bound on every execution.
+//! executions (a zoned clock, a user variable) is remembered as such and bound
+//! on every execution.
 
 use std::borrow::Cow;
 use std::fmt;

@@ -211,7 +211,7 @@ pub struct BoundAccess {
 impl BoundAccess {
     /// A path of the same template, such as its ordered walk, with these keys.
     pub fn keyed(&self, path: &AccessPath<usize>) -> AccessPath {
-        path.map(&mut |operand| self.keys[*operand].clone())
+        path.map(&mut |operand: &usize| self.keys[*operand].clone())
     }
 }
 
@@ -280,7 +280,7 @@ impl AccessTemplate {
             })
             .collect();
         Ok(Some(BoundAccess {
-            path: self.path.map(&mut |operand| keys[*operand].clone()),
+            path: self.path.map(&mut |operand: &usize| keys[*operand].clone()),
             partition_bounds,
             keys,
         }))
