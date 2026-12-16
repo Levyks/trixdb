@@ -2357,9 +2357,6 @@ impl Session {
             }
             std::borrow::Cow::Borrowed(_) => env,
         };
-        // One statement frame for binds and dynamic slots. Nested statements
-        // push their own frame and restore this one when they return.
-        let _statement_eval = crate::expr::StatementEvalGuard::install(binds, env.slots);
         let engine = env.engine;
         let config = env.config;
         let catalog_state = env.catalog;

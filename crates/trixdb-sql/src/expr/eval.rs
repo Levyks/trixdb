@@ -1,8 +1,6 @@
 //! Bound expression evaluation, type inference, and tree-rewriting utilities.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::sync::Arc;
 
 use trixdb_ir::{BinaryOp, UnaryOp};
 use trixdb_core::{DataType, DbError, Row, Value};
@@ -13,39 +11,6 @@ use super::coerce::compare_sql_values;
 use super::functions::{eval_scalar, scalar_data_type};
 use super::{AggregateFunc, AggregateSpec, BoundExpr, SequenceOp};
 
-
-struct StatementEvalFrame {
-    binds: Arc<[Value]>,
-    slots: Arc<trixdb_ir::RuntimeSlotFrame>,
-}
-
-thread_local! {
-    static STATEMENT_EVAL: RefCell<Vec<Arc<StatementEvalFrame>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Pins binds and runtime slots for every [`BoundExpr::eval`] on this thread.
-/// Nested statements push another frame and restore the parent on drop.
-pub struct StatementEvalGuard;
-
-impl StatementEvalGuard {
-    pub fn install(binds: &[Value], slots: &trixdb_ir::RuntimeSlotFrame) -> Self {
-        STATEMENT_EVAL.with(|stack| {
-            stack.borrow_mut().push(Arc::new(StatementEvalFrame {
-                binds: Arc::from(binds),
-                slots: Arc::new(slots.clone()),
-            }));
-        });
-        Self
-    }
-}
-
-impl Drop for StatementEvalGuard {
-    fn drop(&mut self) {
-        STATEMENT_EVAL.with(|stack| {
-            stack.borrow_mut().pop();
-        });
-    }
-}
 
 impl BoundExpr {
     /// Evaluate for a consumer that only reads the value using the unified D10
@@ -86,22 +51,11 @@ impl BoundExpr {
         }
     }
 
-    /// Evaluate with aggregate inputs only. Binds and runtime slots come from
-    /// the active [`StatementEvalGuard`] when one is installed on this thread.
+    /// Evaluate with aggregate inputs only. Operators own expressions whose
+    /// binds and session slots were filled in when they were built; use
+    /// [`Self::eval_ctx`] for an expression that still has slots.
     pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
-        let frame = STATEMENT_EVAL.with(|stack| stack.borrow().last().cloned());
-        match &frame {
-            Some(frame) => {
-                let ctx = trixdb_ir::EvalCtx {
-                    aggregate_values,
-                    binds: Some(frame.binds.as_ref()),
-                    slots: Some(frame.slots.as_ref()),
-                    subquery_runner: None,
-                };
-                self.eval_ctx(row, &ctx)
-            }
-            None => self.eval_ctx(row, &trixdb_ir::EvalCtx::from_aggregates(aggregate_values)),
-        }
+        self.eval_ctx(row, &trixdb_ir::EvalCtx::from_aggregates(aggregate_values))
     }
 
     /// Nested evaluation keeps binds, runtime slots, aggregates, and the subquery runner.
