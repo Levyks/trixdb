@@ -8,14 +8,15 @@ The Rust [memory template and fork API](crates/trixdb/src/lib.rs) already exists
 
 ## Current position
 
-**B1 complete; starting B2.** Branch `bindings` based on `c9bea31` (with `../tnswire` at `b17cff6c54f06025a0bb4ace2e47c4018aeb5d34`).
+**B1 and B2 complete; starting B3 and B4.** Branch `bindings` based on `c9bea31` (with `../tnswire` at `b17cff6c54f06025a0bb4ace2e47c4018aeb5d34`).
 
-- **B1 (Done):** `crates/trixdb-ffi` (standalone workspace pinning `boltffi = "=0.32.1"` + CLI `0.32.1`, depending exclusively on public `trixdb`) and `bindings/java/trixdb-native` (Maven, JDK 21). `cargo test --manifest-path crates/trixdb-ffi/Cargo.toml` (1/1) and `mvn test` (`B1NativeBridgeTest`, 5/5) pass on real in-memory and file-backed databases across both Oracle and MySQL profiles (prepared multi-key bind, typed NULL, structured error mapping, commit/rollback, file reopen, idempotent close, ABI version check). Dependency closure verified free of internal `trixdb-*` imports and all wire listeners/async runtimes (`tokio`, `smol`, `tnswire`, `opensrv-mysql`).
-- **MSVC note:** `boltffi pack java --deny-skipped` on Windows MSVC currently requires `LINK=/FORCE:MULTIPLE` because `/WHOLEARCHIVE:trixdb_ffi.lib` encounters duplicate `api-ms-win-core-synch-l1-2-0.dll` import descriptors from `windows-sys`.
+- **B1 (Done):** `crates/trixdb-ffi` (`boltffi = "=0.32.1"` + CLI `0.32.1`, public `trixdb` only) and `bindings/java/trixdb-native` pass Rust (`1/1`) and Java (`B1NativeBridgeTest`, `5/5`) across Oracle and MySQL profiles (in-memory + file reopen, multi-key prepared lookup, typed NULL, structured errors, rollback/commit, ABI check, verified listener-free closure).
+- **B2 (Done):** `bindings/java/trixdb-jdbc` implements `TrixDriver` (`META-INF/services/java.sql.Driver`), `TrixDataSource`, `TrixConnection`, `TrixStatement`, `TrixPreparedStatement`, `TrixResultSet`, `TrixResultSetMetaData`, `TrixParameterMetaData`, `TrixDatabaseMetaData`, `TrixSavepoint`, `TrixDatabaseRegistry`, `TrixEmbeddedDatabase`, and `TrixEmbeddedTemplate`. `B2JdbcDriverTest` (`12/12`) passes across Oracle and MySQL profiles (types, typed NULLs, batches + `BatchUpdateException` failure position, generated keys, autocommit transitions, savepoints, read-only, streaming `fetchSize`/early close/`maxRows`, lock-free `cancel()`, stable `SQLException` subclass mapping, independent + cross-dialect shared databases, conflicting file option rejection). Standalone external JAR discovery via `DriverManager` verified (`JAR_SMOKE_OK: TrixDB from-jar`).
+- **MSVC note:** `boltffi pack java --deny-skipped` on Windows MSVC currently requires `LINK=/FORCE:MULTIPLE` due to `/WHOLEARCHIVE:trixdb_ffi.lib` hitting duplicate `api-ms-win-core-synch-l1-2-0.dll` import descriptors from `windows-sys`.
 - **Outstanding engine facade requests:**
-  1. **Diagnostic renderer:** `trixdb` re-exports `Diagnostic`, `Fault`, and `DbError`, but does not export a `DbError`/`Fault -> Diagnostic` rendering function (`trixdb::diagnose(Dialect, &Fault) -> Diagnostic` or `Session::diagnose(&self, &DbError) -> Diagnostic`). Currently `trixdb-ffi` maps `DbError` variants to standard SQLSTATEs and Oracle/MySQL vendor codes directly; a facade renderer would eliminate duplicate vendor-code tables.
-  2. **Portable image API (for B7):** `Database` / `MemoryTemplate` do not yet expose logical image export/import (`to_image` / `from_image`).
-- **Next action:** Implement B2 (`bindings/java/trixdb-jdbc` driver, `DataSource`, JDBC contract, transaction semantics, savepoints, batches, generated keys, cancellation, and external-JAR discovery).
+  1. **Diagnostic renderer:** Export `DbError`/`Fault -> Diagnostic` on `trixdb::*` so vendor error codes/SQLSTATE stay single-source-of-truth with the engine.
+  2. **Portable image API (for B7):** Export logical image serialization/deserialization on `Database` / `MemoryTemplate`.
+- **Next action:** Complete B4 (`B4MemoryTemplateTest`) and B3 (`bindings/java/trixdb-spring-test` with Spring Boot, HikariCP, and Hibernate under both MySQL and Oracle dialects).
 
 ## Independent campaign
 

@@ -12,6 +12,7 @@
 
     <modules>
         <module>trixdb-native</module>
+        <module>trixdb-jdbc</module>
     </modules>
 
     <properties>
