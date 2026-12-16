@@ -3,11 +3,14 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DbError, Domain, Row, Value};
 
 use super::agg::AggState;
 use trixdb_ir::spec::{AggregateSpec, FrameBound, WindowFunc, WindowSpec};
-use super::{Executor, OperatorLimits, RowBuf, VolcanoExpr, estimate_row_bytes};
+use super::{
+    Executor, OperatorLimits, RowBuf, VolcanoExpr, compare_keys_for_sort, estimate_row_bytes,
+    sort_domain,
+};
 
 pub struct WindowExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
@@ -81,22 +84,32 @@ struct Keys {
     index: usize,
 }
 
-fn compare_partition(a: &Keys, b: &Keys) -> Ordering {
+/// The comparison domains of one window's partition and order keys.
+struct KeyDomains {
+    partition: Vec<Option<Domain>>,
+    order: Vec<Option<Domain>>,
+}
+
+fn compare_partition(domains: &KeyDomains, a: &Keys, b: &Keys) -> Ordering {
     a.partition
         .iter()
         .zip(&b.partition)
-        .map(|(x, y)| x.cmp_sort(y, false))
+        .zip(&domains.partition)
+        .map(|((x, y), domain)| compare_keys_for_sort(domain.as_ref(), x, y, false, false))
         .find(|o| o.is_ne())
         .unwrap_or(Ordering::Equal)
 }
 
-fn compare_order<E: VolcanoExpr>(spec: &WindowSpec<E>, a: &Keys, b: &Keys) -> Ordering {
-    for (i, key) in spec.order.iter().enumerate() {
+fn compare_order<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    domains: &KeyDomains,
+    a: &Keys,
+    b: &Keys,
+) -> Ordering {
+    for (i, (key, domain)) in spec.order.iter().zip(&domains.order).enumerate() {
         let (x, y) = (&a.order[i], &b.order[i]);
-        let ordering = match (x.is_null(), y.is_null()) {
-            (false, false) if key.desc => x.cmp_sort(y, key.nulls_first).reverse(),
-            _ => x.cmp_sort(y, key.nulls_first),
-        };
+        let ordering =
+            compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first);
         if ordering.is_ne() {
             return ordering;
         }
@@ -118,14 +131,28 @@ fn evaluate<E: VolcanoExpr>(spec: &WindowSpec<E>, rows: &[Row], limits: &mut Ope
             index,
         });
     }
-    keys.sort_by(|a, b| compare_partition(a, b).then_with(|| compare_order(spec, a, b)));
+    let domains = KeyDomains {
+        partition: spec
+            .partition
+            .iter()
+            .map(|key| sort_domain(&key.expr_type()))
+            .collect(),
+        order: spec
+            .order
+            .iter()
+            .map(|key| sort_domain(&key.expr.expr_type()))
+            .collect(),
+    };
+    keys.sort_by(|a, b| {
+        compare_partition(&domains, a, b).then_with(|| compare_order(spec, &domains, a, b))
+    });
 
     let mut out = vec![Value::Null; rows.len()];
     let mut work = 0u64;
     let mut start = 0;
     while start < keys.len() {
         let mut end = start + 1;
-        while end < keys.len() && compare_partition(&keys[start], &keys[end]).is_eq() {
+        while end < keys.len() && compare_partition(&domains, &keys[start], &keys[end]).is_eq() {
             end += 1;
         }
         let partition = &keys[start..end];
@@ -133,7 +160,7 @@ fn evaluate<E: VolcanoExpr>(spec: &WindowSpec<E>, rows: &[Row], limits: &mut Ope
         let mut peers = vec![(0, 0); partition.len()];
         let mut first = 0;
         for i in 1..=partition.len() {
-            if i == partition.len() || compare_order(spec, &partition[first], &partition[i]).is_ne()
+            if i == partition.len() || compare_order(spec, &domains, &partition[first], &partition[i]).is_ne()
             {
                 peers[first..i].fill((first, i));
                 first = i;

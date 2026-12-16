@@ -2,12 +2,12 @@
 
 use std::collections::VecDeque;
 
-use trixdb_core::{Decimal, ColumnMeta, DbError, Row, Value};
+use trixdb_core::{Decimal, ColumnMeta, DbError, Domain, Row, Value};
 
 use trixdb_core::numeric::NumericDomain;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
 use crate::volcano::{
-    compare_values_for_sort,
+    compare_keys_for_sort, sort_domain,
     Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
     key_domains_for_types, coerce_key_row, hash_key_row, key_rows_equal,
 };
@@ -246,6 +246,8 @@ pub struct SortExec {
     top: Option<usize>,
     input: Option<Box<dyn Executor>>,
     keys: Vec<SortKey>,
+    /// Each key's comparison domain, resolved once.
+    domains: Vec<Option<Domain>>,
     schema: Vec<ColumnMeta>,
     rows: VecDeque<Row>,
     initialized: bool,
@@ -257,11 +259,16 @@ pub struct SortExec {
 impl SortExec {
     pub fn new(input: Box<dyn Executor>, keys: Vec<SortKey>) -> Self {
         let schema = input.schema().to_vec();
+        let domains = keys
+            .iter()
+            .map(|key| sort_domain(&key.expr.data_type()))
+            .collect();
         Self {
             window: None,
             top: None,
             input: Some(input),
             keys,
+            domains,
             schema,
             rows: VecDeque::new(),
             initialized: false,
@@ -289,7 +296,7 @@ impl SortExec {
             if error.is_some() {
                 return std::cmp::Ordering::Equal;
             }
-            compare_rows_for_sort(a, b, &self.keys).unwrap_or_else(|err| {
+            compare_rows_for_sort(a, b, &self.keys, &self.domains).unwrap_or_else(|err| {
                 error = Some(err);
                 std::cmp::Ordering::Equal
             })
@@ -309,7 +316,7 @@ impl SortExec {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
             if bounded
-                && compare_rows_for_sort(buf.as_row(), &rows[top - 1], &self.keys)?
+                && compare_rows_for_sort(buf.as_row(), &rows[top - 1], &self.keys, &self.domains)?
                     != std::cmp::Ordering::Less
             {
                 continue;
@@ -348,7 +355,7 @@ impl SortExec {
         let mut end = start.saturating_add(count).min(total);
         if window.ties && !self.keys.is_empty() && end > start {
             while end < total
-                && compare_rows_for_sort(&rows[end - 1], &rows[end], &self.keys)?
+                && compare_rows_for_sort(&rows[end - 1], &rows[end], &self.keys, &self.domains)?
                     == std::cmp::Ordering::Equal
             {
                 end += 1;
@@ -387,7 +394,7 @@ impl SortExec {
             self.limits.account_row(self.examined, buf.as_row(), "sort")?;
             if input_sorted
                 && let Some(previous) = rows.last()
-                && compare_rows_for_sort(previous, buf.as_row(), &self.keys)? == std::cmp::Ordering::Greater
+                && compare_rows_for_sort(previous, buf.as_row(), &self.keys, &self.domains)? == std::cmp::Ordering::Greater
             {
                 input_sorted = false;
             }
@@ -431,11 +438,13 @@ fn compare_rows_for_sort(
     a: &Row,
     b: &Row,
     keys: &[SortKey],
+    domains: &[Option<Domain>],
 ) -> Result<std::cmp::Ordering, DbError> {
-    for key in keys {
+    for (key, domain) in keys.iter().zip(domains) {
         let av = key.expr.eval_ref(a)?;
         let bv = key.expr.eval_ref(b)?;
-        let ordering = compare_values_for_sort(&av, &bv, key.desc, key.nulls_first);
+        let ordering =
+            compare_keys_for_sort(domain.as_ref(), &av, &bv, key.desc, key.nulls_first);
         if ordering != std::cmp::Ordering::Equal {
             return Ok(ordering);
         }

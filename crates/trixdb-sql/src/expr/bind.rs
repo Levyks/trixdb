@@ -107,20 +107,26 @@ fn is_timestamp_operand(written: &Expr, bound: &BoundExpr) -> bool {
     )
 }
 
-/// Put a literal compared with a UUID or ENUM `side` into the stored spelling.
+/// Put a literal compared with `side` into the stored spelling: UUID case, ENUM
+/// member spelling, two-digit YEAR, and MySQL booleans against integers. The
+/// column's domain was resolved when it was defined; nothing is re-derived
+/// here, and no value is padded, narrowed or range-checked, because a
+/// comparison reads the literal as written.
 pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
     let data_type = side.data_type();
     if let BoundExpr::Column { declared, .. } = side
         && !declared.is_empty()
         && let BoundExpr::Literal(value) = literal
-        && !value.is_null()
     {
-        let Ok(domain) =
-            trixdb_core::Domain::from_data_type_and_declared(&data_type, declared)
-        else {
-            return;
-        };
-        if let Ok(stored) = domain.normalize_input("", value.clone()) {
+        if let Value::Bool(flag) = *value
+            && matches!(data_type, DataType::Int64 | DataType::Unsigned { .. })
+        {
+            *value = Value::Int64(i64::from(flag));
+        }
+        if declared.starts_with("year")
+            && let Ok(domain) = trixdb_core::Domain::year(1901, 2155, true)
+            && let Ok(stored) = domain.normalize_input("", value.clone())
+        {
             *value = stored;
         }
     }

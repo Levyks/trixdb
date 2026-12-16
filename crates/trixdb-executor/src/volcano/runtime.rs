@@ -365,8 +365,25 @@ pub fn key_position_eq(a: &Value, b: &Value, domain: Option<NumericDomain>) -> b
     }
 }
 
-/// NULL placement is applied before, and is not reversed by, key direction.
+/// The domain an ordering key of `data_type` sorts in.
+pub fn sort_domain(data_type: &DataType) -> Option<Domain> {
+    Domain::from_data_type(data_type).ok()
+}
+
+/// [`compare_values_for_sort`] without a resolved key domain.
 pub fn compare_values_for_sort(
+    av: &Value,
+    bv: &Value,
+    desc: bool,
+    nulls_first: bool,
+) -> std::cmp::Ordering {
+    compare_keys_for_sort(None, av, bv, desc, nulls_first)
+}
+
+/// Order two values of one sort key in the key's domain. NULL placement is
+/// applied before, and is not reversed by, key direction.
+pub fn compare_keys_for_sort(
+    domain: Option<&Domain>,
     av: &Value,
     bv: &Value,
     desc: bool,
@@ -379,7 +396,10 @@ pub fn compare_values_for_sort(
         (false, true) if nulls_first => std::cmp::Ordering::Greater,
         (false, true) => std::cmp::Ordering::Less,
         (false, false) => {
-            let ordering = av.cmp_sort(bv, true);
+            let ordering = match domain {
+                Some(domain) => domain.cmp_sort(av, bv, true),
+                None => av.cmp_sort(bv, true),
+            };
             if desc { ordering.reverse() } else { ordering }
         }
     }

@@ -1,6 +1,6 @@
 //! Hash semi-join and anti-join for equality-correlated `EXISTS` / `IN`.
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 use super::{Executor, FxHashSet, OperatorLimits, RowBuf, VolcanoExpr};
 
@@ -13,9 +13,9 @@ pub struct SemiJoinExec<E: VolcanoExpr> {
     /// The values an outer row is looked up by: correlation columns in inner
     /// column order, then the `IN` needle if there is one.
     probes: Vec<E>,
-    /// Inner column type of each probe position; inner rows carry exactly
-    /// these columns.
-    types: Vec<DataType>,
+    /// Inner column type and domain of each probe position; inner rows carry
+    /// exactly these columns, and both sides are keyed in the column domain.
+    types: Vec<(DataType, Domain)>,
     negated: bool,
     /// `IN`: the last probe position is the needle, where NULL means unknown
     /// rather than "no match".
@@ -38,7 +38,7 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
         input: Box<dyn Executor>,
         inner: Box<dyn Executor>,
         probes: Vec<E>,
-        types: Vec<DataType>,
+        types: Vec<(DataType, Domain)>,
         negated: bool,
         needle: bool,
         fallback: E,
@@ -81,7 +81,7 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
             self.limits.poll_cancel(read)?;
             self.key.clear();
             let mut has_null = false;
-            for (position, (value, data_type)) in
+            for (position, (value, (_, domain))) in
                 row.values().iter().zip(&self.types).enumerate()
             {
                 if value.is_null() {
@@ -91,7 +91,7 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
                     }
                     break;
                 }
-                let value = trixdb_storage::key_codec::canonical_key_value(data_type, value)?;
+                let value = domain.canonical_key(value)?;
                 trixdb_storage::key_codec::encode_composite_key_into(
                     std::slice::from_ref(&value),
                     &[],
@@ -127,14 +127,16 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
         self.key.clear();
         let mut unknown = false;
         let mut matchable = true;
-        for (position, (probe, data_type)) in self.probes.iter().zip(&self.types).enumerate() {
+        for (position, (probe, (data_type, domain))) in
+            self.probes.iter().zip(&self.types).enumerate()
+        {
             let value = probe.eval_borrow(row)?;
             if value.is_null() {
                 unknown = self.needle && position + 1 == self.types.len();
                 matchable = false;
                 break;
             }
-            match E::convert_probe(&value, data_type) {
+            match trixdb_core::probe_domain_key(data_type, domain, &value) {
                 Some(value) => trixdb_storage::key_codec::encode_composite_key_into(
                     std::slice::from_ref(&value),
                     &[],

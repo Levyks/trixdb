@@ -3,7 +3,8 @@
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use super::{
-    Executor, OperatorLimits, RowBuf, VolcanoExpr, compare_values_for_sort, estimate_row_bytes,
+    Executor, OperatorLimits, RowBuf, VolcanoExpr, compare_keys_for_sort, estimate_row_bytes,
+    sort_domain,
 };
 use trixdb_ir::spec::{HierarchyExtras, HierarchyPath, WindowOrderKey};
 
@@ -125,12 +126,18 @@ impl<E: VolcanoExpr> ConnectByExec<E> {
                     Ok((keys, row))
                 })
                 .collect::<Result<Vec<_>, DbError>>()?;
+            let domains: Vec<_> = self
+                .siblings
+                .iter()
+                .map(|key| sort_domain(&key.expr.expr_type()))
+                .collect();
             keyed.sort_by(|a, b| {
                 self.siblings
                     .iter()
+                    .zip(&domains)
                     .zip(a.0.iter().zip(&b.0))
-                    .map(|(key, (x, y))| {
-                        compare_values_for_sort(x, y, key.desc, key.nulls_first)
+                    .map(|((key, domain), (x, y))| {
+                        compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first)
                     })
                     .find(|ordering| ordering.is_ne())
                     .unwrap_or(std::cmp::Ordering::Equal)

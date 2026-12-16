@@ -6,7 +6,6 @@ use sqlparser::ast::{
 };
 use trixdb_core::{DataType, Domain};
 
-use crate::catalog::ColumnDef;
 use crate::expr::{Binder, ScalarSubqueryCapture};
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::Scope;
@@ -30,34 +29,14 @@ pub(crate) struct SemiJoinPlan {
     pub(super) usage: QueryColumnUsage,
     /// Outer values matched against those columns, position by position.
     pub(super) probes: Vec<BoundExpr>,
-    pub(super) types: Vec<DataType>,
+    /// Inner column type and resolved domain of each position. Both sides are
+    /// keyed in that domain, the one the column's stored and index keys use.
+    pub(super) types: Vec<(DataType, Domain)>,
     pub(super) negated: bool,
     pub(super) needle: bool,
     /// Whether probing the inner table once per outer row is indexed, which
     /// makes it the better choice for the first few rows.
     pub(super) indexed: bool,
-}
-
-/// The type both sides of the semi-join are keyed under. It names only the
-/// value family: an expression's reported type can be narrower than a value it
-/// yields (a `CASE` typed from its first branch), and keying enforces declared
-/// length and precision. A MySQL `BOOLEAN` column is typed `Bool` but stores
-/// integers in its `tinyint(1)` domain.
-fn key_type(column: Option<&ColumnDef>, data_type: DataType) -> DataType {
-    match (&data_type, column.map(|column| &column.domain)) {
-        (DataType::Bool, Some(Domain::Signed { .. })) => DataType::Int64,
-        (DataType::Varchar { .. }, _) => DataType::Varchar { max_len: None },
-        (DataType::Decimal { .. }, _) => DataType::Decimal {
-            precision: None,
-            scale: None,
-        },
-        (DataType::Date | DataType::Timestamp { .. }, _) => {
-            DataType::Timestamp { precision: 9 }
-        }
-        (DataType::TimestampTz { .. }, _) => DataType::TimestampTz { precision: 9 },
-        (DataType::TimestampLtz { .. }, _) => DataType::TimestampLtz { precision: 9 },
-        _ => data_type,
-    }
 }
 
 /// Recognize a whole conjunct that is `[NOT] EXISTS (...)` or
@@ -217,7 +196,8 @@ fn derive(
             data_type: outer_type,
             declared: capture.outer_scope.columns[outer_index].declared.clone(),
         });
-        types.push(key_type(table.columns.get(inner_index), inner_type));
+        let domain = table.columns.get(inner_index)?.domain.clone();
+        types.push((inner_type, domain));
     }
 
     match needle {
@@ -238,7 +218,8 @@ fn derive(
             }
             columns.push(SelectItem::UnnamedExpr(expr.clone()));
             probes.push(needle.clone());
-            types.push(key_type(table.columns.get(index), data_type));
+            let domain = table.columns.get(index)?.domain.clone();
+            types.push((data_type, domain));
         }
         // Without correlation EXISTS is one cached evaluation already, and a
         // projection that was not reduced to a constant affects cardinality.

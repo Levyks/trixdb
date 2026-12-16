@@ -25,7 +25,7 @@ use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
 use crate::catalog::TableDef;
 use crate::config::LanguageState;
 use crate::controls::PlanInstrumentation;
-use trixdb_executor::operators::{Executor, compare_values_for_sort};
+use trixdb_executor::operators::{Executor, compare_keys_for_sort};
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::Scope;
 use crate::ident::normalize_ident;
@@ -149,6 +149,8 @@ struct SimpleComparison {
 #[derive(Debug, Clone)]
 struct SimpleSortKey {
     source_idx: usize,
+    /// The sorted column's domain.
+    domain: trixdb_core::Domain,
     desc: bool,
     nulls_first: bool,
 }
@@ -496,6 +498,7 @@ fn compile_simple_select_internal(
             needed_columns[source_idx] = true;
             let desc = order.options.asc == Some(false);
             sort_keys.push(SimpleSortKey {
+                domain: table.columns.get(source_idx)?.domain.clone(),
                 source_idx,
                 desc,
                 nulls_first: order
@@ -1336,7 +1339,8 @@ pub(crate) fn execute_simple_select_with_outer(
 
 fn compare_simple_rows_for_sort(a: &Row, b: &Row, keys: &[SimpleSortKey]) -> std::cmp::Ordering {
     for key in keys {
-        let ordering = compare_values_for_sort(
+        let ordering = compare_keys_for_sort(
+            Some(&key.domain),
             &a.values[key.source_idx],
             &b.values[key.source_idx],
             key.desc,

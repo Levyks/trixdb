@@ -8,7 +8,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_ir::spec::{AggregateFunc, AggregateSpec, OrderedAggregate};
 use super::{
     Executor, FxHashMap, FxHasher, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
-    compare_values_for_sort, estimate_row_bytes, hash_key_position, hash_key_row, key_position_eq,
+    compare_keys_for_sort, sort_domain, estimate_row_bytes, hash_key_position, hash_key_row, key_position_eq,
     key_rows_equal,
 };
 
@@ -530,7 +530,8 @@ impl<E: VolcanoExpr> KeepState<E> {
                 .iter()
                 .zip(keys.iter().zip(best))
                 .map(|(key, (x, y))| {
-                    compare_values_for_sort(x, y, key.desc, key.nulls_first)
+                    let domain = sort_domain(&key.expr.expr_type());
+                    compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first)
                 })
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal),
@@ -562,13 +563,20 @@ const LISTAGG_LIMIT: usize = 4000;
 impl<E: VolcanoExpr> OrderedState<E> {
     fn sorted(&self) -> Vec<&(Vec<Value>, Value)> {
         let mut items: Vec<_> = self.items.iter().collect();
+        let domains: Vec<_> = self
+            .spec
+            .keys
+            .iter()
+            .map(|key| sort_domain(&key.expr.expr_type()))
+            .collect();
         items.sort_by(|a, b| {
             self.spec
                 .keys
                 .iter()
+                .zip(&domains)
                 .zip(a.0.iter().zip(&b.0))
-                .map(|(key, (x, y))| {
-                    compare_values_for_sort(x, y, key.desc, key.nulls_first)
+                .map(|((key, domain), (x, y))| {
+                    compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first)
                 })
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
