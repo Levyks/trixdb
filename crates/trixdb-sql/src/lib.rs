@@ -37,7 +37,6 @@ pub mod session;
 pub mod statistics;
 mod stored_text;
 pub mod subquery_runner;
-pub(crate) mod mysql_vars;
 pub use trixdb_dialect_mysql::mysql_type;
 pub mod rights;
 pub(crate) mod routine;

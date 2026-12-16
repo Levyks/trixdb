@@ -356,7 +356,7 @@ impl<'a> Frame<'a> {
                 trixdb_ir::RuntimeSlot::SystemVariable(name)
                     if !slots.system_variables.contains_key(name) =>
                 {
-                    crate::mysql_vars::system_variable(self.config, name)?
+                    self.config.system_variable(name)?
                 }
                 _ => trixdb_ir::EvalCtx::EMPTY.with_slots(slots).slot(slot)?,
             };

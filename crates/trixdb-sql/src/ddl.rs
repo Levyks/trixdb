@@ -32,7 +32,6 @@ use crate::catalog::{
 };
 use crate::config::LanguageState;
 use crate::dialect::oracle::raise;
-use trixdb_core::Dialect;
 use crate::constraints::{Declared, referencing};
 use crate::expr::Binder;
 use trixdb_ir::Scope;
@@ -144,9 +143,9 @@ pub(crate) fn refresh_dependency_edges(txn: &mut Transaction) -> Result<(), DbEr
 /// MySQL exempts any key containing NULL. The policy persists with the
 /// constraint definition; writers never consult the session dialect.
 fn creation_null_policy(config: &LanguageState) -> crate::catalog::UniqueNulls {
-    match config.dialect {
-        trixdb_core::Dialect::Oracle => crate::catalog::UniqueNulls::ExemptAllNull,
-        trixdb_core::Dialect::MySql => crate::catalog::UniqueNulls::ExemptAnyNull,
+    match config.semantics().unique_nulls {
+        trixdb_ir::dialect::UniqueNulls::ExemptAllNull => crate::catalog::UniqueNulls::ExemptAllNull,
+        trixdb_ir::dialect::UniqueNulls::ExemptAnyNull => crate::catalog::UniqueNulls::ExemptAnyNull,
     }
 }
 
@@ -386,7 +385,7 @@ pub fn create_table_with_hints(
                     key,
                 }),
                 ColumnOption::DialectSpecific(tokens)
-                    if config.dialect == trixdb_core::Dialect::MySql
+                    if config.semantics().auto_increment
                         && tokens
                             .iter()
                             .any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")) =>
@@ -421,7 +420,7 @@ pub fn create_table_with_hints(
         }
         let mut column = ColumnDef::visible(column_name, data_type, nullable)?;
         column.spelling = crate::ident::raw_spelling(&ast_column.name);
-        if config.dialect == trixdb_core::Dialect::MySql {
+        if config.semantics().keeps_declared_types {
             column.set_declared(
                 crate::mysql_type::declared_type(&ast_column.data_type).unwrap_or_default(),
             )?;
@@ -993,9 +992,10 @@ pub fn create_table_as_select(
                     col_default,
                 )
             } else {
-                let col_name = match config.dialect {
-                    Dialect::Oracle => meta.name.to_uppercase(),
-                    Dialect::MySql => meta.name.clone(),
+                let col_name = if config.semantics().upper_cases_view_columns {
+                    meta.name.to_uppercase()
+                } else {
+                    meta.name.clone()
                 };
                 if col_name.is_empty() {
                     return Err(raise::view_column_alias());
@@ -1013,7 +1013,7 @@ pub fn create_table_as_select(
         }
         let mut col = ColumnDef::visible(col_name, data_type, nullable)?;
         col.spelling = spelling;
-        if config.dialect == trixdb_core::Dialect::MySql
+        if config.semantics().keeps_declared_types
             && let Some(ast_col) = create.columns.get(idx)
         {
             col.set_declared(
@@ -1483,9 +1483,9 @@ pub fn create_view(
         // A MySQL heading keeps the spelling the query wrote (`id`), but the
         // resolution key is the shared fold, or another dialect could never
         // name the column. The written spelling is kept for display.
-        let mysql_inferred = config.dialect == trixdb_core::Dialect::MySql && index >= explicit_names.len();
+        let inferred_fold = config.semantics().folds_inferred_names && index >= explicit_names.len();
         let column_name = explicit_names.get(index).cloned().unwrap_or_else(|| {
-            if mysql_inferred {
+            if inferred_fold {
                 crate::ident::fold_unquoted(&runtime.name, config.dialect)
             } else {
                 runtime.name.clone()
@@ -2375,7 +2375,7 @@ pub fn create_sequence(
     sequence_options: &[SequenceOptions],
     owned_by: Option<&sqlparser::ast::ObjectName>,
 ) -> Result<Option<SequenceDef>, DbError> {
-    if matches!(config.dialect, trixdb_core::Dialect::MySql) {
+    if !config.semantics().sequences {
         return Err(DbError::Unsupported(
             "sequences are Oracle-only syntax in this project subset".into(),
         ));
@@ -2446,7 +2446,7 @@ pub fn alter_sequence(
     name_object: &ObjectName,
     options: &[AlterSequenceOption],
 ) -> Result<SequenceDef, DbError> {
-    if matches!(config.dialect, Dialect::MySql) {
+    if !config.semantics().sequences {
         return Err(DbError::Unsupported(
             "sequences are Oracle-only syntax in this project subset".into(),
         ));
@@ -3292,7 +3292,7 @@ fn alter_add_columns(
         shift_slots_for_insert(table, insert_pos);
         let mut new_col = ColumnDef::visible(col_name.clone(), data_type, nullable)?;
         new_col.spelling = crate::ident::raw_spelling(&ast_col.name);
-        if config.dialect == trixdb_core::Dialect::MySql {
+        if config.semantics().keeps_declared_types {
             new_col.set_declared(
                 crate::mysql_type::declared_type(&ast_col.data_type).unwrap_or_default(),
             )?;
@@ -4186,7 +4186,7 @@ fn alter_modify_columns(
             // before anything is written.
             // Outside MySQL a changed type has no declaration: the old text no
             // longer describes the column.
-            let new_declared = if config.dialect == trixdb_core::Dialect::MySql {
+            let new_declared = if config.semantics().keeps_declared_types {
                 crate::mysql_type::declared_type(ast_dt).unwrap_or_default()
             } else if new_type == old_type {
                 table.columns[col_idx].declared.clone()
@@ -4699,7 +4699,7 @@ pub fn try_handle_oracle_ddl(
     config: &LanguageState,
     sql: &str,
 ) -> Result<Option<Vec<u64>>, DbError> {
-    if config.dialect != Dialect::Oracle {
+    if !config.semantics().oracle_ddl {
         return Ok(None);
     }
     let Some(cmd) = parse_oracle_ddl_statement(sql)? else {

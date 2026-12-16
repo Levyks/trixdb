@@ -4,9 +4,17 @@
 //! the defaults of a MySQL 8.4 server. Unknown names fail with error 1193,
 //! as on a real server.
 
+use std::collections::BTreeMap;
+
 use trixdb_core::{DbError, Value};
 
-use crate::LanguageState;
+/// The session values system variables read.
+pub struct SessionValues<'a> {
+    /// Variables the session has set.
+    pub assigned: &'a BTreeMap<String, Value>,
+    pub autocommit: bool,
+    pub last_insert_id: u64,
+}
 
 /// The server version the engine reports.
 pub const SERVER_VERSION: &str = "8.4.0-trixdb";
@@ -18,17 +26,17 @@ fn text(value: &str) -> Value {
 }
 
 /// The value of the system variable `name` (upper-case, without `@@`).
-pub(crate) fn system_variable(config: &LanguageState, name: &str) -> Result<Value, DbError> {
+pub fn system_variable(session: &SessionValues<'_>, name: &str) -> Result<Value, DbError> {
     let name = name
         .strip_prefix("SESSION.")
         .or_else(|| name.strip_prefix("GLOBAL."))
         .or_else(|| name.strip_prefix("LOCAL."))
         .unwrap_or(name);
-    if let Some(set) = config.system_variables.get(name) {
+    if let Some(set) = session.assigned.get(name) {
         return Ok(set.clone());
     }
     Ok(match name {
-        "AUTOCOMMIT" => Value::Int64(i64::from(config.autocommit)),
+        "AUTOCOMMIT" => Value::Int64(i64::from(session.autocommit)),
         "MAX_ALLOWED_PACKET" => Value::Int64(67_108_864),
         "NET_BUFFER_LENGTH" => Value::Int64(16_384),
         "NET_WRITE_TIMEOUT" | "NET_READ_TIMEOUT" => Value::Int64(60),
@@ -58,14 +66,9 @@ pub(crate) fn system_variable(config: &LanguageState, name: &str) -> Result<Valu
         "HOSTNAME" => text("trixdb"),
         "PORT" => Value::Int64(3306),
         "SQL_SELECT_LIMIT" => Value::Decimal("18446744073709551615".parse().unwrap_or_default()),
-        "LAST_INSERT_ID" => Value::Int64(i64::try_from(config.last_insert_id).unwrap_or(i64::MAX)),
+        "LAST_INSERT_ID" => Value::Int64(i64::try_from(session.last_insert_id).unwrap_or(i64::MAX)),
         _ => {
-            return Err(crate::dialect::mysql::raise::unknown_system_variable(name));
+            return Err(crate::raise::unknown_system_variable(name));
         }
     })
-}
-
-/// The value of user variable `name`, `NULL` when never set.
-pub(crate) fn user_variable(config: &LanguageState, name: &str) -> Value {
-    config.user_variable(name)
 }

@@ -9,9 +9,10 @@ pub use trixdb_ir::dialect::{
     ConcatMode, DialectSemantics, ParamSlot, SEMANTICS_VERSION, UniqueNulls,
 };
 
-use sqlparser::ast::Ident;
+use sqlparser::ast::{BinaryOperator, Expr, Ident};
 use trixdb_core::Dialect;
-use trixdb_ir::expr::BuiltinDef;
+use trixdb_ir::dialect::{SpecialCall, SystemValue};
+use trixdb_ir::expr::{BuiltinDef, JsonFunc};
 
 /// Closed dispatch over the supported SQL frontends (G14.B).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,14 @@ impl Frontend {
         match dialect {
             Dialect::Oracle => Self::Oracle(trixdb_dialect_oracle::OracleProfile::default()),
             Dialect::MySql => Self::MySql(trixdb_dialect_mysql::MysqlProfile::default()),
+        }
+    }
+
+    /// The `sqlparser` grammar and tokenizer of this frontend.
+    pub fn grammar(&self) -> &'static dyn sqlparser::dialect::Dialect {
+        match self {
+            Self::Oracle(_) => &sqlparser::dialect::OracleDialect {},
+            Self::MySql(_) => &sqlparser::dialect::MySqlDialect {},
         }
     }
 
@@ -72,6 +81,63 @@ impl Frontend {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::functions::is_system_value(name),
             Self::MySql(_) => trixdb_dialect_mysql::functions::is_system_value(name),
+        }
+    }
+
+    /// The statement or session value the unquoted upper-case `name` reads.
+    pub fn system_value(&self, name: &str) -> Option<SystemValue> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::functions::system_value(name),
+            Self::MySql(_) => trixdb_dialect_mysql::functions::system_value(name),
+        }
+    }
+
+    /// How a call is bound outside the builtin table.
+    pub fn special_call(&self, qualifier: Option<&str>, name: &str) -> Option<SpecialCall> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::functions::special_call(qualifier, name),
+            Self::MySql(_) => trixdb_dialect_mysql::functions::special_call(qualifier, name),
+        }
+    }
+
+    /// The JSON function `name` with its argument count range.
+    pub fn json_function(&self, name: &str) -> Option<(JsonFunc, usize, usize)> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::functions::json_function(name),
+            Self::MySql(_) => trixdb_dialect_mysql::functions::json_function(name),
+        }
+    }
+
+    /// Whether `name` is an aggregate over an ordering.
+    pub fn is_ordered_aggregate(&self, name: &str) -> bool {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::functions::is_ordered_aggregate(name),
+            Self::MySql(_) => trixdb_dialect_mysql::functions::is_ordered_aggregate(name),
+        }
+    }
+
+    /// The clauses of a JSON call this frontend's grammar marked, if `text`
+    /// is such a marker.
+    pub fn json_clauses(
+        &self,
+        text: &str,
+    ) -> Option<Result<trixdb_dialect_oracle::json_clause::LoweredClauses, trixdb_core::DbError>> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::json_clause::lower(text),
+            Self::MySql(_) => None,
+        }
+    }
+
+    /// An operator of this frontend spelled with the engine's own operators.
+    pub fn lower_operator(
+        &self,
+        left: &Expr,
+        op: &BinaryOperator,
+        right: &Expr,
+    ) -> Option<Result<Expr, trixdb_core::DbError>> {
+        match self {
+            Self::Oracle(_) => None,
+            Self::MySql(_) => trixdb_dialect_mysql::grammar::lower_operator(left, op, right),
         }
     }
 

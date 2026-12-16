@@ -37,7 +37,6 @@ const RAISE_USERS: &[(&str, usize)] = &[
     ("trixdb-sql/src/ddl.rs", 12),
     ("trixdb-sql/src/plsql.rs", 44),
     ("trixdb-sql/src/account.rs", 1),
-    ("trixdb-sql/src/mysql_vars.rs", 1),
     ("trixdb-sql/src/session/admission.rs", 1),
     ("trixdb-sql/src/session/block.rs", 1),
     ("trixdb-sql/src/session/execute.rs", 2),

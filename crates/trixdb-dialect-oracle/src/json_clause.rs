@@ -5,6 +5,9 @@
 //! that text into a [`Spec`]. The clause text is kept verbatim so a column
 //! heading can show what the client wrote ([`unfold_heading`]).
 
+use sqlparser::ast::{DataType, Expr};
+use sqlparser::dialect::OracleDialect;
+use sqlparser::parser::Parser;
 use trixdb_core::DbError;
 use trixdb_ir::json_spec::{Act, MARK, Spec, Wrapper};
 
@@ -344,6 +347,51 @@ pub fn parse(text: &str) -> Result<Spec, DbError> {
 }
 
 
+
+/// The clauses of a JSON function, ready to bind.
+pub struct LoweredClauses {
+    /// The encoded clause specification the function evaluates.
+    pub spec: String,
+    /// The `DEFAULT ... ON EMPTY` and `ON ERROR` expressions, in that order.
+    pub defaults: Vec<Expr>,
+    /// The declared `RETURNING` type.
+    pub returning: Option<DataType>,
+}
+
+/// Lower the clause marker the grammar passes left in a JSON call; `None` when
+/// `text` is not one.
+pub fn lower(text: &str) -> Option<Result<LoweredClauses, DbError>> {
+    let clauses = text.strip_prefix(MARK)?;
+    Some(lower_clauses(clauses))
+}
+
+fn parse_fragment(text: &str) -> Result<Expr, DbError> {
+    Parser::new(&OracleDialect {})
+        .try_with_sql(text)
+        .and_then(|mut parser| parser.parse_expr())
+        .map_err(|error| DbError::Syntax(error.to_string()))
+}
+
+fn lower_clauses(clauses: &str) -> Result<LoweredClauses, DbError> {
+    let spec = parse(clauses)?;
+    let defaults = [&spec.default_empty, &spec.default_error]
+        .into_iter()
+        .flatten()
+        .map(|text| parse_fragment(text))
+        .collect::<Result<Vec<_>, _>>()?;
+    let returning = match &spec.returning {
+        Some(type_text) => match parse_fragment(&format!("CAST(NULL AS {type_text})"))? {
+            Expr::Cast { data_type, .. } => Some(data_type),
+            _ => None,
+        },
+        None => None,
+    };
+    Ok(LoweredClauses {
+        spec: spec.encode(),
+        defaults,
+        returning,
+    })
+}
 
 #[cfg(test)]
 mod tests {

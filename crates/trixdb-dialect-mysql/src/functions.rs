@@ -1,7 +1,9 @@
 //! MySQL builtin spellings and arity. Another frontend's names are not
 //! reachable here, so a foreign function fails at bind time.
 
+use trixdb_ir::dialect::{SpecialCall, SystemValue};
 use trixdb_ir::expr::{
+    JsonFunc,
     Builtin, BuiltinDef, ConcatMode, Determinism, ModZeroMode, MySqlBasic as Basic, MySqlFunc,
     ReplaceMode, ScalarFunc, SqrtNegativeMode, common_builtin,
 };
@@ -22,6 +24,36 @@ pub fn lookup(name: &str) -> Option<BuiltinDef> {
     common_builtin(name)
         .or_else(|| mysql_only(name))
         .or_else(|| basic(name))
+}
+
+/// MySQL reads no bare name as a session value.
+pub fn system_value(_name: &str) -> Option<SystemValue> {
+    None
+}
+
+/// How a call of `name` is bound outside the builtin table.
+pub fn special_call(_qualifier: Option<&str>, name: &str) -> Option<SpecialCall> {
+    Some(match name {
+        "LAST_INSERT_ID" => SpecialCall::LastInsertId,
+        "ROW_COUNT" => SpecialCall::RowCount,
+        _ => return None,
+    })
+}
+
+/// The JSON function `name` with its argument count range.
+pub fn json_function(name: &str) -> Option<(JsonFunc, usize, usize)> {
+    Some(match name {
+        "JSON_VALUE" => (JsonFunc::Value, 2, 2),
+        "JSON_EXTRACT" => (JsonFunc::Extract, 2, usize::MAX),
+        "JSON_UNQUOTE" => (JsonFunc::Unquote, 1, 1),
+        "JSON_VALID" => (JsonFunc::Valid, 1, 1),
+        _ => return None,
+    })
+}
+
+/// Whether `name` is an aggregate over an ordering.
+pub fn is_ordered_aggregate(name: &str) -> bool {
+    name == "GROUP_CONCAT"
 }
 
 pub fn is_system_value(name: &str) -> bool {

@@ -17,6 +17,7 @@ use crate::ident::normalize_ident;
 use trixdb_ir::value::{coerce_value, hex_decode};
 
 use super::ScalarSubqueryCapture;
+use trixdb_ir::dialect::{SpecialCall, SystemValue};
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, Builtin, ConcatMode, ExtractField, FrameBound, JsonFunc, MySqlFunc,
@@ -296,7 +297,7 @@ impl<'a> Binder<'a> {
     /// Oracle describes `DATE` literals, `SYSDATE` and `CURRENT_DATE` as
     /// `DATE`, not `TIMESTAMP`; the value representation is shared.
     fn oracle_date(&self, expr: BoundExpr, is_date: bool) -> BoundExpr {
-        if is_date && matches!(self.config.dialect, Dialect::Oracle) {
+        if is_date && self.config.semantics().date_values_are_date {
             BoundExpr::Cast {
                 expr: Box::new(expr),
                 data_type: DataType::Date,
@@ -523,7 +524,7 @@ impl<'a> Binder<'a> {
             }),
             Expr::BinaryOp { left, op, right }
                 if matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow)
-                    && self.config.dialect == Dialect::MySql =>
+                    && self.config.semantics().json_arrow_operators =>
             {
                 let extracted = BoundExpr::Scalar {
                     func: ScalarFunc::Json(JsonFunc::Extract),
@@ -539,31 +540,18 @@ impl<'a> Binder<'a> {
                 })
             }
             Expr::BinaryOp { left, op, right }
-                if self.config.dialect == Dialect::MySql
+                if self.config.semantics().extended_operators
                     && matches!(
                         op,
                         BinaryOperator::Spaceship | BinaryOperator::Xor | BinaryOperator::MyIntegerDivide
                     ) =>
             {
-                // Spelled with the operators the engine already evaluates.
-                let (a, b) = (left.to_string(), right.to_string());
-                let text = match op {
-                    BinaryOperator::Spaceship => format!(
-                        "CASE WHEN ({a}) IS NULL AND ({b}) IS NULL THEN 1 \
-                         WHEN ({a}) IS NULL OR ({b}) IS NULL THEN 0 \
-                         WHEN ({a}) = ({b}) THEN 1 ELSE 0 END"
-                    ),
-                    BinaryOperator::Xor => format!(
-                        "CASE WHEN ({a}) IS NULL OR ({b}) IS NULL THEN NULL \
-                         WHEN (({a}) <> 0) = (({b}) <> 0) THEN 0 ELSE 1 END"
-                    ),
-                    _ => format!("CAST(TRUNCATE(({a}) / ({b}), 0) AS SIGNED)"),
-                };
-                let rewritten = sqlparser::parser::Parser::new(&sqlparser::dialect::MySqlDialect {})
-                    .try_with_sql(&text)
-                    .and_then(|mut parser| parser.parse_expr())
-                    .map_err(|e| DbError::Syntax(e.to_string()))?;
-                self.bind(&rewritten, scope)
+                let lowered = self
+                    .config
+                    .frontend()
+                    .lower_operator(left, op, right)
+                    .ok_or_else(|| DbError::Internal("unlowered operator".into()))??;
+                self.bind(&lowered, scope)
             }
             Expr::IsUnknown(inner) => Ok(BoundExpr::IsNull {
                 expr: Box::new(self.bind(inner, scope)?),
@@ -579,7 +567,7 @@ impl<'a> Binder<'a> {
                 // is rejected explicitly rather than silently applying Oracle
                 // NULL-as-empty semantics in a MySQL session (D3.3).
                 if matches!(op, BinaryOperator::StringConcat)
-                    && matches!(self.config.dialect, Dialect::MySql)
+                    && !self.config.semantics().concat_operator
                 {
                     return Err(DbError::Unsupported(
                         "the `||` operator is not supported in MySQL mode; use CONCAT".into(),
@@ -587,7 +575,7 @@ impl<'a> Binder<'a> {
                 }
                 let mut bound_left = self.bind(left, scope)?;
                 let mut bound_right = self.bind(right, scope)?;
-                if matches!(self.config.dialect, Dialect::Oracle) {
+                if self.config.semantics().temporal_day_arithmetic {
                     match op {
                         BinaryOperator::Plus => {
                             if bound_left.data_type().is_temporal()
@@ -894,7 +882,7 @@ impl<'a> Binder<'a> {
             Expr::AtTimeZone {
                 timestamp,
                 time_zone,
-            } if matches!(self.config.dialect, Dialect::Oracle) => Ok(BoundExpr::Scalar {
+            } if self.config.semantics().at_time_zone => Ok(BoundExpr::Scalar {
                 func: ScalarFunc::Oracle(trixdb_ir::expr::OracleFunc::AtTimeZone),
                 args: vec![self.bind(timestamp, scope)?, self.bind(time_zone, scope)?],
             }),
@@ -910,15 +898,8 @@ impl<'a> Binder<'a> {
         name: &str,
         scope: &Scope,
     ) -> Result<Option<BoundExpr>, DbError> {
-        let oracle = self.config.dialect == Dialect::Oracle;
-        let (func, min, max) = match name {
-            "JSON_VALUE" => (JsonFunc::Value, 2, 2),
-            "JSON_QUERY" if oracle => (JsonFunc::Query, 2, 2),
-            "JSON_EXISTS" if oracle => (JsonFunc::Exists, 2, 2),
-            "JSON_EXTRACT" if !oracle => (JsonFunc::Extract, 2, usize::MAX),
-            "JSON_UNQUOTE" if !oracle => (JsonFunc::Unquote, 1, 1),
-            "JSON_VALID" if !oracle => (JsonFunc::Valid, 1, 1),
-            _ => return Ok(None),
+        let Some((func, min, max)) = self.config.frontend().json_function(name) else {
+            return Ok(None);
         };
         if let FunctionArguments::List(list) = &function.args
             && !list.clauses.is_empty()
@@ -929,28 +910,17 @@ impl<'a> Binder<'a> {
         }
         let mut args = self.function_args(function, scope)?;
         let mut returning = None;
-        if oracle
-            && let Some(BoundExpr::Literal(Value::Varchar(text))) = args.get(2)
-            && let Some(clauses) = text.strip_prefix(trixdb_ir::json_spec::MARK)
+        if let Some(BoundExpr::Literal(Value::Varchar(text))) = args.get(2)
+            && let Some(clauses) = self.config.frontend().json_clauses(text)
         {
-            let spec = trixdb_dialect_oracle::json_clause::parse(clauses)?;
+            let clauses = clauses?;
             args.truncate(2);
-            args.push(BoundExpr::Literal(Value::Varchar(spec.encode())));
-            for default in [&spec.default_empty, &spec.default_error].into_iter().flatten() {
-                let parsed = sqlparser::parser::Parser::new(&sqlparser::dialect::OracleDialect {})
-                    .try_with_sql(default)
-                    .and_then(|mut parser| parser.parse_expr())
-                    .map_err(|e| DbError::Syntax(e.to_string()))?;
-                args.push(self.bind(&parsed, scope)?);
+            args.push(BoundExpr::Literal(Value::Varchar(clauses.spec)));
+            for default in &clauses.defaults {
+                args.push(self.bind(default, scope)?);
             }
-            if let Some(type_text) = &spec.returning {
-                let parsed = sqlparser::parser::Parser::new(&sqlparser::dialect::OracleDialect {})
-                    .try_with_sql(&format!("CAST(NULL AS {type_text})"))
-                    .and_then(|mut parser| parser.parse_expr())
-                    .map_err(|e| DbError::Syntax(e.to_string()))?;
-                if let Expr::Cast { data_type, .. } = parsed {
-                    returning = Some(crate::dialect::Frontend::for_dialect(self.config.dialect).data_type(&data_type)?);
-                }
+            if let Some(data_type) = &clauses.returning {
+                returning = Some(self.config.frontend().data_type(data_type)?);
             }
         } else if args.len() < min || args.len() > max {
             return Err(DbError::TypeMismatch(format!(
@@ -1015,42 +985,40 @@ impl<'a> Binder<'a> {
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
         let name = normalize_ident(ident, self.config.dialect);
         if ident.quote_style.is_none()
-            && matches!(self.config.dialect, Dialect::MySql)
+            && self.config.semantics().variables
             && let Some(variable) = name.strip_prefix("@@")
         {
             // A column default keys its cache by the value instead.
             self.template_uncacheable |= !self.slot_definition_values;
-            return Ok(BoundExpr::Literal(crate::mysql_vars::system_variable(
-                self.config,
-                variable,
-            )?));
+            return Ok(BoundExpr::Literal(self.config.system_variable(variable)?));
         }
         if ident.quote_style.is_none()
-            && matches!(self.config.dialect, Dialect::MySql)
+            && self.config.semantics().variables
             && let Some(variable) = name.strip_prefix('@')
             && !variable.starts_with('@')
         {
             // Reads the session's value now, so the plan is not reusable.
             self.template_uncacheable |= !self.slot_definition_values;
-            return Ok(BoundExpr::Literal(crate::mysql_vars::user_variable(
-                self.config,
+            return Ok(BoundExpr::Literal(self.config.user_variable(
                 variable,
             )));
         }
-        if ident.quote_style.is_none() && matches!(self.config.dialect, Dialect::Oracle) {
-            match name.as_str() {
-                "SYSDATE" => {
+        if ident.quote_style.is_none()
+            && let Some(value) = self.config.frontend().system_value(&name)
+        {
+            match value {
+                SystemValue::Date => {
                     let now = self.statement_timestamp();
                     return Ok(self.oracle_date(now, true));
                 }
-                "SYSTIMESTAMP" => {
+                SystemValue::SystemTimestamp => {
                     return Ok(self.zoned_timestamp(false));
                 }
-                "CURRENT_TIMESTAMP" => {
+                SystemValue::SessionTimestamp => {
                     return Ok(self.zoned_timestamp(true));
                 }
                 // The stable catalog id of the session user.
-                "UID" if scope.resolve(None, &name).is_err() => {
+                SystemValue::UserId if scope.resolve(None, &name).is_err() => {
                     if self.capture_bind_slots {
                         return Ok(BoundExpr::RuntimeSlot {
                             slot: trixdb_ir::RuntimeSlot::UserId,
@@ -1060,7 +1028,7 @@ impl<'a> Binder<'a> {
                     let id = i64::try_from(self.config.user_id).unwrap_or(i64::MAX);
                     return Ok(BoundExpr::Literal(Value::Int64(id)));
                 }
-                "USER" if scope.resolve(None, &name).is_err() => {
+                SystemValue::UserName if scope.resolve(None, &name).is_err() => {
                     if self.capture_bind_slots {
                         return Ok(BoundExpr::RuntimeSlot {
                             slot: trixdb_ir::RuntimeSlot::User,
@@ -1070,20 +1038,20 @@ impl<'a> Binder<'a> {
                     return Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())));
                 }
                 // The database stores UTC.
-                "DBTIMEZONE" => {
+                SystemValue::DatabaseTimeZone => {
                     return Ok(BoundExpr::Literal(Value::Varchar("+00:00".into())));
                 }
-                "SESSIONTIMEZONE" if self.capture_bind_slots => {
+                SystemValue::SessionTimeZone if self.capture_bind_slots => {
                     return Ok(BoundExpr::RuntimeSlot {
                         slot: trixdb_ir::RuntimeSlot::SessionTimeZone,
                         data_type: DataType::Varchar { max_len: None },
                     });
                 }
-                "SESSIONTIMEZONE" if self.config.time_zone_region.is_some() => {
+                SystemValue::SessionTimeZone if self.config.time_zone_region.is_some() => {
                     let region = self.config.time_zone_region.clone().unwrap_or_default();
                     return Ok(BoundExpr::Literal(Value::Varchar(region)));
                 }
-                "SESSIONTIMEZONE" => {
+                SystemValue::SessionTimeZone => {
                     let minutes = self.config.time_zone_minutes;
                     let sign = if minutes < 0 { '-' } else { '+' };
                     let minutes = minutes.unsigned_abs();
@@ -1093,13 +1061,10 @@ impl<'a> Binder<'a> {
                         minutes % 60
                     ))));
                 }
-                "CURRENT_DATE" => {
-                    let now = self.statement_timestamp();
-                    return Ok(self.oracle_date(now, true));
-                }
-                "LOCALTIMESTAMP" => {
+                SystemValue::LocalTimestamp => {
                     return Ok(self.statement_timestamp());
                 }
+                // A column shadows `UID` and `USER`.
                 _ => {}
             }
         }
@@ -1164,7 +1129,7 @@ impl<'a> Binder<'a> {
                     .into(),
             ));
         }
-        if matches!(self.config.dialect, Dialect::MySql) {
+        if !self.config.semantics().sequences {
             return Err(DbError::Unsupported(
                 "sequence pseudocolumns are Oracle-only syntax".into(),
             ));
@@ -1397,7 +1362,7 @@ impl<'a> Binder<'a> {
             } else {
                 Value::Varchar(self.config.schema.to_lowercase())
             }),
-            ("VERSION", 0) => BoundExpr::Literal(Value::Varchar(crate::mysql_vars::SERVER_VERSION.into())),
+            ("VERSION", 0) => BoundExpr::Literal(Value::Varchar(trixdb_dialect_mysql::variables::SERVER_VERSION.into())),
             ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0)
                 if self.slot_definition_values =>
             {
@@ -1495,14 +1460,7 @@ impl<'a> Binder<'a> {
     }
 
     fn is_ordered_aggregate(&self, name: &str) -> bool {
-        if matches!(self.config.dialect, Dialect::MySql) {
-            return name == "GROUP_CONCAT";
-        }
-        matches!(self.config.dialect, Dialect::Oracle)
-            && (matches!(
-                name,
-                "LISTAGG" | "MEDIAN" | "PERCENTILE_CONT" | "PERCENTILE_DISC"
-            ) || keep_aggregate(name).is_some())
+        self.config.frontend().is_ordered_aggregate(name)
     }
 
     fn bind_ordered_aggregate(
@@ -1529,7 +1487,7 @@ impl<'a> Binder<'a> {
                     nulls_first: key
                         .options
                         .nulls_first
-                        .unwrap_or_else(|| self.config.dialect.default_nulls_first(desc)),
+                        .unwrap_or_else(|| self.config.semantics().nulls_first(desc)),
                 })
             })
             .collect::<Result<Vec<_>, DbError>>()?;
@@ -1704,7 +1662,7 @@ impl<'a> Binder<'a> {
                     nulls_first: key
                         .options
                         .nulls_first
-                        .unwrap_or_else(|| self.config.dialect.default_nulls_first(desc)),
+                        .unwrap_or_else(|| self.config.semantics().nulls_first(desc)),
                 })
             })
             .collect::<Result<Vec<_>, DbError>>()?;
@@ -1879,24 +1837,21 @@ impl<'a> Binder<'a> {
         if let Some(bound) = self.bind_json_function(function, &name, scope)? {
             return Ok(bound);
         }
-        if name == "LAST_INSERT_ID" && self.config.dialect == Dialect::MySql {
-            return Ok(self.last_insert_id());
+        let qualifier = match function.name.0.as_slice() {
+            [qualifier, _] => qualifier.as_ident().map(|ident| ident.value.as_str()),
+            _ => None,
+        };
+        let special = self.config.frontend().special_call(qualifier, &name);
+        match special {
+            Some(SpecialCall::LastInsertId) => return Ok(self.last_insert_id()),
+            Some(SpecialCall::RowCount) => return Ok(self.previous_row_count()),
+            Some(SpecialCall::LobPackage) => return self.bind_dbms_lob(function, &name, scope),
+            Some(SpecialCall::HierarchyPath) => {
+                return self.hierarchy_column(&Expr::Function(function.clone()), scope);
+            }
+            _ => {}
         }
-        if name == "ROW_COUNT" && self.config.dialect == Dialect::MySql {
-            return Ok(self.previous_row_count());
-        }
-        if matches!(self.config.dialect, Dialect::Oracle)
-            && function.name.0.len() == 2
-            && function.name.0[0]
-                .as_ident()
-                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("DBMS_LOB"))
-        {
-            return self.bind_dbms_lob(function, &name, scope);
-        }
-        if matches!(self.config.dialect, Dialect::Oracle) && name == "SYS_CONNECT_BY_PATH" {
-            return self.hierarchy_column(&Expr::Function(function.clone()), scope);
-        }
-        if matches!(self.config.dialect, Dialect::MySql)
+        if self.config.semantics().vendor_call_forms
             && function.over.is_none()
             && let Some(bound) = self.bind_mysql_function(function, &name, scope)?
         {
@@ -1956,7 +1911,7 @@ impl<'a> Binder<'a> {
         // exact semantics. Keys the engine cannot answer truthfully are an
         // honest unsupported error, mirroring Oracle's ORA-02003 for an
         // invalid parameter rather than inventing values.
-        if name == "SYS_CONTEXT" && matches!(self.config.dialect, Dialect::Oracle) {
+        if special == Some(SpecialCall::SessionContext) {
             let args = self.function_args(function, scope)?;
             if args.len() != 2 {
                 return Err(DbError::TypeMismatch(
@@ -2006,12 +1961,10 @@ impl<'a> Binder<'a> {
         }
 
         // SYSTIMESTAMP and CURRENT_TIMESTAMP carry a zone in Oracle.
-        if matches!(self.config.dialect, Dialect::Oracle) {
-            match name.as_str() {
-                "SYSTIMESTAMP" => return Ok(self.zoned_timestamp(false)),
-                "CURRENT_TIMESTAMP" => return Ok(self.zoned_timestamp(true)),
-                _ => {}
-            }
+        match special {
+            Some(SpecialCall::SystemTimestamp) => return Ok(self.zoned_timestamp(false)),
+            Some(SpecialCall::SessionTimestamp) => return Ok(self.zoned_timestamp(true)),
+            _ => {}
         }
 
         let mut args = self.function_args(function, scope)?;

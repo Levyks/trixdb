@@ -533,7 +533,7 @@ impl Session {
             ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
         };
 
-        if self.language.dialect == trixdb_core::Dialect::Oracle && crate::plsql::is_plsql_block(sql) {
+        if self.language.semantics().procedural_blocks && crate::plsql::is_plsql_block(sql) {
             return Err(DbError::Unsupported(
                 "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
             ));
@@ -1518,7 +1518,7 @@ pub(super) fn try_normalize_literals(
             i += 1; // consume closing '\''
             if expect_rhs_literal
                 && in_where
-                && !(dialect == trixdb_core::Dialect::MySql && has_backslash)
+                && !(crate::dialect::semantics_for(dialect).backslash_escapes && has_backslash)
                 && next_is_conj_or_end(i)
             {
                 let raw = &sql[start + 1..content_end];
@@ -1536,7 +1536,7 @@ pub(super) fn try_normalize_literals(
                 if binds.len() > 32 {
                     return None;
                 }
-                if dialect == trixdb_core::Dialect::Oracle {
+                if crate::dialect::semantics_for(dialect).numbered_binds {
                     use std::fmt::Write;
                     let _ = write!(&mut out, ":{}", binds.len());
                 } else {
@@ -1593,7 +1593,7 @@ pub(super) fn try_normalize_literals(
                 if binds.len() > 32 {
                     return None;
                 }
-                if dialect == trixdb_core::Dialect::Oracle {
+                if crate::dialect::semantics_for(dialect).numbered_binds {
                     use std::fmt::Write;
                     let _ = write!(&mut out, ":{}", binds.len());
                 } else {

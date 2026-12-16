@@ -281,7 +281,7 @@ fn bind_query_impl<'t>(
                     nulls_first: order
                         .options
                         .nulls_first
-                        .unwrap_or_else(|| ctx.config.dialect.default_nulls_first(desc)),
+                        .unwrap_or_else(|| ctx.config.semantics().nulls_first(desc)),
                 });
             }
             Some(keys)
@@ -803,7 +803,7 @@ fn bind_select<'t>(
         && !selection_has_subquery
         && select.connect_by.is_empty()
         && !names_cte_rows(&select.from[0].relation, ctx);
-    let oracle = matches!(ctx.config.dialect, Dialect::Oracle);
+    let oracle = ctx.config.semantics().implicit_dual;
     let simple_needs_rownum = simple_table && oracle;
     let simple_owns_selection = simple_table && oracle;
 
@@ -1186,7 +1186,7 @@ fn wrap_connect_by(
     binder: &mut Binder<'_>,
     column_usage: &QueryColumnUsage,
 ) -> Result<BoundRelation, DbError> {
-    if ctx.config.dialect != Dialect::Oracle {
+    if !ctx.config.semantics().connect_by {
         return Err(DbError::Unsupported(
             "CONNECT BY is not supported in the MySQL dialect".into(),
         ));
@@ -1279,7 +1279,7 @@ fn wrap_connect_by(
                 nulls_first: key
                     .options
                     .nulls_first
-                    .unwrap_or_else(|| ctx.config.dialect.default_nulls_first(desc)),
+                    .unwrap_or_else(|| ctx.config.semantics().nulls_first(desc)),
             })
         })
         .collect::<Result<Vec<_>, DbError>>()?;
@@ -1678,7 +1678,7 @@ fn bind_table_with_joins<'t>(
                     common.hidden = false;
                     // Oracle rejects a qualified NATURAL join key (ORA-25155); other
                     // dialects, and USING here, accept it.
-                    if ctx.config.dialect == trixdb_core::Dialect::Oracle
+                    if ctx.config.semantics().natural_join_key_unqualified
                         && matches!(constraint, JoinConstraint::Natural)
                     {
                         common.join_key = Some(true);
@@ -2406,8 +2406,9 @@ fn pushable_filters(
 /// The heading of a column a `*` expands to: MySQL shows the declared
 /// spelling, Oracle the upper-case key.
 fn star_heading(column: &ScopeColumn, dialect: Dialect) -> String {
-    match (&column.spelling, dialect) {
-        (Some(spelling), Dialect::MySql) => spelling.clone(),
+    let keeps = crate::dialect::semantics_for(dialect).star_keeps_spelling;
+    match (&column.spelling, keeps) {
+        (Some(spelling), true) => spelling.clone(),
         _ => column.name.clone(),
     }
 }
@@ -2494,7 +2495,7 @@ pub(crate) fn oracle_heading_of(text: &str) -> String {
 /// before the rewrite so the heading survives it.
 fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow::Cow<'a, Query> {
     use sqlparser::ast::{VisitMut, VisitorMut};
-    if ctx.config.dialect != Dialect::Oracle {
+    if !ctx.config.semantics().source_text_headings {
         return std::borrow::Cow::Borrowed(query);
     }
     let mentions_rowid = sqlparser::ast::visit_expressions(query, |expr| {
@@ -2686,7 +2687,7 @@ fn infer_expression_name(expr: &Expr, binder: &Binder<'_>) -> String {
             .last()
             .map(|part| normalize_ident(part, dialect))
             .unwrap_or_else(|| "EXPR".into()),
-        other if dialect == Dialect::Oracle => oracle_heading(&other.to_string(), binder.layout()),
+        other if crate::dialect::semantics_for(dialect).source_text_headings => oracle_heading(&other.to_string(), binder.layout()),
         other => fold_unquoted(&other.to_string(), dialect),
     }
 }

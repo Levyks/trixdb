@@ -386,7 +386,7 @@ impl Engine {
             saved_stat_churn: None,
             stat_savepoints: Vec::new(),
             guard_scope: None,
-            session_isolation: IsolationLevel::default_for(opened_dialect),
+            session_isolation: crate::dialect::semantics_for(opened_dialect).default_isolation,
             txn_isolation: None,
             temp_rows: Default::default(),
             dbms_output: crate::plsql::DbmsOutputBuffer::new(),

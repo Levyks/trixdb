@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 use sqlparser::ast::{
     Expr, ObjectName, Query, Statement, Visit, Visitor, visit_expressions,
 };
-use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::tokenizer::{Token, Tokenizer};
 use trixdb_core::{DbError, Dialect, Span};
 use trixdb_ir::expr::BoundExpr;
@@ -93,10 +92,8 @@ pub(crate) fn source_span(sql: &str, dialect: Dialect, error: &DbError) -> Span 
         }
         _ => return whole,
     };
-    let tokens = match dialect {
-        Dialect::MySql => Tokenizer::new(&MySqlDialect {}, sql).tokenize_with_location(),
-        Dialect::Oracle => Tokenizer::new(&OracleDialect {}, sql).tokenize_with_location(),
-    };
+    let grammar = crate::dialect::Frontend::for_dialect(dialect).grammar();
+    let tokens = Tokenizer::new(grammar, sql).tokenize_with_location();
     let Ok(tokens) = tokens else {
         return whole;
     };
@@ -157,7 +154,7 @@ struct DefaultSettings {
 /// The current value of every MySQL user or system variable `expr` reads.
 fn variable_values(expr: &Expr, config: &LanguageState) -> Result<Vec<String>, DbError> {
     let mut values = Vec::new();
-    if config.dialect != Dialect::MySql {
+    if !config.semantics().variables {
         return Ok(values);
     }
     let failed = visit_expressions(expr, |node| {
@@ -169,12 +166,12 @@ fn variable_values(expr: &Expr, config: &LanguageState) -> Result<Vec<String>, D
         }
         let name = crate::ident::normalize_ident(ident, config.dialect);
         let value = if let Some(variable) = name.strip_prefix("@@") {
-            match crate::mysql_vars::system_variable(config, variable) {
+            match config.system_variable(variable) {
                 Ok(value) => value,
                 Err(error) => return ControlFlow::Break(error),
             }
         } else if let Some(variable) = name.strip_prefix('@') {
-            crate::mysql_vars::user_variable(config, variable)
+            config.user_variable(variable)
         } else {
             return ControlFlow::Continue(());
         };

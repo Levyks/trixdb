@@ -217,7 +217,7 @@ impl Session {
         &mut self,
         modes: &[sqlparser::ast::TransactionMode],
     ) -> Result<(), DbError> {
-        if matches!(self.language.dialect, trixdb_core::Dialect::Oracle) {
+        if !self.language.semantics().explicit_transactions {
             return Err(DbError::Unsupported(
                 "START TRANSACTION is MySQL syntax; Oracle transactions begin implicitly".into(),
             ));
@@ -250,7 +250,7 @@ impl Session {
     /// commit succeeds; switching to 0 changes the session setting without
     /// opening an eager transaction.
     pub(super) fn apply_autocommit_values(&mut self, values: &[sqlparser::ast::Expr]) -> Result<(), DbError> {
-        if matches!(self.language.dialect, trixdb_core::Dialect::Oracle) {
+        if !self.language.semantics().explicit_transactions {
             return Err(DbError::Unsupported(
                 "SET autocommit is MySQL syntax".into(),
             ));

@@ -1683,7 +1683,7 @@ pub(crate) fn update_tracked(
     if update.from.is_some()
         || update.output.is_some()
         || update.or.is_some()
-        || (config.dialect != trixdb_core::Dialect::MySql
+        || (!config.semantics().ordered_dml
             && (!update.order_by.is_empty() || update.limit.is_some()))
     {
         return Err(DbError::Unsupported(
@@ -1709,7 +1709,7 @@ pub(crate) fn update_tracked(
         env.describe_returning(items, returning);
     }
     let mut writer = TableWriter::compiled(env, program.target.clone())?;
-    writer.defer_uniqueness(config.dialect == trixdb_core::Dialect::Oracle);
+    writer.defer_uniqueness(config.semantics().deferred_uniqueness);
 
     let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
 
@@ -1821,7 +1821,7 @@ pub(crate) fn update_tracked(
         for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
             // Oracle evaluates all assignments against the old row (parallel
             // semantics); MySQL single-table UPDATE is left-to-right.
-            let source = if config.dialect == trixdb_core::Dialect::MySql {
+            let source = if config.semantics().sequential_assignment {
                 &eval_row
             } else {
                 &original
@@ -1834,7 +1834,7 @@ pub(crate) fn update_tracked(
             let value = localize(value, data_type, config.time_zone_minutes)?;
             let coerced = coerce_column(value, &table.columns[*column_idx])?;
             new_values[*column_idx] = coerced.clone();
-            if config.dialect == trixdb_core::Dialect::MySql {
+            if config.semantics().sequential_assignment {
                 eval_row.values[*column_idx] = coerced;
             }
         }
@@ -1860,7 +1860,7 @@ pub(crate) fn update_tracked(
     writer.finish(txn, env)?;
     writer.after_statement(txn, TriggerEvent::Update, &changed)?;
     // MySQL reports rows actually changed, Oracle rows matched.
-    let affected = if config.dialect == trixdb_core::Dialect::MySql {
+    let affected = if config.semantics().counts_changed_rows {
         changed_rows
     } else {
         matched
@@ -1889,7 +1889,7 @@ pub(crate) fn delete_tracked(
     let layout = inputs.layout;
     if delete.output.is_some()
         || delete.using.is_some()
-        || (config.dialect != trixdb_core::Dialect::MySql
+        || (!config.semantics().ordered_dml
             && (!delete.order_by.is_empty() || delete.limit.is_some()))
         || !delete.tables.is_empty()
     {
@@ -2977,7 +2977,7 @@ pub(crate) fn merge_tracked(
     if let Some(items) = returning_items {
         env.describe_returning(items, &returning);
     }
-    writer.defer_uniqueness(config.dialect == trixdb_core::Dialect::Oracle);
+    writer.defer_uniqueness(config.semantics().deferred_uniqueness);
 
     let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
     let (source_schema, source_rows, source_qualifier) = materialize_merge_source(

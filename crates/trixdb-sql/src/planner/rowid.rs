@@ -24,7 +24,6 @@ use sqlparser::parser::Parser;
 use trixdb_core::DbError;
 
 use super::{ReadContext, object_name_parts, resolve_schema_name};
-use trixdb_core::Dialect;
 use crate::ident::normalize_ident;
 
 fn is_rowid(ident: &Ident) -> bool {
@@ -54,7 +53,7 @@ pub(crate) fn lower_query<'a>(
     query: &'a Query,
     ctx: &ReadContext<'_, '_>,
 ) -> Result<Cow<'a, Query>, DbError> {
-    if ctx.config.dialect != Dialect::Oracle || !(mentions_rowid(query) || has_call(query)) {
+    if !ctx.config.semantics().rowid_pseudocolumn || !(mentions_rowid(query) || has_call(query)) {
         return Ok(Cow::Borrowed(query));
     }
     let mut owned = query.clone();

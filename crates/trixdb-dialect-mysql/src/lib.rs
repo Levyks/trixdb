@@ -12,8 +12,9 @@ pub mod naming;
 pub mod raise;
 pub mod relations;
 pub mod types;
+pub mod variables;
 
-use trixdb_core::Dialect;
+use trixdb_core::{Dialect, IsolationLevel};
 use trixdb_ir::dialect::{ConcatMode, DialectSemantics, UniqueNulls};
 use trixdb_ir::NullPlacement;
 
@@ -28,4 +29,37 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     concat: ConcatMode::PropagateNull,
     unique_nulls: UniqueNulls::ExemptAnyNull,
     empty_string_as_null: false,
+    default_isolation: IsolationLevel::Snapshot,
+    date_values_are_date: false,
+    temporal_day_arithmetic: false,
+    concat_operator: false,
+    json_arrow_operators: true,
+    extended_operators: true,
+    at_time_zone: false,
+    variables: true,
+    sequences: false,
+    connect_by: false,
+    implicit_dual: false,
+    rowid_pseudocolumn: false,
+    outer_join_operator: false,
+    natural_join_key_unqualified: false,
+    star_keeps_spelling: true,
+    source_text_headings: false,
+    keeps_declared_types: true,
+    upper_cases_view_columns: false,
+    folds_inferred_names: true,
+    auto_increment: true,
+    ordered_dml: true,
+    sequential_assignment: true,
+    counts_changed_rows: true,
+    deferred_uniqueness: false,
+    upsert_syntax: true,
+    oracle_ddl: false,
+    procedural_blocks: false,
+    session_commands: true,
+    explicit_transactions: true,
+    strict_transaction_modes: false,
+    numbered_binds: false,
+    backslash_escapes: true,
+    vendor_call_forms: true,
 };

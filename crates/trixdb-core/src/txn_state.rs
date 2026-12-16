@@ -4,27 +4,17 @@
 //! The table at the bottom of this file is the written contract; the tests
 //! compare [`TxnState::apply_event`] against it for every state/event pair.
 
-use crate::{DbError, Dialect};
+use crate::DbError;
 
 /// How a transaction reads.
 ///
 /// `ReadCommitted`, the Oracle-dialect default, gives every statement a new
 /// snapshot that includes the transaction's own writes. `Snapshot`, the
 /// MySQL-dialect default, reads one cut for the whole transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IsolationLevel {
     Snapshot,
     ReadCommitted,
-}
-
-impl IsolationLevel {
-    /// What a session of `dialect` starts with.
-    pub fn default_for(dialect: Dialect) -> Self {
-        match dialect {
-            Dialect::Oracle => Self::ReadCommitted,
-            Dialect::MySql => Self::Snapshot,
-        }
-    }
 }
 
 /// Implicit autocommit scope versus an explicit `START TRANSACTION`.

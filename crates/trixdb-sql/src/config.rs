@@ -135,6 +135,28 @@ pub struct LanguageState {
 }
 
 impl LanguageState {
+    /// The value of the system variable `name` (upper-case, without `@@`).
+    pub(crate) fn system_variable(&self, name: &str) -> Result<Value, DbError> {
+        trixdb_dialect_mysql::variables::system_variable(
+            &trixdb_dialect_mysql::variables::SessionValues {
+                assigned: &self.system_variables,
+                autocommit: self.autocommit,
+                last_insert_id: self.last_insert_id,
+            },
+            name,
+        )
+    }
+
+    /// The frontend this state speaks.
+    pub fn frontend(&self) -> crate::dialect::Frontend {
+        crate::dialect::Frontend::for_dialect(self.dialect)
+    }
+
+    /// The semantics of the frontend this state speaks.
+    pub fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
+        crate::dialect::semantics_for(self.dialect)
+    }
+
     /// Runtime state the session starts with for `config`.
     pub fn from_config(config: &SessionConfig) -> Self {
         Self {

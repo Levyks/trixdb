@@ -20,7 +20,6 @@ use sqlparser::ast::{
 use trixdb_core::DbError;
 
 use super::{ReadContext, object_name_parts, resolve_schema_name};
-use trixdb_core::Dialect;
 use crate::ident::normalize_ident;
 
 fn ora(code: u32, message: &str) -> DbError {
@@ -215,7 +214,7 @@ impl VisitorMut for Lowering<'_, '_, '_> {
     }
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
-        if self.ctx.config.dialect != Dialect::Oracle {
+        if !self.ctx.config.semantics().outer_join_operator {
             return ControlFlow::Continue(());
         }
         match lower_outer_joins(select, self) {

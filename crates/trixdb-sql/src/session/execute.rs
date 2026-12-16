@@ -489,7 +489,7 @@ impl Session {
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
-        if matches!(self.language.dialect, trixdb_core::Dialect::Oracle) {
+        if self.language.semantics().procedural_blocks {
             if crate::plsql::is_plsql_block(sql) {
                 return self.execute_admitted_block(sql, binds, None);
             }
@@ -497,13 +497,13 @@ impl Session {
                 return self.execute_admitted_block(&block, binds, crate::plsql::call_target(sql));
             }
         }
-        if matches!(self.language.dialect, trixdb_core::Dialect::MySql)
+        if self.language.semantics().session_commands
             && let Some(execution) = self.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
         }
         // A stored unit keeps its own language: the MySQL caller only names it.
-        if matches!(self.language.dialect, trixdb_core::Dialect::MySql)
+        if self.language.semantics().session_commands
             && let Some((block, callee)) = crate::plsql::mysql_call_as_block(sql)
             && self.names_stored_unit(&callee)
         {
@@ -619,7 +619,7 @@ impl Session {
         // execute before the ordinary parser path. Preflight the keyword
         // first so SET/USE never executes through query(); only a row result
         // is returned, everything else is refused as a command.
-        if matches!(self.language.dialect, trixdb_core::Dialect::MySql) {
+        if self.language.semantics().session_commands {
             let keyword = sql
                 .trim_start()
                 .chars()
@@ -639,7 +639,7 @@ impl Session {
         }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         let row_producing = matches!(parsed.statement, Statement::Query(_))
-            || (matches!(self.language.dialect, trixdb_core::Dialect::MySql)
+            || (self.language.semantics().session_commands
                 && matches!(
                     parsed.statement,
                     Statement::ShowTables { .. }
@@ -932,7 +932,7 @@ impl Session {
                         ) => {}
                         sqlparser::ast::TransactionMode::AccessMode(
                             sqlparser::ast::TransactionAccessMode::ReadOnly,
-                        ) if self.language.dialect == trixdb_core::Dialect::Oracle => {
+                        ) if self.language.semantics().strict_transaction_modes => {
                             read_only = true;
                         }
                         sqlparser::ast::TransactionMode::IsolationLevel(level) => match level {
@@ -940,7 +940,7 @@ impl Session {
                                 requested_iso = Some(IsolationLevel::ReadCommitted);
                             }
                             sqlparser::ast::TransactionIsolationLevel::Serializable
-                                if self.language.dialect == trixdb_core::Dialect::Oracle =>
+                                if self.language.semantics().strict_transaction_modes =>
                             {
                                 requested_iso = Some(IsolationLevel::Snapshot);
                             }
@@ -2589,7 +2589,7 @@ impl Session {
             // this â€” sqlparser's Oracle dialect does not even produce these
             // statement shapes, and the gate is explicit regardless.
             Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowCreate { .. }
-                if matches!(config.dialect, trixdb_core::Dialect::MySql) =>
+                if config.semantics().session_commands =>
             {
                 let (schema, rows) = trixdb_dialect_mysql::dictionary::execute_show(
                     &parsed.statement,

@@ -7,7 +7,6 @@
 //! the statement was executed from, so a cut can never change meaning.
 
 use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
-use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use trixdb_core::Dialect;
 
@@ -31,10 +30,8 @@ impl Lexeme {
 /// Significant tokens of `source`, without whitespace and comments. `None`
 /// when the text does not tokenize under this dialect.
 fn lex(source: &str, dialect: Dialect) -> Option<Vec<Lexeme>> {
-    let tokens: Vec<TokenWithSpan> = match dialect {
-        Dialect::Oracle => Tokenizer::new(&OracleDialect {}, source).tokenize_with_location(),
-        Dialect::MySql => Tokenizer::new(&MySqlDialect {}, source).tokenize_with_location(),
-    }
+    let tokens: Vec<TokenWithSpan> = Tokenizer::new(crate::dialect::Frontend::for_dialect(dialect).grammar(), source)
+        .tokenize_with_location()
     .ok()?;
     let index = LineIndex::new(source);
     tokens
