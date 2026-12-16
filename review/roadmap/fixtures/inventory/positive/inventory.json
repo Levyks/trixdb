@@ -1,0 +1,1943 @@
+{
+  "schema_version": "1.0.0",
+  "dialect": "oracle",
+  "implementation_revision": "fixture-impl-1",
+  "evidence_manifest_revision": "fixture-manifest-1",
+  "profiles": {
+    "oracle-11g": {
+      "release": "fixture-11g-release",
+      "edition": "fixture-11g-edition",
+      "compatibility": "fixture-11.2",
+      "manual": {
+        "title": "fixture 11g manual",
+        "revision": "fixture-rev-1",
+        "url": "https://example.invalid/fixture-11g"
+      },
+      "platform": "fixture-platform",
+      "settings": {
+        "nls_date_format": "YYYY-MM-DD HH24:MI:SS"
+      },
+      "image": {
+        "ref": "fixture/image:11",
+        "digest": null
+      },
+      "driver": {
+        "name": "fixture-driver",
+        "build": null
+      },
+      "reference": {
+        "status": "unavailable",
+        "banner": null,
+        "probe_command": "fixture-run --profile oracle-11g",
+        "artifact_directory": "artifacts/oracle-11g",
+        "artifacts": [],
+        "blockers": [
+          "fixture only: no live 11g reference"
+        ]
+      }
+    },
+    "oracle-23free": {
+      "release": "fixture-23free-release",
+      "edition": "fixture-23free-edition",
+      "compatibility": "fixture-23",
+      "manual": {
+        "title": "fixture 23ai manual",
+        "revision": "fixture-rev-23",
+        "url": "https://example.invalid/fixture-23"
+      },
+      "platform": "fixture-platform",
+      "settings": {
+        "nls_date_format": "YYYY-MM-DD HH24:MI:SS"
+      },
+      "image": {
+        "ref": "fixture/image:23",
+        "digest": "sha256:fixture-image-digest"
+      },
+      "driver": {
+        "name": "fixture-driver",
+        "build": "fixture-driver-1"
+      },
+      "reference": {
+        "status": "available",
+        "banner": "fixture-banner",
+        "probe_command": "fixture-run --profile oracle-23free",
+        "artifact_directory": "artifacts/oracle-23free",
+        "artifacts": [
+          "artifacts/ref.log"
+        ],
+        "blockers": []
+      }
+    }
+  },
+  "manual_sections": [
+    {
+      "id": "oracle-11g/manual",
+      "profile": "oracle-11g",
+      "title": "Fixture 11g SQL reference",
+      "url": "https://example.invalid/fixture-11g/sql"
+    },
+    {
+      "id": "oracle-23free/manual",
+      "profile": "oracle-23free",
+      "title": "Fixture 23ai SQL reference",
+      "url": "https://example.invalid/fixture-23/sql"
+    }
+  ],
+  "entries": [
+    {
+      "id": "OR01.fixture_surface.11g",
+      "family": "OR01",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR01",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR01.fixture_surface.23free",
+      "family": "OR01",
+      "profile": "oracle-23free",
+      "state": "Reference verified",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR01",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [
+        {
+          "id": "ev-fixture-ref-1",
+          "kind": "reference",
+          "reference_release": "fixture-release",
+          "reference_banner": "fixture-banner",
+          "image_digest": "sha256:fixture-digest",
+          "driver": "fixture-driver-1",
+          "command": "fixture-run --profile oracle-23free",
+          "artifact": "artifacts/ref.log",
+          "checksum": "sha256:a6ef3e7519705f48157c9cfd8ca5edc1003e37c8224e863ff9c7b210092eeb82",
+          "implementation_revision": "fixture-impl-1",
+          "evidence_manifest_revision": "fixture-manifest-1",
+          "observations": [
+            {
+              "probe_id": "probe_fixture::one",
+              "case_id": "probe_fixture::one",
+              "path": "embedded-text",
+              "outcome": "fixture row observed"
+            }
+          ]
+        }
+      ],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR02.fixture_surface.11g",
+      "family": "OR02",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR02",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR02.fixture_surface.23free",
+      "family": "OR02",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR02",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR03.fixture_surface.11g",
+      "family": "OR03",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR03",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR03.fixture_surface.23free",
+      "family": "OR03",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR03",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR04.fixture_surface.11g",
+      "family": "OR04",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR04",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR04.fixture_surface.23free",
+      "family": "OR04",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR04",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR05.fixture_surface.11g",
+      "family": "OR05",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR05",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR05.fixture_surface.23free",
+      "family": "OR05",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR05",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR06.fixture_surface.11g",
+      "family": "OR06",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR06",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR06.fixture_surface.23free",
+      "family": "OR06",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR06",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR07.fixture_surface.11g",
+      "family": "OR07",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR07",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR07.fixture_surface.23free",
+      "family": "OR07",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR07",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR08.fixture_surface.11g",
+      "family": "OR08",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR08",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR08.fixture_surface.23free",
+      "family": "OR08",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR08",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR09.fixture_surface.11g",
+      "family": "OR09",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR09",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR09.fixture_surface.23free",
+      "family": "OR09",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR09",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR10.fixture_surface.11g",
+      "family": "OR10",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR10",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR10.fixture_surface.23free",
+      "family": "OR10",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR10",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR11.fixture_surface.11g",
+      "family": "OR11",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR11",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR11.fixture_surface.23free",
+      "family": "OR11",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR11",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR12.fixture_surface.11g",
+      "family": "OR12",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR12",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR12.fixture_surface.23free",
+      "family": "OR12",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR12",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR13.fixture_surface.11g",
+      "family": "OR13",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR13",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR13.fixture_surface.23free",
+      "family": "OR13",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR13",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR14.fixture_surface.11g",
+      "family": "OR14",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR14",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR14.fixture_surface.23free",
+      "family": "OR14",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR14",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR15.fixture_surface.11g",
+      "family": "OR15",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR15",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR15.fixture_surface.23free",
+      "family": "OR15",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR15",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR16.fixture_surface.11g",
+      "family": "OR16",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR16",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR16.fixture_surface.23free",
+      "family": "OR16",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR16",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR17.fixture_surface.11g",
+      "family": "OR17",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR17",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR17.fixture_surface.23free",
+      "family": "OR17",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR17",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR18.fixture_surface.11g",
+      "family": "OR18",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR18",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR18.fixture_surface.23free",
+      "family": "OR18",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR18",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR19.fixture_surface.11g",
+      "family": "OR19",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR19",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR19.fixture_surface.23free",
+      "family": "OR19",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR19",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR20.fixture_surface.11g",
+      "family": "OR20",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR20",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR20.fixture_surface.23free",
+      "family": "OR20",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR20",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR21.fixture_surface.11g",
+      "family": "OR21",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR21",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR21.fixture_surface.23free",
+      "family": "OR21",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR21",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR22.fixture_surface.11g",
+      "family": "OR22",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR22",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR22.fixture_surface.23free",
+      "family": "OR22",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR22",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR23.fixture_surface.11g",
+      "family": "OR23",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR23",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR23.fixture_surface.23free",
+      "family": "OR23",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR23",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR24.fixture_surface.11g",
+      "family": "OR24",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR24",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR24.fixture_surface.23free",
+      "family": "OR24",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR24",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR25.fixture_surface.11g",
+      "family": "OR25",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR25",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR25.fixture_surface.23free",
+      "family": "OR25",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR25",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR26.fixture_surface.11g",
+      "family": "OR26",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR26",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR26.fixture_surface.23free",
+      "family": "OR26",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR26",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR27.fixture_surface.11g",
+      "family": "OR27",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR27",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR27.fixture_surface.23free",
+      "family": "OR27",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR27",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR28.fixture_surface.11g",
+      "family": "OR28",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR28",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR28.fixture_surface.23free",
+      "family": "OR28",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR28",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR29.fixture_surface.11g",
+      "family": "OR29",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR29",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR29.fixture_surface.23free",
+      "family": "OR29",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR29",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR30.fixture_surface.11g",
+      "family": "OR30",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR30",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR30.fixture_surface.23free",
+      "family": "OR30",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR30",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    }
+  ],
+  "source_inventory": [
+    {
+      "id": "surface-parser_branch",
+      "kind": "parser_branch",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR01.fixture_surface.11g",
+        "OR06.fixture_surface.11g",
+        "OR11.fixture_surface.11g",
+        "OR16.fixture_surface.11g",
+        "OR21.fixture_surface.11g",
+        "OR26.fixture_surface.11g"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-explicit_refusal",
+      "kind": "explicit_refusal",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR01.fixture_surface.23free",
+        "OR06.fixture_surface.23free",
+        "OR11.fixture_surface.23free",
+        "OR16.fixture_surface.23free",
+        "OR21.fixture_surface.23free",
+        "OR26.fixture_surface.23free"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-silent_default_or_todo",
+      "kind": "silent_default_or_todo",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR02.fixture_surface.11g",
+        "OR07.fixture_surface.11g",
+        "OR12.fixture_surface.11g",
+        "OR17.fixture_surface.11g",
+        "OR22.fixture_surface.11g",
+        "OR27.fixture_surface.11g"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-grammar_extension",
+      "kind": "grammar_extension",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR02.fixture_surface.23free",
+        "OR07.fixture_surface.23free",
+        "OR12.fixture_surface.23free",
+        "OR17.fixture_surface.23free",
+        "OR22.fixture_surface.23free",
+        "OR27.fixture_surface.23free"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-advertised_variable_or_capability",
+      "kind": "advertised_variable_or_capability",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR03.fixture_surface.11g",
+        "OR08.fixture_surface.11g",
+        "OR13.fixture_surface.11g",
+        "OR18.fixture_surface.11g",
+        "OR23.fixture_surface.11g",
+        "OR28.fixture_surface.11g"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-builtin",
+      "kind": "builtin",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR03.fixture_surface.23free",
+        "OR08.fixture_surface.23free",
+        "OR13.fixture_surface.23free",
+        "OR18.fixture_surface.23free",
+        "OR23.fixture_surface.23free",
+        "OR28.fixture_surface.23free"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-dictionary_view_or_column",
+      "kind": "dictionary_view_or_column",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR04.fixture_surface.11g",
+        "OR09.fixture_surface.11g",
+        "OR14.fixture_surface.11g",
+        "OR19.fixture_surface.11g",
+        "OR24.fixture_surface.11g",
+        "OR29.fixture_surface.11g"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-codec",
+      "kind": "codec",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR04.fixture_surface.23free",
+        "OR09.fixture_surface.23free",
+        "OR14.fixture_surface.23free",
+        "OR19.fixture_surface.23free",
+        "OR24.fixture_surface.23free",
+        "OR29.fixture_surface.23free"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-stored_call",
+      "kind": "stored_call",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR05.fixture_surface.11g",
+        "OR10.fixture_surface.11g",
+        "OR15.fixture_surface.11g",
+        "OR20.fixture_surface.11g",
+        "OR25.fixture_surface.11g",
+        "OR30.fixture_surface.11g"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    },
+    {
+      "id": "surface-adapter_command",
+      "kind": "adapter_command",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "OR05.fixture_surface.23free",
+        "OR10.fixture_surface.23free",
+        "OR15.fixture_surface.23free",
+        "OR20.fixture_surface.23free",
+        "OR25.fixture_surface.23free",
+        "OR30.fixture_surface.23free"
+      ],
+      "reachable": true,
+      "note": "fixture source surface"
+    }
+  ],
+  "ledger_sources": []
+}
