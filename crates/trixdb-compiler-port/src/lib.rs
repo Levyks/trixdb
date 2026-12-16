@@ -14,6 +14,8 @@ pub mod bind_config;
 pub mod compiler;
 pub mod cursor;
 pub mod dml;
+pub mod mysql_diagnostics;
+pub mod oracle_diagnostics;
 pub mod effects;
 pub mod plsql;
 pub mod policy;
@@ -26,6 +28,7 @@ pub use bind::{BindInputs, BindLabel, BindLayout, MAX_BIND_SLOTS, Occurrence};
 pub use bind_config::BindConfig;
 pub use compiler::{
     BindType, CatalogRead, CompileInput, Compiler, Program, ResolutionContext, Source,
+    ScriptAnalysis,
 };
 pub use cursor::HostCursor;
 pub use plsql::{PlsqlOutBind, VarValue};

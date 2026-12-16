@@ -23,7 +23,7 @@ pub mod dialect;
 mod expr_tests;
 pub mod frontend_compiler;
 mod mutation_program;
-pub mod parser;
+mod parser;
 /// SQL frontend compiler and query-program glue (parser-aware).
 pub use frontend_compiler as planner;
 pub mod prepared;
@@ -52,12 +52,10 @@ pub use db_upgrade::{
     inspect_database_directory, migrate_database_layout, upgrade_database_directory,
 };
 pub use dialect::fold_unquoted;
-pub use parser::parse_statement;
 pub use trixdb_catalog::{
     CatalogHeader, CatalogInspection, CatalogState, CreationContext, FeatureBits, RightsPolicy,
     inspect_catalog,
 };
-pub use trixdb_dialect_oracle::script::{is_plsql_block, is_program_unit_ddl, split_statements};
 pub use trixdb_ir::{EvalCtx, RuntimeSlotFrame, Validity};
 /// One OUT value of a procedural block, with the session's cursor type.
 pub type VarValue = trixdb_dialect_oracle::plsql::VarValue<trixdb_engine::cursor::QueryCursor>;
@@ -77,12 +75,14 @@ pub use trixdb_storage::{
 
 /// Oracle client rendering of semantic conditions, for protocol adapters.
 pub mod oracle {
-    pub use trixdb_dialect_oracle::{diagnose, render};
+    pub use trixdb_compiler_port::oracle_diagnostics::{code, diagnose, render, sqlerrm};
 }
 
 /// MySQL client rendering of semantic conditions, for protocol adapters.
 pub mod mysql {
-    pub use trixdb_dialect_mysql::{EMITTED_CODES, diagnose, render, sqlstate};
+    pub use trixdb_compiler_port::mysql_diagnostics::{
+        EMITTED_CODES, code, diagnose, render, sqlstate,
+    };
 }
 
 /// Inspect a persisted storage catalog read-only through `trixdb-catalog` (G11.C).

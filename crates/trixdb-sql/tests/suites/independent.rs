@@ -19,7 +19,7 @@ fn q(s: &mut Session, sql: &str) {
         Err(e) => println!(
             "{sql} => ERR {:?} code={}",
             e,
-            trixdb_sql::dialect::oracle::code(&e)
+            trixdb_sql::oracle::code(&e)
         ),
     }
 }

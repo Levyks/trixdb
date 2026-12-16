@@ -34,103 +34,6 @@ fn read_only_error() -> Error {
     ))
 }
 
-fn leading_words(sql: &str) -> (Option<String>, Option<String>) {
-    let bytes = sql.as_bytes();
-    let mut i = 0usize;
-    let mut words = Vec::with_capacity(2);
-    while i < bytes.len() && words.len() < 2 {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            b if b.is_ascii_alphabetic() => {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                words.push(sql[start..i].to_ascii_uppercase());
-            }
-            _ => break,
-        }
-    }
-    (words.first().cloned(), words.get(1).cloned())
-}
-
-fn looks_mutating_keyword(sql: &str) -> bool {
-    let (first, second) = leading_words(sql);
-    let Some(first) = first else {
-        return false;
-    };
-    if first == "ALTER" {
-        return second.as_deref() != Some("SESSION");
-    }
-    matches!(
-        first.as_str(),
-        "INSERT"
-            | "UPDATE"
-            | "DELETE"
-            | "MERGE"
-            | "CREATE"
-            | "DROP"
-            | "TRUNCATE"
-            | "GRANT"
-            | "REVOKE"
-            | "RENAME"
-            | "REPLACE"
-            | "CALL"
-            | "LOCK"
-            | "COMMENT"
-            | "FLASHBACK"
-            | "PURGE"
-            | "ANALYZE"
-    )
-}
-
-/// Refuses statements a read-only listener can reject before running them.
-/// The session enforces the same rule, which covers what PL/SQL blocks do.
-/// Whether `sql` is COMMIT or ROLLBACK.
-fn settles_transaction(sql: &str) -> bool {
-    let first = trixdb_core::sqltext::skip_leading_comments(sql)
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .find(|word| !word.is_empty());
-    first.is_some_and(|word| {
-        word.eq_ignore_ascii_case("COMMIT") || word.eq_ignore_ascii_case("ROLLBACK")
-    })
-}
-
-fn check_read_only(sql: &str) -> Result<()> {
-    if crate::backend::alter_session_setting(sql.trim()).is_some()
-        || trixdb_sql::is_plsql_block(sql)
-    {
-        return Ok(());
-    }
-    let Ok(statements) = trixdb_sql::split_statements(sql) else {
-        if looks_mutating_keyword(sql) {
-            return Err(read_only_error());
-        }
-        return Ok(());
-    };
-    for stmt in statements {
-        match trixdb_sql::parse_statement(&stmt, trixdb_core::Dialect::Oracle) {
-            Ok(parsed) if parsed.is_read_only() => {}
-            Ok(_) => return Err(read_only_error()),
-            Err(_) if looks_mutating_keyword(&stmt) => return Err(read_only_error()),
-            Err(_) => {}
-        }
-    }
-    Ok(())
-}
-
 /// Give a column heading the bind names the client wrote: the engine runs the
 /// statement with positional `:N` placeholders, but Oracle headings an
 /// expression with the original text (`:P+:P`, not `:1+:1`).
@@ -162,12 +65,6 @@ fn restore_bind_names(name: &str, labels: &[(usize, String)]) -> String {
         i += ch.len_utf8();
     }
     out
-}
-
-fn returns_without_into(sql: &str) -> bool {
-    sql.to_ascii_uppercase().contains("RETURNING")
-        && trixdb_sql::parse_statement(sql, trixdb_core::Dialect::Oracle)
-            .is_ok_and(|parsed| parsed.has_returning())
 }
 
 /// The OUT binds of a `RETURNING ... INTO` statement: for each bind, the value
@@ -538,20 +435,31 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             .layout(value_count)
             .map_err(|e| Error::DataConversionError(e.to_string()))?;
         // The `:NEW`/`:OLD` references of a stored program unit's body are not
-        // binds; its text is kept as written.
-        let sql = if trixdb_sql::is_program_unit_ddl(&request.statement.sql) {
+        // binds; its text is kept as written. Routing decisions come from the
+        // engine's compiler port, never from parsing SQL in the adapter.
+        let raw_analysis = self
+            .engine
+            .analyze_source(&request.statement.sql, trixdb_core::Dialect::Oracle)
+            .map_err(db_error)?;
+        let sql = if raw_analysis.needs_raw_binds {
             request.statement.sql.to_string()
         } else {
             layout
                 .render_with(&request.statement.sql, |slot, _| format!(":{}", slot + 1))
                 .map_err(|e| Error::DataConversionError(e.to_string()))?
         };
+        let analysis = if raw_analysis.needs_raw_binds || sql.as_str() == request.statement.sql.as_ref() {
+            raw_analysis
+        } else {
+            self.engine
+                .analyze_source(&sql, trixdb_core::Dialect::Oracle)
+                .map_err(db_error)?
+        };
 
         if self.read_only {
-            if matches!(request.input, Input::Batch(_)) {
+            if matches!(request.input, Input::Batch(_)) || !analysis.read_only {
                 return Err(read_only_error());
             }
-            check_read_only(&sql)?;
         }
 
         // Named binds only: a numeric label is already what the engine shows.
@@ -582,7 +490,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         let out_binds = tnswire::wire::split_returning_into(&sql).map(|split| split.out_bind_count);
         let input_slots = layout.slots.saturating_sub(out_binds.unwrap_or(0));
         // Oracle clients receive returned values through OUT binds only.
-        if out_binds.is_none() && returns_without_into(&sql) {
+        if out_binds.is_none()
+            && sql.to_ascii_uppercase().contains("RETURNING")
+            && analysis.has_returning
+        {
             return Err(db_error(trixdb_core::DbError::Unsupported(
                 "RETURNING without INTO".into(),
             )));
@@ -607,7 +518,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                 let watcher_guard = AbortOnDrop(Some(watcher));
                 // COMMIT and ROLLBACK release the row locks other workers may
                 // be waiting on, so they never queue for a permit.
-                let active = if settles_transaction(&sql) {
+                let active = if analysis.settles_transaction {
                     workers.admit_settlement()
                 } else {
                     workers.admit().await
@@ -722,7 +633,13 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
     async fn describe_only(&self, statement: &Statement) -> Result<Vec<ColumnMeta>> {
         let sql = statement.sql.to_string();
         if self.read_only {
-            check_read_only(&sql)?;
+            let analysis = self
+                .engine
+                .analyze_source(&sql, trixdb_core::Dialect::Oracle)
+                .map_err(db_error)?;
+            if !analysis.read_only {
+                return Err(read_only_error());
+            }
         }
         let session = Arc::clone(&self.session);
         let caps = self.caps;

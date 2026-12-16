@@ -8,8 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use trixdb_core::datetime;
 use trixdb_core::numeric::parse_exact_decimal;
-use trixdb_core::sqltext::{select_item_sources, skip_leading_comments};
-use trixdb_core::{DataType, Dialect, Domain, Number, RoundingStrategy, Value};
+use trixdb_core::{DataType, Domain, Number, RoundingStrategy, Value};
 use trixdb_sql::catalog::ProgramUnitKind;
 use trixdb_sql::catalog_codec::{
     decode_column, decode_domain, decode_partition_meta, decode_program_unit, decode_sequence,
@@ -18,16 +17,14 @@ use trixdb_sql::catalog_codec::{
 use trixdb_sql::keyutil::{decode_canonical_key_component, decode_exact_key_component};
 use trixdb_engine::cursor::FetchLimits;
 use trixdb_engine::result::{Outcome};
-use trixdb_sql::{Engine, Session, SessionConfig, classify_for_guard, enforce_guard_sql, is_plsql_block, is_program_unit_ddl, parse_statement, split_statements, validate_bound_params};
+use trixdb_sql::{Engine, Session, SessionConfig, validate_bound_params};
 use trixdb_storage::key_codec::{
     RawV2Row, decode_row, decode_row_v2_complement_into, encode_key_component, encode_row,
     row_column_count,
 };
 
 const CATALOG_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-const PARSER_SEED: u64 = 0x243f_6a88_85a3_08d3;
 const KEY_ROW_SEED: u64 = 0x1319_8a2e_0370_7344;
-const LEXICAL_SEED: u64 = 0x4528_21e6_38d0_1377;
 const BIND_SEED: u64 = 0xa409_3822_299f_31d0;
 const NUMERIC_SEED: u64 = 0x082e_fa98_ec4e_6c89;
 const TEMPORAL_SEED: u64 = 0x1319_8a2e_0370_7345;
@@ -234,159 +231,6 @@ fn catalog_decoders_never_panic_on_mutated_valid_records() {
     no_panic("decode_domain invalid", &domain, || {
         let _ = decode_domain(&domain);
     });
-}
-
-#[test]
-fn parser_and_bind_scanner_never_panic_on_fuzzed_sql() {
-    let fragments = [
-        "SELECT", ":", "?", "$", "1", "x", "(", ")", ",", "'a'", "\"q\"", "/*", "*/", "--", "\n",
-        "FROM", "DUAL", "WHERE", "=", "AND", "NOT", "BETWEEN", "NULL", "OR", "||", "q'[", "]'",
-        ";", "`", "N'", "x'00'", "CAST", "AS", "INTERVAL", "DATE", "''", "@",
-    ];
-    let mut rng = Rng(PARSER_SEED);
-    for _ in 0..2500 {
-        let parts = (rng.next() as usize % 24) + 1;
-        let mut sql = String::new();
-        for _ in 0..parts {
-            sql.push_str(fragments[rng.next() as usize % fragments.len()]);
-            if rng.next().is_multiple_of(3) {
-                sql.push(' ');
-            }
-        }
-        for dialect in [Dialect::Oracle, Dialect::MySql] {
-            no_panic("parse_statement", sql.as_bytes(), || {
-                let _ = parse_statement(&sql, dialect);
-            });
-        }
-    }
-}
-
-#[test]
-fn lexical_extensions_and_script_scanners_never_panic_on_fuzzed_text() {
-    let fragments = [
-        "SELECT",
-        " ",
-        ":",
-        ":1",
-        ":a",
-        "?",
-        "'",
-        "\"",
-        "q'[",
-        "]'",
-        "/*",
-        "*/",
-        "--",
-        "\n",
-        "#",
-        "N'",
-        "x'",
-        "0x",
-        "e",
-        "E",
-        "+",
-        "-",
-        ".",
-        "||",
-        ";",
-        "/",
-        "$",
-        "\\",
-        "(",
-        ")",
-        ",",
-        "@",
-        "BEGIN",
-        "END",
-        "DECLARE",
-        "CREATE",
-        "PROCEDURE",
-        "é",
-        "😀",
-        "\0",
-    ];
-    let alphabet: Vec<char> = "abcXYZ0123 :?';\"`[]{}()/*-+\n\r\0é😀\\$.,#@"
-        .chars()
-        .collect();
-    let mut rng = Rng(LEXICAL_SEED);
-    for case in 0..3000 {
-        let sql = if rng.next() & 1 == 0 {
-            rng.fragments(&fragments, 20)
-        } else {
-            rng.text(&alphabet, 80)
-        };
-        no_panic_text("skip_leading_comments", &sql, || {
-            let _ = skip_leading_comments(&sql);
-        });
-        no_panic_text("select_item_sources", &sql, || {
-            let _ = select_item_sources(&sql);
-        });
-        no_panic_text("split_statements", &sql, || {
-            let _ = split_statements(&sql);
-        });
-        no_panic_text("is_plsql_block", &sql, || {
-            let _ = is_plsql_block(&sql);
-        });
-        no_panic_text("is_program_unit_ddl", &sql, || {
-            let _ = is_program_unit_ddl(&sql);
-        });
-        for dialect in [Dialect::Oracle, Dialect::MySql] {
-            no_panic_text("parse_statement", &sql, || {
-                if let Ok(parsed) = parse_statement(&sql, dialect) {
-                    let _ = parsed.is_ddl();
-                    let _ = parsed.is_tx_control();
-                    let _ = parsed.is_session_state();
-                    let _ = parsed.has_returning();
-                    let _ = parsed.is_dml();
-                    let _ = parsed.effects();
-                    let _ = parsed.is_read_only();
-                    for occurrence in &parsed.bind_layout.occurrences {
-                        assert!(
-                            occurrence.byte_start <= occurrence.byte_end
-                                && occurrence.byte_end <= sql.len(),
-                            "case {case}: bind range out of bounds in {sql:?}"
-                        );
-                        assert!(
-                            sql.is_char_boundary(occurrence.byte_start)
-                                && sql.is_char_boundary(occurrence.byte_end),
-                            "case {case}: bind range splits UTF-8 in {sql:?}"
-                        );
-                    }
-                }
-            });
-            no_panic_text("classify_for_guard", &sql, || {
-                let _ = classify_for_guard(&sql, dialect);
-            });
-            no_panic_text("enforce_guard_sql", &sql, || {
-                let _ = enforce_guard_sql(&sql, dialect);
-            });
-        }
-    }
-
-    // Fixed lexical extension regressions: q-quotes, comments, alternative
-    // quoting and bind spans must parse without corrupting the scanner.
-    for sql in [
-        "SELECT q'[a ' :b ;]' FROM dual",
-        "SELECT q'{''}', q'!x'!' FROM dual",
-        "SELECT 'it''s :x', :x FROM dual",
-        "SELECT /* :hidden */ :shown FROM dual",
-        "SELECT \"a :b\", :c FROM dual",
-        "SELECT 1e3, .5, 5., -0.0e-3 FROM dual",
-        "SELECT DATE '2024-01-01', INTERVAL '1' DAY FROM dual",
-    ] {
-        let parsed =
-            parse_statement(sql, Dialect::Oracle).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        for occurrence in &parsed.bind_layout.occurrences {
-            assert!(sql.is_char_boundary(occurrence.byte_start));
-            assert!(sql.is_char_boundary(occurrence.byte_end));
-        }
-    }
-    assert!(parse_statement("SELECT FROM", Dialect::Oracle).is_err());
-    assert!(parse_statement("SELECT 1 /* unterminated", Dialect::Oracle).is_err());
-    assert!(parse_statement("SELECT q'[unterminated", Dialect::Oracle).is_err());
-    // Minimized scanner regression: keyword length looked past a multibyte
-    // character boundary while testing the EXPLAIN prefix.
-    let _ = parse_statement(";Z[(\0[é:\0c😀/é\n]", Dialect::Oracle);
 }
 
 fn seed_bind_fixture(session: &mut Session) {

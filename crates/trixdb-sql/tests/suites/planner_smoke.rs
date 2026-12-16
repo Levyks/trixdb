@@ -5,7 +5,6 @@ use trixdb_executor::operators::collect;
 use trixdb_sql::SessionConfig;
 use trixdb_sql::catalog::{Catalog, ColumnDef, TableDef};
 use trixdb_sql::config::CreationContextExt as _;
-use trixdb_sql::parser::parse_statement;
 use trixdb_sql::planner::{ReadContext, plan_query};
 use trixdb_sql::rowstore::write_row_and_indexes;
 use trixdb_storage::Storage;
@@ -100,8 +99,15 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
     let txn = storage.begin().unwrap();
     let cfg = trixdb_sql::LanguageState::from_config(&config());
     let state = catalog.pin();
-    let parsed = parse_statement(sql, Dialect::Oracle).unwrap();
-    let Statement::Query(query) = parsed.statement else {
+    let query = sqlparser::parser::Parser::parse_sql(
+        trixdb_dialect_oracle::grammar_dialect(),
+        sql,
+    )
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    let Statement::Query(query) = query else {
         panic!("not a query");
     };
     let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&txn));
@@ -111,7 +117,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         catalog: &state,
         config: &cfg,
         binds: &[],
-        layout: &parsed.bind_layout,
+        layout: trixdb_frontend_support::bind::BindLayout::empty(),
         partition_trace: None,
         explain_only: false,
         view_path: &[],

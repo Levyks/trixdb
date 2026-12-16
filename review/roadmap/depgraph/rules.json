@@ -83,7 +83,9 @@
         "core",
         "ir",
         "catalog",
-        "compiler-port"
+        "compiler-port",
+        "executor",
+        "rowstore"
       ]
     },
     "compiler-port": {
@@ -94,7 +96,9 @@
         "core",
         "storage",
         "catalog",
-        "ir"
+        "ir",
+        "executor",
+        "rowstore"
       ]
     },
     "dialect-oracle": {
@@ -105,7 +109,10 @@
         "core",
         "ir",
         "catalog",
-        "frontend-support"
+        "frontend-support",
+        "compiler-port",
+        "executor",
+        "rowstore"
       ]
     },
     "dialect-mysql": {
@@ -116,7 +123,10 @@
         "core",
         "ir",
         "catalog",
-        "frontend-support"
+        "frontend-support",
+        "compiler-port",
+        "executor",
+        "rowstore"
       ]
     },
     "engine": {
@@ -131,10 +141,7 @@
         "rowstore",
         "planner",
         "executor",
-        "frontend-support",
-        "compiler-port",
-        "dialect-oracle",
-        "dialect-mysql"
+        "compiler-port"
       ]
     },
     "sql-frontend": {
@@ -399,47 +406,24 @@
       "trixdb_core::Row",
       "trixdb_core::Value",
       "trixdb_core::Vendor",
-      "trixdb_sql::AuthenticatedIdentity",
-      "trixdb_sql::BatchFailure",
-      "trixdb_sql::BatchMode",
-      "trixdb_sql::BindKind",
-      "trixdb_sql::BindLabel",
-      "trixdb_sql::BindLayout",
-      "trixdb_sql::BoundParam",
-      "trixdb_sql::Cancel",
-      "trixdb_sql::CancelHandle",
-      "trixdb_sql::CancelSignal",
-      "trixdb_sql::CatalogHeader",
-      "trixdb_sql::CatalogInspection",
-      "trixdb_sql::DEFAULT_PERSISTENT_LAYOUT",
-      "trixdb_sql::Description",
-      "trixdb_sql::Durability",
-      "trixdb_sql::EngineOptions",
-      "trixdb_sql::FetchLimits",
-      "trixdb_sql::FetchedBatch",
-      "trixdb_sql::LanguageState",
-      "trixdb_sql::LayoutMigrationReport",
-      "trixdb_sql::ListenerAuth",
-      "trixdb_sql::MutationResult",
-      "trixdb_sql::Outcome",
-      "trixdb_sql::OwnedRowIter",
-      "trixdb_sql::ParameterMeta",
-      "trixdb_sql::Prepared",
-      "trixdb_sql::PrincipalLease",
-      "trixdb_sql::QueryCursor",
-      "trixdb_sql::ResultColumn",
-      "trixdb_sql::ScopeId",
-      "trixdb_sql::Session",
-      "trixdb_sql::SessionConfig",
-      "trixdb_sql::SessionStatus",
-      "trixdb_sql::SpillPolicy",
-      "trixdb_sql::StatementExecution",
-      "trixdb_sql::StatementKind",
-      "trixdb_sql::StatementRef",
-      "trixdb_sql::StorageLayout",
-      "trixdb_sql::SweepReport",
-      "trixdb_sql::TxnState",
-      "trixdb_sql::validate_bound_params",
+      "trixdb_engine::cursor::BatchFailure",
+      "trixdb_engine::cursor::FetchLimits",
+      "trixdb_engine::cursor::FetchedBatch",
+      "trixdb_engine::cursor::OwnedRowIter",
+      "trixdb_engine::cursor::QueryCursor",
+      "trixdb_engine::cursor::value_cost",
+      "trixdb_engine::result::BatchFailure",
+      "trixdb_engine::result::BatchMode",
+      "trixdb_engine::result::BindKind",
+      "trixdb_engine::result::BoundParam",
+      "trixdb_engine::result::Description",
+      "trixdb_engine::result::Execution",
+      "trixdb_engine::result::MutationResult",
+      "trixdb_engine::result::Outcome",
+      "trixdb_engine::result::ParameterMeta",
+      "trixdb_engine::result::ResultColumn",
+      "trixdb_engine::result::SessionStatus",
+      "trixdb_engine::result::StatementKind",
       "trixdb_server_mysql::MysqlHandle",
       "trixdb_server_mysql::MysqlOptions",
       "trixdb_server_tns::AsyncRuntime",
@@ -449,7 +433,33 @@
       "trixdb_server_tns::TnsHandle",
       "trixdb_server_tns::TnsOptions",
       "trixdb_server_tns::TokioRuntime",
-      "trixdb_server_tns::TokioTcpListener"
+      "trixdb_server_tns::TokioTcpListener",
+      "trixdb_sql::AuthenticatedIdentity",
+      "trixdb_sql::BindLabel",
+      "trixdb_sql::BindLayout",
+      "trixdb_sql::Cancel",
+      "trixdb_sql::CancelHandle",
+      "trixdb_sql::CancelSignal",
+      "trixdb_sql::CatalogHeader",
+      "trixdb_sql::CatalogInspection",
+      "trixdb_sql::DEFAULT_PERSISTENT_LAYOUT",
+      "trixdb_sql::Durability",
+      "trixdb_sql::EngineOptions",
+      "trixdb_sql::LanguageState",
+      "trixdb_sql::LayoutMigrationReport",
+      "trixdb_sql::ListenerAuth",
+      "trixdb_sql::Prepared",
+      "trixdb_sql::PrincipalLease",
+      "trixdb_sql::ScopeId",
+      "trixdb_sql::Session",
+      "trixdb_sql::SessionConfig",
+      "trixdb_sql::SpillPolicy",
+      "trixdb_sql::StatementExecution",
+      "trixdb_sql::StatementRef",
+      "trixdb_sql::StorageLayout",
+      "trixdb_sql::SweepReport",
+      "trixdb_sql::TxnState",
+      "trixdb_sql::validate_bound_params"
     ],
     "comment": "public_items are the semantic value types that the facade is meant to export. Every other `pub use` of an upstream workspace item is an inventoried exception that may only shrink."
   },
@@ -500,7 +510,12 @@
       "password": "engine",
       "rowstore": "rowstore",
       "trigger": "engine",
-      "upsert": "executor"
+      "upsert": "executor",
+      "cursor": "engine",
+      "engine": "engine",
+      "result": "engine",
+      "session": "engine",
+      "transaction": "engine"
     },
     "patterns": {
       "DbError::Oracle": [
@@ -655,8 +670,8 @@
     ]
   },
   "target_boundaries": {
-    "comment": "Target ARCHITECTURE.md#dependency-direction boundaries. runtime-ownership is enforced unconditionally and is never waivable by graph-exceptions.json. The parser/dialect/listener boundaries are staged behind enforce=false until owner A lands the compiler port and removes engine dialect imports, public parser re-exports and listener SQL classification; flip enforce or pass --enforce-target-boundaries once integrated.",
-    "enforce": false,
+    "comment": "Target ARCHITECTURE.md#dependency-direction boundaries. runtime-ownership is enforced unconditionally and is never waivable by graph-exceptions.json. Owner A's parser-free compiler port and engine frontend removal have landed, so engine/listener/parser public-export boundaries are enforced.",
+    "enforce": true,
     "parser_crates": [
       "sqlparser"
     ],

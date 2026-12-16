@@ -51,7 +51,9 @@ pub trait EngineExt: Sized {
         compiler: Arc<dyn trixdb_compiler_port::Compiler>,
     ) -> Result<Self, DbError>;
     fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError>;
+    #[cfg(feature = "redb")]
     fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DbError>;
+    #[cfg(feature = "redb")]
     fn open_with_options(
         path: impl AsRef<std::path::Path>,
         options: EngineOptions,

@@ -13,7 +13,8 @@ use std::sync::Arc;
 use sqlparser::ast::{Expr, Statement, visit_expressions, visit_relations, visit_statements};
 use trixdb_compiler_port::{
     Command, CompileInput, Compiler, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
-    Program, QueryContext, QueryProgram as PortQueryProgram, ResolutionContext,
+    Program, QueryContext, QueryProgram as PortQueryProgram, ResolutionContext, ScriptAnalysis,
+    Source as PortSource,
 };
 use trixdb_compiler_port::CatalogScope as _;
 use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Fault, FaultContext, Phase, Value};
@@ -139,6 +140,91 @@ impl Compiler for SqlCompiler {
         .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
         Ok(template)
     }
+
+    fn analyze_source(&self, source: &PortSource<'_>) -> Result<ScriptAnalysis, Fault> {
+        let sql = source.text;
+        let dialect = source.dialect;
+        let (needs_raw_binds, plsql_block) = match dialect {
+            Dialect::Oracle => (
+                trixdb_dialect_oracle::script::is_program_unit_ddl(sql),
+                trixdb_dialect_oracle::script::is_plsql_block(sql),
+            ),
+            Dialect::MySql => (
+                trixdb_dialect_mysql::script::is_program_unit_ddl(sql),
+                false,
+            ),
+        };
+        let parsed = parse_statement(sql, dialect);
+        let has_returning = parsed.as_ref().map(|p| p.has_returning()).unwrap_or(false);
+        let settles_transaction = first_keyword_is_transaction_settlement(sql);
+        let read_only = if plsql_block {
+            true
+        } else {
+            let parts = match dialect {
+                Dialect::Oracle => trixdb_dialect_oracle::script::split_statements(sql),
+                Dialect::MySql => trixdb_dialect_mysql::script::split_statements(sql),
+            };
+            match parts {
+                Err(_) => !looks_mutating_keyword(sql),
+                Ok(parts) => parts.iter().all(|stmt| match parse_statement(stmt, dialect) {
+                    Ok(parsed) => parsed.is_read_only(),
+                    Err(_) => !looks_mutating_keyword(stmt),
+                }),
+            }
+        };
+        Ok(ScriptAnalysis {
+            needs_raw_binds,
+            has_returning,
+            read_only,
+            plsql_block,
+            settles_transaction,
+        })
+    }
+}
+
+fn first_keyword_is_transaction_settlement(sql: &str) -> bool {
+    let rest = trixdb_core::sqltext::skip_leading_comments(sql);
+    let first = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|word| !word.is_empty());
+    first.is_some_and(|word| {
+        word.eq_ignore_ascii_case("COMMIT") || word.eq_ignore_ascii_case("ROLLBACK")
+    })
+}
+
+fn looks_mutating_keyword(sql: &str) -> bool {
+    let rest = trixdb_core::sqltext::skip_leading_comments(sql);
+    let mut words = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty());
+    let first = words.next().map(str::to_ascii_uppercase);
+    let second = words.next().map(str::to_ascii_uppercase);
+    let Some(first) = first else {
+        return false;
+    };
+    if first == "ALTER" {
+        return second.as_deref() != Some("SESSION");
+    }
+    matches!(
+        first.as_str(),
+        "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "CREATE"
+            | "DROP"
+            | "TRUNCATE"
+            | "GRANT"
+            | "REVOKE"
+            | "RENAME"
+            | "REPLACE"
+            | "CALL"
+            | "LOCK"
+            | "COMMENT"
+            | "FLASHBACK"
+            | "PURGE"
+            | "ANALYZE"
+    )
 }
 
 /// Binding configuration projected from the immutable compile context.

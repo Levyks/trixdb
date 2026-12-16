@@ -10,7 +10,7 @@ use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
 use trixdb_core::Dialect;
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_dialect_oracle::partition::PartitionClause;
-pub use trixdb_dialect_oracle::statement::StatementExtension;
+pub(crate) use trixdb_dialect_oracle::statement::StatementExtension;
 use trixdb_frontend_support::bind::BindLayout;
 use trixdb_frontend_support::classify::{Classification, Effects};
 
@@ -720,30 +720,6 @@ pub fn normalize_ident(ident: &Ident, dialect: Dialect) -> String {
     Frontend::for_dialect(dialect).normalize_ident(ident)
 }
 
-/// Convert a possibly qualified object name to `(schema, object)`.
-pub fn object_schema_name(
-    name: &ObjectName,
-    default_schema: &str,
-    dialect: Dialect,
-) -> Result<(String, String), trixdb_core::DbError> {
-    let mut parts = Vec::new();
-    for part in &name.0 {
-        let Some(ident) = part.as_ident() else {
-            return Err(trixdb_core::DbError::Unsupported(
-                "function-generated object names are not supported".into(),
-            ));
-        };
-        parts.push(normalize_ident(ident, dialect));
-    }
-    match parts.as_slice() {
-        [object] => Ok((default_schema.to_string(), object.clone())),
-        [schema, object] => Ok((schema.clone(), object.clone())),
-        _ => Err(trixdb_core::DbError::Unsupported(format!(
-            "object name `{name}` has too many qualification parts"
-        ))),
-    }
-}
-
 /// Return the final identifier component of an object name.
 pub fn object_last_name(
     name: &ObjectName,
@@ -755,25 +731,6 @@ pub fn object_last_name(
         ));
     };
     Ok(normalize_ident(ident, dialect))
-}
-
-/// Normalize a qualified sequence reference such as `seq` or `s.seq`.
-pub fn compound_object_name(
-    parts: &[Ident],
-    default_schema: &str,
-    dialect: Dialect,
-) -> Result<(String, String), trixdb_core::DbError> {
-    let normalized = parts
-        .iter()
-        .map(|part| normalize_ident(part, dialect))
-        .collect::<Vec<_>>();
-    match normalized.as_slice() {
-        [object] => Ok((default_schema.to_string(), object.clone())),
-        [schema, object] => Ok((schema.clone(), object.clone())),
-        _ => Err(trixdb_core::DbError::Unsupported(
-            "too many qualification parts in object reference".into(),
-        )),
-    }
 }
 
 /// The declared spelling of one identifier exactly as written, quotes stripped.
@@ -991,4 +948,207 @@ mod tests {
         .unwrap();
         assert!(matches!(parsed.statement, Statement::Truncate(_)));
     }
+
+    #[test]
+    fn source_preservation_and_lexical_bind_order() {
+        let sql = "/* leading */ SELECT :2, :1, :2, 'caf\u{e9}', q'[O''Reilly]' FROM dual";
+        let parsed = parse_statement(sql, Dialect::Oracle).unwrap();
+        assert_eq!(&*parsed.original_sql, &sql["/* leading */ ".len()..]);
+        assert_eq!(parsed.bind_layout.arity, 2);
+        assert_eq!(parsed.bind_layout.occurrences.len(), 3);
+        let slots: Vec<u32> = parsed
+            .bind_layout
+            .occurrences
+            .iter()
+            .map(|occurrence| occurrence.slot)
+            .collect();
+        assert_eq!(slots, vec![1, 0, 1]);
+
+        let mysql = "SELECT `Mixed`, 'it\\'s' FROM t -- trailing";
+        let parsed = parse_statement(mysql, Dialect::MySql).unwrap();
+        assert_eq!(&*parsed.original_sql, mysql);
+    }
+
+    #[test]
+    fn oracle_extensions_are_classified_by_their_frontend() {
+        let parsed = parse_statement(
+            "INSERT ALL INTO a VALUES (:1) INTO b VALUES (seq.NEXTVAL) SELECT 1 FROM dual",
+            Dialect::Oracle,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed.extension.as_deref(),
+            Some(StatementExtension::InsertAll)
+        ));
+        assert!(parsed.is_dml() && !parsed.is_ddl());
+        assert!(parsed.effects().allocates_sequence);
+        assert_eq!(parsed.bind_layout.arity, 1);
+
+        let alter = parse_statement("ALTER SESSION SET CURRENT_SCHEMA = s", Dialect::Oracle).unwrap();
+        assert!(alter.is_session_state() && alter.is_read_only());
+    }
+
+    #[test]
+    fn oracle_only_grammar_is_refused_by_the_mysql_frontend() {
+        for sql in [
+            "INSERT ALL INTO a VALUES (1) SELECT 1 FROM dual",
+            "ALTER SESSION SET CURRENT_SCHEMA = s",
+            "COMMENT ON TABLE t IS 'x'",
+        ] {
+            assert!(parse_statement(sql, Dialect::MySql).is_err(), "{sql}");
+        }
+    }
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn text(&mut self, alphabet: &[char], max: usize) -> String {
+            let len = (self.next() as usize) % (max + 1);
+            (0..len)
+                .map(|_| alphabet[(self.next() as usize) % alphabet.len()])
+                .collect()
+        }
+
+        fn fragments(&mut self, fragments: &[&str], max_parts: usize) -> String {
+            let parts = (self.next() as usize) % (max_parts + 1);
+            let mut out = String::new();
+            for _ in 0..parts {
+                out.push_str(fragments[(self.next() as usize) % fragments.len()]);
+                if self.next() & 3 == 0 {
+                    out.push(' ');
+                }
+            }
+            out
+        }
+    }
+
+    fn no_panic<T>(what: &str, input: &[u8], f: impl FnOnce() -> T) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        assert!(result.is_ok(), "{what} panicked for malformed input {input:02x?}");
+    }
+
+    fn no_panic_text<T>(what: &str, input: &str, f: impl FnOnce() -> T) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        assert!(result.is_ok(), "{what} panicked for malformed input {input:?}");
+    }
+
+    #[test]
+    fn parser_and_bind_scanner_never_panic_on_fuzzed_sql() {
+        let fragments = [
+            "SELECT", ":", "?", "$", "1", "x", "(", ")", ",", "'a'", "\"q\"", "/*", "*/", "--", "\n",
+            "FROM", "DUAL", "WHERE", "=", "AND", "NOT", "BETWEEN", "NULL", "OR", "||", "q'[", "]'",
+            ";", "`", "N'", "x'00'", "CAST", "AS", "INTERVAL", "DATE", "''", "@",
+        ];
+        let mut rng = FuzzRng(0x243f_6a88_85a3_08d3);
+        for _ in 0..2500 {
+            let parts = (rng.next() as usize % 24) + 1;
+            let mut sql = String::new();
+            for _ in 0..parts {
+                sql.push_str(fragments[rng.next() as usize % fragments.len()]);
+                if rng.next().is_multiple_of(3) {
+                    sql.push(' ');
+                }
+            }
+            for dialect in [Dialect::Oracle, Dialect::MySql] {
+                no_panic("parse_statement", sql.as_bytes(), || {
+                    let _ = parse_statement(&sql, dialect);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn lexical_extensions_and_script_scanners_never_panic_on_fuzzed_text() {
+        let fragments = [
+            "SELECT", " ", ":", ":1", ":a", "?", "'", "\"", "q'[", "]'", "/*", "*/", "--", "\n",
+            "#", "N'", "x'", "0x", "e", "E", "+", "-", ".", "||", ";", "/", "$", "\\", "(", ")", ",",
+            "@", "BEGIN", "END", "DECLARE", "CREATE", "PROCEDURE", "\\u{fffd}", "??", "\\0",
+        ];
+        let alphabet: Vec<char> = "abcXYZ0123 :?';\"`[]{}()/*-+\\n\\r\\0\\u{fffd}??\\\\$.,#@"
+            .chars()
+            .collect();
+        let mut rng = FuzzRng(0x4528_21e6_38d0_1377);
+        for case in 0..3000 {
+            let sql = if rng.next() & 1 == 0 {
+                rng.fragments(&fragments, 20)
+            } else {
+                rng.text(&alphabet, 80)
+            };
+            no_panic_text("skip_leading_comments", &sql, || {
+                let _ = trixdb_core::sqltext::skip_leading_comments(&sql);
+            });
+            no_panic_text("select_item_sources", &sql, || {
+                let _ = trixdb_core::sqltext::select_item_sources(&sql);
+            });
+            no_panic_text("split_statements", &sql, || {
+                let _ = trixdb_dialect_oracle::script::split_statements(&sql);
+            });
+            no_panic_text("is_plsql_block", &sql, || {
+                let _ = trixdb_dialect_oracle::script::is_plsql_block(&sql);
+            });
+            no_panic_text("is_program_unit_ddl", &sql, || {
+                let _ = trixdb_dialect_oracle::script::is_program_unit_ddl(&sql);
+            });
+            for dialect in [Dialect::Oracle, Dialect::MySql] {
+                no_panic_text("parse_statement", &sql, || {
+                    if let Ok(parsed) = parse_statement(&sql, dialect) {
+                        let _ = parsed.is_ddl();
+                        let _ = parsed.is_tx_control();
+                        let _ = parsed.is_session_state();
+                        let _ = parsed.has_returning();
+                        let _ = parsed.is_dml();
+                        let _ = parsed.effects();
+                        let _ = parsed.is_read_only();
+                        for occurrence in &parsed.bind_layout.occurrences {
+                            assert!(
+                                occurrence.byte_start <= occurrence.byte_end
+                                    && occurrence.byte_end <= sql.len(),
+                                "case {case}: bind range out of bounds in {sql:?}"
+                            );
+                            assert!(
+                                sql.is_char_boundary(occurrence.byte_start)
+                                    && sql.is_char_boundary(occurrence.byte_end),
+                                "case {case}: bind range splits UTF-8 in {sql:?}"
+                            );
+                        }
+                    }
+                });
+                no_panic_text("classify_for_guard", &sql, || {
+                    let _ = crate::classify::classify_for_guard(&sql, dialect);
+                });
+                no_panic_text("enforce_guard_sql", &sql, || {
+                    let _ = crate::classify::enforce_guard_sql(&sql, dialect);
+                });
+            }
+        }
+
+        for sql in [
+            "SELECT q'[a ' :b ;]' FROM dual",
+            "SELECT q'{''}', q'!x'!' FROM dual",
+            "SELECT 'it''s :x', :x FROM dual",
+            "SELECT /* :hidden */ :shown FROM dual",
+            "SELECT \"a :b\", :c FROM dual",
+            "SELECT 1e3, .5, 5., -0.0e-3 FROM dual",
+            "SELECT DATE '2024-01-01', INTERVAL '1' DAY FROM dual",
+        ] {
+            let parsed = parse_statement(sql, Dialect::Oracle)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            for occurrence in &parsed.bind_layout.occurrences {
+                assert!(sql.is_char_boundary(occurrence.byte_start));
+                assert!(sql.is_char_boundary(occurrence.byte_end));
+            }
+        }
+        assert!(parse_statement("SELECT FROM", Dialect::Oracle).is_err());
+        assert!(parse_statement("SELECT 1 /* unterminated", Dialect::Oracle).is_err());
+        assert!(parse_statement("SELECT q'[unterminated", Dialect::Oracle).is_err());
+        let _ = parse_statement(";Z[(\\0[\\u{fffd}:\\0c\\u{1f600}/\\u{fffd}\\n]", Dialect::Oracle);
+    }
+
 }

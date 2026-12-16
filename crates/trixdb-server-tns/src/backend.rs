@@ -401,6 +401,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             .map_err(crate::convert::db_error)?;
         session.set_read_only(self.read_only);
         Ok(Arc::new(TrixdbBackend {
+            engine: self.engine.clone(),
             session: Arc::new(StdMutex::new(session)),
             runtime: self.runtime.clone(),
             read_only: self.read_only,
@@ -431,6 +432,7 @@ impl<R: AsyncRuntime> OracleBackendFactory for TrixdbBackendFactory<R> {
 
 /// Typed backend session over an embedded [`Session`].
 pub struct TrixdbBackend<R: AsyncRuntime> {
+    pub(crate) engine: Engine,
     pub(crate) session: Arc<StdMutex<Session>>,
     pub(crate) runtime: R,
     pub(crate) read_only: bool,

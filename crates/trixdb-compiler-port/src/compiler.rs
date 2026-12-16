@@ -109,6 +109,23 @@ pub struct CompileInput<'a> {
     pub rights: Arc<dyn trixdb_ir::PlanRights>,
 }
 
+/// Parser-free summary of one SQL source or script, used by adapters to
+/// decode/route requests without parsing or classifying SQL themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScriptAnalysis {
+    /// The statement is a stored program unit DDL whose body must keep its
+    /// written bind spellings.
+    pub needs_raw_binds: bool,
+    /// The statement requests `RETURNING` output.
+    pub has_returning: bool,
+    /// Every statement in the script is read-only.
+    pub read_only: bool,
+    /// The source is an anonymous procedural block.
+    pub plsql_block: bool,
+    /// The first statement is COMMIT or ROLLBACK (settles a transaction).
+    pub settles_transaction: bool,
+}
+
 /// An owned compiled program. It cannot borrow the request or the session.
 pub struct Program {
     pub validity: Validity,
@@ -183,4 +200,8 @@ pub trait Compiler: Send + Sync {
         caller: &dyn BindConfig,
         clock: i64,
     ) -> Result<trixdb_ir::expr::BoundExpr, Fault>;
+
+    /// Classify a source or script for transport adapters without exposing
+    /// parser or dialect types.
+    fn analyze_source(&self, source: &Source<'_>) -> Result<ScriptAnalysis, Fault>;
 }

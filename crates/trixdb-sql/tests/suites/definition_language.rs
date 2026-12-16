@@ -4,7 +4,7 @@
 //! switching, recompilation after dependency and definition changes, session
 //! settings of stored defaults and frontend source fidelity.
 
-use trixdb_core::{Dialect, Value};
+use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
@@ -218,27 +218,7 @@ fn recursion_through_sql_is_bounded() {
 }
 
 #[test]
-fn parsed_statement_preserves_source_and_lexical_bind_order() {
-    let sql = "/* leading */ SELECT :2, :1, :2, 'caf\u{e9}', q'[O''Reilly]' FROM dual";
-    let parsed = trixdb_sql::parser::parse_statement(sql, Dialect::Oracle).unwrap();
-    // Leading comments are stripped; the rest is the text as sent.
-    assert_eq!(&*parsed.original_sql, &sql["/* leading */ ".len()..]);
-    assert_eq!(parsed.bind_layout.arity, 2);
-    assert_eq!(parsed.bind_layout.occurrences.len(), 3);
-    let slots: Vec<u32> = parsed
-        .bind_layout
-        .occurrences
-        .iter()
-        .map(|occurrence| occurrence.slot)
-        .collect();
-    assert_eq!(slots, vec![1, 0, 1]);
-}
-
-#[test]
 fn mysql_backticks_and_double_quotes_preserve_lexical_source() {
-    let sql = "SELECT `Mixed`, 'it\\'s' FROM t -- trailing";
-    let parsed = trixdb_sql::parser::parse_statement(sql, Dialect::MySql).unwrap();
-    assert_eq!(&*parsed.original_sql, sql);
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::mysql());
     exec(&mut session, "CREATE TABLE t(MIXED INTEGER)");

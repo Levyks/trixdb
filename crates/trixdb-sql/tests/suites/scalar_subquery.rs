@@ -100,11 +100,11 @@ fn multirow_subquery_is_ora_01427() {
             "structured SingleRowSubqueryMultiRow expected, got {e:?}"
         );
         assert_eq!(
-            trixdb_sql::dialect::oracle::code(e),
+            trixdb_sql::oracle::code(e),
             1427,
             "exact Oracle vendor code"
         );
-        assert_eq!(trixdb_sql::dialect::mysql::code(e), 1242, "MySQL analogue");
+        assert_eq!(trixdb_sql::mysql::code(e), 1242, "MySQL analogue");
     };
     match err {
         Err(e) => check(&e),
@@ -144,7 +144,7 @@ fn multi_column_subquery_rejected_at_plan_time() {
         "structured SubqueryTooManyColumns, got {e:?}"
     );
     assert_eq!(
-        trixdb_sql::dialect::oracle::code(&e),
+        trixdb_sql::oracle::code(&e),
         913,
         "exact Oracle vendor code"
     );
@@ -321,7 +321,7 @@ fn correlated_fast_path_matches_unindexed_and_covers_nulls_composite_binds() {
             }
         };
         assert_eq!(
-            trixdb_sql::dialect::oracle::code(&err),
+            trixdb_sql::oracle::code(&err),
             1427,
             "indexed={indexed}: {err:?}"
         );

@@ -6,7 +6,6 @@
 //! `parse_oracle_ddl_statement`, `preprocess_oracle_ddl`) for coordinator
 //! wiring.
 
-use trixdb_core::Dialect;
 use trixdb_core::{DataType, DbError, Value};
 use trixdb_dialect_oracle::ddl::{
     OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl,
@@ -15,7 +14,6 @@ use trixdb_sql::catalog::{IdentityGeneration, TempTableScope};
 use trixdb_sql::ddl::{
     alter_table, create_table_with_hints, drop_object, execute_comment, execute_oracle_ddl_command,
 };
-use trixdb_sql::parser::parse_statement;
 use trixdb_sql::prepared::Outcome;
 use trixdb_sql::{Engine, LanguageState, SessionConfig};
 
@@ -46,8 +44,15 @@ fn run_ddl_via_entrypoints(engine: &Engine, cfg: &LanguageState, sql: &str) {
         let pre = preprocess_oracle_ddl(sql).unwrap();
         let text = pre.as_ref().map(|p| p.sql.as_str()).unwrap_or(sql);
         let hints = pre.as_ref().map(|p| &p.hints);
-        let parsed = parse_statement(text, cfg.dialect).unwrap();
-        match &parsed.statement {
+        let parsed = sqlparser::parser::Parser::parse_sql(
+            trixdb_dialect_oracle::grammar_dialect(),
+            text,
+        )
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+        match &parsed {
             sqlparser::ast::Statement::CreateTable(c) => {
                 create_table_with_hints(
                     &mut txn,
@@ -56,7 +61,7 @@ fn run_ddl_via_entrypoints(engine: &Engine, cfg: &LanguageState, sql: &str) {
                     cfg,
                     &trixdb_sql::rights::RightsContext::trusted(state.clone()),
                     c,
-                    parsed.partition_clause.as_ref(),
+                    None,
                     hints,
                     sql,
                     &compiler,
@@ -266,7 +271,7 @@ fn virtual_column_and_oracle_types_and_ora_12899() {
         .unwrap_err();
     assert!(
         matches!(err, DbError::ValueTooLong { .. })
-            && trixdb_sql::dialect::oracle::code(&err) == 12899,
+            && trixdb_sql::oracle::code(&err) == 12899,
         "got {err:?}"
     );
 }
@@ -279,7 +284,7 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
     .unwrap()
     .unwrap();
     assert_eq!(pre.hints.default_on_null_columns, vec!["V"]);
-    assert!(parse_statement(&pre.sql, Dialect::Oracle).is_ok());
+    assert!(sqlparser::parser::Parser::parse_sql(trixdb_dialect_oracle::grammar_dialect(), &pre.sql).is_ok());
 
     assert!(matches!(
         parse_oracle_ddl_statement("COMMENT ON TABLE people IS 'staff'").unwrap(),

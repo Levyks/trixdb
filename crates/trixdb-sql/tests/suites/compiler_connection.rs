@@ -69,6 +69,13 @@ impl Compiler for CountingCompiler {
     ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
         self.inner.compile_column_default(catalog, table, column, sql, creation, caller, clock)
     }
+
+    fn analyze_source(
+        &self,
+        source: &trixdb_compiler_port::Source<'_>,
+    ) -> Result<trixdb_compiler_port::ScriptAnalysis, Fault> {
+        self.inner.analyze_source(source)
+    }
 }
 
 fn rows(outcome: Outcome) -> Vec<Vec<Value>> {

@@ -10,7 +10,7 @@ use trixdb_core::{
     DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, ObjectKind, Phase,
     RangeDomain, Retry, StaleReason, TemporalFault, Vendor,
 };
-use trixdb_sql::dialect::{mysql, oracle};
+use trixdb_sql::{mysql, oracle};
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
 
 fn oracle_diag(error: &DbError, context: &FaultContext) -> Diagnostic {

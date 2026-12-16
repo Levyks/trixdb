@@ -60,7 +60,7 @@ fn count(session: &mut Session, table: &str) -> Value {
 
 fn oracle_code(session: &mut Session, sql: &str) -> i32 {
     match session.execute(sql, &[]) {
-        Err(error) => trixdb_sql::dialect::oracle::code(&error) as i32,
+        Err(error) => trixdb_sql::oracle::code(&error) as i32,
         other => panic!("{sql}: expected an ORA error, got {other:?}"),
     }
 }

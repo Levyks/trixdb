@@ -5,8 +5,8 @@
 pub use trixdb_compiler_port::{
     BindConfig, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
 };
-pub use trixdb_dialect_mysql as mysql;
-pub use trixdb_dialect_oracle as oracle;
+pub(crate) use trixdb_dialect_mysql as mysql;
+pub(crate) use trixdb_dialect_oracle as oracle;
 pub use trixdb_engine::dialect::{
     CreationBinding, DialectSemantics, ParamSlot, SEMANTICS_VERSION, creation_binding,
     fold_unquoted, resolve_schema_name, semantics_for,

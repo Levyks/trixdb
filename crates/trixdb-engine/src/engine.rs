@@ -10,7 +10,7 @@ use trixdb_storage::{Storage, key_codec};
 use crate::catalog::{
     CatalogDiff, CatalogState, delete_partition_bucket_guard, scan_partitions,
 };
-use crate::compiler_port::Compiler;
+use crate::compiler_port::{Compiler, ScriptAnalysis, Source};
 use crate::config::EngineOptions;
 use crate::keyutil;
 use trixdb_rowstore::partition_runtime::{expired_partitions, retention_cutoff};
@@ -398,6 +398,23 @@ impl Engine {
 
     pub fn engine_id(&self) -> u64 {
         self.inner.engine_id
+    }
+
+    /// Parser-free analysis of one SQL source or script through the injected
+    /// compiler port, for adapters that must route requests without owning a
+    /// parser.
+    pub fn analyze_source(
+        &self,
+        source: &str,
+        dialect: trixdb_core::Dialect,
+    ) -> Result<ScriptAnalysis, DbError> {
+        self.inner
+            .compiler
+            .analyze_source(&Source {
+                text: source,
+                dialect,
+            })
+            .map_err(|fault| fault.condition)
     }
 }
 

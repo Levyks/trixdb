@@ -119,7 +119,7 @@ fn distinct_order_by_unselected_expression_fails_honestly() {
         "structured DistinctOrderByNotSelected expected, got {err:?}"
     );
     assert_eq!(
-        trixdb_sql::dialect::oracle::code(&err),
+        trixdb_sql::oracle::code(&err),
         1791,
         "exact Oracle vendor code"
     );
