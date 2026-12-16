@@ -1,4 +1,4 @@
-//! The closed model of builtin scalar calls: what a spelling resolves to and,
+//! The closed model of builtin calls: what a spelling resolves to and,
 //! for each operation, its parameter types, NULL behavior, evaluation order and
 //! effects. Result types are inferred by [`super::scalar_data_type`]. Each
 //! frontend owns its spellings and arity; only the shared ones live here.
@@ -6,7 +6,8 @@
 use trixdb_core::DataType;
 
 use super::{
-    BoundExpr, ConcatMode, ExtremumNullMode, MySqlFunc, OracleFunc, ScalarFunc, TrimSide,
+    AggregateFunc, BoundExpr, ConcatMode, ExtremumNullMode, MySqlFunc, OracleFunc, ScalarFunc,
+    TrimSide, WindowFunc,
 };
 
 /// The values a parameter takes without a conversion that can fail. NULL is
@@ -185,6 +186,65 @@ pub enum Builtin {
     Nvl2,
     /// `IF(cond, then_expr, else_expr)`, lowered to `CASE`.
     If,
+    /// An aggregate over a group, or over a window frame with `OVER`.
+    Aggregate(AggregateFunc),
+    /// A function that exists only with `OVER`.
+    Window(WindowKind),
+}
+
+/// The window-only operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    NthValue,
+    RatioToReport,
+}
+
+impl WindowKind {
+    /// Whether the operation is defined only over an ordered window.
+    pub fn needs_order(self) -> bool {
+        !matches!(
+            self,
+            Self::FirstValue | Self::LastValue | Self::NthValue | Self::RatioToReport
+        )
+    }
+
+    /// The result type, given the type of the first argument.
+    pub fn data_type(self, first: Option<DataType>) -> DataType {
+        match self {
+            Self::RowNumber | Self::Rank | Self::DenseRank | Self::Ntile => DataType::Int64,
+            Self::PercentRank | Self::CumeDist | Self::RatioToReport => DataType::Float64,
+            Self::Lag | Self::Lead | Self::FirstValue | Self::LastValue | Self::NthValue => {
+                first.unwrap_or(DataType::Int64)
+            }
+        }
+    }
+
+    pub fn func(self) -> WindowFunc {
+        match self {
+            Self::RowNumber => WindowFunc::RowNumber,
+            Self::Rank => WindowFunc::Rank,
+            Self::DenseRank => WindowFunc::DenseRank,
+            Self::PercentRank => WindowFunc::PercentRank,
+            Self::CumeDist => WindowFunc::CumeDist,
+            Self::Ntile => WindowFunc::Ntile,
+            Self::Lag => WindowFunc::Lag,
+            Self::Lead => WindowFunc::Lead,
+            Self::FirstValue => WindowFunc::FirstValue,
+            Self::LastValue => WindowFunc::LastValue,
+            Self::NthValue => WindowFunc::NthValue,
+            Self::RatioToReport => WindowFunc::RatioToReport,
+        }
+    }
 }
 
 /// Whether evaluating a builtin again may give another result.
@@ -211,7 +271,12 @@ impl Builtin {
                 reads_clock: true,
                 ..pure
             },
-            Self::Nvl2 | Self::If => pure,
+            Self::Nvl2 | Self::If | Self::Window(_) => pure,
+            // Summation can overflow.
+            Self::Aggregate(_) => Effects {
+                can_fail: true,
+                ..pure
+            },
         }
     }
 
@@ -252,12 +317,32 @@ impl BuiltinDef {
         Self::new(Builtin::StatementTimestamp, 0, 0)
     }
 
+    pub const fn window(kind: WindowKind) -> Self {
+        // Arity is a property of the operation, the same in every frontend.
+        let (min_args, max_args) = match kind {
+            WindowKind::RowNumber
+            | WindowKind::Rank
+            | WindowKind::DenseRank
+            | WindowKind::PercentRank
+            | WindowKind::CumeDist => (0, 0),
+            WindowKind::Ntile
+            | WindowKind::FirstValue
+            | WindowKind::LastValue
+            | WindowKind::RatioToReport => (1, 1),
+            WindowKind::Lag | WindowKind::Lead => (1, 3),
+            WindowKind::NthValue => (2, 2),
+        };
+        Self::new(Builtin::Window(kind), min_args, max_args)
+    }
+
     pub fn signature(&self) -> Signature {
         Signature {
             params: match self.kind {
                 Builtin::Scalar(func) => func.parameters(),
                 Builtin::StatementTimestamp => &[],
-                Builtin::Nvl2 | Builtin::If => &[ParamClass::Any],
+                Builtin::Nvl2 | Builtin::If | Builtin::Aggregate(_) | Builtin::Window(_) => {
+                    &[ParamClass::Any]
+                }
             },
             min_args: self.min_args,
             max_args: self.max_args,
@@ -268,7 +353,26 @@ impl BuiltinDef {
 /// Spellings every frontend shares with the same meaning.
 pub fn common_builtin(name: &str) -> Option<BuiltinDef> {
     let scalar = BuiltinDef::scalar;
+    let window = |kind| Some(BuiltinDef::window(kind));
+    let aggregate = |func, min| Some(BuiltinDef::new(Builtin::Aggregate(func), min, 1));
     match name {
+        // `COUNT(*)` takes no argument.
+        "COUNT" => aggregate(AggregateFunc::Count, 0),
+        "SUM" => aggregate(AggregateFunc::Sum, 1),
+        "MIN" => aggregate(AggregateFunc::Min, 1),
+        "MAX" => aggregate(AggregateFunc::Max, 1),
+        "AVG" => aggregate(AggregateFunc::Avg, 1),
+        "ROW_NUMBER" => window(WindowKind::RowNumber),
+        "RANK" => window(WindowKind::Rank),
+        "DENSE_RANK" => window(WindowKind::DenseRank),
+        "PERCENT_RANK" => window(WindowKind::PercentRank),
+        "CUME_DIST" => window(WindowKind::CumeDist),
+        "NTILE" => window(WindowKind::Ntile),
+        "LAG" => window(WindowKind::Lag),
+        "LEAD" => window(WindowKind::Lead),
+        "FIRST_VALUE" => window(WindowKind::FirstValue),
+        "LAST_VALUE" => window(WindowKind::LastValue),
+        "NTH_VALUE" => window(WindowKind::NthValue),
         "COALESCE" => Some(scalar(ScalarFunc::Coalesce, 1, usize::MAX)),
         "UPPER" => Some(scalar(ScalarFunc::Upper, 1, 1)),
         "LOWER" => Some(scalar(ScalarFunc::Lower, 1, 1)),

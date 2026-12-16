@@ -1197,80 +1197,40 @@ impl<'a> Binder<'a> {
                 declared: String::new(),
             });
         }
-        let aggregate = match name {
-            "COUNT" => Some(AggregateFunc::Count),
-            "SUM" => Some(AggregateFunc::Sum),
-            "MIN" => Some(AggregateFunc::Min),
-            "MAX" => Some(AggregateFunc::Max),
-            "AVG" => Some(AggregateFunc::Avg),
-            _ => None,
-        };
-        let arity = |min: usize, max: usize| -> Result<(), DbError> {
-            if (min..=max).contains(&args.len()) {
+        let arity = |accepted: bool| -> Result<(), DbError> {
+            if accepted {
                 Ok(())
             } else {
                 Err(DbError::Rule(trixdb_core::Rule::FunctionArgumentCount(name.to_string())))
             }
         };
-        let needs_order = || -> Result<(), DbError> {
-            if order.is_empty() {
-                Err(DbError::Rule(trixdb_core::Rule::WindowRequiresOrder(name.to_string())))
-            } else {
-                Ok(())
+        let def = self.frontend.builtin(name);
+        let (func, data_type) = match def.map(|def| (def, def.kind)) {
+            Some((_, Builtin::Aggregate(func))) => {
+                arity((usize::from(!wildcard)..=1).contains(&args.len()))?;
+                let aggregate = AggregateSpec {
+                    func,
+                    arg: args.first().cloned().map(Box::new),
+                    distinct,
+                    ordered: None,
+                };
+                let data_type = BoundExpr::Aggregate(aggregate.clone()).data_type();
+                (WindowFunc::Aggregate(Box::new(aggregate)), data_type)
             }
-        };
-        let (func, data_type) = if let Some(func) = aggregate {
-            arity(usize::from(!wildcard), 1)?;
-            let aggregate = AggregateSpec {
-                func,
-                arg: args.first().cloned().map(Box::new),
-                distinct,
-                ordered: None,
-            };
-            let data_type = BoundExpr::Aggregate(aggregate.clone()).data_type();
-            (WindowFunc::Aggregate(Box::new(aggregate)), data_type)
-        } else {
-            let first = || args.first().map_or(DataType::Int64, BoundExpr::data_type);
-            let (func, data_type) = match name {
-                "ROW_NUMBER" => (WindowFunc::RowNumber, DataType::Int64),
-                "RANK" => (WindowFunc::Rank, DataType::Int64),
-                "DENSE_RANK" => (WindowFunc::DenseRank, DataType::Int64),
-                "PERCENT_RANK" => (WindowFunc::PercentRank, DataType::Float64),
-                "CUME_DIST" => (WindowFunc::CumeDist, DataType::Float64),
-                "NTILE" => (WindowFunc::Ntile, DataType::Int64),
-                "LAG" => (WindowFunc::Lag, first()),
-                "LEAD" => (WindowFunc::Lead, first()),
-                "FIRST_VALUE" => (WindowFunc::FirstValue, first()),
-                "LAST_VALUE" => (WindowFunc::LastValue, first()),
-                "NTH_VALUE" => (WindowFunc::NthValue, first()),
-                "RATIO_TO_REPORT" => (WindowFunc::RatioToReport, DataType::Float64),
-                _ => {
-                    return Err(DbError::Unsupported(format!(
-                        "window function `{name}` is not supported"
+            Some((def, Builtin::Window(kind))) => {
+                arity(def.signature().accepts_count(args.len()))?;
+                if kind.needs_order() && order.is_empty() {
+                    return Err(DbError::Rule(trixdb_core::Rule::WindowRequiresOrder(
+                        name.to_string(),
                     )));
                 }
-            };
-            match func {
-                WindowFunc::RowNumber
-                | WindowFunc::Rank
-                | WindowFunc::DenseRank
-                | WindowFunc::PercentRank
-                | WindowFunc::CumeDist => {
-                    arity(0, 0)?;
-                    needs_order()?;
-                }
-                WindowFunc::Ntile => {
-                    arity(1, 1)?;
-                    needs_order()?;
-                }
-                WindowFunc::Lag | WindowFunc::Lead => {
-                    arity(1, 3)?;
-                    needs_order()?;
-                }
-                WindowFunc::NthValue => arity(2, 2)?,
-                _ => arity(1, 1)?,
+                (kind.func(), kind.data_type(args.first().map(BoundExpr::data_type)))
             }
-            (func, data_type)
+            _ => {
+                return Err(DbError::Unsupported(format!(
+                    "window function `{name}` is not supported"
+                )));
+            }
         };
         let index = base + windows.len();
         windows.push(WindowSpec {
@@ -1305,14 +1265,10 @@ impl<'a> Binder<'a> {
             return self.bind_window(function, &name, over, scope);
         }
 
-        if matches!(name.as_str(), "COUNT" | "SUM" | "MIN" | "MAX" | "AVG") {
-            let func = match name.as_str() {
-                "COUNT" => AggregateFunc::Count,
-                "SUM" => AggregateFunc::Sum,
-                "MIN" => AggregateFunc::Min,
-                "MAX" => AggregateFunc::Max,
-                _ => AggregateFunc::Avg,
-            };
+        let def = self.frontend.builtin(&name);
+        if let Some(def) = def
+            && let Builtin::Aggregate(func) = def.kind
+        {
             let mut args = self.arguments(function, scope)?;
             let wildcard = function_arg_is_wildcard(function);
             if wildcard {
@@ -1323,11 +1279,10 @@ impl<'a> Binder<'a> {
                 }
                 args.clear();
             }
-            let expected = usize::from(func != AggregateFunc::Count || !wildcard);
-            if args.len() != expected && !(func == AggregateFunc::Count && args.len() <= 1) {
+            if !def.signature().accepts_count(args.len()) {
                 return Err(DbError::TypeMismatch(format!(
                     "{name} expects {} argument(s), got {}",
-                    expected,
+                    def.max_args,
                     args.len()
                 )));
             }
@@ -1353,7 +1308,7 @@ impl<'a> Binder<'a> {
         let mut args = self.arguments(function, scope)?;
         let frontend = self.frontend.clone();
         frontend.default_arguments(self, &name, &mut args);
-        let Some(def) = frontend.builtin(&name) else {
+        let Some(def) = def else {
             return Err(DbError::Unsupported(format!(
                 "unsupported scalar function `{name}`"
             )));
@@ -1366,6 +1321,9 @@ impl<'a> Binder<'a> {
         match def.kind {
             Builtin::StatementTimestamp => Ok(self.statement_timestamp()),
             Builtin::Scalar(func) => Ok(BoundExpr::Scalar { func, args }),
+            Builtin::Aggregate(_) | Builtin::Window(_) => Err(DbError::Unsupported(format!(
+                "unsupported scalar function `{name}`"
+            ))),
             Builtin::Nvl2 => {
                 let mut iter = args.into_iter();
                 let target = iter.next().expect("arity checked");

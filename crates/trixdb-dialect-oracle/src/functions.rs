@@ -4,7 +4,7 @@
 use trixdb_ir::expr::{
     JsonFunc,
     Builtin, BuiltinDef, ConcatMode, Determinism, ModZeroMode, OracleFunc, ReplaceMode, ScalarFunc,
-    SqrtNegativeMode, common_builtin,
+    SqrtNegativeMode, WindowKind, common_builtin,
 };
 
 /// Names read without parentheses whose value belongs to the statement or the
@@ -63,6 +63,7 @@ fn oracle_only(name: &str) -> Option<BuiltinDef> {
     let clock = BuiltinDef::clock;
     match name {
         "NVL" => Some(scalar(ScalarFunc::Nvl, 2, 2)),
+        "RATIO_TO_REPORT" => Some(BuiltinDef::window(WindowKind::RatioToReport)),
         "NVL2" => Some(BuiltinDef::new(Builtin::Nvl2, 3, 3)),
         // DECODE(expr, search, result, ..., default?) — variadic
         // search-equality switching, an Oracle-only idiom with no
@@ -131,6 +132,7 @@ mod tests {
     fn frontend_owns_spellings_and_determinism() {
         assert!(lookup("NVL").is_some());
         assert!(lookup("IFNULL").is_none());
+        assert!(lookup("RATIO_TO_REPORT").is_some());
         assert!(is_nondeterministic_call("SYS_GUID"));
         assert!(is_nondeterministic_call("SYSDATE"));
         assert!(!is_nondeterministic_call("UPPER"));
