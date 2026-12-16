@@ -254,3 +254,34 @@ fn distinct_over_a_unique_key_returns_every_row_once() {
         );
     }
 }
+
+/// Dictionary relations and PIVOT / UNPIVOT depend on the catalog only, so
+/// they compile; the dictionary rows are still read on every execution.
+#[test]
+fn dictionary_and_pivot_queries_compile_once() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    for sql in [
+        "SELECT COUNT(*) FROM user_tables WHERE table_name >= ?",
+        "SELECT * FROM (SELECT grp, id FROM a) PIVOT (COUNT(id) FOR grp IN (0, 1)) WHERE ? IS NOT NULL",
+        "SELECT * FROM (SELECT id, grp FROM a) UNPIVOT (v FOR k IN (id, grp)) WHERE v >= ? ORDER BY v, k",
+    ] {
+        session.reset_plan_stats();
+        let binds = [Value::Varchar("0".into())];
+        let first = rows(&mut session, sql, &binds);
+        for _ in 0..2 {
+            assert_eq!(rows(&mut session, sql, &binds), first, "{sql}");
+        }
+        assert_eq!(session.plan_stats().program_compiles, 1, "{sql}");
+    }
+}
+
+#[test]
+fn a_compiled_dictionary_query_sees_later_ddl() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    let sql = "SELECT COUNT(*) FROM user_tables";
+    let before = rows(&mut session, sql, &[]);
+    session.execute("CREATE TABLE c(id NUMBER)", &[]).unwrap();
+    assert_ne!(rows(&mut session, sql, &[]), before);
+}

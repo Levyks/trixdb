@@ -2032,15 +2032,7 @@ fn bind_table_factor<'t>(
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
 ) -> Result<Option<BoundRelation>, DbError> {
-    if binder.defer_binds
-        && matches!(
-            factor,
-            TableFactor::Pivot { .. } | TableFactor::Unpivot { .. }
-        )
-    {
-        binder.template_uncacheable = true;
-        return Ok(None);
-    }
+    // The lowered form depends only on the catalog: PIVOT takes a value list.
     if let Some(derived) = super::pivot::lower(factor, ctx)? {
         return bind_table_factor(&derived, ctx, binder, selection, mode, column_usage);
     }
@@ -2309,10 +2301,6 @@ fn bind_table_factor<'t>(
     }
 
     if let Some(resolved) = crate::sysrel::resolve(ctx.config.dialect, &parts, ctx.config) {
-        if binder.defer_binds {
-            binder.template_uncacheable = true;
-            return Ok(None);
-        }
         let columns = resolved.relation.columns();
         let mut scope = Scope {
             columns: columns
