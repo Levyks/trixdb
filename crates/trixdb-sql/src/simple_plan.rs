@@ -6,7 +6,6 @@
 //! and planner for every other query. Cached plans are keyed by catalog
 //! generation, so DDL and interval-partition publication force recompilation.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use sqlparser::ast::{
@@ -17,14 +16,16 @@ use trixdb_core::domain::{CollationId, Comparison, ComparisonDomain};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_ir::{
     BinaryOp, CompareOp, ExprId, ExprNode, ExprOp, ExprProps, OutputSlot, Plan, PlanProperties,
-    Program, Rel, RelId, SlotId,
+    Program, RangeProgram, Rel, RelId, SlotId,
 };
+use trixdb_executor::{IndexWalk, RangeBinding};
+use trixdb_planner::{IndexRangeChoice, RangeConjunct, RangeOrder, choose_index_range};
 use trixdb_storage::{FrozenReadView, KvSnapshot, Transaction, key_codec};
 
 use crate::catalog::TableDef;
 use crate::config::LanguageState;
 use crate::controls::PlanInstrumentation;
-use crate::executor::{Executor, RowBuf, compare_values_for_sort};
+use crate::executor::{Executor, compare_values_for_sort};
 use crate::expr::{BoundExpr, Scope};
 use crate::ident::normalize_ident;
 use crate::planner::{object_name_parts, resolve_schema_name};
@@ -43,49 +44,6 @@ enum SimpleReadView<'a> {
     Snapshot(&'a dyn KvSnapshot),
 }
 
-impl SimpleReadView<'_> {
-    #[inline]
-    fn get_with(
-        self,
-        partition: trixdb_core::PartitionId,
-        key: &[u8],
-        f: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
-    ) -> Result<bool, DbError> {
-        match self {
-            Self::Txn(txn) => txn.get_with(partition, key, f),
-            Self::Snapshot(snap) => snap.get_with(partition, key, f),
-        }
-    }
-
-    #[inline]
-    fn scan_visit(
-        self,
-        partition: trixdb_core::PartitionId,
-        start: &[u8],
-        end: &[u8],
-        visitor: &mut trixdb_storage::Visitor<'_>,
-    ) -> Result<(), DbError> {
-        match self {
-            Self::Txn(txn) => txn.scan_visit(partition, start, end, visitor),
-            Self::Snapshot(snap) => snap.visit(partition, start, end, visitor),
-        }
-    }
-
-    #[inline]
-    fn scan_visit_reverse(
-        self,
-        partition: trixdb_core::PartitionId,
-        start: &[u8],
-        end: &[u8],
-        visitor: &mut trixdb_storage::Visitor<'_>,
-    ) -> Result<(), DbError> {
-        match self {
-            Self::Txn(txn) => txn.scan_visit_reverse(partition, start, end, visitor),
-            Self::Snapshot(snap) => snap.visit_reverse(partition, start, end, visitor),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct SimpleSelectPlan {
     pub(crate) catalog_generation: u64,
@@ -93,7 +51,7 @@ pub(crate) struct SimpleSelectPlan {
     /// key, capping the result at one row regardless of bind values. The
     /// materializing fast path may only fire then (E4) unless a small constant
     /// `row_limit` is proven with an ordered index scan; unbounded scans
-    /// stream through [`SimpleIndexExec`] or the generic pipeline.
+    /// stream through [`trixdb_executor::IndexRangeExec`] or the generic pipeline.
     pub(crate) uniquely_bounded: bool,
     pub(crate) row_limit: Option<usize>,
     table: Arc<TableDef>,
@@ -113,19 +71,13 @@ pub(crate) struct SimpleSelectPlan {
     direct_index_range: Option<DirectIndexRangeSpec>,
 }
 
+/// Compiled index access: the typed range program plus the SQL operands that
+/// feed its bounds. Built once with the plan; executions only supply values.
 #[derive(Debug, Clone)]
 struct DirectIndexRangeSpec {
-    index_id: u32,
-    col_type: DataType,
-    col_domain: Domain,
-    col_desc: bool,
-    col_nullable: bool,
-    col_strictly_constrained: bool,
-    index_col_types_desc: Vec<(DataType, bool)>,
-    eq_op: Option<SimpleOperand>,
-    lower: Option<(SimpleOperand, bool)>,
-    upper: Option<(SimpleOperand, bool)>,
-    reverse: bool,
+    range: RangeProgram,
+    /// A bound `ExprId(n)` in `range` takes the value of `probes[n]`.
+    probes: Vec<SimpleOperand>,
     residual_indices: Vec<usize>,
 }
 
@@ -230,13 +182,15 @@ enum SimpleOperand {
 fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[SimpleComparison]) -> bool {
     let mut equality_columns = std::collections::BTreeSet::new();
     for comparison in predicate {
-        if comparison.op != CompareOp::Eq {
-            continue;
-        }
-        for operand in [&comparison.left, &comparison.right] {
-            if let SimpleOperand::Column { index, .. } = operand {
-                equality_columns.insert(*index);
-            }
+        // `a = b` between two columns bounds neither; outer-row columns are
+        // constants of one evaluation.
+        let (column, other) = match (&comparison.left, &comparison.right) {
+            (SimpleOperand::Column { index, .. }, other)
+            | (other, SimpleOperand::Column { index, .. }) => (*index, other),
+            _ => continue,
+        };
+        if comparison.op == CompareOp::Eq && !matches!(other, SimpleOperand::Column { .. }) {
+            equality_columns.insert(column);
         }
     }
     if equality_columns.is_empty() {
@@ -737,8 +691,17 @@ fn compile_direct_point_program(
     Some(Arc::new(program))
 }
 
-fn operand_has_outer(op: &SimpleOperand) -> bool {
-    matches!(op, SimpleOperand::OuterCol { .. })
+/// A `column <op> constant-or-bind` comparison with the column on the left.
+fn column_probe(comparison: &SimpleComparison) -> Option<(usize, CompareOp, &SimpleOperand)> {
+    let (column, op, probe) = match (&comparison.left, &comparison.right) {
+        (SimpleOperand::Column { index, .. }, probe) => (*index, comparison.op, probe),
+        (probe, SimpleOperand::Column { index, .. }) => (*index, comparison.op.flip(), probe),
+        _ => return None,
+    };
+    match probe {
+        SimpleOperand::Bind { .. } | SimpleOperand::Literal(_) => Some((column, op, probe)),
+        SimpleOperand::Column { .. } | SimpleOperand::OuterCol { .. } => None,
+    }
 }
 
 fn build_direct_index_range_spec(
@@ -747,189 +710,57 @@ fn build_direct_index_range_spec(
     sort_keys: &[SimpleSortKey],
     row_limit: Option<usize>,
 ) -> Option<DirectIndexRangeSpec> {
-    if sort_keys.len() > 1 {
-        return None;
-    }
-    let try_index = |index: &crate::catalog::IndexDef, allow_unbounded_sort: bool| -> Option<DirectIndexRangeSpec> {
-        let first = index.columns.first()?;
-        let col_idx = first.column_idx;
-        let col_nullable = table.columns[col_idx].nullable;
-
-        let mut eq_match: Option<(usize, SimpleOperand)> = None;
-        let mut lower_match: Option<(usize, SimpleOperand, bool)> = None;
-        let mut upper_match: Option<(usize, SimpleOperand, bool)> = None;
-        let mut any_strict_cmp = false;
-
-        for (pred_idx, cmp) in predicate.iter().enumerate() {
-            match (&cmp.left, &cmp.right) {
-                (SimpleOperand::Column { index: c, .. }, other)
-                    if *c == col_idx && !operand_has_outer(other) =>
-                {
-                    match cmp.op {
-                        CompareOp::Eq => {
-                            any_strict_cmp = true;
-                            if eq_match.is_none() {
-                                eq_match = Some((pred_idx, other.clone()));
-                            }
-                        }
-                        CompareOp::Gt => {
-                            any_strict_cmp = true;
-                            if lower_match.is_none() {
-                                lower_match = Some((pred_idx, other.clone(), false));
-                            }
-                        }
-                        CompareOp::GtEq => {
-                            any_strict_cmp = true;
-                            if lower_match.is_none() {
-                                lower_match = Some((pred_idx, other.clone(), true));
-                            }
-                        }
-                        CompareOp::Lt => {
-                            any_strict_cmp = true;
-                            if upper_match.is_none() {
-                                upper_match = Some((pred_idx, other.clone(), false));
-                            }
-                        }
-                        CompareOp::LtEq => {
-                            any_strict_cmp = true;
-                            if upper_match.is_none() {
-                                upper_match = Some((pred_idx, other.clone(), true));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                (other, SimpleOperand::Column { index: c, .. })
-                    if *c == col_idx && !operand_has_outer(other) =>
-                {
-                    match cmp.op {
-                        CompareOp::Eq => {
-                            any_strict_cmp = true;
-                            if eq_match.is_none() {
-                                eq_match = Some((pred_idx, other.clone()));
-                            }
-                        }
-                        CompareOp::Lt => {
-                            any_strict_cmp = true;
-                            if lower_match.is_none() {
-                                lower_match = Some((pred_idx, other.clone(), false));
-                            }
-                        }
-                        CompareOp::LtEq => {
-                            any_strict_cmp = true;
-                            if lower_match.is_none() {
-                                lower_match = Some((pred_idx, other.clone(), true));
-                            }
-                        }
-                        CompareOp::Gt => {
-                            any_strict_cmp = true;
-                            if upper_match.is_none() {
-                                upper_match = Some((pred_idx, other.clone(), false));
-                            }
-                        }
-                        CompareOp::GtEq => {
-                            any_strict_cmp = true;
-                            if upper_match.is_none() {
-                                upper_match = Some((pred_idx, other.clone(), true));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if first.desc && eq_match.is_none() {
-            return None;
-        }
-        let has_range = lower_match.is_some() || upper_match.is_some();
-        if eq_match.is_none() && !has_range && !allow_unbounded_sort {
-            return None;
-        }
-
-        let reverse = match sort_keys.first() {
-            None => false,
-            Some(sk) => {
-                if sk.source_idx != col_idx {
-                    return None;
-                }
-                if eq_match.is_some() {
-                    false
-                } else {
-                    let rev = sk.desc;
-                    let nulls_first_in_walk = !rev;
-                    if col_nullable && !any_strict_cmp && nulls_first_in_walk != sk.nulls_first {
-                        return None;
-                    }
-                    rev
-                }
-            }
-        };
-
-        let mut covered = [None, None];
-        let (eq_op, lower, upper) = if let Some((idx, op)) = eq_match {
-            covered[0] = Some(idx);
-            (Some(op), None, None)
-        } else {
-            let lo = lower_match.map(|(idx, op, inc)| {
-                covered[0] = Some(idx);
-                (op, inc)
-            });
-            let hi = upper_match.map(|(idx, op, inc)| {
-                covered[1] = Some(idx);
-                (op, inc)
-            });
-            (None, lo, hi)
-        };
-        let residual_indices = (0..predicate.len())
-            .filter(|idx| covered[0] != Some(*idx) && covered[1] != Some(*idx))
-            .collect();
-        let index_col_types_desc = index
-            .columns
-            .iter()
-            .map(|c| (table.columns[c.column_idx].data_type.clone(), c.desc))
-            .collect();
-
-        Some(DirectIndexRangeSpec {
-            index_id: index.id,
-            col_type: table.columns[col_idx].data_type.clone(),
-            col_domain: table.columns[col_idx].domain.clone(),
-            col_desc: first.desc,
-            col_nullable,
-            col_strictly_constrained: any_strict_cmp,
-            index_col_types_desc,
-            eq_op,
-            lower,
-            upper,
-            reverse,
-            residual_indices,
-        })
+    let order = match sort_keys {
+        [] => None,
+        [key] => Some(RangeOrder {
+            column: key.source_idx,
+            desc: key.desc,
+            nulls_first: key.nulls_first,
+        }),
+        _ => return None,
     };
+    // The planner addresses probes by conjunct ordinal until the chosen
+    // bounds are renumbered into dense slots below.
+    let conjuncts: Vec<RangeConjunct> = predicate
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, comparison)| {
+            let (column, op, _) = column_probe(comparison)?;
+            Some(RangeConjunct {
+                ordinal,
+                column,
+                op,
+                probe: ExprId(ordinal as u32),
+            })
+        })
+        .collect();
+    let IndexRangeChoice { mut range, covered } =
+        choose_index_range(table, &conjuncts, order, row_limit.is_some())?;
 
-    // Pass 1: prefer indexes with an equality predicate on column 0.
-    for index in table.physical_indexes() {
-        if let Some(spec) = try_index(index, false)
-            && spec.eq_op.is_some()
-        {
-            return Some(spec);
-        }
+    let mut probes = Vec::new();
+    let mut slot = |expr: &mut ExprId| -> Option<()> {
+        let (_, _, probe) = column_probe(predicate.get(expr.0 as usize)?)?;
+        *expr = ExprId(probes.len() as u32);
+        probes.push(probe.clone());
+        Some(())
+    };
+    if let Some(eq) = range.eq.as_mut() {
+        slot(eq)?;
     }
-    // Pass 2: range predicate on column 0.
-    for index in table.physical_indexes() {
-        if let Some(spec) = try_index(index, false) {
-            return Some(spec);
-        }
+    if let Some(lower) = range.lower.as_mut() {
+        slot(&mut lower.expr)?;
     }
-    // Pass 3: open-ended ORDER BY matching leading index column with explicit LIMIT.
-    if row_limit.is_some() && sort_keys.len() == 1 {
-        for index in table.physical_indexes() {
-            if let Some(spec) = try_index(index, true) {
-                return Some(spec);
-            }
-        }
+    if let Some(upper) = range.upper.as_mut() {
+        slot(&mut upper.expr)?;
     }
-    None
+    let residual_indices = (0..predicate.len())
+        .filter(|index| covered[0] != Some(*index) && covered[1] != Some(*index))
+        .collect();
+    Some(DirectIndexRangeSpec {
+        range,
+        probes,
+        residual_indices,
+    })
 }
 
 fn build_direct_point_spec(
@@ -938,18 +769,8 @@ fn build_direct_point_spec(
 ) -> Option<DirectPointSpec> {
     let find_eq = |col_idx: usize| -> Option<(usize, SimpleOperand)> {
         predicate.iter().enumerate().find_map(|(pred_idx, cmp)| {
-            if cmp.op != CompareOp::Eq {
-                return None;
-            }
-            match (&cmp.left, &cmp.right) {
-                (SimpleOperand::Column { index, .. }, other) if *index == col_idx => {
-                    Some((pred_idx, other.clone()))
-                }
-                (other, SimpleOperand::Column { index, .. }) if *index == col_idx => {
-                    Some((pred_idx, other.clone()))
-                }
-                _ => None,
-            }
+            let (column, op, probe) = column_probe(cmp)?;
+            (column == col_idx && op == CompareOp::Eq).then(|| (pred_idx, probe.clone()))
         })
     };
 
@@ -1824,300 +1645,46 @@ fn project_row_vals(plan: &SimpleSelectPlan, row_vals: &mut [Value]) -> Result<R
     Ok(Row::new(out_vals))
 }
 
-enum IndexRangeBuild {
-    Empty,
-    Fallback,
-    Range { start: Vec<u8>, end: Vec<u8> },
-}
-
-fn build_index_range_bounds(
-    plan: &SimpleSelectPlan,
-    spec: &DirectIndexRangeSpec,
-    binds: &[Value],
-    config: &LanguageState,
-) -> Result<IndexRangeBuild, DbError> {
-    let mut base = key_codec::index_prefix(plan.table.id, spec.index_id);
-    let mut start = Vec::with_capacity(base.len() + 24);
-    start.extend_from_slice(&base);
-
-    let convert_bound = |op: &SimpleOperand| -> Result<Option<Option<Value>>, DbError> {
-        let raw = eval_simple_operand_value(op, None, binds, config)?;
-        if raw.is_null() {
-            return Ok(None); // SQL NULL comparison is empty
-        }
-        let Some(canon) = trixdb_rowstore::encode::probe_domain_key(&spec.col_type, &spec.col_domain, &raw) else {
-            return Ok(Some(None)); // cannot represent as exact key bound -> fallback
-        };
-        Ok(Some(Some(canon)))
-    };
-
-    if let Some(eq_op) = &spec.eq_op {
-        match convert_bound(eq_op)? {
-            None => return Ok(IndexRangeBuild::Empty),
-            Some(None) => return Ok(IndexRangeBuild::Fallback),
-            Some(Some(val)) => {
-                key_codec::encode_key_component_into(&val, spec.col_desc, &mut start);
-                let mut end = Vec::with_capacity(start.len());
-                if !key_codec::prefix_successor_into(&start, &mut end) {
-                    return Ok(IndexRangeBuild::Fallback);
-                }
-                return Ok(IndexRangeBuild::Range { start, end });
-            }
-        }
-    }
-
-    if let Some((lo_op, inclusive)) = &spec.lower {
-        match convert_bound(lo_op)? {
-            None => return Ok(IndexRangeBuild::Empty),
-            Some(None) => return Ok(IndexRangeBuild::Fallback),
-            Some(Some(val)) => {
-                key_codec::encode_key_component_into(&val, spec.col_desc, &mut start);
-                if !*inclusive {
-                    let mut succ = Vec::with_capacity(start.len());
-                    if !key_codec::prefix_successor_into(&start, &mut succ) {
-                        base.clear();
-                        key_codec::row_prefix_into(plan.table.id, &mut base);
-                        return Ok(IndexRangeBuild::Empty);
-                    }
-                    start = succ;
-                }
-            }
-        }
-    } else if !spec.col_desc && (!spec.col_nullable || spec.col_strictly_constrained) {
-        // Skip leading SQL NULL (0x00) entries when non-null lower range is guaranteed.
-        start.push(key_codec::KEY_TAG_NON_NULL);
-    }
-
-    let end = if let Some((hi_op, inclusive)) = &spec.upper {
-        match convert_bound(hi_op)? {
-            None => return Ok(IndexRangeBuild::Empty),
-            Some(None) => return Ok(IndexRangeBuild::Fallback),
-            Some(Some(val)) => {
-                let mut upper_prefix = Vec::with_capacity(base.len() + 16);
-                upper_prefix.extend_from_slice(&base);
-                key_codec::encode_key_component_into(&val, spec.col_desc, &mut upper_prefix);
-                if *inclusive {
-                    let mut succ = Vec::with_capacity(upper_prefix.len());
-                    if !key_codec::prefix_successor_into(&upper_prefix, &mut succ) {
-                        key_codec::row_prefix_end(plan.table.id)
-                    } else {
-                        succ
-                    }
-                } else {
-                    upper_prefix
-                }
-            }
-        }
-    } else {
-        let mut succ = Vec::with_capacity(base.len());
-        if !key_codec::prefix_successor_into(&base, &mut succ) {
-            return Ok(IndexRangeBuild::Fallback);
-        }
-        succ
-    };
-
-    if start >= end {
-        return Ok(IndexRangeBuild::Empty);
-    }
-    Ok(IndexRangeBuild::Range { start, end })
-}
-
-struct SimpleIndexExec {
-    view: Arc<FrozenReadView>,
-    plan: Arc<SimpleSelectPlan>,
-    config: LanguageState,
+/// SQL side of the index range operator: selective decode, typed residual
+/// comparisons and projection of one base row.
+struct SimpleRowDecoder<P, C> {
+    plan: P,
+    config: C,
     binds: Vec<Value>,
     instr: Option<Arc<PlanInstrumentation>>,
-    cancel: trixdb_core::cancel::Cancel,
-    start: Vec<u8>,
-    end: Vec<u8>,
-    resume: Vec<u8>,
-    reverse: bool,
-    done: bool,
-    chunk_limit: usize,
-    queue: VecDeque<Row>,
-    row_prefix: [u8; 5],
-    row_key_scratch: Vec<u8>,
-    row_vals_scratch: Vec<Value>,
-    examined: u64,
+    row_vals: Vec<Value>,
 }
 
-impl SimpleIndexExec {
-    const INIT_CHUNK: usize = 64;
-    const MAX_CHUNK: usize = 4096;
-
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        view: Arc<FrozenReadView>,
-        plan: Arc<SimpleSelectPlan>,
-        config: LanguageState,
-        binds: Vec<Value>,
-        instr: Option<Arc<PlanInstrumentation>>,
-        cancel: trixdb_core::cancel::Cancel,
-        start: Vec<u8>,
-        end: Vec<u8>,
-        reverse: bool,
-    ) -> Self {
-        let tb = plan.table.id.to_be_bytes();
-        let row_prefix = [tb[0], tb[1], tb[2], tb[3], key_codec::KIND_ROW];
-        let resume = if reverse { end.clone() } else { start.clone() };
-        let col_count = plan.table.columns.len();
-        Self {
-            view,
+impl<P, C> trixdb_executor::RowDecoder for SimpleRowDecoder<P, C>
+where
+    P: std::ops::Deref<Target = SimpleSelectPlan> + Send,
+    C: std::borrow::Borrow<LanguageState> + Send,
+{
+    fn decode(&mut self, bytes: &[u8]) -> Result<Option<Row>, DbError> {
+        let plan: &SimpleSelectPlan = &self.plan;
+        let Some(spec) = plan.direct_index_range.as_ref() else {
+            return Err(DbError::Internal(
+                "index range decoder on a plan without a range".into(),
+            ));
+        };
+        if !eval_residual_and_decode(
+            bytes,
             plan,
-            config,
-            binds,
-            instr,
-            cancel,
-            start,
-            end,
-            resume,
-            reverse,
-            done: false,
-            chunk_limit: Self::INIT_CHUNK,
-            queue: VecDeque::with_capacity(Self::INIT_CHUNK),
-            row_prefix,
-            row_key_scratch: Vec::with_capacity(32),
-            row_vals_scratch: Vec::with_capacity(col_count),
-            examined: 0,
+            &spec.residual_indices,
+            &self.binds,
+            self.config.borrow(),
+            self.instr.as_deref(),
+            &mut self.row_vals,
+        )? {
+            return Ok(None);
         }
+        project_row_vals(plan, &mut self.row_vals).map(Some)
     }
 
-    fn refill(&mut self) -> Result<(), DbError> {
-        let Some(spec) = self.plan.direct_index_range.as_ref() else {
-            self.done = true;
-            return Ok(());
-        };
-        let (cur_start, cur_end) = if self.reverse {
-            (self.start.as_slice(), self.resume.as_slice())
-        } else {
-            (self.resume.as_slice(), self.end.as_slice())
-        };
-        if cur_start >= cur_end {
-            self.done = true;
-            return Ok(());
-        }
-        let target_rows = self.chunk_limit;
-        self.chunk_limit = (target_rows * 4).min(Self::MAX_CHUNK);
+    fn batch_started(&mut self) {
         if let Some(instr) = &self.instr {
             instr.stats.count(&instr.stats.index_scans, 1);
             instr.stats.count(&instr.stats.scan_visit_calls, 1);
-        }
-
-        let plan = &self.plan;
-        let binds = &self.binds;
-        let config = &self.config;
-        let instr = self.instr.as_deref();
-        let cancel = &self.cancel;
-        let view = &self.view;
-        let queue = &mut self.queue;
-        let row_prefix = self.row_prefix;
-        let row_key_scratch = &mut self.row_key_scratch;
-        let row_vals_scratch = &mut self.row_vals_scratch;
-        let examined = &mut self.examined;
-
-        let mut last_index_key = Vec::new();
-        let mut hit_chunk_limit = false;
-        let mut walk_err: Option<DbError> = None;
-
-        let mut visitor = |k: &[u8], _v: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
-            *examined += 1;
-            if examined.is_multiple_of(256) {
-                cancel.check()?;
-            }
-            last_index_key.clear();
-            last_index_key.extend_from_slice(k);
-
-            let outcome: Result<(), DbError> = (|| {
-                let suffix = crate::keyutil::index_key_pk_suffix_slice(
-                    k,
-                    plan.table.id,
-                    spec.index_id,
-                    &spec.index_col_types_desc,
-                )?;
-                row_key_scratch.clear();
-                row_key_scratch.extend_from_slice(&row_prefix);
-                row_key_scratch.extend_from_slice(suffix);
-
-                let mut accepted = false;
-                let mut inner_err: Option<DbError> = None;
-                let found = trixdb_executor::read_row_bytes_with(
-                    trixdb_executor::PointRead::Frozen(view.as_ref()),
-                    0,
-                    row_key_scratch,
-                    cancel,
-                    &mut |bytes| {
-                    match eval_residual_and_decode(
-                        bytes,
-                        plan,
-                        &spec.residual_indices,
-                        binds,
-                        config,
-                        instr,
-                        row_vals_scratch,
-                    ) {
-                        Ok(ok) => accepted = ok,
-                        Err(e) => inner_err = Some(e),
-                    }
-                    Ok(())
-                    },
-                )?;
-                if let Some(e) = inner_err {
-                    return Err(e);
-                }
-                if found && accepted {
-                    queue.push_back(project_row_vals(plan, row_vals_scratch)?);
-                }
-                Ok(())
-            })();
-
-            if let Err(e) = outcome {
-                walk_err = Some(e);
-                return Ok(trixdb_storage::Visit::Stop);
-            }
-            if queue.len() >= target_rows {
-                hit_chunk_limit = true;
-                return Ok(trixdb_storage::Visit::Stop);
-            }
-            Ok(trixdb_storage::Visit::Continue)
-        };
-
-        if self.reverse {
-            view.scan_visit_reverse(0, cur_start, cur_end, &mut visitor)?;
-        } else {
-            view.scan_visit(0, cur_start, cur_end, &mut visitor)?;
-        }
-        if let Some(e) = walk_err {
-            return Err(e);
-        }
-        if !hit_chunk_limit {
-            self.done = true;
-        } else {
-            if !self.reverse {
-                last_index_key.push(0);
-            }
-            self.resume = last_index_key;
-        }
-        Ok(())
-    }
-}
-
-impl Executor for SimpleIndexExec {
-    fn schema(&self) -> &[ColumnMeta] {
-        &self.plan.output_schema
-    }
-
-    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
-        loop {
-            if let Some(row) = self.queue.pop_front() {
-                *out.values_mut() = row.values;
-                return Ok(true);
-            }
-            if self.done {
-                return Ok(false);
-            }
-            self.cancel.check()?;
-            self.refill()?;
         }
     }
 }
@@ -2240,101 +1807,48 @@ fn try_execute_direct_index_range(
     instr: Option<&Arc<PlanInstrumentation>>,
     cancel: &trixdb_core::cancel::Cancel,
 ) -> Result<Option<FastSimpleOutput>, DbError> {
-    let instr_ref = instr.map(|i| i.as_ref());
-    let (start, end) = match build_index_range_bounds(plan, spec, binds, config)? {
-        IndexRangeBuild::Empty => {
+    let binding = IndexWalk::bind(&spec.range, &plan.table, &mut |slot| {
+        let operand = spec.probes.get(slot.0 as usize).ok_or_else(|| {
+            DbError::Internal(format!("index range bound {} has no operand", slot.0))
+        })?;
+        eval_simple_operand_value(operand, None, binds, config).map(|value| value.into_owned())
+    })?;
+    let mut walk = match binding {
+        RangeBinding::Empty => {
             return Ok(Some(FastSimpleOutput::Rows(
                 plan.output_schema.clone(),
                 Vec::new(),
             )));
         }
-        IndexRangeBuild::Fallback => return Ok(None),
-        IndexRangeBuild::Range { start, end } => (start, end),
+        RangeBinding::Unrepresentable => {
+            if let Some(instr) = instr {
+                instr.stats.count(&instr.stats.program_fallbacks, 1);
+            }
+            return Ok(None);
+        }
+        RangeBinding::Walk(walk) => walk,
     };
+    if let Some(instr) = instr {
+        instr.stats.count(&instr.stats.program_executions, 1);
+    }
 
     if let Some(limit) = plan.row_limit
         && limit <= MAX_MATERIALIZED_SIMPLE_LIMIT
     {
-        if let Some(instr) = instr_ref {
-            instr.stats.count(&instr.stats.index_scans, 1);
-            instr.stats.count(&instr.stats.scan_visit_calls, 1);
-        }
-        let tb = plan.table.id.to_be_bytes();
-        let row_prefix = [tb[0], tb[1], tb[2], tb[3], key_codec::KIND_ROW];
-        let mut row_key_scratch = Vec::with_capacity(32);
-        let mut row_vals_scratch = Vec::with_capacity(plan.table.columns.len());
-        let mut rows = Vec::with_capacity(limit.min(32));
-        let mut examined = 0u64;
-        let mut walk_err: Option<DbError> = None;
-
-        let mut visitor = |k: &[u8], _v: &[u8]| -> Result<trixdb_storage::Visit, DbError> {
-            examined += 1;
-            if examined.is_multiple_of(256)
-                && let Err(e) = cancel.check()
-            {
-                walk_err = Some(e);
-                return Ok(trixdb_storage::Visit::Stop);
-            }
-            let outcome: Result<(), DbError> = (|| {
-                let suffix = crate::keyutil::index_key_pk_suffix_slice(
-                    k,
-                    plan.table.id,
-                    spec.index_id,
-                    &spec.index_col_types_desc,
-                )?;
-                row_key_scratch.clear();
-                row_key_scratch.extend_from_slice(&row_prefix);
-                row_key_scratch.extend_from_slice(suffix);
-
-                let mut accepted = false;
-                let mut inner_err: Option<DbError> = None;
-                let found = trixdb_executor::read_row_bytes_with(
-                    point_read(view),
-                    0,
-                    &row_key_scratch,
-                    cancel,
-                    &mut |bytes| {
-                    match eval_residual_and_decode(
-                        bytes,
-                        plan,
-                        &spec.residual_indices,
-                        binds,
-                        config,
-                        instr_ref,
-                        &mut row_vals_scratch,
-                    ) {
-                        Ok(ok) => accepted = ok,
-                        Err(e) => inner_err = Some(e),
-                    }
-                    Ok(())
-                    },
-                )?;
-                if let Some(e) = inner_err {
-                    return Err(e);
-                }
-                if found && accepted {
-                    rows.push(project_row_vals(plan, &mut row_vals_scratch)?);
-                }
-                Ok(())
-            })();
-            if let Err(e) = outcome {
-                walk_err = Some(e);
-                return Ok(trixdb_storage::Visit::Stop);
-            }
-            if rows.len() >= limit {
-                return Ok(trixdb_storage::Visit::Stop);
-            }
-            Ok(trixdb_storage::Visit::Continue)
+        let mut decoder = SimpleRowDecoder {
+            plan: plan.as_ref(),
+            config,
+            binds: binds.to_vec(),
+            instr: instr.cloned(),
+            row_vals: Vec::with_capacity(plan.table.columns.len()),
         };
-
-        if spec.reverse {
-            view.scan_visit_reverse(0, &start, &end, &mut visitor)?;
-        } else {
-            view.scan_visit(0, &start, &end, &mut visitor)?;
-        }
-        if let Some(e) = walk_err {
-            return Err(e);
-        }
+        let rows = trixdb_executor::collect_index_range(
+            &mut walk,
+            point_read(view),
+            cancel,
+            limit,
+            &mut decoder,
+        )?;
         return Ok(Some(FastSimpleOutput::Rows(plan.output_schema.clone(), rows)));
     }
 
@@ -2343,17 +1857,19 @@ fn try_execute_direct_index_range(
     if plan.row_limit.is_some() {
         return Ok(None);
     }
-    let frozen = make_frozen();
-    let exec = SimpleIndexExec::new(
-        frozen,
-        Arc::clone(plan),
-        config.clone(),
-        binds.to_vec(),
-        instr.cloned(),
+    let decoder = SimpleRowDecoder {
+        plan: Arc::clone(plan),
+        config: config.clone(),
+        binds: binds.to_vec(),
+        instr: instr.cloned(),
+        row_vals: Vec::with_capacity(plan.table.columns.len()),
+    };
+    let exec = trixdb_executor::IndexRangeExec::new(
+        make_frozen(),
+        walk,
+        decoder,
+        plan.output_schema.clone(),
         cancel.clone(),
-        start,
-        end,
-        spec.reverse,
     );
     Ok(Some(FastSimpleOutput::Stream(
         Box::new(exec),

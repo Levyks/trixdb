@@ -284,6 +284,13 @@ pub fn probe_column_key(column: &ColumnDef, probe: &Value) -> Option<Value> {
 /// [`probe_column_key`] for callers that hold a resolved type and domain
 /// rather than the column record.
 pub fn probe_domain_key(data_type: &DataType, domain: &Domain, probe: &Value) -> Option<Value> {
+    // MySQL `BOOLEAN` is typed `Bool` but stores integers under `tinyint(1)`.
+    let data_type = match (data_type, domain, probe) {
+        (DataType::Bool, Domain::Signed { .. }, Value::Int64(_) | Value::Decimal(_)) => {
+            &DataType::Int64
+        }
+        _ => data_type,
+    };
     if probe.is_null() || !probe_exactly_comparable(data_type, probe) {
         return None;
     }
