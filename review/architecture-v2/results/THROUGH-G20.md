@@ -2,18 +2,18 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire` and `round2-lang` were merged and reconciled. 50 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `c484b19` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
+**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire` and `round2-lang` were merged and reconciled. 54 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `c484b19` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
 
 ## Final state of the source pass
 
 **Nothing in this campaign was compiled, built, formatted, tested, benchmarked, served or checked by script.** A checked box means implemented, reached from a production caller and read in source. It is not runtime evidence. The per-assignment reports in [reports](reports/) are kept as claims; where they disagree with a box or a gap line, this record decides.
 
-- **Checked.** 50 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 32 of the other 52: G05.A-C, G07.D, G10.A-C, G11.A-D, G12.A-D, G13.C, G17.A-D, G18.A-C, G19.B-D, G20.A, G20.C, F1-F4.
+- **Checked.** 50 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 36 of the other 52: G05.A-C, G07.B, G07.D, G10.A-C, G11.A-D, G12.A-D, G13.A-C, G17.A-D, G18.A-C, G19.A-D, G20.A, G20.C, F1-F4.
 - **Still open from the `cd6c484` handoff.** None. G18.C and G19.B were closed by the round-two language pass; G05.C, G11.C and G20.C by the earlier round-two merges.
-- **Merge review.** G07.B (no span on the TNS socket write), G13.A, G13.B, G19.A and G20.B (LOB locators for compact thin clients only) are unchecked; see their gap lines.
+- **Merge review.** G20.B (LOB locators for compact thin clients only) is unchecked; see its gap line.
 - **Earlier approvals.** None reopened. G09.C needed a repair (e115b7c). The 4x and G06 approvals were not re-reviewed line by line.
 - **Pre-G08 revision.** `b773fc0`, with `bench/patches/build-fix-principal-name.patch` and `bench/patches/tools/pre-g08-api.patch`; never built.
-- **Sibling.** `../tnswire`, local branch `trixdb-v2`, commit `c484b19` required (LOB locators and chunked reads; includes `98d81f4`, `ServerConfig::write_timeout` and unarmed `CancelToken`). Not pushed.
+- **Sibling.** `../tnswire`, local branch `trixdb-v2`, commit `b80b461` required (socket write observer on top of `c484b19`: LOB locators and chunked reads; includes `98d81f4`, `ServerConfig::write_timeout` and unarmed `CancelToken`). Not pushed.
 - **Lockfiles.** `Cargo.lock` and `bench/Cargo.lock` do not match the manifests (new crates, dependency edges and the vendored `vendor/opensrv-mysql` path dependency), so `--locked` commands fail until they are regenerated.
 - **Unresolved risks.** (1) No code since `6e61bfe` has been type-checked, so expect compile errors in several crates, most likely around moved modules, async `Send` bounds and borrows. (2) Behavior changes unconfirmed against vendors: `MERGE`/`INSERT ALL` fire triggers, parent-key `UPDATE` no longer cascades deletes, defaults and views follow the caller's NLS settings, views bind as templates. (3) `Domain::enforce` refuses values the old code passed through; reopen of existing data is unexercised. (4) The catalog copy upgrade builds the whole copy in one in-memory transaction, so a store larger than memory cannot be upgraded; it has never run on a real store. (5) `graph-exceptions.json` is unverified. (6) Partitioned inserts repeat partition creation per row (known engine defect). (7) The round-two merges were reconciled by reading only. (8) The statement registries charge an estimate against a 16 MiB default.
 - **First stabilization action.** Regenerate the lockfiles, then a watchdog-wrapped workspace type-check of all targets with `test-support`, then the `trixdb-sql` integration binaries including `g09_vendor_guard`, then both server crates with the sibling above. Keep the three round lines OPEN until those pass.
@@ -133,9 +133,11 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G07.A** Runnable four-way baseline and pre-G08 revision
   - Gap: no baseline was run and the harness plus pre-G08 overlay has never been built against `b773fc0`.
-- [ ] **G07.B** Real stage timing and allocation hooks
-  - Gap: the TNS socket write happens inside `tnswire` and has no sink span (MySQL writes have one), so TNS wire profiles miss client delivery. Closing it needs a hook in the sibling. The A/B overhead measurement is execution and was not done.
-  - Landed `trixdb-core/src/stage.rs` (`stage-profile`, enabled by bench `instrument`) covers parse, binding, access-template compile, lowering, instantiation, gate wait, catalog pin, partition snapshot, overlay reads, the commit stages, redb sync, server row encoding and MySQL socket writes, with counters -> `bench/src/g07/rig.rs`. Stages nest, so shares are not additive (fd2dc1a).
+- [x] **G07.B** Real stage timing and allocation hooks
+  - Path `ServerConfig::write_observer` (sibling `b80b461`) -> `TnsStream::send` -> `stage::record(Stage::Sink)`, set by `trixdb-server-tns` only in `stage-profile` builds; MySQL writes keep their span. Earlier stages as before in `trixdb-core/src/stage.rs`.
+  - Previous The TNS socket write was made inside `tnswire` with no sink time.
+  - Witness `writes_are_not_timed_unless_an_observer_is_set` (`tnswire`), unrun. The A/B overhead measurement is execution and was not done.
+  - Review a26cb56 SOURCE crates/trixdb-server-tns/src/lib.rs write_observer
 - [ ] **G07.C** Executable workload grid
   - Gap: no grid point has been sampled.
 - [x] **G07.D** Paired comparison and regression reporting
@@ -242,10 +244,16 @@ Items that need a live reference run before they can be claimed; until then they
 
 ## [G13 — Persist executable definition contexts](../G13.md)
 
-- [ ] **G13.A** Definition settings and provenance
-  - Gap: records written before owner ids, including those copied verbatim by the G11 upgrade, keep owner 0 and resolve the definer by schema name until rewritten. New writes stamp table, default, check, view and generated-column contexts (`catalog.rs::stamp_owner`); program units keep `owner_id` and `references`. Legacy raw-source units decode as Oracle.
-- [ ] **G13.B** Stored name resolution and rights
-  - Gap: view failures name the view without a source range; check, default and generated-column bind failures name no definition; defaults are bound on every statement (they read the caller's formats and the clock), not cached by version. Bound checks and generated columns are cached by table version, drifted views and dropped references report INVALID, and unit and trigger failures carry the statement range (`g13_origin.rs`, unrun).
+- [x] **G13.A** Definition settings and provenance
+  - Path `Engine::new_with_options` (reopen) and `upgrade_catalog_copy` -> `assign_missing_owners`; `CREATE USER` -> `assign_definition_owner`, so owner 0 means a schema no user owns. `EffectiveRights::definer(owner, owner_id)` takes the stored id for views, units and triggers and never looks the owner up by name.
+  - Previous Records with owner 0 resolved the definer by schema name; trigger frames did not check the stored owner.
+  - Witness `a_later_user_takes_over_the_definitions_of_its_schema` (`g13_origin.rs`), unrun. Reopen of a real older store is unexercised.
+  - Review 9777e2a SOURCE crates/trixdb-catalog/src/catalog.rs assign_missing_owners
+- [x] **G13.B** Stored name resolution and rights
+  - Path View bind failure -> `definitions::source_span` (the missing name's token, else the whole stored query) in the origin frame; check, default and generated bind failures -> `definition_error`, naming the definition; `bound_default` keeps each default under table version and caller settings, with clock and identity reads as runtime slots filled by `instantiate_default`.
+  - Previous View frames had no range, other bind failures named nothing and every default was bound on every statement.
+  - Witness `view_failures_point_into_the_stored_query`, `check_and_default_failures_name_the_definition`, `cached_defaults_follow_the_statement` (`g13_origin.rs`), unrun. A default that reads a MySQL user or system variable is still bound each time, since its value is the binding.
+  - Review 9777e2a SOURCE crates/trixdb-sql/src/definitions.rs bound_default
 - [x] **G13.C** Nested invocation and shared state
   - Path Every host notes the definitions an unhandled failure leaves (`PlsqlHost::note_origin`, bounded by `MAX_DEFINITION_FRAMES`) -> `Session::last_fault_context().origin` -> both renderers append them for any condition; handled failures clear them.
   - Previous The chain was appended only to `Oracle`, `PlsqlCompile` and `InvalidObject` messages.
@@ -326,8 +334,11 @@ Items that need a live reference run before they can be claimed; until then they
 
 ## [G19 — Implement typed parameters and results](../G19.md)
 
-- [ ] **G19.A** Typed bind layout and borrowed values
-  - Gap: a declared type or typed-NULL domain reaches result descriptors only for a bind projected unchanged by a single prepared `SELECT` before any wildcard (`declared_projection_types`). Expressions over binds, set operations and `RETURNING` type from the canonical value, so date and NULL-domain information can be lost; `describe` before execution cannot type a bare projected bind.
+- [x] **G19.A** Typed bind layout and borrowed values
+  - Path `execute_prepared_bound` -> `execute_prepared_as` sets `BindLayout::declared` -> `Binder` reads each placeholder under its type (`typed_bind`), so expressions, set operations and `RETURNING` type from it; `Session::prepare_typed` describes under the same types. A bind with no declaration is described as before (character data).
+  - Previous Only a bind projected unchanged by a single prepared `SELECT` kept its type, patched onto the cursor afterwards.
+  - Witness `declared_types_type_expressions_set_operations_and_returning` (`g19_typed_null.rs`), unrun (it does not exercise `RETURNING`). An execution whose values would be read as other types binds again instead of using the compiled artifacts.
+  - Review cfff38f SOURCE crates/trixdb-sql/src/session/prepared.rs prepare_declared
 - [x] **G19.B** Parameter shapes and retention
   - Path `BindParams` for tuples (to 12), arrays, slices and vectors of one type, `params!`, `params_bound!` and explicit `Param` -> copied once into `BoundParam`.
   - Previous No tuple or typed collection forms.
@@ -352,7 +363,7 @@ Items that need a live reference run before they can be claimed; until then they
   - Witness `a_peer_that_stops_reading_times_the_write_out` in `tnswire`, unrun. Requires sibling `c484b19`, which includes `98d81f4`.
   - Review de497d9 SOURCE crates/trixdb-server-tns/src/lib.rs write_timeout
 - [ ] **G20.B** Byte and row backpressure on both protocols
-  - Gap: LOB chunking through locators exists only for the compact thin dialect (python-oracledb thin, oracle-rs). ojdbc, ODP.NET, OCI and REF CURSOR results receive LOB values inline; LOB write, trim and temporary LOBs are refused; CLOB offsets count characters, not UTF-16 units; the layout was taken from `oracle-rs`, not captured from a server.
+  - Gap: LOB locators exist only for the compact thin dialect (python-oracledb thin, oracle-rs). ojdbc, ODP.NET and OCI frame LOB columns and the LOB RPC differently, and no source for those layouts is in the repository or the Cargo registry (`oracle-rs` speaks only the compact dialect; vendor drivers are binaries), so writing them would be guesswork; closing this needs captures from a real server and each client. REF CURSOR results also receive LOB values inline; LOB write, trim and temporary LOBs are refused; CLOB offsets count characters, not UTF-16 units; the compact layout was taken from `oracle-rs`, not captured from a server.
   - Landed Oracle `CLOB`/`BLOB` (catalog tag 19) -> `column_meta` types 112/113 when `DescribeCaps::lob_locators` -> `tnswire` `lob.rs` (`LobStore` bounded by bytes, function 0x60 READ / GET_LENGTH / CHUNK_SIZE); an evicted locator reads ORA-22922. Row and byte credit on both protocols as before. Witness `tnswire/src/lob.rs` byte fixtures, `descriptors_and_encoded_values_agree_byte_for_byte`, `oracle_rs_reads_lobs_through_locators_in_chunks`, unrun. Requires sibling `c484b19` (d12f9a1).
 - [x] **G20.C** Actual status, cancellation and shutdown settlement
   - Path `insert_tracked` / `merge_tracked` -> `DmlCounts` -> `DoneOutput::Write` -> `TrixdbShim` `ok_response` / `RowWriter::finish_with` -> vendored `opensrv-mysql` (`vendor/opensrv-mysql/PATCHES.md`): warning count, terminator status flags, `CLIENT_FOUND_ROWS`, login/ping/`USE` status. Cancellation and worker settlement as traced under D.
