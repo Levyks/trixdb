@@ -221,7 +221,24 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             right_coercions,
             output_schema,
         },
-        other @ (LogicalPlan::Dual { .. } | LogicalPlan::Materialized { .. }) => other,
+        LogicalPlan::Lateral {
+            left,
+            right,
+            left_scope,
+            predicate,
+            keep_unmatched,
+            right_width,
+            output_schema,
+        } => LogicalPlan::Lateral {
+            left: Box::new(optimize_node(*left)),
+            right,
+            left_scope,
+            predicate: predicate.map(fold_constants),
+            keep_unmatched,
+            right_width,
+            output_schema,
+        },
+        other @ (LogicalPlan::Dual { .. } | LogicalPlan::WorkingTable { .. }) => other,
     }
 }
 

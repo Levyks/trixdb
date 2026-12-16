@@ -49,14 +49,17 @@ use trixdb_ir::expr::map_bound_children;
 pub(crate) use bind::oracle_heading_of;
 pub(crate) use program::QueryProgram;
 
-/// What this frontend plans after binding: captured subquery syntax and the
-/// language state a view body was bound under.
+/// What this frontend plans after binding: captured subquery syntax, the
+/// language state a view body was bound under, and the bodies evaluated while
+/// a plan is opened.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SqlPayload;
 
 impl PlanPayload for SqlPayload {
     type Subquery = crate::expr::ScalarSubqueryCapture;
     type ViewEnv = LanguageState;
+    type Correlated = std::sync::Arc<recursive::Member>;
+    type Recursion = std::sync::Arc<recursive::RecursiveTable>;
 }
 
 pub(crate) type LogicalPlan = logical::LogicalPlan<SqlPayload>;

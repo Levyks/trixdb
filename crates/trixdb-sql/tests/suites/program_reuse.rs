@@ -285,3 +285,26 @@ fn a_compiled_dictionary_query_sees_later_ddl() {
     session.execute("CREATE TABLE c(id NUMBER)", &[]).unwrap();
     assert_ne!(rows(&mut session, sql, &[]), before);
 }
+
+/// Recursive `WITH` and `LATERAL` compile once; their rows are produced by each
+/// execution from that execution's values and data.
+#[test]
+fn recursive_and_lateral_queries_compile_once_and_see_later_rows() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    let recursive = "WITH r(n) AS (SELECT id FROM a WHERE id = ? UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r ORDER BY n";
+    let lateral = SUBQUERIES[3];
+    for sql in [recursive, lateral] {
+        session.reset_plan_stats();
+        for value in [Value::Int64(1), Value::Int64(3), Value::Null] {
+            rows(&mut session, sql, &[value]);
+        }
+        assert_eq!(session.plan_stats().program_compiles, 1, "{sql}");
+    }
+    assert_eq!(rows(&mut session, recursive, &[Value::Int64(3)]).len(), 3);
+    let before = rows(&mut session, lateral, &[Value::Int64(0)]);
+    session
+        .execute("INSERT INTO a VALUES(41, 1, 'late')", &[])
+        .unwrap();
+    assert_eq!(rows(&mut session, lateral, &[Value::Int64(0)]).len(), before.len() + 1);
+}

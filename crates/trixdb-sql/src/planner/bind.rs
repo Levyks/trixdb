@@ -150,17 +150,24 @@ fn bind_query_impl<'t>(
     let query = &*query;
     // Lowering leaves only recursive entries on a query.
     if let Some(with) = &query.with {
-        if defer_binds {
-            return Ok(None);
-        }
         let mut tables = ctx.cte_rows.to_vec();
+        let mut recursion = Vec::with_capacity(with.cte_tables.len());
+        let mut used_outer = false;
         for cte in &with.cte_tables {
-            let table = super::recursive::materialize(cte, &tables, ctx)?;
-            tables.push(table);
+            let (table, shape) = super::recursive::compile(cte, &tables, ctx)?;
+            used_outer |= table.used_outer();
+            recursion.push(std::sync::Arc::new(table));
+            tables.push(shape);
         }
         let mut body = query.clone();
         body.with = None;
-        return bind_query_impl(&body, &ctx.with_cte_rows(&tables), column_usage, false);
+        let bound = bind_query_impl(&body, &ctx.with_cte_rows(&tables), column_usage, defer_binds)?;
+        return Ok(bound.map(|mut bound| {
+            recursion.append(&mut bound.recursion);
+            bound.recursion = recursion;
+            bound.used_outer |= used_outer;
+            bound
+        }));
     }
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
@@ -297,6 +304,7 @@ fn bind_query_impl<'t>(
         used_outer_store(used_out, binder.used_outer);
     }
     Ok(Some(LogicalQuery {
+        recursion: Vec::new(),
         body: Box::new(bound.plan),
         order_by,
         carry_input_for_order: carry_input_for_order && deferred_exprs.is_none(),
@@ -1707,11 +1715,9 @@ fn bind_table_with_joins<'t>(
     Ok(Some(left))
 }
 
-/// `left JOIN LATERAL (subquery) alias`: the subquery is re-planned for each
-/// left row with that row's values substituted for its outer references,
-/// the engine's correlated-subquery mechanism. The left side is read in
-/// full while planning, as a recursive `WITH` is, so the result is a
-/// materialized relation.
+/// `left JOIN LATERAL (subquery) alias`: the subquery is opened for each left
+/// row with that row's values for its outer references, the engine's
+/// correlated-subquery mechanism.
 fn bind_lateral_join<'t>(
     left: BoundRelation,
     subquery: &Query,
@@ -1721,10 +1727,6 @@ fn bind_lateral_join<'t>(
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
 ) -> Result<Option<BoundRelation>, DbError> {
-    if binder.defer_binds {
-        binder.template_uncacheable = true;
-        return Ok(None);
-    }
     if !matches!(join_type, JoinType::Inner | JoinType::Cross | JoinType::Left) {
         return Err(DbError::Unsupported(
             "LATERAL supports only INNER, CROSS and LEFT joins".into(),
@@ -1761,7 +1763,6 @@ fn bind_lateral_join<'t>(
         ));
     }
     let right_width = right_scope.columns.len();
-    let left_width = left.scope.columns.len();
     let merged_scope = left.scope.merge(&right_scope);
     let predicate = match constraint {
         JoinConstraint::On(expr) => Some(binder.bind(expr, &merged_scope)?),
@@ -1773,83 +1774,24 @@ fn bind_lateral_join<'t>(
         }
     };
 
-    // Read the left side.
-    let width = left.scope.columns.len();
-    let projection = (0..width)
-        .map(|index| binder.column_read(index, &left.scope.columns[index]))
-        .collect();
-    let logical = LogicalQuery {
-        body: Box::new(left.plan),
-        order_by: None,
-        carry_input_for_order: false,
-        output_schema: left.output_schema.clone(),
-        projection,
-        limit: None,
-        offset: 0,
-        window: None,
-        deferred_projection: None,
-        used_outer: false,
-        locks: None,
-    };
-    let all_columns = QueryColumnUsage {
-        all_columns: true,
-        ..QueryColumnUsage::default()
-    };
-    let optimized = trixdb_planner::simplify::optimize_logical(logical);
-    let mut left_exec = super::plan_logical(&optimized, ctx)?.exec;
-    let mut left_rows = Vec::new();
-    while let Some(row) = left_exec.next_row()? {
-        ctx.cancel.check()?;
-        left_rows.push(row);
-    }
-
-    // Compiled once and opened per left row; a shape the binder cannot
-    // compile is planned from its syntax tree for each row.
-    let program = super::QueryProgram::compile(subquery, &probe_ctx, &usage)
+    // Compiled once; a shape that cannot be is planned from its syntax tree
+    // for each left row.
+    let program = super::QueryProgram::compile_body(subquery, &probe_ctx, &usage)
         .ok()
         .flatten();
-    let mut joined = Vec::new();
-    for left_row in left_rows {
-        ctx.cancel.check()?;
-        let outer = std::sync::Arc::new(left_row.values.clone());
-        let row_ctx = ctx.with_subquery_outer(Some((left.scope.clone(), Some(outer))));
-        let (_, right_rows) = match &program {
-            Some(program) => {
-                let planned = program.open(&row_ctx)?;
-                if planned.deferred.is_some() {
-                    return Err(DbError::Internal(
-                        "sequence-carrying LATERAL subquery reached the row loop".into(),
-                    ));
-                }
-                trixdb_executor::operators::collect(planned.exec)?
-            }
-            None => super::collect_planned(subquery, &row_ctx)?,
-        };
-        let mut matched = false;
-        for right_row in right_rows {
-            let mut values = left_row.values.clone();
-            values.extend(right_row.values);
-            let row = Row::new(values);
-            let keep = match &predicate {
-                Some(predicate) => predicate.eval(&row)?.truthy() == Some(true),
-                None => true,
-            };
-            if keep {
-                matched = true;
-                joined.push(row);
-            }
-        }
-        if !matched && join_type == JoinType::Left {
-            let mut values = left_row.values.clone();
-            values.extend(std::iter::repeat_n(Value::Null, right_width));
-            joined.push(Row::new(values));
-        }
-    }
-    debug_assert_eq!(merged_scope.columns.len(), left_width + right_width);
     let output_schema = merged_scope.column_meta(true);
     Ok(Some(BoundRelation {
-        plan: LogicalPlan::Materialized {
-            rows: std::sync::Arc::new(joined),
+        plan: LogicalPlan::Lateral {
+            left: Box::new(left.plan),
+            right: std::sync::Arc::new(super::recursive::Member {
+                query: subquery.clone(),
+                usage,
+                program,
+            }),
+            left_scope: left.scope,
+            predicate,
+            keep_unmatched: join_type == JoinType::Left,
+            right_width,
             output_schema: output_schema.clone(),
         },
         scope: merged_scope,
@@ -2150,8 +2092,8 @@ fn bind_table_factor<'t>(
             );
         }
         return Ok(Some(BoundRelation {
-            plan: LogicalPlan::Materialized {
-                rows: cte.rows.clone(),
+            plan: LogicalPlan::WorkingTable {
+                name: cte.name.clone(),
                 output_schema: cte.columns.clone(),
             },
             scope,

@@ -21,6 +21,10 @@ pub trait PlanPayload: Debug + Clone + Copy {
     type Subquery: Debug + Clone;
     /// The binding environment of an expanded view body.
     type ViewEnv: Debug + Clone;
+    /// The body of a `LATERAL` join, evaluated once per left row.
+    type Correlated: Debug + Clone;
+    /// One recursive `WITH` entry, evaluated once per execution.
+    type Recursion: Debug + Clone;
 }
 
 /// Row-lock specification from `SELECT ... FOR UPDATE / SHARE`.
@@ -41,6 +45,8 @@ pub enum RowLockWait {
 /// Complete logical query tree produced by binding and refined by optimization.
 #[derive(Debug, Clone)]
 pub struct LogicalQuery<P: PlanPayload> {
+    /// Recursive `WITH` entries the body reads, in declaration order.
+    pub recursion: Vec<P::Recursion>,
     pub body: Box<LogicalPlan<P>>,
     pub order_by: Option<Vec<SortKey>>,
     pub carry_input_for_order: bool,
@@ -133,9 +139,21 @@ pub enum LogicalPlan<P: PlanPayload> {
     },
     TableScan(Box<LogicalTableScan>),
     SysRelScan(LogicalSysRelScan),
-    /// Rows computed while planning (recursive `WITH`).
-    Materialized {
-        rows: Arc<Vec<trixdb_core::Row>>,
+    /// The rows a recursive `WITH` name stands for in this execution.
+    WorkingTable {
+        name: String,
+        output_schema: Vec<ColumnMeta>,
+    },
+    /// Appends the rows the right body yields for each left row.
+    Lateral {
+        left: Box<LogicalPlan<P>>,
+        right: P::Correlated,
+        /// The columns the right body correlates against.
+        left_scope: Scope,
+        predicate: Option<BoundExpr>,
+        /// LEFT JOIN: a left row without a match is null-extended.
+        keep_unmatched: bool,
+        right_width: usize,
         output_schema: Vec<ColumnMeta>,
     },
     Derived {
@@ -227,7 +245,8 @@ impl<P: PlanPayload> LogicalPlan<P> {
             | Self::Join { output_schema, .. }
             | Self::Distinct { output_schema, .. }
             | Self::Window { output_schema, .. }
-            | Self::Materialized { output_schema, .. }
+            | Self::WorkingTable { output_schema, .. }
+            | Self::Lateral { output_schema, .. }
             | Self::SetOp { output_schema, .. } => output_schema,
             Self::TableScan(scan) => &scan.scan_schema,
             Self::SysRelScan(sys) => &sys.columns,

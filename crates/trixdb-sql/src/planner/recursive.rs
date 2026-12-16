@@ -1,13 +1,18 @@
-//! Recursive `WITH`: the anchor branches seed a working table and the
-//! recursive branches run over the previous level until a level is empty.
+//! Query bodies evaluated while a plan is opened: recursive `WITH`, where the
+//! anchor branches seed a working table and the recursive branches run over
+//! the previous level until a level is empty, and `LATERAL` bodies. Each is
+//! compiled when the enclosing statement is bound.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
-use trixdb_core::{DbError, Row};
+use trixdb_core::{ColumnMeta, DbError, Row};
 
-use super::{CteRows, ReadContext, collect_planned};
+use super::{
+    CteRows, QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, bind,
+    collect_planned,
+};
 use crate::ident::normalize_ident;
 
 /// Ceiling on the rows one recursion may produce. A level depends only on the
@@ -49,11 +54,103 @@ fn branches<'q>(body: &'q SetExpr, out: &mut Vec<&'q SetExpr>) -> Result<(), DbE
     }
 }
 
-pub(super) fn materialize(
+/// One body opened during execution.
+pub(crate) struct Member {
+    pub(super) query: Query,
+    pub(super) usage: QueryColumnUsage,
+    /// `None` when every evaluation has to bind the syntax tree.
+    pub(super) program: Option<QueryProgram>,
+}
+
+impl std::fmt::Debug for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Member")
+            .field("compiled", &self.program.is_some())
+            .finish()
+    }
+}
+
+impl Member {
+    /// Compile `query`, returning it with its columns and whether it reads a
+    /// column of an enclosing block.
+    fn compile(
+        query: Query,
+        ctx: &ReadContext<'_, '_>,
+    ) -> Result<(Self, Vec<ColumnMeta>, bool), DbError> {
+        let usage = analyze_query_column_usage(&query, ctx.config.dialect);
+        let program = QueryProgram::compile_body(&query, ctx, &usage)?;
+        let (columns, used_outer) = match &program {
+            Some(program) => (program.output_schema().to_vec(), program.is_correlated()),
+            None => {
+                let logical = bind::bind_query(&query, ctx, &usage)?;
+                (logical.output_schema, logical.used_outer)
+            }
+        };
+        let member = Self {
+            query,
+            usage,
+            program,
+        };
+        Ok((member, columns, used_outer))
+    }
+
+    pub(super) fn rows(&self, ctx: &ReadContext<'_, '_>) -> Result<Vec<Row>, DbError> {
+        let Some(program) = &self.program else {
+            return Ok(collect_planned(&self.query, ctx)?.1);
+        };
+        let planned = program.open(ctx)?;
+        if planned.deferred.is_some() {
+            return Err(DbError::Internal(
+                "sequence-carrying query reached the synchronous collector".into(),
+            ));
+        }
+        Ok(trixdb_executor::operators::collect(planned.exec)?.1)
+    }
+}
+
+/// One recursive `WITH` entry.
+pub(crate) struct RecursiveTable {
+    name: String,
+    columns: Vec<ColumnMeta>,
+    anchors: Vec<Member>,
+    recursive: Vec<Member>,
+    used_outer: bool,
+}
+
+impl std::fmt::Debug for RecursiveTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecursiveTable")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+impl RecursiveTable {
+    pub(super) fn used_outer(&self) -> bool {
+        self.used_outer
+    }
+
+    /// The working table with `rows` in it, as names resolve it.
+    fn holding(&self, rows: Vec<Row>) -> CteRows {
+        CteRows {
+            name: self.name.clone(),
+            columns: self.columns.clone(),
+            rows: Arc::new(rows),
+        }
+    }
+}
+
+fn column_count() -> DbError {
+    oracle(1789, "query block has incorrect number of result columns")
+}
+
+/// Compile the members of `cte`, which may read `visible`. The second value is
+/// the entry's shape, for binding what reads it.
+pub(super) fn compile(
     cte: &Cte,
     visible: &[CteRows],
     ctx: &ReadContext<'_, '_>,
-) -> Result<CteRows, DbError> {
+) -> Result<(RecursiveTable, CteRows), DbError> {
     let dialect = ctx.config.dialect;
     let name = normalize_ident(&cte.alias.name, dialect);
     if cte.query.order_by.is_some()
@@ -87,40 +184,63 @@ pub(super) fn materialize(
             "recursive WITH clause needs an anchor and a recursive member",
         ));
     }
-    let run = |branch: &SetExpr, tables: &[CteRows]| {
-        let query = Query {
-            body: Box::new(branch.clone()),
-            ..cte.query.as_ref().clone()
-        };
-        collect_planned(&query, &ctx.with_cte_rows(tables))
+    let branch_query = |branch: &SetExpr| Query {
+        body: Box::new(branch.clone()),
+        ..cte.query.as_ref().clone()
     };
-
-    let mut columns = Vec::new();
-    let mut level: Vec<Row> = Vec::new();
-    for (at, branch) in anchors.iter().enumerate() {
-        let (schema, rows) = run(branch, visible)?;
-        if at == 0 {
-            columns = schema;
-        } else if schema.len() != columns.len() {
-            return Err(oracle(1789, "query block has incorrect number of result columns"));
+    let mut table = RecursiveTable {
+        name,
+        columns: Vec::new(),
+        anchors: Vec::with_capacity(anchors.len()),
+        recursive: Vec::with_capacity(recursive.len()),
+        used_outer: false,
+    };
+    for branch in anchors {
+        let (member, columns, used_outer) =
+            Member::compile(branch_query(branch), &ctx.with_cte_rows(visible))?;
+        if table.anchors.is_empty() {
+            table.columns = columns;
+        } else if columns.len() != table.columns.len() {
+            return Err(column_count());
         }
-        level.extend(rows);
+        table.used_outer |= used_outer;
+        table.anchors.push(member);
     }
     if !cte.alias.columns.is_empty() {
-        if cte.alias.columns.len() != columns.len() {
+        if cte.alias.columns.len() != table.columns.len() {
             return Err(oracle(32038, "number of column names does not match the query"));
         }
-        for (column, alias) in columns.iter_mut().zip(&cte.alias.columns) {
+        for (column, alias) in table.columns.iter_mut().zip(&cte.alias.columns) {
             column.name = normalize_ident(&alias.name, dialect);
         }
     }
-
+    let shape = table.holding(Vec::new());
     let mut tables = visible.to_vec();
-    tables.push(CteRows {
-        name: name.clone(),
-        columns: columns.clone(),
-        rows: Arc::new(Vec::new()),
-    });
+    tables.push(shape.clone());
+    for branch in recursive {
+        let (member, columns, used_outer) =
+            Member::compile(branch_query(branch), &ctx.with_cte_rows(&tables))?;
+        if columns.len() != table.columns.len() {
+            return Err(column_count());
+        }
+        table.used_outer |= used_outer;
+        table.recursive.push(member);
+    }
+    Ok((table, shape))
+}
+
+/// The rows of `table` for this execution.
+pub(super) fn materialize(
+    table: &RecursiveTable,
+    visible: &[CteRows],
+    ctx: &ReadContext<'_, '_>,
+) -> Result<CteRows, DbError> {
+    let mut level: Vec<Row> = Vec::new();
+    for member in &table.anchors {
+        level.extend(member.rows(&ctx.with_cte_rows(visible))?);
+    }
+    let mut tables = visible.to_vec();
+    tables.push(table.holding(Vec::new()));
     let working = tables.len() - 1;
     let mut result = level.clone();
     let mut seen = std::collections::HashSet::new();
@@ -133,21 +253,13 @@ pub(super) fn materialize(
         }
         tables[working].rows = Arc::new(level);
         level = Vec::new();
-        for branch in &recursive {
-            let (schema, rows) = run(branch, &tables)?;
-            if schema.len() != columns.len() {
-                return Err(oracle(1789, "query block has incorrect number of result columns"));
-            }
-            level.extend(rows);
+        for member in &table.recursive {
+            level.extend(member.rows(&ctx.with_cte_rows(&tables))?);
             if result.len() + level.len() > ROW_LIMIT {
                 return Err(cycle());
             }
         }
         result.extend_from_slice(&level);
     }
-    Ok(CteRows {
-        name,
-        columns,
-        rows: Arc::new(result),
-    })
+    Ok(table.holding(result))
 }

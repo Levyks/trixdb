@@ -27,6 +27,7 @@ use trixdb_planner::access::{
 use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockSpec, RowLockWait};
 
 use super::program::Frame;
+use super::recursive::{Member, RecursiveTable};
 use super::semijoin::SemiJoinPlan;
 use super::subquery::build_subquery_evaluator;
 use super::{LogicalSubqueryBatch, PartitionScanTrace, ReadContext};
@@ -41,6 +42,7 @@ const SEMI_JOIN_EAGER_ROWS: u64 = 16;
 pub(super) type Reorder = (AccessPath<usize>, bool);
 
 pub(crate) struct CompiledQuery {
+    pub(super) recursion: Vec<Arc<RecursiveTable>>,
     pub(super) body: Node,
     pub(super) locks: Option<LogicalLockSpec>,
     pub(super) output_schema: Vec<ColumnMeta>,
@@ -63,7 +65,8 @@ pub(super) struct CompiledSort {
 
 pub(super) enum Node {
     Dual(Vec<ColumnMeta>),
-    Rows(Arc<Vec<Row>>, Vec<ColumnMeta>),
+    WorkingTable(String, Vec<ColumnMeta>),
+    Lateral(Box<LateralNode>),
     Scan(Box<ScanNode>),
     Dictionary {
         parts: Vec<String>,
@@ -122,6 +125,16 @@ pub(super) enum Node {
         right_coercions: Option<Vec<DataType>>,
         schema: Vec<ColumnMeta>,
     },
+}
+
+pub(super) struct LateralNode {
+    pub(super) left: Node,
+    pub(super) right: Arc<Member>,
+    pub(super) left_scope: Scope,
+    pub(super) predicate: Option<BoundExpr>,
+    pub(super) keep_unmatched: bool,
+    pub(super) right_width: usize,
+    pub(super) schema: Vec<ColumnMeta>,
 }
 
 pub(super) struct ScanNode {
@@ -269,6 +282,23 @@ fn open_block(
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
 ) -> Result<(Opened, Vec<ColumnMeta>), DbError> {
+    if query.recursion.is_empty() {
+        return open_clauses(query, ctx, frame);
+    }
+    let mut tables = ctx.cte_rows.to_vec();
+    for table in &query.recursion {
+        let rows = super::recursive::materialize(table, &tables, ctx)?;
+        tables.push(rows);
+    }
+    open_clauses(query, &ctx.with_cte_rows(&tables), frame)
+}
+
+/// The body of a block under its lock, order and row limit clauses.
+fn open_clauses(
+    query: &CompiledQuery,
+    ctx: &ReadContext<'_, '_>,
+    frame: &Frame<'_>,
+) -> Result<(Opened, Vec<ColumnMeta>), DbError> {
     let reorder = query
         .sort
         .as_ref()
@@ -348,10 +378,19 @@ fn open_node(
         Node::Dual(schema) => Opened::leaf(PhysicalPlan::Dual {
             output_schema: schema.clone(),
         }),
-        Node::Rows(rows, schema) => Opened::leaf(PhysicalPlan::Materialized {
-            rows: Arc::clone(rows),
-            schema: schema.clone(),
-        }),
+        Node::WorkingTable(name, schema) => {
+            let table = ctx
+                .cte_rows
+                .iter()
+                .rev()
+                .find(|table| table.name == *name)
+                .ok_or_else(|| DbError::Internal(format!("working table {name} has no rows")))?;
+            Opened::leaf(PhysicalPlan::Materialized {
+                rows: Arc::clone(&table.rows),
+                schema: schema.clone(),
+            })
+        }
+        Node::Lateral(lateral) => open_lateral(lateral, ctx, frame)?,
         Node::Scan(scan) => open_scan(scan, ctx, frame, reorder)?,
         Node::Dictionary { parts, columns } => Opened::leaf(PhysicalPlan::Source(system_relation(
             parts,
@@ -507,6 +546,60 @@ fn open_node(
             })
         }
     })
+}
+
+/// The left side is read in full, so the result is a materialized relation.
+fn open_lateral(
+    lateral: &LateralNode,
+    ctx: &ReadContext<'_, '_>,
+    frame: &Frame<'_>,
+) -> Result<Opened, DbError> {
+    let left = open_node(&lateral.left, ctx, frame, None)?.plan;
+    let output_schema = left.output_schema().to_vec();
+    let mut left_exec = super::build_operators(
+        PhysicalQuery {
+            plan: left,
+            output_schema,
+            deferred_projection: None,
+        },
+        ctx,
+    )?
+    .exec;
+    let mut left_rows = Vec::new();
+    while let Some(row) = left_exec.next_row()? {
+        ctx.cancel.check()?;
+        left_rows.push(row);
+    }
+    let predicate = frame.option(&lateral.predicate)?;
+    let mut joined = Vec::new();
+    for left_row in left_rows {
+        ctx.cancel.check()?;
+        let outer = Arc::new(left_row.values.clone());
+        let row_ctx = ctx.with_subquery_outer(Some((lateral.left_scope.clone(), Some(outer))));
+        let mut matched = false;
+        for right_row in lateral.right.rows(&row_ctx)? {
+            let mut values = left_row.values.clone();
+            values.extend(right_row.values);
+            let row = Row::new(values);
+            let keep = match &predicate {
+                Some(predicate) => predicate.eval(&row)?.truthy() == Some(true),
+                None => true,
+            };
+            if keep {
+                matched = true;
+                joined.push(row);
+            }
+        }
+        if !matched && lateral.keep_unmatched {
+            let mut values = left_row.values.clone();
+            values.extend(std::iter::repeat_n(Value::Null, lateral.right_width));
+            joined.push(Row::new(values));
+        }
+    }
+    Ok(Opened::leaf(PhysicalPlan::Materialized {
+        rows: Arc::new(joined),
+        schema: lateral.schema.clone(),
+    }))
 }
 
 /// As at binding: a view body runs with its owner's rights and the language it

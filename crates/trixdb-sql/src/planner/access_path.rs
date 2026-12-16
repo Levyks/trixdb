@@ -18,9 +18,9 @@ use trixdb_planner::access::{AccessTemplate, ScanOrderKey, equality_key_ordering
 use trixdb_planner::logical::{LogicalRightJoinCandidate, LogicalTableScan};
 
 use super::compiled::{
-    CompiledQuery, CompiledSort, GeneralJoin, IndexedSpec, JoinNode, JoinStrategy, LookupSpec,
-    MergeSpec, Node, Reorder, ScanNode, SelectionNode, collect_conjuncts, combine_and,
-    mentions_rownum, view_context,
+    CompiledQuery, CompiledSort, GeneralJoin, IndexedSpec, JoinNode, JoinStrategy, LateralNode,
+    LookupSpec, MergeSpec, Node, Reorder, ScanNode, SelectionNode, collect_conjuncts,
+    combine_and, mentions_rownum, view_context,
 };
 use super::{LogicalPlan, LogicalQuery, LogicalSubqueryBatch, ReadContext};
 use crate::catalog::TableDef;
@@ -93,6 +93,7 @@ fn compile_block(
         None
     };
     Ok(CompiledQuery {
+        recursion: logical.recursion.clone(),
         body: body.node,
         locks: logical.locks,
         output_schema: logical.output_schema.clone(),
@@ -179,10 +180,27 @@ fn compile_node(
         LogicalPlan::Dual { output_schema } => {
             Lowered::unordered(Node::Dual(output_schema.clone()))
         }
-        LogicalPlan::Materialized {
-            rows,
+        LogicalPlan::WorkingTable {
+            name,
             output_schema,
-        } => Lowered::unordered(Node::Rows(Arc::clone(rows), output_schema.clone())),
+        } => Lowered::unordered(Node::WorkingTable(name.clone(), output_schema.clone())),
+        LogicalPlan::Lateral {
+            left,
+            right,
+            left_scope,
+            predicate,
+            keep_unmatched,
+            right_width,
+            output_schema,
+        } => Lowered::unordered(Node::Lateral(Box::new(LateralNode {
+            left: compile_node(left, ctx, false)?.node,
+            right: Arc::clone(right),
+            left_scope: left_scope.clone(),
+            predicate: predicate.clone(),
+            keep_unmatched: *keep_unmatched,
+            right_width: *right_width,
+            schema: output_schema.clone(),
+        }))),
         LogicalPlan::TableScan(scan) => compile_table_scan(scan, ctx),
         LogicalPlan::SysRelScan(sys) => Lowered::unordered(Node::Dictionary {
             parts: sys.parts.clone(),
