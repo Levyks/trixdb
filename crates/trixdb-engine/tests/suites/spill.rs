@@ -251,3 +251,159 @@ fn competing_spill_queries_use_private_directories_and_clean_up() {
         root_entries(temp.path())
     );
 }
+
+
+#[test]
+fn spilled_sort_applies_top_window_and_ties() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = fixture(spill_config(temp.path()), 64);
+    let mut cursor = session
+        .query(
+            "SELECT id FROM items ORDER BY v DESC FETCH FIRST 3 ROWS ONLY",
+            &[],
+        )
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Some(row) = cursor.next_row().unwrap() {
+        if let Value::Int64(id) = row.values[0] {
+            ids.push(id);
+        }
+    }
+    assert_eq!(ids, vec![63, 62, 61]);
+    drop(cursor);
+    assert!(root_entries(temp.path()).is_empty());
+
+    let mut cursor = session
+        .query(
+            "SELECT id FROM items ORDER BY v DESC OFFSET 5 ROWS FETCH NEXT 4 ROWS ONLY",
+            &[],
+        )
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Some(row) = cursor.next_row().unwrap() {
+        if let Value::Int64(id) = row.values[0] {
+            ids.push(id);
+        }
+    }
+    assert_eq!(ids, vec![58, 57, 56, 55]);
+    drop(cursor);
+    assert!(root_entries(temp.path()).is_empty());
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = Engine::in_memory()
+        .unwrap()
+        .session(spill_config(temp.path()));
+    session
+        .execute(
+            "CREATE TABLE t (id NUMBER PRIMARY KEY, k NUMBER, v VARCHAR2(40))",
+            &[],
+        )
+        .unwrap();
+    let insert = session.prepare("INSERT INTO t VALUES (?, ?, ?)").unwrap();
+    let batch: Vec<Vec<Value>> = (0..48)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Int64(id % 5),
+                Value::Varchar(format!("v-{}", "q".repeat(24))),
+            ]
+        })
+        .collect();
+    session.execute_many(&insert, &batch).unwrap();
+    session.commit().unwrap();
+
+    let rows = session
+        .query(
+            "SELECT id FROM t ORDER BY k FETCH FIRST 2 ROWS WITH TIES",
+            &[],
+        )
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|row| match row.values[0] {
+            Value::Int64(id) => id,
+            _ => panic!("expected integer"),
+        })
+        .collect();
+    assert_eq!(ids, vec![0, 5, 10, 15, 20, 25, 30, 35, 40, 45]);
+
+    let rows = session
+        .query(
+            "SELECT id FROM t ORDER BY k FETCH FIRST 25 PERCENT ROWS ONLY",
+            &[],
+        )
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|row| match row.values[0] {
+            Value::Int64(id) => id,
+            _ => panic!("expected integer"),
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec![0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 1, 6]
+    );
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "spilled window output must clean up: {:?}",
+        root_entries(temp.path())
+    );
+}
+
+
+#[test]
+fn spilled_distinct_deduplicates_null_and_numeric_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = Engine::in_memory()
+        .unwrap()
+        .session(spill_config(temp.path()));
+    session
+        .execute(
+            "CREATE TABLE t (id NUMBER PRIMARY KEY, k NUMBER, v VARCHAR2(40))",
+            &[],
+        )
+        .unwrap();
+    let insert = session.prepare("INSERT INTO t VALUES (?, ?, ?)").unwrap();
+    let batch: Vec<Vec<Value>> = (0..96)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                if id % 20 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int64(id % 12)
+                },
+                Value::Varchar(format!("v-{}", "d".repeat(24))),
+            ]
+        })
+        .collect();
+    session.execute_many(&insert, &batch).unwrap();
+    session.commit().unwrap();
+    let rows = session
+        .query("SELECT DISTINCT k FROM t", &[])
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    let mut values: Vec<Option<i64>> = rows
+        .iter()
+        .map(|row| match row.values[0] {
+            Value::Null => None,
+            Value::Int64(value) => Some(value),
+            ref other => panic!("unexpected value {other:?}"),
+        })
+        .collect();
+    values.sort();
+    let mut expected = vec![None];
+    expected.extend((0..12).map(Some));
+    assert_eq!(values, expected);
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "distinct spill must clean up: {:?}",
+        root_entries(temp.path())
+    );
+}
