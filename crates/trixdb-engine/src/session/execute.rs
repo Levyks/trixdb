@@ -3266,7 +3266,7 @@ impl Session {
                         })?;
                         (
                             config.schema.clone(),
-                            crate::ident::normalize_ident(ident, config.dialect),
+                            crate::dialect::normalize_ident(ident, config.dialect),
                         )
                     }
                     [schema_part, name_part] => {
@@ -3277,8 +3277,8 @@ impl Session {
                             DbError::Unsupported("dynamic ANALYZE table name".into())
                         })?;
                         (
-                            crate::ident::normalize_ident(schema_ident, config.dialect),
-                            crate::ident::normalize_ident(name_ident, config.dialect),
+                            crate::dialect::normalize_ident(schema_ident, config.dialect),
+                            crate::dialect::normalize_ident(name_ident, config.dialect),
                         )
                     }
                     _ => {
@@ -3879,7 +3879,7 @@ fn instead_of_update(
     let qualifier = match &update.table.relation {
         sqlparser::ast::TableFactor::Table { alias, .. } => alias
             .as_ref()
-            .map(|alias| crate::ident::normalize_ident(&alias.name, env.config.dialect)),
+            .map(|alias| crate::dialect::normalize_ident(&alias.name, env.config.dialect)),
         _ => None,
     };
     let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
@@ -3978,7 +3978,7 @@ fn instead_of_delete(
     };
     let qualifier = match tables.as_slice().first().map(|table| &table.relation) {
         Some(sqlparser::ast::TableFactor::Table { alias: Some(alias), .. }) => Some(
-            crate::ident::normalize_ident(&alias.name, env.config.dialect),
+            crate::dialect::normalize_ident(&alias.name, env.config.dialect),
         ),
         _ => None,
     };

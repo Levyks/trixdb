@@ -8,8 +8,8 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 28,
-  "module-external": 7,
+  "module-edge": 27,
+  "module-external": 6,
   "scan-gap": 0,
   "unmapped-package": 0,
   "facade-reexport": 0
@@ -192,19 +192,6 @@
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
    "reason": "ir -> planner"
-  },
-  {
-   "id": "module-edge:ident->dialect",
-   "category": "module-edge",
-   "from": "ident",
-   "to": "dialect",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/ident.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: parser-independent typed relational IR",
-   "reason": "core -> ir"
   },
   {
    "id": "module-edge:parser->mutation_program",
@@ -447,19 +434,6 @@
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
    "reason": "ir -> external"
-  },
-  {
-   "id": "module-external:ident->sqlparser",
-   "category": "module-external",
-   "from": "ident",
-   "to": "sqlparser",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-engine/src/ident.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "core -> external"
   },
   {
    "id": "module-external:planner->sqlparser",

@@ -13,7 +13,7 @@ use super::{
     CteRows, QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, bind,
     collect_planned,
 };
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 
 /// Ceiling on the rows one recursion may produce. A level depends only on the
 /// one before it, so a repeated level is a cycle; the ceiling catches the

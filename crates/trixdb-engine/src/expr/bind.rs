@@ -13,7 +13,7 @@ use trixdb_core::datetime::{
     parse_timestamp_tz,
 };
 use crate::dialect::BindConfig;
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 use trixdb_ir::value::{coerce_value, hex_decode};
 
 use super::ScalarSubqueryCapture;

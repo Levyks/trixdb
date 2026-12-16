@@ -122,7 +122,7 @@ fn derive(
     let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
     let qualifier = alias
         .as_ref()
-        .map(|alias| crate::ident::normalize_ident(&alias.name, ctx.config.dialect))
+        .map(|alias| crate::dialect::normalize_ident(&alias.name, ctx.config.dialect))
         .unwrap_or_else(|| table_name.clone());
     let (schema, object) = ctx.catalog.resolve_object_name(&schema, &table_name);
     let table = ctx.catalog.table(&schema, &object)?;

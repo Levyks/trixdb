@@ -15,7 +15,7 @@ use trixdb_core::DbError;
 use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 use trixdb_core::Dialect;
 use crate::config::CreationContext;
 use trixdb_catalog::ObjectRef;

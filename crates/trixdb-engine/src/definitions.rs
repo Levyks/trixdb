@@ -165,7 +165,7 @@ fn variable_values(expr: &Expr, config: &LanguageState) -> Result<Vec<String>, D
         if ident.quote_style.is_some() {
             return ControlFlow::Continue(());
         }
-        let name = crate::ident::normalize_ident(ident, config.dialect);
+        let name = crate::dialect::normalize_ident(ident, config.dialect);
         let value = if let Some(variable) = name.strip_prefix("@@") {
             match config.system_variable(variable) {
                 Ok(value) => value,

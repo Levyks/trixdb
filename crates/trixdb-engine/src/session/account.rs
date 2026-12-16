@@ -175,7 +175,7 @@ impl Engine {
         mut config: SessionConfig,
     ) -> Result<Session, DbError> {
         self.ensure_open()?;
-        let name = crate::ident::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
+        let name = crate::dialect::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         let _admission = self.inner.schema_admission.clone().read_owned();
         if self.catalog().pin().grantee_id(&name).is_some() {
             return Err(DbError::Identity(trixdb_core::IdentityFault::DevelopmentRefused(
@@ -208,7 +208,7 @@ impl Engine {
                 "bootstrap admin password cannot be empty".into(),
             ));
         }
-        let name = crate::ident::fold_unquoted(trimmed, trixdb_core::Dialect::Oracle);
+        let name = crate::dialect::fold_unquoted(trimmed, trixdb_core::Dialect::Oracle);
         let mut owner = self.session(SessionConfig::oracle());
         let permit = owner.admit(trixdb_frontend_support::classify::Effects::schema())?;
         owner.execute_account(

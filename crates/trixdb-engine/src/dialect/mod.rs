@@ -490,6 +490,85 @@ pub fn resolve_schema_name(parts: &[String], config: &dyn BindConfig) -> (String
     config.frontend().resolve_schema_name(parts, config.schema())
 }
 
+/// Normalize one parsed identifier to its canonical lookup key.
+pub fn normalize_ident(ident: &Ident, dialect: Dialect) -> String {
+    Frontend::for_dialect(dialect).normalize_ident(ident)
+}
+
+/// Normalize an already available identifier string to its canonical lookup key.
+pub fn fold_unquoted(name: &str, dialect: Dialect) -> String {
+    Frontend::for_dialect(dialect).fold_unquoted(name)
+}
+
+/// Convert a possibly qualified object name to `(schema, object)`.
+pub fn object_schema_name(
+    name: &ObjectName,
+    default_schema: &str,
+    dialect: Dialect,
+) -> Result<(String, String), trixdb_core::DbError> {
+    let mut parts = Vec::new();
+    for part in &name.0 {
+        let Some(ident) = part.as_ident() else {
+            return Err(trixdb_core::DbError::Unsupported(
+                "function-generated object names are not supported".into(),
+            ));
+        };
+        parts.push(normalize_ident(ident, dialect));
+    }
+    match parts.as_slice() {
+        [object] => Ok((default_schema.to_string(), object.clone())),
+        [schema, object] => Ok((schema.clone(), object.clone())),
+        _ => Err(trixdb_core::DbError::Unsupported(format!(
+            "object name `{name}` has too many qualification parts"
+        ))),
+    }
+}
+
+/// Return the final identifier component of an object name.
+pub fn object_last_name(
+    name: &ObjectName,
+    dialect: Dialect,
+) -> Result<String, trixdb_core::DbError> {
+    let Some(ident) = name.0.last().and_then(|part| part.as_ident()) else {
+        return Err(trixdb_core::DbError::Unsupported(
+            "function-generated object names are not supported".into(),
+        ));
+    };
+    Ok(normalize_ident(ident, dialect))
+}
+
+/// Normalize a qualified sequence reference such as `seq` or `s.seq`.
+pub fn compound_object_name(
+    parts: &[Ident],
+    default_schema: &str,
+    dialect: Dialect,
+) -> Result<(String, String), trixdb_core::DbError> {
+    let normalized = parts
+        .iter()
+        .map(|part| normalize_ident(part, dialect))
+        .collect::<Vec<_>>();
+    match normalized.as_slice() {
+        [object] => Ok((default_schema.to_string(), object.clone())),
+        [schema, object] => Ok((schema.clone(), object.clone())),
+        _ => Err(trixdb_core::DbError::Unsupported(
+            "too many qualification parts in object reference".into(),
+        )),
+    }
+}
+
+/// The declared spelling of one identifier exactly as written, quotes stripped.
+pub fn raw_spelling(ident: &Ident) -> String {
+    ident.value.clone()
+}
+
+/// The declared spelling of the final component of an object name.
+pub fn raw_object_spelling(name: &ObjectName) -> Option<String> {
+    name.0
+        .last()
+        .and_then(|part| part.as_ident())
+        .map(|ident| ident.value.clone())
+}
+
 /// Convenience helper retaining closed semantics dispatch for callers.
 pub fn semantics_for(dialect: Dialect) -> DialectSemantics {
     Frontend::for_dialect(dialect).semantics()

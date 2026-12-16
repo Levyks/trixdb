@@ -18,7 +18,7 @@ use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
 use crate::expr::{Binder, ScalarSubqueryCapture};
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{Scope, ScopeColumn};
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
 use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
 use crate::dialect::{object_name_parts, resolve_schema_name};

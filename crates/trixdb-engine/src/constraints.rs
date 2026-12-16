@@ -28,7 +28,7 @@ use trixdb_core::cancel::Cancel;
 use crate::catalog::{CatalogState, CheckDef, DeleteRule, ForeignKeyDef, TableDef};
 use crate::expr::Binder;
 use trixdb_ir::expr::BoundExpr;
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 use crate::dialect::{BindConfig, object_name_parts, resolve_schema_name};
 use trixdb_executor::{LocatedRow, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;

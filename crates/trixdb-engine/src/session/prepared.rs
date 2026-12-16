@@ -1498,7 +1498,7 @@ pub(super) fn collect_object_versions(
             && let Some(with) = &query.with
         {
             for cte in &with.cte_tables {
-                local_ctes.insert(crate::ident::normalize_ident(&cte.alias.name, config.dialect));
+                local_ctes.insert(crate::dialect::normalize_ident(&cte.alias.name, config.dialect));
             }
         }
         ControlFlow::<()>::Continue(())
@@ -1508,7 +1508,7 @@ pub(super) fn collect_object_versions(
         let mut parts = Vec::new();
         for part in &name.0 {
             if let Some(ident) = part.as_ident() {
-                parts.push(crate::ident::normalize_ident(ident, config.dialect));
+                parts.push(crate::dialect::normalize_ident(ident, config.dialect));
             }
         }
         let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
@@ -1526,7 +1526,7 @@ pub(super) fn collect_object_versions(
         {
             let mut names = Vec::new();
             for part in prefix {
-                names.push(crate::ident::normalize_ident(part, config.dialect));
+                names.push(crate::dialect::normalize_ident(part, config.dialect));
             }
             match names.as_slice() {
                 [name] => sequences.push((config.schema.clone(), name.clone())),

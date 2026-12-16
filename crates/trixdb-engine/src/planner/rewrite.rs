@@ -10,7 +10,7 @@ use sqlparser::ast::{
 };
 use trixdb_core::{DbError, Dialect};
 
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 
 pub(crate) fn lower_query<'a>(
     query: &'a Query,

@@ -26,7 +26,7 @@ use trixdb_ir::spec::JoinType;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
 use crate::expr::Binder;
 use trixdb_ir::{Scope, ScopeColumn};
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 
 use trixdb_planner::logical::{
     ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate,

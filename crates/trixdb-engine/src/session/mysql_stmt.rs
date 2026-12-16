@@ -37,7 +37,7 @@ impl Session {
                 self.session_done()
             }
             SessionCommand::Use(name) => {
-                let schema = crate::ident::object_last_name(&name, self.language.dialect)?;
+                let schema = crate::dialect::object_last_name(&name, self.language.dialect)?;
                 if !self.mysql_database_exists(&schema) {
                     return Err(DbError::UnknownSchema(schema));
                 }
@@ -109,7 +109,7 @@ impl Session {
     /// and it does so even when the statement is then refused or finds the
     /// database in place; a read-only refusal comes first and commits nothing.
     fn create_database(&mut self, name: &ObjectName, if_not_exists: bool) -> Result<(), DbError> {
-        let schema = crate::ident::object_last_name(name, self.language.dialect)?;
+        let schema = crate::dialect::object_last_name(name, self.language.dialect)?;
         let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         // Existence check and registration happen under exclusive schema
@@ -145,7 +145,7 @@ impl Session {
     /// deletion run under exclusive schema admission on one fresh cut, so a
     /// concurrent CREATE TABLE cannot slip in between.
     fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {
-        let schema = crate::ident::object_last_name(name, self.language.dialect)?;
+        let schema = crate::dialect::object_last_name(name, self.language.dialect)?;
         let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
         self.precommit_for_namespace_ddl()?;
         let admission = self.engine.inner.schema_admission.clone().write_owned();

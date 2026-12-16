@@ -37,7 +37,7 @@ use trixdb_storage::Transaction;
 use trixdb_frontend_support::CatalogScope;
 use crate::config::LanguageState;
 use crate::dialect::{object_name_parts, resolve_schema_name};
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 use trixdb_executor::operators::{Executor, collect};
 use trixdb_executor::{
     BuildContext, DeferredProjection, ForUpdateRuntime, PhysicalQuery, PlannedQuery,

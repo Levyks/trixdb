@@ -19,7 +19,6 @@ pub mod ddl;
 pub mod dialect;
 pub mod dml;
 pub mod expr;
-pub mod ident;
 mod mutation_program;
 mod definitions;
 pub mod parser;
@@ -55,7 +54,7 @@ pub use auth::{
     AuthenticatedIdentity, DevCredentials, ListenerAuth, LoginTicket, PrincipalLease,
     is_literal_loopback, validate_listener_bind,
 };
-pub use ident::fold_unquoted;
+pub use dialect::fold_unquoted;
 pub use trixdb_dialect_oracle::script::{is_plsql_block, is_program_unit_ddl, split_statements};
 pub use parser::parse_statement;
 /// One OUT value of a procedural block, with the session's cursor type.

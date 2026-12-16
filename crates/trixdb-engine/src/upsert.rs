@@ -12,7 +12,7 @@ use crate::catalog::TableDef;
 use crate::dml::{TableWriter, WriteEnv};
 use crate::expr::Binder;
 use trixdb_ir::expr::BoundExpr;
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 use crate::dialect::{BindConfig, object_name_parts};
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
 use trixdb_rowstore::values::coerce_column;

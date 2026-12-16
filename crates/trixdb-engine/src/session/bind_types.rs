@@ -141,7 +141,7 @@ impl Target<'_> {
             _ => return None,
         };
         self.table
-            .column_index(&crate::ident::normalize_ident(ident, self.config.dialect))
+            .column_index(&crate::dialect::normalize_ident(ident, self.config.dialect))
     }
 
     /// Type the slot of `expr`, when it is a placeholder, from `column`.

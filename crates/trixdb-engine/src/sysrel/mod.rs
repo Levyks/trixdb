@@ -17,7 +17,7 @@ use trixdb_core::{ColumnMeta, DbError, PartitionMeta, Row};
 use trixdb_storage::Transaction;
 
 use crate::config::{CreationContextExt as _, LanguageState};
-use crate::ident::normalize_ident;
+use crate::dialect::normalize_ident;
 use crate::security::Access;
 
 /// The statement a scan runs for. `txn` is the frozen read position storage

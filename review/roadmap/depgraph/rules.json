@@ -472,7 +472,6 @@
       "expr::mysql": "dialect-mysql",
       "expr::mysql_basic": "dialect-mysql",
       "expr::oracle": "dialect-oracle",
-      "ident": "core",
       "json_clause": "dialect-oracle",
       "keyutil": "rowstore",
       "mysql_type": "dialect-mysql",
