@@ -1796,13 +1796,7 @@ fn bind_lateral_join<'t>(
         ..QueryColumnUsage::default()
     };
     let optimized = trixdb_planner::simplify::optimize_logical(logical);
-    let physical = super::access_path::lower_query(
-        &optimized,
-        ctx,
-        &all_columns,
-        &super::program::Frame::new(ctx),
-    )?;
-    let mut left_exec = super::build_operators(physical, ctx)?.exec;
+    let mut left_exec = super::plan_logical(&optimized, ctx)?.exec;
     let mut left_rows = Vec::new();
     while let Some(row) = left_exec.next_row()? {
         ctx.cancel.check()?;

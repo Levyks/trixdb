@@ -197,3 +197,40 @@ fn repeated_executions_reuse_the_compiled_subquery_body() {
         assert_eq!(session.plan_stats().subquery_compiles, 1, "{sql}");
     }
 }
+
+/// Key values that pass the compiled access guard and values that do not
+/// (NULL, a string for a number, a fraction for an integral key), over shapes
+/// whose sort is eliminated.
+#[test]
+fn one_physical_plan_serves_values_that_hold_and_fail_its_guards() {
+    let engine = Engine::in_memory().unwrap();
+    let mut cached = seed(&engine);
+    let mut fresh = engine.session(SessionConfig::oracle());
+    fresh.set_plan_controls(PlanControls {
+        disable_cache: true,
+        ..PlanControls::default()
+    });
+    let values = [
+        Value::Int64(3),
+        Value::Null,
+        Value::Varchar("3".into()),
+        Value::Decimal("2.5".parse().unwrap()),
+        Value::Int64(39),
+    ];
+    for sql in [
+        "SELECT id, grp + 0 FROM a WHERE id >= ? ORDER BY id DESC",
+        "SELECT a.id, b.id FROM a JOIN b ON b.aid = a.id WHERE a.id = ? ORDER BY a.id",
+        "SELECT id, aid + 0 FROM b WHERE aid = ? ORDER BY id",
+    ] {
+        cached.reset_plan_stats();
+        for value in &values {
+            let binds = std::slice::from_ref(value);
+            assert_eq!(
+                rows(&mut cached, sql, binds),
+                rows(&mut fresh, sql, binds),
+                "{sql} {binds:?}"
+            );
+        }
+        assert_eq!(cached.plan_stats().plan_lowerings, 1, "{sql}");
+    }
+}

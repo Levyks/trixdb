@@ -10,36 +10,29 @@ use trixdb_ir::access::{AccessPath, KeyBound, ProbeShape};
 use trixdb_ir::expr::BoundExpr;
 use trixdb_ir::{BinaryOp, CompareOp};
 
-/// The column comparisons of a predicate's conjuncts, in canonical key values.
+/// The column comparisons of a predicate's conjuncts. `V` is what a key is
+/// taken from: a canonical key value when the predicate is bound, or the index
+/// of the operand that will supply it when it is compiled.
 ///
 /// Linear-scan small vectors, not hash maps: predicates carry zero to three
 /// column comparisons, where a scan beats hashing and allocates once.
-#[derive(Default)]
-struct Comparisons {
-    equalities: Vec<(usize, Value)>,
-    ranges: Vec<(usize, Vec<(CompareOp, Value)>)>,
+#[derive(Debug, Clone)]
+struct Comparisons<V> {
+    equalities: Vec<(usize, V)>,
+    ranges: Vec<(usize, Vec<(CompareOp, V)>)>,
 }
 
-impl Comparisons {
-    fn of(predicate: Option<&BoundExpr>, table: &TableDef) -> Self {
-        let mut out = Self::default();
-        if let Some(predicate) = predicate {
-            visit_comparisons(predicate, &mut |column, literal, op| {
-                out.record(table, column, literal, op)
-            });
+impl<V> Default for Comparisons<V> {
+    fn default() -> Self {
+        Self {
+            equalities: Vec::new(),
+            ranges: Vec::new(),
         }
-        out
     }
+}
 
-    fn record(&mut self, table: &TableDef, column: usize, literal: &Value, op: CompareOp) {
-        let Some(value) = table
-            .columns
-            .get(column)
-            .and_then(|definition| definition.probe_key(literal))
-            .filter(|value| !value.is_null())
-        else {
-            return;
-        };
+impl<V: Clone> Comparisons<V> {
+    fn record(&mut self, column: usize, value: V, op: CompareOp) {
         if op == CompareOp::Eq {
             match self.equalities.iter_mut().find(|(c, _)| *c == column) {
                 Some(slot) => slot.1 = value.clone(),
@@ -52,14 +45,14 @@ impl Comparisons {
         }
     }
 
-    fn equality(&self, column: usize) -> Option<&Value> {
+    fn equality(&self, column: usize) -> Option<&V> {
         self.equalities
             .iter()
             .find(|(c, _)| *c == column)
             .map(|(_, value)| value)
     }
 
-    fn ranges(&self, column: usize) -> &[(CompareOp, Value)] {
+    fn ranges(&self, column: usize) -> &[(CompareOp, V)] {
         self.ranges
             .iter()
             .find(|(c, _)| *c == column)
@@ -67,9 +60,55 @@ impl Comparisons {
     }
 }
 
-/// Call `record` for every `column <op> literal` conjunct of `expr`, with the
-/// column on the left.
-fn visit_comparisons(expr: &BoundExpr, record: &mut dyn FnMut(usize, &Value, CompareOp)) {
+/// The key of a literal comparison operand, when it is exactly one.
+fn literal_key(table: &TableDef, column: usize, value: &Value) -> Option<Value> {
+    table
+        .columns
+        .get(column)
+        .and_then(|definition| definition.probe_key(value))
+        .filter(|value| !value.is_null())
+}
+
+/// The comparisons of a predicate whose values are known.
+fn literal_comparisons(predicate: Option<&BoundExpr>, table: &TableDef) -> Comparisons<Value> {
+    let mut out = Comparisons::default();
+    if let Some(predicate) = predicate {
+        visit_comparisons(predicate, &mut |column, _, operand, op| {
+            if let BoundExpr::Literal(value) = operand
+                && let Some(key) = literal_key(table, column, value)
+            {
+                out.record(column, key, op);
+            }
+        });
+    }
+    out
+}
+
+/// Whether `expr` has one value per execution that lowering can know only as a
+/// literal once the execution's parameters are filled in.
+fn is_key_operand(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Literal(_)
+        | BoundExpr::BindSlot { .. }
+        | BoundExpr::Outer { .. }
+        | BoundExpr::RuntimeSlot { .. } => true,
+        BoundExpr::Unary { expr, .. } => is_key_operand(expr),
+        BoundExpr::Binary { left, op, right } => {
+            op.comparison().is_none()
+                && !matches!(op, BinaryOp::And | BinaryOp::Or)
+                && is_key_operand(left)
+                && is_key_operand(right)
+        }
+        _ => false,
+    }
+}
+
+/// Call `record` with `(column, column expression, operand, op)` for every
+/// `column <op> operand` conjunct of `expr`, with the column on the left.
+fn visit_comparisons<'a>(
+    expr: &'a BoundExpr,
+    record: &mut dyn FnMut(usize, &'a BoundExpr, &'a BoundExpr, CompareOp),
+) {
     match expr {
         BoundExpr::Binary {
             left,
@@ -82,11 +121,11 @@ fn visit_comparisons(expr: &BoundExpr, record: &mut dyn FnMut(usize, &Value, Com
         BoundExpr::Binary { left, op, right } => {
             let Some(op) = comparison(op) else { return };
             match (left.as_ref(), right.as_ref()) {
-                (BoundExpr::Column { index, .. }, BoundExpr::Literal(value)) => {
-                    record(*index, value, op);
+                (BoundExpr::Column { index, .. }, operand) if is_key_operand(operand) => {
+                    record(*index, left, operand, op);
                 }
-                (BoundExpr::Literal(value), BoundExpr::Column { index, .. }) => {
-                    record(*index, value, op.flip());
+                (operand, BoundExpr::Column { index, .. }) if is_key_operand(operand) => {
+                    record(*index, right, operand, op.flip());
                 }
                 _ => {}
             }
@@ -97,14 +136,12 @@ fn visit_comparisons(expr: &BoundExpr, record: &mut dyn FnMut(usize, &Value, Com
             low,
             high,
         } => {
-            if let (
-                BoundExpr::Column { index, .. },
-                BoundExpr::Literal(low),
-                BoundExpr::Literal(high),
-            ) = (expr.as_ref(), low.as_ref(), high.as_ref())
+            if let BoundExpr::Column { index, .. } = expr.as_ref()
+                && is_key_operand(low)
+                && is_key_operand(high)
             {
-                record(*index, low, CompareOp::GtEq);
-                record(*index, high, CompareOp::LtEq);
+                record(*index, expr, low, CompareOp::GtEq);
+                record(*index, expr, high, CompareOp::LtEq);
             }
         }
         _ => {}
@@ -127,15 +164,141 @@ pub fn choose_access(
     if force_base {
         return AccessPath::Full;
     }
-    let comparisons = Comparisons::of(predicate, table);
-    point_key(table, &comparisons)
+    select_path(table, &literal_comparisons(predicate, table))
+}
+
+fn select_path<V: Clone + PartialEq>(table: &TableDef, comparisons: &Comparisons<V>) -> AccessPath<V> {
+    point_key(table, comparisons)
         .map(AccessPath::Point)
-        .or_else(|| primary_range(table, &comparisons))
-        .or_else(|| index_range(table, &comparisons))
+        .or_else(|| primary_range(table, comparisons))
+        .or_else(|| index_range(table, comparisons))
         .unwrap_or(AccessPath::Full)
 }
 
-fn point_key(table: &TableDef, comparisons: &Comparisons) -> Option<Vec<Value>> {
+/// One key a compiled access takes from the execution's parameters.
+#[derive(Debug, Clone)]
+pub struct KeyOperand {
+    pub column: usize,
+    /// The column expression the operand is compared with.
+    pub side: BoundExpr,
+    pub operand: BoundExpr,
+}
+
+/// The access decision of one scan, made once from the shape of its
+/// predicate. Binding supplies key values; it does not analyze the predicate
+/// again. A value that is not a key of its column (NULL, or inexact) fails the
+/// guard, and that execution must decide from the filled predicate with
+/// [`choose_access`].
+#[derive(Debug, Clone)]
+pub struct AccessTemplate {
+    pub path: AccessPath<usize>,
+    pub operands: Vec<KeyOperand>,
+    /// Comparisons on the partitioning column.
+    partition: Vec<(CompareOp, usize)>,
+    /// Whether the path enforces the whole predicate when the guard holds.
+    pub exact: bool,
+    comparisons: Comparisons<usize>,
+}
+
+/// An [`AccessTemplate`] with the keys of one execution.
+#[derive(Debug, Clone)]
+pub struct BoundAccess {
+    pub path: AccessPath,
+    pub partition_bounds: Vec<(CompareOp, i64)>,
+    keys: Vec<Value>,
+}
+
+impl BoundAccess {
+    /// A path of the same template, such as its ordered walk, with these keys.
+    pub fn keyed(&self, path: &AccessPath<usize>) -> AccessPath {
+        path.map(&mut |operand| self.keys[*operand].clone())
+    }
+}
+
+impl AccessTemplate {
+    /// `force_base` disables key access and exactness.
+    pub fn compile(table: &TableDef, predicate: Option<&BoundExpr>, force_base: bool) -> Self {
+        let mut operands = Vec::new();
+        let mut comparisons = Comparisons::default();
+        if let Some(predicate) = predicate {
+            visit_comparisons(predicate, &mut |column, side, operand, op| {
+                // A literal that is no key now never becomes one.
+                if let BoundExpr::Literal(value) = operand
+                    && literal_key(table, column, value).is_none()
+                {
+                    return;
+                }
+                comparisons.record(column, operands.len(), op);
+                operands.push(KeyOperand {
+                    column,
+                    side: side.clone(),
+                    operand: operand.clone(),
+                });
+            });
+        }
+        let path = if force_base {
+            AccessPath::Full
+        } else {
+            select_path(table, &comparisons)
+        };
+        let partition = table.partition.as_ref().map_or_else(Vec::new, |partition| {
+            comparisons.ranges(partition.column_idx).to_vec()
+        });
+        let exact = predicate
+            .is_some_and(|predicate| enforced(predicate, table, force_base, &is_exact_operand));
+        Self {
+            path,
+            operands,
+            partition,
+            exact,
+            comparisons,
+        }
+    }
+
+    /// Bind the keys of one execution; `value` yields an operand's value.
+    /// `None` means the guard failed.
+    pub fn bind<E>(
+        &self,
+        table: &TableDef,
+        mut value: impl FnMut(&KeyOperand) -> Result<Option<Value>, E>,
+    ) -> Result<Option<BoundAccess>, E> {
+        let mut keys = Vec::with_capacity(self.operands.len());
+        for operand in &self.operands {
+            let Some(key) = value(operand)?
+                .and_then(|value| literal_key(table, operand.column, &value))
+            else {
+                return Ok(None);
+            };
+            keys.push(key);
+        }
+        let partition_bounds = self
+            .partition
+            .iter()
+            .filter_map(|(op, operand)| match keys[*operand] {
+                Value::Timestamp(micros) => Some((*op, micros)),
+                _ => None,
+            })
+            .collect();
+        Ok(Some(BoundAccess {
+            path: self.path.map(&mut |operand| keys[*operand].clone()),
+            partition_bounds,
+            keys,
+        }))
+    }
+
+    /// The walk of this access that yields rows in `keys` order, if a key or
+    /// index order provides it.
+    pub fn ordered(
+        &self,
+        table: &TableDef,
+        keys: &[ScanOrderKey],
+        limited: bool,
+    ) -> Option<OrderedAccess<usize>> {
+        order_walk(table, &self.path, keys, &self.comparisons, limited)
+    }
+}
+
+fn point_key<V: Clone>(table: &TableDef, comparisons: &Comparisons<V>) -> Option<Vec<V>> {
     if table.primary_key.is_empty() {
         return None;
     }
@@ -146,7 +309,10 @@ fn point_key(table: &TableDef, comparisons: &Comparisons) -> Option<Vec<Value>> 
         .collect()
 }
 
-fn primary_range(table: &TableDef, comparisons: &Comparisons) -> Option<AccessPath> {
+fn primary_range<V: Clone>(
+    table: &TableDef,
+    comparisons: &Comparisons<V>,
+) -> Option<AccessPath<V>> {
     let mut prefix = Vec::new();
     let mut open = None;
     for column in &table.primary_key {
@@ -186,7 +352,10 @@ fn primary_range(table: &TableDef, comparisons: &Comparisons) -> Option<AccessPa
     })
 }
 
-fn index_range(table: &TableDef, comparisons: &Comparisons) -> Option<AccessPath> {
+fn index_range<V: Clone + PartialEq>(
+    table: &TableDef,
+    comparisons: &Comparisons<V>,
+) -> Option<AccessPath<V>> {
     for index in table.physical_indexes() {
         let Some(first) = index.columns.first() else {
             continue;
@@ -245,7 +414,7 @@ pub fn partition_bounds(table: &TableDef, predicate: Option<&BoundExpr>) -> Vec<
     let Some(partition) = &table.partition else {
         return Vec::new();
     };
-    Comparisons::of(predicate, table)
+    literal_comparisons(predicate, table)
         .ranges(partition.column_idx)
         .iter()
         .filter_map(|(op, value)| match value {
@@ -278,32 +447,33 @@ impl ExactStats {
 }
 
 /// Whether every conjunct of `expr` is a comparison with an exact key value.
-fn collect_exact(expr: &BoundExpr, table: &TableDef, stats: &mut ExactStats) -> bool {
-    let exact = |column: usize, value: &Value| {
-        table
-            .columns
-            .get(column)
-            .is_some_and(|definition| definition.probe_key(value).is_some())
-    };
+fn collect_exact(
+    expr: &BoundExpr,
+    table: &TableDef,
+    exact: &dyn Fn(&TableDef, usize, &BoundExpr) -> bool,
+    stats: &mut ExactStats,
+) -> bool {
     match expr {
         BoundExpr::Binary {
             left,
             op: BinaryOp::And,
             right,
-        } => collect_exact(left, table, stats) && collect_exact(right, table, stats),
+        } => {
+            collect_exact(left, table, exact, stats) && collect_exact(right, table, exact, stats)
+        }
         BoundExpr::Binary { left, op, right } => {
             let Some(op) = comparison(op) else {
                 return false;
             };
             match (left.as_ref(), right.as_ref()) {
-                (BoundExpr::Column { index, .. }, BoundExpr::Literal(value))
-                    if exact(*index, value) =>
+                (BoundExpr::Column { index, .. }, operand)
+                    if exact(table, *index, operand) =>
                 {
                     stats.record(*index, op);
                     true
                 }
-                (BoundExpr::Literal(value), BoundExpr::Column { index, .. })
-                    if exact(*index, value) =>
+                (operand, BoundExpr::Column { index, .. })
+                    if exact(table, *index, operand) =>
                 {
                     stats.record(*index, op.flip());
                     true
@@ -317,15 +487,10 @@ fn collect_exact(expr: &BoundExpr, table: &TableDef, stats: &mut ExactStats) -> 
             low,
             high,
         } => {
-            let (
-                BoundExpr::Column { index, .. },
-                BoundExpr::Literal(low),
-                BoundExpr::Literal(high),
-            ) = (expr.as_ref(), low.as_ref(), high.as_ref())
-            else {
+            let BoundExpr::Column { index, .. } = expr.as_ref() else {
                 return false;
             };
-            if !exact(*index, low) || !exact(*index, high) {
+            if !exact(table, *index, low) || !exact(table, *index, high) {
                 return false;
             }
             stats.record(*index, CompareOp::GtEq);
@@ -340,9 +505,28 @@ fn collect_exact(expr: &BoundExpr, table: &TableDef, stats: &mut ExactStats) -> 
 /// so the residual filter may be omitted: one column with at most one lower
 /// and one upper bound, or one equality. A forced base scan enforces nothing.
 pub fn exactly_enforced(predicate: &BoundExpr, table: &TableDef, force_base: bool) -> bool {
+    enforced(predicate, table, force_base, &|table, column, operand| {
+        matches!(operand, BoundExpr::Literal(value) if literal_key(table, column, value).is_some())
+    })
+}
+
+/// What a compiled access may treat as an exact key: binding guards it.
+fn is_exact_operand(table: &TableDef, column: usize, operand: &BoundExpr) -> bool {
+    match operand {
+        BoundExpr::Literal(value) => literal_key(table, column, value).is_some(),
+        other => is_key_operand(other),
+    }
+}
+
+fn enforced(
+    predicate: &BoundExpr,
+    table: &TableDef,
+    force_base: bool,
+    exact: &dyn Fn(&TableDef, usize, &BoundExpr) -> bool,
+) -> bool {
     let mut stats = ExactStats::default();
     if force_base
-        || !collect_exact(predicate, table, &mut stats)
+        || !collect_exact(predicate, table, exact, &mut stats)
         || stats.total == 0
         || stats.columns.len() != 1
     {
@@ -378,7 +562,10 @@ pub fn exactly_enforced(predicate: &BoundExpr, table: &TableDef, force_base: boo
 /// Structural ordering proof: a single-column ascending index range pinned to
 /// one value yields rows in ascending primary-key order. The primary key is
 /// unique, so this is a uniqueness proof as well.
-pub fn equality_key_ordering(table: &TableDef, path: &AccessPath) -> Option<Vec<usize>> {
+pub fn equality_key_ordering<V: PartialEq>(
+    table: &TableDef,
+    path: &AccessPath<V>,
+) -> Option<Vec<usize>> {
     let AccessPath::IndexRange {
         index_id,
         lower: Some(lower),
@@ -423,11 +610,11 @@ fn primary_direction(table: &TableDef, keys: &[ScanOrderKey]) -> Option<bool> {
 /// Whether walking `index` forward or backward satisfies `keys`. Leading
 /// index columns pinned by an equality are constants and may be skipped; past
 /// the last index column, entries order by primary key ascending.
-fn index_direction(
+fn index_direction<V: Clone>(
     table: &TableDef,
     index: &IndexDef,
     keys: &[ScanOrderKey],
-    comparisons: &Comparisons,
+    comparisons: &Comparisons<V>,
 ) -> Option<bool> {
     let mut position = 0;
     while position < index.columns.len()
@@ -470,22 +657,22 @@ fn index_direction(
 
 /// A walk that yields rows in a requested order.
 #[derive(Debug, Clone)]
-pub struct OrderedAccess {
-    pub path: AccessPath,
+pub struct OrderedAccess<V = Value> {
+    pub path: AccessPath<V>,
     pub reverse: bool,
 }
 
-/// Make a scan yield rows in `keys` order, if a key or index order provides
-/// it. `predicate` is what the scan's rows are filtered by; `limited` says the
-/// consumer stops early, which is what makes walking a whole index (one row
-/// probe per entry) cheaper than scanning and sorting.
-pub fn ordered_access(
+/// The walk of `path` that yields rows in `keys` order, if a key or index
+/// order provides it. `limited` says the consumer stops early, which is what
+/// makes walking a whole index (one row probe per entry) cheaper than scanning
+/// and sorting.
+fn order_walk<V: Clone>(
     table: &TableDef,
-    path: &AccessPath,
+    path: &AccessPath<V>,
     keys: &[ScanOrderKey],
-    predicate: Option<&BoundExpr>,
+    comparisons: &Comparisons<V>,
     limited: bool,
-) -> Option<OrderedAccess> {
+) -> Option<OrderedAccess<V>> {
     if keys.is_empty() {
         return None;
     }
@@ -505,9 +692,8 @@ pub fn ordered_access(
             if !limited {
                 return None;
             }
-            let comparisons = Comparisons::of(predicate, table);
             table.physical_indexes().find_map(|index| {
-                let reverse = index_direction(table, index, keys, &comparisons)?;
+                let reverse = index_direction(table, index, keys, comparisons)?;
                 Some(OrderedAccess {
                     path: AccessPath::IndexRange {
                         index_id: index.id,
@@ -522,8 +708,7 @@ pub fn ordered_access(
             let index = table
                 .physical_indexes()
                 .find(|index| index.id == *index_id)?;
-            let comparisons = Comparisons::of(predicate, table);
-            keep(index_direction(table, index, keys, &comparisons)?)
+            keep(index_direction(table, index, keys, comparisons)?)
         }
     }
 }

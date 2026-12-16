@@ -1,153 +1,124 @@
-//! Physical access-path selection (`LogicalQuery -> PhysicalQuery`):
-//! partition pruning, covering/index/PK scans, MergeJoin / IndexedNestedLoop /
-//! HashJoin / NestedLoop selection, and Sort elimination.
+//! Physical decisions (`LogicalQuery -> CompiledQuery`), made once per
+//! program: access paths over parameter slots, MergeJoin / LookupJoin /
+//! IndexedNestedLoop / HashJoin / NestedLoop selection, semi-join
+//! decorrelation and Sort elimination. Nothing here reads a row or a value;
+//! [`super::compiled`] opens the result for each execution.
 
-use crate::CatalogScope;
 use std::sync::Arc;
 
-use trixdb_ir::BinaryOp;
-use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta};
-
-use crate::catalog::{TableDef, scan_partitions_visible};
-use trixdb_ir::spec::JoinType;
-use trixdb_ir::expr::SortKey;
-use trixdb_ir::expr::{BoundExpr, child_exprs};
-use trixdb_ir::Scope;
+use crate::CatalogScope;
 use trixdb_core::numeric::NumericDomain;
-use trixdb_core::Domain;
-use trixdb_executor::operators::Executor;
-use trixdb_executor::{
-    PhysicalPlan, PhysicalQuery, PhysicalScanSpec, UniqueKey, partitions_for_scan,
-};
-use trixdb_ir::access::AccessPath;
-use trixdb_planner::access::{
-    ScanOrderKey, choose_access, equality_key_ordering, exactly_enforced, ordered_access,
-    partition_bounds, probe_shapes,
-};
+use trixdb_core::{DataType, DbError, Domain};
+use trixdb_executor::UniqueKey;
+use trixdb_ir::BinaryOp;
+use trixdb_ir::Scope;
+use trixdb_ir::expr::{BoundExpr, SortKey};
+use trixdb_ir::spec::JoinType;
+use trixdb_planner::access::{AccessTemplate, ScanOrderKey, equality_key_ordering, probe_shapes};
+use trixdb_planner::logical::{LogicalRightJoinCandidate, LogicalTableScan};
 
-use super::program::Frame;
-use trixdb_planner::logical::{
-    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate, LogicalTableScan,
-    RowLockWait,
+use super::compiled::{
+    CompiledQuery, CompiledSort, GeneralJoin, IndexedSpec, JoinNode, JoinStrategy, LookupSpec,
+    MergeSpec, Node, Reorder, ScanNode, SelectionNode, collect_conjuncts, combine_and,
+    mentions_rownum, view_context,
 };
-use super::{LogicalPlan, LogicalQuery, LogicalSubqueryBatch};
-use super::subquery::build_subquery_evaluator;
-use super::{
-    PartitionScanTrace, QueryColumnUsage, ReadContext,
-};
+use super::{LogicalPlan, LogicalQuery, LogicalSubqueryBatch, ReadContext};
+use crate::catalog::TableDef;
 
-struct LoweredNode {
-    plan: PhysicalPlan,
-    enforced_conjuncts: Vec<ConjunctId>,
-    scan_ordering: Option<(Vec<usize>, bool)>,
-    scan_enforced_selection: bool,
+/// The order a compiled node delivers its rows in: ascending input positions
+/// and whether the walk is reversed.
+type ScanOrdering = Option<(Vec<usize>, bool)>;
+
+struct Lowered {
+    node: Node,
+    scan_ordering: ScanOrdering,
 }
 
-pub(crate) fn lower_query(
-    logical: &LogicalQuery,
-    ctx: &ReadContext<'_, '_>,
-    column_usage: &QueryColumnUsage,
-    frame: &Frame<'_>,
-) -> Result<PhysicalQuery, DbError> {
-    let body = lower_node(&logical.body, ctx, column_usage, frame, false)?;
-    let mut plan = if let Some(mut lock_spec) = logical.locks {
-        if let Some(secs) = ctx.for_update.as_ref().and_then(|fu| fu.wait_secs) {
-            lock_spec.wait = RowLockWait::Wait(std::time::Duration::from_secs(secs));
-        }
-        attach_for_update(body.plan, lock_spec)?
-    } else {
-        body.plan
-    };
-    let mut output_schema = logical.output_schema.clone();
-    let output_width = output_schema.len();
-    // A scalar subquery is typed only once lowering has planned it; until
-    // then its column carries the unsized VARCHAR placeholder.
-    for (column, lowered) in output_schema.iter_mut().zip(plan.output_schema()) {
-        if column.data_type == (DataType::Varchar { max_len: None }) {
-            column.data_type = lowered.data_type.clone();
+impl Lowered {
+    fn unordered(node: Node) -> Self {
+        Self {
+            node,
+            scan_ordering: None,
         }
     }
+}
 
-    if logical.order_by.is_some() || logical.window.is_some() {
-        let keys = match &logical.order_by {
-            Some(keys) => frame.sort_keys(keys)?,
-            None => Vec::new(),
-        };
-        let eliminate = logical.window.is_none()
-            && (body.scan_ordering.as_ref().is_some_and(|(ordering, scan_desc)| {
-                keys.len() <= ordering.len()
-                    && keys.iter().enumerate().all(|(position, key)| {
-                        key.desc == *scan_desc
-                            && resolve_scan_position(&key.expr, &logical.projection, output_width)
-                                == Some(ordering[position])
-                    })
-            }) || order_from_scan(
-                &mut plan,
+pub(crate) fn compile_query(
+    logical: &LogicalQuery,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<CompiledQuery, DbError> {
+    if let Some(instr) = &ctx.instr {
+        instr.stats.count(&instr.stats.plan_lowerings, 1);
+    }
+    compile_block(logical, ctx)
+}
+
+fn compile_block(
+    logical: &LogicalQuery,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<CompiledQuery, DbError> {
+    let body = compile_node(&logical.body, ctx, false)?;
+    let output_width = logical.output_schema.len();
+    let sort = if logical.order_by.is_some() || logical.window.is_some() {
+        let keys = logical.order_by.clone().unwrap_or_default();
+        let elide = if logical.window.is_some() {
+            None
+        } else if body.scan_ordering.as_ref().is_some_and(|(ordering, scan_desc)| {
+            keys.len() <= ordering.len()
+                && keys.iter().enumerate().all(|(position, key)| {
+                    key.desc == *scan_desc
+                        && resolve_scan_position(&key.expr, &logical.projection, output_width)
+                            == Some(ordering[position])
+                })
+        }) {
+            Some(None)
+        } else {
+            order_from_scan(
+                &body.node,
                 &keys,
                 &logical.projection,
                 output_width,
                 logical.limit.is_some(),
-                force_base_scan(ctx),
-            ));
-        if !eliminate {
-            plan = PhysicalPlan::Sort {
-                input: Box::new(plan),
-                keys,
-                window: logical.window,
-                top: logical.limit.map(|limit| limit.saturating_add(logical.offset)),
-                output_schema: output_schema.clone(),
-            };
-        }
-    }
-
-    if logical.carry_input_for_order {
-        let strip_exprs = output_schema
-            .iter()
-            .enumerate()
-            .map(|(index, column)| BoundExpr::Column {
-                index,
-                data_type: column.data_type.clone(),
-                declared: String::new(),
-            })
-            .collect();
-        plan = PhysicalPlan::Project {
-            input: Box::new(plan),
-            exprs: strip_exprs,
-            schema: output_schema.clone(),
+                ctx,
+            )
+            .map(Some)
         };
-    }
-
-    if logical.limit.is_some() || logical.offset > 0 {
-        plan = PhysicalPlan::Limit {
-            input: Box::new(plan),
-            limit: logical.limit.unwrap_or(u64::MAX),
-            offset: logical.offset,
-            output_schema: output_schema.clone(),
-        };
-    }
-
-    let deferred_projection = logical
-        .deferred_projection
-        .as_ref()
-        .map(|exprs| frame.exprs(exprs))
-        .transpose()?;
-    Ok(PhysicalQuery {
-        plan,
-        output_schema,
-        deferred_projection,
+        Some(CompiledSort {
+            keys,
+            window: logical.window,
+            top: logical.limit.map(|limit| limit.saturating_add(logical.offset)),
+            elide,
+        })
+    } else {
+        None
+    };
+    Ok(CompiledQuery {
+        body: body.node,
+        locks: logical.locks,
+        output_schema: logical.output_schema.clone(),
+        sort,
+        carry_input_for_order: logical.carry_input_for_order,
+        limit: logical.limit,
+        offset: logical.offset,
+        deferred_projection: logical.deferred_projection.clone(),
     })
 }
 
-/// Ask the single base-table scan under a projection to yield `keys` order.
+/// The walk of the single base-table scan under a projection that yields
+/// `keys` order. Only nodes that keep both the order and the column positions
+/// of that scan are passed through.
 fn order_from_scan(
-    plan: &mut PhysicalPlan,
+    node: &Node,
     keys: &[SortKey],
     projection: &[BoundExpr],
     output_width: usize,
     limited: bool,
-    force_base: bool,
-) -> bool {
-    let Some(keys) = keys
+    ctx: &ReadContext<'_, '_>,
+) -> Option<Reorder> {
+    if ctx.explain_only || force_base_scan(ctx) {
+        return None;
+    }
+    let keys = keys
         .iter()
         .map(|key| {
             Some(ScanOrderKey {
@@ -156,190 +127,77 @@ fn order_from_scan(
                 nulls_first: key.nulls_first,
             })
         })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
+        .collect::<Option<Vec<_>>>()?;
     let mut referenced = Vec::new();
     for expr in projection {
         trixdb_ir::expr::collect_expr_columns(expr, &mut referenced);
     }
-    let mut node = plan;
+    let mut node = node;
     loop {
         match node {
-            // Numbering rows nothing reads does not depend on their order.
-            PhysicalPlan::Rownum { input, .. } => {
-                let rownum = input.output_schema().len();
-                if referenced.contains(&rownum) || keys.iter().any(|key| key.column == rownum) {
-                    return false;
+            Node::Project { input, .. } => node = input,
+            Node::Selection(selection) => {
+                if selection.has_rownum {
+                    // A row-number filter depends on the order rows arrive in,
+                    // and so does a number something reads.
+                    let rownum = selection.input_width;
+                    let filtered = selection
+                        .conjuncts
+                        .iter()
+                        .map(|conjunct| &conjunct.expr)
+                        .chain(&selection.direct_filter)
+                        .any(|expr| mentions_rownum(expr, &selection.scope));
+                    if filtered
+                        || referenced.contains(&rownum)
+                        || keys.iter().any(|key| key.column == rownum)
+                    {
+                        return None;
+                    }
                 }
-                node = input;
+                node = &selection.input;
             }
-            PhysicalPlan::Project { input, .. }
-            | PhysicalPlan::ProjectWithInputCarry { input, .. }
-            | PhysicalPlan::Filter { input, .. }
-            | PhysicalPlan::SemiJoin { input, .. }
-            | PhysicalPlan::LookupJoin { left: input, .. } => node = input,
-            PhysicalPlan::Scan(spec) => {
-                if spec.partitions.len() != 1 || force_base {
-                    return false;
-                }
-                let Some(ordered) = ordered_access(
-                    &spec.table,
-                    &spec.path,
-                    &keys,
-                    spec.predicate.as_ref(),
-                    limited,
-                ) else {
-                    return false;
-                };
-                spec.path = ordered.path;
-                spec.reverse = ordered.reverse;
-                return true;
+            Node::Join(join) if matches!(join.strategy, JoinStrategy::Lookup(_)) => {
+                node = &join.left;
             }
-            _ => return false,
+            Node::Scan(scan) => {
+                let ordered = scan.access.ordered(&scan.table, &keys, limited)?;
+                return Some((ordered.path, ordered.reverse));
+            }
+            _ => return None,
         }
-    }
-}
-
-fn is_single_scan_chain(plan: &PhysicalPlan) -> bool {
-    match plan {
-        PhysicalPlan::Scan(_) | PhysicalPlan::EmptyVec { .. } => true,
-        PhysicalPlan::Filter { input, .. }
-        | PhysicalPlan::SemiJoin { input, .. }
-        | PhysicalPlan::Rownum { input, .. }
-        | PhysicalPlan::RownumFilter { input, .. } => is_single_scan_chain(input),
-        _ => false,
-    }
-}
-
-fn attach_for_update(
-    plan: PhysicalPlan,
-    spec: LogicalLockSpec,
-) -> Result<PhysicalPlan, DbError> {
-    match plan {
-        PhysicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => Ok(PhysicalPlan::Project {
-            input: Box::new(attach_for_update(*input, spec)?),
-            exprs,
-            schema,
-        }),
-        PhysicalPlan::ProjectWithInputCarry {
-            input,
-            exprs,
-            schema,
-        } => Ok(PhysicalPlan::ProjectWithInputCarry {
-            input: Box::new(attach_for_update(*input, spec)?),
-            exprs,
-            schema,
-        }),
-        other if is_single_scan_chain(&other) => {
-            let output_schema = other.output_schema().to_vec();
-            Ok(PhysicalPlan::ForUpdate {
-                input: Box::new(other),
-                mode: if spec.exclusive {
-                    trixdb_storage::LockMode::Exclusive
-                } else {
-                    trixdb_storage::LockMode::Shared
-                },
-                wait: match spec.wait {
-                    RowLockWait::Wait(limit) => trixdb_storage::LockWait::Wait(limit),
-                    RowLockWait::NoWait => trixdb_storage::LockWait::NoWait,
-                    RowLockWait::SkipLocked => trixdb_storage::LockWait::SkipLocked,
-                },
-                output_schema,
-            })
-        }
-        _ => Err(DbError::Unsupported(
-            "FOR UPDATE is only supported on single-table queries without joins, aggregates, DISTINCT, or set operations".into(),
-        )),
     }
 }
 
 /// `count_only` marks the input of a lone `COUNT(*)`: a join reached through
 /// selections then only has to produce its cardinality.
-fn lower_node(
+fn compile_node(
     node: &LogicalPlan,
     ctx: &ReadContext<'_, '_>,
-    column_usage: &QueryColumnUsage,
-    frame: &Frame<'_>,
     count_only: bool,
-) -> Result<LoweredNode, DbError> {
-    match node {
-        LogicalPlan::Dual { output_schema } => Ok(LoweredNode {
-            plan: PhysicalPlan::Dual {
-                output_schema: output_schema.clone(),
-            },
-            enforced_conjuncts: Vec::new(),
-            scan_ordering: None,
-            scan_enforced_selection: false,
-        }),
+) -> Result<Lowered, DbError> {
+    Ok(match node {
+        LogicalPlan::Dual { output_schema } => {
+            Lowered::unordered(Node::Dual(output_schema.clone()))
+        }
         LogicalPlan::Materialized {
             rows,
             output_schema,
-        } => Ok(LoweredNode {
-            plan: PhysicalPlan::Materialized {
-                rows: Arc::clone(rows),
-                schema: output_schema.clone(),
-            },
-            enforced_conjuncts: Vec::new(),
-            scan_ordering: None,
-            scan_enforced_selection: false,
-        }),
-        LogicalPlan::TableScan(scan) => lower_table_scan(scan, ctx, frame),
-        LogicalPlan::SysRelScan(sys) => Ok(LoweredNode {
-            plan: PhysicalPlan::Source(system_relation(&sys.parts, sys.columns.clone(), ctx)?),
-            enforced_conjuncts: Vec::new(),
-            scan_ordering: None,
-            scan_enforced_selection: false,
+        } => Lowered::unordered(Node::Rows(Arc::clone(rows), output_schema.clone())),
+        LogicalPlan::TableScan(scan) => compile_table_scan(scan, ctx),
+        LogicalPlan::SysRelScan(sys) => Lowered::unordered(Node::Dictionary {
+            parts: sys.parts.clone(),
+            columns: sys.columns.clone(),
         }),
         LogicalPlan::Derived {
             query,
             output_schema: _,
-        } => {
-            let child_usage = super::QueryColumnUsage::default();
-            let sub = lower_query(query, ctx, &child_usage, frame)?;
-            Ok(LoweredNode {
-                plan: sub.plan,
-                enforced_conjuncts: Vec::new(),
-                scan_ordering: None,
-                scan_enforced_selection: false,
-            })
-        }
+        } => Lowered::unordered(Node::Nested(Box::new(compile_block(query, ctx)?))),
         LogicalPlan::View(view) => {
-            let view_ctx = ReadContext {
-                txn: ctx.txn,
-                frozen: ctx.frozen,
-                catalog: ctx.catalog,
-                config: &view.env,
-                binds: ctx.binds,
-                layout: ctx.layout,
-                partition_trace: ctx.partition_trace,
-                explain_only: ctx.explain_only,
-                view_path: ctx.view_path,
-                instr: ctx.instr.clone(),
-                cancel: ctx.cancel.clone(),
-                subquery_outer: None,
-                outer_used_out: None,
-                storage: ctx.storage.clone(),
-                catalog_pin: ctx.catalog_pin.clone(),
-                pending_stat_churn: ctx.pending_stat_churn,
-                for_update: None,
-                cte_rows: &[],
-                // As at binding: a view body runs with its owner's rights.
-                rights: ctx.rights.definer(&view.view.schema),
-                slots: None,
-            };
-            let child_usage = super::QueryColumnUsage::default();
-            let sub = lower_query(&view.query, &view_ctx, &child_usage, frame)?;
-            Ok(LoweredNode {
-                plan: sub.plan,
-                enforced_conjuncts: Vec::new(),
-                scan_ordering: None,
-                scan_enforced_selection: false,
+            let view_ctx = view_context(ctx, &view.env, &view.view);
+            Lowered::unordered(Node::View {
+                view: Arc::clone(&view.view),
+                env: view.env.clone(),
+                query: Box::new(compile_block(&view.query, &view_ctx)?),
             })
         }
         LogicalPlan::ConnectBy {
@@ -351,24 +209,16 @@ fn lower_node(
             scan_width,
             extras,
             output_schema,
-        } => {
-            let child = lower_node(input, ctx, column_usage, frame, false)?;
-            Ok(LoweredNode {
-                plan: PhysicalPlan::ConnectBy {
-                    input: Box::new(child.plan),
-                    condition: frame.expr(condition)?,
-                    start_with: frame.option(start_with)?,
-                    nocycle: *nocycle,
-                    has_prior: *has_prior,
-                    scan_width: *scan_width,
-                    extras: Box::new(frame.hierarchy(extras)?),
-                    output_schema: output_schema.clone(),
-                },
-                enforced_conjuncts: child.enforced_conjuncts,
-                scan_ordering: None,
-                scan_enforced_selection: false,
-            })
-        }
+        } => Lowered::unordered(Node::ConnectBy {
+            input: Box::new(compile_node(input, ctx, false)?.node),
+            condition: condition.clone(),
+            start_with: start_with.clone(),
+            nocycle: *nocycle,
+            has_prior: *has_prior,
+            scan_width: *scan_width,
+            extras: extras.clone(),
+            schema: output_schema.clone(),
+        }),
         LogicalPlan::Join {
             left,
             right,
@@ -383,32 +233,101 @@ fn lower_node(
             right_candidate,
             propagate_enforced,
         } => {
-            let right_candidate = right_candidate
-                .as_ref()
-                .map(|candidate| {
-                    let mut candidate = candidate.clone();
-                    candidate.constraint_on = frame.option(&candidate.constraint_on)?;
-                    candidate.count_only |= count_only;
-                    Ok::<_, DbError>(candidate)
+            let right_candidate = right_candidate.as_ref().map(|candidate| {
+                let mut candidate = candidate.clone();
+                candidate.count_only |= count_only;
+                candidate
+            });
+            let left = compile_node(left, ctx, false)?;
+            let general = || -> Result<GeneralJoin, DbError> {
+                let keys = if *join_type == JoinType::Cross {
+                    None
+                } else {
+                    predicate
+                        .as_ref()
+                        .and_then(|pred| extract_hash_join(pred, *left_width))
+                };
+                Ok(GeneralJoin {
+                    right: compile_node(right, ctx, false)?.node,
+                    join_type: *join_type,
+                    predicate: predicate.clone(),
+                    keys,
+                    joined_schema: merged_scope.column_meta(true),
+                    coalesce_pairs: coalesce_pairs.clone(),
+                    physical_width: left_width + right_width,
+                    output_schema: output_schema.clone(),
+                    propagate_enforced: *propagate_enforced,
                 })
-                .transpose()?;
-            lower_join(
-                left,
-                right,
-                *join_type,
-                frame.option(predicate)?,
-                coalesce_pairs,
-                *left_width,
-                *right_width,
-                left_scope,
-                merged_scope,
-                output_schema,
-                right_candidate,
-                *propagate_enforced,
-                ctx,
-                column_usage,
-                frame,
-            )
+            };
+            let candidate = right_candidate.as_ref().filter(|_| !propagate_enforced);
+            let mut scan_ordering = None;
+            let strategy = if let Some(cand) = candidate
+                && let Some(spec) = check_merge_join(
+                    right,
+                    &left.scan_ordering,
+                    left_scope,
+                    merged_scope,
+                    *join_type,
+                    cand,
+                    ctx,
+                )? {
+                JoinStrategy::Merge(Box::new(spec))
+            } else if let Some(cand) = candidate
+                && coalesce_pairs.is_empty()
+                && let Some(lookup) = check_unique_lookup(left_scope, *join_type, cand, ctx)
+            {
+                // Outer rows come out in the order they went in.
+                scan_ordering = left.scan_ordering.clone();
+                let (needed_columns, _) = right_columns(right, &lookup.table);
+                JoinStrategy::Lookup(Box::new(LookupSpec {
+                    table: lookup.table,
+                    key: lookup.key,
+                    left_keys: lookup.left_keys,
+                    residual: lookup.residual,
+                    keep_unmatched: *join_type == JoinType::Left,
+                    needed_columns,
+                    schema: merged_scope.column_meta(true),
+                }))
+            } else if let Some(cand) = candidate
+                && let Some(plan) = check_indexed_nested_loop(left_scope, *join_type, cand, ctx)
+            {
+                let (needed_columns, output_reachable) = right_columns(right, &plan.table);
+                let left_key_types = plan
+                    .left_keys
+                    .iter()
+                    .map(|index| left_scope.columns[*index].data_type.clone())
+                    .collect();
+                let shapes = if force_base_scan(ctx) {
+                    Vec::new()
+                } else {
+                    probe_shapes(&plan.table, &plan.right_keys)
+                };
+                JoinStrategy::Indexed(Box::new(IndexedSpec {
+                    shapes,
+                    hashed: if cand.count_only {
+                        None
+                    } else {
+                        Some(general()?)
+                    },
+                    table: plan.table,
+                    left_keys: plan.left_keys,
+                    right_keys: plan.right_keys,
+                    residual: plan.residual,
+                    schema: merged_scope.column_meta(true),
+                    needed_columns,
+                    left_key_types,
+                    output_reachable,
+                }))
+            } else {
+                JoinStrategy::General(Box::new(general()?))
+            };
+            Lowered {
+                node: Node::Join(Box::new(JoinNode {
+                    left: left.node,
+                    strategy,
+                })),
+                scan_ordering,
+            }
         }
         LogicalPlan::Selection {
             input,
@@ -418,137 +337,38 @@ fn lower_node(
             subqueries,
             has_rownum,
         } => {
-            let child = lower_node(input, ctx, column_usage, frame, count_only)?;
-            // A filter the frame's values made trivially true is no filter.
-            let is_true = |expr: &BoundExpr| {
-                matches!(expr, BoundExpr::Literal(trixdb_core::Value::Bool(true)))
-            };
-            let direct_filter = frame.option(direct_filter)?.filter(|expr| !is_true(expr));
-            let mut post_conjuncts = post_conjuncts
-                .iter()
-                .map(|conjunct| {
-                    Ok(LogicalConjunct {
-                        id: conjunct.id,
-                        expr: frame.expr(&conjunct.expr)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, DbError>>()?;
-            post_conjuncts.retain(|conjunct| !is_true(&conjunct.expr));
+            let child = compile_node(input, ctx, count_only)?;
             // `EXISTS` / `IN` conjuncts that can become semi-joins leave the
             // ordinary predicate.
+            let mut conjuncts = post_conjuncts.clone();
             let mut semi_joins = Vec::new();
             if let Some(LogicalSubqueryBatch { captures }) = subqueries
                 && !ctx.explain_only
                 && ctx.subquery_outer.is_none()
             {
-                let mut plans = Vec::new();
-                post_conjuncts.retain(|conjunct| {
+                conjuncts.retain(|conjunct| {
                     match super::semijoin::decorrelate(&conjunct.expr, captures, ctx) {
                         Some(plan) => {
-                            plans.push((conjunct.expr.clone(), plan));
+                            semi_joins.push((conjunct.expr.clone(), plan));
                             false
                         }
                         None => true,
                     }
                 });
-                if !plans.is_empty() {
-                    let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
-                    for (conjunct, plan) in plans {
-                        let fallback = trixdb_ir::expr::rewrite_scalar_subqueries_lazy(
-                            &conjunct,
-                            &slot_types,
-                            &evaluator,
-                        )?;
-                        let inner = match &plan.program {
-                            Some(program) => program.lower(ctx, frame)?.plan,
-                            None => {
-                                let logical =
-                                    super::bind::bind_query(&plan.query, ctx, &plan.usage)?;
-                                let logical = trixdb_planner::simplify::optimize_logical(logical);
-                                lower_query(&logical, ctx, &plan.usage, frame)?.plan
-                            }
-                        };
-                        semi_joins.push((inner, plan, fallback));
-                    }
-                }
             }
-            let predicate = if child.scan_enforced_selection {
-                None
-            } else if direct_filter.is_some() {
-                direct_filter
-            } else if !post_conjuncts.is_empty() {
-                let remaining =
-                    drop_bound_enforced_conjuncts(post_conjuncts, &child.enforced_conjuncts);
-                match (remaining, subqueries) {
-                    (Some(predicate), Some(LogicalSubqueryBatch { captures })) => {
-                        let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
-                        Some(trixdb_ir::expr::rewrite_scalar_subqueries_lazy(
-                            &predicate,
-                            &slot_types,
-                            &evaluator,
-                        )?)
-                    }
-                    (remaining, _) => remaining,
-                }
-            } else {
-                None
-            };
-
-            let (ordinary_predicate, rownum_predicate) = predicate
-                .map(|predicate| split_rownum_predicate(predicate, &scope))
-                .unwrap_or((None, None));
-
-            let mut plan = child.plan;
-            let ordinary_predicate =
-                ordinary_predicate.and_then(|pred| push_into_joins(&mut plan, pred));
-            if let Some(pred) = ordinary_predicate {
-                let schema = plan.output_schema().to_vec();
-                plan = PhysicalPlan::Filter {
-                    input: Box::new(plan),
-                    predicate: pred,
-                    output_schema: schema,
-                };
-            }
-            for (inner, semi, fallback) in semi_joins {
-                let output_schema = plan.output_schema().to_vec();
-                plan = PhysicalPlan::SemiJoin {
-                    input: Box::new(plan),
-                    inner: Box::new(inner),
-                    probes: semi.probes.clone(),
-                    types: semi.types.clone(),
-                    negated: semi.negated,
-                    needle: semi.needle,
-                    fallback,
-                    eager: if semi.indexed { SEMI_JOIN_EAGER_ROWS } else { 0 },
-                    output_schema,
-                };
-            }
-            if *has_rownum {
-                let mut schema = plan.output_schema().to_vec();
-                schema.push(ColumnMeta::new(
-                    "ROWNUM".to_string(),
-                    DataType::Int64,
-                    false,
-                ));
-                plan = if let Some(pred) = rownum_predicate {
-                    PhysicalPlan::RownumFilter {
-                        input: Box::new(plan),
-                        predicate: pred,
-                        output_schema: schema,
-                    }
-                } else {
-                    PhysicalPlan::Rownum {
-                        input: Box::new(plan),
-                        output_schema: schema,
-                    }
-                };
-            }
-            Ok(LoweredNode {
-                plan,
-                enforced_conjuncts: child.enforced_conjuncts,
+            Lowered {
+                node: Node::Selection(Box::new(SelectionNode {
+                    input: child.node,
+                    input_width: input.output_schema().len(),
+                    scope: scope.clone(),
+                    direct_filter: direct_filter.clone(),
+                    conjuncts,
+                    semi_joins,
+                    subqueries: subqueries.clone(),
+                    has_rownum: *has_rownum,
+                })),
                 scan_ordering: child.scan_ordering,
-                scan_enforced_selection: false,
-            })
+            }
         }
         LogicalPlan::Aggregate {
             input,
@@ -564,24 +384,15 @@ fn lower_node(
                 && matches!(specs.as_slice(), [spec] if spec.func == trixdb_ir::expr::AggregateFunc::Count
                     && spec.arg.is_none()
                     && !spec.distinct);
-            let child = lower_node(input, ctx, column_usage, frame, lone_count)?;
-            Ok(LoweredNode {
-                plan: PhysicalPlan::HashAggregate {
-                    input: Box::new(child.plan),
-                    input_width: *input_width,
-                    group_exprs: frame.exprs(group_exprs)?,
-                    specs: specs
-                        .iter()
-                        .map(|spec| frame.aggregate(spec))
-                        .collect::<Result<Vec<_>, _>>()?,
-                    output_exprs: frame.exprs(output_exprs)?,
-                    having: frame.option(having)?,
-                    physical_schema: physical_schema.clone(),
-                    carry_input_for_order: *carry_input_for_order,
-                },
-                enforced_conjuncts: Vec::new(),
-                scan_ordering: None,
-                scan_enforced_selection: false,
+            Lowered::unordered(Node::Aggregate {
+                input: Box::new(compile_node(input, ctx, lone_count)?.node),
+                input_width: *input_width,
+                group_exprs: group_exprs.clone(),
+                specs: specs.clone(),
+                output_exprs: output_exprs.clone(),
+                having: having.clone(),
+                schema: physical_schema.clone(),
+                carry_input_for_order: *carry_input_for_order,
             })
         }
         LogicalPlan::Project {
@@ -591,80 +402,36 @@ fn lower_node(
             physical_schema,
             carry_input_for_order,
         } => {
-            let child = lower_node(input, ctx, column_usage, frame, false)?;
-            let mut exprs = frame.exprs(exprs)?;
-            let mut physical_schema = physical_schema.clone();
-            if let Some(LogicalSubqueryBatch { captures }) = subqueries {
-                let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
-                exprs = exprs
-                    .iter()
-                    .map(|expr| {
-                        trixdb_ir::expr::rewrite_scalar_subqueries_lazy(expr, &slot_types, &evaluator)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (column, expr) in physical_schema.iter_mut().zip(&exprs) {
-                    if matches!(expr, BoundExpr::ScalarSubqueryEval { .. }) {
-                        column.data_type = expr.data_type();
-                    }
-                }
-            }
-            let plan = if *carry_input_for_order {
-                PhysicalPlan::ProjectWithInputCarry {
-                    input: Box::new(child.plan),
-                    exprs,
-                    schema: physical_schema,
-                }
-            } else {
-                PhysicalPlan::Project {
-                    input: Box::new(child.plan),
-                    exprs,
-                    schema: physical_schema,
-                }
-            };
-            Ok(LoweredNode {
-                plan,
-                enforced_conjuncts: Vec::new(),
+            let child = compile_node(input, ctx, false)?;
+            Lowered {
+                node: Node::Project {
+                    input: Box::new(child.node),
+                    exprs: exprs.clone(),
+                    subqueries: subqueries.clone(),
+                    schema: physical_schema.clone(),
+                    carry_input_for_order: *carry_input_for_order,
+                },
                 scan_ordering: child.scan_ordering,
-                scan_enforced_selection: false,
-            })
+            }
         }
         LogicalPlan::Window {
             input,
             specs,
             output_schema,
-        } => {
-            let child = lower_node(input, ctx, column_usage, frame, false)?;
-            Ok(LoweredNode {
-                plan: PhysicalPlan::Window {
-                    input: Box::new(child.plan),
-                    specs: specs
-                        .iter()
-                        .map(|spec| frame.window(spec))
-                        .collect::<Result<Vec<_>, _>>()?,
-                    output_schema: output_schema.clone(),
-                },
-                enforced_conjuncts: Vec::new(),
-                scan_ordering: None,
-                scan_enforced_selection: false,
-            })
-        }
+        } => Lowered::unordered(Node::Window {
+            input: Box::new(compile_node(input, ctx, false)?.node),
+            specs: specs.clone(),
+            schema: output_schema.clone(),
+        }),
         LogicalPlan::Distinct {
             input,
             width,
             output_schema,
-        } => {
-            let child = lower_node(input, ctx, column_usage, frame, false)?;
-            Ok(LoweredNode {
-                plan: PhysicalPlan::Distinct {
-                    input: Box::new(child.plan),
-                    width: *width,
-                    output_schema: output_schema.clone(),
-                },
-                enforced_conjuncts: Vec::new(),
-                scan_ordering: None,
-                scan_enforced_selection: false,
-            })
-        }
+        } => Lowered::unordered(Node::Distinct {
+            input: Box::new(compile_node(input, ctx, false)?.node),
+            width: *width,
+            schema: output_schema.clone(),
+        }),
         LogicalPlan::SetOp {
             left,
             right,
@@ -672,47 +439,15 @@ fn lower_node(
             left_coercions,
             right_coercions,
             output_schema,
-        } => {
-            let l = lower_node(left, ctx, column_usage, frame, false)?;
-            let r = lower_node(right, ctx, column_usage, frame, false)?;
-            Ok(LoweredNode {
-                plan: PhysicalPlan::SetOp {
-                    left: Box::new(l.plan),
-                    right: Box::new(r.plan),
-                    op: *op,
-                    left_coercions: left_coercions.clone(),
-                    right_coercions: right_coercions.clone(),
-                    output_schema: output_schema.clone(),
-                },
-                enforced_conjuncts: Vec::new(),
-                scan_ordering: None,
-                scan_enforced_selection: false,
-            })
-        }
-    }
-}
-
-/// The rows of a dictionary relation as this statement sees them.
-fn system_relation(
-    parts: &[String],
-    columns: Vec<ColumnMeta>,
-    ctx: &ReadContext<'_, '_>,
-) -> Result<Box<dyn Executor>, DbError> {
-    let resolved = crate::sysrel::resolve(ctx.config.dialect, parts, ctx.config)
-        .ok_or_else(|| DbError::TableNotFound(parts.join(".")))?;
-    let scan_ctx = crate::sysrel::ScanContext {
-        catalog: ctx.catalog,
-        txn: ctx.txn,
-        session: ctx.config,
-        catalog_pin: ctx.catalog_pin.clone(),
-        cancel: ctx.cancel.clone(),
-        explain_only: ctx.explain_only,
-        rights: Arc::clone(&ctx.rights),
-    };
-    let rows = resolved.relation.scan(&scan_ctx, None)?;
-    Ok(Box::new(
-        crate::sysrel::SystemRelationExec::new(columns, rows).with_cancel(ctx.cancel.clone()),
-    ))
+        } => Lowered::unordered(Node::SetOp {
+            left: Box::new(compile_node(left, ctx, false)?.node),
+            right: Box::new(compile_node(right, ctx, false)?.node),
+            op: *op,
+            left_coercions: left_coercions.clone(),
+            right_coercions: right_coercions.clone(),
+            schema: output_schema.clone(),
+        }),
+    })
 }
 
 fn force_base_scan(ctx: &ReadContext<'_, '_>) -> bool {
@@ -721,319 +456,38 @@ fn force_base_scan(ctx: &ReadContext<'_, '_>) -> bool {
         .is_some_and(|instr| instr.controls.force_base_scan)
 }
 
-/// The partitions of `table` a scan filtered by `predicate` visits.
-fn scan_partitions(
-    ctx: &ReadContext<'_, '_>,
-    table: &TableDef,
-    predicate: Option<&BoundExpr>,
-) -> Result<Vec<PartitionMeta>, DbError> {
-    partitions_for_scan(
-        ctx.txn,
-        ctx.catalog,
-        table,
-        &partition_bounds(table, predicate),
-        ctx.instr.as_deref(),
-    )
-}
-
-fn lower_table_scan(
-    scan: &LogicalTableScan,
-    ctx: &ReadContext<'_, '_>,
-    frame: &Frame<'_>,
-) -> Result<LoweredNode, DbError> {
-    let bound_predicate = frame.option(&scan.scan_predicate)?;
-    let scan_predicate = bound_predicate.as_ref();
-    let partition_list = scan_partitions(ctx, &scan.table, scan_predicate)?;
-    if let Some(trace) = ctx.partition_trace {
-        let total_partitions = if scan.table.partition.is_some() {
-            scan_partitions_visible(ctx.txn, ctx.catalog, scan.table.id)?.len()
-        } else {
-            1
-        };
-        trace
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(PartitionScanTrace {
-                schema: scan.table.schema.clone(),
-                table: scan.table.name.clone(),
-                selected_partition_ids: partition_list.iter().map(|p| p.id).collect(),
-                selected_partition_names: partition_list.iter().map(|p| p.name.clone()).collect(),
-                selected_partitions: partition_list.len(),
-                total_partitions,
-            });
-    }
-
-    let force_base = force_base_scan(ctx);
-    let path = choose_access(&scan.table, scan_predicate, force_base);
-    let exact = scan_predicate
-        .is_some_and(|predicate| exactly_enforced(predicate, &scan.table, force_base));
-    let reverse = scan.desc_order_hint && path.is_row_range();
-
+fn compile_table_scan(scan: &LogicalTableScan, ctx: &ReadContext<'_, '_>) -> Lowered {
+    let access = AccessTemplate::compile(
+        &scan.table,
+        scan.scan_predicate.as_ref(),
+        force_base_scan(ctx),
+    );
+    let reverse = scan.desc_order_hint && access.path.is_row_range();
     // A single-value index range is ordered by primary key; row ranges are
-    // ordered by it whenever the plan reads rows at all.
-    let row_order = !ctx.explain_only && path.yields_row_order();
-    let scan_ordering = if (row_order || equality_key_ordering(&scan.table, &path).is_some())
-        && partition_list.len() == 1
+    // ordered by it whenever the plan reads rows at all. Holding this for one
+    // partition only is checked when the scan is opened.
+    let row_order = !ctx.explain_only && access.path.yields_row_order();
+    let scan_ordering = ((row_order || equality_key_ordering(&scan.table, &access.path).is_some())
         && !scan.table.primary_key.is_empty()
         && scan
             .table
             .primary_key
             .iter()
-            .all(|position| !scan.table.columns[*position].nullable)
-    {
-        Some((scan.table.primary_key.clone(), !ctx.explain_only && reverse))
-    } else {
-        None
-    };
-
-    let enforced_conjuncts = scan
-        .pushed_conjunct
-        .filter(|_| !scan.owns_selection && exact)
-        .into_iter()
-        .collect::<Vec<_>>();
-
-    let plan = if ctx.explain_only {
-        PhysicalPlan::EmptyVec {
-            schema: scan.scan_schema.clone(),
-        }
-    } else {
-        PhysicalPlan::Scan(PhysicalScanSpec {
+            .all(|position| !scan.table.columns[*position].nullable))
+    .then(|| (scan.table.primary_key.clone(), !ctx.explain_only && reverse));
+    Lowered {
+        node: Node::Scan(Box::new(ScanNode {
             table: Arc::clone(&scan.table),
-            partitions: partition_list,
-            path,
-            reverse,
+            predicate: scan.scan_predicate.clone(),
+            access,
             needed_columns: scan.needed_columns.clone(),
-            output_reachable: None,
             schema: scan.scan_schema.clone(),
-            predicate: bound_predicate,
-            filter: None,
-        })
-    };
-
-    Ok(LoweredNode {
-        plan,
-        enforced_conjuncts,
+            pushed_conjunct: scan.pushed_conjunct,
+            owns_selection: scan.owns_selection,
+            desc_order_hint: scan.desc_order_hint,
+        })),
         scan_ordering,
-        scan_enforced_selection: scan.owns_selection && exact,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lower_join(
-    left: &LogicalPlan,
-    right: &LogicalPlan,
-    join_type: JoinType,
-    predicate: Option<BoundExpr>,
-    coalesce_pairs: &[(usize, usize)],
-    left_width: usize,
-    right_width: usize,
-    left_scope: &Scope,
-    merged_scope: &Scope,
-    output_schema: &[ColumnMeta],
-    right_candidate: Option<LogicalRightJoinCandidate>,
-    propagate_enforced: bool,
-    ctx: &ReadContext<'_, '_>,
-    column_usage: &QueryColumnUsage,
-    frame: &Frame<'_>,
-) -> Result<LoweredNode, DbError> {
-    let outer_estimate = super::cost::estimate_outer(left, ctx, frame);
-    let l = lower_node(left, ctx, column_usage, frame, false)?;
-
-    if !propagate_enforced
-        && let Some(cand) = right_candidate.as_ref()
-    {
-        if let Some(plan) = check_merge_join(&l.scan_ordering, left_scope, join_type, cand, ctx)? {
-            let partitions = scan_partitions(ctx, &plan.table, None)?;
-            if partitions.len() != 1 {
-                return Err(DbError::Unsupported(
-                    "forced merge join rejected: right table scan spans partitions".into(),
-                ));
-            }
-            let right_key = plan.right_keys[0];
-            let left_key = plan.left_keys[0];
-            let index = plan
-                .table
-                .physical_indexes()
-                .find(|index| {
-                    index
-                        .columns
-                        .first()
-                        .is_some_and(|column| column.column_idx == right_key && !column.desc)
-                })
-                .expect("merge eligibility proved the key index");
-            let index_id = index.id;
-            let (needed_columns, output_reachable) = right_columns(right, &plan.table);
-            let right_scope = plan.table.scope(Some(plan.qualifier.clone()));
-            let right_schema = right_scope.column_meta(true);
-            let right_plan = PhysicalPlan::Scan(PhysicalScanSpec {
-                table: Arc::clone(&plan.table),
-                partitions,
-                path: AccessPath::IndexRange {
-                    index_id,
-                    lower: None,
-                    upper: None,
-                },
-                reverse: false,
-                needed_columns,
-                output_reachable: Some(output_reachable),
-                schema: right_schema,
-                predicate: None,
-                filter: None,
-            });
-            let left_domain = Domain::from_data_type(&left_scope.columns[left_key].data_type)?;
-            let right_domain =
-                Domain::from_data_type(&plan.table.columns[right_key].data_type)?;
-            let domain = Domain::join_comparison(&left_domain, &right_domain)
-                .and_then(|domain| domain.comparison_numeric())
-                .expect("merge eligibility proved a numeric domain");
-            let schema = merged_scope.column_meta(true);
-            return Ok(LoweredNode {
-                plan: PhysicalPlan::MergeJoin {
-                    left: Box::new(l.plan),
-                    right: Box::new(right_plan),
-                    left_key,
-                    right_key,
-                    domain,
-                    residual: plan.residual,
-                    schema,
-                },
-                enforced_conjuncts: l.enforced_conjuncts,
-                scan_ordering: None,
-                scan_enforced_selection: false,
-            });
-        }
-
-        if coalesce_pairs.is_empty()
-            && let Some(lookup) = check_unique_lookup(left_scope, join_type, cand, ctx)
-        {
-            let partitions = scan_partitions(ctx, &lookup.table, None)?;
-            if let [partition] = partitions.as_slice() {
-                if let Some(instr) = &ctx.instr {
-                    instr.stats.count(&instr.stats.join_lookup_scans, 1);
-                }
-                let (needed_columns, _) = right_columns(right, &lookup.table);
-                return Ok(LoweredNode {
-                    plan: PhysicalPlan::LookupJoin {
-                        left: Box::new(l.plan),
-                        table: lookup.table,
-                        partition: partition.id,
-                        key: lookup.key,
-                        left_keys: lookup.left_keys,
-                        residual: lookup.residual,
-                        keep_unmatched: join_type == JoinType::Left,
-                        needed_columns,
-                        inner_filter: None,
-                        schema: merged_scope.column_meta(true),
-                    },
-                    enforced_conjuncts: l.enforced_conjuncts,
-                    // Outer rows come out in the order they went in.
-                    scan_ordering: l.scan_ordering,
-                    scan_enforced_selection: false,
-                });
-            }
-        }
-
-        let indexed = check_indexed_nested_loop(left_scope, join_type, cand, ctx).filter(|plan| {
-            let hash = !cand.count_only
-                && outer_estimate.as_ref().is_some_and(|outer| {
-                    super::cost::prefer_hash(
-                        outer,
-                        plan.left_keys[0],
-                        &plan.table,
-                        plan.right_keys[0],
-                        ctx,
-                    )
-                });
-            if hash && let Some(instr) = &ctx.instr {
-                instr.stats.count(&instr.stats.cost_hash_joins, 1);
-            }
-            !hash
-        });
-        if let Some(plan) = indexed {
-            if let Some(instr) = &ctx.instr {
-                instr.stats.count(&instr.stats.join_lookup_scans, 1);
-            }
-            let partitions = scan_partitions(ctx, &plan.table, None)?;
-            let (needed_columns, output_reachable) = right_columns(right, &plan.table);
-            let left_key_types: Vec<DataType> = plan
-                .left_keys
-                .iter()
-                .map(|index| left_scope.columns[*index].data_type.clone())
-                .collect();
-            let schema = merged_scope.column_meta(true);
-            let shapes = if force_base_scan(ctx) {
-                Vec::new()
-            } else {
-                probe_shapes(&plan.table, &plan.right_keys)
-            };
-            return Ok(LoweredNode {
-                plan: PhysicalPlan::IndexedNestedLoop {
-                    shapes,
-                    left: Box::new(l.plan),
-                    table: plan.table,
-                    partitions,
-                    left_keys: plan.left_keys,
-                    right_keys: plan.right_keys,
-                    residual: plan.residual,
-                    schema,
-                    needed_columns,
-                    left_key_types,
-                    output_reachable,
-                },
-                enforced_conjuncts: l.enforced_conjuncts,
-                scan_ordering: None,
-                scan_enforced_selection: false,
-            });
-        }
     }
-
-    let r = lower_node(right, ctx, column_usage, frame, false)?;
-    let hash_join = if join_type == JoinType::Cross {
-        None
-    } else {
-        predicate
-            .as_ref()
-            .and_then(|pred| extract_hash_join(pred, left_width))
-    };
-    let joined_schema = merged_scope.column_meta(true);
-    let mut plan = if let Some((left_keys, right_keys, residual)) = hash_join {
-        PhysicalPlan::HashJoin {
-            left: Box::new(l.plan),
-            right: Box::new(r.plan),
-            join_type,
-            left_keys,
-            right_keys,
-            residual,
-            schema: joined_schema.clone(),
-        }
-    } else {
-        PhysicalPlan::NestedLoopJoin {
-            left: Box::new(l.plan),
-            right: Box::new(r.plan),
-            join_type,
-            predicate,
-            schema: joined_schema.clone(),
-        }
-    };
-    if !coalesce_pairs.is_empty() {
-        plan = PhysicalPlan::UsingCoalesce {
-            input: Box::new(plan),
-            coalesce_pairs: coalesce_pairs.to_vec(),
-            raw_width: joined_schema.len(),
-            physical_width: left_width + right_width,
-            output_schema: output_schema.to_vec(),
-        };
-    }
-    let mut enforced_conjuncts = l.enforced_conjuncts;
-    if propagate_enforced {
-        enforced_conjuncts.extend(r.enforced_conjuncts);
-    }
-    Ok(LoweredNode {
-        plan,
-        enforced_conjuncts,
-        scan_ordering: None,
-        scan_enforced_selection: false,
-    })
 }
 
 /// The columns a join must decode from its right table, and those that can
@@ -1050,19 +504,21 @@ fn right_columns(right: &LogicalPlan, table: &TableDef) -> (Option<Vec<bool>>, V
 
 struct SelectedRightJoinPlan {
     table: Arc<TableDef>,
-    qualifier: String,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
     residual: Option<BoundExpr>,
 }
 
+/// The forced merge join, or why it cannot be run.
 fn check_merge_join(
-    left_ordering: &Option<(Vec<usize>, bool)>,
+    right: &LogicalPlan,
+    left_ordering: &ScanOrdering,
     left_scope: &Scope,
+    merged_scope: &Scope,
     join_type: JoinType,
     cand: &LogicalRightJoinCandidate,
     ctx: &ReadContext<'_, '_>,
-) -> Result<Option<SelectedRightJoinPlan>, DbError> {
+) -> Result<Option<MergeSpec>, DbError> {
     let forced = ctx
         .instr
         .as_ref()
@@ -1070,7 +526,7 @@ fn check_merge_join(
     if !forced {
         return Ok(None);
     }
-    let reject = |reason: &str| -> Result<Option<SelectedRightJoinPlan>, DbError> {
+    let reject = |reason: &str| -> Result<Option<MergeSpec>, DbError> {
         Err(DbError::Unsupported(format!(
             "forced merge join rejected: {reason}"
         )))
@@ -1118,21 +574,31 @@ fn check_merge_join(
     if !matches!(domain, Some(NumericDomain::Int | NumericDomain::Decimal)) {
         return reject("merge v1 requires exact integer or decimal key domains");
     }
-    let has_key_index = table.physical_indexes().any(|index| {
-        index
-            .columns
-            .first()
-            .is_some_and(|column| column.column_idx == right_key && !column.desc)
-    });
-    if !has_key_index {
+    let Some(index_id) = table
+        .physical_indexes()
+        .find(|index| {
+            index
+                .columns
+                .first()
+                .is_some_and(|column| column.column_idx == right_key && !column.desc)
+        })
+        .map(|index| index.id)
+    else {
         return reject("right table has no ascending index led by the join key");
-    }
-    Ok(Some(SelectedRightJoinPlan {
-        table,
-        qualifier: cand.qualifier.clone(),
-        left_keys,
-        right_keys,
+    };
+    let (needed_columns, output_reachable) = right_columns(right, &table);
+    let right_schema = table.scope(Some(cand.qualifier.clone())).column_meta(true);
+    Ok(Some(MergeSpec {
+        index_id,
+        needed_columns,
+        output_reachable,
+        right_schema,
+        left_key,
+        right_key,
+        domain: domain.expect("matched above"),
         residual,
+        schema: merged_scope.column_meta(true),
+        right: table,
     }))
 }
 
@@ -1224,168 +690,6 @@ fn check_unique_lookup(
     })
 }
 
-/// Move the conjuncts of a WHERE predicate that read one join input only down
-/// to that input, returning what has to stay above.
-fn push_into_joins(plan: &mut PhysicalPlan, predicate: BoundExpr) -> Option<BoundExpr> {
-    let mut conjuncts = Vec::new();
-    collect_conjuncts(&predicate, &mut conjuncts);
-    let mut remaining = None;
-    for conjunct in conjuncts {
-        if !(cannot_fail(conjunct) && push_conjunct(plan, conjunct)) {
-            remaining = combine_and(remaining, Some(conjunct.clone()));
-        }
-    }
-    remaining
-}
-
-/// Whether evaluating a predicate on rows the join would have discarded can
-/// never raise: comparisons of same-typed columns and literals only.
-fn cannot_fail(expr: &BoundExpr) -> bool {
-    let operand = |expr: &BoundExpr| {
-        matches!(expr, BoundExpr::Column { .. } | BoundExpr::Literal(_))
-    };
-    let comparable = |a: &BoundExpr, b: &BoundExpr| {
-        operand(a) && operand(b) && hash_join_types_compatible(&a.data_type(), &b.data_type())
-    };
-    match expr {
-        BoundExpr::Binary { left, op, right } => match op {
-            BinaryOp::And | BinaryOp::Or => cannot_fail(left) && cannot_fail(right),
-            BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq => comparable(left, right),
-            _ => false,
-        },
-        BoundExpr::IsNull { expr, .. } => operand(expr),
-        BoundExpr::Between {
-            expr, low, high, ..
-        } => comparable(expr, low) && comparable(expr, high),
-        BoundExpr::InList { expr, list, .. } => list.iter().all(|item| comparable(expr, item)),
-        _ => false,
-    }
-}
-
-/// Push one conjunct below the topmost join of `plan`, if it reads only one
-/// side and filtering that side first cannot change the join's result.
-fn push_conjunct(plan: &mut PhysicalPlan, conjunct: &BoundExpr) -> bool {
-    let mut columns = Vec::new();
-    trixdb_ir::expr::collect_expr_columns(conjunct, &mut columns);
-    let (Some(first), Some(last)) = (
-        columns.iter().copied().min(),
-        columns.iter().copied().max(),
-    ) else {
-        return false;
-    };
-    match plan {
-        PhysicalPlan::Filter { input, .. } => push_conjunct(input, conjunct),
-        PhysicalPlan::LookupJoin {
-            left,
-            table,
-            keep_unmatched,
-            inner_filter,
-            ..
-        } => {
-            let width = left.output_schema().len();
-            if last < width {
-                push_into_input(left, conjunct.clone());
-                true
-            } else if first >= width && !*keep_unmatched && last < width + table.columns.len() {
-                let Some(shifted) = unshift_columns(conjunct.clone(), width) else {
-                    return false;
-                };
-                *inner_filter = combine_and(inner_filter.take(), Some(shifted));
-                true
-            } else {
-                false
-            }
-        }
-        PhysicalPlan::IndexedNestedLoop { left, .. } | PhysicalPlan::MergeJoin { left, .. } => {
-            let inside = last < left.output_schema().len();
-            if inside {
-                push_into_input(left, conjunct.clone());
-            }
-            inside
-        }
-        PhysicalPlan::HashJoin {
-            left,
-            right,
-            join_type,
-            ..
-        }
-        | PhysicalPlan::NestedLoopJoin {
-            left,
-            right,
-            join_type,
-            ..
-        } => {
-            let width = left.output_schema().len();
-            let inner = matches!(join_type, JoinType::Inner | JoinType::Cross);
-            if last < width && (inner || *join_type == JoinType::Left) {
-                push_into_input(left, conjunct.clone());
-                true
-            } else if first >= width && inner && last < width + right.output_schema().len() {
-                let Some(shifted) = unshift_columns(conjunct.clone(), width) else {
-                    return false;
-                };
-                push_into_input(right, shifted);
-                true
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Filter a join input by `conjunct`, as far down as it can go.
-fn push_into_input(plan: &mut PhysicalPlan, conjunct: BoundExpr) {
-    if push_conjunct(plan, &conjunct) {
-        return;
-    }
-    if let PhysicalPlan::Filter { predicate, .. } = plan {
-        let existing = std::mem::replace(predicate, conjunct.clone());
-        *predicate = BoundExpr::Binary {
-            left: Box::new(existing),
-            op: BinaryOp::And,
-            right: Box::new(conjunct),
-        };
-        return;
-    }
-    let output_schema = plan.output_schema().to_vec();
-    let input = std::mem::replace(
-        plan,
-        PhysicalPlan::EmptyVec { schema: Vec::new() },
-    );
-    *plan = PhysicalPlan::Filter {
-        input: Box::new(input),
-        predicate: conjunct,
-        output_schema,
-    };
-}
-
-/// Rebind columns of a joined row to the right input's own row.
-fn unshift_columns(expr: BoundExpr, width: usize) -> Option<BoundExpr> {
-    if let BoundExpr::Column {
-        index,
-        data_type,
-        declared,
-    } = expr
-    {
-        return Some(BoundExpr::Column {
-            index: index.checked_sub(width)?,
-            data_type,
-            declared,
-        });
-    }
-    trixdb_ir::expr::map_bound_children(expr, |child| {
-        unshift_columns(child, width)
-            .ok_or_else(|| DbError::Internal("predicate crosses join inputs".into()))
-    })
-    .ok()
-}
-
 fn check_indexed_nested_loop(
     left_scope: &Scope,
     join_type: JoinType,
@@ -1437,16 +741,11 @@ fn check_indexed_nested_loop(
     }
     Some(SelectedRightJoinPlan {
         table,
-        qualifier: cand.qualifier.clone(),
         left_keys,
         right_keys,
         residual,
     })
 }
-
-/// Outer rows a semi-join answers with per-row index probes before reading the
-/// whole inner side.
-const SEMI_JOIN_EAGER_ROWS: u64 = 16;
 
 pub(super) fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
     let exact_numeric = |ty: &DataType| matches!(ty, DataType::Int64 | DataType::Decimal { .. });
@@ -1493,7 +792,7 @@ fn join_column_side(expr: &BoundExpr, left_width: usize) -> Option<(JoinColumnSi
     }
 }
 
-fn hash_join_types_compatible(left: &DataType, right: &DataType) -> bool {
+pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> bool {
     fn numeric(data_type: &DataType) -> bool {
         matches!(
             data_type,
@@ -1513,20 +812,6 @@ fn hash_join_types_compatible(left: &DataType, right: &DataType) -> bool {
             | (DataType::Bytes, DataType::Bytes)
             | (DataType::Bool, DataType::Bool)
     )
-}
-
-fn collect_conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
-    if let BoundExpr::Binary {
-        left,
-        op: BinaryOp::And,
-        right,
-    } = expr
-    {
-        collect_conjuncts(left, out);
-        collect_conjuncts(right, out);
-    } else {
-        out.push(expr);
-    }
 }
 
 fn extract_hash_join(
@@ -1572,71 +857,6 @@ fn extract_hash_join(
     }
 
     (!left_keys.is_empty()).then_some((left_keys, right_keys, residual))
-}
-
-fn combine_and(left: Option<BoundExpr>, right: Option<BoundExpr>) -> Option<BoundExpr> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(BoundExpr::Binary {
-            left: Box::new(left),
-            op: BinaryOp::And,
-            right: Box::new(right),
-        }),
-        (Some(expr), None) | (None, Some(expr)) => Some(expr),
-        (None, None) => None,
-    }
-}
-
-fn drop_bound_enforced_conjuncts(
-    conjuncts: Vec<LogicalConjunct>,
-    enforced: &[ConjunctId],
-) -> Option<BoundExpr> {
-    if enforced.is_empty() {
-        let mut combined = None;
-        for c in conjuncts {
-            combined = combine_and(combined, Some(c.expr));
-        }
-        return combined;
-    }
-    let mut combined = None;
-    for c in conjuncts {
-        if enforced.contains(&c.id) {
-            continue;
-        }
-        combined = combine_and(combined, Some(c.expr));
-    }
-    combined
-}
-
-fn mentions_rownum(expr: &BoundExpr, scope: &Scope) -> bool {
-    match expr {
-        BoundExpr::Column { index, .. } => scope
-            .columns
-            .get(*index)
-            .is_some_and(|column| column.name == "ROWNUM"),
-        _ => child_exprs(expr)
-            .into_iter()
-            .any(|child| mentions_rownum(child, scope)),
-    }
-}
-
-fn split_rownum_predicate(expr: BoundExpr, scope: &Scope) -> (Option<BoundExpr>, Option<BoundExpr>) {
-    if !mentions_rownum(&expr, scope) {
-        return (Some(expr), None);
-    }
-    if let BoundExpr::Binary {
-        left,
-        op: BinaryOp::And,
-        right,
-    } = expr
-    {
-        let (left_ordinary, left_rownum) = split_rownum_predicate(*left, scope);
-        let (right_ordinary, right_rownum) = split_rownum_predicate(*right, scope);
-        return (
-            combine_and(left_ordinary, right_ordinary),
-            combine_and(left_rownum, right_rownum),
-        );
-    }
-    (None, Some(expr))
 }
 
 fn resolve_scan_position(

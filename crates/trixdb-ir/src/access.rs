@@ -5,35 +5,36 @@ use trixdb_core::Value;
 
 /// One end of a key range.
 #[derive(Debug, Clone, PartialEq)]
-pub struct KeyBound {
-    pub value: Value,
+pub struct KeyBound<V = Value> {
+    pub value: V,
     pub inclusive: bool,
 }
 
-/// The keys a scan of one table visits. Every value is already the canonical
-/// key of its column and is never NULL.
+/// The keys a scan of one table visits. A bound path holds the canonical key
+/// of each column, never NULL; a compiled path holds `V = usize`, the operand
+/// that supplies each key when the path is bound.
 #[derive(Debug, Clone, PartialEq)]
-pub enum AccessPath {
+pub enum AccessPath<V = Value> {
     /// The whole primary key is pinned: one lookup per partition.
-    Point(Vec<Value>),
+    Point(Vec<V>),
     /// Leading primary-key columns pinned by `prefix`, the next one bounded.
     PrimaryRange {
-        prefix: Vec<Value>,
-        lower: Option<KeyBound>,
-        upper: Option<KeyBound>,
+        prefix: Vec<V>,
+        lower: Option<KeyBound<V>>,
+        upper: Option<KeyBound<V>>,
     },
     /// Entries of one secondary index bounded on its first column. Without
     /// bounds the whole index is walked.
     IndexRange {
         index_id: u32,
-        lower: Option<KeyBound>,
-        upper: Option<KeyBound>,
+        lower: Option<KeyBound<V>>,
+        upper: Option<KeyBound<V>>,
     },
     /// Every row in primary-key order.
     Full,
 }
 
-impl AccessPath {
+impl<V> AccessPath<V> {
     /// Whether rows arrive in row-key order (secondary-index walks arrive in
     /// index order).
     pub fn yields_row_order(&self) -> bool {
@@ -43,6 +44,41 @@ impl AccessPath {
     /// Whether a reverse walk of the stored rows is meaningful for this path.
     pub fn is_row_range(&self) -> bool {
         matches!(self, Self::PrimaryRange { .. } | Self::Full)
+    }
+
+    /// The same path with every key translated.
+    pub fn map<U>(&self, key: &mut impl FnMut(&V) -> U) -> AccessPath<U> {
+        fn bound<V, U>(
+            bound: &Option<KeyBound<V>>,
+            key: &mut impl FnMut(&V) -> U,
+        ) -> Option<KeyBound<U>> {
+            bound.as_ref().map(|bound| KeyBound {
+                value: key(&bound.value),
+                inclusive: bound.inclusive,
+            })
+        }
+        match self {
+            Self::Point(keys) => AccessPath::Point(keys.iter().map(&mut *key).collect()),
+            Self::PrimaryRange {
+                prefix,
+                lower,
+                upper,
+            } => AccessPath::PrimaryRange {
+                prefix: prefix.iter().map(&mut *key).collect(),
+                lower: bound(lower, key),
+                upper: bound(upper, key),
+            },
+            Self::IndexRange {
+                index_id,
+                lower,
+                upper,
+            } => AccessPath::IndexRange {
+                index_id: *index_id,
+                lower: bound(lower, key),
+                upper: bound(upper, key),
+            },
+            Self::Full => AccessPath::Full,
+        }
     }
 }
 

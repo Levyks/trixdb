@@ -82,9 +82,7 @@ pub struct PhysicalScanSpec {
     /// permitted.
     pub output_reachable: Option<Vec<bool>>,
     pub schema: Vec<ColumnMeta>,
-    /// What the rows of this scan are filtered by, for order planning.
-    pub predicate: Option<BoundExpr>,
-    /// The part of that filtering the scan itself applies.
+    /// The part of the filtering above the scan that the scan itself applies.
     pub filter: Option<BoundExpr>,
 }
 

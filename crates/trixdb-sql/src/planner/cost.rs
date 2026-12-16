@@ -2,10 +2,8 @@
 //! sides the planner keeps the indexed nested loop.
 
 use trixdb_ir::BinaryOp;
-use trixdb_planner::logical::LogicalTableScan;
-
 use super::ReadContext;
-use super::LogicalPlan;
+use super::compiled::{Node, ScanNode};
 use super::program::Frame;
 use crate::catalog::TableDef;
 use trixdb_ir::expr::BoundExpr;
@@ -30,13 +28,13 @@ pub(super) struct OuterEstimate {
 /// `column = literal` conjunct of its scan predicate. Any other input shape is
 /// unknown.
 pub(super) fn estimate_outer(
-    plan: &LogicalPlan,
+    node: &Node,
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
 ) -> Option<OuterEstimate> {
-    match plan {
-        LogicalPlan::Selection { input, .. } => estimate_outer(input, ctx, frame),
-        LogicalPlan::TableScan(scan) => estimate_scan(scan, ctx, frame),
+    match node {
+        Node::Selection(selection) => estimate_outer(&selection.input, ctx, frame),
+        Node::Scan(scan) => estimate_scan(scan, ctx, frame),
         _ => None,
     }
 }
@@ -53,14 +51,14 @@ fn table_stats(
 }
 
 fn estimate_scan(
-    scan: &LogicalTableScan,
+    scan: &ScanNode,
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
 ) -> Option<OuterEstimate> {
     let stats = table_stats(scan.table.id, ctx)?;
     let mut rows = stats.rows;
     // A value that cannot be filled in fails the scan itself; no estimate here.
-    let predicate = frame.option(&scan.scan_predicate).ok()?;
+    let predicate = frame.option(&scan.predicate).ok()?;
     let mut pending: Vec<&BoundExpr> = predicate.iter().collect();
     while let Some(expr) = pending.pop() {
         let BoundExpr::Binary { left, op, right } = expr else {

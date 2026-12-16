@@ -948,6 +948,7 @@ fn decode_accepted(
 }
 
 /// The unique key a [`UniqueProbe`] looks rows up by.
+#[derive(Clone)]
 pub enum UniqueKey {
     Primary,
     Index(IndexDef),

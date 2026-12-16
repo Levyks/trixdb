@@ -82,6 +82,8 @@ pub struct PlanStats {
     pub program_opens: AtomicU64,
     /// Captured subquery bodies compiled into a program.
     pub subquery_compiles: AtomicU64,
+    /// Physical plans compiled: access, join and order decisions made.
+    pub plan_lowerings: AtomicU64,
 }
 
 impl PlanStats {
@@ -119,7 +121,8 @@ impl PlanStats {
             program_compiles,
             program_uncacheable,
             program_opens,
-            subquery_compiles
+            subquery_compiles,
+            plan_lowerings
         )
     }
 
@@ -146,6 +149,7 @@ impl PlanStats {
             &self.program_uncacheable,
             &self.program_opens,
             &self.subquery_compiles,
+            &self.plan_lowerings,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -176,6 +180,7 @@ pub struct PlanStatsSnapshot {
     pub program_uncacheable: u64,
     pub program_opens: u64,
     pub subquery_compiles: u64,
+    pub plan_lowerings: u64,
 }
 
 /// Session-owned instrumentation bundle threaded through planning and scan

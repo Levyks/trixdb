@@ -6,15 +6,17 @@
 //!   and AST-to-`LogicalPlan` lowering (zero storage or executor coupling).
 //! * `trixdb_planner::logical` / `simplify`: the parser-free logical tree and
 //!   its algebraic rewrites.
-//! * [`access_path`]: Physical decisions (`LogicalPlan -> PhysicalPlan`): access
-//!   paths (`trixdb_planner::access`), partition pruning, join
-//!   algorithm selection (`MergeJoin`, `IndexedNestedLoop`, `HashJoin`,
-//!   `NestedLoop`), and sort elimination.
+//! * [`access_path`]: Physical decisions (`LogicalPlan -> CompiledQuery`), made
+//!   once per program over parameter slots: access paths
+//!   (`trixdb_planner::access`), join algorithm selection and sort elimination.
+//! * [`compiled`]: One execution of a compiled query: slots filled, guards
+//!   checked, partitions pruned, `PhysicalPlan` assembled.
 //! * `trixdb_executor::PhysicalPlan`: the decided plan and its operators.
 //! * [`program`]: The bound and rewritten form kept for repeated execution.
 
 pub(crate) mod access_path;
 pub(crate) mod bind;
+pub(crate) mod compiled;
 mod cost;
 pub(crate) mod program;
 mod recursive;
@@ -213,8 +215,16 @@ pub(crate) fn plan_query_with_column_usage<'t>(
 ) -> Result<PlannedQuery, DbError> {
     let logical = bind::bind_query(query, ctx, column_usage)?;
     let optimized = trixdb_planner::simplify::optimize_logical(logical);
-    let physical =
-        access_path::lower_query(&optimized, ctx, column_usage, &program::Frame::new(ctx))?;
+    plan_logical(&optimized, ctx)
+}
+
+/// Compile and open a query no program is kept for.
+fn plan_logical(
+    logical: &LogicalQuery,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<PlannedQuery, DbError> {
+    let compiled = access_path::compile_query(logical, ctx)?;
+    let physical = compiled::open_query(&compiled, ctx, &program::Frame::new(ctx))?;
     build_operators(physical, ctx)
 }
 

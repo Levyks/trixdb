@@ -1,10 +1,12 @@
 //! Compiled query programs.
 //!
-//! A [`QueryProgram`] is bound and rewritten once from a parsed query and is
-//! never changed afterwards. Each execution opens it with its own [`Frame`]
-//! (bind values and captured session slots): lowering reads the program,
-//! chooses access paths for the values at hand and builds fresh operators,
-//! which own copies of the expressions with the frame's values filled in.
+//! A [`QueryProgram`] is bound and rewritten once from a parsed query, and its
+//! physical plan is compiled once per set of plan controls. Each execution
+//! opens that plan with its own [`Frame`] (bind values and captured session
+//! slots) and builds fresh operators, which own copies of the expressions with
+//! the frame's values filled in.
+
+use std::sync::{Arc, Mutex};
 
 use sqlparser::ast::Query;
 use trixdb_core::{ColumnMeta, DbError, Value};
@@ -17,6 +19,7 @@ use trixdb_ir::expr::{
     child_exprs,
 };
 
+use super::compiled::{CompiledQuery, open_query};
 use super::{
     LogicalQuery, QueryColumnUsage, ReadContext, access_path, bind,
     build_operators, map_bound_children,
@@ -25,7 +28,37 @@ use super::{
 pub(crate) struct QueryProgram {
     catalog_generation: u64,
     logical: LogicalQuery,
-    usage: QueryColumnUsage,
+    /// The physical plan last compiled from `logical`.
+    compiled: Mutex<Option<(PlanKey, Arc<CompiledQuery>)>>,
+}
+
+/// What of an execution's context a physical plan's shape depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlanKey {
+    force_base_scan: bool,
+    force_merge_join: bool,
+    disable_join_lookup: bool,
+    explain_only: bool,
+    /// Opened inside an enclosing block's row, where `EXISTS` / `IN` are not
+    /// decorrelated.
+    in_subquery: bool,
+}
+
+impl PlanKey {
+    fn of(ctx: &ReadContext<'_, '_>) -> Self {
+        let controls = ctx
+            .instr
+            .as_ref()
+            .map(|instr| instr.controls)
+            .unwrap_or_default();
+        Self {
+            force_base_scan: controls.force_base_scan,
+            force_merge_join: controls.force_merge_join,
+            disable_join_lookup: controls.disable_join_lookup,
+            explain_only: ctx.explain_only,
+            in_subquery: ctx.subquery_outer.is_some(),
+        }
+    }
 }
 
 impl QueryProgram {
@@ -59,7 +92,7 @@ impl QueryProgram {
         Ok(logical.map(|logical| Self {
             catalog_generation: ctx.catalog.generation(),
             logical: simplify::optimize_logical(logical),
-            usage: usage.clone(),
+            compiled: Mutex::new(None),
         }))
     }
 
@@ -69,7 +102,29 @@ impl QueryProgram {
         ctx: &ReadContext<'_, '_>,
         frame: &Frame<'_>,
     ) -> Result<trixdb_executor::PhysicalQuery, DbError> {
-        access_path::lower_query(&self.logical, ctx, &self.usage, frame)
+        open_query(&*self.physical(ctx)?, ctx, frame)
+    }
+
+    /// The compiled physical plan for this context. The lock is not held while
+    /// compiling, which compiles nested programs of its own.
+    fn physical(&self, ctx: &ReadContext<'_, '_>) -> Result<Arc<CompiledQuery>, DbError> {
+        let key = PlanKey::of(ctx);
+        let cached = self
+            .compiled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|(compiled_for, _)| *compiled_for == key)
+            .map(|(_, plan)| Arc::clone(plan));
+        if let Some(plan) = cached {
+            return Ok(plan);
+        }
+        let plan = Arc::new(access_path::compile_query(&self.logical, ctx)?);
+        *self
+            .compiled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((key, Arc::clone(&plan)));
+        Ok(plan)
     }
 
     /// Result columns of every execution of this program.
@@ -105,12 +160,12 @@ impl QueryProgram {
         if let Some(instr) = &ctx.instr {
             instr.stats.count(&instr.stats.program_opens, 1);
         }
-        let physical = access_path::lower_query(&self.logical, ctx, &self.usage, &frame)?;
+        let physical = self.lower(ctx, &frame)?;
         build_operators(physical, ctx)
     }
 }
 
-/// The per-execution values lowering fills into a program's expressions.
+/// The per-execution values opening fills into a compiled plan's expressions.
 pub(crate) struct Frame<'a> {
     binds: &'a [Value],
     /// The enclosing block's row, for a correlated program.
