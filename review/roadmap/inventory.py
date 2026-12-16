@@ -813,11 +813,9 @@ def resolve_options(args) -> tuple[Path, Path, Path, list[Path]]:
                 raise SystemExit(f"inventory file not found: {expected}")
             files = [expected]
         else:
-            files = [p for p in candidates if p.is_file()]
-            if not files:
-                raise SystemExit(
-                    f"no inventory files found in {inventory_dir} (expected oracle.json/mysql.json)"
-                )
+            # Integrated mode: keep both expected record locations even when
+            # absent so the check reports every missing production record.
+            files = candidates
     return root, schema, corpus, files
 
 
@@ -857,9 +855,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"FAIL {f}: selected dialect {args.dialect} but file declares {declared!r}", file=sys.stderr)
                 return 1
 
+    integrated = args.dialect == "all" and not args.inventory
     reports = []
     failed = False
     for path in files:
+        if not path.is_file():
+            missing = (
+                f"required inventory record `{path.name}` is missing from "
+                f"{path.parent} (integrated check requires both oracle.json and mysql.json)"
+            )
+            reports.append((path, [missing], {}))
+            failed = True
+            continue
         errors, stats = validate_inventory(path, schema, root, corpus)
         reports.append((path, errors, stats))
         if errors:
@@ -877,11 +884,6 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"OK {path} ({stats['dialect']}, schema {stats['schema_version']})")
                 for line in describe_stats(stats):
                     print(line)
-        if args.dialect == "all" and not args.inventory:
-            for name in ("oracle", "mysql"):
-                expected = root / "crates/trixdb-difftest/inventory" / f"{name}.json"
-                if not expected.is_file():
-                    print(f"SKIPPED {name}: {expected} is not present yet")
         return 1 if failed else 0
 
     # report
@@ -899,11 +901,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         for path, errors, stats in reports:
-            print(f"{path} ({stats.get('dialect')})")
             if stats:
+                print(f"{path} ({stats.get('dialect')})")
                 for line in describe_stats(stats):
                     print(line)
                 print("  families: " + ", ".join(f"{k}={v}" for k, v in sorted(stats["by_family"].items())))
+            else:
+                print(f"{path} (missing record)")
             if errors:
                 print(f"  FAILURES: {len(errors)}")
                 for err in errors:

@@ -1785,6 +1785,60 @@
         }
       ],
       "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR16.fixture_feature_removed.11g",
+      "family": "OR16",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture removable feature contract for coverage negative",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::feature"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture removable feature"
+        }
+      ],
+      "gap": "fixture gap: removable feature leaf for negative coverage tests"
+    },
+    {
+      "id": "OR16.fixture_feature_removed.23free",
+      "family": "OR16",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture removable feature contract for coverage negative",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::feature"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture removable feature"
+        }
+      ],
+      "gap": "fixture gap: removable feature leaf for negative coverage tests"
     }
   ],
   "source_inventory": [
@@ -1798,7 +1852,8 @@
         "OR11.fixture_surface.11g",
         "OR16.fixture_surface.11g",
         "OR21.fixture_surface.11g",
-        "OR26.fixture_surface.11g"
+        "OR26.fixture_surface.11g",
+        "OR16.fixture_feature_removed.11g"
       ],
       "reachable": true,
       "note": "fixture source surface"
@@ -1813,7 +1868,8 @@
         "OR11.fixture_surface.23free",
         "OR16.fixture_surface.23free",
         "OR21.fixture_surface.23free",
-        "OR26.fixture_surface.23free"
+        "OR26.fixture_surface.23free",
+        "OR16.fixture_feature_removed.23free"
       ],
       "reachable": true,
       "note": "fixture source surface"

@@ -17,20 +17,32 @@ observations. They are not generated from a TrixDB pass/fail count.
 ## Validate
 
 ```sh
-# Both files if present (may select one while the other owner is authoring):
+# Integrated acceptance: requires BOTH production records oracle.json and
+# mysql.json. Fails if either record, a required profile or a required family
+# is absent (no silent skip while the other owner is authoring):
 python -B review/roadmap/inventory.py check
 
-# Select a single dialect / record:
+# Select a single dialect / record while authoring (or for fixture checks):
 python -B review/roadmap/inventory.py check --dialect oracle
 python -B review/roadmap/inventory.py check --dialect mysql
 python -B review/roadmap/inventory.py check --inventory path/to/inventory.json --root path/to/root --schema crates/trixdb-difftest/inventory/schema.json --corpus path/to/corpus
+python -B review/roadmap/inventory.py check --root path/to/fixture-root --schema crates/trixdb-difftest/inventory/schema.json
 
-# Derive counts and gaps:
+# Derive counts and gaps (same validation logic as check; integrated default
+# also fails if either production record is absent):
 python -B review/roadmap/inventory.py report --json
+python -B review/roadmap/inventory.py report --dialect oracle
 
-# Shared validator self-test (positive + two failing fixtures + mutation rules):
+# Shared validator self-test (positive both-record fixture, feature-coverage,
+# silent-clause, missing family/profile/record negatives, mutation rules):
 python -B review/roadmap/inventory_selftest.py
 ```
+
+`--dialect all` without `--inventory` is the integrated check and always
+expects both `crates/trixdb-difftest/inventory/oracle.json` and
+`crates/trixdb-difftest/inventory/mysql.json`; a missing record is reported as
+a failure, never as a skipped dialect. `--inventory` (or `--root` pointing at a
+fixture tree with both records) uses the same validator for both files.
 
 The validator reads `schema.json` (`x-schema-version`, family IDs, required
 profiles, trace/source kinds, open-trace kinds, states and dispositions) and
@@ -103,10 +115,38 @@ MySQL protocol labels (`wire-text`, `wire-prepared`, `mysql-wire`, `mysql`,
 `mysql-redb`). The validator requires non-empty lower-kebab labels without
 restricting future target names.
 
+## MySQL record contract notes
+
+`mysql.json` uses the same schema 1.0.0 and validation rules as `oracle.json`:
+`profiles` is an object keyed by `mysql-8.4` (not a list), top-level
+`implementation_revision` and `evidence_manifest_revision` replace nested
+`implementation`/`evidence_manifest` objects, `manual_sections` declares
+section IDs that every entry's `manual_section` references, `source_inventory`
+provides the reverse cross-reference and must contain all ten source kinds,
+and historical ledgers are declared in `ledger_sources` with every ledger line
+imported by an entry's `ledger_refs` (preserving `case@target`). Legacy fields
+(`manual`, `reference`, `profiles[].id`, `source_ref` arrays, string
+`implementation_trace` items) are not accepted; move profile pins into the
+profile object, use a primary `source_ref` string plus structured
+`implementation_trace` `{kind, ref}` items, and add `zero_case` (true only when
+`case_ids` is empty). Provisional manual expectations are not observations:
+keep `evidence` empty and profiles `unverified` with blockers until a pinned
+MySQL 8.4 reference run produces checksummed artifacts.
+
 ## Negative fixtures
 
-`review/roadmap/fixtures/inventory/positive` passes. The two required failing
-fixtures are `negative_removed_feature` (removes family `OR13`) and
-`negative_ignored_clause` (claims `Implemented` with a parsed-but-ignored
-clause, no callsite and no cases). `inventory_selftest.py` additionally mutates
-the positive fixture for every other mandatory rule.
+`review/roadmap/fixtures/inventory/positive` passes, and
+`positive_integrated` (root layout with both records) passes the integrated
+default check. Required failing fixtures:
+
+- `negative_removed_feature` removes one leaf whose corpus case is then
+  unimported while its family remains;
+- `negative_ignored_clause` claims `Implemented` with a parsed-but-ignored
+  clause, no callsite and no cases;
+- `negative_missing_family` removes family `OR13`;
+- `negative_missing_profile` removes required profile `oracle-23free`;
+- `integrated_missing_mysql` has only `oracle.json` in a root layout;
+- `integrated_missing_oracle` has only `mysql.json` in a root layout.
+
+`inventory_selftest.py` additionally mutates the positive fixture for every
+other mandatory rule.

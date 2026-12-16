@@ -779,6 +779,62 @@
       "gap": "fixture gap: independent reference run pending beyond fixture evidence"
     },
     {
+      "id": "OR13.fixture_surface.11g",
+      "family": "OR13",
+      "profile": "oracle-11g",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR13",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-11g/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
+      "id": "OR13.fixture_surface.23free",
+      "family": "OR13",
+      "profile": "oracle-23free",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture observable contract for OR13",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "oracle-23free/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture production call"
+        }
+      ],
+      "gap": "fixture gap: independent reference run pending beyond fixture evidence"
+    },
+    {
       "id": "OR14.fixture_surface.11g",
       "family": "OR14",
       "profile": "oracle-11g",
@@ -1799,6 +1855,7 @@
       "entry_ids": [
         "OR03.fixture_surface.11g",
         "OR08.fixture_surface.11g",
+        "OR13.fixture_surface.11g",
         "OR18.fixture_surface.11g",
         "OR23.fixture_surface.11g",
         "OR28.fixture_surface.11g"
@@ -1813,6 +1870,7 @@
       "entry_ids": [
         "OR03.fixture_surface.23free",
         "OR08.fixture_surface.23free",
+        "OR13.fixture_surface.23free",
         "OR18.fixture_surface.23free",
         "OR23.fixture_surface.23free",
         "OR28.fixture_surface.23free"

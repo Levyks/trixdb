@@ -1,0 +1,1129 @@
+{
+  "schema_version": "1.0.0",
+  "dialect": "mysql",
+  "implementation_revision": "fixture-impl-1",
+  "evidence_manifest_revision": "fixture-manifest-1",
+  "profiles": {
+    "mysql-8.4": {
+      "release": "MySQL 8.4 LTS (fixture)",
+      "edition": "Community Server (fixture)",
+      "compatibility": "MySQL 8.4 (fixture)",
+      "manual": {
+        "title": "MySQL 8.4 Reference Manual (fixture)",
+        "revision": "fixture-rev",
+        "url": "https://example.invalid/mysql-8.4"
+      },
+      "platform": "fixture-platform",
+      "settings": {
+        "sql_mode": "STRICT_TRANS_TABLES"
+      },
+      "image": {
+        "ref": "mysql:8.4",
+        "digest": null
+      },
+      "driver": {
+        "name": "mysql_async 0.36",
+        "build": null
+      },
+      "reference": {
+        "status": "unverified",
+        "banner": null,
+        "probe_command": "fixture-run --dialect mysql",
+        "artifact_directory": "artifacts/mysql-8.4",
+        "artifacts": [],
+        "blockers": [
+          "fixture only: no live mysql reference"
+        ]
+      }
+    }
+  },
+  "manual_sections": [
+    {
+      "id": "mysql-8.4/manual",
+      "profile": "mysql-8.4",
+      "title": "Fixture MySQL 8.4 manual",
+      "url": "https://example.invalid/mysql-8.4/manual"
+    }
+  ],
+  "entries": [
+    {
+      "id": "MY01.fixture_surface",
+      "family": "MY01",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY01",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY02.fixture_surface",
+      "family": "MY02",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY02",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY03.fixture_surface",
+      "family": "MY03",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY03",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY04.fixture_surface",
+      "family": "MY04",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY04",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY05.fixture_surface",
+      "family": "MY05",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY05",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY06.fixture_surface",
+      "family": "MY06",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY06",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY07.fixture_surface",
+      "family": "MY07",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY07",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY08.fixture_surface",
+      "family": "MY08",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY08",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY09.fixture_surface",
+      "family": "MY09",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY09",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY10.fixture_surface",
+      "family": "MY10",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY10",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY11.fixture_surface",
+      "family": "MY11",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY11",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY12.fixture_surface",
+      "family": "MY12",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY12",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY13.fixture_surface",
+      "family": "MY13",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY13",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY14.fixture_surface",
+      "family": "MY14",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY14",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY15.fixture_surface",
+      "family": "MY15",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY15",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY16.fixture_surface",
+      "family": "MY16",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY16",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY17.fixture_surface",
+      "family": "MY17",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY17",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY18.fixture_surface",
+      "family": "MY18",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY18",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY19.fixture_surface",
+      "family": "MY19",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY19",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY20.fixture_surface",
+      "family": "MY20",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY20",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY21.fixture_surface",
+      "family": "MY21",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY21",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY22.fixture_surface",
+      "family": "MY22",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY22",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY23.fixture_surface",
+      "family": "MY23",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY23",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY24.fixture_surface",
+      "family": "MY24",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY24",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY25.fixture_surface",
+      "family": "MY25",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY25",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY26.fixture_surface",
+      "family": "MY26",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY26",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY27.fixture_surface",
+      "family": "MY27",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY27",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY28.fixture_surface",
+      "family": "MY28",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY28",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY29.fixture_surface",
+      "family": "MY29",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY29",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY30.fixture_surface",
+      "family": "MY30",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY30",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY31.fixture_surface",
+      "family": "MY31",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY31",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY32.fixture_surface",
+      "family": "MY32",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY32",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY33.fixture_surface",
+      "family": "MY33",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY33",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    },
+    {
+      "id": "MY34.fixture_surface",
+      "family": "MY34",
+      "profile": "mysql-8.4",
+      "state": "Partial",
+      "disposition": "in_scope",
+      "contract": "Fixture MySQL contract for MY34",
+      "owner": "fixture-owner",
+      "paths": [
+        "embedded-text"
+      ],
+      "manual_section": "mysql-8.4/manual",
+      "source_ref": "src/fixture.rs#main",
+      "case_ids": [
+        "probe_fixture::one",
+        "probe_fixture::two"
+      ],
+      "zero_case": false,
+      "evidence": [],
+      "implementation_trace": [
+        {
+          "kind": "callsite",
+          "ref": "src/fixture.rs#main",
+          "note": "fixture mysql call"
+        }
+      ],
+      "gap": "fixture gap: production MySQL record is owned separately"
+    }
+  ],
+  "source_inventory": [
+    {
+      "id": "mysql-surface-parser_branch",
+      "kind": "parser_branch",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY01.fixture_surface",
+        "MY11.fixture_surface",
+        "MY21.fixture_surface",
+        "MY31.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-explicit_refusal",
+      "kind": "explicit_refusal",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY02.fixture_surface",
+        "MY12.fixture_surface",
+        "MY22.fixture_surface",
+        "MY32.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-silent_default_or_todo",
+      "kind": "silent_default_or_todo",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY03.fixture_surface",
+        "MY13.fixture_surface",
+        "MY23.fixture_surface",
+        "MY33.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-grammar_extension",
+      "kind": "grammar_extension",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY04.fixture_surface",
+        "MY14.fixture_surface",
+        "MY24.fixture_surface",
+        "MY34.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-advertised_variable_or_capability",
+      "kind": "advertised_variable_or_capability",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY05.fixture_surface",
+        "MY15.fixture_surface",
+        "MY25.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-builtin",
+      "kind": "builtin",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY06.fixture_surface",
+        "MY16.fixture_surface",
+        "MY26.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-dictionary_view_or_column",
+      "kind": "dictionary_view_or_column",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY07.fixture_surface",
+        "MY17.fixture_surface",
+        "MY27.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-codec",
+      "kind": "codec",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY08.fixture_surface",
+        "MY18.fixture_surface",
+        "MY28.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-stored_call",
+      "kind": "stored_call",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY09.fixture_surface",
+        "MY19.fixture_surface",
+        "MY29.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    },
+    {
+      "id": "mysql-surface-adapter_command",
+      "kind": "adapter_command",
+      "ref": "src/fixture.rs#main",
+      "entry_ids": [
+        "MY10.fixture_surface",
+        "MY20.fixture_surface",
+        "MY30.fixture_surface"
+      ],
+      "reachable": true,
+      "note": "fixture mysql source surface"
+    }
+  ],
+  "ledger_sources": []
+}

@@ -10,3 +10,9 @@ SELECT 2 FROM DUAL
 -- expect:
 2
 -- end
+
+-- case: feature
+SELECT 3 FROM DUAL
+-- expect:
+3
+-- end

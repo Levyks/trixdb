@@ -37,6 +37,17 @@ def invoke(root: Path, inventory: Path, corpus: Path) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
+def invoke_root(root: Path) -> tuple[int, str]:
+    """Run the integrated default check for a root-layout fixture."""
+    cmd = [
+        sys.executable, "-B", str(VALIDATOR), "check",
+        "--root", str(root),
+        "--schema", str(SCHEMA),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return proc.returncode, proc.stdout + proc.stderr
+
+
 def load_positive() -> dict:
     return json.loads((POSITIVE / "inventory.json").read_text(encoding="utf-8"))
 
@@ -83,11 +94,34 @@ def main() -> int:
 
     # Required on-disk negative fixtures must fail.
     for name, expected in [
-        ("negative_removed_feature", "missing family `OR13`"),
+        ("negative_removed_feature", "corpus case `probe_fixture::feature` is not imported"),
         ("negative_ignored_clause", "parsed_ignored"),
+        ("negative_missing_family", "missing family `OR13`"),
+        ("negative_missing_profile", "required profile `oracle-23free` is missing"),
     ]:
         fixture = FIXTURES / name
         code, out = invoke(fixture, fixture / "inventory.json", fixture / "corpus")
+        if code != 0 and expected in out:
+            print(f"ok   fixture::{name} fails ({expected})")
+            checks.append(True)
+        else:
+            print(f"FAIL fixture::{name}: code={code}, expected {expected!r}:\n{out}")
+            checks.append(False)
+
+    # Integrated default check requires both production records.
+    code, out = invoke_root(FIXTURES / "positive_integrated")
+    if code == 0 and "OK" in out and "oracle.json" in out and "mysql.json" in out:
+        print("ok   fixture::positive_integrated passes both records")
+        checks.append(True)
+    else:
+        print(f"FAIL fixture::positive_integrated did not pass:\n{out}")
+        checks.append(False)
+    for name, expected in [
+        ("integrated_missing_mysql", "required inventory record `mysql.json` is missing"),
+        ("integrated_missing_oracle", "required inventory record `oracle.json` is missing"),
+    ]:
+        fixture = FIXTURES / name
+        code, out = invoke_root(fixture)
         if code != 0 and expected in out:
             print(f"ok   fixture::{name} fails ({expected})")
             checks.append(True)
