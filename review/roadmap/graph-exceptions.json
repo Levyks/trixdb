@@ -8,7 +8,7 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 26,
+  "module-edge": 24,
   "module-external": 6,
   "scan-gap": 0,
   "unmapped-package": 0,
@@ -23,19 +23,6 @@
    "owner_goal": "G17",
    "removal_milestone": "G17 complete: remaining cross-component references removed",
    "reason": "parser crate below the compiler (component engine)"
-  },
-  {
-   "id": "module-edge:constraints->definitions",
-   "category": "module-edge",
-   "from": "constraints",
-   "to": "definitions",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/constraints.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "rowstore -> engine"
   },
   {
    "id": "module-edge:constraints->rights",
@@ -81,7 +68,7 @@
    "category": "module-edge",
    "from": "dml",
    "to": "definitions",
-   "sites": 6,
+   "sites": 3,
    "files": [
     "crates/trixdb-engine/src/dml.rs"
    ],
@@ -310,19 +297,6 @@
    "category": "module-edge",
    "from": "planner::bind",
    "to": "config",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/planner/bind.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "frontend-support -> engine"
-  },
-  {
-   "id": "module-edge:planner::bind->definitions",
-   "category": "module-edge",
-   "from": "planner::bind",
-   "to": "definitions",
    "sites": 2,
    "files": [
     "crates/trixdb-engine/src/planner/bind.rs"

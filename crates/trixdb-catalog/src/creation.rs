@@ -216,3 +216,50 @@ impl fmt::Debug for CompiledSlot {
         f.write_str("CompiledSlot")
     }
 }
+
+/// What a bound form of a table's stored expressions was built from. A
+/// definition being altered keeps its version until it is persisted, so a
+/// cached form is reused only when this still matches.
+#[derive(PartialEq)]
+struct BoundSource {
+    columns: Vec<(String, trixdb_core::DataType)>,
+    text: Vec<(String, String, CreationContext)>,
+}
+
+impl BoundSource {
+    fn clone_source(&self) -> Self {
+        Self {
+            columns: self.columns.clone(),
+            text: self.text.clone(),
+        }
+    }
+}
+
+/// The bound form of `text` (name, source, context) over `table`, cached in
+/// the catalog under the table's version. Only for expressions that bind from
+/// their creation context alone: checks and generated columns.
+pub fn bound_table_expressions<T: Send + Sync + 'static>(
+    catalog: &crate::catalog::CatalogState,
+    key: DefinitionKey,
+    table: &crate::catalog::TableDef,
+    text: Vec<(String, String, CreationContext)>,
+    build: impl Fn() -> Result<T, trixdb_core::DbError>,
+) -> Result<Arc<T>, trixdb_core::DbError> {
+    let source = BoundSource {
+        columns: table
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.data_type.clone()))
+            .collect(),
+        text,
+    };
+    let cached = catalog.definitions().get_or_try_init(key, || {
+        let bound = Arc::new(build()?);
+        Ok::<_, trixdb_core::DbError>((source.clone_source(), bound))
+    })?;
+    if cached.0 == source {
+        return Ok(Arc::clone(&cached.1));
+    }
+    Ok(Arc::new(build()?))
+}
+

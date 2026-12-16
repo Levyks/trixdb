@@ -17,7 +17,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::OracleDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
-use trixdb_core::{DbError, Dialect, Span};
+use trixdb_core::{DbError, Dialect};
 use trixdb_ir::expr::{BoundExpr, ExprKind};
 use trixdb_ir::{RuntimeSlotFrame, Scope};
 
@@ -26,21 +26,6 @@ use crate::catalog::{
 };
 use crate::config::{CreationContext, CreationContextExt as _, LanguageState};
 use crate::expr::Binder;
-use crate::parser::{ParsedStatement, parse_statement};
-
-/// The parsed query of a stored view.
-pub(crate) fn view_statement(
-    catalog: &CatalogState,
-    view: &ViewDef,
-) -> Result<Arc<ParsedStatement>, DbError> {
-    let key = DefinitionKey::View {
-        id: view.id,
-        version: view.definition_version,
-    };
-    catalog
-        .definitions()
-        .get_or_try_init(key, || parse_statement(&view.query_sql, view.creation.dialect))
-}
 
 /// The parsed default or generated expression of one column.
 pub(crate) fn column_expression(
@@ -52,85 +37,6 @@ pub(crate) fn column_expression(
     catalog
         .definitions()
         .get_or_try_init(key, || config.frontend().parse_scalar_expression(sql))
-}
-
-/// Name the definition a bind failure of stored text came out of, in the
-/// statement's definition chain (G13.B). The condition is returned unchanged,
-/// so it keeps its vendor code. Failures that are not the definition's fault
-/// name nothing: a conflict restarts the statement.
-pub(crate) fn note_definition(
-    output: &crate::rights::FunctionOutput,
-    definition: std::fmt::Arguments<'_>,
-    sql: &str,
-    dialect: Dialect,
-    error: DbError,
-) -> DbError {
-    if !matches!(
-        error,
-        DbError::Storage(_)
-            | DbError::Internal(_)
-            | DbError::SerializationConflict
-            | DbError::Partition(_)
-    ) {
-        output.note_origin(trixdb_core::DefinitionFrame {
-            definition: definition.to_string(),
-            span: Some(source_span(sql, dialect, &error)),
-        });
-    }
-    error
-}
-
-/// Where in a definition's stored `sql` a bind failure points: the first token
-/// spelling the table or column the error reports missing, else the whole text.
-pub(crate) fn source_span(sql: &str, dialect: Dialect, error: &DbError) -> Span {
-    let whole = Span {
-        start: 0,
-        end: u32::try_from(sql.len()).unwrap_or(u32::MAX),
-    };
-    let missing = match error {
-        DbError::ColumnNotFound(name) | DbError::TableNotFound(name) => {
-            name.rsplit('.').next().unwrap_or(name)
-        }
-        _ => return whole,
-    };
-    let grammar = crate::dialect::Frontend::for_dialect(dialect).grammar();
-    let tokens = Tokenizer::new(grammar, sql).tokenize_with_location();
-    let Ok(tokens) = tokens else {
-        return whole;
-    };
-    tokens
-        .iter()
-        .find_map(|token| {
-            let Token::Word(word) = &token.token else {
-                return None;
-            };
-            if !word.value.eq_ignore_ascii_case(missing) {
-                return None;
-            }
-            let start = byte_offset(sql, token.span.start.line, token.span.start.column)?;
-            let end = byte_offset(sql, token.span.end.line, token.span.end.column)?;
-            Some(Span {
-                start: u32::try_from(start).ok()?,
-                end: u32::try_from(end).ok()?,
-            })
-        })
-        .unwrap_or(whole)
-}
-
-/// The byte offset of a tokenizer position: lines and columns count from one,
-/// columns in characters.
-fn byte_offset(sql: &str, line: u64, column: u64) -> Option<usize> {
-    let skip = usize::try_from(line.checked_sub(1)?).ok()?;
-    let line_start: usize = sql.split_inclusive('\n').take(skip).map(str::len).sum();
-    let rest = &sql[line_start..];
-    let column = usize::try_from(column.checked_sub(1)?).ok()?;
-    Some(
-        line_start
-            + rest
-                .char_indices()
-                .nth(column)
-                .map_or(rest.len(), |(at, _)| at),
-    )
 }
 
 /// What a bound column default was built from: its text and everything of the
@@ -291,52 +197,6 @@ pub(crate) fn instantiate_default(
     fill(expr.clone(), &OnceCell::new(), config, clock)
 }
 
-/// What a bound form of a table's stored expressions was built from. A
-/// definition being altered keeps its version until it is persisted, so a
-/// cached form is reused only when this still matches.
-#[derive(PartialEq)]
-struct BoundSource {
-    columns: Vec<(String, trixdb_core::DataType)>,
-    text: Vec<(String, String, CreationContext)>,
-}
-
-/// The bound form of `text` (name, source, context) over `table`, cached in
-/// the catalog under the table's version (G13.B). Only for expressions that
-/// bind from their creation context alone: checks and generated columns.
-pub(crate) fn bound_table_expressions<T: Send + Sync + 'static>(
-    catalog: &CatalogState,
-    key: DefinitionKey,
-    table: &TableDef,
-    text: Vec<(String, String, CreationContext)>,
-    build: impl Fn() -> Result<T, DbError>,
-) -> Result<Arc<T>, DbError> {
-    let source = BoundSource {
-        columns: table
-            .columns
-            .iter()
-            .map(|column| (column.name.clone(), column.data_type.clone()))
-            .collect(),
-        text,
-    };
-    let cached = catalog.definitions().get_or_try_init(key, || {
-        let bound = Arc::new(build()?);
-        Ok::<_, DbError>((source.clone_source(), bound))
-    })?;
-    if cached.0 == source {
-        return Ok(Arc::clone(&cached.1));
-    }
-    Ok(Arc::new(build()?))
-}
-
-impl BoundSource {
-    fn clone_source(&self) -> Self {
-        Self {
-            columns: self.columns.clone(),
-            text: self.text.clone(),
-        }
-    }
-}
-
 /// Relation names a query reads, without the names its own `WITH` clauses bind.
 #[derive(Default)]
 struct Relations {
@@ -413,7 +273,7 @@ fn resolve_view(
     depth: usize,
     tables: &mut Vec<Arc<TableDef>>,
 ) -> bool {
-    let Ok(parsed) = view_statement(catalog, view) else {
+    let Ok(parsed) = crate::parser::view_statement(catalog, view) else {
         return false;
     };
     match &parsed.statement {
@@ -430,7 +290,7 @@ pub(crate) fn view_is_valid(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef
 
 /// Bind the view as a query would, without opening any operator.
 fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
-    let Ok(parsed) = view_statement(ctx.catalog, view) else {
+    let Ok(parsed) = crate::parser::view_statement(ctx.catalog, view) else {
         return false;
     };
     let Statement::Query(query) = &parsed.statement else {

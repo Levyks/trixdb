@@ -66,7 +66,7 @@ fn external_edges(
     let mut edges: BTreeMap<(String, String), BTreeSet<(DependencyKind, String)>> =
         BTreeMap::new();
     for view in catalog.views() {
-        let parsed = crate::definitions::view_statement(catalog, view)?;
+        let parsed = crate::parser::view_statement(catalog, view)?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
             continue;
         };

@@ -2202,7 +2202,7 @@ fn bind_table_factor<'t>(
             )));
         }
         let view_config = view.creation.caller_binding_config(ctx.config);
-        let parsed = crate::definitions::view_statement(ctx.catalog, &view)
+        let parsed = crate::parser::view_statement(ctx.catalog, &view)
             .map_err(|error| invalid_view_error(&view, error))?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
             return Err(DbError::InvalidObject(format!(
@@ -2242,7 +2242,7 @@ fn bind_table_factor<'t>(
                 // Every kind of failure names the view it came out of.
                 ctx.rights.output.note_origin(trixdb_core::DefinitionFrame {
                     definition: view.qualified_name(),
-                    span: Some(crate::definitions::source_span(
+                    span: Some(crate::dialect::source_span(
                         &view.query_sql,
                         view.creation.dialect,
                         &error,

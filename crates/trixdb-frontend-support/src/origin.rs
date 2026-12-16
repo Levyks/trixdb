@@ -7,7 +7,8 @@
 //! maps to itself, and a byte they produced maps to the start of the source
 //! range it replaced.
 
-use sqlparser::tokenizer::Location;
+use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use trixdb_core::{DbError, Span};
 
 use crate::bind::LineIndex;
 
@@ -247,4 +248,60 @@ mod tests {
         );
         assert!(message.ends_with("at Line: 2, Column: 5"), "{message}");
     }
+}
+
+/// Where in a stored definition's SQL a bind failure points: the first token
+/// spelling the missing table or column, else the whole text.
+pub fn source_span(
+    sql: &str,
+    grammar: &dyn sqlparser::dialect::Dialect,
+    error: &DbError,
+) -> Span {
+    let whole = Span {
+        start: 0,
+        end: u32::try_from(sql.len()).unwrap_or(u32::MAX),
+    };
+    let missing = match error {
+        DbError::ColumnNotFound(name) | DbError::TableNotFound(name) => {
+            name.rsplit('.').next().unwrap_or(name)
+        }
+        _ => return whole,
+    };
+    let tokens = Tokenizer::new(grammar, sql).tokenize_with_location();
+    let Ok(tokens) = tokens else {
+        return whole;
+    };
+    tokens
+        .iter()
+        .find_map(|token| {
+            let Token::Word(word) = &token.token else {
+                return None;
+            };
+            if !word.value.eq_ignore_ascii_case(missing) {
+                return None;
+            }
+            let start = byte_offset(sql, token.span.start.line, token.span.start.column)?;
+            let end = byte_offset(sql, token.span.end.line, token.span.end.column)?;
+            Some(Span {
+                start: u32::try_from(start).ok()?,
+                end: u32::try_from(end).ok()?,
+            })
+        })
+        .unwrap_or(whole)
+}
+
+/// The byte offset of a tokenizer position: lines and columns count from one,
+/// columns in characters.
+fn byte_offset(sql: &str, line: u64, column: u64) -> Option<usize> {
+    let skip = usize::try_from(line.checked_sub(1)?).ok()?;
+    let line_start: usize = sql.split_inclusive('\n').take(skip).map(str::len).sum();
+    let rest = &sql[line_start..];
+    let column = usize::try_from(column.checked_sub(1)?).ok()?;
+    Some(
+        line_start
+            + rest
+                .char_indices()
+                .nth(column)
+                .map_or(rest.len(), |(at, _)| at),
+    )
 }

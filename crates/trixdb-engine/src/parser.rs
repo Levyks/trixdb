@@ -6,6 +6,7 @@ use sqlparser::ast::Statement;
 use trixdb_core::DbError;
 
 use trixdb_core::Dialect;
+use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_dialect_oracle::partition::PartitionClause;
 pub use trixdb_dialect_oracle::statement::StatementExtension;
@@ -37,6 +38,21 @@ pub struct ParsedStatement {
     class: Classification,
     /// The compiled form of an `UPDATE` or `DELETE`, built on first execution.
     pub(crate) write_program: crate::mutation_program::ProgramSlot,
+}
+
+
+/// The parsed query of a stored view.
+pub(crate) fn view_statement(
+    catalog: &CatalogState,
+    view: &ViewDef,
+) -> Result<Arc<ParsedStatement>, DbError> {
+    let key = DefinitionKey::View {
+        id: view.id,
+        version: view.definition_version,
+    };
+    catalog
+        .definitions()
+        .get_or_try_init(key, || parse_statement(&view.query_sql, view.creation.dialect))
 }
 
 impl ParsedStatement {

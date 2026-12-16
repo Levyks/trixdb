@@ -467,6 +467,20 @@ impl Frontend {
     pub fn supports_account_statements(&self) -> bool {
         matches!(self, Self::Oracle(_))
     }
+
+    /// Byte span of the first token naming the missing object in a stored SQL.
+    pub fn source_span(&self, sql: &str, error: &trixdb_core::DbError) -> trixdb_core::Span {
+        trixdb_frontend_support::origin::source_span(sql, self.grammar(), error)
+    }
+}
+
+/// Byte span of a missing object name in stored SQL under `dialect`.
+pub fn source_span(
+    sql: &str,
+    dialect: Dialect,
+    error: &trixdb_core::DbError,
+) -> trixdb_core::Span {
+    Frontend::for_dialect(dialect).source_span(sql, error)
 }
 
 /// Normalize a possibly qualified object name under a session's frontend.

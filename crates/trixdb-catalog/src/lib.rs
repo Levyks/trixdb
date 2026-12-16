@@ -11,6 +11,7 @@ pub mod upgrade;
 
 pub use catalog::*;
 pub use creation::{
+    bound_table_expressions,
     BindSettings, CompiledSlot, CreationContext, DefinitionCache, DefinitionKey, RightsPolicy,
 };
 pub use principal::{

@@ -432,7 +432,7 @@ fn cached_checks(
         table: table.id,
         version: table.definition_version,
     };
-    crate::definitions::bound_table_expressions(catalog, key, table, text, || {
+    trixdb_catalog::bound_table_expressions(catalog, key, table, text, || {
         bind_checks(table, output)
     })
 }
@@ -454,8 +454,7 @@ fn bind_checks(
                 .parse_scalar_expression(&check.expr_sql)
                 .and_then(|expr| binder.bind(&expr, &table.scope(None)))
                 .map_err(|error| {
-                    crate::definitions::note_definition(
-                        output,
+                    output.note_definition(
                         format_args!(
                             "check constraint {} on {}",
                             check.name,

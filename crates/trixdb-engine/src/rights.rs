@@ -330,6 +330,29 @@ impl FunctionOutput {
     pub(crate) fn clear_origin(&self) {
         self.1.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+    /// Name the stored definition a bind failure came out of, preserving the
+    /// condition type and vendor code.
+    pub(crate) fn note_definition(
+        &self,
+        definition: std::fmt::Arguments<'_>,
+        sql: &str,
+        dialect: trixdb_core::Dialect,
+        error: DbError,
+    ) -> DbError {
+        if !matches!(
+            error,
+            DbError::Storage(_)
+                | DbError::Internal(_)
+                | DbError::SerializationConflict
+                | DbError::Partition(_)
+        ) {
+            self.note_origin(trixdb_core::DefinitionFrame {
+                definition: definition.to_string(),
+                span: Some(crate::dialect::source_span(sql, dialect, &error)),
+            });
+        }
+        error
+    }
 
     pub(crate) fn origin(&self) -> Vec<trixdb_core::DefinitionFrame> {
         self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()

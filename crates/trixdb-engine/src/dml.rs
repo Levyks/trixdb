@@ -1083,7 +1083,7 @@ impl VirtualColumns {
             table: table.id,
             version: table.definition_version,
         };
-        let bound = crate::definitions::bound_table_expressions(catalog, key, table, text, || {
+        let bound = trixdb_catalog::bound_table_expressions(catalog, key, table, text, || {
             let scope = table.scope(None);
             stored
                 .iter()
@@ -1099,8 +1099,7 @@ impl VirtualColumns {
                     let bound = crate::definitions::column_expression(catalog, key, sql, &config)
                         .and_then(|expr| binder.bind(&expr, &scope))
                         .map_err(|error| {
-                            crate::definitions::note_definition(
-                                output,
+                            output.note_definition(
                                 format_args!(
                                     "generated column {}.{}",
                                     table.qualified_name(),
@@ -2338,8 +2337,7 @@ fn compile_insert_program_for_columns(
                 trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
             })
             .map_err(|error| {
-                crate::definitions::note_definition(
-                    output,
+                output.note_definition(
                     format_args!("default of {}.{}", table.qualified_name(), column.name),
                     default_sql,
                     creation_config.dialect,
