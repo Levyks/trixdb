@@ -140,7 +140,7 @@ pub enum NullPlacement {
 /// planner and executor), its direction, and the NULL placement resolved once
 /// at plan time: explicit NULLS FIRST/LAST wins, otherwise the session dialect
 /// default applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SortSpec<K> {
     pub expr: K,
     pub desc: bool,

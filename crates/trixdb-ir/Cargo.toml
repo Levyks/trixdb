@@ -8,7 +8,8 @@ description = "Parser-free plans, bound expressions, their evaluator and operato
 
 [dependencies]
 trixdb-core.workspace = true
-serde.workspace = true
+# "rc": the plan arenas serialize their shared `Arc<[_]>` slices.
+serde = { workspace = true, features = ["rc"] }
 chrono.workspace = true
 chrono-tz.workspace = true
 rand.workspace = true
