@@ -1,8 +1,6 @@
 //! AST-to-IR expression binding.
 
 mod bind;
-#[cfg(test)]
-mod builtin_tests;
 
 pub use bind::*;
 

@@ -8,8 +8,8 @@
   "closure-forbidden": 12,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 102,
-  "module-external": 12,
+  "module-edge": 78,
+  "module-external": 10,
   "scan-gap": 0,
   "unmapped-package": 0,
   "facade-reexport": 23
@@ -392,58 +392,6 @@
    "reason": "dialect-oracle -> engine"
   },
   {
-   "id": "module-edge:catalog->config",
-   "category": "module-edge",
-   "from": "catalog",
-   "to": "config",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/catalog.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "catalog -> engine"
-  },
-  {
-   "id": "module-edge:catalog->expr",
-   "category": "module-edge",
-   "from": "catalog",
-   "to": "expr",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/catalog.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: parser-independent typed relational IR",
-   "reason": "catalog -> ir"
-  },
-  {
-   "id": "module-edge:catalog->security",
-   "category": "module-edge",
-   "from": "catalog",
-   "to": "security",
-   "sites": 16,
-   "files": [
-    "crates/trixdb-sql/src/catalog.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "catalog -> engine"
-  },
-  {
-   "id": "module-edge:catalog_codec->config",
-   "category": "module-edge",
-   "from": "catalog_codec",
-   "to": "config",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-sql/src/catalog_codec.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "catalog -> engine"
-  },
-  {
    "id": "module-edge:constraints->config",
    "category": "module-edge",
    "from": "constraints",
@@ -626,19 +574,6 @@
    "reason": "executor -> engine"
   },
   {
-   "id": "module-edge:executor->controls",
-   "category": "module-edge",
-   "from": "executor",
-   "to": "controls",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/executor/join.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
-  },
-  {
    "id": "module-edge:expr->executor",
    "category": "module-edge",
    "from": "expr",
@@ -795,19 +730,6 @@
    "reason": "frontend-support -> dialect-mysql"
   },
   {
-   "id": "module-edge:expr::bind->json_clause",
-   "category": "module-edge",
-   "from": "expr::bind",
-   "to": "json_clause",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/bind.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: Oracle frontend extracted behind engine dispatch",
-   "reason": "frontend-support -> dialect-oracle"
-  },
-  {
    "id": "module-edge:expr::bind->mysql_vars",
    "category": "module-edge",
    "from": "expr::bind",
@@ -819,136 +741,6 @@
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: MySQL frontend extracted behind engine dispatch",
    "reason": "frontend-support -> dialect-mysql"
-  },
-  {
-   "id": "module-edge:expr::eval->planner",
-   "category": "module-edge",
-   "from": "expr::eval",
-   "to": "planner",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/eval.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: planner/executor split along the IR",
-   "reason": "executor -> planner"
-  },
-  {
-   "id": "module-edge:expr::functions->expr::mysql",
-   "category": "module-edge",
-   "from": "expr::functions",
-   "to": "expr::mysql",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/functions.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: MySQL frontend extracted behind engine dispatch",
-   "reason": "executor -> dialect-mysql"
-  },
-  {
-   "id": "module-edge:expr::functions->expr::mysql_basic",
-   "category": "module-edge",
-   "from": "expr::functions",
-   "to": "expr::mysql_basic",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/functions.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: MySQL frontend extracted behind engine dispatch",
-   "reason": "executor -> dialect-mysql"
-  },
-  {
-   "id": "module-edge:expr::functions->expr::oracle",
-   "category": "module-edge",
-   "from": "expr::functions",
-   "to": "expr::oracle",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/functions.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: Oracle frontend extracted behind engine dispatch",
-   "reason": "executor -> dialect-oracle"
-  },
-  {
-   "id": "module-edge:expr::json->json_clause",
-   "category": "module-edge",
-   "from": "expr::json",
-   "to": "json_clause",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-sql/src/expr/json.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: Oracle frontend extracted behind engine dispatch",
-   "reason": "executor -> dialect-oracle"
-  },
-  {
-   "id": "module-edge:expr::mysql->expr::coerce",
-   "category": "module-edge",
-   "from": "expr::mysql",
-   "to": "expr::coerce",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/mysql.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "dialect-mysql -> executor"
-  },
-  {
-   "id": "module-edge:expr::mysql_basic->expr::coerce",
-   "category": "module-edge",
-   "from": "expr::mysql_basic",
-   "to": "expr::coerce",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-sql/src/expr/mysql_basic.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "dialect-mysql -> executor"
-  },
-  {
-   "id": "module-edge:expr::oracle->config",
-   "category": "module-edge",
-   "from": "expr::oracle",
-   "to": "config",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/expr/oracle.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "dialect-oracle -> engine"
-  },
-  {
-   "id": "module-edge:expr::oracle->expr::coerce",
-   "category": "module-edge",
-   "from": "expr::oracle",
-   "to": "expr::coerce",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/expr/oracle.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "dialect-oracle -> executor"
-  },
-  {
-   "id": "module-edge:expr::oracle->expr::mysql",
-   "category": "module-edge",
-   "from": "expr::oracle",
-   "to": "expr::mysql",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/expr/oracle.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: MySQL frontend extracted behind engine dispatch",
-   "reason": "dialect-oracle -> dialect-mysql"
   },
   {
    "id": "module-edge:mysql_vars->config",
@@ -977,19 +769,6 @@
    "reason": "frontend-support -> dialect-oracle"
   },
   {
-   "id": "module-edge:parser->ddl",
-   "category": "module-edge",
-   "from": "parser",
-   "to": "ddl",
-   "sites": 5,
-   "files": [
-    "crates/trixdb-sql/src/parser.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "frontend-support -> engine"
-  },
-  {
    "id": "module-edge:parser->dml",
    "category": "module-edge",
    "from": "parser",
@@ -1001,32 +780,6 @@
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
    "reason": "frontend-support -> executor"
-  },
-  {
-   "id": "module-edge:parser->json_clause",
-   "category": "module-edge",
-   "from": "parser",
-   "to": "json_clause",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/parser.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: Oracle frontend extracted behind engine dispatch",
-   "reason": "frontend-support -> dialect-oracle"
-  },
-  {
-   "id": "module-edge:parser->security",
-   "category": "module-edge",
-   "from": "parser",
-   "to": "security",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/parser.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "frontend-support -> engine"
   },
   {
    "id": "module-edge:planner->config",
@@ -1232,19 +985,6 @@
    "reason": "frontend-support -> executor"
   },
   {
-   "id": "module-edge:planner::bind->json_clause",
-   "category": "module-edge",
-   "from": "planner::bind",
-   "to": "json_clause",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/planner/bind.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: Oracle frontend extracted behind engine dispatch",
-   "reason": "frontend-support -> dialect-oracle"
-  },
-  {
    "id": "module-edge:planner::bind->planner",
    "category": "module-edge",
    "from": "planner::bind",
@@ -1282,45 +1022,6 @@
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
    "reason": "frontend-support -> engine"
-  },
-  {
-   "id": "module-edge:planner::logical->catalog",
-   "category": "module-edge",
-   "from": "planner::logical",
-   "to": "catalog",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/planner/logical.rs"
-   ],
-   "owner_goal": "G11",
-   "removal_milestone": "G11 complete: trixdb-catalog owns neutral schema records and persistence",
-   "reason": "ir -> catalog"
-  },
-  {
-   "id": "module-edge:planner::logical->config",
-   "category": "module-edge",
-   "from": "planner::logical",
-   "to": "config",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/planner/logical.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "ir -> engine"
-  },
-  {
-   "id": "module-edge:planner::logical->executor",
-   "category": "module-edge",
-   "from": "planner::logical",
-   "to": "executor",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/planner/logical.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
-   "reason": "ir -> executor"
   },
   {
    "id": "module-edge:planner::pivot->planner",
@@ -1399,20 +1100,6 @@
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
    "reason": "dialect-oracle -> engine"
-  },
-  {
-   "id": "module-edge:rowstore->controls",
-   "category": "module-edge",
-   "from": "rowstore",
-   "to": "controls",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-sql/src/rowstore/encode.rs",
-    "crates/trixdb-sql/src/rowstore/scan.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "rowstore -> engine"
   },
   {
    "id": "module-edge:seqproj->planner",
@@ -1714,19 +1401,6 @@
    "reason": "ir -> external"
   },
   {
-   "id": "module-external:expr::json->DbError::Oracle",
-   "category": "module-external",
-   "from": "expr::json",
-   "to": "DbError::Oracle",
-   "sites": 3,
-   "files": [
-    "crates/trixdb-sql/src/expr/json.rs"
-   ],
-   "owner_goal": "G09",
-   "removal_milestone": "G09 complete: semantic conditions replace vendor DbError::Oracle/Mysql below the compiler",
-   "reason": "executor -> external"
-  },
-  {
    "id": "module-external:ident->sqlparser",
    "category": "module-external",
    "from": "ident",
@@ -1780,19 +1454,6 @@
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
    "reason": "planner -> external"
-  },
-  {
-   "id": "module-external:planner::logical->sqlparser",
-   "category": "module-external",
-   "from": "planner::logical",
-   "to": "sqlparser",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-sql/src/planner/logical.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "ir -> external"
   },
   {
    "id": "module-external:simple_plan->sqlparser",
