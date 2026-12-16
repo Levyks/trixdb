@@ -27,7 +27,7 @@ use crate::parser::parse_statement;
 use crate::plsql::{TriggerEvent, TriggerTiming};
 use crate::planner::{
     ReadContext, analyze_query_column_usage, collect_planned_maybe_deferred, object_name_parts,
-    plan_query_with_column_usage, resolve_schema_name,
+    resolve_schema_name,
 };
 use crate::rowstore::{find_or_create_partition, partitions_for_scan, scan_table_rows};
 use trixdb_executor::{
@@ -1989,6 +1989,7 @@ fn contains_subquery_marker(expr: &BoundExpr) -> bool {
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
         | BoundExpr::RuntimeSlot { .. }
+        | BoundExpr::Outer { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. } => false,
         BoundExpr::AggregateRef(_) => false,
@@ -2116,6 +2117,11 @@ impl<'a> DmlSubqueryEval<'a> {
             };
             let usage = analyze_query_column_usage(&capture.query, config.dialect);
             let probe_logical = crate::planner::bind::bind_query(&capture.query, &probe_ctx, &usage)?;
+            // The probe already reported any bind error.
+            let program = crate::planner::QueryProgram::compile(&capture.query, &probe_ctx, &usage)
+                .ok()
+                .flatten()
+                .map(std::sync::Arc::new);
             let probe_schema = probe_logical.output_schema;
             if !capture.first_row_only && probe_schema.len() != 1 {
                 return Err(DbError::SubqueryTooManyColumns {
@@ -2145,6 +2151,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 first_row_only: capture.first_row_only,
                 list: capture.list,
                 column_usage: usage,
+                program,
                 simple_plan,
             });
         }
@@ -2232,8 +2239,7 @@ impl<'a> DmlSubqueryEval<'a> {
                 rights: self.rights.clone(),
                 slots: None,
             };
-            let planned =
-                plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+            let planned = spec.open(&ctx)?;
             let mut exec = planned.exec;
             let first = exec.next_row()?;
             if let Some(first_row) = first {
@@ -2290,7 +2296,7 @@ impl<'a> DmlSubqueryEval<'a> {
             rights: self.rights.clone(),
             slots: None,
         };
-        let planned = plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+        let planned = spec.open(&ctx)?;
         let mut limits = crate::executor::OperatorLimits::new(
             self.cancel.clone(),
             self.config.operator_budget_bytes,

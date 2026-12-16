@@ -202,6 +202,7 @@ pub(crate) fn fold_constants(expr: BoundExpr) -> BoundExpr {
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
         | BoundExpr::RuntimeSlot { .. }
+        | BoundExpr::Outer { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::ScalarSubquery { .. }

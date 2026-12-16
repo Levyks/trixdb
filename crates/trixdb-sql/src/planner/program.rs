@@ -7,7 +7,7 @@
 //! which own copies of the expressions with the frame's values filled in.
 
 use sqlparser::ast::Query;
-use trixdb_core::{DbError, Value};
+use trixdb_core::{ColumnMeta, DbError, Value};
 
 use crate::config::LanguageState;
 use trixdb_ir::expr::{
@@ -51,6 +51,16 @@ impl QueryProgram {
         }))
     }
 
+    /// Result columns of every execution of this program.
+    pub(crate) fn output_schema(&self) -> &[ColumnMeta] {
+        &self.logical.output_schema
+    }
+
+    /// Whether the query reads a column of an enclosing block.
+    pub(crate) fn is_correlated(&self) -> bool {
+        self.logical.used_outer
+    }
+
     pub(crate) fn is_current(&self, catalog_generation: u64) -> bool {
         self.catalog_generation == catalog_generation
     }
@@ -67,6 +77,7 @@ impl QueryProgram {
         };
         let frame = Frame {
             binds: ctx.binds,
+            outer: outer_values(ctx),
             config: ctx.config,
             slots: Some(slots),
         };
@@ -81,6 +92,8 @@ impl QueryProgram {
 /// The per-execution values lowering fills into a program's expressions.
 pub(crate) struct Frame<'a> {
     binds: &'a [Value],
+    /// The enclosing block's row, for a correlated program.
+    outer: &'a [Value],
     config: &'a LanguageState,
     slots: Option<&'a trixdb_ir::RuntimeSlotFrame>,
 }
@@ -89,6 +102,7 @@ impl<'a> Frame<'a> {
     pub(crate) fn new<'c: 'a>(ctx: &ReadContext<'c, '_>) -> Self {
         Self {
             binds: ctx.binds,
+            outer: outer_values(ctx),
             config: ctx.config,
             slots: ctx.slots,
         }
@@ -102,6 +116,7 @@ impl<'a> Frame<'a> {
     ) -> Self {
         Self {
             binds,
+            outer: &[],
             config,
             slots: Some(slots),
         }
@@ -192,6 +207,12 @@ impl<'a> Frame<'a> {
             };
             return Ok(BoundExpr::Literal(normalized));
         }
+        if let BoundExpr::Outer { index, .. } = expr {
+            let value = self.outer.get(index).cloned().ok_or_else(|| {
+                DbError::Internal(format!("outer column {index} has no value"))
+            })?;
+            return Ok(BoundExpr::Literal(value));
+        }
         if let BoundExpr::RuntimeSlot { slot, .. } = &expr {
             let captured;
             let slots = match self.slots {
@@ -251,9 +272,16 @@ impl<'a> Frame<'a> {
     }
 }
 
+fn outer_values<'a>(ctx: &'a ReadContext<'_, '_>) -> &'a [Value] {
+    match &ctx.subquery_outer {
+        Some((_, Some(values))) => values,
+        _ => &[],
+    }
+}
+
 fn has_slot(expr: &BoundExpr) -> bool {
     matches!(
         expr,
-        BoundExpr::BindSlot { .. } | BoundExpr::RuntimeSlot { .. }
+        BoundExpr::BindSlot { .. } | BoundExpr::Outer { .. } | BoundExpr::RuntimeSlot { .. }
     ) || child_exprs(expr).into_iter().any(has_slot)
 }

@@ -565,16 +565,17 @@ impl<'a> Binder<'a> {
                         _ => {}
                     }
                 }
+                let open = |side: &BoundExpr| {
+                    matches!(side, BoundExpr::BindSlot { .. } | BoundExpr::Outer { .. })
+                };
                 if self.defer_binds
-                    && (matches!(bound_left, BoundExpr::BindSlot { .. })
-                        || matches!(bound_right, BoundExpr::BindSlot { .. }))
+                    && (open(&bound_left) || open(&bound_right))
                     && matches!(op, BinaryOperator::Plus | BinaryOperator::Minus)
                     && (bound_left.data_type().is_temporal()
                         || bound_right.data_type().is_temporal()
                         // Two parameters may both be dates, which only their
                         // values tell.
-                        || (matches!(bound_left, BoundExpr::BindSlot { .. })
-                            && matches!(bound_right, BoundExpr::BindSlot { .. })))
+                        || (open(&bound_left) && open(&bound_right)))
                 {
                     self.template_uncacheable = true;
                 }
@@ -1046,6 +1047,14 @@ impl<'a> Binder<'a> {
             return Ok(None);
         };
         self.used_outer = true;
+        // A program template records the correlation; its values arrive when
+        // the program is opened for an outer row.
+        if self.capture_bind_slots && self.outer_values.is_none() {
+            return Ok(Some(BoundExpr::Outer {
+                index,
+                data_type: outer.columns[index].data_type.clone(),
+            }));
+        }
         let value = self
             .outer_values
             .as_ref()

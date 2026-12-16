@@ -40,7 +40,6 @@ pub(crate) struct LogicalQuery {
     /// Row limit that needs the sorted result (`WITH TIES`, `PERCENT`).
     pub(crate) window: Option<trixdb_ir::spec::FetchWindow>,
     pub(crate) deferred_projection: Option<Vec<BoundExpr>>,
-    #[allow(dead_code)]
     pub(crate) used_outer: bool,
     pub(crate) locks: Option<LogicalLockSpec>,
 }

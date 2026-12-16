@@ -65,6 +65,14 @@ pub enum BoundExpr {
         index: usize,
         data_type: DataType,
     },
+    /// Correlation: column `index` of the row of the enclosing query block.
+    /// Only a compiled subquery program holds it; opening the program for
+    /// one outer row fills in the value before an operator owns the
+    /// expression.
+    Outer {
+        index: usize,
+        data_type: DataType,
+    },
     /// Dynamic session value slot resolved per execution from [`crate::RuntimeSlotFrame`]
     /// (G05.C, D10). Never folded into compiled literals, so prepared handles
     /// shared across sessions never inherit creator session state.
@@ -394,6 +402,7 @@ pub fn collect_expr_columns(expr: &BoundExpr, out: &mut Vec<usize>) {
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
         | BoundExpr::RuntimeSlot { .. }
+        | BoundExpr::Outer { .. }
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::AggregateRef(_) => {}
     }

@@ -64,6 +64,9 @@ impl BoundExpr {
             Self::Literal(value) => Ok(value.clone()),
             Self::BindSlot { index, .. } => ctx.bind(*index).cloned(),
             Self::RuntimeSlot { slot, .. } => ctx.slot(slot),
+            Self::Outer { index, .. } => Err(DbError::Internal(format!(
+                "outer column {index} reached evaluation without an outer row"
+            ))),
             Self::SequenceRef { schema, name, .. } => Err(DbError::Internal(format!(
                 "sequence reference {schema}.{name} reached scalar evaluation unresolved"
             ))),
@@ -260,6 +263,7 @@ impl BoundExpr {
             },
             Self::Column { data_type, .. }
             | Self::BindSlot { data_type, .. }
+            | Self::Outer { data_type, .. }
             | Self::RuntimeSlot { data_type, .. } => data_type.clone(),
             Self::ScalarSubqueryEval { data_type, .. } => data_type.clone(),
             Self::Unary { op, expr } => match op {
@@ -549,6 +553,7 @@ pub fn child_exprs(expr: &BoundExpr) -> Vec<&BoundExpr> {
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
         | BoundExpr::RuntimeSlot { .. }
+        | BoundExpr::Outer { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::AggregateRef(_) => Vec::new(),
     }
@@ -711,12 +716,13 @@ pub fn contains_sequence_ref(expr: &BoundExpr) -> bool {
     child_exprs(expr).into_iter().any(contains_sequence_ref)
 }
 
-/// True when the expression tree contains any deferred `BindSlot` reference.
-pub fn contains_bind_slot(expr: &BoundExpr) -> bool {
-    if matches!(expr, BoundExpr::BindSlot { .. }) {
+/// True when the expression tree contains a value only known once the program
+/// is opened: a bind or an outer column.
+pub fn contains_open_value(expr: &BoundExpr) -> bool {
+    if matches!(expr, BoundExpr::BindSlot { .. } | BoundExpr::Outer { .. }) {
         return true;
     }
-    child_exprs(expr).into_iter().any(contains_bind_slot)
+    child_exprs(expr).into_iter().any(contains_open_value)
 }
 
 /// Distinct sequence identities referenced with `NEXTVAL`, in first-use
@@ -802,6 +808,7 @@ pub fn materialize_sequence_refs(
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
         | BoundExpr::RuntimeSlot { .. }
+        | BoundExpr::Outer { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::AggregateRef(_) => {
             expr.clone()

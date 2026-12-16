@@ -15,6 +15,7 @@ pub fn map_bound_children(
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }
         | BoundExpr::RuntimeSlot { .. }
+        | BoundExpr::Outer { .. }
         | BoundExpr::Column { .. }
         | BoundExpr::SequenceRef { .. }
         | BoundExpr::ScalarSubquery { .. }

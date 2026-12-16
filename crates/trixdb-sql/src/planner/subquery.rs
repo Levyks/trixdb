@@ -8,7 +8,7 @@ use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSub
 use trixdb_ir::expr::{BoundExpr, SubqueryHandle};
 use crate::expr::ScalarSubqueryCapture;
 
-use super::{ReadContext, analyze_query_column_usage, bind};
+use super::{QueryProgram, ReadContext, analyze_query_column_usage, bind};
 
 /// Whether an AST expression contains a subquery anywhere.
 pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
@@ -114,8 +114,24 @@ pub(crate) fn build_subquery_specs(
             slots: None,
         };
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect);
-        let probe_logical = bind::bind_query(&capture.query, &probe_ctx, &probe_usage)?;
-        let probe_schema = probe_logical.output_schema;
+        let cache_disabled = ctx.instr.as_ref().is_some_and(|i| i.controls.disable_cache);
+        // A bind error here is reported by the ordinary probe below.
+        let program = if cache_disabled {
+            None
+        } else {
+            QueryProgram::compile(&capture.query, &probe_ctx, &probe_usage)
+                .ok()
+                .flatten()
+                .map(std::sync::Arc::new)
+        };
+        let (probe_schema, outer_read) = match &program {
+            Some(program) => (program.output_schema().to_vec(), program.is_correlated()),
+            None => {
+                let logical = bind::bind_query(&capture.query, &probe_ctx, &probe_usage)?;
+                let outer_read = used_outer.load(std::sync::atomic::Ordering::Relaxed);
+                (logical.output_schema, outer_read)
+            }
+        };
         if routine.is_none() && !capture.first_row_only && probe_schema.len() != 1 {
             return Err(DbError::SubqueryTooManyColumns {
                 found: probe_schema.len(),
@@ -125,7 +141,7 @@ pub(crate) fn build_subquery_specs(
             Some((name, _)) => crate::routine::return_type(ctx.catalog, ctx.config, name)?,
             None => probe_schema[0].data_type.clone(),
         };
-        let correlated = routine.is_some() || used_outer.load(std::sync::atomic::Ordering::Relaxed);
+        let correlated = routine.is_some() || outer_read;
         let simple_plan = if routine.is_some() || capture.list || ctx.instr.as_ref().is_some_and(|i| i.controls.force_base_scan) {
             None
         } else {
@@ -147,6 +163,7 @@ pub(crate) fn build_subquery_specs(
             first_row_only: capture.first_row_only,
             list: capture.list,
             column_usage: probe_usage,
+            program,
             simple_plan,
             routine: routine.map(|(name, _)| name),
         });
@@ -170,6 +187,10 @@ pub(crate) fn subquery_runtime(ctx: &ReadContext<'_, '_>) -> Result<ScalarSubque
         layout: ctx.layout.clone(),
         cancel: ctx.cancel.clone(),
         rights: ctx.rights.clone(),
+        slots: match ctx.slots {
+            Some(slots) => slots.clone(),
+            None => crate::session::execute::capture_runtime_frame(ctx.config),
+        },
     })
 }
 

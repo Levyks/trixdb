@@ -3,9 +3,9 @@
 //! The executor owns demand-driven evaluation order, uncorrelated caching,
 //! cancellation and budgets (`executor::ScalarSubqueryEvaluator`). Everything
 //! that needs the parser AST, the planner, the simple-select fast path or the
-//! stored-routine host lives here: the captured query is re-planned per outer
-//! row with outer references substituted from the row itself, at documented
-//! re-plan cost, unless a precompiled simple plan covers it.
+//! stored-routine host lives here. A captured query is compiled once into a
+//! program whose outer references are filled from each outer row; a query the
+//! binder cannot compile is re-planned from its syntax tree per row.
 //!
 //! Consistency: every evaluation plans and scans through the statement's
 //! pinned catalog and frozen read view, so all rows observe one read view.
@@ -33,11 +33,12 @@ pub struct ScalarSubqueryRuntime {
     pub cancel: trixdb_core::cancel::Cancel,
     /// The rights stored functions this statement calls run under.
     pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
+    /// Session values shared by every evaluation of the statement.
+    pub(crate) slots: trixdb_ir::RuntimeSlotFrame,
 }
 
-/// One scalar subquery captured in a projection: the original query AST
-/// (correlation is resolved at bind time inside re-planning, never by text
-/// rewriting), the input-row scope it correlates against, the probed output
+/// One scalar subquery captured in a projection: the original query AST, its
+/// compiled program, the input-row scope it correlates against, the probed output
 /// type, and whether probe binding observed any outer reference — the
 /// uncorrelated case evaluates once and caches.
 pub struct ScalarSubquerySpec {
@@ -53,6 +54,9 @@ pub struct ScalarSubquerySpec {
     /// Precomputed AST column-usage analysis so fallback re-planning never
     /// re-walks the subquery AST per outer row.
     pub(crate) column_usage: crate::planner::QueryColumnUsage,
+    /// The query compiled once for every outer row; `None` when its shape
+    /// depends on the row or the execution.
+    pub(crate) program: Option<std::sync::Arc<crate::planner::QueryProgram>>,
     /// Precompiled value-independent plan for simple single-table correlated
     /// or uncorrelated subqueries (zero AST re-analysis or re-planning per row).
     pub(crate) simple_plan: Option<std::sync::Arc<crate::simple_plan::SimpleSelectPlan>>,
@@ -62,6 +66,17 @@ pub struct ScalarSubquerySpec {
 }
 
 impl ScalarSubquerySpec {
+    /// Operators over this subquery for the outer row carried by `ctx`.
+    pub(crate) fn open(
+        &self,
+        ctx: &crate::planner::ReadContext<'_, '_>,
+    ) -> Result<crate::planner::PlannedQuery, DbError> {
+        match &self.program {
+            Some(program) if program.is_current(ctx.catalog.generation()) => program.open(ctx),
+            _ => crate::planner::plan_query_with_column_usage(&self.query, ctx, &self.column_usage),
+        }
+    }
+
     /// The executor-visible shape of this slot.
     pub(crate) fn shape(&self) -> crate::executor::SubqueryShape {
         crate::executor::SubqueryShape {
@@ -73,8 +88,7 @@ impl ScalarSubquerySpec {
     }
 }
 
-/// The AST-replanning implementation of the subquery port. Per D1 this is
-/// interim: it is replaced by compiled sub-plans once G16 lands.
+/// The engine implementation of the subquery port.
 pub(crate) struct AstSubqueryRunner {
     specs: Vec<ScalarSubquerySpec>,
     runtime: ScalarSubqueryRuntime,
@@ -140,10 +154,9 @@ impl SubqueryRunner for AstSubqueryRunner {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
-            slots: None,
+            slots: Some(&self.runtime.slots),
         };
-        let planned =
-            crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+        let planned = spec.open(&ctx)?;
         let mut exec = planned.exec;
         while let Some(row) = exec.next_row()? {
             sink(row)?;
@@ -209,10 +222,9 @@ impl SubqueryRunner for AstSubqueryRunner {
             pending_stat_churn: None,
             for_update: None,
             cte_rows: &[],
-            slots: None,
+            slots: Some(&self.runtime.slots),
         };
-        let planned =
-            crate::planner::plan_query_with_column_usage(&spec.query, &ctx, &spec.column_usage)?;
+        let planned = spec.open(&ctx)?;
         let mut exec = planned.exec;
         let first = exec.next_row()?;
         if let Some(routine) = &spec.routine {

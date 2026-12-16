@@ -457,7 +457,7 @@ fn fetch_window(
     let count = match &fetch.quantity {
         Some(expr) if fetch.percent => {
             let bound = binder.bind(expr, &Scope::default())?;
-            if binder.defer_binds && trixdb_ir::expr::contains_bind_slot(&bound) {
+            if binder.defer_binds && trixdb_ir::expr::contains_open_value(&bound) {
                 binder.template_uncacheable = true;
                 return Ok(None);
             }
@@ -524,7 +524,7 @@ fn limit_offset(query: &Query, binder: &mut Binder<'_>) -> Result<(Option<u64>, 
 
 fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Result<u64, DbError> {
     let bound = binder.bind(expr, &Scope::default())?;
-    if binder.defer_binds && trixdb_ir::expr::contains_bind_slot(&bound) {
+    if binder.defer_binds && trixdb_ir::expr::contains_open_value(&bound) {
         binder.template_uncacheable = true;
         return Ok(0);
     }
@@ -1822,12 +1822,28 @@ fn bind_lateral_join<'t>(
         left_rows.push(row);
     }
 
+    // Compiled once and opened per left row; a shape the binder cannot
+    // compile is planned from its syntax tree for each row.
+    let program = super::QueryProgram::compile(subquery, &probe_ctx, &usage)
+        .ok()
+        .flatten();
     let mut joined = Vec::new();
     for left_row in left_rows {
         ctx.cancel.check()?;
         let outer = std::sync::Arc::new(left_row.values.clone());
         let row_ctx = ctx.with_subquery_outer(Some((left.scope.clone(), Some(outer))));
-        let (_, right_rows) = super::collect_planned(subquery, &row_ctx)?;
+        let (_, right_rows) = match &program {
+            Some(program) => {
+                let planned = program.open(&row_ctx)?;
+                if planned.deferred.is_some() {
+                    return Err(DbError::Internal(
+                        "sequence-carrying LATERAL subquery reached the row loop".into(),
+                    ));
+                }
+                crate::executor::collect(planned.exec)?
+            }
+            None => super::collect_planned(subquery, &row_ctx)?,
+        };
         let mut matched = false;
         for right_row in right_rows {
             let mut values = left_row.values.clone();

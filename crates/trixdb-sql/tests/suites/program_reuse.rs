@@ -126,3 +126,33 @@ fn a_statement_clock_is_not_compiled_into_a_program() {
     assert_eq!(stats.program_uncacheable, 1);
     assert_eq!(stats.program_opens, 0);
 }
+
+/// Correlated, uncorrelated and lateral subqueries compile their body once;
+/// every outer row opens it with that row's values.
+const SUBQUERIES: [&str; 4] = [
+    "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.aid = a.id AND b.id >= ?) FROM a ORDER BY a.id",
+    "SELECT a.id FROM a WHERE a.id IN (SELECT b.aid FROM b WHERE b.id > a.grp + ?) ORDER BY a.id",
+    "SELECT a.id, (SELECT MAX(b.id + a.grp) FROM b WHERE b.aid <= ?) FROM a ORDER BY a.id",
+    "SELECT a.id, t.n FROM a CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM b WHERE b.aid = a.id AND b.id > ?) t ORDER BY a.id",
+];
+
+#[test]
+fn compiled_subqueries_match_planning_each_outer_row_from_the_syntax_tree() {
+    let engine = Engine::in_memory().unwrap();
+    let mut cached = seed(&engine);
+    let mut fresh = engine.session(SessionConfig::oracle());
+    fresh.set_plan_controls(PlanControls {
+        disable_cache: true,
+        ..PlanControls::default()
+    });
+    for sql in SUBQUERIES {
+        for value in binds() {
+            let binds = [value];
+            assert_eq!(
+                rows(&mut cached, sql, &binds),
+                rows(&mut fresh, sql, &binds),
+                "{sql} {binds:?}"
+            );
+        }
+    }
+}
