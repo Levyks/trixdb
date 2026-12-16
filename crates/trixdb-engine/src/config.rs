@@ -364,7 +364,7 @@ impl LanguageState {
     }
 
     /// The value of the system variable `name` (upper-case, without `@@`).
-    pub(crate) fn system_variable(&self, name: &str) -> Result<Value, DbError> {
+    pub fn system_variable(&self, name: &str) -> Result<Value, DbError> {
         trixdb_dialect_mysql::variables::system_variable(
             &trixdb_dialect_mysql::variables::SessionValues {
                 assigned: &self.system_variables,
@@ -376,8 +376,8 @@ impl LanguageState {
     }
 
     /// The frontend this state speaks.
-    pub fn frontend(&self) -> crate::dialect::Frontend {
-        crate::dialect::Frontend::for_dialect(self.dialect)
+    pub fn frontend(&self) -> &'static dyn crate::dialect::FrontendOps {
+        crate::dialect::frontend_ops(self.dialect)
     }
 
     /// The semantics of the frontend this state speaks.

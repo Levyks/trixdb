@@ -292,7 +292,8 @@ class SpecTests(unittest.TestCase):
         "executor": ["core", "ir", "rowstore", "catalog", "storage"],
         "dialect-oracle": ["core", "ir", "catalog"], "dialect-mysql": ["core", "ir", "catalog"],
         "engine": ["core", "storage", "catalog", "ir", "rowstore", "planner", "executor", "dialect-oracle", "dialect-mysql"],
-        "server": ["engine", "core"], "facade": ["engine", "core", "server"],
+        "sql-frontend": ["engine", "core", "storage", "catalog", "ir", "rowstore", "planner", "executor", "frontend-support", "dialect-oracle", "dialect-mysql"],
+        "server": ["engine", "core", "sql-frontend"], "facade": ["engine", "core", "server", "sql-frontend"],
     }
     EXTRA_COMPONENTS = {"frontend-support", "sql-monolith", "observer"}
     EXTRA_EDGES = {("dialect-oracle", "frontend-support"), ("dialect-mysql", "frontend-support"),

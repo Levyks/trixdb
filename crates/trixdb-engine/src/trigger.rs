@@ -24,14 +24,14 @@ use trixdb_rowstore::values::coerce_column;
 /// The parsed header of a stored trigger, compiled once per catalog
 /// definition: replacing or dropping the trigger discards it with the
 /// definition (G13.B).
-pub(crate) fn header(unit: &ProgramUnitDef) -> Result<Arc<TriggerHeader>, DbError> {
+pub fn header(unit: &ProgramUnitDef) -> Result<Arc<TriggerHeader>, DbError> {
     unit.compiled
         .get_or_try_init(|| trixdb_dialect_oracle::plsql::parse_trigger(&unit.source))
 }
 
 /// Runs one trigger body against row images given as `(COLUMN, value)` pairs
 /// and returns the `NEW` image the body left behind.
-pub(crate) trait TriggerDriver {
+pub trait TriggerDriver {
     /// `unit` is the persisted trigger definition: its body always runs with
     /// that schema's rights under its captured creation context.
     fn run(
@@ -109,7 +109,7 @@ impl TriggerIndex {
 }
 
 /// The triggers defined on one table and the driver that runs them.
-pub(crate) struct TableTriggers<'a> {
+pub struct TableTriggers<'a> {
     driver: &'a dyn TriggerDriver,
     /// Each trigger with the persisted definition that owns it.
     list: Arc<Triggers>,
@@ -118,7 +118,7 @@ pub(crate) struct TableTriggers<'a> {
 impl<'a> TableTriggers<'a> {
     /// The triggers on `table`, or `None` when it has none or the caller has
     /// no driver to run them.
-    pub(crate) fn for_table(
+    pub fn for_table(
         driver: Option<&'a dyn TriggerDriver>,
         catalog: &CatalogState,
         table: &TableDef,
@@ -136,10 +136,7 @@ impl<'a> TableTriggers<'a> {
         }))
     }
 
-    pub(crate) fn observe_sequences(
-        &self,
-        currval: &mut trixdb_executor::seqproj::SequenceCurrval,
-    ) {
+    pub fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
         let allocated = currval.take_fresh();
         if !allocated.is_empty() {
             self.driver.observe_sequences(allocated);
@@ -163,7 +160,7 @@ impl<'a> TableTriggers<'a> {
     }
 
     /// Fire the statement-level triggers of `timing`.
-    pub(crate) fn statement(
+    pub fn statement(
         &self,
         txn: &mut Transaction,
         table: &TableDef,
@@ -185,7 +182,7 @@ impl<'a> TableTriggers<'a> {
     /// Fire the row triggers of `timing`. `new` may be rewritten by `BEFORE`
     /// triggers; `old` and `new` are the full physical rows.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn row(
+    pub fn row(
         &self,
         txn: &mut Transaction,
         table: &TableDef,
@@ -236,11 +233,7 @@ impl<'a> TableTriggers<'a> {
 }
 
 /// Trigger definitions attached to `schema.table`.
-pub(crate) fn triggers_on(
-    catalog: &CatalogState,
-    schema: &str,
-    table: &str,
-) -> Vec<Arc<ProgramUnitDef>> {
+pub fn triggers_on(catalog: &CatalogState, schema: &str, table: &str) -> Vec<Arc<ProgramUnitDef>> {
     TriggerIndex::of(catalog)
         .get(schema, table)
         .map(|list| list.iter().map(|(_, unit)| Arc::clone(unit)).collect())
@@ -249,19 +242,19 @@ pub(crate) fn triggers_on(
 
 /// Whether a write to `schema.table` has to take the trigger-aware row path: a
 /// trigger targets it, or one does not parse (that path reports the error).
-pub(crate) fn may_fire_on(catalog: &CatalogState, schema: &str, table: &str) -> bool {
+pub fn may_fire_on(catalog: &CatalogState, schema: &str, table: &str) -> bool {
     let index = TriggerIndex::of(catalog);
     !index.unparsed.is_empty() || index.get(schema, table).is_some()
 }
 
 /// Whether the cut holds any trigger at all.
-pub(crate) fn any_triggers(catalog: &CatalogState) -> bool {
+pub fn any_triggers(catalog: &CatalogState) -> bool {
     let index = TriggerIndex::of(catalog);
     !index.unparsed.is_empty() || !index.by_table.is_empty()
 }
 
 /// Wrap one table's triggers as the DML-owned trigger port.
-pub(crate) fn table_triggers<'a>(
+pub fn table_triggers<'a>(
     driver: &'a dyn TriggerDriver,
     catalog: &CatalogState,
     table: &TableDef,

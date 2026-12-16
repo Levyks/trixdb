@@ -4,7 +4,7 @@
  "g42_requirement": "G42 runs the graph check with no exceptions: this file must be empty then.",
  "max": {
   "package-edge": 0,
-  "external-dependency": 1,
+  "external-dependency": 0,
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
@@ -14,17 +14,7 @@
   "unmapped-package": 0,
   "facade-reexport": 0
  },
- "exceptions": [
-  {
-   "id": "external-dependency:trixdb-engine->sqlparser",
-   "category": "external-dependency",
-   "from": "trixdb-engine",
-   "to": "sqlparser",
-   "owner_goal": "G17",
-   "removal_milestone": "G17 complete: remaining cross-component references removed",
-   "reason": "parser crate below the compiler (component engine)"
-  }
- ],
+ "exceptions": [],
  "epoch": 7,
  "resets": [
   {

@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use trixdb_engine::controls::PlanControls;
+use trixdb_sql::controls::PlanControls;
 
 use crate::observe::Dialect;
 

@@ -1,0 +1,61 @@
+[package]
+name = "trixdb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Parser-aware TrixDB SQL frontend layer: parsing, binding, planning, session orchestration, DDL/DML execution and protocol-facing results"
+
+[features]
+default = ["redb"]
+redb = ["trixdb-storage/redb", "trixdb-engine/redb"]
+# Diagnostic-only grouped layout prototypes, not compiled into normal builds.
+grouped-layouts = ["redb", "trixdb-storage/grouped-layouts", "trixdb-engine/grouped-layouts"]
+test-support = ["trixdb-engine/test-support"]
+join-profile = ["trixdb-storage/join-profile", "trixdb-engine/join-profile"]
+
+[dependencies]
+trixdb-engine.workspace = true
+trixdb-core.workspace = true
+trixdb-frontend-support.workspace = true
+trixdb-storage.workspace = true
+trixdb-catalog.workspace = true
+trixdb-ir.workspace = true
+trixdb-rowstore.workspace = true
+trixdb-planner.workspace = true
+trixdb-executor.workspace = true
+trixdb-dialect-oracle.workspace = true
+trixdb-dialect-mysql.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+pbkdf2.workspace = true
+rand.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+regex = "1"
+postcard.workspace = true
+serde.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+# Per-instance commit fault injection for the bootstrap atomicity test.
+trixdb-storage = { workspace = true, features = ["fault-injection"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
+[[example]]
+name = "join_lab"
+required-features = ["test-support"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "integration_test_support"
+path = "tests/integration_test_support.rs"
+required-features = ["test-support"]

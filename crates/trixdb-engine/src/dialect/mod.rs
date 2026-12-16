@@ -15,30 +15,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, OnceLock};
 use trixdb_core::{DbError, Dialect, Value};
 
-/// Closed dispatch over the supported SQL frontends (G14.B).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Frontend {
-    Oracle(trixdb_dialect_oracle::OracleProfile),
-    MySql(trixdb_dialect_mysql::MysqlProfile),
-}
-
-impl Frontend {
-    pub fn for_dialect(dialect: Dialect) -> Self {
-        match dialect {
-            Dialect::Oracle => Self::Oracle(trixdb_dialect_oracle::OracleProfile::default()),
-            Dialect::MySql => Self::MySql(trixdb_dialect_mysql::MysqlProfile::default()),
-        }
-    }
-}
-
-static ORACLE_FRONTEND: OnceLock<Frontend> = OnceLock::new();
-static MYSQL_FRONTEND: OnceLock<Frontend> = OnceLock::new();
+static ORACLE_FRONTEND: OnceLock<trixdb_dialect_oracle::OracleProfile> = OnceLock::new();
+static MYSQL_FRONTEND: OnceLock<trixdb_dialect_mysql::MysqlProfile> = OnceLock::new();
 
 /// The static frontend implementation of `dialect`.
 pub fn frontend_ops(dialect: Dialect) -> &'static dyn FrontendOps {
     match dialect {
-        Dialect::Oracle => ORACLE_FRONTEND.get_or_init(|| Frontend::for_dialect(Dialect::Oracle)),
-        Dialect::MySql => MYSQL_FRONTEND.get_or_init(|| Frontend::for_dialect(Dialect::MySql)),
+        Dialect::Oracle => {
+            ORACLE_FRONTEND.get_or_init(trixdb_dialect_oracle::OracleProfile::default)
+        }
+        Dialect::MySql => MYSQL_FRONTEND.get_or_init(trixdb_dialect_mysql::MysqlProfile::default),
     }
 }
 
@@ -253,7 +239,7 @@ impl BindConfig for CreationBinding {
 
 /// Byte span of a missing object name in stored SQL under `dialect`.
 pub fn source_span(sql: &str, dialect: Dialect, error: &trixdb_core::DbError) -> trixdb_core::Span {
-    Frontend::for_dialect(dialect).source_span(sql, error)
+    frontend_ops(dialect).source_span(sql, error)
 }
 
 /// Split normalized name parts into `(schema, object)`.
@@ -265,72 +251,10 @@ pub fn resolve_schema_name(parts: &[String], config: &dyn BindConfig) -> (String
 
 /// Normalize an already available identifier string to its canonical lookup key.
 pub fn fold_unquoted(name: &str, dialect: Dialect) -> String {
-    Frontend::for_dialect(dialect).fold_unquoted(name)
+    frontend_ops(dialect).fold_unquoted(name)
 }
 
 /// Convenience helper retaining closed semantics dispatch for callers.
 pub fn semantics_for(dialect: Dialect) -> DialectSemantics {
-    Frontend::for_dialect(dialect).semantics()
-}
-
-#[cfg(test)]
-mod stored_text_tests {
-    use super::*;
-
-    fn written(source: &str, name: Option<&str>, expr_sql: &str) -> String {
-        let frontend = Frontend::for_dialect(Dialect::Oracle);
-        let expr = frontend.parse_scalar_expression(expr_sql).unwrap();
-        frontend.expression_text(source, name, &expr)
-    }
-
-    #[test]
-    fn defaults_and_checks_keep_the_written_text() {
-        let sql = "CREATE TABLE t (a NUMBER DEFAULT 1  +  /* one */ 2 NOT NULL, \
-                   b NUMBER DEFAULT 1+2, CONSTRAINT c CHECK (a>0   AND b>0))";
-        assert_eq!(written(sql, Some("A"), "1 + 2"), "1  +  /* one */ 2");
-        assert_eq!(written(sql, Some("B"), "1 + 2"), "1+2");
-        assert_eq!(written(sql, Some("C"), "a > 0 AND b > 0"), "a>0   AND b>0");
-    }
-
-    #[test]
-    fn view_text_is_the_written_query() {
-        let parsed = crate::parser::parse_statement(
-            "CREATE VIEW v (x) AS select   '\u{fffd}',  q'[;]' /* kept */ from dual",
-            Dialect::Oracle,
-        )
-        .unwrap();
-        let sqlparser::ast::Statement::CreateView(view) = &parsed.statement else {
-            panic!("expected a view");
-        };
-        let frontend = Frontend::for_dialect(Dialect::Oracle);
-        assert_eq!(
-            frontend.view_query_text(&parsed.original_sql, &view.query),
-            "select   '\u{fffd}',  q'[;]' /* kept */ from dual"
-        );
-    }
-
-    #[test]
-    fn binding_config_ports_preserve_frontend_and_view_scope() {
-        let creation = trixdb_catalog::CreationContext::new(Dialect::Oracle, "OWNER", true);
-        let caller = crate::config::LanguageState::mysql();
-        let binding = creation_binding(&creation);
-        assert_eq!(binding.dialect(), Dialect::Oracle);
-        assert_eq!(binding.schema(), "OWNER");
-        assert!(binding.empty_string_as_null());
-        assert_eq!(binding.frontend().fold_unquoted("ab"), "AB");
-
-        let view = caller.view_binding(&creation);
-        assert_eq!(view.dialect(), Dialect::Oracle);
-        assert_eq!(view.schema(), "OWNER");
-        assert!(view.empty_string_as_null());
-        let default = caller.caller_binding(&creation);
-        assert_eq!(default.dialect(), Dialect::Oracle);
-        assert_eq!(default.schema(), "OWNER");
-        assert_eq!(default.user(), caller.user());
-    }
-
-    #[test]
-    fn a_definition_absent_from_the_text_is_formatted() {
-        assert_eq!(written("ALTER TABLE t ADD a NUMBER", None, "7"), "7");
-    }
+    frontend_ops(dialect).semantics()
 }

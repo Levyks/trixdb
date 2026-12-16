@@ -3,7 +3,7 @@
 
 use trixdb_core::domain::Domain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Decimal, OwnedBind, Row, Value};
-use trixdb_engine::{
+use trixdb_sql::{
     BoundParam, FetchLimits, FetchedBatch, Outcome, QueryCursor, Session, StatementRef,
 };
 

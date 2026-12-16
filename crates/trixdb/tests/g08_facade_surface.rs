@@ -31,7 +31,7 @@ fn only_the_public_surface_crates_are_reexported() {
         assert!(
             [
                 "trixdb_core",
-                "trixdb_engine",
+                "trixdb_sql",
                 "trixdb_server_tns",
                 "trixdb_server_mysql",
                 "typed",

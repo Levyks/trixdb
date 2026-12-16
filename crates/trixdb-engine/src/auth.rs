@@ -37,10 +37,10 @@ pub enum AccessMode {
 /// verifier record no longer is the one the lease was issued for.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PrincipalLease {
-    pub(crate) engine_id: u64,
-    pub(crate) id: u64,
-    pub(crate) name: String,
-    pub(crate) credential_version: [u8; 32],
+    pub engine_id: u64,
+    pub id: u64,
+    pub name: String,
+    pub credential_version: [u8; 32],
 }
 
 impl PrincipalLease {
@@ -90,11 +90,11 @@ impl fmt::Debug for OracleVerifier {
 /// succeeds, yields the [`PrincipalLease`] that opens the session.
 #[derive(Clone)]
 pub struct LoginTicket {
-    pub(crate) engine_id: u64,
-    pub(crate) id: u64,
-    pub(crate) name: String,
-    pub(crate) credential_version: [u8; 32],
-    pub(crate) verifiers: PasswordVerifiers,
+    pub engine_id: u64,
+    pub id: u64,
+    pub name: String,
+    pub credential_version: [u8; 32],
+    pub verifiers: PasswordVerifiers,
 }
 
 impl LoginTicket {

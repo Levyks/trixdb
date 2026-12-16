@@ -558,20 +558,20 @@ fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {
 /// and text all come from the MySQL renderer.
 pub(crate) fn wire_error(error: &DbError, phase: Phase) -> (ErrorKind, Vec<u8>) {
     let diagnostic =
-        trixdb_engine::mysql::diagnose(error, &FaultContext::in_phase(phase), &Default::default());
+        trixdb_sql::mysql::diagnose(error, &FaultContext::in_phase(phase), &Default::default());
     (kind_for(diagnostic.code), diagnostic.text.into_bytes())
 }
 
 /// The protocol error for a fault: the condition rendered with the phase and
 /// failing row it carries.
 pub(crate) fn wire_fault(fault: &trixdb_core::Fault) -> (ErrorKind, Vec<u8>) {
-    let diagnostic = trixdb_engine::mysql::render(fault, &Default::default());
+    let diagnostic = trixdb_sql::mysql::render(fault, &Default::default());
     (kind_for(diagnostic.code), diagnostic.text.into_bytes())
 }
 
 fn kind_for(code: u32) -> ErrorKind {
     match u16::try_from(code) {
-        Ok(code) if trixdb_engine::mysql::EMITTED_CODES.contains(&code) => ErrorKind::from(code),
+        Ok(code) if trixdb_sql::mysql::EMITTED_CODES.contains(&code) => ErrorKind::from(code),
         _ => ErrorKind::ER_UNKNOWN_ERROR,
     }
 }
@@ -581,7 +581,7 @@ mod wire_tests {
     use super::*;
 
     fn emitted() -> &'static [u16] {
-        trixdb_engine::mysql::EMITTED_CODES
+        trixdb_sql::mysql::EMITTED_CODES
     }
 
     #[test]
@@ -597,7 +597,7 @@ mod wire_tests {
     #[test]
     fn library_sqlstate_agrees_with_the_renderer() {
         for code in emitted() {
-            let ours = trixdb_engine::mysql::sqlstate(*code);
+            let ours = trixdb_sql::mysql::sqlstate(*code);
             let library = std::str::from_utf8(ErrorKind::from(*code).sqlstate()).unwrap();
             assert_eq!(ours, library, "SQLSTATE for {code}");
         }

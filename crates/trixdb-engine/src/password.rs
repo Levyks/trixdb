@@ -42,7 +42,7 @@ impl fmt::Debug for PasswordVerifiers {
 }
 
 impl PasswordVerifiers {
-    pub(crate) fn derive(password: &Password) -> Self {
+    pub fn derive(password: &Password) -> Self {
         let mut salt_11g = [0; 16];
         let mut salt_12c = [0; 16];
         rand::thread_rng().fill_bytes(&mut salt_11g);
@@ -93,7 +93,7 @@ impl PasswordVerifiers {
 
 /// Whether `scramble` proves knowledge of the password whose double SHA-1 is
 /// `stored`: `scramble = SHA1(pw) XOR SHA1(salt || SHA1(SHA1(pw)))`.
-pub(crate) fn native_password_matches(stored: &[u8; 20], salt: &[u8], scramble: &[u8]) -> bool {
+pub fn native_password_matches(stored: &[u8; 20], salt: &[u8], scramble: &[u8]) -> bool {
     if scramble.len() != 20 {
         return false;
     }
@@ -112,13 +112,13 @@ pub(crate) fn native_password_matches(stored: &[u8; 20], salt: &[u8], scramble: 
 }
 
 /// `SHA1(SHA1(password))`, the stored form `mysql_native_password` checks.
-pub(crate) fn native_password_stored(password: &[u8]) -> [u8; 20] {
+pub fn native_password_stored(password: &[u8]) -> [u8; 20] {
     Sha1::digest(Sha1::digest(password)).into()
 }
 
 /// Version of a stored verifier record: the SHA-256 of its exact bytes. Every
 /// derivation draws fresh salts, so each password change yields a new one.
-pub(crate) fn credential_version(record: &[u8]) -> [u8; 32] {
+pub fn credential_version(record: &[u8]) -> [u8; 32] {
     Sha256::digest(record).into()
 }
 
@@ -130,16 +130,16 @@ fn key_12c(password: &[u8], salt: &[u8], rounds: u32) -> [[u8; 32]; 2] {
 }
 
 /// Catalog key of the verifiers of the user with this id.
-pub(crate) fn password_key(user: u64) -> Vec<u8> {
+pub fn password_key(user: u64) -> Vec<u8> {
     let mut key = vec![META_PASSWORD];
     key.extend_from_slice(&user.to_be_bytes());
     key
 }
 
-pub(crate) fn encode_verifiers(verifiers: &PasswordVerifiers) -> Result<Vec<u8>, DbError> {
+pub fn encode_verifiers(verifiers: &PasswordVerifiers) -> Result<Vec<u8>, DbError> {
     postcard::to_allocvec(verifiers).map_err(|e| DbError::Internal(e.to_string()))
 }
 
-pub(crate) fn decode_verifiers(bytes: &[u8]) -> Result<PasswordVerifiers, DbError> {
+pub fn decode_verifiers(bytes: &[u8]) -> Result<PasswordVerifiers, DbError> {
     postcard::from_bytes(bytes).map_err(|e| DbError::Internal(e.to_string()))
 }

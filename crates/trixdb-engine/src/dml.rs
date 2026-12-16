@@ -18,7 +18,7 @@ use trixdb_executor::{
     remove_visible_row as delete_row_and_indexes,
 };
 pub use trixdb_frontend_support::dml::ValuesCell;
-pub(crate) use trixdb_frontend_support::dml::WriteExprs;
+pub use trixdb_frontend_support::dml::WriteExprs;
 use trixdb_frontend_support::dml::{
     BoundInsertAllPlan, BoundInsertAllTarget, BoundInsertInputs, BoundInsertTarget,
     BoundMergeClause as LoweredMergeClause, BoundMergeSource, DeletePlanSource,
@@ -33,24 +33,24 @@ use trixdb_planner::access::AccessTemplate;
 use trixdb_rowstore::values::{coerce_column, localize};
 
 /// What compiling one UPDATE or DELETE produces before the engine caches it.
-pub(crate) struct CompiledWriteProgram {
-    pub(crate) target: CompiledTarget,
-    pub(crate) captures: Vec<ScalarSubqueryCapture>,
-    pub(crate) exprs: WriteExprs,
+pub struct CompiledWriteProgram {
+    pub target: CompiledTarget,
+    pub captures: Vec<ScalarSubqueryCapture>,
+    pub exprs: WriteExprs,
     /// How candidate rows are read, decided with the program from the
     /// predicate's subquery-free conjuncts.
-    pub(crate) access: AccessTemplate,
+    pub access: AccessTemplate,
 }
 
 /// The candidate read of one execution. It narrows the rows visited; the whole
 /// predicate is still evaluated on each.
-pub(crate) struct CandidateAccess {
-    pub(crate) path: AccessPath,
-    pub(crate) partition_bounds: Vec<(trixdb_ir::CompareOp, i64)>,
+pub struct CandidateAccess {
+    pub path: AccessPath,
+    pub partition_bounds: Vec<(trixdb_ir::CompareOp, i64)>,
 }
 
 /// A resolved compiled write program as the executor sees it.
-pub(crate) trait DmlWriteProgram: Send + Sync {
+pub trait DmlWriteProgram: Send + Sync {
     fn target(&self) -> &CompiledTarget;
     fn as_any(&self) -> &dyn std::any::Any;
     fn has_subqueries(&self) -> bool;
@@ -74,7 +74,7 @@ pub(crate) trait DmlWriteProgram: Send + Sync {
 }
 
 /// Cache port the engine's statement slot implements for UPDATE/DELETE.
-pub(crate) trait DmlWriteProgramSlot {
+pub trait DmlWriteProgramSlot {
     fn resolve(
         &self,
         engine_id: u64,
@@ -86,12 +86,12 @@ pub(crate) trait DmlWriteProgramSlot {
 
 /// A bound expression evaluator that also resolves captured subqueries in a
 /// DML row loop.
-pub(crate) trait DmlSubqueryEval {
+pub trait DmlSubqueryEval {
     fn eval(&mut self, txn: &Transaction, expr: &BoundExpr, row: &Row) -> Result<Value, DbError>;
 }
 
 /// Request to plan one SQL source query for an INSERT/MERGE/INSERT ALL.
-pub(crate) struct DmlSourceQuery<'a> {
+pub struct DmlSourceQuery<'a> {
     pub txn: &'a Transaction,
     pub frozen: &'a std::sync::Arc<FrozenReadView>,
     pub catalog: &'a crate::catalog::CatalogState,
@@ -105,7 +105,7 @@ pub(crate) struct DmlSourceQuery<'a> {
 }
 
 /// Request to open a subquery evaluator bound to one statement's read view.
-pub(crate) struct DmlEvaluatorRequest<'a> {
+pub struct DmlEvaluatorRequest<'a> {
     pub frozen: &'a std::sync::Arc<FrozenReadView>,
     pub catalog: &'a crate::catalog::CatalogState,
     pub storage: Option<&'a Storage>,
@@ -117,7 +117,7 @@ pub(crate) struct DmlEvaluatorRequest<'a> {
 }
 
 /// Materialized rows (and optional deferred projection) of a DML source query.
-pub(crate) type DmlSourceRows = (
+pub type DmlSourceRows = (
     Vec<ColumnMeta>,
     Vec<Row>,
     Option<trixdb_executor::DeferredProjection>,
@@ -125,7 +125,7 @@ pub(crate) type DmlSourceRows = (
 
 /// Engine services the DML pipeline needs without naming engine modules:
 /// stored-definition notes, source-query planning and subquery evaluators.
-pub(crate) trait DmlSubqueryHost {
+pub trait DmlSubqueryHost {
     fn notes(&self) -> &dyn DefinitionNotes;
 
     fn plan_query(&self, request: DmlSourceQuery<'_>) -> Result<DmlSourceRows, DbError>;
@@ -148,7 +148,7 @@ pub(crate) trait DmlSubqueryHost {
 /// Trigger hooks the engine session supplies to the DML pipeline. The DML
 /// owner runs rows through triggers without importing the engine's trigger
 /// parser or session state.
-pub(crate) trait DmlTriggerHost {
+pub trait DmlTriggerHost {
     fn table_triggers<'t>(
         &'t self,
         catalog: &crate::catalog::CatalogState,
@@ -157,7 +157,7 @@ pub(crate) trait DmlTriggerHost {
 }
 
 /// The triggers defined on one table, already resolved for this catalog cut.
-pub(crate) trait DmlTableTriggers {
+pub trait DmlTableTriggers {
     fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval);
 
     fn statement(
@@ -210,27 +210,27 @@ pub struct WriteEnv<'a> {
     pub snapshot_seq: u64,
     pub retry_flag: Option<&'a std::sync::atomic::AtomicBool>,
     /// Runs trigger bodies; `None` where triggers do not apply.
-    pub(crate) triggers: Option<&'a dyn DmlTriggerHost>,
+    pub triggers: Option<&'a dyn DmlTriggerHost>,
     /// The statement's own slot for the zero-based row a multi-row loop is
     /// processing. `None` for nested trigger statements, whose inner rows are
     /// not rows of the statement the client sent.
-    pub(crate) fault_row: Option<&'a std::cell::Cell<Option<u64>>>,
+    pub fault_row: Option<&'a std::cell::Cell<Option<u64>>>,
     /// Engine-provided execution services: stored-function rights for nested
     /// evaluation, source-query planning and definition notes.
-    pub(crate) services: &'a dyn DmlSubqueryHost,
-    pub(crate) engine_id: u64,
+    pub services: &'a dyn DmlSubqueryHost,
+    pub engine_id: u64,
     /// Session values captured for this statement.
-    pub(crate) slots: &'a trixdb_ir::RuntimeSlotFrame,
+    pub slots: &'a trixdb_ir::RuntimeSlotFrame,
     /// Collects `RETURNING` rows; `None` when the caller has nowhere to
     /// receive them.
-    pub(crate) returning: Option<&'a std::cell::RefCell<Vec<Row>>>,
+    pub returning: Option<&'a std::cell::RefCell<Vec<Row>>>,
     /// Descriptors of the collected `RETURNING` columns.
-    pub(crate) returning_schema: &'a std::cell::RefCell<Vec<ColumnMeta>>,
+    pub returning_schema: &'a std::cell::RefCell<Vec<ColumnMeta>>,
 }
 
 impl<'a> WriteEnv<'a> {
     /// The stored-definition sink for bind failures in this statement.
-    pub(crate) fn notes(&self) -> &dyn DefinitionNotes {
+    pub fn notes(&self) -> &dyn DefinitionNotes {
         self.services.notes()
     }
 
@@ -259,14 +259,14 @@ impl<'a> WriteEnv<'a> {
     }
 
     /// Record the zero-based row the loop is processing.
-    pub(crate) fn note_row(&self, row: usize) {
+    pub fn note_row(&self, row: usize) {
         if let Some(slot) = self.fault_row {
             slot.set(Some(row as u64));
         }
     }
 
     /// The loop is past its rows: later failures are not row failures.
-    pub(crate) fn clear_row(&self) {
+    pub fn clear_row(&self) {
         if let Some(slot) = self.fault_row {
             slot.set(None);
         }
@@ -274,7 +274,7 @@ impl<'a> WriteEnv<'a> {
 
     /// Whether writes to `table_id` take row locks: only under READ
     /// COMMITTED, and never for the private rows of a temporary table.
-    pub(crate) fn row_locks(&self, table_id: u32) -> bool {
+    pub fn row_locks(&self, table_id: u32) -> bool {
         self.read_committed && self.catalog.temporary_scope(table_id).is_none()
     }
 }
@@ -284,7 +284,7 @@ impl<'a> WriteEnv<'a> {
 /// [`TableWriter`] adds triggers around this; the compiled batch driver, which
 /// runs only for trigger-free tables, calls it directly.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_row_effects_parts(
+pub fn insert_row_effects_parts(
     txn: &mut Transaction,
     storage: &Storage,
     catalog: &crate::catalog::CatalogState,
@@ -334,7 +334,7 @@ pub(crate) fn insert_row_effects_parts(
 
 /// Shared delete row effects: physical row/index removal and foreign-key
 /// removal bookkeeping. DELETE, MERGE delete, REPLACE and cascades share it.
-pub(crate) fn delete_row_effects(
+pub fn delete_row_effects(
     txn: &mut Transaction,
     table: &TableDef,
     partition: trixdb_core::PartitionId,
@@ -421,7 +421,7 @@ type DeferredImage = (Option<u64>, Vec<Value>);
 ///
 /// Callers select candidate rows before the first write. This type never
 /// re-evaluates a predicate over them.
-pub(crate) struct TableWriter<'a> {
+pub struct TableWriter<'a> {
     table: std::sync::Arc<TableDef>,
     constraints: crate::constraints::Statement<'a>,
     triggers: Option<Box<dyn DmlTableTriggers + 'a>>,
@@ -433,8 +433,8 @@ pub(crate) struct TableWriter<'a> {
 /// What writing one table takes that binding produces, reusable while the
 /// catalog cut it was bound against stands.
 #[derive(Clone)]
-pub(crate) struct CompiledTarget {
-    pub(crate) table: std::sync::Arc<TableDef>,
+pub struct CompiledTarget {
+    pub table: std::sync::Arc<TableDef>,
     constraints: std::sync::Arc<crate::constraints::TableConstraints>,
     virtuals: std::sync::Arc<VirtualColumns>,
     /// Columns whose assignment rules out an in-place payload rewrite.
@@ -459,10 +459,7 @@ impl CompiledTarget {
 }
 
 impl<'a> TableWriter<'a> {
-    pub(crate) fn new(
-        env: &WriteEnv<'a>,
-        table: std::sync::Arc<TableDef>,
-    ) -> Result<Self, DbError> {
+    pub fn new(env: &WriteEnv<'a>, table: std::sync::Arc<TableDef>) -> Result<Self, DbError> {
         Self::compiled(
             env,
             CompiledTarget::compile(env.catalog, table, env.notes())?,
@@ -489,7 +486,7 @@ impl<'a> TableWriter<'a> {
     /// Check primary and unique keys when the statement finishes instead of
     /// row by row, as Oracle's immediate constraints do: every replaced image
     /// leaves before any new one is stored.
-    pub(crate) fn defer_uniqueness(&mut self, defer: bool) {
+    pub fn defer_uniqueness(&mut self, defer: bool) {
         self.deferred = defer.then(Vec::new);
     }
 
@@ -516,21 +513,18 @@ impl<'a> TableWriter<'a> {
         Ok(())
     }
 
-    pub(crate) fn table(&self) -> &std::sync::Arc<TableDef> {
+    pub fn table(&self) -> &std::sync::Arc<TableDef> {
         &self.table
     }
 
     /// Call once a row's sequence values are allocated, before its triggers.
-    pub(crate) fn observe_sequences(
-        &self,
-        currval: &mut trixdb_executor::seqproj::SequenceCurrval,
-    ) {
+    pub fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval) {
         if let Some(triggers) = &self.triggers {
             triggers.observe_sequences(currval);
         }
     }
 
-    pub(crate) fn before_statement(
+    pub fn before_statement(
         &self,
         txn: &mut Transaction,
         event: TriggerEvent,
@@ -544,7 +538,7 @@ impl<'a> TableWriter<'a> {
         }
     }
 
-    pub(crate) fn after_statement(
+    pub fn after_statement(
         &self,
         txn: &mut Transaction,
         event: TriggerEvent,
@@ -560,7 +554,7 @@ impl<'a> TableWriter<'a> {
 
     /// Run BEFORE INSERT row triggers over a prepared row and revalidate what
     /// they may have changed.
-    pub(crate) fn before_insert(
+    pub fn before_insert(
         &self,
         txn: &mut Transaction,
         row: &mut Vec<Value>,
@@ -583,7 +577,7 @@ impl<'a> TableWriter<'a> {
 
     /// Store a row that passed [`Self::before_insert`] and run AFTER INSERT
     /// row triggers.
-    pub(crate) fn insert(
+    pub fn insert(
         &mut self,
         txn: &mut Transaction,
         env: &WriteEnv<'_>,
@@ -618,7 +612,7 @@ impl<'a> TableWriter<'a> {
     }
 
     /// Lock an already selected row under READ COMMITTED.
-    pub(crate) fn lock_existing(
+    pub fn lock_existing(
         &self,
         txn: &mut Transaction,
         env: &WriteEnv<'_>,
@@ -643,7 +637,7 @@ impl<'a> TableWriter<'a> {
     /// The image to mutate for a selected row. A trigger of this statement may
     /// have rewritten or removed it since selection, and applying the selected
     /// image then would leave stale index entries. `None` means the row is gone.
-    pub(crate) fn current_image(
+    pub fn current_image(
         &self,
         txn: &Transaction,
         partition: trixdb_core::PartitionId,
@@ -661,7 +655,7 @@ impl<'a> TableWriter<'a> {
     /// Apply an update computed from `old`. `assigned` names the columns the
     /// statement assigned. Returns the stored image.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn update(
+    pub fn update(
         &mut self,
         txn: &mut Transaction,
         env: &WriteEnv<'_>,
@@ -722,7 +716,7 @@ impl<'a> TableWriter<'a> {
         Ok(new)
     }
 
-    pub(crate) fn delete(
+    pub fn delete(
         &mut self,
         txn: &mut Transaction,
         partition: trixdb_core::PartitionId,
@@ -764,11 +758,7 @@ impl<'a> TableWriter<'a> {
 
     /// Referential checks of the rows applied so far, then the actions on the
     /// children of every parent key they removed.
-    pub(crate) fn finish(
-        &mut self,
-        txn: &mut Transaction,
-        env: &WriteEnv<'a>,
-    ) -> Result<(), DbError> {
+    pub fn finish(&mut self, txn: &mut Transaction, env: &WriteEnv<'a>) -> Result<(), DbError> {
         self.store_deferred(txn, env)?;
         self.constraints.verify_written(txn)?;
         let removed = self.constraints.take_removed();
@@ -891,7 +881,7 @@ fn apply_referential_actions<'a>(
     Ok(())
 }
 
-pub(crate) fn acquire_dml_row_lock(
+pub fn acquire_dml_row_lock(
     txn: &mut Transaction,
     storage: &Storage,
     partition: trixdb_core::PartitionId,
@@ -977,7 +967,7 @@ fn values_row(
         .collect()
 }
 
-pub(crate) fn insert_tracked(
+pub fn insert_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
@@ -1185,7 +1175,7 @@ pub(crate) fn insert_tracked(
 /// DML statement counts (G17.C): matched rows versus rows actually changed
 /// after coercion, and the frontend-chosen affected count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DmlCounts {
+pub struct DmlCounts {
     pub affected: u64,
     pub matched: u64,
     pub changed: u64,
@@ -1196,11 +1186,11 @@ pub(crate) struct DmlCounts {
 /// batch under the table's creation context. Per-row work re-evaluates
 /// clocks, sequences and values at the row boundary — compile caching never
 /// caches their RESULTS, only the immutable programs.
-pub(crate) struct InsertProgram {
-    pub(crate) table: std::sync::Arc<TableDef>,
-    pub(crate) target_columns: Vec<usize>,
+pub struct InsertProgram {
+    pub table: std::sync::Arc<TableDef>,
+    pub target_columns: Vec<usize>,
     defaults: Vec<Option<trixdb_ir::expr::BoundExpr>>,
-    pub(crate) needs_rowid: bool,
+    pub needs_rowid: bool,
     /// Columns whose default also replaces a supplied NULL.
     on_null: Vec<bool>,
     /// `GENERATED ALWAYS AS IDENTITY` columns, which take no supplied value.
@@ -1317,7 +1307,7 @@ impl VirtualColumns {
 
 /// Oracle refuses assignments to virtual and `ALWAYS` identity columns.
 impl InsertProgram {
-    pub(crate) fn compile_target(
+    pub fn compile_target(
         catalog: &crate::catalog::CatalogState,
         config: &dyn BindConfig,
         target: &BoundInsertTarget,
@@ -1338,7 +1328,7 @@ impl InsertProgram {
     /// Prepare one physical row from input cells using the compiled default
     /// programs: sequences allocate and expressions evaluate at this row's
     /// boundary, exactly as the uncached path did per row.
-    pub(crate) fn prepare_row(
+    pub fn prepare_row(
         &self,
         storage: &Storage,
         catalog: &crate::catalog::CatalogState,
@@ -1361,7 +1351,7 @@ impl InsertProgram {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_row_into(
+    pub fn prepare_row_into(
         &self,
         storage: &Storage,
         catalog: &crate::catalog::CatalogState,
@@ -1458,7 +1448,7 @@ impl InsertProgram {
     }
 }
 
-pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
+pub fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), DbError> {
     for (index, column) in table.columns.iter().enumerate() {
         if !column.nullable && row.get(index).is_none_or(Value::is_null) {
             return Err(DbError::NotNullViolation(NotNullColumn {
@@ -1492,7 +1482,7 @@ fn compile_write_access(table: &TableDef, predicate: Option<&BoundExpr>) -> Acce
     AccessTemplate::compile(table, predicate.as_ref(), false)
 }
 
-pub(crate) fn update_tracked(
+pub fn update_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
@@ -1707,7 +1697,7 @@ pub(crate) fn update_tracked(
     ))
 }
 
-pub(crate) fn delete_tracked(
+pub fn delete_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
@@ -1918,7 +1908,7 @@ fn order_and_limit<T>(
     Ok(keyed.into_iter().map(|(_, item)| item).collect())
 }
 
-pub(crate) fn contains_subquery_marker<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+pub fn contains_subquery_marker<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
     match expr.into().node() {
         ExprKind::ScalarSubquery { .. } | ExprKind::ScalarSubqueryEval { .. } => true,
         ExprKind::Literal(_)
@@ -1967,7 +1957,7 @@ pub(crate) fn contains_subquery_marker<'a>(expr: impl Into<ExprRef<'a>>) -> bool
 
 /// The part of a predicate that can steer an access path before subqueries
 /// have run.
-pub(crate) fn strip_subquery_conjuncts<'a>(expr: impl Into<ExprRef<'a>>) -> Option<BoundExpr> {
+pub fn strip_subquery_conjuncts<'a>(expr: impl Into<ExprRef<'a>>) -> Option<BoundExpr> {
     let expr = expr.into();
     match expr.node() {
         ExprKind::Binary {
@@ -2128,7 +2118,7 @@ fn materialize_merge_source(
     Ok((schema, rows, source.qualifier.clone()))
 }
 
-pub(crate) fn merge_tracked(
+pub fn merge_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,
@@ -2605,7 +2595,7 @@ struct CompiledMultiInto {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_execute_insert_all(
+pub fn try_execute_insert_all(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
     config: &dyn BindConfig,

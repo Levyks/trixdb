@@ -1,7 +1,7 @@
 //! MySQL-compatible wire adapter for TrixDB.
 //!
 //! The protocol framing is `opensrv-mysql`'s; SQL execution is
-//! `trixdb-engine`'s, run in the MySQL dialect. This crate converts values and
+//! `trixdb-sql`'s, run in the MySQL dialect. This crate converts values and
 //! sessions across that boundary and authenticates against the verifiers
 //! stored with each user.
 
@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
-use trixdb_engine::Engine;
+use trixdb_sql::Engine;
 
 pub use session::TrixdbShim;
 
@@ -53,11 +53,11 @@ pub(crate) struct WorkerAccounting {
 #[derive(Clone)]
 pub struct MysqlOptions {
     /// Listener authentication policy. Defaults to
-    /// [`ListenerAuth::CatalogOnly`](trixdb_engine::ListenerAuth): only
+    /// [`ListenerAuth::CatalogOnly`](trixdb_sql::ListenerAuth): only
     /// catalog users with a stored verifier and `CREATE SESSION` log in.
     /// `DevelopmentLoopback` is an explicit opt-in and is refused unless the
     /// socket is actually bound to a loopback address.
-    pub auth: trixdb_engine::ListenerAuth,
+    pub auth: trixdb_sql::ListenerAuth,
     /// The version string clients see in the handshake.
     pub server_version: String,
     /// Reject statements that change data or schema with error 1290.
@@ -98,7 +98,7 @@ pub struct MysqlOptions {
 impl Default for MysqlOptions {
     fn default() -> Self {
         Self {
-            auth: trixdb_engine::ListenerAuth::CatalogOnly,
+            auth: trixdb_sql::ListenerAuth::CatalogOnly,
             server_version: "8.4.0-trixdb".into(),
             read_only: false,
             max_sessions: Some(256),
@@ -146,7 +146,7 @@ impl MysqlOptions {
     /// catalog-only.
     pub fn development_loopback(password: impl Into<String>) -> Result<Self, trixdb_core::DbError> {
         Ok(Self {
-            auth: trixdb_engine::ListenerAuth::development_loopback(password)?,
+            auth: trixdb_sql::ListenerAuth::development_loopback(password)?,
             ..Self::default()
         })
     }
@@ -448,7 +448,7 @@ pub async fn serve_with_listener(
     options: MysqlOptions,
 ) -> std::io::Result<MysqlHandle> {
     let addr = listener.local_addr()?;
-    trixdb_engine::validate_listener_bind(addr, &options.auth)
+    trixdb_sql::validate_listener_bind(addr, &options.auth)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
     let stop = Arc::new(Notify::new());
     let force = Arc::new(Notify::new());

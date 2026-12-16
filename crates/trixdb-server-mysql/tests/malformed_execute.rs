@@ -10,8 +10,8 @@ use std::time::Duration;
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use trixdb_engine::{Engine, SessionConfig};
 use trixdb_server_mysql::{MysqlOptions, serve};
+use trixdb_sql::{Engine, SessionConfig};
 
 #[path = "../../trixdb/tests/support/accounts.rs"]
 mod accounts;

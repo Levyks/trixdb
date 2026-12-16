@@ -36,11 +36,7 @@ const PARENT_REMOVED: u8 = b'P';
 
 /// The foreign key `key` of `child`, with display names taken from the
 /// pinned table definitions at the point of detection.
-pub(crate) fn fk_ref(
-    child: &TableDef,
-    parent: &TableDef,
-    key: &ForeignKeyDef,
-) -> Box<ForeignKeyRef> {
+pub fn fk_ref(child: &TableDef, parent: &TableDef, key: &ForeignKeyDef) -> Box<ForeignKeyRef> {
     let names = |table: &TableDef, slots: &[usize]| {
         slots
             .iter()
@@ -58,25 +54,25 @@ pub(crate) fn fk_ref(
     })
 }
 
-pub(crate) type ReferencingKeys = Vec<(Arc<TableDef>, ForeignKeyDef)>;
+pub type ReferencingKeys = Vec<(Arc<TableDef>, ForeignKeyDef)>;
 
 /// Old images of the rows whose referenced keys a write may have taken away.
 /// A deleted key runs the foreign key's `ON DELETE` rule; a key an update
 /// replaced may not have children at all.
 #[derive(Default)]
-pub(crate) struct Removed {
-    pub(crate) deleted: Vec<Vec<Value>>,
-    pub(crate) replaced: Vec<Vec<Value>>,
+pub struct Removed {
+    pub deleted: Vec<Vec<Value>>,
+    pub replaced: Vec<Vec<Value>>,
 }
 
 impl Removed {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.deleted.is_empty() && self.replaced.is_empty()
     }
 }
 
 /// Tables holding a foreign key that references `parent`, one entry per key.
-pub(crate) fn referencing(catalog: &CatalogState, parent: &TableDef) -> ReferencingKeys {
+pub fn referencing(catalog: &CatalogState, parent: &TableDef) -> ReferencingKeys {
     let mut out = Vec::new();
     for table in catalog.tables() {
         for key in &table.foreign_keys {
@@ -151,7 +147,7 @@ fn parent_exists(
     Ok(!txn.scan(0, &start, &end)?.is_empty())
 }
 
-pub(crate) struct BoundCheck {
+pub struct BoundCheck {
     name: String,
     expr: BoundExpr,
 }
@@ -240,13 +236,13 @@ fn evaluate_checks(table: &TableDef, checks: &[BoundCheck], row: &[Value]) -> Re
 }
 
 /// The constraints of one table bound against one catalog cut.
-pub(crate) struct TableConstraints {
+pub struct TableConstraints {
     checks: Arc<Vec<BoundCheck>>,
     referenced_by: ReferencingKeys,
 }
 
 impl TableConstraints {
-    pub(crate) fn bind(
+    pub fn bind(
         catalog: &CatalogState,
         table: &TableDef,
         output: &dyn DefinitionNotes,
@@ -261,7 +257,7 @@ impl TableConstraints {
 /// Constraint work of one DML statement against one table. CHECK constraints
 /// apply as each row is written; referential constraints apply when the
 /// statement's writer finishes.
-pub(crate) struct Statement<'a> {
+pub struct Statement<'a> {
     catalog: &'a CatalogState,
     table: Arc<TableDef>,
     constraints: Arc<TableConstraints>,
@@ -270,7 +266,7 @@ pub(crate) struct Statement<'a> {
 }
 
 impl<'a> Statement<'a> {
-    pub(crate) fn new(
+    pub fn new(
         catalog: &'a CatalogState,
         table: &TableDef,
         output: &dyn DefinitionNotes,
@@ -280,7 +276,7 @@ impl<'a> Statement<'a> {
     }
 
     /// A statement over constraints already bound for `catalog`.
-    pub(crate) fn bound(
+    pub fn bound(
         catalog: &'a CatalogState,
         table: Arc<TableDef>,
         constraints: Arc<TableConstraints>,
@@ -295,7 +291,7 @@ impl<'a> Statement<'a> {
     }
 
     /// An inserted row or the new image of an updated row.
-    pub(crate) fn row_written(&mut self, row: &[Value]) -> Result<(), DbError> {
+    pub fn row_written(&mut self, row: &[Value]) -> Result<(), DbError> {
         evaluate_checks(&self.table, &self.constraints.checks, row)?;
         if self.table.foreign_keys.iter().any(|key| key.state.enabled) {
             self.written.push(row.to_vec());
@@ -304,14 +300,14 @@ impl<'a> Statement<'a> {
     }
 
     /// A deleted row.
-    pub(crate) fn row_removed(&mut self, row: &[Value]) {
+    pub fn row_removed(&mut self, row: &[Value]) {
         if !self.constraints.referenced_by.is_empty() {
             self.removed.deleted.push(row.to_vec());
         }
     }
 
     /// The old image of an updated row.
-    pub(crate) fn row_replaced(&mut self, row: &[Value]) {
+    pub fn row_replaced(&mut self, row: &[Value]) {
         if !self.constraints.referenced_by.is_empty() {
             self.removed.replaced.push(row.to_vec());
         }
@@ -319,7 +315,7 @@ impl<'a> Statement<'a> {
 
     /// Every row written since the last call references an existing parent.
     /// An array insert calls this after each of its rows.
-    pub(crate) fn verify_written(&mut self, txn: &mut Transaction) -> Result<(), DbError> {
+    pub fn verify_written(&mut self, txn: &mut Transaction) -> Result<(), DbError> {
         verify_parents(
             txn,
             self.catalog,
@@ -329,14 +325,14 @@ impl<'a> Statement<'a> {
     }
 
     /// The old images recorded since the last call.
-    pub(crate) fn take_removed(&mut self) -> Removed {
+    pub fn take_removed(&mut self) -> Removed {
         std::mem::take(&mut self.removed)
     }
 }
 
 /// Validate already stored rows against one foreign key without creating
 /// commit-time conflict signals. Used by `ALTER TABLE ... ENABLE VALIDATE`.
-pub(crate) fn validate_foreign_key_rows(
+pub fn validate_foreign_key_rows(
     txn: &Transaction,
     catalog: &CatalogState,
     table: &TableDef,
@@ -403,7 +399,7 @@ fn verify_parents(
 /// The rows of `child` that reference, through `key`, a parent key `rows` held
 /// and no longer exists. Registers the commit-time signals that make a
 /// concurrent child insert conflict with the removal.
-pub(crate) fn orphaned_rows(
+pub fn orphaned_rows(
     txn: &mut Transaction,
     catalog: &CatalogState,
     parent: &TableDef,

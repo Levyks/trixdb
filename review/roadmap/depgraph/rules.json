@@ -124,6 +124,24 @@
         "dialect-mysql"
       ]
     },
+    "sql-frontend": {
+      "packages": [
+        "trixdb-sql"
+      ],
+      "allow": [
+        "engine",
+        "core",
+        "storage",
+        "catalog",
+        "ir",
+        "rowstore",
+        "planner",
+        "executor",
+        "frontend-support",
+        "dialect-oracle",
+        "dialect-mysql"
+      ]
+    },
     "sql-monolith": {
       "packages": [],
       "allow": [
@@ -147,7 +165,8 @@
       ],
       "allow": [
         "engine",
-        "core"
+        "core",
+        "sql-frontend"
       ]
     },
     "facade": {
@@ -157,7 +176,8 @@
       "allow": [
         "engine",
         "core",
-        "server"
+        "server",
+        "sql-frontend"
       ]
     },
     "observer": {
@@ -185,7 +205,8 @@
     "parser_allowed_in": [
       "frontend-support",
       "dialect-oracle",
-      "dialect-mysql"
+      "dialect-mysql",
+      "sql-frontend"
     ],
     "runtime_crates": [
       "tokio",
@@ -294,7 +315,8 @@
       "sql-monolith",
       "dialect-oracle",
       "dialect-mysql",
-      "frontend-support"
+      "frontend-support",
+      "sql-frontend"
     ]
   },
   "config_closure_rules": {
@@ -362,47 +384,47 @@
       "trixdb_core::Row",
       "trixdb_core::Value",
       "trixdb_core::Vendor",
-      "trixdb_engine::AuthenticatedIdentity",
-      "trixdb_engine::BatchFailure",
-      "trixdb_engine::BatchMode",
-      "trixdb_engine::BindKind",
-      "trixdb_engine::BindLabel",
-      "trixdb_engine::BindLayout",
-      "trixdb_engine::BoundParam",
-      "trixdb_engine::Cancel",
-      "trixdb_engine::CancelHandle",
-      "trixdb_engine::CancelSignal",
-      "trixdb_engine::CatalogHeader",
-      "trixdb_engine::CatalogInspection",
-      "trixdb_engine::DEFAULT_PERSISTENT_LAYOUT",
-      "trixdb_engine::Description",
-      "trixdb_engine::Durability",
-      "trixdb_engine::EngineOptions",
-      "trixdb_engine::FetchLimits",
-      "trixdb_engine::FetchedBatch",
-      "trixdb_engine::LanguageState",
-      "trixdb_engine::LayoutMigrationReport",
-      "trixdb_engine::ListenerAuth",
-      "trixdb_engine::MutationResult",
-      "trixdb_engine::Outcome",
-      "trixdb_engine::OwnedRowIter",
-      "trixdb_engine::ParameterMeta",
-      "trixdb_engine::Prepared",
-      "trixdb_engine::PrincipalLease",
-      "trixdb_engine::QueryCursor",
-      "trixdb_engine::ResultColumn",
-      "trixdb_engine::ScopeId",
-      "trixdb_engine::Session",
-      "trixdb_engine::SessionConfig",
-      "trixdb_engine::SessionStatus",
-      "trixdb_engine::SpillPolicy",
-      "trixdb_engine::StatementExecution",
-      "trixdb_engine::StatementKind",
-      "trixdb_engine::StatementRef",
-      "trixdb_engine::StorageLayout",
-      "trixdb_engine::SweepReport",
-      "trixdb_engine::TxnState",
-      "trixdb_engine::validate_bound_params",
+      "trixdb_sql::AuthenticatedIdentity",
+      "trixdb_sql::BatchFailure",
+      "trixdb_sql::BatchMode",
+      "trixdb_sql::BindKind",
+      "trixdb_sql::BindLabel",
+      "trixdb_sql::BindLayout",
+      "trixdb_sql::BoundParam",
+      "trixdb_sql::Cancel",
+      "trixdb_sql::CancelHandle",
+      "trixdb_sql::CancelSignal",
+      "trixdb_sql::CatalogHeader",
+      "trixdb_sql::CatalogInspection",
+      "trixdb_sql::DEFAULT_PERSISTENT_LAYOUT",
+      "trixdb_sql::Description",
+      "trixdb_sql::Durability",
+      "trixdb_sql::EngineOptions",
+      "trixdb_sql::FetchLimits",
+      "trixdb_sql::FetchedBatch",
+      "trixdb_sql::LanguageState",
+      "trixdb_sql::LayoutMigrationReport",
+      "trixdb_sql::ListenerAuth",
+      "trixdb_sql::MutationResult",
+      "trixdb_sql::Outcome",
+      "trixdb_sql::OwnedRowIter",
+      "trixdb_sql::ParameterMeta",
+      "trixdb_sql::Prepared",
+      "trixdb_sql::PrincipalLease",
+      "trixdb_sql::QueryCursor",
+      "trixdb_sql::ResultColumn",
+      "trixdb_sql::ScopeId",
+      "trixdb_sql::Session",
+      "trixdb_sql::SessionConfig",
+      "trixdb_sql::SessionStatus",
+      "trixdb_sql::SpillPolicy",
+      "trixdb_sql::StatementExecution",
+      "trixdb_sql::StatementKind",
+      "trixdb_sql::StatementRef",
+      "trixdb_sql::StorageLayout",
+      "trixdb_sql::SweepReport",
+      "trixdb_sql::TxnState",
+      "trixdb_sql::validate_bound_params",
       "trixdb_server_mysql::MysqlHandle",
       "trixdb_server_mysql::MysqlOptions",
       "trixdb_server_tns::AsyncRuntime",
@@ -453,58 +475,17 @@
       "<root>"
     ],
     "units": {
-      "account": "engine",
       "auth": "engine",
-      "catalog": "catalog",
-      "catalog_codec": "catalog",
       "config": "engine",
       "constraints": "rowstore",
-      "controls": "engine",
-      "ddl": "engine",
-      "dialect": "ir",
-      "dialect::mysql": "dialect-mysql",
-      "dialect::oracle": "dialect-oracle",
-      "dml": "executor",
-      "effects": "frontend-support",
-      "executor": "executor",
-      "expr": "ir",
-      "expr::bind": "frontend-support",
-      "expr::coerce": "executor",
-      "expr::eval": "executor",
-      "expr::functions": "executor",
-      "expr::json": "executor",
-      "expr::mysql": "dialect-mysql",
-      "expr::mysql_basic": "dialect-mysql",
-      "expr::oracle": "dialect-oracle",
-      "json_clause": "dialect-oracle",
-      "keyutil": "rowstore",
-      "mysql_type": "dialect-mysql",
-      "mysql_vars": "dialect-mysql",
-      "params": "frontend-support",
-      "parser": "frontend-support",
-      "password": "engine",
-      "mutation_program": "engine",
-      "definitions": "engine",
-      "catalog_scope": "engine",
-      "origin": "frontend-support",
-      "plsql": "dialect-oracle",
-      "prepared": "engine",
-      "rights": "engine",
-      "rowstore": "rowstore",
-      "security": "engine",
-      "session": "engine",
-      "simple_plan": "executor",
-      "subquery_runner": "engine",
-      "sysrel": "engine",
-      "sysrel::mysql": "dialect-mysql",
-      "sysrel::oracle": "dialect-oracle",
-      "trigger": "engine",
-      "upsert": "executor",
-      "classify": "engine",
       "db_upgrade": "engine",
-      "mysql": "engine",
-      "oracle": "engine",
-      "frontend_compiler": "frontend-support"
+      "dialect": "ir",
+      "dml": "executor",
+      "expr": "ir",
+      "password": "engine",
+      "rowstore": "rowstore",
+      "trigger": "engine",
+      "upsert": "executor"
     },
     "patterns": {
       "DbError::Oracle": [
@@ -519,10 +500,7 @@
       ]
     },
     "unit_notes": {
-      "security": "stays in engine; its data and codec move to catalog in T3/T5",
-      "config": "split pending; kept in engine",
-      "simple_plan": "deleted in G16",
-      "dml": "G17 mutation pipeline runs in executor with trigger/routine host ports implemented by engine"
+      "engine": "Parser-free engine runtime package; parser-aware SQL session/frontend layer owns trixdb-sql with its own parser-allowed component."
     }
   },
   "legacy_owners": {

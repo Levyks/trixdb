@@ -2,7 +2,7 @@
 //!
 //! This crate is deliberately thin: protocol framing, authentication and the
 //! client-specific wire dialects live in `tnswire`; SQL execution lives in
-//! `trixdb-engine`. The adapter converts canonical values and sessions across
+//! `trixdb-sql`. The adapter converts canonical values and sessions across
 //! that boundary.
 
 mod backend;
@@ -30,7 +30,7 @@ pub use tnswire::runtime::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "runtime-tokio")]
 pub use tnswire::runtime::{TokioRuntime, TokioTcpListener};
 use tnswire::server::{OracleVersion, Server, ServerConfig};
-use trixdb_engine::Engine;
+use trixdb_sql::Engine;
 
 /// Options for an embedded TNS listener.
 ///
@@ -42,11 +42,11 @@ use trixdb_engine::Engine;
 #[derive(Clone)]
 pub struct TnsOptions {
     /// Listener authentication policy. Defaults to
-    /// [`ListenerAuth::CatalogOnly`](trixdb_engine::ListenerAuth): only
+    /// [`ListenerAuth::CatalogOnly`](trixdb_sql::ListenerAuth): only
     /// catalog users with a stored verifier and `CREATE SESSION` log in.
     /// `DevelopmentLoopback` is an explicit opt-in and is refused unless the
     /// socket is actually bound to a loopback address.
-    pub auth: trixdb_engine::ListenerAuth,
+    pub auth: trixdb_sql::ListenerAuth,
     /// Oracle release persona presented to clients.
     pub oracle_version: OracleVersion,
     /// Idle frame-read timeout for clients.
@@ -88,7 +88,7 @@ pub struct TnsOptions {
 impl Default for TnsOptions {
     fn default() -> Self {
         Self {
-            auth: trixdb_engine::ListenerAuth::CatalogOnly,
+            auth: trixdb_sql::ListenerAuth::CatalogOnly,
             oracle_version: OracleVersion::V19c,
             idle_timeout: Some(Duration::from_secs(15 * 60)),
             write_timeout: Some(Duration::from_secs(30)),
@@ -142,7 +142,7 @@ impl TnsOptions {
         password: impl Into<String>,
     ) -> std::result::Result<Self, trixdb_core::DbError> {
         Ok(Self {
-            auth: trixdb_engine::ListenerAuth::development_loopback(password)?,
+            auth: trixdb_sql::ListenerAuth::development_loopback(password)?,
             ..Self::default()
         })
     }
@@ -166,7 +166,7 @@ pub fn ensure_bootstrap_admin(
 pub enum TnsLoginProof {
     /// The engine verified the client's password against the stored verifiers
     /// of a ticket read when the handshake began, and issued this lease.
-    Catalog(trixdb_engine::PrincipalLease),
+    Catalog(trixdb_sql::PrincipalLease),
     /// The login is verified against the development credential. The name
     /// was not a catalog principal then; opening refuses it if it is one by
     /// then.
@@ -182,7 +182,7 @@ impl TnsLoginProof {
 
 /// Runs the recovered plaintext password through the engine's check of the
 /// ticket the wire's secret was taken from.
-struct TicketVerification(trixdb_engine::LoginTicket);
+struct TicketVerification(trixdb_sql::LoginTicket);
 
 impl PasswordVerification for TicketVerification {
     fn verify(&self, password: &[u8]) -> Option<AuthProof> {
@@ -209,7 +209,7 @@ impl CredentialSource for TrixdbCredentialSource {
     }
 
     fn resolve(&self, user: &str) -> Option<ResolvedAuth> {
-        let normalized = trixdb_engine::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
+        let normalized = trixdb_sql::fold_unquoted(user.trim(), trixdb_core::Dialect::Oracle);
         match self.engine.login_ticket(&normalized) {
             Ok(Some(ticket)) => {
                 let v = ticket.oracle_verifier();
@@ -401,7 +401,7 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     runtime: R,
 ) -> Result<TnsHandle> {
     let local_addr = listener.local_addr()?;
-    trixdb_engine::validate_listener_bind(local_addr, &options.auth)
+    trixdb_sql::validate_listener_bind(local_addr, &options.auth)
         .map_err(crate::convert::db_error)?;
     // Guard the external wire decoder's preallocation counts at the transport
     // boundary before the peer bytes reach tnswire's request parsers.
@@ -412,8 +412,8 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
             .map_err(crate::convert::db_error)?;
     }
     let fallback = match &options.auth {
-        trixdb_engine::ListenerAuth::CatalogOnly => Credentials::default(),
-        trixdb_engine::ListenerAuth::DevelopmentLoopback(dev) => {
+        trixdb_sql::ListenerAuth::CatalogOnly => Credentials::default(),
+        trixdb_sql::ListenerAuth::DevelopmentLoopback(dev) => {
             Credentials::with_fallback(dev.secret_str())
         }
     };
@@ -523,8 +523,8 @@ mod tests {
 
     use tnswire::backend::LoginContext;
     use tnswire::profile::WireProfile;
-    use trixdb_engine::SessionConfig;
-    use trixdb_engine::{DevCredentials, ListenerAuth};
+    use trixdb_sql::SessionConfig;
+    use trixdb_sql::{DevCredentials, ListenerAuth};
 
     use super::*;
 

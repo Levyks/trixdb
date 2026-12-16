@@ -5,6 +5,7 @@
 pub mod binds;
 pub mod diagnostic;
 pub mod dictionary;
+pub mod frontend_ops;
 pub mod functions;
 pub mod grammar;
 pub mod headings;

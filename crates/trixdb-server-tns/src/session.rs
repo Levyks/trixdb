@@ -14,14 +14,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use trixdb_core::cancel::CancelFlag;
-use trixdb_engine::{FetchLimits, QueryCursor};
+use trixdb_sql::{FetchLimits, QueryCursor};
 
 use tnswire::backend::{DescribeCaps, OracleCursor};
 use tnswire::contract::{BackendSession, Input, Reply, Request, Statement};
 use tnswire::error::Error;
 use tnswire::runtime::{AsyncJoinHandle, AsyncRuntime};
 use tnswire::wire::ColumnMeta;
-use trixdb_engine::Outcome;
+use trixdb_sql::Outcome;
 
 use crate::Result;
 use crate::backend::{CancelClaims, TrixdbBackend, TrixdbLimits, execute_batch_cached};
@@ -110,18 +110,18 @@ fn settles_transaction(sql: &str) -> bool {
 
 fn check_read_only(sql: &str) -> Result<()> {
     if crate::backend::alter_session_setting(sql.trim()).is_some()
-        || trixdb_engine::is_plsql_block(sql)
+        || trixdb_sql::is_plsql_block(sql)
     {
         return Ok(());
     }
-    let Ok(statements) = trixdb_engine::split_statements(sql) else {
+    let Ok(statements) = trixdb_sql::split_statements(sql) else {
         if looks_mutating_keyword(sql) {
             return Err(read_only_error());
         }
         return Ok(());
     };
     for stmt in statements {
-        match trixdb_engine::parse_statement(&stmt, trixdb_core::Dialect::Oracle) {
+        match trixdb_sql::parse_statement(&stmt, trixdb_core::Dialect::Oracle) {
             Ok(parsed) if parsed.is_read_only() => {}
             Ok(_) => return Err(read_only_error()),
             Err(_) if looks_mutating_keyword(&stmt) => return Err(read_only_error()),
@@ -166,7 +166,7 @@ fn restore_bind_names(name: &str, labels: &[(usize, String)]) -> String {
 
 fn returns_without_into(sql: &str) -> bool {
     sql.to_ascii_uppercase().contains("RETURNING")
-        && trixdb_engine::parse_statement(sql, trixdb_core::Dialect::Oracle)
+        && trixdb_sql::parse_statement(sql, trixdb_core::Dialect::Oracle)
             .is_ok_and(|parsed| parsed.has_returning())
 }
 
@@ -253,8 +253,8 @@ fn build_typed_reply<R: AsyncRuntime>(
                         )
                     })?;
                 let value = match bind.value {
-                    trixdb_engine::VarValue::Null => tnswire::contract::PlsqlOutValue::Scalar(None),
-                    trixdb_engine::VarValue::Scalar(value) => {
+                    trixdb_sql::VarValue::Null => tnswire::contract::PlsqlOutValue::Scalar(None),
+                    trixdb_sql::VarValue::Scalar(value) => {
                         let oracle_type = match &value {
                             trixdb_core::Value::Varchar(_) => 1,
                             trixdb_core::Value::Timestamp(_) => 180,
@@ -266,7 +266,7 @@ fn build_typed_reply<R: AsyncRuntime>(
                         let encoded = encode_value(&value, oracle_type, caps.oci)?;
                         tnswire::contract::PlsqlOutValue::Scalar(encoded)
                     }
-                    trixdb_engine::VarValue::Cursor(cursor) => {
+                    trixdb_sql::VarValue::Cursor(cursor) => {
                         let mut columns = Vec::with_capacity(cursor.schema().len());
                         let mut encoders = Vec::with_capacity(cursor.schema().len());
                         // A REF CURSOR is fetched without LOB locators.
@@ -405,7 +405,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
         let active = self.workers.admit().await;
         let joined = self
             .runtime
-            .spawn_blocking(move || -> Result<trixdb_engine::FetchedBatch> {
+            .spawn_blocking(move || -> Result<trixdb_sql::FetchedBatch> {
                 let _active = active;
                 if worker_token.is_cancelled() {
                     return Err(db_error(trixdb_core::DbError::Cancelled));
@@ -414,7 +414,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let Some(cursor) = guard.as_mut() else {
-                    return Ok(trixdb_engine::FetchedBatch {
+                    return Ok(trixdb_sql::FetchedBatch {
                         rows: Vec::new(),
                         bytes: 0,
                         eof: true,
@@ -425,7 +425,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                     if let Some(cursor) = guard.take() {
                         let _ = cursor.close();
                     }
-                    return Ok(trixdb_engine::FetchedBatch {
+                    return Ok(trixdb_sql::FetchedBatch {
                         rows: Vec::new(),
                         bytes: 0,
                         eof: true,
@@ -539,7 +539,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
             .map_err(|e| Error::DataConversionError(e.to_string()))?;
         // The `:NEW`/`:OLD` references of a stored program unit's body are not
         // binds; its text is kept as written.
-        let sql = if trixdb_engine::is_program_unit_ddl(&request.statement.sql) {
+        let sql = if trixdb_sql::is_program_unit_ddl(&request.statement.sql) {
             request.statement.sql.to_string()
         } else {
             layout

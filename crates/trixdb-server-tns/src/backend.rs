@@ -6,7 +6,7 @@ use tnswire::error::Result;
 use tnswire::runtime::AsyncRuntime;
 use trixdb_core::DbError;
 use trixdb_core::cancel::{Cancel, CancelFlag, CancelSignal};
-use trixdb_engine::{BatchFailure, Engine, MutationResult, Prepared, Session, SessionConfig};
+use trixdb_sql::{BatchFailure, Engine, MutationResult, Prepared, Session, SessionConfig};
 
 use crate::workers::Workers;
 
@@ -309,7 +309,7 @@ pub struct TrixdbBackendFactory<R: AsyncRuntime> {
     engine: Engine,
     runtime: R,
     read_only: bool,
-    auth: trixdb_engine::ListenerAuth,
+    auth: trixdb_sql::ListenerAuth,
     limits: TrixdbLimits,
     workers: Workers,
 }
@@ -320,7 +320,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             engine,
             runtime,
             read_only: false,
-            auth: trixdb_engine::ListenerAuth::CatalogOnly,
+            auth: trixdb_sql::ListenerAuth::CatalogOnly,
             limits: TrixdbLimits::default(),
             workers: Workers::new(TrixdbLimits::default().max_workers),
         }
@@ -331,7 +331,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
         self
     }
 
-    pub fn auth(mut self, auth: trixdb_engine::ListenerAuth) -> Self {
+    pub fn auth(mut self, auth: trixdb_sql::ListenerAuth) -> Self {
         self.auth = auth;
         self
     }
@@ -361,7 +361,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
         // Oracle's USER and default SCHEMA are the same namespace. Fold
         // unquoted names to uppercase.
         let username =
-            trixdb_engine::fold_unquoted(login.username.trim(), trixdb_core::Dialect::Oracle);
+            trixdb_sql::fold_unquoted(login.username.trim(), trixdb_core::Dialect::Oracle);
         config.schema = username.clone();
         config.user = username.clone();
         let caps = DescribeCaps::for_client(
@@ -378,16 +378,13 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             .and_then(|proof| proof.downcast_ref::<crate::TnsLoginProof>())
         {
             Some(crate::TnsLoginProof::Catalog(lease)) if lease.user() == username => {
-                trixdb_engine::AuthenticatedIdentity::Catalog(lease.clone())
+                trixdb_sql::AuthenticatedIdentity::Catalog(lease.clone())
             }
             Some(crate::TnsLoginProof::Development { user })
                 if *user == username
-                    && matches!(
-                        self.auth,
-                        trixdb_engine::ListenerAuth::DevelopmentLoopback(_)
-                    ) =>
+                    && matches!(self.auth, trixdb_sql::ListenerAuth::DevelopmentLoopback(_)) =>
             {
-                trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback { user: user.clone() }
+                trixdb_sql::AuthenticatedIdentity::DevelopmentLoopback { user: user.clone() }
             }
             _ => {
                 return Err(crate::convert::db_error(trixdb_core::DbError::Identity(
@@ -472,8 +469,8 @@ mod tests {
 
     #[test]
     fn statement_cache_is_bounded_by_bytes_as_well_as_entries() {
-        let engine = trixdb_engine::Engine::in_memory().unwrap();
-        let mut session = engine.session(trixdb_engine::SessionConfig::oracle());
+        let engine = trixdb_sql::Engine::in_memory().unwrap();
+        let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
         let budget = 16 * 1024 * 1024;
         let mut cache = StatementCache::new(1024, budget);
         let padding = "x".repeat(200_000);
@@ -518,8 +515,8 @@ mod tests {
 
     #[test]
     fn the_statement_cache_is_bounded_by_bytes() {
-        let engine = trixdb_engine::Engine::in_memory().unwrap();
-        let mut session = engine.session(trixdb_engine::SessionConfig::oracle());
+        let engine = trixdb_sql::Engine::in_memory().unwrap();
+        let mut session = engine.session(trixdb_sql::SessionConfig::oracle());
         let one = session.prepare("SELECT 1 FROM dual").unwrap();
         let cost = "SELECT 1 FROM dual".len() + one.retained_bytes();
 

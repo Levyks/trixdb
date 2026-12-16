@@ -9,7 +9,7 @@ use crate::dml::{TableWriter, WriteEnv};
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
 /// MySQL conflict actions are lowered by the SQL frontend into this
 /// parser-free executor-owned decision.
-pub(crate) use trixdb_frontend_support::dml::BoundUpsert as Upsert;
+pub use trixdb_frontend_support::dml::BoundUpsert as Upsert;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_rowstore::values::coerce_column;
 
@@ -18,7 +18,7 @@ use trixdb_rowstore::values::coerce_column;
 /// should insert it (after `REPLACE` removed the rows in its way, with their
 /// number added to `removed`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply(
+pub fn apply(
     upsert: &Upsert,
     txn: &mut Transaction,
     env: &WriteEnv<'_>,

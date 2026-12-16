@@ -1,7 +1,7 @@
 //! Embedded facade API for TrixDB.
 //!
 //! The facade is intentionally thin: all durable state and execution logic live
-//! in [`trixdb_engine::Engine`], while this crate provides the ergonomic embedding
+//! in [`trixdb_sql::Engine`], while this crate provides the ergonomic embedding
 //! surface and re-exports the public types applications need.
 //!
 //! The embedded surface end to end — text execution with typed outcomes,
@@ -117,20 +117,6 @@ pub use trixdb_core::{
     ColumnMeta, DataType, DbError, Decimal, DefinitionFrame, Diagnostic, Dialect, Domain, Fault,
     FaultContext, OwnedBind, Phase, Retry, Row, Value, Vendor,
 };
-pub use trixdb_engine::Durability;
-#[cfg(feature = "redb")]
-pub use trixdb_engine::LayoutMigrationReport;
-#[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
-pub use trixdb_engine::ListenerAuth;
-pub use trixdb_engine::{
-    AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam,
-    Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection,
-    DEFAULT_PERSISTENT_LAYOUT, Description, EngineOptions, FetchLimits, FetchedBatch,
-    LanguageState, MutationResult, Outcome, OwnedRowIter, ParameterMeta, Prepared, PrincipalLease,
-    QueryCursor, ResultColumn, ScopeId, Session, SessionConfig, SessionStatus, SpillPolicy,
-    StatementExecution as Execution, StatementKind, StatementRef, StorageLayout, SweepReport,
-    TxnState, validate_bound_params,
-};
 #[cfg(feature = "mysql")]
 pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
@@ -139,12 +125,26 @@ pub use trixdb_server_tns::{AsyncRuntime, TnsError, TnsHandle, TnsOptions};
 pub use trixdb_server_tns::{SmolRuntime, SmolTcpListener};
 #[cfg(feature = "tns")]
 pub use trixdb_server_tns::{TokioRuntime, TokioTcpListener};
+pub use trixdb_sql::Durability;
+#[cfg(feature = "redb")]
+pub use trixdb_sql::LayoutMigrationReport;
+#[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
+pub use trixdb_sql::ListenerAuth;
+pub use trixdb_sql::{
+    AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam,
+    Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection,
+    DEFAULT_PERSISTENT_LAYOUT, Description, EngineOptions, FetchLimits, FetchedBatch,
+    LanguageState, MutationResult, Outcome, OwnedRowIter, ParameterMeta, Prepared, PrincipalLease,
+    QueryCursor, ResultColumn, ScopeId, Session, SessionConfig, SessionStatus, SpillPolicy,
+    StatementExecution as Execution, StatementKind, StatementRef, StorageLayout, SweepReport,
+    TxnState, validate_bound_params,
+};
 pub use typed::{
     BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,
     execute_returning, query_one, query_optional, query_optional_scalar, query_scalar,
 };
 
-use trixdb_engine::Engine;
+use trixdb_sql::Engine;
 
 // Intended thread-safety bounds of the public handles (G18.B). A session and
 // its cursors move between threads but are used by one operation at a time.
@@ -200,12 +200,12 @@ pub struct Database {
 /// file-backed databases are rejected with [`DbError::Unsupported`].
 #[derive(Clone)]
 pub struct MemoryTemplate {
-    image: trixdb_engine::MemoryImage,
+    image: trixdb_sql::MemoryImage,
     /// Immutable committed catalog cut captured atomically with the storage
     /// image (M2.3). Children initialize their own publication cell from
     /// this shared immutable state instead of re-decoding every catalog
     /// entry from storage — fork cost stays flat in table count.
-    catalog_state: std::sync::Arc<trixdb_engine::CatalogState>,
+    catalog_state: std::sync::Arc<trixdb_sql::CatalogState>,
 }
 
 impl MemoryTemplate {
@@ -222,7 +222,7 @@ impl MemoryTemplate {
     /// maintenance options.
     pub fn fork_with_options(&self, options: EngineOptions) -> Result<Database, DbError> {
         Ok(Database {
-            engine: trixdb_engine::Engine::from_template_child(
+            engine: trixdb_sql::Engine::from_template_child(
                 self.image.open_storage()?,
                 options,
                 self.catalog_state.clone(),
@@ -334,7 +334,7 @@ pub struct CommitReceipt {
 /// - Suspends session autocommit for the duration of the guard.
 /// - Rejects `COMMIT`, `ROLLBACK`, `START TRANSACTION`, `SET TRANSACTION`,
 ///   `SAVEPOINT`, `USE`, `ALTER SESSION`, and implicit-commit DDL via
-///   [`trixdb_engine::enforce_guard_sql`] so raw SQL cannot silently end the
+///   [`trixdb_sql::enforce_guard_sql`] so raw SQL cannot silently end the
 ///   guarded scope.
 /// - On `Drop`, rolls back only an unsettled active owned scope (never a
 ///   committed or commit-ambiguous scope) and restores prior autocommit.
@@ -369,7 +369,7 @@ impl<'s> TransactionGuard<'s> {
     }
 
     pub fn execute(&mut self, sql: &str, params: impl BindParams) -> Result<Outcome, DbError> {
-        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        trixdb_sql::enforce_guard_sql(sql, self.session.config().dialect)?;
         let binds = params.into_bound_params();
         Ok(self
             .session
@@ -378,7 +378,7 @@ impl<'s> TransactionGuard<'s> {
     }
 
     pub fn query(&mut self, sql: &str, params: impl BindParams) -> Result<QueryCursor, DbError> {
-        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        trixdb_sql::enforce_guard_sql(sql, self.session.config().dialect)?;
         let binds = params.into_bound_params();
         self.session
             .query_statement_ref(StatementRef::Sql(sql), &binds)
@@ -390,13 +390,13 @@ impl<'s> TransactionGuard<'s> {
         sql: &str,
         params: impl BindParams,
     ) -> Result<Vec<OwnedRow>, DbError> {
-        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        trixdb_sql::enforce_guard_sql(sql, self.session.config().dialect)?;
         execute_returning(self.session, sql, params)
     }
 
     /// Typed cardinality helpers scoped to this guarded transaction (G19.C).
     pub fn query_one(&mut self, sql: &str, params: impl BindParams) -> Result<OwnedRow, DbError> {
-        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        trixdb_sql::enforce_guard_sql(sql, self.session.config().dialect)?;
         query_one(self.session, sql, params)
     }
 
@@ -405,7 +405,7 @@ impl<'s> TransactionGuard<'s> {
         sql: &str,
         params: impl BindParams,
     ) -> Result<Option<OwnedRow>, DbError> {
-        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        trixdb_sql::enforce_guard_sql(sql, self.session.config().dialect)?;
         query_optional(self.session, sql, params)
     }
 
@@ -488,7 +488,7 @@ impl<'t> SavepointGuard<'t> {
     }
 
     pub fn execute(&mut self, sql: &str, params: impl BindParams) -> Result<Outcome, DbError> {
-        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        trixdb_sql::enforce_guard_sql(sql, self.session.config().dialect)?;
         let binds = params.into_bound_params();
         Ok(self
             .session
@@ -497,7 +497,7 @@ impl<'t> SavepointGuard<'t> {
     }
 
     pub fn query(&mut self, sql: &str, params: impl BindParams) -> Result<QueryCursor, DbError> {
-        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        trixdb_sql::enforce_guard_sql(sql, self.session.config().dialect)?;
         let binds = params.into_bound_params();
         self.session
             .query_statement_ref(StatementRef::Sql(sql), &binds)
@@ -658,7 +658,7 @@ impl Database {
     /// open elsewhere.
     #[cfg(feature = "redb")]
     pub fn inspect_catalog(path: impl AsRef<Path>) -> Result<CatalogInspection, DbError> {
-        trixdb_engine::inspect_database_directory(path.as_ref())
+        trixdb_sql::inspect_database_directory(path.as_ref())
     }
 
     /// Upgrade the database at `source` into a new database at `dest`, which
@@ -674,7 +674,7 @@ impl Database {
         source: impl AsRef<Path>,
         dest: impl AsRef<Path>,
     ) -> Result<CatalogInspection, DbError> {
-        trixdb_engine::upgrade_database_directory(source.as_ref(), dest.as_ref())
+        trixdb_sql::upgrade_database_directory(source.as_ref(), dest.as_ref())
     }
 
     /// Migrate an existing persistent database from its recorded layout (for
@@ -698,7 +698,7 @@ impl Database {
         dest: impl AsRef<Path>,
         target_layout: StorageLayout,
     ) -> Result<LayoutMigrationReport, DbError> {
-        trixdb_engine::migrate_database_layout(source.as_ref(), dest.as_ref(), target_layout)
+        trixdb_sql::migrate_database_layout(source.as_ref(), dest.as_ref(), target_layout)
     }
 
     /// Start a trusted owner session with the default Oracle profile. One

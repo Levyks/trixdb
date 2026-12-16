@@ -26,7 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
-use trixdb_engine::{
+use trixdb_sql::{
     Engine, FetchLimits, MutationResult, Outcome, Prepared, Session, SessionConfig, SessionStatus,
 };
 
@@ -48,7 +48,7 @@ pub struct TrixdbShim {
     limiter: Option<Arc<Semaphore>>,
     connection_id: u32,
     salt: [u8; 20],
-    authenticated: Mutex<Option<trixdb_engine::AuthenticatedIdentity>>,
+    authenticated: Mutex<Option<trixdb_sql::AuthenticatedIdentity>>,
     session: Option<Arc<Mutex<Session>>>,
     claims: Arc<CancelClaims>,
     /// Statement text kept beside each handle so a catalog change can
@@ -539,7 +539,7 @@ fn execute_current(
     sql: &str,
     prepared: &Prepared,
     binds: &[trixdb_core::Value],
-) -> Result<(trixdb_engine::StatementExecution, Option<Prepared>), DbError> {
+) -> Result<(trixdb_sql::StatementExecution, Option<Prepared>), DbError> {
     match session.execute_prepared(prepared, binds) {
         Err(DbError::StaleStatement(trixdb_core::StaleReason::CatalogChanged { .. })) => {
             let refreshed = session.prepare(sql)?;
@@ -613,11 +613,11 @@ fn collect_params(
     };
     if let Some(oversize) = binds
         .iter()
-        .find(|value| trixdb_engine::value_cost(value) > max_packet_bytes)
+        .find(|value| trixdb_sql::value_cost(value) > max_packet_bytes)
     {
         return Err(DbError::ResourceExceeded(format!(
             "parameter value exceeds MySQL packet limit {max_packet_bytes}: {}",
-            trixdb_engine::value_cost(oversize)
+            trixdb_sql::value_cost(oversize)
         )));
     }
     Ok(binds)
@@ -881,7 +881,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let Ok(user) = std::str::from_utf8(username) else {
             return false;
         };
-        let key = trixdb_engine::fold_unquoted(user, trixdb_core::Dialect::Oracle);
+        let key = trixdb_sql::fold_unquoted(user, trixdb_core::Dialect::Oracle);
         // One consistent read of the principal and its verifiers; only a
         // successful verification against it yields the identity.
         let identity = match self.engine.login_ticket(&key) {
@@ -891,12 +891,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 .verify_mysql_native(salt, auth_data)
                 .and_then(|lease| self.engine.check_lease(&lease).map(|()| lease))
                 .ok()
-                .map(trixdb_engine::AuthenticatedIdentity::Catalog),
+                .map(trixdb_sql::AuthenticatedIdentity::Catalog),
             Ok(None) => match &self.options.auth {
-                trixdb_engine::ListenerAuth::CatalogOnly => None,
-                trixdb_engine::ListenerAuth::DevelopmentLoopback(dev) => {
+                trixdb_sql::ListenerAuth::CatalogOnly => None,
+                trixdb_sql::ListenerAuth::DevelopmentLoopback(dev) => {
                     dev.verify_mysql_native(salt, auth_data).then_some(
-                        trixdb_engine::AuthenticatedIdentity::DevelopmentLoopback { user: key },
+                        trixdb_sql::AuthenticatedIdentity::DevelopmentLoopback { user: key },
                     )
                 }
             },
@@ -1203,7 +1203,7 @@ mod tests {
     //! two real steps of a login; the races between them run through both.
 
     use sha1::{Digest, Sha1};
-    use trixdb_engine::{DevCredentials, ListenerAuth};
+    use trixdb_sql::{DevCredentials, ListenerAuth};
 
     use super::*;
 

@@ -1,6 +1,6 @@
 use mysql_async::prelude::*;
-use trixdb_engine::{Engine, SessionConfig};
 use trixdb_server_mysql::{MysqlOptions, serve};
+use trixdb_sql::{Engine, SessionConfig};
 
 #[path = "../../trixdb/tests/support/accounts.rs"]
 mod accounts;

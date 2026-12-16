@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Production database engine: sessions, access control, transaction lifecycle, definition contexts, parsing, planning and unified execution for TrixDB"
+description = "Parser-free TrixDB engine runtime: configuration, auth, shared mutation pipeline, constraints, triggers and catalog maintenance"
 
 [features]
 default = ["redb"]
@@ -38,7 +38,6 @@ sha2.workspace = true
 regex = "1"
 postcard.workspace = true
 serde.workspace = true
-sqlparser.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -49,16 +48,3 @@ trixdb-storage = { workspace = true, features = ["fault-injection"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
-
-[[example]]
-name = "join_lab"
-required-features = ["test-support"]
-
-[[test]]
-name = "integration"
-path = "tests/integration.rs"
-
-[[test]]
-name = "integration_test_support"
-path = "tests/integration_test_support.rs"
-required-features = ["test-support"]

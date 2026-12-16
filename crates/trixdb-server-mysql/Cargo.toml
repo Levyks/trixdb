@@ -8,7 +8,7 @@ description = "MySQL wire protocol listener adapter for TrixDB"
 
 [dependencies]
 trixdb-core.workspace = true
-trixdb-engine.workspace = true
+trixdb-sql.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 opensrv-mysql = { path = "../../vendor/opensrv-mysql", default-features = false }
