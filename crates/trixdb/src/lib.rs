@@ -116,8 +116,8 @@ pub use trixdb_server_mysql::{MysqlHandle, MysqlOptions};
 /// Approved semantic error and diagnostic exports (G09, G18).
 /// Internal dialect renderer modules are NOT re-exported on the public facade.
 pub use trixdb_core::{
-    ColumnMeta, DataType, DbError, Decimal, Diagnostic, Dialect, Domain, Fault, FaultContext,
-    OwnedBind, Phase, Retry, Row, Value, Vendor,
+    ColumnMeta, DataType, DbError, Decimal, DefinitionFrame, Diagnostic, Dialect, Domain, Fault,
+    FaultContext, OwnedBind, Phase, Retry, Row, Value, Vendor,
 };
 #[cfg(any(feature = "tns", feature = "tns-smol"))]
 pub use trixdb_server_tns::{AsyncRuntime, TnsError, TnsHandle, TnsOptions};

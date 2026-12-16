@@ -16,9 +16,10 @@
 //!
 //! Passwords, connection resources and transaction options are never stored.
 //!
-//! No dependency list is persisted: stored text is compiled from source in its
-//! definition context against the statement's catalog cut, so a dropped,
-//! recreated or altered dependency is observed by the next use.
+//! Stored text is compiled from source in its definition context against the
+//! statement's catalog cut, so a dropped, recreated or altered dependency is
+//! observed by the next use. Program units also keep the names they referred
+//! to, only to report their validity.
 
 use std::any::Any;
 use std::collections::HashMap;

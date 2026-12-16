@@ -251,8 +251,14 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             instr: Arc::new(crate::controls::PlanInstrumentation::new()),
         };
         let definition = format!("{}.{}", unit.schema, unit.name);
-        let result =
-            crate::plsql::run_trigger(&mut host, header, event, old, new, &definition);
+        let result = crate::plsql::run_trigger(
+            &mut host,
+            header,
+            event,
+            old,
+            new,
+            (&definition, &unit.source),
+        );
         {
             let mut nested = self.env.nested.borrow_mut();
             nested.output = host.output;

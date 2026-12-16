@@ -3910,7 +3910,8 @@ mod staged {
                         && rest.as_bytes().get(word_len) == Some(&b'.')
                         && aliases.iter().any(|alias| alias.eq_ignore_ascii_case(word))
                     {
-                        // Drop the sigil; the alias and the rest follow.
+                        // Blank the sigil, so offsets still match the source.
+                        out.push(' ');
                         i += 1;
                     } else {
                         out.push(':');
@@ -3935,7 +3936,7 @@ mod staged {
         event: TriggerEvent,
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
-        definition: &str,
+        (definition, source): (&str, &str),
     ) -> Result<Option<Vec<(String, Value)>>, DbError> {
         let aliases = [header.old_alias.as_str(), header.new_alias.as_str()];
         let body = strip_row_colons(&header.body, &aliases);
@@ -4006,11 +4007,27 @@ mod staged {
         };
         if let Some(error) = failed {
             rt.report_origin();
-            // The body runs from a rewritten copy of the source, so its
-            // offsets do not locate anything in the stored text.
+            // The body runs inside an optional `WHEN` wrapper; take its
+            // length off and place the range back in the stored text.
+            let prefix = header
+                .when
+                .as_ref()
+                .map_or(0, |when| format!("BEGIN IF ({when}) THEN ").len());
+            let span = source
+                .find(header.body.as_str())
+                .zip(rt.fault_span)
+                .and_then(|(base, span)| {
+                    let shift = |at: u32| -> Option<u32> {
+                        u32::try_from((at as usize).checked_sub(prefix)? + base).ok()
+                    };
+                    Some(trixdb_core::Span {
+                        start: shift(span.start)?,
+                        end: shift(span.end)?,
+                    })
+                });
             rt.host.note_origin(trixdb_core::DefinitionFrame {
                 definition: definition.to_string(),
-                span: None,
+                span,
             });
             return Err(error);
         }
