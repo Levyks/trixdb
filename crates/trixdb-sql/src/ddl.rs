@@ -1,5 +1,6 @@
 //! DDL execution and persistent catalog maintenance.
 
+use crate::config::CreationContextExt as _;
 use std::collections::{BTreeMap, HashSet};
 
 use sqlparser::ast::{

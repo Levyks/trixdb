@@ -26,6 +26,7 @@
 //! so a host that runs nested SQL cannot run it with the rights of one schema
 //! and the names of another.
 
+use crate::config::CreationContextExt as _;
 use std::borrow::Cow;
 use std::sync::Arc;
 

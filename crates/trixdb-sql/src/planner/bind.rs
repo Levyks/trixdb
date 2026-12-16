@@ -1,6 +1,7 @@
 //! AST-to-`LogicalQuery` binder (name resolution, dialect rules, view expansion,
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
+use crate::config::CreationContextExt as _;
 use crate::expr::{ScalarFunc, HierarchyPath, WindowOrderKey};
 use crate::expr::HierarchyExtras;
 use crate::executor::{FetchCount, FetchWindow};

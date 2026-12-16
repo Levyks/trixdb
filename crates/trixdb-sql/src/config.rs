@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 use trixdb_core::{Dialect, DbError, Value};
 pub use trixdb_catalog::CreationContext;
 
-/// Build a [`CreationContext`] from a [`SessionConfig`] or rebuild a
+/// Build a [`CreationContext`] from a session's language state or rebuild a
 /// binding-only [`LanguageState`] from a persisted [`CreationContext`] (T3).
 pub trait CreationContextExt {
-    fn capture(config: &SessionConfig) -> Self;
+    fn capture(config: &LanguageState) -> Self;
     fn binding_config(&self) -> LanguageState;
 }
 
 impl CreationContextExt for CreationContext {
-    fn capture(config: &SessionConfig) -> Self {
+    fn capture(config: &LanguageState) -> Self {
         Self {
             dialect: config.dialect,
             schema: config.schema.clone(),

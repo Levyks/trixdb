@@ -10,6 +10,7 @@
 //! race is carried by commit-time signal keys (see
 //! [`trixdb_storage::SIGNAL_CHECK`]).
 
+use crate::config::CreationContextExt as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
