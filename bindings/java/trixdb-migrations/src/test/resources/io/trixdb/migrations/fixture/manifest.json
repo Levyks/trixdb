@@ -1,0 +1,48 @@
+{
+  "schema": "trixdb-migrations-manifest",
+  "schemaVersion": 1,
+  "dialect": "mysql",
+  "config": [
+    {
+      "key": "app.name",
+      "value": "orders"
+    },
+    {
+      "key": "schema",
+      "value": "orders_fixture"
+    }
+  ],
+  "formatDependencies": [
+    {
+      "id": "trixdb.manifest",
+      "version": "1"
+    }
+  ],
+  "migrations": [
+    {
+      "path": "migrations/V001__create_orders.sql",
+      "size": 106,
+      "sha256": "43a379a3b66d303e84515c3b70303d81674ca6a85f3fb4b91a00872f8620dc74"
+    },
+    {
+      "path": "migrations/V002__add_orders_index.sql",
+      "size": 55,
+      "sha256": "f1c72d850ee35bfc62cd7a20d3e199cb49c38ef4ccc1ede7a28c0e2ac78710ba"
+    }
+  ],
+  "seeds": [
+    {
+      "path": "seeds/orders_seed.sql",
+      "size": 154,
+      "sha256": "2e57b8f117009ddd769935a1f8952968ec6262c5fa7531caf5684015f92cd5fe"
+    }
+  ],
+  "digests": {
+    "dialect": "4d1b6daefac24711c18d6e50fa44efd4683ce68d09843275057717053b4195ad",
+    "config": "33a1ea51373287ed374d865a67902988699a5e7589afb0d1a067205f9c0a43cd",
+    "formatDependencies": "4b1a1e275eea87a1c45f28f7b8d2cf6dbe2d0a7d4ef01819f00ca9432c1b89bf",
+    "migrations": "806bff246d739a139d477c84b05726208743ec30aff0eb5eab197606aa4fa4d2",
+    "seeds": "b24842ccaba0a0fa2b71c6cf93e4c790ba938b9196532c267d38d010811135ca"
+  },
+  "fingerprint": "6c2b56af84ed50a7adbbaaa347cc9cccd6ae13184e80ed00cef68d163ebe4c49"
+}

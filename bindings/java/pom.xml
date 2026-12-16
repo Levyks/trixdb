@@ -17,6 +17,8 @@
         <module>trixdb-spring-test</module>
         <module>trixdb-bench</module>
         <module>trixdb-qualification-app</module>
+        <module>trixdb-migrations</module>
+        <module>trixdb-migrations-example</module>
     </modules>
 
     <properties>

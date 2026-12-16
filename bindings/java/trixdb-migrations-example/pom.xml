@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.trixdb</groupId>
+        <artifactId>trixdb-java-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>trixdb-migrations-example</artifactId>
+    <name>TrixDB Maven Migration Resource Packaging Example</name>
+
+    <dependencies>
+        <dependency>
+            <groupId>io.trixdb</groupId>
+            <artifactId>trixdb-migrations</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <resources>
+            <resource>
+                <directory>${project.build.directory}/generated-resources</directory>
+            </resource>
+        </resources>
+        <plugins>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.7.0</version>
+                <executions>
+                    <execution>
+                        <id>package-migration-resources</id>
+                        <phase>generate-resources</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>cargo</executable>
+                            <workingDirectory>${project.basedir}</workingDirectory>
+                            <arguments>
+                                <argument>run</argument>
+                                <argument>--quiet</argument>
+                                <argument>--locked</argument>
+                                <argument>--manifest-path</argument>
+                                <argument>${project.basedir}/../../rust/trixdb-migrations/Cargo.toml</argument>
+                                <argument>--</argument>
+                                <argument>package</argument>
+                                <argument>--migrations-dir</argument>
+                                <argument>${project.basedir}/src/main/migrations</argument>
+                                <argument>--dialect</argument>
+                                <argument>mysql</argument>
+                                <argument>--seed-dir</argument>
+                                <argument>${project.basedir}/src/main/seeds</argument>
+                                <argument>--config</argument>
+                                <argument>app.name=orders</argument>
+                                <argument>--config</argument>
+                                <argument>schema=orders_maven</argument>
+                                <argument>--format-dep</argument>
+                                <argument>trixdb.manifest=1</argument>
+                                <argument>--output-dir</argument>
+                                <argument>${project.build.directory}/generated-resources</argument>
+                                <argument>--root</argument>
+                                <argument>trixdb/migrations</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
