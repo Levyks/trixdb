@@ -216,7 +216,7 @@ fn compile_node(
             let view_ctx = view_context(ctx, &view.env, &view.view);
             Lowered::unordered(Node::View {
                 view: Arc::clone(&view.view),
-                env: view.env.clone(),
+                env: Box::new(view.env.clone()),
                 query: Box::new(compile_block(&view.query, &view_ctx)?),
             })
         }

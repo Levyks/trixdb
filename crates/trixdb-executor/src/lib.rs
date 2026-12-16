@@ -15,6 +15,7 @@ mod inl;
 mod physical;
 mod scan;
 pub mod seqproj;
+pub mod spill;
 pub mod statistics;
 pub mod operators;
 pub mod volcano;
@@ -28,6 +29,8 @@ pub use scan::{
     LazyScan, LocatedRow, RawEvalResult, RowLocation, ScanExec, UniqueKey, UniqueProbe,
     partitions_for_scan, scan_table_rows,
 };
+
+pub use spill::{SpillPolicy, SpillScope};
 
 pub use index_range::{
     IndexRangeExec, IndexWalk, RangeBinding, RowDecoder, collect_index_range,

@@ -30,6 +30,7 @@ pub struct BuildContext<'a> {
     pub operator_budget_bytes: u64,
     pub instr: Option<Arc<PlanInstrumentation>>,
     pub for_update: Option<&'a ForUpdateRuntime>,
+    pub spill: Option<Arc<crate::spill::SpillScope>>,
 }
 
 /// The locking handle and wait policy of `SELECT ... FOR UPDATE`.
@@ -310,7 +311,10 @@ fn build_node(
     ctx: &BuildContext<'_>,
     row_loc_tracker: Option<&std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>>,
 ) -> Result<Box<dyn Executor>, DbError> {
-    let limits = || OperatorLimits::new(ctx.cancel.clone(), ctx.operator_budget_bytes);
+    let limits = || {
+        OperatorLimits::new(ctx.cancel.clone(), ctx.operator_budget_bytes)
+            .with_spill(ctx.spill.clone())
+    };
     Ok(match plan {
         PhysicalPlan::Dual { output_schema } => {
             Box::new(VecExec::new(output_schema, vec![Row::new(Vec::new())]))

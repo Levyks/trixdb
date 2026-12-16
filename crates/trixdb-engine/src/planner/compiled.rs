@@ -77,7 +77,7 @@ pub(super) enum Node {
     Nested(Box<CompiledQuery>),
     View {
         view: Arc<ViewDef>,
-        env: LanguageState,
+        env: Box<LanguageState>,
         query: Box<CompiledQuery>,
     },
     ConnectBy {

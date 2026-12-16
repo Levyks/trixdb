@@ -1,0 +1,253 @@
+//! Opt-in private spill through the session API: bounded external sort,
+//! checked runs, quota enforcement, unavailable directories and cleanup.
+
+use trixdb_core::{DbError, Value};
+use trixdb_engine::{Engine, Session, SessionConfig, SpillPolicy};
+
+fn spill_config(directory: &std::path::Path) -> SessionConfig {
+    let mut policy = SpillPolicy::new(directory);
+    policy.max_file_bytes = 180;
+    policy.max_total_bytes = 1_000_000;
+    policy.max_files = 256;
+    policy.merge_fan_in = 4;
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = 256;
+    config.spill = Some(policy);
+    config
+}
+
+fn fixture(config: SessionConfig, rows: i64) -> Session {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(config);
+    session
+        .execute(
+            "CREATE TABLE items (id NUMBER PRIMARY KEY, v VARCHAR2(80))",
+            &[],
+        )
+        .unwrap();
+    let insert = session
+        .prepare("INSERT INTO items VALUES (?, ?)")
+        .unwrap();
+    let batch: Vec<Vec<Value>> = (0..rows)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Varchar(format!("value-{id:03}-{}", "x".repeat(32))),
+            ]
+        })
+        .collect();
+    session.execute_many(&insert, &batch).unwrap();
+    session.commit().unwrap();
+    session
+}
+
+fn root_entries(directory: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn external_sort_spills_bounded_runs_and_cleans_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = fixture(spill_config(temp.path()), 64);
+    let mut cursor = session
+        .query("SELECT id, v FROM items ORDER BY v DESC", &[])
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Some(row) = cursor.next_row().unwrap() {
+        ids.push(match &row.values[0] {
+            Value::Int64(id) => *id,
+            other => panic!("unexpected id {other:?}"),
+        });
+    }
+    assert_eq!(ids, (0..64).rev().collect::<Vec<_>>());
+    drop(cursor);
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "private spill directory must be removed after the cursor drops: {:?}",
+        root_entries(temp.path())
+    );
+
+    // Ties preserve input order (id ascending from the primary-key scan), even
+    // when intermediate run merges combine many bounded runs.
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = Engine::in_memory()
+        .unwrap()
+        .session(spill_config(temp.path()));
+    session
+        .execute(
+            "CREATE TABLE t (id NUMBER PRIMARY KEY, k NUMBER, v VARCHAR2(40))",
+            &[],
+        )
+        .unwrap();
+    let insert = session.prepare("INSERT INTO t VALUES (?, ?, ?)").unwrap();
+    let batch: Vec<Vec<Value>> = (0..48)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Int64(id % 5),
+                Value::Varchar(format!("v-{}", "y".repeat(24))),
+            ]
+        })
+        .collect();
+    session.execute_many(&insert, &batch).unwrap();
+    session.commit().unwrap();
+    let mut expected: Vec<(i64, i64)> = (0..48).map(|id| (id % 5, id)).collect();
+    expected.sort();
+    let mut cursor = session.query("SELECT k, id FROM t ORDER BY k", &[]).unwrap();
+    let mut got = Vec::new();
+    while let Some(row) = cursor.next_row().unwrap() {
+        match (&row.values[0], &row.values[1]) {
+            (Value::Int64(k), Value::Int64(id)) => got.push((*k, *id)),
+            other => panic!("unexpected row {other:?}"),
+        }
+    }
+    assert_eq!(got, expected);
+    drop(cursor);
+    assert!(root_entries(temp.path()).is_empty());
+}
+
+#[test]
+fn spill_quota_failure_cleans_up_all_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut policy = SpillPolicy::new(temp.path());
+    policy.max_file_bytes = 180;
+    policy.max_total_bytes = 220;
+    policy.max_files = 256;
+    policy.merge_fan_in = 4;
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = 128;
+    config.spill = Some(policy);
+    let mut session = fixture(config, 32);
+    let execution = session
+        .query("SELECT id FROM items ORDER BY v", &[])
+        .expect("query planning succeeds");
+    let error = execution
+        .into_rows()
+        .expect_err("spill byte quota must fail the query");
+    assert!(matches!(error, DbError::ResourceExceeded(_)), "got {error:?}");
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "failed spill must remove every owned file: {:?}",
+        root_entries(temp.path())
+    );
+}
+
+#[test]
+fn spill_file_quota_and_unavailable_directory_fail_predictably() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut policy = SpillPolicy::new(temp.path());
+    policy.max_file_bytes = 180;
+    policy.max_total_bytes = 1_000_000;
+    policy.max_files = 2;
+    policy.merge_fan_in = 4;
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = 128;
+    config.spill = Some(policy);
+    let mut session = fixture(config, 24);
+    let execution = session
+        .query("SELECT id FROM items ORDER BY v", &[])
+        .expect("query planning succeeds");
+    let error = execution
+        .into_rows()
+        .expect_err("file quota must fail the query");
+    assert!(matches!(error, DbError::ResourceExceeded(_)), "got {error:?}");
+    assert!(root_entries(temp.path()).is_empty());
+
+    let temp = tempfile::tempdir().unwrap();
+    let blocked = temp.path().join("not-a-directory");
+    std::fs::write(&blocked, b"x").unwrap();
+    let mut policy = SpillPolicy::new(&blocked);
+    policy.max_file_bytes = 180;
+    policy.max_total_bytes = 1_000_000;
+    policy.max_files = 16;
+    policy.merge_fan_in = 4;
+    let mut config = SessionConfig::oracle();
+    config.operator_budget_bytes = 128;
+    config.spill = Some(policy);
+    let mut session = fixture(config, 16);
+    let execution = session
+        .query("SELECT id FROM items ORDER BY v", &[])
+        .expect("query planning succeeds");
+    let error = execution
+        .into_rows()
+        .expect_err("unavailable spill directory must fail the query");
+    assert!(matches!(error, DbError::ResourceExceeded(_)), "got {error:?}");
+}
+
+
+#[test]
+fn invalid_spill_policy_is_rejected_at_session_boundary() {
+    let mut config = SessionConfig::oracle();
+    config.spill = Some(SpillPolicy::new(""));
+    let error = config
+        .validate()
+        .expect_err("empty spill directory must fail validation");
+    assert!(matches!(error, DbError::TypeMismatch(_)), "got {error:?}");
+}
+
+
+#[test]
+fn competing_spill_queries_use_private_directories_and_clean_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::in_memory().unwrap();
+    let seed = engine.session(spill_config(temp.path()));
+    let mut seed = seed;
+    seed.execute(
+        "CREATE TABLE items (id NUMBER PRIMARY KEY, v VARCHAR2(80))",
+        &[],
+    )
+    .unwrap();
+    let insert = seed.prepare("INSERT INTO items VALUES (?, ?)").unwrap();
+    let batch: Vec<Vec<Value>> = (0..96)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Varchar(format!("value-{id:03}-{}", "z".repeat(24))),
+            ]
+        })
+        .collect();
+    seed.execute_many(&insert, &batch).unwrap();
+    seed.commit().unwrap();
+    drop(seed);
+    let left = engine.session(spill_config(temp.path()));
+    let right = engine.session(spill_config(temp.path()));
+    let a = std::thread::spawn(move || {
+        let mut session = left;
+        let rows = session
+            .query("SELECT id FROM items ORDER BY v DESC", &[])
+            .unwrap()
+            .into_rows()
+            .unwrap();
+        rows.iter()
+            .map(|row| match &row.values[0] {
+                Value::Int64(id) => *id,
+                other => panic!("unexpected value {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    });
+    let b = std::thread::spawn(move || {
+        let mut session = right;
+        let rows = session
+            .query("SELECT id FROM items ORDER BY v DESC", &[])
+            .unwrap()
+            .into_rows()
+            .unwrap();
+        rows.len()
+    });
+    let left_ids = a.join().unwrap();
+    let right_count = b.join().unwrap();
+    assert_eq!(left_ids, (0..96).rev().collect::<Vec<_>>());
+    assert_eq!(right_count, 96);
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "competing queries must leave no spill files: {:?}",
+        root_entries(temp.path())
+    );
+}

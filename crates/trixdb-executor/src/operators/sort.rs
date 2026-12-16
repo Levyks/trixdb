@@ -1,11 +1,15 @@
 //! Sort, distinct, and set-operation execution operators.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use trixdb_core::{Decimal, ColumnMeta, DbError, Domain, Row, Value};
 
 use trixdb_core::numeric::NumericDomain;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
+use crate::spill::{
+    SpillFile, SpillReader, SpillScope, SpillWriter, encoded_record_size,
+};
 use crate::volcano::{
     compare_keys_for_sort, sort_domain,
     Executor, FxHashMap, OperatorLimits, RowBuf, estimate_row_bytes,
@@ -254,6 +258,7 @@ pub struct SortExec {
     carry_input_row: bool,
     limits: OperatorLimits,
     examined: u64,
+    spilled: Option<SpillMerge>,
 }
 
 impl SortExec {
@@ -275,6 +280,7 @@ impl SortExec {
             carry_input_row: false,
             limits: OperatorLimits::default(),
             examined: 0,
+            spilled: None,
         }
     }
 
@@ -378,7 +384,7 @@ impl SortExec {
     }
 
     fn initialize(&mut self) -> Result<(), DbError> {
-        let Some(mut input) = self.input.take() else {
+        let Some(input) = self.input.take() else {
             return Ok(());
         };
         if let Some(top) = self.top
@@ -386,6 +392,13 @@ impl SortExec {
         {
             return self.initialize_top(input, top);
         }
+        if self.window.is_none() && self.limits.spill_scope().is_some() {
+            return self.initialize_spilled(input);
+        }
+        self.initialize_in_memory(input)
+    }
+
+    fn initialize_in_memory(&mut self, mut input: Box<dyn Executor>) -> Result<(), DbError> {
         let mut rows: Vec<Row> = Vec::new();
         let mut input_sorted = true;
         let mut buf = RowBuf::with_capacity(self.schema.len());
@@ -410,6 +423,92 @@ impl SortExec {
         self.initialized = true;
         Ok(())
     }
+
+    fn flush_spill_rows(
+        &mut self,
+        rows: &mut Vec<Row>,
+        runs: &mut Vec<SpillRun>,
+        scope: &Arc<SpillScope>,
+    ) -> Result<(), DbError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.sort_rows(rows)?;
+        let mut writer = SpillRunWriter::new(Arc::clone(scope));
+        for row in rows.iter() {
+            self.limits.cancel.check()?;
+            writer.push(row)?;
+        }
+        runs.push(SpillRun {
+            files: writer.finish()?,
+        });
+        for row in rows.iter() {
+            self.limits.release_workspace(estimate_row_bytes(row));
+        }
+        rows.clear();
+        Ok(())
+    }
+
+    fn initialize_spilled(&mut self, mut input: Box<dyn Executor>) -> Result<(), DbError> {
+        let scope = Arc::clone(
+            self.limits
+                .spill_scope()
+                .expect("caller checked spill scope"),
+        );
+        let budget = self.limits.budget_bytes;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut runs: Vec<SpillRun> = Vec::new();
+        let mut spilled = false;
+        let mut buf = RowBuf::with_capacity(self.schema.len());
+        while input.next_into(&mut buf)? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            let row_bytes = estimate_row_bytes(buf.as_row());
+            if !rows.is_empty() && self.limits.charged_bytes().saturating_add(row_bytes) > budget {
+                self.flush_spill_rows(&mut rows, &mut runs, &scope)?;
+                spilled = true;
+            }
+            if rows.is_empty() && row_bytes > budget {
+                // A single row larger than the operator memory budget is
+                // still sortable with spill: it becomes its own run.
+                let row = buf.to_row();
+                let mut writer = SpillRunWriter::new(Arc::clone(&scope));
+                self.limits.cancel.check()?;
+                writer.push(&row)?;
+                runs.push(SpillRun {
+                    files: writer.finish()?,
+                });
+                spilled = true;
+                continue;
+            }
+            self.limits.charge_workspace(row_bytes, "sort")?;
+            rows.push(buf.to_row());
+        }
+        if !spilled {
+            if !rows.is_empty() {
+                self.sort_rows(&mut rows)?;
+                self.rows = rows.into();
+            }
+            self.initialized = true;
+            return Ok(());
+        }
+        self.flush_spill_rows(&mut rows, &mut runs, &scope)?;
+        if runs.is_empty() {
+            self.initialized = true;
+            return Ok(());
+        }
+        let runs = compact_spill_runs(
+            Arc::clone(&scope),
+            runs,
+            self.schema.len(),
+            &self.keys,
+            &self.domains,
+            &self.limits.cancel,
+        )?;
+        self.spilled = Some(SpillMerge::new(runs, self.schema.len())?);
+        self.initialized = true;
+        Ok(())
+    }
 }
 
 impl Executor for SortExec {
@@ -420,6 +519,27 @@ impl Executor for SortExec {
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if !self.initialized {
             self.initialize()?;
+        }
+        if self.spilled.is_some() {
+            let next = {
+                let merge = self.spilled.as_mut().expect("checked above");
+                merge.next_row(&self.keys, &self.domains)
+            };
+            match next {
+                Ok(Some(row)) => {
+                    self.limits.cancel.check()?;
+                    *out.values_mut() = row.values;
+                    return Ok(true);
+                }
+                Ok(None) => {
+                    self.spilled = None;
+                    return Ok(false);
+                }
+                Err(error) => {
+                    self.spilled = None;
+                    return Err(error);
+                }
+            }
         }
         match self.rows.pop_front() {
             Some(emitted) => {
@@ -432,6 +552,193 @@ impl Executor for SortExec {
             None => Ok(false),
         }
     }
+}
+
+struct SpillRun {
+    files: Vec<SpillFile>,
+}
+
+struct SpillRunWriter {
+    scope: Arc<SpillScope>,
+    max_file_bytes: u64,
+    current: Option<SpillWriter>,
+    files: Vec<SpillFile>,
+}
+
+impl SpillRunWriter {
+    fn new(scope: Arc<SpillScope>) -> Self {
+        let max_file_bytes = scope.policy().max_file_bytes;
+        Self {
+            scope,
+            max_file_bytes,
+            current: None,
+            files: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, row: &Row) -> Result<(), DbError> {
+        let record_size = encoded_record_size(row)?;
+        if record_size > self.max_file_bytes {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill file quota of {} bytes exceeded by one row",
+                self.max_file_bytes
+            )));
+        }
+        let needs_new = match &self.current {
+            None => true,
+            Some(writer) => writer
+                .bytes()
+                .saturating_add(record_size)
+                > self.max_file_bytes,
+        };
+        if needs_new {
+            if let Some(writer) = self.current.take() {
+                self.files.push(writer.finish()?);
+            }
+            self.current = Some(SpillWriter::create(&self.scope)?);
+        }
+        self.current
+            .as_mut()
+            .expect("run writer has a file")
+            .write_row(row)
+    }
+
+    fn finish(mut self) -> Result<Vec<SpillFile>, DbError> {
+        if let Some(writer) = self.current.take() {
+            self.files.push(writer.finish()?);
+        }
+        Ok(self.files)
+    }
+}
+
+struct SpillRunReader {
+    pending: std::collections::VecDeque<SpillFile>,
+    current: Option<SpillReader>,
+    width: usize,
+}
+
+impl SpillRunReader {
+    fn new(files: Vec<SpillFile>, width: usize) -> Result<Self, DbError> {
+        let mut pending = std::collections::VecDeque::from(files);
+        let current = pending
+            .pop_front()
+            .map(|file| SpillReader::open(file, width))
+            .transpose()?;
+        Ok(Self {
+            pending,
+            current,
+            width,
+        })
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        loop {
+            if let Some(reader) = self.current.as_mut() {
+                if let Some(row) = reader.next_row()? {
+                    return Ok(Some(row));
+                }
+                self.current = None;
+            }
+            let Some(file) = self.pending.pop_front() else {
+                return Ok(None);
+            };
+            self.current = Some(SpillReader::open(file, self.width)?);
+        }
+    }
+}
+
+struct SpillMerge {
+    readers: Vec<SpillRunReader>,
+    current: Vec<Option<Row>>,
+}
+
+impl SpillMerge {
+    fn new(runs: Vec<SpillRun>, width: usize) -> Result<Self, DbError> {
+        let mut readers = Vec::with_capacity(runs.len());
+        let mut current = Vec::with_capacity(runs.len());
+        for run in runs {
+            let mut reader = SpillRunReader::new(run.files, width)?;
+            current.push(reader.next_row()?);
+            readers.push(reader);
+        }
+        Ok(Self { readers, current })
+    }
+
+    fn next_row(
+        &mut self,
+        keys: &[SortKey],
+        domains: &[Option<Domain>],
+    ) -> Result<Option<Row>, DbError> {
+        let mut best: Option<usize> = None;
+        for index in 0..self.current.len() {
+            let Some(candidate) = self.current[index].as_ref() else {
+                continue;
+            };
+            if let Some(best_index) = best {
+                let best_row = self.current[best_index]
+                    .as_ref()
+                    .expect("best reader has a row");
+                if compare_rows_for_sort(candidate, best_row, keys, domains)?
+                    == std::cmp::Ordering::Less
+                {
+                    best = Some(index);
+                }
+            } else {
+                best = Some(index);
+            }
+        }
+        let Some(best) = best else {
+            return Ok(None);
+        };
+        let row = self.current[best].take().expect("selected reader has a row");
+        let next = self.readers[best].next_row()?;
+        self.current[best] = next;
+        Ok(Some(row))
+    }
+}
+
+fn compact_spill_runs(
+    scope: Arc<SpillScope>,
+    mut runs: Vec<SpillRun>,
+    width: usize,
+    keys: &[SortKey],
+    domains: &[Option<Domain>],
+    cancel: &trixdb_core::cancel::Cancel,
+) -> Result<Vec<SpillRun>, DbError> {
+    let fan_in = scope.policy().merge_fan_in.max(2);
+    while runs.len() > fan_in {
+        let mut next = Vec::new();
+        let mut iter = runs.into_iter();
+        loop {
+            let Some(first) = iter.next() else {
+                break;
+            };
+            let mut batch = Vec::with_capacity(fan_in);
+            batch.push(first);
+            while batch.len() < fan_in {
+                let Some(run) = iter.next() else {
+                    break;
+                };
+                batch.push(run);
+            }
+            if batch.len() == 1 {
+                next.push(batch.pop().expect("single batch run"));
+                continue;
+            }
+            let mut merge = SpillMerge::new(batch, width)?;
+            let mut writer = SpillRunWriter::new(Arc::clone(&scope));
+            while let Some(row) = merge.next_row(keys, domains)? {
+                cancel.check()?;
+                writer.push(&row)?;
+            }
+            drop(merge);
+            next.push(SpillRun {
+                files: writer.finish()?,
+            });
+        }
+        runs = next;
+    }
+    Ok(runs)
 }
 
 fn compare_rows_for_sort(
@@ -450,4 +757,56 @@ fn compare_rows_for_sort(
         }
     }
     Ok(std::cmp::Ordering::Equal)
+}
+
+
+#[cfg(test)]
+mod spill_sort_tests {
+    use super::*;
+    use crate::operators::VecExec;
+    use crate::SpillPolicy;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use trixdb_core::cancel::Cancel;
+    use trixdb_core::DataType;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn cancelled_spill_sort_fails_and_removes_owned_files() {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "trixdb-sort-spill-cancel-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut policy = SpillPolicy::new(&root);
+        policy.max_file_bytes = 180;
+        policy.max_total_bytes = 1024 * 1024;
+        policy.max_files = 1024;
+        policy.merge_fan_in = 4;
+        let scope = Arc::new(SpillScope::new(policy));
+        let (token, signal) = Cancel::new();
+        signal.cancel();
+        let schema = vec![ColumnMeta::new("id", DataType::Int64, false)];
+        let rows: Vec<Row> = (0..600)
+            .map(|id| Row::new(vec![Value::Int64(id)]))
+            .collect();
+        let keys = vec![SortKey {
+            expr: trixdb_ir::expr::BoundExpr::column(0, DataType::Int64, String::new()),
+            desc: false,
+            nulls_first: true,
+        }];
+        let mut sort = SortExec::new(Box::new(VecExec::new(schema, rows)), keys).with_limits(
+            OperatorLimits::new(token, 128).with_spill(Some(Arc::clone(&scope))),
+        );
+        let error = sort.next_row().expect_err("cancelled sort must fail");
+        assert!(matches!(error, DbError::Cancelled), "got {error:?}");
+        drop(sort);
+        drop(scope);
+        assert!(
+            std::fs::read_dir(&root).map_or(true, |mut entries| entries.next().is_none()),
+            "cancelled spill must remove its private directory"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

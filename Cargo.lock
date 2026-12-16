@@ -2425,6 +2425,7 @@ dependencies = [
 name = "trixdb-executor"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "trixdb-catalog",
  "trixdb-core",
  "trixdb-ir",

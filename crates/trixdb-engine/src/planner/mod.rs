@@ -249,6 +249,11 @@ pub(crate) fn build_operators(
             operator_budget_bytes: ctx.config.operator_budget_bytes,
             instr: ctx.instr.clone(),
             for_update: ctx.for_update.as_ref(),
+            spill: ctx
+                .config
+                .spill
+                .clone()
+                .map(|policy| std::sync::Arc::new(trixdb_executor::spill::SpillScope::new(policy))),
         },
     )
 }

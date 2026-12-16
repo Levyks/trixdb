@@ -67,7 +67,7 @@ pub use prepared::{
 pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
 pub use session::prepared::validate_bound_params;
 pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
-pub use config::{EngineOptions, LanguageState, SessionConfig};
+pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
 pub use session::{Engine, IsolationLevel, Session, SweepReport};
 pub use trixdb_storage::{MemoryImage, RedbDurability as Durability};
 

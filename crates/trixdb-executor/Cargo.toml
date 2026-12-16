@@ -12,6 +12,7 @@ trixdb-ir.workspace = true
 trixdb-rowstore.workspace = true
 trixdb-catalog.workspace = true
 trixdb-storage.workspace = true
+postcard.workspace = true
 
 [features]
 # Poisons the slots a projected decode omits.

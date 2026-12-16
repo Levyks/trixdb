@@ -3,7 +3,11 @@
 //! adapters in `trixdb-sql` both use these types.
 
 use trixdb_core::numeric::{NumericDomain, coerce_key_value};
+use std::sync::Arc;
+
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
+
+use crate::spill::SpillScope;
 
 ///  non-cryptographic hasher for internal executor hash
 /// tables and buckets (`HashJoinExec`, `HashAggregateExec`, `SemiJoinExec`,
@@ -228,6 +232,7 @@ pub struct OperatorLimits {
     pub cancel: trixdb_core::cancel::Cancel,
     pub budget_bytes: u64,
     charged: u64,
+    spill: Option<Arc<SpillScope>>,
 }
 
 impl Default for OperatorLimits {
@@ -236,6 +241,7 @@ impl Default for OperatorLimits {
             cancel: trixdb_core::cancel::Cancel::never(),
             budget_bytes: u64::MAX,
             charged: 0,
+            spill: None,
         }
     }
 }
@@ -246,7 +252,22 @@ impl OperatorLimits {
             cancel,
             budget_bytes,
             charged: 0,
+            spill: None,
         }
+    }
+
+    /// Attach the statement's opt-in private spill scope.
+    pub fn with_spill(mut self, spill: Option<Arc<SpillScope>>) -> Self {
+        self.spill = spill;
+        self
+    }
+
+    pub fn spill_scope(&self) -> Option<&Arc<SpillScope>> {
+        self.spill.as_ref()
+    }
+
+    pub fn charged_bytes(&self) -> u64 {
+        self.charged
     }
 
     /// Poll cancellation at the input-row cadence. This is control-flow

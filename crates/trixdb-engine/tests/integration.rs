@@ -183,6 +183,8 @@ mod statement_undo;
 mod subquery_shortcircuit;
 #[path = "suites/sysrel_cross.rs"]
 mod sysrel_cross;
+#[path = "suites/spill.rs"]
+mod spill;
 #[path = "suites/table_id_bounds.rs"]
 mod table_id_bounds;
 #[path = "suites/to_char.rs"]

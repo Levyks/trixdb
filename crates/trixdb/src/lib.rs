@@ -130,7 +130,7 @@ pub use trixdb_engine::{
     CancelSignal, CatalogHeader, CatalogInspection, Description, EngineOptions, FetchLimits,
     FetchedBatch, LanguageState, MutationResult, Outcome, OwnedRowIter,
     ParameterMeta, Prepared, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig,
-    SessionStatus, StatementExecution as Execution, StatementKind, StatementRef, SweepReport,
+    SessionStatus, SpillPolicy, StatementExecution as Execution, StatementKind, StatementRef, SweepReport,
     TxnState,
     AuthenticatedIdentity, PrincipalLease, validate_bound_params,
 };

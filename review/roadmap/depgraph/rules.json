@@ -393,6 +393,7 @@
       "trixdb_engine::Session",
       "trixdb_engine::SessionConfig",
       "trixdb_engine::SessionStatus",
+      "trixdb_engine::SpillPolicy",
       "trixdb_engine::StatementExecution",
       "trixdb_engine::StatementKind",
       "trixdb_engine::StatementRef",

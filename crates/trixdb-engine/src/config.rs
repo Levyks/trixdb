@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use trixdb_dialect_oracle::parameters::{display_parameter_default, is_display_parameter};
 use trixdb_core::{Dialect, DbError, Value};
 pub use trixdb_catalog::CreationContext;
+pub use trixdb_executor::spill::SpillPolicy;
 
 /// Build a [`CreationContext`] from a session's language state or rebuild a
 /// binding-only [`LanguageState`] from a persisted [`CreationContext`] (T3).
@@ -44,6 +45,7 @@ impl CreationContextExt for CreationContext {
             autocommit: false,
             read_only: false,
             operator_budget_bytes: 1 << 30,
+            spill: None,
         });
         state.date_format = self.settings.date_format.clone();
         state.timestamp_format = self.settings.timestamp_format.clone();
@@ -92,6 +94,9 @@ pub struct SessionConfig {
     /// counts value payload bytes plus per-row overhead and is deliberately
     /// conservative.
     pub operator_budget_bytes: u64,
+    /// Opt-in private spill policy; `None` fails blocking operators that
+    /// exceed `operator_budget_bytes` with `ResourceExceeded`.
+    pub spill: Option<SpillPolicy>,
 }
 
 /// Mutable per-session language, identity, display and previous-result state
@@ -128,6 +133,8 @@ pub struct LanguageState {
     pub warning_count: u32,
     /// Byte budget for one blocking operator's materialization.
     pub operator_budget_bytes: u64,
+    /// Opt-in private spill policy inherited from the opening session config.
+    pub spill: Option<SpillPolicy>,
     /// Qualifier of the package whose member is running SQL.
     pub routine_package: Option<String>,
     /// MySQL user variables (`@name`), typed values keyed by upper-case name.
@@ -287,6 +294,7 @@ impl LanguageState {
             row_count: -1,
             warning_count: 0,
             operator_budget_bytes: config.operator_budget_bytes,
+            spill: config.spill.clone(),
             routine_package: None,
             user_variables: BTreeMap::new(),
             system_variables: BTreeMap::new(),
@@ -362,6 +370,7 @@ impl SessionConfig {
             autocommit: false,
             read_only: false,
             operator_budget_bytes: 1 << 30,
+            spill: None,
         }
     }
 
@@ -374,6 +383,7 @@ impl SessionConfig {
             autocommit: true,
             read_only: false,
             operator_budget_bytes: 1 << 30,
+            spill: None,
         }
     }
 
@@ -388,6 +398,11 @@ impl SessionConfig {
             return Err(DbError::TypeMismatch(
                 "session operator_budget_bytes must be nonzero".into(),
             ));
+        }
+        if let Some(spill) = &self.spill
+            && let Err(error) = spill.validate()
+        {
+            return Err(DbError::TypeMismatch(format!("session spill policy: {error}")));
         }
         Ok(())
     }
