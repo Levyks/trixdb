@@ -1,6 +1,6 @@
 # Verification recipes
 
-**Deferred in full during the [Grok integration pass](THROUGH-G20.md).** No Cargo, tests or verification rounds during that assignment. The earlier [source audit](source_progress.py) only screens textual evidence.
+**Deferred in full during the [source integration pass](THROUGH-G20.md).** No Cargo, tests or verification rounds during that assignment. The earlier [source audit](source_progress.py) only screens textual evidence.
 
 ## Separate stabilization assignment after G20
 

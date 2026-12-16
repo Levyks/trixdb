@@ -2,7 +2,7 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire`, `round2-lang` and `round3-small` were merged and reconciled. 58 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `b80b461` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
+**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire`, `round2-lang` and `round3-small` were merged and reconciled. Merge `99b8fd7` reopened six claims against `1f7e57a`; those notes are superseded by this record. 58 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `b80b461` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
 
 ## Final state of the source pass
 
