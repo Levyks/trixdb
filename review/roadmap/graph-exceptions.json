@@ -8,7 +8,7 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 27,
+  "module-edge": 26,
   "module-external": 6,
   "scan-gap": 0,
   "unmapped-package": 0,
@@ -107,7 +107,7 @@
    "category": "module-edge",
    "from": "dml",
    "to": "planner",
-   "sites": 7,
+   "sites": 5,
    "files": [
     "crates/trixdb-engine/src/dml.rs"
    ],
@@ -116,24 +116,11 @@
    "reason": "executor -> planner"
   },
   {
-   "id": "module-edge:dml->planner::bind",
-   "category": "module-edge",
-   "from": "dml",
-   "to": "planner::bind",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/dml.rs"
-   ],
-   "owner_goal": "G14",
-   "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
-   "reason": "executor -> frontend-support"
-  },
-  {
    "id": "module-edge:dml->rights",
    "category": "module-edge",
    "from": "dml",
    "to": "rights",
-   "sites": 12,
+   "sites": 10,
    "files": [
     "crates/trixdb-engine/src/dml.rs"
    ],
@@ -146,7 +133,7 @@
    "category": "module-edge",
    "from": "dml",
    "to": "subquery_runner",
-   "sites": 3,
+   "sites": 1,
    "files": [
     "crates/trixdb-engine/src/dml.rs"
    ],

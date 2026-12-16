@@ -16,6 +16,7 @@ use crate::catalog::{ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, T
 use crate::config::LanguageState;
 use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
 use crate::expr::{Binder, ScalarSubqueryCapture};
+use crate::subquery_runner::DmlSubqueryEvaluator;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::dialect::normalize_ident;
@@ -805,7 +806,7 @@ fn values_row(
     catalog: &crate::catalog::CatalogState,
     row: Vec<ValuesCell>,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
-    subq_eval: &mut Option<DmlSubqueryEval<'_>>,
+    subq_eval: &mut Option<DmlSubqueryEvaluator<'_>>,
 ) -> Result<Vec<InputCell>, DbError> {
     let exprs: Vec<BoundExpr> = row
         .iter()
@@ -881,7 +882,7 @@ pub(crate) fn insert_tracked(
         .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut value_subq_eval = match &value_frozen {
         None => None,
-        Some(frozen) => Some(DmlSubqueryEval::new(
+        Some(frozen) => Some(DmlSubqueryEvaluator::new(
             &value_captures,
             txn,
             frozen,
@@ -1810,7 +1811,7 @@ pub(crate) fn update_tracked(
         .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut subq_eval = match &frozen {
         None => None,
-        Some(frozen) => Some(DmlSubqueryEval::new(
+        Some(frozen) => Some(DmlSubqueryEvaluator::new(
             captures,
             txn,
             frozen,
@@ -2009,7 +2010,7 @@ pub(crate) fn delete_tracked(
         .then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut subq_eval = match &frozen {
         None => None,
-        Some(frozen) => Some(DmlSubqueryEval::new(
+        Some(frozen) => Some(DmlSubqueryEvaluator::new(
             captures,
             txn,
             frozen,
@@ -2232,7 +2233,7 @@ fn insert_arity_error(found: usize, expected: usize) -> DbError {
     DbError::ColumnCountMismatch { found, expected }
 }
 
-fn contains_subquery_marker<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+pub(crate) fn contains_subquery_marker<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
     match expr.into().node() {
         ExprKind::ScalarSubquery { .. } | ExprKind::ScalarSubqueryEval { .. } => true,
         ExprKind::Literal(_)
@@ -2299,474 +2300,6 @@ pub(crate) fn strip_subquery_conjuncts<'a>(expr: impl Into<ExprRef<'a>>) -> Opti
         },
         _ if contains_subquery_marker(expr) => None,
         _ => Some(expr.to_expr()),
-    }
-}
-
-/// Demand-driven subquery evaluator for DML (`UPDATE`/`DELETE`/`MERGE`).
-/// Reuses the statement transaction and a pre-mutation frozen read view so
-/// subqueries observe statement-start consistency without needing a side txn.
-struct DmlSubqueryEval<'a> {
-    specs: Vec<std::sync::Arc<crate::subquery_runner::ScalarSubquerySpec>>,
-    frozen: &'a std::sync::Arc<FrozenReadView>,
-    catalog_pin: std::sync::Arc<crate::catalog::CatalogState>,
-    storage: Option<&'a Storage>,
-    config: &'a LanguageState,
-    binds: &'a [Value],
-    layout: &'a trixdb_frontend_support::bind::BindLayout,
-    cancel: &'a trixdb_core::cancel::Cancel,
-    rights: std::sync::Arc<crate::rights::RightsContext>,
-    slots: trixdb_ir::RuntimeSlotFrame,
-    scalar_cache: Vec<Option<Value>>,
-    list_cache: Vec<Option<Vec<Value>>>,
-}
-
-impl<'a> DmlSubqueryEval<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        captures: &[ScalarSubqueryCapture],
-        probe_txn: &Transaction,
-        frozen: &'a std::sync::Arc<FrozenReadView>,
-        catalog: &'a crate::catalog::CatalogState,
-        storage: Option<&'a Storage>,
-        config: &'a LanguageState,
-        binds: &'a [Value],
-        layout: &'a trixdb_frontend_support::bind::BindLayout,
-        cancel: &'a trixdb_core::cancel::Cancel,
-        rights: std::sync::Arc<crate::rights::RightsContext>,
-        slots: &trixdb_ir::RuntimeSlotFrame,
-    ) -> Result<Self, DbError> {
-        let catalog_pin = std::sync::Arc::new(catalog.with_security_of(catalog));
-        let mut specs = Vec::with_capacity(captures.len());
-        let generation = catalog.generation();
-        for capture in captures {
-            if let Some(spec) = capture.compiled.spec(generation) {
-                specs.push(spec);
-                continue;
-            }
-            let routine = trixdb_dialect_oracle::routine::split_marker(&capture.query);
-            let routine_name = routine.as_ref().map(|(name, _)| name.clone());
-            let effective_query = match &routine {
-                Some((_, args)) => args,
-                None => &*capture.query,
-            };
-            let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let probe_ctx = ReadContext {
-                txn: probe_txn,
-                frozen,
-                catalog,
-                config,
-                binds,
-                layout,
-                partition_trace: None,
-                explain_only: true,
-                view_path: &[],
-                instr: None,
-                cancel: cancel.clone(),
-                subquery_outer: Some((capture.outer_scope.clone(), None)),
-                outer_used_out: Some(used_outer.clone()),
-                storage: storage.cloned(),
-                catalog_pin: Some(catalog_pin.clone()),
-                pending_stat_churn: None,
-                for_update: None,
-                cte_rows: &[],
-                rights: rights.clone(),
-                slots: None,
-            };
-            let usage = analyze_query_column_usage(effective_query, config.dialect);
-            let probe_logical = crate::planner::bind::bind_query(effective_query, &probe_ctx, &usage)?;
-            // The probe already reported any bind error.
-            let program = crate::planner::QueryProgram::compile_body(effective_query, &probe_ctx, &usage)
-                .ok()
-                .flatten()
-                .map(std::sync::Arc::new);
-            let probe_schema = probe_logical.output_schema;
-            if routine.is_none() && !capture.first_row_only && probe_schema.len() != 1 {
-                return Err(DbError::SubqueryTooManyColumns {
-                    found: probe_schema.len(),
-                });
-            }
-            let data_type = match &routine_name {
-                Some(name) => trixdb_dialect_oracle::routine::return_type(catalog, &config.schema, name)?,
-                None => probe_schema[0].data_type.clone(),
-            };
-            let correlated =
-                routine.is_some() || used_outer.load(std::sync::atomic::Ordering::Relaxed);
-            let simple_plan = if routine.is_some() || capture.list {
-                None
-            } else {
-                program
-                    .as_ref()
-                    .and_then(|program| program.direct_subquery())
-                    .map(std::sync::Arc::new)
-            };
-            let spec = std::sync::Arc::new(crate::subquery_runner::ScalarSubquerySpec {
-                routine: routine_name.clone(),
-                query: effective_query.clone(),
-                outer_scope: capture.outer_scope.clone(),
-                data_type,
-                correlated,
-                first_row_only: capture.first_row_only,
-                list: capture.list,
-                column_usage: usage,
-                program,
-                simple_plan,
-            });
-            capture.compiled.keep_spec(generation, &spec);
-            specs.push(spec);
-        }
-        let n = specs.len();
-        Ok(Self {
-            specs,
-            frozen,
-            catalog_pin,
-            storage,
-            config,
-            binds,
-            layout,
-            cancel,
-            rights,
-            slots: slots.clone(),
-            scalar_cache: vec![None; n],
-            list_cache: vec![None; n],
-        })
-    }
-
-    fn eval_scalar(
-        &mut self,
-        txn: &Transaction,
-        slot: usize,
-        row: &Row,
-    ) -> Result<Value, DbError> {
-        let spec = &self.specs[slot];
-        if !spec.correlated
-            && let Some(cached) = &self.scalar_cache[slot]
-        {
-            return Ok(cached.clone());
-        }
-        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
-        let val = if let Some(routine) = &spec.routine {
-            let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
-            let ctx = ReadContext {
-                txn,
-                frozen: self.frozen,
-                catalog: &self.catalog_pin,
-                config: self.config,
-                binds: self.binds,
-                layout: self.layout,
-                partition_trace: None,
-                explain_only: false,
-                view_path: &[],
-                instr: None,
-                cancel: self.cancel.clone(),
-                subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
-                outer_used_out: None,
-                storage: self.storage.cloned(),
-                catalog_pin: Some(self.catalog_pin.clone()),
-                pending_stat_churn: None,
-                for_update: None,
-                cte_rows: &[],
-                rights: self.rights.clone(),
-                slots: Some(&self.slots),
-            };
-            let planned = spec.open(&ctx)?;
-            let mut exec = planned.exec;
-            let first = exec.next_row()?;
-            let args = if trixdb_dialect_oracle::routine::has_no_args(&spec.query) {
-                Vec::new()
-            } else {
-                first.map(|r| r.values).unwrap_or_default()
-            };
-            let runtime = crate::subquery_runner::ScalarSubqueryRuntime {
-                storage: self
-                    .storage
-                    .cloned()
-                    .ok_or_else(|| DbError::Internal("routine call without storage".into()))?,
-                catalog: std::sync::Arc::clone(&self.catalog_pin),
-                frozen: std::sync::Arc::clone(self.frozen),
-                config: self.config.clone(),
-                binds: self.binds.to_vec(),
-                layout: self.layout.clone(),
-                cancel: self.cancel.clone(),
-                rights: self.rights.clone(),
-                slots: self.slots.clone(),
-            };
-            let value = runtime.call_function(txn, routine, args)?;
-            trixdb_ir::value::coerce_value(value, &spec.data_type)?
-        } else if let Some(simple) = &spec.simple_plan
-            && simple.catalog_generation == self.catalog_pin.generation()
-        {
-            let row_limit = Some(if spec.first_row_only { 1 } else { 2 });
-            let (_, rows) = crate::planner::direct::execute_with_outer(
-                simple,
-                txn,
-                self.frozen,
-                &self.catalog_pin,
-                self.config,
-                self.binds,
-                Some(&row.values[..outer_len]),
-                row_limit,
-                self.cancel,
-            )?;
-            match rows.len() {
-                0 => Value::Null,
-                1 => {
-                    if spec.first_row_only {
-                        Value::Int64(1)
-                    } else {
-                        rows.into_iter()
-                            .next()
-                            .and_then(|r| r.values.into_iter().next())
-                            .unwrap_or(Value::Null)
-                    }
-                }
-                _ if spec.first_row_only => Value::Int64(1),
-                _ => return Err(DbError::SingleRowSubqueryMultiRow),
-            }
-        } else {
-            let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
-            let ctx = ReadContext {
-                txn,
-                frozen: self.frozen,
-                catalog: &self.catalog_pin,
-                config: self.config,
-                binds: self.binds,
-                layout: self.layout,
-                partition_trace: None,
-                explain_only: false,
-                view_path: &[],
-                instr: None,
-                cancel: self.cancel.clone(),
-                subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
-                outer_used_out: None,
-                storage: self.storage.cloned(),
-                catalog_pin: Some(self.catalog_pin.clone()),
-                pending_stat_churn: None,
-                for_update: None,
-                cte_rows: &[],
-                rights: self.rights.clone(),
-                slots: None,
-            };
-            let planned = spec.open(&ctx)?;
-            let mut exec = planned.exec;
-            let first = exec.next_row()?;
-            if let Some(first_row) = first {
-                if spec.first_row_only {
-                    Value::Int64(1)
-                } else if exec.next_row()?.is_some() {
-                    return Err(DbError::SingleRowSubqueryMultiRow);
-                } else {
-                    first_row.values.into_iter().next().unwrap_or(Value::Null)
-                }
-            } else {
-                Value::Null
-            }
-        };
-        if !self.specs[slot].correlated {
-            self.scalar_cache[slot] = Some(val.clone());
-        }
-        Ok(val)
-    }
-
-    fn eval_list(
-        &mut self,
-        txn: &Transaction,
-        slot: usize,
-        row: &Row,
-    ) -> Result<Vec<Value>, DbError> {
-        let spec = &self.specs[slot];
-        if !spec.correlated
-            && let Some(cached) = &self.list_cache[slot]
-        {
-            return Ok(cached.clone());
-        }
-        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
-        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
-        let ctx = ReadContext {
-            txn,
-            frozen: self.frozen,
-            catalog: &self.catalog_pin,
-            config: self.config,
-            binds: self.binds,
-            layout: self.layout,
-            partition_trace: None,
-            explain_only: false,
-            view_path: &[],
-            instr: None,
-            cancel: self.cancel.clone(),
-            subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
-            outer_used_out: None,
-            storage: self.storage.cloned(),
-            catalog_pin: Some(self.catalog_pin.clone()),
-            pending_stat_churn: None,
-            for_update: None,
-            cte_rows: &[],
-            rights: self.rights.clone(),
-            slots: None,
-        };
-        let planned = spec.open(&ctx)?;
-        let mut limits = trixdb_executor::operators::OperatorLimits::new(
-            self.cancel.clone(),
-            self.config.operator_budget_bytes,
-        );
-        let mut exec = planned.exec;
-        let mut values = Vec::new();
-        while let Some(r) = exec.next_row()? {
-            limits.poll_cancel(values.len() as u64)?;
-            limits.charge_workspace(trixdb_executor::operators::estimate_row_bytes(&r), "IN subquery")?;
-            values.push(r.values.into_iter().next().unwrap_or(Value::Null));
-        }
-        if !self.specs[slot].correlated {
-            self.list_cache[slot] = Some(values.clone());
-        }
-        Ok(values)
-    }
-
-    fn eval<'e>(
-        &mut self,
-        txn: &Transaction,
-        expr: impl Into<ExprRef<'e>>,
-        row: &Row,
-    ) -> Result<Value, DbError> {
-        let expr = expr.into();
-        if !contains_subquery_marker(expr) {
-            return expr.eval(row);
-        }
-        match expr.node() {
-            ExprKind::ScalarSubquery { slot, .. } => self.eval_scalar(txn, *slot, row),
-            ExprKind::IsNull { expr, negated } => {
-                let value = self.eval(txn, expr, row)?;
-                Ok(Value::Bool(if *negated {
-                    !value.is_null()
-                } else {
-                    value.is_null()
-                }))
-            }
-            ExprKind::InSubquery {
-                expr: needle_expr,
-                list,
-                negated,
-            } => {
-                let ExprKind::ScalarSubquery { slot, .. } = list.node() else {
-                    return Err(DbError::Internal("IN subquery marker expected".into()));
-                };
-                let candidates = self.eval_list(txn, *slot, row)?;
-                if candidates.is_empty() {
-                    return Ok(Value::Bool(*negated));
-                }
-                let needle = self.eval(txn, needle_expr, row)?;
-                let mut saw_null = needle.is_null();
-                for candidate in &candidates {
-                    match trixdb_ir::expr::compare_sql_values(&needle, candidate)? {
-                        Some(std::cmp::Ordering::Equal) => return Ok(Value::Bool(!*negated)),
-                        None => saw_null = true,
-                        _ => {}
-                    }
-                }
-                Ok(if saw_null {
-                    Value::Null
-                } else {
-                    Value::Bool(*negated)
-                })
-            }
-            ExprKind::Binary {
-                left,
-                op: trixdb_ir::BinaryOp::And,
-                right,
-            } => {
-                let l = self.eval(txn, left, row)?;
-                if l.truthy() == Some(false) {
-                    return Ok(Value::Bool(false));
-                }
-                let r = self.eval(txn, right, row)?;
-                match (l.truthy(), r.truthy()) {
-                    (Some(true), Some(true)) => Ok(Value::Bool(true)),
-                    (Some(false), _) | (_, Some(false)) => Ok(Value::Bool(false)),
-                    _ => Ok(Value::Null),
-                }
-            }
-            ExprKind::Binary {
-                left,
-                op: trixdb_ir::BinaryOp::Or,
-                right,
-            } => {
-                let l = self.eval(txn, left, row)?;
-                if l.truthy() == Some(true) {
-                    return Ok(Value::Bool(true));
-                }
-                let r = self.eval(txn, right, row)?;
-                match (l.truthy(), r.truthy()) {
-                    (Some(true), _) | (_, Some(true)) => Ok(Value::Bool(true)),
-                    (Some(false), Some(false)) => Ok(Value::Bool(false)),
-                    _ => Ok(Value::Null),
-                }
-            }
-            ExprKind::Case {
-                operand,
-                conditions,
-                else_result,
-            } => {
-                let lhs = operand
-                    .map(|op| self.eval(txn, op, row))
-                    .transpose()?;
-                for (cond, res) in conditions.iter() {
-                    let matched = match &lhs {
-                        Some(l) => {
-                            let rhs = self.eval(txn, cond, row)?;
-                            trixdb_ir::expr::compare_sql_values(l, &rhs)?
-                                == Some(std::cmp::Ordering::Equal)
-                        }
-                        None => self.eval(txn, cond, row)?.truthy() == Some(true),
-                    };
-                    if matched {
-                        return self.eval(txn, res, row);
-                    }
-                }
-                match else_result {
-                    Some(e) => self.eval(txn, e, row),
-                    None => Ok(Value::Null),
-                }
-            }
-            _ => {
-                let rewritten = self.substitute_subqueries(txn, expr.to_expr(), row)?;
-                rewritten.eval(row)
-            }
-        }
-    }
-
-    fn substitute_subqueries(
-        &mut self,
-        txn: &Transaction,
-        expr: BoundExpr,
-        row: &Row,
-    ) -> Result<BoundExpr, DbError> {
-        if !contains_subquery_marker(&expr) {
-            return Ok(expr);
-        }
-        match expr.node() {
-            ExprKind::ScalarSubquery { slot, .. } => {
-                let val = self.eval_scalar(txn, *slot, row)?;
-                Ok(BoundExpr::literal(val))
-            }
-            ExprKind::InSubquery {
-                expr: needle,
-                list,
-                negated,
-            } => {
-                let ExprKind::ScalarSubquery { slot, .. } = list.node() else {
-                    return Err(DbError::Internal("IN subquery marker expected".into()));
-                };
-                let needle = self.substitute_subqueries(txn, needle.to_expr(), row)?;
-                let vals = self.eval_list(txn, *slot, row)?;
-                Ok(BoundExpr::in_list(
-                    needle,
-                    vals.into_iter().map(BoundExpr::literal).collect(),
-                    *negated,
-                ))
-            }
-            _ => expr
-                .as_ref()
-                .try_rebuild(|child| self.substitute_subqueries(txn, child.to_expr(), row)),
-        }
     }
 }
 
@@ -3297,7 +2830,7 @@ pub(crate) fn merge_tracked(
     let mut subq_eval = if captures.is_empty() {
         None
     } else {
-        Some(DmlSubqueryEval::new(
+        Some(DmlSubqueryEvaluator::new(
             &captures,
             txn,
             &frozen,
@@ -3845,7 +3378,7 @@ pub(crate) fn try_execute_insert_all(
     let mut subq_eval = if captures.is_empty() {
         None
     } else {
-        Some(DmlSubqueryEval::new(
+        Some(DmlSubqueryEvaluator::new(
             &captures,
             txn,
             &frozen,
@@ -3969,7 +3502,7 @@ fn emit_multi_into_row<'a>(
     env: &WriteEnv<'a>,
     target: &CompiledMultiInto,
     source_row: &Row,
-    subq_eval: &mut Option<DmlSubqueryEval<'_>>,
+    subq_eval: &mut Option<DmlSubqueryEvaluator<'_>>,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     writers: &mut std::collections::BTreeMap<u32, TableWriter<'a>>,
     counts_by_table: &mut std::collections::BTreeMap<u32, u64>,
