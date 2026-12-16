@@ -2,7 +2,7 @@
 
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType as AstDataType, DateTimeField,
-    Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, TrimWhereField,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, TrimWhereField,
     Value as AstValue,
 };
 use trixdb_core::{DataType, DbError, Value};
@@ -17,12 +17,12 @@ use crate::ident::normalize_ident;
 use trixdb_ir::value::{coerce_value, hex_decode};
 
 use super::ScalarSubqueryCapture;
-use trixdb_ir::dialect::{SpecialCall, SystemValue};
+use trixdb_frontend_support::lower::{LowerHost, SessionValue};
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 use trixdb_ir::expr::{
-    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ConcatMode, ExtractField, FrameBound, JsonFunc, MySqlFunc,
-    OrderedAggregate, ScalarFunc, SequenceOp, TimeUnit, TrimSide, WindowFrame, WindowFunc,
-    WindowOrderKey, WindowSpec, shift_bound_columns, value_to_i64,
+    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExtractField, FrameBound, ScalarFunc,
+    SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey, WindowSpec,
+    shift_bound_columns, value_to_i64,
 };
 
 /// A bind value under the type its caller declared, when the value alone would
@@ -109,40 +109,6 @@ fn bind_extract_field(field: &DateTimeField) -> Result<ExtractField, DbError> {
     }
 }
 
-/// Whether an operand is an Oracle `TIMESTAMP` rather than a `DATE`. Both
-/// literal forms bind to the same value, so the written form is consulted.
-fn is_timestamp_operand(written: &Expr, bound: &BoundExpr) -> bool {
-    match written {
-        Expr::Nested(inner) => return is_timestamp_operand(inner, bound),
-        Expr::TypedString(typed) => {
-            return matches!(typed.data_type, AstDataType::Timestamp(..));
-        }
-        Expr::Identifier(ident)
-            if ident.value.eq_ignore_ascii_case("SYSTIMESTAMP")
-                || ident.value.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
-                || ident.value.eq_ignore_ascii_case("LOCALTIMESTAMP") =>
-        {
-            return true;
-        }
-        _ => {}
-    }
-    matches!(
-        bound,
-        BoundExpr::Column {
-            data_type: DataType::Timestamp { .. }
-                | DataType::TimestampTz { .. }
-                | DataType::TimestampLtz { .. },
-            ..
-        } | BoundExpr::Cast {
-            data_type: DataType::Timestamp { .. } | DataType::TimestampTz { .. },
-            ..
-        } | BoundExpr::Scalar {
-            func: ScalarFunc::ToTimestamp,
-            ..
-        }
-    )
-}
-
 /// Put a literal compared with `side` into the stored spelling: UUID case, ENUM
 /// member spelling, two-digit YEAR, and MySQL booleans against integers. The
 /// column's domain was resolved when it was defined; nothing is re-derived
@@ -172,14 +138,6 @@ pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
     {
         *value = stored;
     }
-}
-
-fn is_numeric_or_null_expr(expr: &BoundExpr) -> bool {
-    matches!(expr, BoundExpr::Literal(Value::Null))
-        || matches!(
-            expr.data_type(),
-            DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
-        )
 }
 
 #[derive(Clone)]
@@ -334,6 +292,11 @@ impl<'a> Binder<'a> {
     }
 
     pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
+        // Vendor forms belong to the frontend; what it leaves is shared.
+        let frontend = self.config.frontend();
+        if let Some(bound) = frontend.lower_expression(self, expr, scope)? {
+            return Ok(bound);
+        }
         match expr {
             Expr::Identifier(ident) => self.bind_identifier(ident, scope),
             Expr::CompoundIdentifier(parts) => self.bind_compound_identifier(parts, scope),
@@ -457,11 +420,6 @@ impl<'a> Binder<'a> {
                     negated: !*negated,
                 })
             }
-            Expr::Prefixed { prefix, .. }
-                if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
-            {
-                self.hierarchy_column(expr, scope)
-            }
             Expr::Prior(inner) => {
                 let Some((prior_scope, shift)) = self.prior_scope.clone() else {
                     return Err(DbError::Unsupported(
@@ -522,37 +480,6 @@ impl<'a> Binder<'a> {
                 op: ir_unary_op(op)?,
                 expr: Box::new(self.bind(expr, scope)?),
             }),
-            Expr::BinaryOp { left, op, right }
-                if matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow)
-                    && self.config.semantics().json_arrow_operators =>
-            {
-                let extracted = BoundExpr::Scalar {
-                    func: ScalarFunc::Json(JsonFunc::Extract),
-                    args: vec![self.bind(left, scope)?, self.bind(right, scope)?],
-                };
-                Ok(if matches!(op, BinaryOperator::LongArrow) {
-                    BoundExpr::Scalar {
-                        func: ScalarFunc::Json(JsonFunc::Unquote),
-                        args: vec![extracted],
-                    }
-                } else {
-                    extracted
-                })
-            }
-            Expr::BinaryOp { left, op, right }
-                if self.config.semantics().extended_operators
-                    && matches!(
-                        op,
-                        BinaryOperator::Spaceship | BinaryOperator::Xor | BinaryOperator::MyIntegerDivide
-                    ) =>
-            {
-                let lowered = self
-                    .config
-                    .frontend()
-                    .lower_operator(left, op, right)
-                    .ok_or_else(|| DbError::Internal("unlowered operator".into()))??;
-                self.bind(&lowered, scope)
-            }
             Expr::IsUnknown(inner) => Ok(BoundExpr::IsNull {
                 expr: Box::new(self.bind(inner, scope)?),
                 negated: false,
@@ -562,69 +489,17 @@ impl<'a> Binder<'a> {
                 negated: true,
             }),
             Expr::BinaryOp { left, op, right } => {
-                // `||` is Oracle concatenation syntax. MySQL's PIPES_AS_CONCAT
-                // sql mode is outside the supported subset, so the operator
-                // is rejected explicitly rather than silently applying Oracle
-                // NULL-as-empty semantics in a MySQL session (D3.3).
-                if matches!(op, BinaryOperator::StringConcat)
-                    && !self.config.semantics().concat_operator
-                {
-                    return Err(DbError::Unsupported(
-                        "the `||` operator is not supported in MySQL mode; use CONCAT".into(),
-                    ));
-                }
-                let mut bound_left = self.bind(left, scope)?;
-                let mut bound_right = self.bind(right, scope)?;
-                if self.config.semantics().temporal_day_arithmetic {
-                    match op {
-                        BinaryOperator::Plus => {
-                            if bound_left.data_type().is_temporal()
-                                && is_numeric_or_null_expr(&bound_right)
-                            {
-                                return Ok(BoundExpr::Scalar {
-                                    func: ScalarFunc::DateAddDays,
-                                    args: vec![bound_left, bound_right],
-                                });
-                            }
-                            if is_numeric_or_null_expr(&bound_left)
-                                && bound_right.data_type().is_temporal()
-                            {
-                                return Ok(BoundExpr::Scalar {
-                                    func: ScalarFunc::DateAddDays,
-                                    args: vec![bound_right, bound_left],
-                                });
-                            }
-                        }
-                        BinaryOperator::Minus => {
-                            if bound_left.data_type().is_temporal()
-                                && bound_right.data_type().is_temporal()
-                            {
-                                // Two DATEs differ by a number of days;
-                                // with a TIMESTAMP operand, by an interval.
-                                let func = if is_timestamp_operand(left, &bound_left)
-                                    || is_timestamp_operand(right, &bound_right)
-                                {
-                                    ScalarFunc::TimestampDiff
-                                } else {
-                                    ScalarFunc::DateDiffDays
-                                };
-                                return Ok(BoundExpr::Scalar {
-                                    func,
-                                    args: vec![bound_left, bound_right],
-                                });
-                            }
-                            if bound_left.data_type().is_temporal()
-                                && is_numeric_or_null_expr(&bound_right)
-                            {
-                                return Ok(BoundExpr::Scalar {
-                                    func: ScalarFunc::DateSubDays,
-                                    args: vec![bound_left, bound_right],
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                let bound_left = self.bind(left, scope)?;
+                let bound_right = self.bind(right, scope)?;
+                let (mut bound_left, mut bound_right) = match frontend.temporal_arithmetic(
+                    (left, right),
+                    op,
+                    bound_left,
+                    bound_right,
+                ) {
+                    Ok(lowered) => return Ok(lowered),
+                    Err(operands) => operands,
+                };
                 let open = |side: &BoundExpr| {
                     matches!(side, BoundExpr::BindSlot { .. } | BoundExpr::Outer { .. })
                 };
@@ -879,65 +754,10 @@ impl<'a> Binder<'a> {
                     args: vec![self.bind(expr, scope)?],
                 })
             }
-            Expr::AtTimeZone {
-                timestamp,
-                time_zone,
-            } if self.config.semantics().at_time_zone => Ok(BoundExpr::Scalar {
-                func: ScalarFunc::Oracle(trixdb_ir::expr::OracleFunc::AtTimeZone),
-                args: vec![self.bind(timestamp, scope)?, self.bind(time_zone, scope)?],
-            }),
             other => Err(DbError::Unsupported(format!(
                 "unsupported expression `{other}`"
             ))),
         }
-    }
-
-    fn bind_json_function(
-        &mut self,
-        function: &sqlparser::ast::Function,
-        name: &str,
-        scope: &Scope,
-    ) -> Result<Option<BoundExpr>, DbError> {
-        let Some((func, min, max)) = self.config.frontend().json_function(name) else {
-            return Ok(None);
-        };
-        if let FunctionArguments::List(list) = &function.args
-            && !list.clauses.is_empty()
-        {
-            return Err(DbError::Unsupported(format!(
-                "{name} clauses (RETURNING, ON ERROR, wrappers) are not supported"
-            )));
-        }
-        let mut args = self.function_args(function, scope)?;
-        let mut returning = None;
-        if let Some(BoundExpr::Literal(Value::Varchar(text))) = args.get(2)
-            && let Some(clauses) = self.config.frontend().json_clauses(text)
-        {
-            let clauses = clauses?;
-            args.truncate(2);
-            args.push(BoundExpr::Literal(Value::Varchar(clauses.spec)));
-            for default in &clauses.defaults {
-                args.push(self.bind(default, scope)?);
-            }
-            if let Some(data_type) = &clauses.returning {
-                returning = Some(self.config.frontend().data_type(data_type)?);
-            }
-        } else if args.len() < min || args.len() > max {
-            return Err(DbError::TypeMismatch(format!(
-                "wrong number of arguments to {name}"
-            )));
-        }
-        let call = BoundExpr::Scalar {
-            func: ScalarFunc::Json(func),
-            args,
-        };
-        Ok(Some(match returning {
-            Some(data_type) => BoundExpr::Cast {
-                expr: Box::new(call),
-                data_type,
-            },
-            None => call,
-        }))
     }
 
     /// A column of an input row as the session reads it: a `WITH LOCAL TIME
@@ -984,88 +804,10 @@ impl<'a> Binder<'a> {
 
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
         let name = normalize_ident(ident, self.config.dialect);
-        if ident.quote_style.is_none()
-            && self.config.semantics().variables
-            && let Some(variable) = name.strip_prefix("@@")
-        {
-            // A column default keys its cache by the value instead.
-            self.template_uncacheable |= !self.slot_definition_values;
-            return Ok(BoundExpr::Literal(self.config.system_variable(variable)?));
-        }
-        if ident.quote_style.is_none()
-            && self.config.semantics().variables
-            && let Some(variable) = name.strip_prefix('@')
-            && !variable.starts_with('@')
-        {
-            // Reads the session's value now, so the plan is not reusable.
-            self.template_uncacheable |= !self.slot_definition_values;
-            return Ok(BoundExpr::Literal(self.config.user_variable(
-                variable,
-            )));
-        }
-        if ident.quote_style.is_none()
-            && let Some(value) = self.config.frontend().system_value(&name)
-        {
-            match value {
-                SystemValue::Date => {
-                    let now = self.statement_timestamp();
-                    return Ok(self.oracle_date(now, true));
-                }
-                SystemValue::SystemTimestamp => {
-                    return Ok(self.zoned_timestamp(false));
-                }
-                SystemValue::SessionTimestamp => {
-                    return Ok(self.zoned_timestamp(true));
-                }
-                // The stable catalog id of the session user.
-                SystemValue::UserId if scope.resolve(None, &name).is_err() => {
-                    if self.capture_bind_slots {
-                        return Ok(BoundExpr::RuntimeSlot {
-                            slot: trixdb_ir::RuntimeSlot::UserId,
-                            data_type: DataType::Int64,
-                        });
-                    }
-                    let id = i64::try_from(self.config.user_id).unwrap_or(i64::MAX);
-                    return Ok(BoundExpr::Literal(Value::Int64(id)));
-                }
-                SystemValue::UserName if scope.resolve(None, &name).is_err() => {
-                    if self.capture_bind_slots {
-                        return Ok(BoundExpr::RuntimeSlot {
-                            slot: trixdb_ir::RuntimeSlot::User,
-                            data_type: DataType::Varchar { max_len: None },
-                        });
-                    }
-                    return Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())));
-                }
-                // The database stores UTC.
-                SystemValue::DatabaseTimeZone => {
-                    return Ok(BoundExpr::Literal(Value::Varchar("+00:00".into())));
-                }
-                SystemValue::SessionTimeZone if self.capture_bind_slots => {
-                    return Ok(BoundExpr::RuntimeSlot {
-                        slot: trixdb_ir::RuntimeSlot::SessionTimeZone,
-                        data_type: DataType::Varchar { max_len: None },
-                    });
-                }
-                SystemValue::SessionTimeZone if self.config.time_zone_region.is_some() => {
-                    let region = self.config.time_zone_region.clone().unwrap_or_default();
-                    return Ok(BoundExpr::Literal(Value::Varchar(region)));
-                }
-                SystemValue::SessionTimeZone => {
-                    let minutes = self.config.time_zone_minutes;
-                    let sign = if minutes < 0 { '-' } else { '+' };
-                    let minutes = minutes.unsigned_abs();
-                    return Ok(BoundExpr::Literal(Value::Varchar(format!(
-                        "{sign}{:02}:{:02}",
-                        minutes / 60,
-                        minutes % 60
-                    ))));
-                }
-                SystemValue::LocalTimestamp => {
-                    return Ok(self.statement_timestamp());
-                }
-                // A column shadows `UID` and `USER`.
-                _ => {}
+        if ident.quote_style.is_none() {
+            let frontend = self.config.frontend();
+            if let Some(bound) = frontend.lower_identifier(self, &name, scope)? {
+                return Ok(bound);
             }
         }
         let index = match scope.resolve(None, &name) {
@@ -1318,104 +1060,6 @@ impl<'a> Binder<'a> {
         })
     }
 
-    /// The MySQL calls whose arguments are not plain values, plus the
-    /// statement clock readings. `None` leaves the call to the registry.
-    fn bind_mysql_function(
-        &mut self,
-        function: &sqlparser::ast::Function,
-        name: &str,
-        scope: &Scope,
-    ) -> Result<Option<BoundExpr>, DbError> {
-        let args: Vec<&Expr> = match &function.args {
-            FunctionArguments::List(list) => list
-                .args
-                .iter()
-                .filter_map(|arg| match arg {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let wrong_arguments =
-            || DbError::TypeMismatch(format!("wrong arguments to function {name}"));
-        let call = |func: MySqlFunc, args: Vec<BoundExpr>| BoundExpr::Scalar {
-            func: ScalarFunc::MySql(func),
-            args,
-        };
-        Ok(Some(match (name, args.len()) {
-            ("CURDATE", 0) if self.slot_definition_values => {
-                let now = self.statement_timestamp();
-                call(MySqlFunc::Date, vec![now])
-            }
-            ("CURDATE", 0) => {
-                self.template_uncacheable = true;
-                BoundExpr::Literal(Value::Timestamp(
-                    self.statement_instant - self.statement_instant.rem_euclid(86_400_000_000),
-                ))
-            }
-            ("UTC_TIMESTAMP", 0) => self.statement_timestamp(),
-            ("DATABASE" | "SCHEMA", 0) => BoundExpr::Literal(if self.config.schema == "DEFAULT" {
-                // No database selected: tables still live in the default
-                // namespace, but the client never chose one.
-                Value::Null
-            } else {
-                Value::Varchar(self.config.schema.to_lowercase())
-            }),
-            ("VERSION", 0) => BoundExpr::Literal(Value::Varchar(trixdb_dialect_mysql::variables::SERVER_VERSION.into())),
-            ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0)
-                if self.slot_definition_values =>
-            {
-                BoundExpr::Scalar {
-                    func: ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
-                    args: vec![
-                        BoundExpr::RuntimeSlot {
-                            slot: trixdb_ir::RuntimeSlot::User,
-                            data_type: DataType::Varchar { max_len: None },
-                        },
-                        BoundExpr::Literal(Value::Varchar("@%".into())),
-                    ],
-                }
-            }
-            ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
-                self.template_uncacheable = true;
-                BoundExpr::Literal(Value::Varchar(format!("{}@%", self.config.user)))
-            }
-            ("CONNECTION_ID", 0) => BoundExpr::Literal(Value::Int64(1)),
-            ("UNIX_TIMESTAMP", 0) => call(MySqlFunc::UnixTimestamp, vec![self.statement_timestamp()]),
-            ("UNIX_TIMESTAMP", 1) => {
-                let date = self.bind(args[0], scope)?;
-                call(MySqlFunc::UnixTimestamp, vec![date])
-            }
-            ("TIMESTAMPDIFF", 3) => {
-                let Expr::Identifier(unit) = args[0] else {
-                    return Err(wrong_arguments());
-                };
-                let unit = TimeUnit::parse(&unit.value).ok_or_else(wrong_arguments)?;
-                let bounds = vec![self.bind(args[1], scope)?, self.bind(args[2], scope)?];
-                call(MySqlFunc::TimestampDiff(unit), bounds)
-            }
-            ("DATE_ADD" | "ADDDATE" | "DATE_SUB" | "SUBDATE", 2) => {
-                let sign = if name.contains("SUB") { -1 } else { 1 };
-                let Expr::Interval(interval) = args[1] else {
-                    return Err(wrong_arguments());
-                };
-                let unit = interval
-                    .leading_field
-                    .as_ref()
-                    .filter(|_| interval.last_field.is_none())
-                    .and_then(|field| TimeUnit::parse(&field.to_string()))
-                    .ok_or_else(|| {
-                        DbError::Unsupported("this INTERVAL unit is not supported".into())
-                    })?;
-                let date = self.bind(args[0], scope)?;
-                let count = self.bind(&interval.value, scope)?;
-                call(MySqlFunc::DateAdd { unit, sign }, vec![date, count])
-            }
-            _ => return Ok(None),
-        }))
-    }
-
     /// `wrap_connect_by` adds a hidden column named by each path expression.
     fn hierarchy_column(&self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
         let index = scope.resolve(None, &expr.to_string()).map_err(|_| DbError::Rule(trixdb_core::Rule::HierarchyFunctionWithoutConnectBy))?;
@@ -1424,39 +1068,6 @@ impl<'a> Binder<'a> {
             data_type: scope.columns[index].data_type.clone(),
             declared: scope.columns[index].declared.clone(),
         })
-    }
-
-    /// The `DBMS_LOB` readers, which are the string builtins on this engine's
-    /// character values. `SUBSTR` takes the amount before the offset.
-    fn bind_dbms_lob(
-        &mut self,
-        function: &sqlparser::ast::Function,
-        name: &str,
-        scope: &Scope,
-    ) -> Result<BoundExpr, DbError> {
-        let mut args = self.function_args(function, scope)?;
-        let func = match (name, args.len()) {
-            ("GETLENGTH", 1) => ScalarFunc::Length,
-            ("INSTR", 2..=4) => ScalarFunc::Instr,
-            ("SUBSTR", 1..=3) => {
-                let amount = if args.len() > 1 {
-                    args.remove(1)
-                } else {
-                    BoundExpr::Literal(Value::Int64(32767))
-                };
-                if args.len() == 1 {
-                    args.push(BoundExpr::Literal(Value::Int64(1)));
-                }
-                args.push(amount);
-                ScalarFunc::Substr
-            }
-            _ => {
-                return Err(DbError::Unsupported(format!(
-                    "DBMS_LOB.{name} is not supported"
-                )));
-            }
-        };
-        Ok(BoundExpr::Scalar { func, args })
     }
 
     fn is_ordered_aggregate(&self, name: &str) -> bool {
@@ -1469,137 +1080,8 @@ impl<'a> Binder<'a> {
         name: &str,
         scope: &Scope,
     ) -> Result<AggregateSpec, DbError> {
-        if function.filter.is_some() || function.null_treatment.is_some() {
-            return Err(DbError::Unsupported(format!(
-                "{name} with FILTER or NULL treatment is not supported"
-            )));
-        }
-        let mut args = self.function_args(function, scope)?;
-        let wrong_arguments = || DbError::Rule(trixdb_core::Rule::FunctionArgumentCount(name.to_string()));
-        let keys = function
-            .within_group
-            .iter()
-            .map(|key| {
-                let desc = key.options.asc == Some(false);
-                Ok(WindowOrderKey {
-                    expr: self.bind(&key.expr, scope)?,
-                    desc,
-                    nulls_first: key
-                        .options
-                        .nulls_first
-                        .unwrap_or_else(|| self.config.semantics().nulls_first(desc)),
-                })
-            })
-            .collect::<Result<Vec<_>, DbError>>()?;
-        let distinct = matches!(
-            &function.args,
-            FunctionArguments::List(list)
-                if matches!(list.duplicate_treatment, Some(sqlparser::ast::DuplicateTreatment::Distinct))
-        );
-        let (func, arg, separator, fraction, keys) = match name {
-            "GROUP_CONCAT" => {
-                let FunctionArguments::List(list) = &function.args else {
-                    return Err(wrong_arguments());
-                };
-                if args.len() != 1 || distinct {
-                    return Err(DbError::Unsupported(
-                        "GROUP_CONCAT takes one expression without DISTINCT".into(),
-                    ));
-                }
-                let (mut separator, mut keys) = (",".to_string(), keys);
-                for clause in &list.clauses {
-                    match clause {
-                        FunctionArgumentClause::Separator(value) => {
-                            separator = match &value.value {
-                                sqlparser::ast::Value::SingleQuotedString(text)
-                                | sqlparser::ast::Value::DoubleQuotedString(text) => text.clone(),
-                                _ => return Err(wrong_arguments()),
-                            };
-                        }
-                        FunctionArgumentClause::OrderBy(order) => {
-                            for key in order {
-                                let desc = key.options.asc == Some(false);
-                                keys.push(WindowOrderKey {
-                                    expr: self.bind(&key.expr, scope)?,
-                                    desc,
-                                    nulls_first: !desc,
-                                });
-                            }
-                        }
-                        _ => return Err(wrong_arguments()),
-                    }
-                }
-                (AggregateFunc::ListAgg, args.swap_remove(0), separator, 0.0, keys)
-            }
-            "LISTAGG" => {
-                if args.is_empty() || args.len() > 2 {
-                    return Err(wrong_arguments());
-                }
-                let separator = match args.get(1) {
-                    None | Some(BoundExpr::Literal(Value::Null)) => String::new(),
-                    Some(BoundExpr::Literal(Value::Varchar(text))) => text.clone(),
-                    Some(_) => {
-                        return Err(DbError::Unsupported(
-                            "the LISTAGG delimiter must be a literal".into(),
-                        ));
-                    }
-                };
-                (AggregateFunc::ListAgg, args.swap_remove(0), separator, 0.0, keys)
-            }
-            keep if keep_aggregate(keep).is_some() => {
-                if args.len() != 1 || keys.is_empty() {
-                    return Err(wrong_arguments());
-                }
-                let (first, inner) = keep_aggregate(keep).expect("checked by the guard");
-                (
-                    AggregateFunc::Keep { first, inner },
-                    args.remove(0),
-                    String::new(),
-                    0.0,
-                    keys,
-                )
-            }
-            "MEDIAN" => {
-                if args.len() != 1 || !keys.is_empty() {
-                    return Err(wrong_arguments());
-                }
-                let arg = args.remove(0);
-                let keys = vec![WindowOrderKey {
-                    expr: arg.clone(),
-                    desc: false,
-                    nulls_first: false,
-                }];
-                let func = AggregateFunc::Percentile { continuous: true };
-                (func, arg, String::new(), 0.5, keys)
-            }
-            _ => {
-                if args.len() != 1 || keys.len() != 1 {
-                    return Err(wrong_arguments());
-                }
-                let fraction = match &args[0] {
-                    BoundExpr::Literal(Value::Int64(v)) => Some(*v as f64),
-                    BoundExpr::Literal(Value::Decimal(v)) => Some(v.to_f64()),
-                    BoundExpr::Literal(Value::Float64(v)) => Some(*v),
-                    _ => None,
-                }
-                .filter(|v| (0.0..=1.0).contains(v))
-                .ok_or_else(|| DbError::Rule(trixdb_core::Rule::PercentileFraction(name.to_string())))?;
-                let func = AggregateFunc::Percentile {
-                    continuous: name == "PERCENTILE_CONT",
-                };
-                (func, keys[0].expr.clone(), String::new(), fraction, keys)
-            }
-        };
-        Ok(AggregateSpec {
-            func,
-            arg: Some(Box::new(arg)),
-            distinct,
-            ordered: Some(Box::new(OrderedAggregate {
-                separator,
-                fraction,
-                keys,
-            })),
-        })
+        let frontend = self.config.frontend();
+        frontend.lower_ordered_aggregate(self, function, name, scope)
     }
 
     /// Bind `f(args) OVER (...)`: the call is recorded and replaced by the
@@ -1641,7 +1123,7 @@ impl<'a> Binder<'a> {
             .transpose()?;
         let mut args = match ordered {
             Some(_) => Vec::new(),
-            None => self.function_args(function, scope)?,
+            None => self.arguments(function, scope)?,
         };
         if wildcard {
             args.clear();
@@ -1834,29 +1316,6 @@ impl<'a> Binder<'a> {
         // particular, MySQL-style lower-case identifier folding must not make
         // built-in functions unreachable.
         let name = name_part.value.to_uppercase();
-        if let Some(bound) = self.bind_json_function(function, &name, scope)? {
-            return Ok(bound);
-        }
-        let qualifier = match function.name.0.as_slice() {
-            [qualifier, _] => qualifier.as_ident().map(|ident| ident.value.as_str()),
-            _ => None,
-        };
-        let special = self.config.frontend().special_call(qualifier, &name);
-        match special {
-            Some(SpecialCall::LastInsertId) => return Ok(self.last_insert_id()),
-            Some(SpecialCall::RowCount) => return Ok(self.previous_row_count()),
-            Some(SpecialCall::LobPackage) => return self.bind_dbms_lob(function, &name, scope),
-            Some(SpecialCall::HierarchyPath) => {
-                return self.hierarchy_column(&Expr::Function(function.clone()), scope);
-            }
-            _ => {}
-        }
-        if self.config.semantics().vendor_call_forms
-            && function.over.is_none()
-            && let Some(bound) = self.bind_mysql_function(function, &name, scope)?
-        {
-            return Ok(bound);
-        }
         if let Some(over) = &function.over {
             return self.bind_window(function, &name, over, scope);
         }
@@ -1869,7 +1328,7 @@ impl<'a> Binder<'a> {
                 "MAX" => AggregateFunc::Max,
                 _ => AggregateFunc::Avg,
             };
-            let mut args = self.function_args(function, scope)?;
+            let mut args = self.arguments(function, scope)?;
             let wildcard = function_arg_is_wildcard(function);
             if wildcard {
                 if func != AggregateFunc::Count {
@@ -1906,81 +1365,10 @@ impl<'a> Binder<'a> {
             ));
         }
 
-        // SYS_CONTEXT resolves session-fixed values at bind time — the
-        // current schema cannot change mid-statement, so a literal is the
-        // exact semantics. Keys the engine cannot answer truthfully are an
-        // honest unsupported error, mirroring Oracle's ORA-02003 for an
-        // invalid parameter rather than inventing values.
-        if special == Some(SpecialCall::SessionContext) {
-            let args = self.function_args(function, scope)?;
-            if args.len() != 2 {
-                return Err(DbError::TypeMismatch(
-                    "SYS_CONTEXT expects 2 arguments".into(),
-                ));
-            }
-            let literal_string = |expr: &BoundExpr| -> Result<String, DbError> {
-                match expr {
-                    BoundExpr::Literal(Value::Varchar(text)) => Ok(text.to_uppercase()),
-                    _ => Err(DbError::Unsupported(
-                        "SYS_CONTEXT arguments must be string literals".into(),
-                    )),
-                }
-            };
-            let namespace = literal_string(&args[0])?;
-            let key = literal_string(&args[1])?;
-            if namespace != "USERENV" {
-                return Err(DbError::Unsupported(format!(
-                    "SYS_CONTEXT namespace `{namespace}` is not supported"
-                )));
-            }
-            return match key.as_str() {
-                "CURRENT_SCHEMA" | "SESSION_SCHEMA" => {
-                    if self.capture_bind_slots {
-                        Ok(BoundExpr::RuntimeSlot {
-                            slot: trixdb_ir::RuntimeSlot::CurrentSchema,
-                            data_type: DataType::Varchar { max_len: None },
-                        })
-                    } else {
-                        Ok(BoundExpr::Literal(Value::Varchar(self.config.schema.clone())))
-                    }
-                }
-                "SESSION_USER" | "CURRENT_USER" | "AUTHENTICATED_IDENTITY" => {
-                    if self.capture_bind_slots {
-                        Ok(BoundExpr::RuntimeSlot {
-                            slot: trixdb_ir::RuntimeSlot::User,
-                            data_type: DataType::Varchar { max_len: None },
-                        })
-                    } else {
-                        Ok(BoundExpr::Literal(Value::Varchar(self.config.user.clone())))
-                    }
-                }
-                other => Err(DbError::Unsupported(format!(
-                    "SYS_CONTEXT parameter `{other}` is not supported"
-                ))),
-            };
-        }
-
-        // SYSTIMESTAMP and CURRENT_TIMESTAMP carry a zone in Oracle.
-        match special {
-            Some(SpecialCall::SystemTimestamp) => return Ok(self.zoned_timestamp(false)),
-            Some(SpecialCall::SessionTimestamp) => return Ok(self.zoned_timestamp(true)),
-            _ => {}
-        }
-
-        let mut args = self.function_args(function, scope)?;
-        // A conversion without a format uses the session's NLS format.
-        if args.len() == 1 {
-            let format = match name.as_str() {
-                "TO_DATE" => self.config.date_format.as_ref(),
-                "TO_TIMESTAMP" => self.config.timestamp_format.as_ref(),
-                _ => None,
-            };
-            if let Some(format) = format {
-                args.push(BoundExpr::Literal(Value::Varchar(format.clone())));
-            }
-        }
-        let Some(def) = crate::dialect::Frontend::for_dialect(self.config.dialect).builtin(&name)
-        else {
+        let mut args = self.arguments(function, scope)?;
+        let frontend = self.config.frontend();
+        frontend.default_arguments(self, &name, &mut args);
+        let Some(def) = frontend.builtin(&name) else {
             return Err(DbError::Unsupported(format!(
                 "unsupported scalar function `{name}`"
             )));
@@ -1991,10 +1379,7 @@ impl<'a> Binder<'a> {
             )));
         }
         match def.kind {
-            Builtin::StatementTimestamp => {
-                let now = self.statement_timestamp();
-                Ok(self.oracle_date(now, name == "CURRENT_DATE"))
-            }
+            Builtin::StatementTimestamp => Ok(self.statement_timestamp()),
             Builtin::Scalar(func) => Ok(BoundExpr::Scalar { func, args }),
             Builtin::Nvl2 => {
                 let mut iter = args.into_iter();
@@ -2027,28 +1412,93 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn function_args(
-        &mut self,
-        function: &sqlparser::ast::Function,
-        scope: &Scope,
-    ) -> Result<Vec<BoundExpr>, DbError> {
-        let FunctionArguments::List(list) = &function.args else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        for arg in &list.args {
-            let expr = match arg {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => expr,
-                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => continue,
-                _ => {
-                    return Err(DbError::Unsupported(
-                        "named or wildcard function arguments are not supported here".into(),
-                    ));
+}
+
+impl LowerHost for Binder<'_> {
+    fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
+        Binder::bind(self, expr, scope)
+    }
+
+    fn session_value(&mut self, value: SessionValue) -> BoundExpr {
+        use trixdb_ir::RuntimeSlot;
+        let text = DataType::Varchar { max_len: None };
+        let slot = |slot, data_type| BoundExpr::RuntimeSlot { slot, data_type };
+        let literal = |text: String| BoundExpr::Literal(Value::Varchar(text));
+        match value {
+            SessionValue::Clock => self.statement_timestamp(),
+            SessionValue::UtcZonedClock => self.zoned_timestamp(false),
+            SessionValue::SessionZonedClock => self.zoned_timestamp(true),
+            SessionValue::LastInsertId => self.last_insert_id(),
+            SessionValue::RowCount => self.previous_row_count(),
+            SessionValue::UserName if self.capture_bind_slots => slot(RuntimeSlot::User, text),
+            SessionValue::UserName => literal(self.config.user.clone()),
+            SessionValue::UserId if self.capture_bind_slots => {
+                slot(RuntimeSlot::UserId, DataType::Int64)
+            }
+            SessionValue::UserId => BoundExpr::Literal(Value::Int64(
+                i64::try_from(self.config.user_id).unwrap_or(i64::MAX),
+            )),
+            SessionValue::CurrentSchema if self.capture_bind_slots => {
+                slot(RuntimeSlot::CurrentSchema, text)
+            }
+            SessionValue::CurrentSchema => literal(self.config.schema.clone()),
+            SessionValue::TimeZone if self.capture_bind_slots => {
+                slot(RuntimeSlot::SessionTimeZone, text)
+            }
+            SessionValue::TimeZone => literal(match &self.config.time_zone_region {
+                Some(region) => region.clone(),
+                None => {
+                    let minutes = self.config.time_zone_minutes;
+                    let sign = if minutes < 0 { '-' } else { '+' };
+                    let minutes = minutes.unsigned_abs();
+                    format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
                 }
-            };
-            out.push(self.bind(expr, scope)?);
+            }),
         }
-        Ok(out)
+    }
+
+    fn user_name(&self) -> &str {
+        &self.config.user
+    }
+
+    fn schema_name(&self) -> &str {
+        &self.config.schema
+    }
+
+    fn defining(&self) -> bool {
+        self.slot_definition_values
+    }
+
+    fn baked_instant(&mut self) -> i64 {
+        self.template_uncacheable = true;
+        self.statement_instant
+    }
+
+    fn mark_unreusable(&mut self) {
+        self.template_uncacheable = true;
+    }
+
+    fn variable(&mut self, name: &str, system: bool) -> Result<BoundExpr, DbError> {
+        // The session's value is read now, so the plan is not reusable; a
+        // column default keys its cache by the value instead.
+        self.template_uncacheable |= !self.slot_definition_values;
+        Ok(BoundExpr::Literal(if system {
+            self.config.system_variable(name)?
+        } else {
+            self.config.user_variable(name)
+        }))
+    }
+
+    fn hierarchy_column(&self, written: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
+        Binder::hierarchy_column(self, written, scope)
+    }
+
+    fn date_format(&self) -> Option<&str> {
+        self.config.date_format.as_deref()
+    }
+
+    fn timestamp_format(&self) -> Option<&str> {
+        self.config.timestamp_format.as_deref()
     }
 }
 
@@ -2118,26 +1568,6 @@ fn interval_literal(interval: &sqlparser::ast::Interval) -> Result<Value, DbErro
             "this INTERVAL qualifier is not supported".into(),
         )),
     }
-}
-
-/// `KEEP_FIRST_MAX` and its siblings: the internal spelling the parser gives
-/// `MAX(x) KEEP (DENSE_RANK FIRST ORDER BY ...)`.
-fn keep_aggregate(name: &str) -> Option<(bool, trixdb_ir::expr::KeepInner)> {
-    use trixdb_ir::expr::KeepInner;
-    let (first, rest) = if let Some(rest) = name.strip_prefix("KEEP_FIRST_") {
-        (true, rest)
-    } else {
-        (false, name.strip_prefix("KEEP_LAST_")?)
-    };
-    let inner = match rest {
-        "COUNT" => KeepInner::Count,
-        "SUM" => KeepInner::Sum,
-        "MIN" => KeepInner::Min,
-        "MAX" => KeepInner::Max,
-        "AVG" => KeepInner::Avg,
-        _ => return None,
-    };
-    Some((first, inner))
 }
 
 /// The one parser-to-IR conversion for unary operators. Anything the engine

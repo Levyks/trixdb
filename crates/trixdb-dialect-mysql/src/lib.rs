@@ -7,6 +7,7 @@ pub mod diagnostic;
 pub mod dictionary;
 pub mod grammar;
 pub mod headings;
+pub mod lower;
 pub mod functions;
 pub mod mysql_type;
 pub mod naming;
@@ -35,11 +36,6 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     empty_string_as_null: false,
     default_isolation: IsolationLevel::Snapshot,
     date_values_are_date: false,
-    temporal_day_arithmetic: false,
-    concat_operator: false,
-    json_arrow_operators: true,
-    extended_operators: true,
-    at_time_zone: false,
     variables: true,
     sequences: false,
     connect_by: false,
@@ -64,5 +60,4 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     strict_transaction_modes: false,
     numbered_binds: false,
     backslash_escapes: true,
-    vendor_call_forms: true,
 };

@@ -1,0 +1,181 @@
+//! The port between the shared expression binder and the frontends' vendor
+//! lowering. The binder implements [`LowerHost`]; each frontend turns its own
+//! syntax into closed IR operations through it, by static dispatch.
+
+use sqlparser::ast::{
+    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+};
+use trixdb_core::{DbError, Value};
+use trixdb_ir::Scope;
+use trixdb_ir::expr::{BoundExpr, JsonFunc, ScalarFunc, WindowOrderKey};
+
+/// A value of the statement or the session. The binder reads it once per
+/// execution, as a runtime slot when the program is reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionValue {
+    /// The statement clock as a timestamp without zone.
+    Clock,
+    /// The statement clock in UTC with its zone.
+    UtcZonedClock,
+    /// The statement clock in the session zone.
+    SessionZonedClock,
+    UserName,
+    UserId,
+    CurrentSchema,
+    TimeZone,
+    LastInsertId,
+    RowCount,
+}
+
+pub trait LowerHost {
+    /// Bind an operand with the shared binder.
+    fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError>;
+
+    fn session_value(&mut self, value: SessionValue) -> BoundExpr;
+
+    /// The session user's name, for a value composed at bind time.
+    fn user_name(&self) -> &str;
+
+    /// The current schema, for a value composed at bind time.
+    fn schema_name(&self) -> &str;
+
+    /// Whether the text is a stored column default, whose compiled form is
+    /// reused by later statements and other sessions.
+    fn defining(&self) -> bool;
+
+    /// The statement clock in microseconds, baked into the plan, which then
+    /// is not reusable.
+    fn baked_instant(&mut self) -> i64;
+
+    /// Declare that a value read now is baked into the plan.
+    fn mark_unreusable(&mut self);
+
+    /// A session variable (`@name`) or system variable (`@@name`).
+    fn variable(&mut self, name: &str, system: bool) -> Result<BoundExpr, DbError>;
+
+    /// The hidden column a hierarchical query adds for a path expression.
+    fn hierarchy_column(&self, written: &Expr, scope: &Scope) -> Result<BoundExpr, DbError>;
+
+    /// The session's `DATE` conversion format, when altered.
+    fn date_format(&self) -> Option<&str>;
+
+    /// The session's `TIMESTAMP` conversion format, when altered.
+    fn timestamp_format(&self) -> Option<&str>;
+
+    /// The positional arguments of a call; `*` is skipped.
+    fn arguments(
+        &mut self,
+        function: &Function,
+        scope: &Scope,
+    ) -> Result<Vec<BoundExpr>, DbError> {
+        let FunctionArguments::List(list) = &function.args else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for arg in &list.args {
+            let expr = match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => expr,
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => continue,
+                _ => {
+                    return Err(DbError::Unsupported(
+                        "named or wildcard function arguments are not supported here".into(),
+                    ));
+                }
+            };
+            out.push(self.bind(expr, scope)?);
+        }
+        Ok(out)
+    }
+}
+
+/// The qualifier of a two-part call name, and the upper-cased last part.
+/// Builtin names are keywords in every frontend.
+pub fn call_name(function: &Function) -> Option<(Option<&str>, String)> {
+    let name = function.name.0.last()?.as_ident()?.value.to_uppercase();
+    let qualifier = match function.name.0.as_slice() {
+        [qualifier, _] => qualifier.as_ident().map(|ident| ident.value.as_str()),
+        _ => None,
+    };
+    Some((qualifier, name))
+}
+
+/// Refuse the clauses of a JSON call a frontend does not lower.
+pub fn reject_json_clauses(function: &Function, name: &str) -> Result<(), DbError> {
+    match &function.args {
+        FunctionArguments::List(list) if !list.clauses.is_empty() => {
+            Err(DbError::Unsupported(format!(
+                "{name} clauses (RETURNING, ON ERROR, wrappers) are not supported"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A JSON call without vendor clauses.
+pub fn json_call(
+    func: JsonFunc,
+    arity: (usize, usize),
+    name: &str,
+    args: Vec<BoundExpr>,
+) -> Result<BoundExpr, DbError> {
+    if args.len() < arity.0 || args.len() > arity.1 {
+        return Err(DbError::TypeMismatch(format!(
+            "wrong number of arguments to {name}"
+        )));
+    }
+    Ok(BoundExpr::Scalar {
+        func: ScalarFunc::Json(func),
+        args,
+    })
+}
+
+pub fn string_literal(value: impl Into<String>) -> BoundExpr {
+    BoundExpr::Literal(Value::Varchar(value.into()))
+}
+
+/// The parts every ordered aggregate is written with.
+pub struct OrderedCall {
+    pub args: Vec<BoundExpr>,
+    /// The `WITHIN GROUP (ORDER BY ...)` keys.
+    pub keys: Vec<WindowOrderKey>,
+    pub distinct: bool,
+}
+
+/// Bind the shared parts of an ordered aggregate; `nulls_first` is the
+/// frontend's default placement for a descending or ascending key.
+pub fn ordered_call<H: LowerHost>(
+    host: &mut H,
+    function: &Function,
+    name: &str,
+    scope: &Scope,
+    nulls_first: impl Fn(bool) -> bool,
+) -> Result<OrderedCall, DbError> {
+    if function.filter.is_some() || function.null_treatment.is_some() {
+        return Err(DbError::Unsupported(format!(
+            "{name} with FILTER or NULL treatment is not supported"
+        )));
+    }
+    let args = host.arguments(function, scope)?;
+    let keys = function
+        .within_group
+        .iter()
+        .map(|key| {
+            let desc = key.options.asc == Some(false);
+            Ok(WindowOrderKey {
+                expr: host.bind(&key.expr, scope)?,
+                desc,
+                nulls_first: key.options.nulls_first.unwrap_or_else(|| nulls_first(desc)),
+            })
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    let distinct = matches!(
+        &function.args,
+        FunctionArguments::List(list)
+            if matches!(list.duplicate_treatment, Some(DuplicateTreatment::Distinct))
+    );
+    Ok(OrderedCall {
+        args,
+        keys,
+        distinct,
+    })
+}

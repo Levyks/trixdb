@@ -1,7 +1,6 @@
 //! Oracle builtin spellings and arity. Another frontend's names are not
 //! reachable here, so a foreign function fails at bind time.
 
-use trixdb_ir::dialect::{SpecialCall, SystemValue};
 use trixdb_ir::expr::{
     JsonFunc,
     Builtin, BuiltinDef, ConcatMode, Determinism, ModZeroMode, OracleFunc, ReplaceMode, ScalarFunc,
@@ -18,36 +17,6 @@ const SYSTEM_VALUES: [&str; 6] = [
     "LOCALTIMESTAMP",
     "USER",
 ];
-
-/// The statement or session value the unquoted upper-case `name` reads.
-pub fn system_value(name: &str) -> Option<SystemValue> {
-    Some(match name {
-        "SYSDATE" | "CURRENT_DATE" => SystemValue::Date,
-        "SYSTIMESTAMP" => SystemValue::SystemTimestamp,
-        "CURRENT_TIMESTAMP" => SystemValue::SessionTimestamp,
-        "LOCALTIMESTAMP" => SystemValue::LocalTimestamp,
-        "UID" => SystemValue::UserId,
-        "USER" => SystemValue::UserName,
-        "DBTIMEZONE" => SystemValue::DatabaseTimeZone,
-        "SESSIONTIMEZONE" => SystemValue::SessionTimeZone,
-        _ => return None,
-    })
-}
-
-/// How a call of `name`, qualified by `qualifier` when it has exactly two
-/// parts, is bound outside the builtin table.
-pub fn special_call(qualifier: Option<&str>, name: &str) -> Option<SpecialCall> {
-    if qualifier.is_some_and(|q| q.eq_ignore_ascii_case("DBMS_LOB")) {
-        return Some(SpecialCall::LobPackage);
-    }
-    Some(match name {
-        "SYS_CONNECT_BY_PATH" => SpecialCall::HierarchyPath,
-        "SYS_CONTEXT" => SpecialCall::SessionContext,
-        "SYSTIMESTAMP" => SpecialCall::SystemTimestamp,
-        "CURRENT_TIMESTAMP" => SpecialCall::SessionTimestamp,
-        _ => return None,
-    })
-}
 
 /// The JSON function `name` with its argument count range.
 pub fn json_function(name: &str) -> Option<(JsonFunc, usize, usize)> {

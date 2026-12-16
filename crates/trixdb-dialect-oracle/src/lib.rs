@@ -11,6 +11,7 @@ pub mod grammar;
 pub mod json_clause;
 pub mod partition;
 pub mod headings;
+pub mod lower;
 pub mod naming;
 pub mod parameters;
 pub mod raise;
@@ -36,11 +37,6 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     empty_string_as_null: true,
     default_isolation: IsolationLevel::ReadCommitted,
     date_values_are_date: true,
-    temporal_day_arithmetic: true,
-    concat_operator: true,
-    json_arrow_operators: false,
-    extended_operators: false,
-    at_time_zone: true,
     variables: false,
     sequences: true,
     connect_by: true,
@@ -65,5 +61,4 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     strict_transaction_modes: true,
     numbered_binds: true,
     backslash_escapes: false,
-    vendor_call_forms: false,
 };

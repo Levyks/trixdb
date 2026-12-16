@@ -12,8 +12,9 @@ pub use trixdb_ir::dialect::{
 use sqlparser::ast::{BinaryOperator, Expr, Ident};
 use trixdb_core::Dialect;
 use trixdb_frontend_support::script::ProceduralEntry;
-use trixdb_ir::dialect::{SpecialCall, SystemValue};
-use trixdb_ir::expr::{BuiltinDef, JsonFunc};
+use trixdb_frontend_support::lower::LowerHost;
+use trixdb_ir::Scope;
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, BuiltinDef};
 
 /// Closed dispatch over the supported SQL frontends (G14.B).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,27 +86,80 @@ impl Frontend {
         }
     }
 
-    /// The statement or session value the unquoted upper-case `name` reads.
-    pub fn system_value(&self, name: &str) -> Option<SystemValue> {
+    /// An unquoted name this frontend reads as a variable or a session value;
+    /// `name` is its folded spelling.
+    pub fn lower_identifier<H: LowerHost>(
+        &self,
+        host: &mut H,
+        name: &str,
+        scope: &Scope,
+    ) -> Result<Option<BoundExpr>, trixdb_core::DbError> {
         match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::functions::system_value(name),
-            Self::MySql(_) => trixdb_dialect_mysql::functions::system_value(name),
+            Self::Oracle(_) => Ok(trixdb_dialect_oracle::lower::identifier(host, name, scope)),
+            Self::MySql(_) => trixdb_dialect_mysql::lower::identifier(host, name),
         }
     }
 
-    /// How a call is bound outside the builtin table.
-    pub fn special_call(&self, qualifier: Option<&str>, name: &str) -> Option<SpecialCall> {
+    /// The forms of `expr` this frontend lowers itself; `None` leaves it to
+    /// the shared binder.
+    pub fn lower_expression<H: LowerHost>(
+        &self,
+        host: &mut H,
+        expr: &Expr,
+        scope: &Scope,
+    ) -> Result<Option<BoundExpr>, trixdb_core::DbError> {
         match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::functions::special_call(qualifier, name),
-            Self::MySql(_) => trixdb_dialect_mysql::functions::special_call(qualifier, name),
+            Self::Oracle(_) => trixdb_dialect_oracle::lower::expression(host, expr, scope),
+            Self::MySql(_) => trixdb_dialect_mysql::lower::expression(host, expr, scope),
         }
     }
 
-    /// The JSON function `name` with its argument count range.
-    pub fn json_function(&self, name: &str) -> Option<(JsonFunc, usize, usize)> {
+    /// An aggregate over an ordering, for a name
+    /// [`Frontend::is_ordered_aggregate`] accepts.
+    pub fn lower_ordered_aggregate<H: LowerHost>(
+        &self,
+        host: &mut H,
+        function: &sqlparser::ast::Function,
+        name: &str,
+        scope: &Scope,
+    ) -> Result<AggregateSpec, trixdb_core::DbError> {
         match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::functions::json_function(name),
-            Self::MySql(_) => trixdb_dialect_mysql::functions::json_function(name),
+            Self::Oracle(_) => {
+                trixdb_dialect_oracle::lower::ordered_aggregate(host, function, name, scope)
+            }
+            Self::MySql(_) => {
+                trixdb_dialect_mysql::lower::ordered_aggregate(host, function, name, scope)
+            }
+        }
+    }
+
+    /// The arguments this frontend supplies for the ones a builtin call omits.
+    pub fn default_arguments<H: LowerHost>(
+        &self,
+        host: &H,
+        name: &str,
+        args: &mut Vec<BoundExpr>,
+    ) {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::lower::default_arguments(host, name, args),
+            Self::MySql(_) => {}
+        }
+    }
+
+    /// Arithmetic this frontend gives dates; the operands are returned when
+    /// the operator means what it says.
+    pub fn temporal_arithmetic(
+        &self,
+        written: (&Expr, &Expr),
+        op: &BinaryOperator,
+        left: BoundExpr,
+        right: BoundExpr,
+    ) -> Result<BoundExpr, (BoundExpr, BoundExpr)> {
+        match self {
+            Self::Oracle(_) => {
+                trixdb_dialect_oracle::lower::temporal_arithmetic(written, op, left, right)
+            }
+            Self::MySql(_) => Err((left, right)),
         }
     }
 
@@ -127,31 +181,6 @@ impl Frontend {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::headings::heading(text, layout),
             Self::MySql(_) => trixdb_dialect_mysql::naming::fold_unquoted(text),
-        }
-    }
-
-    /// The clauses of a JSON call this frontend's grammar marked, if `text`
-    /// is such a marker.
-    pub fn json_clauses(
-        &self,
-        text: &str,
-    ) -> Option<Result<trixdb_dialect_oracle::json_clause::LoweredClauses, trixdb_core::DbError>> {
-        match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::json_clause::lower(text),
-            Self::MySql(_) => None,
-        }
-    }
-
-    /// An operator of this frontend spelled with the engine's own operators.
-    pub fn lower_operator(
-        &self,
-        left: &Expr,
-        op: &BinaryOperator,
-        right: &Expr,
-    ) -> Option<Result<Expr, trixdb_core::DbError>> {
-        match self {
-            Self::Oracle(_) => None,
-            Self::MySql(_) => trixdb_dialect_mysql::grammar::lower_operator(left, op, right),
         }
     }
 

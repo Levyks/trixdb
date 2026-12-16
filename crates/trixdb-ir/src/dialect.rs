@@ -38,16 +38,6 @@ pub struct DialectSemantics {
     pub default_isolation: IsolationLevel,
     /// `DATE` literals and clock values are described as `DATE`.
     pub date_values_are_date: bool,
-    /// `+`/`-` with a number moves a temporal value by days.
-    pub temporal_day_arithmetic: bool,
-    /// `||` concatenates.
-    pub concat_operator: bool,
-    /// `->` and `->>` read JSON.
-    pub json_arrow_operators: bool,
-    /// `<=>`, `XOR` and `DIV` are operators.
-    pub extended_operators: bool,
-    /// `AT TIME ZONE` is an expression.
-    pub at_time_zone: bool,
     /// `@name` and `@@name` read session variables.
     pub variables: bool,
     /// Sequences and their pseudocolumns exist.
@@ -96,41 +86,6 @@ pub struct DialectSemantics {
     pub numbered_binds: bool,
     /// A backslash escapes inside a string literal.
     pub backslash_escapes: bool,
-    /// Calls with vendor argument forms are lowered before the builtin table.
-    pub vendor_call_forms: bool,
-}
-
-/// A name a frontend reads, without parentheses, as a statement or session
-/// value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SystemValue {
-    /// The statement clock as a `DATE`.
-    Date,
-    /// The statement clock as a local timestamp.
-    LocalTimestamp,
-    /// The statement clock in UTC with its zone.
-    SystemTimestamp,
-    /// The statement clock in the session zone.
-    SessionTimestamp,
-    UserId,
-    UserName,
-    DatabaseTimeZone,
-    SessionTimeZone,
-}
-
-/// A function call a frontend binds apart from its builtin table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SpecialCall {
-    LastInsertId,
-    RowCount,
-    /// A `DBMS_LOB` member.
-    LobPackage,
-    /// `SYS_CONNECT_BY_PATH`.
-    HierarchyPath,
-    /// `SYS_CONTEXT`.
-    SessionContext,
-    SystemTimestamp,
-    SessionTimestamp,
 }
 
 impl DialectSemantics {

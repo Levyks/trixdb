@@ -1,0 +1,262 @@
+//! MySQL expression lowering: variables, the calls whose arguments are not
+//! plain values, the statement and session readings, JSON and its operators,
+//! `GROUP_CONCAT` and the operators MySQL spells its own way.
+
+use sqlparser::ast::{
+    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+    FunctionArguments,
+};
+use trixdb_core::{DataType, DbError, Value};
+use trixdb_frontend_support::lower::{
+    LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call,
+    reject_json_clauses, string_literal,
+};
+use trixdb_ir::Scope;
+use trixdb_ir::expr::{
+    AggregateFunc, AggregateSpec, BoundExpr, ConcatMode, JsonFunc, MySqlBasic, MySqlFunc,
+    OrderedAggregate,
+    ScalarFunc, TimeUnit, WindowOrderKey,
+};
+
+/// `@name` and `@@name`. MySQL reads no other bare name as a session value.
+pub fn identifier<H: LowerHost>(
+    host: &mut H,
+    name: &str,
+) -> Result<Option<BoundExpr>, DbError> {
+    if let Some(variable) = name.strip_prefix("@@") {
+        return host.variable(variable, true).map(Some);
+    }
+    match name.strip_prefix('@') {
+        Some(variable) if !variable.starts_with('@') => host.variable(variable, false).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// The MySQL forms of `expr`; `None` leaves it to the shared binder.
+pub fn expression<H: LowerHost>(
+    host: &mut H,
+    expr: &Expr,
+    scope: &Scope,
+) -> Result<Option<BoundExpr>, DbError> {
+    match expr {
+        Expr::Function(function) => call(host, function, scope),
+        Expr::BinaryOp { left, op, right } => operator(host, left, op, right, scope),
+        _ => Ok(None),
+    }
+}
+
+fn operator<H: LowerHost>(
+    host: &mut H,
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    scope: &Scope,
+) -> Result<Option<BoundExpr>, DbError> {
+    match op {
+        BinaryOperator::Arrow | BinaryOperator::LongArrow => {
+            let extracted = BoundExpr::Scalar {
+                func: ScalarFunc::Json(JsonFunc::Extract),
+                args: vec![host.bind(left, scope)?, host.bind(right, scope)?],
+            };
+            Ok(Some(if matches!(op, BinaryOperator::LongArrow) {
+                BoundExpr::Scalar {
+                    func: ScalarFunc::Json(JsonFunc::Unquote),
+                    args: vec![extracted],
+                }
+            } else {
+                extracted
+            }))
+        }
+        BinaryOperator::Spaceship | BinaryOperator::Xor | BinaryOperator::MyIntegerDivide => {
+            let lowered = crate::grammar::lower_operator(left, op, right)
+                .ok_or_else(|| DbError::Internal("unlowered operator".into()))??;
+            host.bind(&lowered, scope).map(Some)
+        }
+        // MySQL's PIPES_AS_CONCAT sql mode is outside the supported subset.
+        BinaryOperator::StringConcat => Err(DbError::Unsupported(
+            "the `||` operator is not supported in MySQL mode; use CONCAT".into(),
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn call<H: LowerHost>(
+    host: &mut H,
+    function: &Function,
+    scope: &Scope,
+) -> Result<Option<BoundExpr>, DbError> {
+    let Some((_, name)) = call_name(function) else {
+        return Ok(None);
+    };
+    if let Some((func, min, max)) = crate::functions::json_function(&name) {
+        reject_json_clauses(function, &name)?;
+        let args = host.arguments(function, scope)?;
+        return json_call(func, (min, max), &name, args).map(Some);
+    }
+    match name.as_str() {
+        "LAST_INSERT_ID" => return Ok(Some(host.session_value(SessionValue::LastInsertId))),
+        "ROW_COUNT" => return Ok(Some(host.session_value(SessionValue::RowCount))),
+        _ => {}
+    }
+    if function.over.is_some() {
+        return Ok(None);
+    }
+    special_arguments(host, function, &name, scope)
+}
+
+/// The calls whose arguments are not plain values, plus the statement clock
+/// and session readings. `None` leaves the call to the builtin table.
+fn special_arguments<H: LowerHost>(
+    host: &mut H,
+    function: &Function,
+    name: &str,
+    scope: &Scope,
+) -> Result<Option<BoundExpr>, DbError> {
+    let args: Vec<&Expr> = match &function.args {
+        FunctionArguments::List(list) => list
+            .args
+            .iter()
+            .filter_map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let wrong_arguments = || DbError::TypeMismatch(format!("wrong arguments to function {name}"));
+    let call = |func: MySqlFunc, args: Vec<BoundExpr>| BoundExpr::Scalar {
+        func: ScalarFunc::MySql(func),
+        args,
+    };
+    Ok(Some(match (name, args.len()) {
+        ("CURDATE", 0) if host.defining() => {
+            let now = host.session_value(SessionValue::Clock);
+            call(MySqlFunc::Basic(MySqlBasic::Date), vec![now])
+        }
+        ("CURDATE", 0) => {
+            let instant = host.baked_instant();
+            BoundExpr::Literal(Value::Timestamp(
+                instant - instant.rem_euclid(86_400_000_000),
+            ))
+        }
+        ("UTC_TIMESTAMP", 0) => host.session_value(SessionValue::Clock),
+        ("DATABASE" | "SCHEMA", 0) => BoundExpr::Literal(if host.schema_name() == "DEFAULT" {
+            // No database selected: tables still live in the default
+            // namespace, but the client never chose one.
+            Value::Null
+        } else {
+            Value::Varchar(host.schema_name().to_lowercase())
+        }),
+        ("VERSION", 0) => string_literal(crate::variables::SERVER_VERSION),
+        ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) if host.defining() => {
+            BoundExpr::Scalar {
+                func: ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
+                args: vec![
+                    BoundExpr::RuntimeSlot {
+                        slot: trixdb_ir::RuntimeSlot::User,
+                        data_type: DataType::Varchar { max_len: None },
+                    },
+                    string_literal("@%"),
+                ],
+            }
+        }
+        ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
+            host.mark_unreusable();
+            string_literal(format!("{}@%", host.user_name()))
+        }
+        ("CONNECTION_ID", 0) => BoundExpr::Literal(Value::Int64(1)),
+        ("UNIX_TIMESTAMP", 0) => {
+            let now = host.session_value(SessionValue::Clock);
+            call(MySqlFunc::UnixTimestamp, vec![now])
+        }
+        ("UNIX_TIMESTAMP", 1) => {
+            let date = host.bind(args[0], scope)?;
+            call(MySqlFunc::UnixTimestamp, vec![date])
+        }
+        ("TIMESTAMPDIFF", 3) => {
+            let Expr::Identifier(unit) = args[0] else {
+                return Err(wrong_arguments());
+            };
+            let unit = TimeUnit::parse(&unit.value).ok_or_else(wrong_arguments)?;
+            let bounds = vec![host.bind(args[1], scope)?, host.bind(args[2], scope)?];
+            call(MySqlFunc::TimestampDiff(unit), bounds)
+        }
+        ("DATE_ADD" | "ADDDATE" | "DATE_SUB" | "SUBDATE", 2) => {
+            let sign = if name.contains("SUB") { -1 } else { 1 };
+            let Expr::Interval(interval) = args[1] else {
+                return Err(wrong_arguments());
+            };
+            let unit = interval
+                .leading_field
+                .as_ref()
+                .filter(|_| interval.last_field.is_none())
+                .and_then(|field| TimeUnit::parse(&field.to_string()))
+                .ok_or_else(|| {
+                    DbError::Unsupported("this INTERVAL unit is not supported".into())
+                })?;
+            let date = host.bind(args[0], scope)?;
+            let count = host.bind(&interval.value, scope)?;
+            call(MySqlFunc::DateAdd { unit, sign }, vec![date, count])
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// `GROUP_CONCAT`.
+pub fn ordered_aggregate<H: LowerHost>(
+    host: &mut H,
+    function: &Function,
+    name: &str,
+    scope: &Scope,
+) -> Result<AggregateSpec, DbError> {
+    let OrderedCall {
+        mut args,
+        mut keys,
+        distinct,
+    } = ordered_call(host, function, name, scope, |desc| {
+        crate::SEMANTICS.nulls_first(desc)
+    })?;
+    let wrong_arguments =
+        || DbError::Rule(trixdb_core::Rule::FunctionArgumentCount(name.to_string()));
+    let FunctionArguments::List(list) = &function.args else {
+        return Err(wrong_arguments());
+    };
+    if args.len() != 1 || distinct {
+        return Err(DbError::Unsupported(
+            "GROUP_CONCAT takes one expression without DISTINCT".into(),
+        ));
+    }
+    let mut separator = ",".to_string();
+    for clause in &list.clauses {
+        match clause {
+            FunctionArgumentClause::Separator(value) => {
+                separator = match &value.value {
+                    sqlparser::ast::Value::SingleQuotedString(text)
+                    | sqlparser::ast::Value::DoubleQuotedString(text) => text.clone(),
+                    _ => return Err(wrong_arguments()),
+                };
+            }
+            FunctionArgumentClause::OrderBy(order) => {
+                for key in order {
+                    let desc = key.options.asc == Some(false);
+                    keys.push(WindowOrderKey {
+                        expr: host.bind(&key.expr, scope)?,
+                        desc,
+                        nulls_first: !desc,
+                    });
+                }
+            }
+            _ => return Err(wrong_arguments()),
+        }
+    }
+    Ok(AggregateSpec {
+        func: AggregateFunc::ListAgg,
+        arg: Some(Box::new(args.swap_remove(0))),
+        distinct,
+        ordered: Some(Box::new(OrderedAggregate {
+            separator,
+            fraction: 0.0,
+            keys,
+        })),
+    })
+}
