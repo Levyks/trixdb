@@ -95,6 +95,17 @@ impl Frontend {
         }
     }
 
+    /// The canonical type a declared column or cast type means.
+    pub fn data_type(
+        &self,
+        ast: &sqlparser::ast::DataType,
+    ) -> Result<trixdb_core::DataType, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::types::convert_data_type(ast),
+            Self::MySql(_) => trixdb_dialect_mysql::types::convert_data_type(ast),
+        }
+    }
+
     /// Whether this frontend accepts its native account/session extension
     /// grammar.
     pub fn supports_account_statements(&self) -> bool {

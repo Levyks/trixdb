@@ -15,7 +15,6 @@ use trixdb_core::datetime::{
 };
 use crate::ident::normalize_ident;
 use trixdb_ir::value::{coerce_value, hex_decode};
-use crate::values::convert_data_type;
 
 use super::ScalarSubqueryCapture;
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
@@ -511,7 +510,7 @@ impl<'a> Binder<'a> {
                         }))
                     }
                     _ => {
-                        let target = convert_data_type(&typed.data_type, self.config.dialect)?;
+                        let target = crate::dialect::Frontend::for_dialect(self.config.dialect).data_type(&typed.data_type)?;
                         let coerced = coerce_value(self.normalize_string(raw), &target)?;
                         Ok(BoundExpr::Literal(coerced))
                     }
@@ -776,7 +775,7 @@ impl<'a> Binder<'a> {
                 }
                 Ok(BoundExpr::Cast {
                     expr: Box::new(self.bind(inner, scope)?),
-                    data_type: convert_data_type(data_type, self.config.dialect)?,
+                    data_type: crate::dialect::Frontend::for_dialect(self.config.dialect).data_type(data_type)?,
                 })
             }
             Expr::Case {
@@ -950,7 +949,7 @@ impl<'a> Binder<'a> {
                     .and_then(|mut parser| parser.parse_expr())
                     .map_err(|e| DbError::Syntax(e.to_string()))?;
                 if let Expr::Cast { data_type, .. } = parsed {
-                    returning = Some(convert_data_type(&data_type, self.config.dialect)?);
+                    returning = Some(crate::dialect::Frontend::for_dialect(self.config.dialect).data_type(&data_type)?);
                 }
             }
         } else if args.len() < min || args.len() > max {

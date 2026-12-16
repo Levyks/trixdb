@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
-use crate::number::Number;
+use crate::error::DbError;
+use crate::number::{MAX_DIGITS, Number};
 
 /// Canonical internal type system. Protocol adapters convert only at the edge.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -385,6 +386,59 @@ fn type_rank(v: &Value) -> u8 {
         Value::Time(_) => 6,
         Value::IntervalYm(_) => 7,
         Value::IntervalDs(_) => 8,
+    }
+}
+
+impl DataType {
+    /// A `NUMBER`/`DECIMAL` domain from declared precision and scale.
+    pub fn checked_decimal(precision: Option<i64>, scale: Option<i64>) -> Result<Self, DbError> {
+        let precision = precision
+            .map(|p| {
+                u8::try_from(p)
+                    .ok()
+                    .filter(|p| (1..=MAX_DIGITS as u8).contains(p))
+                    .ok_or_else(|| {
+                        DbError::TypeMismatch(format!(
+                            "numeric precision {p} is out of range (1 to {MAX_DIGITS})"
+                        ))
+                    })
+            })
+            .transpose()?;
+        let scale = scale
+            .map(|s| {
+                i8::try_from(s)
+                    .ok()
+                    .filter(|s| *s >= -84)
+                    .ok_or_else(|| {
+                        DbError::TypeMismatch(format!(
+                            "numeric scale {s} is out of range (-84 to 127)"
+                        ))
+                    })
+            })
+            .transpose()?;
+        Ok(Self::Decimal { precision, scale })
+    }
+
+    /// A datetime with `precision` fraction digits, or a timestamp with time
+    /// zone when `zoned`. The default and limit are the declaring language's.
+    pub fn checked_timestamp(
+        precision: Option<u64>,
+        default: u8,
+        limit: u8,
+        zoned: bool,
+    ) -> Result<Self, DbError> {
+        let precision = precision.unwrap_or(u64::from(default));
+        if precision > u64::from(limit) {
+            return Err(DbError::TypeMismatch(format!(
+                "datetime precision {precision} is out of range (0 to {limit})"
+            )));
+        }
+        let precision = precision as u8;
+        Ok(if zoned {
+            Self::TimestampTz { precision }
+        } else {
+            Self::Timestamp { precision }
+        })
     }
 }
 

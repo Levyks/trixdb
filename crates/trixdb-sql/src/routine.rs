@@ -349,7 +349,7 @@ pub(crate) fn return_type(
         .try_with_sql(&text)
         .and_then(|mut parser| parser.parse_data_type())
         .map_err(|e| DbError::Syntax(format!("unsupported return type `{text}`: {e}")))?;
-    crate::values::convert_data_type(&ast, Dialect::Oracle)
+    crate::dialect::Frontend::for_dialect(Dialect::Oracle).data_type(&ast)
 }
 
 /// Run the stored function `qualified` with `args` against the read view the

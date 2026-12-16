@@ -56,7 +56,6 @@ use trixdb_executor::{
     publish_visible_row as write_row_and_indexes_visible,
     remove_visible_row as delete_row_and_indexes,
 };
-use crate::values::convert_data_type;
 
 /// The edges other objects draw to tables: views through their queries,
 /// triggers through their target and routines through the names in their text.
@@ -259,7 +258,7 @@ pub fn create_table_with_hints(
         {
             return Err(DbError::ColumnAlreadyExists(column_name.to_string()));
         }
-        let data_type = convert_data_type(&ast_column.data_type, config.dialect)?;
+        let data_type = crate::dialect::Frontend::for_dialect(config.dialect).data_type(&ast_column.data_type)?;
         let mut nullable = true;
         let mut default_sql = None;
         let mut has_identity = false;
@@ -920,7 +919,7 @@ pub fn create_table_as_select(
                 let dt = if matches!(ast_col.data_type, sqlparser::ast::DataType::Unspecified) {
                     meta.data_type.clone()
                 } else {
-                    convert_data_type(&ast_col.data_type, config.dialect)?
+                    crate::dialect::Frontend::for_dialect(config.dialect).data_type(&ast_col.data_type)?
                 };
                 let mut col_nullable = true;
                 let mut col_default = None;
@@ -3123,7 +3122,7 @@ fn alter_add_columns(
         {
             return Err(DbError::ColumnAlreadyExists(col_name.to_string()));
         }
-        let data_type = convert_data_type(&ast_col.data_type, config.dialect)?;
+        let data_type = crate::dialect::Frontend::for_dialect(config.dialect).data_type(&ast_col.data_type)?;
         let mut nullable = true;
         let mut default_sql = None;
         let mut pk_name: Option<Option<String>> = None;
@@ -4179,7 +4178,7 @@ fn alter_modify_columns(
         let mut raw_rows: Option<Vec<RawRow>> = None;
 
         if let Some(ast_dt) = &item.data_type {
-            let new_type = convert_data_type(ast_dt, config.dialect)?;
+            let new_type = crate::dialect::Frontend::for_dialect(config.dialect).data_type(ast_dt)?;
             let old_type = table.columns[col_idx].data_type.clone();
             // A MySQL MODIFY can change only the declared width (INT to
             // BIGINT, both i64 canonically): the declaration and what it

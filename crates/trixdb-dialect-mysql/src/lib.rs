@@ -11,6 +11,7 @@ pub mod mysql_type;
 pub mod naming;
 pub mod raise;
 pub mod relations;
+pub mod types;
 
 use trixdb_core::Dialect;
 use trixdb_ir::dialect::{ConcatMode, DialectSemantics, UniqueNulls};
