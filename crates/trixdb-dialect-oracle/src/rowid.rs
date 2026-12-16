@@ -23,8 +23,9 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use trixdb_core::DbError;
 
-use super::{ReadContext, object_name_parts, resolve_schema_name};
-use crate::ident::normalize_ident;
+use trixdb_frontend_support::lower::{RelationShapes, RowAddress};
+
+use crate::naming::normalize_ident;
 
 fn is_rowid(ident: &Ident) -> bool {
     ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROWID")
@@ -49,16 +50,18 @@ fn has_call(query: &Query) -> bool {
     .is_break()
 }
 
-pub(crate) fn lower_query<'a>(
+/// `query` with `ROWID` references and function-indexed expressions rewritten
+/// to the columns that hold them; borrowed when it names neither.
+pub fn lower_query<'a>(
     query: &'a Query,
-    ctx: &ReadContext<'_, '_>,
+    shapes: &impl RelationShapes,
 ) -> Result<Cow<'a, Query>, DbError> {
-    if !ctx.config.semantics().rowid_pseudocolumn || !(mentions_rowid(query) || has_call(query)) {
+    if !(mentions_rowid(query) || has_call(query)) {
         return Ok(Cow::Borrowed(query));
     }
     let mut owned = query.clone();
     let mut lowering = Lowering {
-        ctx,
+        shapes,
         frames: Vec::new(),
     };
     let _ = VisitMut::visit(&mut owned, &mut lowering);
@@ -67,13 +70,11 @@ pub(crate) fn lower_query<'a>(
 
 struct Frame {
     qualifiers: Vec<String>,
-    key: Vec<String>,
-    /// Normalised expression text and the hidden column holding it.
-    indexed: Vec<(String, String)>,
+    address: RowAddress,
 }
 
-struct Lowering<'a, 'c, 't> {
-    ctx: &'a ReadContext<'c, 't>,
+struct Lowering<'a, S> {
+    shapes: &'a S,
     frames: Vec<Option<Frame>>,
 }
 
@@ -88,7 +89,7 @@ fn parse(sql: &str) -> Expr {
         .expect("generated ROWID expression parses")
 }
 
-impl Lowering<'_, '_, '_> {
+impl<S: RelationShapes> Lowering<'_, S> {
     fn frame_for(&self, query: &Query) -> Option<Frame> {
         let SetExpr::Select(select) = query.body.as_ref() else {
             return None;
@@ -108,48 +109,14 @@ impl Lowering<'_, '_, '_> {
         if args.is_some() {
             return None;
         }
-        let parts = object_name_parts(name, self.ctx.config).ok()?;
-        let (schema, table) = resolve_schema_name(&parts, self.ctx.config);
-        let (schema, table) = self.ctx.catalog.resolve_object_name(&schema, &table);
-        let def = self.ctx.catalog.table(&schema, &table)?;
-        let key: Vec<String> = if def.primary_key.is_empty() {
-            def.columns
-                .iter()
-                .filter(|c| c.hidden && c.name == "_ROWID")
-                .map(|c| c.name.clone())
-                .collect()
-        } else {
-            def.primary_key
-                .iter()
-                .map(|&i| def.columns[i].name.clone())
-                .collect()
-        };
-        let indexed: Vec<(String, String)> = def
-            .columns
-            .iter()
-            .filter(|c| c.hidden && c.name.starts_with(crate::ddl::FUNCTION_INDEX_PREFIX))
-            .filter_map(|c| {
-                let sql = self.ctx.catalog.column_generated_expr(def.id, &c.name)?;
-                Some((
-                    sql.chars()
-                        .filter(|ch| !ch.is_whitespace())
-                        .flat_map(char::to_uppercase)
-                        .collect(),
-                    c.name.clone(),
-                ))
-            })
-            .collect();
-        if key.is_empty() && indexed.is_empty() {
-            return None;
-        }
-        let mut qualifiers = vec![def.name.clone()];
+        let address = self.shapes.row_address(name)?;
+        let mut qualifiers = vec![address.table.clone()];
         if let Some(alias) = alias {
-            qualifiers.push(normalize_ident(&alias.name, self.ctx.config.dialect));
+            qualifiers.push(normalize_ident(&alias.name));
         }
         Some(Frame {
             qualifiers,
-            key,
-            indexed,
+            address,
         })
     }
 
@@ -160,7 +127,7 @@ impl Lowering<'_, '_, '_> {
         match expr {
             Expr::Identifier(ident) => is_rowid(ident),
             Expr::CompoundIdentifier(parts) if parts.len() == 2 && is_rowid(&parts[1]) => {
-                let q = normalize_ident(&parts[0], self.ctx.config.dialect);
+                let q = normalize_ident(&parts[0]);
                 frame.qualifiers.contains(&q)
             }
             _ => false,
@@ -168,7 +135,7 @@ impl Lowering<'_, '_, '_> {
     }
 }
 
-impl VisitorMut for Lowering<'_, '_, '_> {
+impl<S: RelationShapes> VisitorMut for Lowering<'_, S> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
@@ -186,22 +153,22 @@ impl VisitorMut for Lowering<'_, '_, '_> {
         let Some(Some(frame)) = self.frames.last() else {
             return ControlFlow::Continue(());
         };
-        if !frame.indexed.is_empty() && matches!(expr, Expr::Function(_) | Expr::BinaryOp { .. }) {
+        if !frame.address.indexed.is_empty() && matches!(expr, Expr::Function(_) | Expr::BinaryOp { .. }) {
             let text: String = expr
                 .to_string()
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .flat_map(char::to_uppercase)
                 .collect();
-            if let Some((_, column)) = frame.indexed.iter().find(|(wanted, _)| *wanted == text) {
+            if let Some((_, column)) = frame.address.indexed.iter().find(|(wanted, _)| *wanted == text) {
                 *expr = Expr::Identifier(Ident::with_quote('"', column.clone()));
                 return ControlFlow::Continue(());
             }
         }
-        if frame.key.is_empty() {
+        if frame.address.key.is_empty() {
             return ControlFlow::Continue(());
         }
-        let key: Vec<String> = frame.key.iter().map(|k| quoted(k)).collect();
+        let key: Vec<String> = frame.address.key.iter().map(|k| quoted(k)).collect();
         if let Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,

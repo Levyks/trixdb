@@ -9,10 +9,12 @@ pub use trixdb_ir::dialect::{
     ConcatMode, DialectSemantics, ParamSlot, SEMANTICS_VERSION, UniqueNulls,
 };
 
-use sqlparser::ast::{BinaryOperator, Expr, Ident};
+use std::borrow::Cow;
+
+use sqlparser::ast::{BinaryOperator, Expr, Ident, Query};
 use trixdb_core::Dialect;
 use trixdb_frontend_support::script::ProceduralEntry;
-use trixdb_frontend_support::lower::LowerHost;
+use trixdb_frontend_support::lower::{LowerHost, RelationShapes};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, BuiltinDef};
 
@@ -143,6 +145,25 @@ impl Frontend {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::lower::default_arguments(host, name, args),
             Self::MySql(_) => {}
+        }
+    }
+
+    /// The rewrites this frontend applies to a query before binding.
+    pub fn lower_query<'a, S: RelationShapes>(
+        &self,
+        query: &'a Query,
+        shapes: &S,
+    ) -> Result<Cow<'a, Query>, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => {
+                match trixdb_dialect_oracle::outer_join::lower_query(query, shapes)? {
+                    Cow::Borrowed(query) => trixdb_dialect_oracle::rowid::lower_query(query, shapes),
+                    Cow::Owned(joined) => Ok(Cow::Owned(
+                        trixdb_dialect_oracle::rowid::lower_query(&joined, shapes)?.into_owned(),
+                    )),
+                }
+            }
+            Self::MySql(_) => Ok(Cow::Borrowed(query)),
         }
     }
 

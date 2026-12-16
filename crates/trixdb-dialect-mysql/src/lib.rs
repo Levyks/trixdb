@@ -40,8 +40,6 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     sequences: false,
     connect_by: false,
     implicit_dual: false,
-    rowid_pseudocolumn: false,
-    outer_join_operator: false,
     natural_join_key_unqualified: false,
     star_keeps_spelling: true,
     source_text_headings: false,

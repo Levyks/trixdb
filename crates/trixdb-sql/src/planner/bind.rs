@@ -114,7 +114,7 @@ fn bind_query_impl<'t>(
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Binding);
     let query = &*pin_headings(query, ctx);
     let query = &*super::rewrite::lower_query(query, ctx)?;
-    let query = &*super::rowid::lower_query(query, ctx)?;
+    let query = &*ctx.config.frontend().lower_query(query, ctx)?;
     let query = &*crate::routine::lower_query(query, ctx)?;
     if query.for_clause.is_some() || !query.pipe_operators.is_empty() {
         return Err(DbError::Unsupported(

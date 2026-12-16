@@ -121,6 +121,7 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::MergeUnstableRows => 30926,
             Rule::HierarchyFunctionWithoutConnectBy => 30002,
             Rule::SiblingsWithoutConnectBy => 976,
+            Rule::DuplicateWithName => 32031,
             Rule::SysConnectByPathArguments => 909,
             Rule::SysConnectByPathSeparator => 30003,
             Rule::SelectNotGrouped | Rule::HavingNotGrouped => 979,

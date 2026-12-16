@@ -46,10 +46,6 @@ pub struct DialectSemantics {
     pub connect_by: bool,
     /// `DUAL`, `ROWNUM` and a query without `FROM` read one row.
     pub implicit_dual: bool,
-    /// `ROWID` names the row address.
-    pub rowid_pseudocolumn: bool,
-    /// `(+)` marks an outer join.
-    pub outer_join_operator: bool,
     /// A `NATURAL` join key cannot be qualified.
     pub natural_join_key_unqualified: bool,
     /// `*` headings keep the declared spelling.

@@ -4,6 +4,7 @@
 
 use sqlparser::ast::{
     DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    ObjectName,
 };
 use trixdb_core::{DbError, Value};
 use trixdb_ir::Scope;
@@ -178,4 +179,25 @@ pub fn ordered_call<H: LowerHost>(
         keys,
         distinct,
     })
+}
+
+/// How a table's rows can be addressed in place of their `ROWID`.
+#[derive(Debug, Clone)]
+pub struct RowAddress {
+    /// The table's name, which qualifies its pseudocolumn.
+    pub table: String,
+    /// Primary key columns, or the hidden row counter.
+    pub key: Vec<String>,
+    /// Function-indexed expressions, squeezed and upper-cased, with the hidden
+    /// column holding each.
+    pub indexed: Vec<(String, String)>,
+}
+
+/// What a query rewrite reads about the relations a `FROM` entry names.
+pub trait RelationShapes {
+    /// The column names of a table or view.
+    fn column_names(&self, name: &ObjectName) -> Option<Vec<String>>;
+
+    /// The row address of a table that has one.
+    fn row_address(&self, name: &ObjectName) -> Option<RowAddress>;
 }

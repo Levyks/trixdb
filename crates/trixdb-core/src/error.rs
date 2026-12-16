@@ -415,6 +415,8 @@ pub enum Rule {
     MergeUnstableRows,
     HierarchyFunctionWithoutConnectBy,
     SiblingsWithoutConnectBy,
+    /// Two entries of one `WITH` list share a name.
+    DuplicateWithName,
     SysConnectByPathArguments,
     SysConnectByPathSeparator,
     SelectNotGrouped,
@@ -494,6 +496,7 @@ impl std::fmt::Display for Rule {
                 f.write_str("SYS_CONNECT_BY_PATH and CONNECT_BY_ROOT require CONNECT BY")
             }
             Self::SiblingsWithoutConnectBy => f.write_str("ORDER SIBLINGS BY requires CONNECT BY"),
+            Self::DuplicateWithName => f.write_str("duplicate name in WITH clause"),
             Self::SysConnectByPathArguments => {
                 f.write_str("invalid number of arguments to SYS_CONNECT_BY_PATH")
             }

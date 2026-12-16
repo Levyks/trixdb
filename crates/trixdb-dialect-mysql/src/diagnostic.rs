@@ -228,6 +228,8 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                 1171,
                 "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead".to_string(),
             ),
+            // ER_NONUNIQ_TABLE.
+            Rule::DuplicateWithName => (1066, "Not unique table/alias".to_string()),
             // Every other rule is Oracle-only or has no MySQL number
             // established; needs reference evidence.
             _ => generic(error.to_string()),

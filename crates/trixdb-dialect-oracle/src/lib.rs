@@ -13,9 +13,11 @@ pub mod partition;
 pub mod headings;
 pub mod lower;
 pub mod naming;
+pub mod outer_join;
 pub mod parameters;
 pub mod raise;
 pub mod relations;
+pub mod rowid;
 pub mod script;
 pub mod types;
 pub mod insert_all;
@@ -41,8 +43,6 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     sequences: true,
     connect_by: true,
     implicit_dual: true,
-    rowid_pseudocolumn: true,
-    outer_join_operator: true,
     natural_join_key_unqualified: true,
     star_keeps_spelling: false,
     source_text_headings: true,

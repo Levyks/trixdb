@@ -23,7 +23,6 @@ pub(crate) mod program;
 mod recursive;
 mod pivot;
 pub(crate) mod rewrite;
-pub(crate) mod rowid;
 mod semijoin;
 pub(crate) mod subquery;
 
@@ -36,6 +35,7 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
+use crate::CatalogScope;
 use crate::config::LanguageState;
 use trixdb_executor::operators::{Executor, collect};
 use trixdb_executor::{
@@ -564,5 +564,64 @@ pub fn resolve_schema_name(parts: &[String], config: &LanguageState) -> (String,
             config.schema.clone(),
             parts.last().cloned().unwrap_or_default(),
         ),
+    }
+}
+
+/// The relations a frontend's query rewrites ask about, on the statement's
+/// catalog cut.
+impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
+    fn column_names(&self, name: &sqlparser::ast::ObjectName) -> Option<Vec<String>> {
+        let parts = object_name_parts(name, self.config).ok()?;
+        let (schema, table) = resolve_schema_name(&parts, self.config);
+        let (schema, table) = self.catalog.resolve_object_name(&schema, &table);
+        let scope = match self.catalog.table(&schema, &table) {
+            Some(table) => table.scope(None),
+            None => self.catalog.view(&schema, &table)?.scope(None),
+        };
+        Some(scope.columns.iter().map(|c| c.name.clone()).collect())
+    }
+
+    fn row_address(
+        &self,
+        name: &sqlparser::ast::ObjectName,
+    ) -> Option<trixdb_frontend_support::lower::RowAddress> {
+        let parts = object_name_parts(name, self.config).ok()?;
+        let (schema, table) = resolve_schema_name(&parts, self.config);
+        let (schema, table) = self.catalog.resolve_object_name(&schema, &table);
+        let def = self.catalog.table(&schema, &table)?;
+        let key: Vec<String> = if def.primary_key.is_empty() {
+            def.columns
+                .iter()
+                .filter(|c| c.hidden && c.name == "_ROWID")
+                .map(|c| c.name.clone())
+                .collect()
+        } else {
+            def.primary_key
+                .iter()
+                .map(|&i| def.columns[i].name.clone())
+                .collect()
+        };
+        let indexed: Vec<(String, String)> = def
+            .columns
+            .iter()
+            .filter(|c| c.hidden && c.name.starts_with(crate::ddl::FUNCTION_INDEX_PREFIX))
+            .filter_map(|c| {
+                let sql = self.catalog.column_generated_expr(def.id, &c.name)?;
+                Some((
+                    sql.chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .flat_map(char::to_uppercase)
+                        .collect(),
+                    c.name.clone(),
+                ))
+            })
+            .collect();
+        (!key.is_empty() || !indexed.is_empty()).then(|| {
+            trixdb_frontend_support::lower::RowAddress {
+                table: def.name.clone(),
+                key,
+                indexed,
+            }
+        })
     }
 }
