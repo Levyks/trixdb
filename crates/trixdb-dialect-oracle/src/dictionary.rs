@@ -1,33 +1,26 @@
 //! Oracle data dictionary provider: USER_/ALL_/DBA_ families, DUAL, V$ views.
 //!
-//! Every Oracle naming rule lives here and only here — the PUBLIC synonym
+//! Every Oracle naming rule and row shape lives here: the PUBLIC synonym
 //! fallback for unqualified dictionary names, SYS ownership of the
-//! dictionary, the USER_/ALL_/DBA_ visibility split and privilege filtering.
-//! The generic planner and the framework module contain none of it. Row
-//! projections derive from the one canonical catalog; nothing Oracle-shaped
-//! is stored.
+//! dictionary, and the USER_/ALL_/DBA_ visibility split. Privilege decisions,
+//! definition validity, trigger headers and partition scans come from the
+//! engine through [`RelationHost`]. Row projections derive from the one
+//! canonical catalog; nothing Oracle-shaped is stored.
 
-use crate::security::CatalogPrivileges as _;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use sqlparser::ast::{Expr, visit_expressions};
+use trixdb_catalog::{
+    BoundRequest, CatalogState, ConstraintProvenance, DeleteRule, ForeignKeyDef, ObjectClass,
+    ObjectRef, PUBLIC_ID, Privilege, ProgramUnitDef, ProgramUnitKind, RelationCursor,
+    RelationHost, RelationRequest, SYS_ID, SequenceDef, SynonymDef, TableDef, ViewDef,
+    VirtualRelation, builtin_role_id,
+};
+use trixdb_core::datetime::timestamp_to_string;
 use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row, Value};
 
-use crate::catalog::{
-    CatalogState, CheckDef, ConstraintProvenance, DeleteRule, ForeignKeyDef, SequenceDef, TableDef,
-    ViewDef, scan_partitions_visible,
-};
-use trixdb_core::Dialect;
-use trixdb_core::datetime::timestamp_to_string;
-use crate::ident::normalize_ident;
-use crate::security::{Access, ObjectClass, ObjectRef, PUBLIC_ID, Privilege, SYS_ID};
-use crate::sysrel::{
-    ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider,
-    project_row, scan_access, session_user,
-};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VirtualTable {
+enum VirtualTable {
     Dual,
     UserTables,
     AllTables,
@@ -737,29 +730,24 @@ fn owned_columns(all: bool, owner: &str, names: &[&str]) -> Vec<ColumnMeta> {
 
 fn can_see_object(
     scope: ViewScope,
-    user: &str,
-    access: Option<&Access<'_>>,
+    host: &dyn RelationHost,
     class: ObjectClass,
     id: u32,
     owner: &str,
     name: &str,
 ) -> bool {
+    let user = host.user();
     match scope {
         ViewScope::User => owner == user,
         ViewScope::Dba => true,
         ViewScope::All => {
-            if owner == user {
-                return true;
-            }
-            match access {
-                None => true,
-                Some(acc) => acc.sees(&ObjectRef {
+            owner == user
+                || host.sees(&ObjectRef {
                     class,
                     id,
                     owner: owner.to_string(),
                     name: name.to_string(),
-                }),
-            }
+                })
         }
     }
 }
@@ -767,12 +755,11 @@ fn can_see_object(
 fn visible_tables(
     catalog: &CatalogState,
     scope: ViewScope,
-    user: &str,
-    access: Option<&Access<'_>>,
+    host: &dyn RelationHost,
 ) -> Vec<Arc<TableDef>> {
     catalog
         .tables()
-        .filter(|t| can_see_object(scope, user, access, ObjectClass::Table, t.id, &t.schema, &t.name))
+        .filter(|t| can_see_object(scope, host, ObjectClass::Table, t.id, &t.schema, &t.name))
         .cloned()
         .collect()
 }
@@ -780,12 +767,11 @@ fn visible_tables(
 fn visible_views(
     catalog: &CatalogState,
     scope: ViewScope,
-    user: &str,
-    access: Option<&Access<'_>>,
+    host: &dyn RelationHost,
 ) -> Vec<Arc<ViewDef>> {
     catalog
         .views()
-        .filter(|v| can_see_object(scope, user, access, ObjectClass::View, v.id, &v.schema, &v.name))
+        .filter(|v| can_see_object(scope, host, ObjectClass::View, v.id, &v.schema, &v.name))
         .cloned()
         .collect()
 }
@@ -793,16 +779,14 @@ fn visible_views(
 fn visible_sequences(
     catalog: &CatalogState,
     scope: ViewScope,
-    user: &str,
-    access: Option<&Access<'_>>,
+    host: &dyn RelationHost,
 ) -> Vec<Arc<SequenceDef>> {
     catalog
         .sequences_list()
         .filter(|s| {
             can_see_object(
                 scope,
-                user,
-                access,
+                host,
                 ObjectClass::Sequence,
                 s.id,
                 &s.schema,
@@ -828,20 +812,20 @@ fn owned_row(all: bool, owner: &str, values: [Option<&str>; 3]) -> Row {
 fn dependency_rows(
     view: VirtualTable,
     catalog: &CatalogState,
-    user: &str,
-    access: Option<&Access<'_>>,
+    host: &dyn RelationHost,
 ) -> Vec<Row> {
     let scope = view.scope();
+    let user = host.user();
     let tables: Vec<Arc<TableDef>> = match scope {
-        ViewScope::All => visible_tables(catalog, scope, user, access),
+        ViewScope::All => visible_tables(catalog, scope, host),
         ViewScope::User | ViewScope::Dba => catalog.tables().cloned().collect(),
     };
     let mut rows = Vec::new();
     for table in tables {
         for edge in table.dependencies.iter().filter(|edge| edge.kind.is_external()) {
             let (kind, qualified) = match edge.kind {
-                crate::catalog::DependencyKind::View => ("VIEW", edge.name.as_str()),
-                crate::catalog::DependencyKind::Trigger => ("TRIGGER", edge.name.as_str()),
+                trixdb_catalog::DependencyKind::View => ("VIEW", edge.name.as_str()),
+                trixdb_catalog::DependencyKind::Trigger => ("TRIGGER", edge.name.as_str()),
                 _ => match edge.name.rsplit_once(' ') {
                     Some(parts) => parts,
                     None => continue,
@@ -880,7 +864,7 @@ fn visible_program_units(
     catalog: &CatalogState,
     scope: ViewScope,
     user: &str,
-) -> Vec<Arc<crate::catalog::ProgramUnitDef>> {
+) -> Vec<Arc<ProgramUnitDef>> {
     let mut units: Vec<_> = catalog
         .program_units()
         .filter(|unit| scope != ViewScope::User || unit.schema == user)
@@ -907,14 +891,28 @@ fn strip_create(line: &str) -> String {
     rest.to_string()
 }
 
+/// The table or view called `name` in `owner`'s schema.
+fn relation_ref(catalog: &CatalogState, owner: &str, name: &str) -> Option<ObjectRef> {
+    let (class, id) = match catalog.table(owner, name) {
+        Some(table) => (ObjectClass::Table, table.id),
+        None => (ObjectClass::View, catalog.view(owner, name)?.id),
+    };
+    Some(ObjectRef {
+        class,
+        id,
+        owner: owner.to_string(),
+        name: name.to_string(),
+    })
+}
+
 /// Synonyms the scope shows: a public one is visible to everyone, another
 /// when its owner or its target is.
 fn visible_synonyms(
     catalog: &CatalogState,
     scope: ViewScope,
-    user: &str,
-    access: Option<&Access<'_>>,
-) -> Vec<Arc<crate::catalog::SynonymDef>> {
+    host: &dyn RelationHost,
+) -> Vec<Arc<SynonymDef>> {
+    let user = host.user();
     let mut synonyms: Vec<_> = catalog
         .synonyms()
         .filter(|synonym| match scope {
@@ -923,9 +921,8 @@ fn visible_synonyms(
             ViewScope::All => {
                 synonym.schema == user
                     || synonym.schema == "PUBLIC"
-                    || catalog
-                        .relation_ref(&synonym.target_schema, &synonym.target_name)
-                        .is_none_or(|object| access.is_none_or(|access| access.sees(&object)))
+                    || relation_ref(catalog, &synonym.target_schema, &synonym.target_name)
+                        .is_none_or(|object| host.sees(&object))
             }
         })
         .cloned()
@@ -942,7 +939,7 @@ fn build_tab_column_row(
     all: bool,
     owner: &str,
     object_name: &str,
-    column: &crate::catalog::ColumnDef,
+    column: &trixdb_catalog::ColumnDef,
     column_id: i64,
 ) -> Row {
     let (precision, scale) = oracle_precision_scale(&column.data_type);
@@ -980,7 +977,7 @@ fn build_tab_col_row(
     all: bool,
     owner: &str,
     object_name: &str,
-    column: &crate::catalog::ColumnDef,
+    column: &trixdb_catalog::ColumnDef,
     column_id: i64,
 ) -> Row {
     let (precision, scale) = oracle_precision_scale(&column.data_type);
@@ -1136,35 +1133,6 @@ fn parent_constraint_name(catalog: &CatalogState, fk: &ForeignKeyDef) -> Option<
     unique_match
 }
 
-fn check_constraint_columns(table_def: &TableDef, check: &CheckDef) -> Vec<String> {
-    let dialect = check
-        .creation
-        .as_ref()
-        .unwrap_or(&table_def.creation)
-        .dialect;
-    let creation = check.creation.as_ref().unwrap_or(&table_def.creation);
-    let Ok(expr) = crate::dml::parse_default_expr(&check.expr_sql, &creation.binding_config())
-    else {
-        return Vec::new();
-    };
-    let mut cols = Vec::new();
-    let _ = visit_expressions(&expr, |node| {
-        let ident = match node {
-            Expr::Identifier(ident) => Some(ident),
-            Expr::CompoundIdentifier(parts) => parts.last(),
-            _ => None,
-        };
-        if let Some(ident) = ident {
-            let name = normalize_ident(ident, dialect);
-            if table_def.column_index(&name).is_some() && !cols.contains(&name) {
-                cols.push(name);
-            }
-        }
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    cols
-}
-
 fn non_pk_not_null_columns(table_def: &TableDef) -> Vec<(usize, String)> {
     table_def
         .columns
@@ -1185,7 +1153,7 @@ fn resolve_principal_name(catalog: &CatalogState, id: u64) -> String {
         return "PUBLIC".to_string();
     }
     for builtin in ["DBA", "CONNECT", "RESOURCE"] {
-        if catalog.grantee_id(builtin) == Some(id) {
+        if builtin_role_id(builtin) == Some(id) {
             return builtin.to_string();
         }
     }
@@ -1230,13 +1198,12 @@ fn resolve_grant_object(
 
 struct OracleCursor {
     table: VirtualTable,
-    projection: Option<Vec<usize>>,
     tables: Vec<Arc<TableDef>>,
     views: Vec<Arc<ViewDef>>,
     sequences: Vec<Arc<SequenceDef>>,
     partitions: Vec<(String, String, Vec<PartitionMeta>)>,
     /// Views of this scan with a reference that no longer resolves.
-    invalid_views: std::collections::HashSet<u32>,
+    invalid_views: HashSet<u32>,
     static_rows: std::vec::IntoIter<Row>,
     phase: u8,
     idx: usize,
@@ -1244,40 +1211,39 @@ struct OracleCursor {
     sub_sub_idx: usize,
     visible_col_id: i64,
     not_null_cols: Vec<(usize, String)>,
-    check_cols: Vec<String>,
+    /// Columns of each check constraint, by table id and constraint position.
+    check_columns: HashMap<(u32, usize), Vec<String>>,
+    request: BoundRequest,
 }
 
 impl OracleCursor {
     fn open(
         table: VirtualTable,
         catalog: &CatalogState,
-        ctx: &ScanContext<'_>,
-        projection: Option<&[usize]>,
+        host: &dyn RelationHost,
+        request: BoundRequest,
     ) -> Result<Self, DbError> {
-        let user = session_user(ctx.session);
-        let access = scan_access(catalog, &ctx.rights)?;
+        let user = host.user();
+        let subject = host.subject();
         let scope = table.scope();
         if scope == ViewScope::Dba
-            && let Some(ref acc) = access
-            && !acc.is_dba()
+            && subject.is_some_and(|subject| !subject.is_dba)
         {
             return Err(DbError::InsufficientPrivileges(
                 "DBA privilege required to query DBA_ dictionary views".into(),
             ));
         }
 
-        let proj = projection.map(|p| p.to_vec());
-        if ctx.explain_only {
-            return Ok(Self::empty(table, proj));
+        if request.explain_only() {
+            return Ok(Self::empty(table, request));
         }
 
-        let access_ref = access.as_ref();
         let mut tables = Vec::new();
         let mut views = Vec::new();
         let mut sequences = Vec::new();
         let mut partitions = Vec::new();
         let mut static_rows = Vec::new();
-        let mut invalid_views = std::collections::HashSet::new();
+        let mut invalid_views = HashSet::new();
 
         match table {
             VirtualTable::Dual => {
@@ -1288,27 +1254,25 @@ impl OracleCursor {
                 for (name, value) in [
                     (
                         "NLS_DATE_FORMAT",
-                        ctx.session.date_format.as_deref().unwrap_or("YYYY-MM-DD HH24:MI:SS"),
+                        host.date_format().unwrap_or("YYYY-MM-DD HH24:MI:SS"),
                     ),
-                    ("NLS_LANGUAGE", session_param(ctx.session, "NLS_LANGUAGE", "AMERICAN")),
-                    ("NLS_TERRITORY", session_param(ctx.session, "NLS_TERRITORY", "AMERICA")),
-                    ("NLS_CURRENCY", session_param(ctx.session, "NLS_CURRENCY", "$")),
+                    ("NLS_LANGUAGE", session_param(host, "NLS_LANGUAGE", "AMERICAN")),
+                    ("NLS_TERRITORY", session_param(host, "NLS_TERRITORY", "AMERICA")),
+                    ("NLS_CURRENCY", session_param(host, "NLS_CURRENCY", "$")),
                     (
                         "NLS_NUMERIC_CHARACTERS",
-                        session_param(ctx.session, "NLS_NUMERIC_CHARACTERS", ".,"),
+                        session_param(host, "NLS_NUMERIC_CHARACTERS", ".,"),
                     ),
-                    ("NLS_SORT", session_param(ctx.session, "NLS_SORT", "BINARY")),
-                    ("NLS_COMP", session_param(ctx.session, "NLS_COMP", "BINARY")),
-                    ("NLS_CALENDAR", session_param(ctx.session, "NLS_CALENDAR", "GREGORIAN")),
+                    ("NLS_SORT", session_param(host, "NLS_SORT", "BINARY")),
+                    ("NLS_COMP", session_param(host, "NLS_COMP", "BINARY")),
+                    ("NLS_CALENDAR", session_param(host, "NLS_CALENDAR", "GREGORIAN")),
                     (
                         "NLS_LENGTH_SEMANTICS",
-                        session_param(ctx.session, "NLS_LENGTH_SEMANTICS", "BYTE"),
+                        session_param(host, "NLS_LENGTH_SEMANTICS", "BYTE"),
                     ),
                     (
                         "NLS_TIMESTAMP_FORMAT",
-                        ctx.session
-                            .timestamp_format
-                            .as_deref()
+                        host.timestamp_format()
                             .unwrap_or("YYYY-MM-DD HH24:MI:SS.FF"),
                     ),
                 ] {
@@ -1332,7 +1296,7 @@ impl OracleCursor {
                     Value::Int64(1),
                     Value::Int64(1),
                     Value::Varchar(user.to_string()),
-                    Value::Varchar(ctx.session.schema.clone()),
+                    Value::Varchar(host.current_schema().to_string()),
                     Value::Varchar("ACTIVE".into()),
                     Value::Varchar("USER".into()),
                     Value::Varchar("trixdb".into()),
@@ -1390,10 +1354,9 @@ impl OracleCursor {
                 }
             }
             VirtualTable::UserTabPrivs | VirtualTable::AllTabPrivs | VirtualTable::DbaTabPrivs => {
-                let holders: Option<&std::collections::BTreeSet<u64>> =
-                    access_ref.map(|a| a.holders());
-                let user_id = access_ref.map(Access::id);
-                let is_dba = access_ref.is_some_and(Access::is_dba);
+                let holders: Option<&BTreeSet<u64>> = subject.map(|subject| subject.holders);
+                let user_id = subject.map(|subject| subject.id);
+                let is_dba = subject.is_some_and(|subject| subject.is_dba);
                 for (grant, grant_option) in catalog.grants() {
                     let Privilege::Object {
                         class,
@@ -1448,8 +1411,8 @@ impl OracleCursor {
                     .filter(|unit| {
                         matches!(
                             unit.kind,
-                            crate::catalog::ProgramUnitKind::Procedure
-                                | crate::catalog::ProgramUnitKind::Function
+                            ProgramUnitKind::Procedure
+                                | ProgramUnitKind::Function
                         )
                     })
                     .enumerate()
@@ -1468,9 +1431,9 @@ impl OracleCursor {
                 let all = table.includes_owner();
                 for unit in visible_program_units(catalog, scope, user)
                     .iter()
-                    .filter(|unit| unit.kind == crate::catalog::ProgramUnitKind::Trigger)
+                    .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
                 {
-                    let Ok(header) = crate::trigger::header(unit) else {
+                    let Some(header) = host.trigger_summary(unit) else {
                         continue;
                     };
                     let (table_owner, table_name) = match header.table.as_slice() {
@@ -1479,28 +1442,15 @@ impl OracleCursor {
                         _ => continue,
                     };
                     let on_view = catalog.view(&table_owner, &table_name).is_some();
-                    let timing = match header.timing {
-                        crate::plsql::TriggerTiming::Before => "BEFORE",
-                        crate::plsql::TriggerTiming::After => "AFTER",
-                        crate::plsql::TriggerTiming::InsteadOf => "INSTEAD OF",
-                    };
-                    let level = if header.timing == crate::plsql::TriggerTiming::InsteadOf {
+                    let timing = header.timing;
+                    let level = if header.instead_of {
                         ""
                     } else if header.for_each_row {
                         " EACH ROW"
                     } else {
                         " STATEMENT"
                     };
-                    let events = header
-                        .events
-                        .iter()
-                        .map(|(event, _)| match event {
-                            crate::plsql::TriggerEvent::Insert => "INSERT",
-                            crate::plsql::TriggerEvent::Update => "UPDATE",
-                            crate::plsql::TriggerEvent::Delete => "DELETE",
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" OR ");
+                    let events = header.events.join(" OR ");
                     let referencing = format!(
                         "REFERENCING NEW AS {} OLD AS {}",
                         header.new_alias, header.old_alias
@@ -1562,11 +1512,11 @@ impl OracleCursor {
             | VirtualTable::AllTabComments
             | VirtualTable::DbaTabComments => {
                 let all = table.includes_owner();
-                let relations = visible_tables(catalog, scope, user, access_ref)
+                let relations = visible_tables(catalog, scope, host)
                     .into_iter()
                     .map(|t| (t.schema.clone(), t.name.clone(), "TABLE"))
                     .chain(
-                        visible_views(catalog, scope, user, access_ref)
+                        visible_views(catalog, scope, host)
                             .into_iter()
                             .map(|v| (v.schema.clone(), v.name.clone(), "VIEW")),
                     );
@@ -1597,12 +1547,12 @@ impl OracleCursor {
                         ],
                     ));
                 };
-                for t in visible_tables(catalog, scope, user, access_ref) {
+                for t in visible_tables(catalog, scope, host) {
                     for column in t.columns.iter().filter(|column| !column.hidden) {
                         add(&t.schema, &t.name, &column.name);
                     }
                 }
-                for v in visible_views(catalog, scope, user, access_ref) {
+                for v in visible_views(catalog, scope, host) {
                     for column in &v.columns {
                         add(&v.schema, &v.name, &column.name);
                     }
@@ -1612,7 +1562,7 @@ impl OracleCursor {
             | VirtualTable::AllSynonyms
             | VirtualTable::DbaSynonyms => {
                 let all = table.includes_owner();
-                for synonym in visible_synonyms(catalog, scope, user, access_ref) {
+                for synonym in visible_synonyms(catalog, scope, host) {
                     let mut row = owned_row(
                         all,
                         &synonym.schema,
@@ -1629,7 +1579,7 @@ impl OracleCursor {
             VirtualTable::UserDependencies
             | VirtualTable::AllDependencies
             | VirtualTable::DbaDependencies => {
-                static_rows.extend(dependency_rows(table, catalog, user, access_ref));
+                static_rows.extend(dependency_rows(table, catalog, host));
             }
             VirtualTable::UserTables
             | VirtualTable::AllTables
@@ -1646,10 +1596,10 @@ impl OracleCursor {
             | VirtualTable::UserConsColumns
             | VirtualTable::AllConsColumns
             | VirtualTable::DbaConsColumns => {
-                tables = visible_tables(catalog, scope, user, access_ref);
+                tables = visible_tables(catalog, scope, host);
             }
             VirtualTable::UserViews | VirtualTable::AllViews | VirtualTable::DbaViews => {
-                views = visible_views(catalog, scope, user, access_ref);
+                views = visible_views(catalog, scope, host);
             }
             VirtualTable::UserTabColumns
             | VirtualTable::AllTabColumns
@@ -1657,22 +1607,22 @@ impl OracleCursor {
             | VirtualTable::UserTabCols
             | VirtualTable::AllTabCols
             | VirtualTable::DbaTabCols => {
-                tables = visible_tables(catalog, scope, user, access_ref);
-                views = visible_views(catalog, scope, user, access_ref);
+                tables = visible_tables(catalog, scope, host);
+                views = visible_views(catalog, scope, host);
             }
             VirtualTable::UserObjects | VirtualTable::AllObjects | VirtualTable::DbaObjects => {
-                tables = visible_tables(catalog, scope, user, access_ref);
-                views = visible_views(catalog, scope, user, access_ref);
-                sequences = visible_sequences(catalog, scope, user, access_ref);
+                tables = visible_tables(catalog, scope, host);
+                views = visible_views(catalog, scope, host);
+                sequences = visible_sequences(catalog, scope, host);
                 invalid_views.extend(
                     views
                         .iter()
-                        .filter(|view| !crate::definitions::view_is_valid(ctx, view))
+                        .filter(|view| request.needs("STATUS") && !host.view_is_valid(view))
                         .map(|view| view.id),
                 );
                 // Emitted after the other object kinds.
                 let all = table.includes_owner();
-                for (index, synonym) in visible_synonyms(catalog, scope, user, access_ref)
+                for (index, synonym) in visible_synonyms(catalog, scope, host)
                     .iter()
                     .enumerate()
                 {
@@ -1695,24 +1645,63 @@ impl OracleCursor {
                         &unit.name,
                         (6i64 << 48) | index as i64,
                         unit.kind.object_type(),
-                        crate::definitions::unit_is_valid(catalog, unit),
+                        !request.needs("STATUS") || host.unit_is_valid(unit),
                     ));
                 }
             }
             VirtualTable::UserSequences
             | VirtualTable::AllSequences
             | VirtualTable::DbaSequences => {
-                sequences = visible_sequences(catalog, scope, user, access_ref);
+                sequences = visible_sequences(catalog, scope, host);
             }
             VirtualTable::UserTabPartitions
             | VirtualTable::AllTabPartitions
             | VirtualTable::DbaTabPartitions => {
-                for table_def in visible_tables(catalog, scope, user, access_ref) {
+                for table_def in visible_tables(catalog, scope, host) {
                     if table_def.partition.is_none() {
                         continue;
                     }
-                    let parts = scan_partitions_visible(ctx.txn, catalog, table_def.id)?;
+                    if !request.admits("TABLE_NAME", &table_def.name)
+                        || !request.admits("OWNER", &table_def.schema)
+                    {
+                        continue;
+                    }
+                    let parts = host.partitions(table_def.id)?;
                     partitions.push((table_def.schema.clone(), table_def.name.clone(), parts));
+                }
+            }
+        }
+
+        // Objects the selection cannot accept are dropped before anything is
+        // derived from them. `*_OBJECTS` numbers its rows by position, so its
+        // tables, views and sequences are filtered row by row instead.
+        if !matches!(
+            table,
+            VirtualTable::UserObjects | VirtualTable::AllObjects | VirtualTable::DbaObjects
+        ) {
+            tables.retain(|t| {
+                request.admits("TABLE_NAME", &t.name) && request.admits("OWNER", &t.schema)
+            });
+            views.retain(|v| {
+                request.admits("TABLE_NAME", &v.name)
+                    && request.admits("VIEW_NAME", &v.name)
+                    && request.admits("OWNER", &v.schema)
+            });
+            sequences.retain(|s| {
+                request.admits("SEQUENCE_NAME", &s.name) && request.admits("OWNER", &s.schema)
+            });
+        }
+
+        let mut check_columns = HashMap::new();
+        if matches!(
+            table,
+            VirtualTable::UserConsColumns
+                | VirtualTable::AllConsColumns
+                | VirtualTable::DbaConsColumns
+        ) {
+            for t in &tables {
+                for (position, check) in t.checks.iter().enumerate() {
+                    check_columns.insert((t.id, position), host.check_columns(t, check));
                 }
             }
         }
@@ -1735,7 +1724,6 @@ impl OracleCursor {
 
         Ok(Self {
             table,
-            projection: proj,
             tables,
             views,
             sequences,
@@ -1748,19 +1736,19 @@ impl OracleCursor {
             sub_sub_idx: 0,
             visible_col_id: 0,
             not_null_cols,
-            check_cols: Vec::new(),
+            check_columns,
+            request,
         })
     }
 
-    fn empty(table: VirtualTable, projection: Option<Vec<usize>>) -> Self {
+    fn empty(table: VirtualTable, request: BoundRequest) -> Self {
         Self {
             table,
-            projection,
             tables: Vec::new(),
             views: Vec::new(),
             sequences: Vec::new(),
             partitions: Vec::new(),
-            invalid_views: std::collections::HashSet::new(),
+            invalid_views: HashSet::new(),
             static_rows: Vec::new().into_iter(),
             phase: 0,
             idx: 0,
@@ -1768,19 +1756,12 @@ impl OracleCursor {
             sub_sub_idx: 0,
             visible_col_id: 0,
             not_null_cols: Vec::new(),
-            check_cols: Vec::new(),
+            check_columns: HashMap::new(),
+            request,
         }
     }
 
-    fn project(&self, row: Row) -> Row {
-        if self.projection.is_none() {
-            row
-        } else {
-            Row::new(project_row(row.values, self.projection.as_deref()))
-        }
-    }
-
-    fn next_row(&mut self, catalog: &CatalogState) -> Option<Row> {
+    fn produce(&mut self, catalog: &CatalogState) -> Option<Row> {
         let all = self.table.includes_owner();
         let row = match self.table {
             VirtualTable::Dual
@@ -1871,7 +1852,7 @@ impl OracleCursor {
                             Value::Null,
                             Value::Varchar("VISIBLE".into()),
                         ]);
-                        return Some(self.project(Row::new(values)));
+                        return Some(Row::new(values));
                     }
                     self.idx += 1;
                     self.sub_idx = 0;
@@ -1918,7 +1899,7 @@ impl OracleCursor {
                         }),
                         Value::Varchar(if index_column.desc { "DESC" } else { "ASC" }.into()),
                     ]);
-                    return Some(self.project(Row::new(values)));
+                    return Some(Row::new(values));
                 }
             }
             VirtualTable::UserObjects | VirtualTable::AllObjects | VirtualTable::DbaObjects => {
@@ -1973,11 +1954,11 @@ impl OracleCursor {
                         Value::Int64(pos),
                         Value::Varchar(timestamp_to_string(part.high_bound)),
                     ]);
-                    return Some(self.project(Row::new(values)));
+                    return Some(Row::new(values));
                 }
             }
         }?;
-        Some(self.project(row))
+        Some(row)
     }
 
     fn next_tab_column(&mut self, all: bool) -> Option<Row> {
@@ -2054,7 +2035,7 @@ impl OracleCursor {
             if let Some(col) = v.columns.get(self.sub_idx) {
                 let col_id = self.sub_idx as i64 + 1;
                 self.sub_idx += 1;
-                let synthetic = crate::catalog::ColumnDef {
+                let synthetic = trixdb_catalog::ColumnDef {
                     name: col.name.clone(),
                     data_type: col.data_type.clone(),
                     nullable: col.nullable,
@@ -2142,7 +2123,6 @@ impl OracleCursor {
         self.phase = 0;
         self.sub_idx = 0;
         self.sub_sub_idx = 0;
-        self.check_cols.clear();
         self.not_null_cols = self
             .tables
             .get(self.idx)
@@ -2290,16 +2270,12 @@ impl OracleCursor {
                         self.phase = 2;
                         self.sub_idx = 0;
                         self.sub_sub_idx = 0;
-                        self.check_cols.clear();
                         continue;
                     };
-                    if self.sub_sub_idx == 0 {
-                        self.check_cols = check_constraint_columns(t, check);
-                    }
-                    let Some(col_name) = self.check_cols.get(self.sub_sub_idx) else {
+                    let columns = self.check_columns.get(&(t.id, self.sub_idx));
+                    let Some(col_name) = columns.and_then(|c| c.get(self.sub_sub_idx)) else {
                         self.sub_idx += 1;
                         self.sub_sub_idx = 0;
-                        self.check_cols.clear();
                         continue;
                     };
                     self.sub_sub_idx += 1;
@@ -2358,101 +2334,51 @@ impl OracleCursor {
     }
 }
 
-struct OracleRowStream {
-    catalog: Arc<CatalogState>,
-    cursor: OracleCursor,
-    cancel: trixdb_core::cancel::Cancel,
-    polled: usize,
-}
-
-impl Iterator for OracleRowStream {
-    type Item = Result<Row, DbError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.polled.is_multiple_of(256)
-            && let Err(error) = self.cancel.check()
-        {
-            return Some(Err(error));
+impl RelationCursor for OracleCursor {
+    fn next_row(&mut self, catalog: &CatalogState) -> Option<Row> {
+        loop {
+            let row = self.produce(catalog)?;
+            if let Some(row) = self.request.apply(row) {
+                return Some(row);
+            }
         }
-        self.polled += 1;
-        self.cursor.next_row(&self.catalog).map(Ok)
     }
 }
 
-/// One Oracle dictionary relation behind the framework trait. Scanning
-/// delegates to the lazy catalog-derived cursor above; projections are applied
-/// at output-row construction.
 struct OracleRelation {
     table: VirtualTable,
 }
 
-impl SystemRelation for OracleRelation {
+impl VirtualRelation for OracleRelation {
     fn columns(&self) -> Vec<ColumnMeta> {
         virtual_schema(self.table)
     }
 
-    fn scan(
+    fn open(
         &self,
-        ctx: &ScanContext<'_>,
-        projection: Option<&[usize]>,
-    ) -> Result<RowStream, DbError> {
-        let mut cursor = OracleCursor::open(self.table, ctx.catalog, ctx, projection)?;
-        if ctx.explain_only {
-            return Ok(Box::new(std::iter::empty()));
-        }
-        if let Some(pin) = &ctx.catalog_pin {
-            return Ok(Box::new(OracleRowStream {
-                catalog: Arc::clone(pin),
-                cursor,
-                cancel: ctx.cancel.clone(),
-                polled: 0,
-            }));
-        }
-        let mut rows = Vec::new();
-        let mut polled = 0usize;
-        while let Some(row) = cursor.next_row(ctx.catalog) {
-            if polled.is_multiple_of(256) {
-                ctx.cancel.check()?;
-            }
-            polled += 1;
-            rows.push(Ok(row));
-        }
-        Ok(Box::new(rows.into_iter()))
+        catalog: &CatalogState,
+        host: &dyn RelationHost,
+        request: RelationRequest,
+    ) -> Result<Box<dyn RelationCursor>, DbError> {
+        let request = request.bind(&virtual_schema(self.table));
+        Ok(Box::new(OracleCursor::open(self.table, catalog, host, request)?))
     }
 }
 
-/// The Oracle system relation provider. Resolution rules (architecture
-/// invariant 1, provider-owned):
-/// - an unqualified dictionary name resolves through the PUBLIC synonym —
-///   reaching this fallback at all means no user object shadowed it;
-/// - SYS-qualified references resolve directly because SYS owns the
-///   dictionary;
-/// - any other explicit qualification does not resolve.
-pub struct OracleSystemRelations;
-
-pub static ORACLE_PROVIDER: OracleSystemRelations = OracleSystemRelations;
-
-impl SystemRelationProvider for OracleSystemRelations {
-    fn resolve(
-        &self,
-        parts: &[String],
-        _session: &crate::config::LanguageState,
-    ) -> Option<ResolvedSystemRelation> {
-        // Qualification rules are owned by the Oracle frontend (G14.B/D).
-        let name = trixdb_dialect_oracle::relations::resolve_virtual_relation(parts)?;
-        let table = virtual_table_for_name(name)?;
-        Some(ResolvedSystemRelation {
-            relation: Arc::new(OracleRelation { table }),
-            qualifier: name.to_string(),
-        })
-    }
+/// The dictionary relation the normalized name `parts` resolve to. An unqualified name resolves through the PUBLIC synonym:
+/// reaching this fallback means no user object shadowed it. `SYS.` resolves
+/// directly and no other qualification resolves.
+pub fn relation(parts: &[String]) -> Option<Box<dyn VirtualRelation>> {
+    let name = crate::relations::resolve_virtual_relation(parts)?;
+    let table = virtual_table_for_name(name)?;
+    Some(Box::new(OracleRelation { table }))
 }
 
 /// The recorded value of an `ALTER SESSION SET` parameter, else its default.
 fn session_param<'a>(
-    session: &'a crate::config::LanguageState,
+    host: &'a dyn RelationHost,
     name: &str,
     default: &'a str,
 ) -> &'a str {
-    session.display_parameter(name).unwrap_or(default)
+    host.display_parameter(name).unwrap_or(default)
 }

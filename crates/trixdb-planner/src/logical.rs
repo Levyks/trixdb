@@ -113,6 +113,10 @@ pub struct LogicalSysRelScan {
     pub columns: Vec<ColumnMeta>,
     pub scope: Scope,
     pub bound_filter: Option<BoundExpr>,
+    /// Columns the statement reads; `None` reads all of them.
+    pub needed_columns: Option<Vec<bool>>,
+    /// Equality filters the selection implies, pushed to the provider.
+    pub filters: Vec<trixdb_catalog::ColumnFilter>,
 }
 
 /// Expanded view metadata.

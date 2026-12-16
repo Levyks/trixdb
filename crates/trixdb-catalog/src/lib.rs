@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod catalog_codec;
 pub mod creation;
 pub mod principal;
+pub mod relation;
 pub mod statistics;
 pub mod upgrade;
 
@@ -14,10 +15,14 @@ pub use creation::{
 };
 pub use principal::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
-    PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
+    ObjectRef, PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
     builtin_role_id, decode_grant_key, decode_grant_value, decode_principal,
     encode_grant_value, encode_principal, grant_key,
     principal_key,
+};
+pub use relation::{
+    BoundRequest, ColumnFilter, RelationCursor, RelationHost, RelationRequest, RelationSubject,
+    TriggerSummary, VirtualRelation,
 };
 pub use statistics::{COMMON_VALUES, ColumnStats, StatisticsStore, TableStats};
 pub use upgrade::{

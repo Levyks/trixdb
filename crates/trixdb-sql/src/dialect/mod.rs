@@ -83,6 +83,18 @@ impl Frontend {
         }
     }
 
+    /// The dictionary relation the normalized name `parts` resolve to under
+    /// this frontend's naming rules.
+    pub fn virtual_relation(
+        &self,
+        parts: &[String],
+    ) -> Option<Box<dyn trixdb_catalog::VirtualRelation>> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::dictionary::relation(parts),
+            Self::MySql(_) => trixdb_dialect_mysql::dictionary::relation(parts),
+        }
+    }
+
     /// Whether this frontend accepts its native account/session extension
     /// grammar.
     pub fn supports_account_statements(&self) -> bool {

@@ -3,6 +3,7 @@
 //! virtual dictionary metadata (G09, G10, G14, T13).
 
 pub mod diagnostic;
+pub mod dictionary;
 pub mod grammar;
 pub mod headings;
 pub mod functions;

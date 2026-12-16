@@ -15,17 +15,14 @@
 
 use std::sync::Arc;
 
+use trixdb_catalog::{
+    BoundRequest, CatalogState, ConstraintProvenance, DeleteRule, ObjectClass, ObjectRef,
+    RelationCursor, RelationHost, RelationRequest, TableDef, ViewDef, VirtualRelation,
+};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
-use crate::catalog::{CatalogState, ConstraintProvenance, DeleteRule, TableDef, ViewDef};
-use crate::security::{Access, ObjectClass, ObjectRef};
-use crate::sysrel::{
-    ResolvedSystemRelation, RowStream, ScanContext, SystemRelation, SystemRelationProvider,
-    project_row, scan_access, session_user,
-};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IsTable {
+enum IsTable {
     Schemata,
     Tables,
     Columns,
@@ -174,7 +171,7 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
 }
 
 /// `COLUMN_TYPE`: the declared MySQL type, else the closest to the canonical one.
-fn column_type_of(column: &crate::catalog::ColumnDef) -> String {
+fn column_type_of(column: &trixdb_catalog::ColumnDef) -> String {
     if column.declared.is_empty() {
         mysql_column_type(&column.data_type)
     } else {
@@ -183,7 +180,7 @@ fn column_type_of(column: &crate::catalog::ColumnDef) -> String {
 }
 
 /// `DATA_TYPE`: the declared type without width, modifiers or members.
-fn data_type_of(column: &crate::catalog::ColumnDef) -> String {
+fn data_type_of(column: &trixdb_catalog::ColumnDef) -> String {
     if column.declared.is_empty() {
         return mysql_type_name(&column.data_type).to_string();
     }
@@ -233,62 +230,52 @@ fn v(text: impl Into<String>) -> Value {
 }
 
 fn can_see(
-    user: &str,
-    access: Option<&Access<'_>>,
+    host: &dyn RelationHost,
     class: ObjectClass,
     id: u32,
     owner: &str,
     name: &str,
 ) -> bool {
-    if owner == user {
-        return true;
-    }
-    match access {
-        None => true,
-        Some(acc) => acc.sees(&ObjectRef {
+    owner == host.user()
+        || host.sees(&ObjectRef {
             class,
             id,
             owner: owner.to_string(),
             name: name.to_string(),
-        }),
-    }
+        })
 }
 
 fn visible_tables(
     catalog: &CatalogState,
-    user: &str,
-    access: Option<&Access<'_>>,
+    host: &dyn RelationHost,
 ) -> Vec<Arc<TableDef>> {
     catalog
         .tables()
-        .filter(|t| can_see(user, access, ObjectClass::Table, t.id, &t.schema, &t.name))
+        .filter(|t| can_see(host, ObjectClass::Table, t.id, &t.schema, &t.name))
         .cloned()
         .collect()
 }
 
 fn visible_views(
     catalog: &CatalogState,
-    user: &str,
-    access: Option<&Access<'_>>,
+    host: &dyn RelationHost,
 ) -> Vec<Arc<ViewDef>> {
     catalog
         .views()
-        .filter(|v| can_see(user, access, ObjectClass::View, v.id, &v.schema, &v.name))
+        .filter(|v| can_see(host, ObjectClass::View, v.id, &v.schema, &v.name))
         .cloned()
         .collect()
 }
 
 fn visible_schemas(
     catalog: &CatalogState,
-    user: &str,
+    host: &dyn RelationHost,
     session_schema: &str,
-    access: Option<&Access<'_>>,
 ) -> Vec<String> {
     let mut schemas: Vec<String> = Vec::new();
     for table in catalog.tables() {
         if can_see(
-            user,
-            access,
+            host,
             ObjectClass::Table,
             table.id,
             &table.schema,
@@ -300,8 +287,7 @@ fn visible_schemas(
     }
     for view in catalog.views() {
         if can_see(
-            user,
-            access,
+            host,
             ObjectClass::View,
             view.id,
             &view.schema,
@@ -321,7 +307,7 @@ fn visible_schemas(
 fn build_column_row(
     schema_name: &str,
     object_spelling: &str,
-    column: &crate::catalog::ColumnDef,
+    column: &trixdb_catalog::ColumnDef,
     ordinal: i64,
     key: &str,
 ) -> Row {
@@ -359,7 +345,7 @@ fn build_column_row(
     ])
 }
 
-fn index_display_name(index: &crate::catalog::IndexDef) -> String {
+fn index_display_name(index: &trixdb_catalog::IndexDef) -> String {
     if index.is_primary_alias() && index.spelling.is_empty() {
         "PRIMARY".to_string()
     } else if index.spelling.is_empty() {
@@ -369,7 +355,7 @@ fn index_display_name(index: &crate::catalog::IndexDef) -> String {
     }
 }
 
-fn constraint_index_name(index: &crate::catalog::IndexDef) -> String {
+fn constraint_index_name(index: &trixdb_catalog::IndexDef) -> String {
     if index.is_primary_alias() {
         "PRIMARY".to_string()
     } else if index.spelling.is_empty() {
@@ -381,7 +367,6 @@ fn constraint_index_name(index: &crate::catalog::IndexDef) -> String {
 
 struct MysqlCursor {
     table: IsTable,
-    projection: Option<Vec<usize>>,
     tables: Vec<Arc<TableDef>>,
     views: Vec<Arc<ViewDef>>,
     static_rows: std::vec::IntoIter<Row>,
@@ -390,22 +375,19 @@ struct MysqlCursor {
     sub_idx: usize,
     sub_sub_idx: usize,
     ordinal: i64,
+    request: BoundRequest,
 }
 
 impl MysqlCursor {
     fn open(
         table: IsTable,
         catalog: &CatalogState,
-        ctx: &ScanContext<'_>,
-        projection: Option<&[usize]>,
+        host: &dyn RelationHost,
+        request: BoundRequest,
     ) -> Result<Self, DbError> {
-        let proj = projection.map(|p| p.to_vec());
-        if ctx.explain_only {
-            return Ok(Self::empty(table, proj));
+        if request.explain_only() {
+            return Ok(Self::empty(table, request));
         }
-        let user = session_user(ctx.session);
-        let access = scan_access(catalog, &ctx.rights)?;
-        let access_ref = access.as_ref();
 
         let mut tables = Vec::new();
         let mut views = Vec::new();
@@ -413,7 +395,7 @@ impl MysqlCursor {
 
         match table {
             IsTable::Schemata => {
-                for schema_name in visible_schemas(catalog, user, &ctx.session.schema, access_ref) {
+                for schema_name in visible_schemas(catalog, host, host.current_schema()) {
                     static_rows.push(Row::new(vec![
                         v("def"),
                         v(shown(&schema_name)),
@@ -424,20 +406,24 @@ impl MysqlCursor {
                 }
             }
             IsTable::Tables | IsTable::Columns => {
-                tables = visible_tables(catalog, user, access_ref);
-                views = visible_views(catalog, user, access_ref);
+                tables = visible_tables(catalog, host);
+                views = visible_views(catalog, host);
             }
             IsTable::Statistics | IsTable::TableConstraints | IsTable::KeyColumnUsage => {
-                tables = visible_tables(catalog, user, access_ref);
+                tables = visible_tables(catalog, host);
             }
             IsTable::Views => {
-                views = visible_views(catalog, user, access_ref);
+                views = visible_views(catalog, host);
             }
         }
 
+        // Schemas the selection cannot accept are dropped before their rows
+        // are built.
+        tables.retain(|t| request.admits("TABLE_SCHEMA", &shown(&t.schema)));
+        views.retain(|v| request.admits("TABLE_SCHEMA", &shown(&v.schema)));
+
         Ok(Self {
             table,
-            projection: proj,
             tables,
             views,
             static_rows: static_rows.into_iter(),
@@ -446,13 +432,13 @@ impl MysqlCursor {
             sub_idx: 0,
             sub_sub_idx: 0,
             ordinal: 0,
+            request,
         })
     }
 
-    fn empty(table: IsTable, projection: Option<Vec<usize>>) -> Self {
+    fn empty(table: IsTable, request: BoundRequest) -> Self {
         Self {
             table,
-            projection,
             tables: Vec::new(),
             views: Vec::new(),
             static_rows: Vec::new().into_iter(),
@@ -461,25 +447,18 @@ impl MysqlCursor {
             sub_idx: 0,
             sub_sub_idx: 0,
             ordinal: 0,
+            request,
         }
     }
 
-    fn project(&self, row: Row) -> Row {
-        if self.projection.is_none() {
-            row
-        } else {
-            Row::new(project_row(row.values, self.projection.as_deref()))
-        }
-    }
-
-    fn next_row(&mut self, catalog: &CatalogState) -> Option<Row> {
+    fn produce(&mut self, catalog: &CatalogState) -> Option<Row> {
         let row = match self.table {
             IsTable::Schemata => self.static_rows.next(),
             IsTable::Tables => {
                 if self.phase == 0 {
                     if let Some(table) = self.tables.get(self.idx) {
                         self.idx += 1;
-                        return Some(self.project(Row::new(vec![
+                        return Some(Row::new(vec![
                             v("def"),
                             v(shown(&table.schema)),
                             v(table.display_spelling()),
@@ -487,7 +466,7 @@ impl MysqlCursor {
                             v("TrixDB"),
                             Value::Null,
                             Value::Null,
-                        ])));
+                        ]));
                     }
                     self.phase = 1;
                     self.idx = 0;
@@ -521,7 +500,7 @@ impl MysqlCursor {
             IsTable::TableConstraints => self.next_table_constraint(),
             IsTable::KeyColumnUsage => self.next_key_column_usage(catalog),
         }?;
-        Some(self.project(row))
+        Some(row)
     }
 
     fn next_column(&mut self) -> Option<Row> {
@@ -754,24 +733,14 @@ impl MysqlCursor {
     }
 }
 
-struct MysqlRowStream {
-    catalog: Arc<CatalogState>,
-    cursor: MysqlCursor,
-    cancel: trixdb_core::cancel::Cancel,
-    polled: usize,
-}
-
-impl Iterator for MysqlRowStream {
-    type Item = Result<Row, DbError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.polled.is_multiple_of(256)
-            && let Err(error) = self.cancel.check()
-        {
-            return Some(Err(error));
+impl RelationCursor for MysqlCursor {
+    fn next_row(&mut self, catalog: &CatalogState) -> Option<Row> {
+        loop {
+            let row = self.produce(catalog)?;
+            if let Some(row) = self.request.apply(row) {
+                return Some(row);
+            }
         }
-        self.polled += 1;
-        self.cursor.next_row(&self.catalog).map(Ok)
     }
 }
 
@@ -779,63 +748,28 @@ struct IsRelation {
     table: IsTable,
 }
 
-impl SystemRelation for IsRelation {
+impl VirtualRelation for IsRelation {
     fn columns(&self) -> Vec<ColumnMeta> {
         schema(self.table)
     }
 
-    fn scan(
+    fn open(
         &self,
-        ctx: &ScanContext<'_>,
-        projection: Option<&[usize]>,
-    ) -> Result<RowStream, DbError> {
-        let mut cursor = MysqlCursor::open(self.table, ctx.catalog, ctx, projection)?;
-        if ctx.explain_only {
-            return Ok(Box::new(std::iter::empty()));
-        }
-        if let Some(pin) = &ctx.catalog_pin {
-            return Ok(Box::new(MysqlRowStream {
-                catalog: Arc::clone(pin),
-                cursor,
-                cancel: ctx.cancel.clone(),
-                polled: 0,
-            }));
-        }
-        let mut rows = Vec::new();
-        let mut polled = 0usize;
-        while let Some(row) = cursor.next_row(ctx.catalog) {
-            if polled.is_multiple_of(256) {
-                ctx.cancel.check()?;
-            }
-            polled += 1;
-            rows.push(Ok(row));
-        }
-        Ok(Box::new(rows.into_iter()))
+        catalog: &CatalogState,
+        host: &dyn RelationHost,
+        request: RelationRequest,
+    ) -> Result<Box<dyn RelationCursor>, DbError> {
+        let request = request.bind(&schema(self.table));
+        Ok(Box::new(MysqlCursor::open(self.table, catalog, host, request)?))
     }
 }
 
-/// The MySQL system relation provider. Resolution requires explicit
-/// information_schema qualification — matching real MySQL, where the
-/// dictionary lives in its own schema and unqualified names are user
-/// objects.
-pub struct MySqlSystemRelations;
-
-pub static MYSQL_PROVIDER: MySqlSystemRelations = MySqlSystemRelations;
-
-impl SystemRelationProvider for MySqlSystemRelations {
-    fn resolve(
-        &self,
-        parts: &[String],
-        _session: &crate::config::LanguageState,
-    ) -> Option<ResolvedSystemRelation> {
-        // Qualification and name rules are owned by the MySQL frontend (G14.B/D).
-        let name = trixdb_dialect_mysql::relations::resolve_virtual_relation(parts)?;
-        let table = relation_for_name(name)?;
-        Some(ResolvedSystemRelation {
-            relation: Arc::new(IsRelation { table }),
-            qualifier: format!("information_schema.{name}"),
-        })
-    }
+/// The `information_schema` relation the normalized name `parts` resolve to. The dictionary lives in its own schema, so an
+/// unqualified name is a user object.
+pub fn relation(parts: &[String]) -> Option<Box<dyn VirtualRelation>> {
+    let name = crate::relations::resolve_virtual_relation(parts)?;
+    let table = relation_for_name(name)?;
+    Some(Box::new(IsRelation { table }))
 }
 
 // ---------------------------------------------------------------------------
@@ -881,7 +815,7 @@ fn like_filter(
 
 fn unsupported_show(detail: &str) -> DbError {
     DbError::Unsupported(format!(
-        "SHOW form not implemented in the MySQL proof provider: {detail}"
+        "SHOW form not implemented in the MySQL provider: {detail}"
     ))
 }
 
@@ -890,7 +824,7 @@ fn show_table_key(name: &sqlparser::ast::ObjectName) -> String {
         .iter()
         .filter_map(|part| part.as_ident())
         .next_back()
-        .map(|ident| crate::ident::normalize_ident(ident, trixdb_core::Dialect::MySql))
+        .map(crate::naming::normalize_ident)
         .unwrap_or_default()
 }
 

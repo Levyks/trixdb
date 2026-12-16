@@ -400,7 +400,9 @@ fn resolve_query(
             }
         } else if let Some(view) = catalog.view(&schema, &object) {
             valid &= depth < MAX_VIEW_DEPTH && resolve_view(catalog, &view, depth + 1, tables);
-        } else if crate::sysrel::resolve(config.dialect, &parts, &config).is_none() {
+        } else if crate::dialect::Frontend::for_dialect(config.dialect)
+            .virtual_relation(&parts)
+            .is_none() {
             valid = false;
         }
     }

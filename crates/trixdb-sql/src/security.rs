@@ -18,6 +18,7 @@ use crate::catalog::CatalogState;
 use crate::ident::normalize_ident;
 use trixdb_core::Dialect;
 use crate::config::CreationContext;
+use trixdb_catalog::ObjectRef;
 pub use trixdb_catalog::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
     PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
@@ -59,15 +60,6 @@ pub(crate) fn purge_execute_grants(
         }
     }
     Ok(())
-}
-
-/// A relation or sequence as privileges see it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectRef {
-    pub class: ObjectClass,
-    pub id: u32,
-    pub owner: String,
-    pub name: String,
 }
 
 /// Privilege views of the catalog snapshot, which `trixdb-catalog` owns.

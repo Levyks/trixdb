@@ -21,6 +21,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use crate::catalog::ViewDef;
 use trixdb_core::Dialect;
 use crate::config::LanguageState;
+use trixdb_ir::BinaryOp;
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
 use crate::expr::Binder;
@@ -2250,8 +2251,10 @@ fn bind_table_factor<'t>(
         }));
     }
 
-    if let Some(resolved) = crate::sysrel::resolve(ctx.config.dialect, &parts, ctx.config) {
-        let columns = resolved.relation.columns();
+    if let Some(relation) =
+        crate::dialect::Frontend::for_dialect(ctx.config.dialect).virtual_relation(&parts)
+    {
+        let columns = relation.columns();
         let mut scope = Scope {
             columns: columns
                 .iter()
@@ -2283,12 +2286,23 @@ fn bind_table_factor<'t>(
                 .map(|expr| binder.clone().bind(expr, &scope))
                 .transpose()?
         };
+        let needed_columns = needed_columns_for_relation(&columns, column_usage);
+        // ROWNUM numbers the rows the scan produces, so nothing is pruned
+        // beneath it.
+        let mut filters = Vec::new();
+        if !mode.needs_rownum
+            && let Some(filter) = &bound_filter
+        {
+            pushable_filters(filter, &columns, &mut filters);
+        }
         return Ok(Some(BoundRelation {
             plan: LogicalPlan::SysRelScan(LogicalSysRelScan {
                 parts,
                 columns: columns.clone(),
                 scope: scope.clone(),
                 bound_filter: None,
+                needed_columns,
+                filters,
             }),
             scope,
             filter: bound_filter,
@@ -2297,6 +2311,90 @@ fn bind_table_factor<'t>(
     }
 
     Err(DbError::TableNotFound(format!("{schema}.{table_name}")))
+}
+
+/// The columns of a virtual relation the statement may read, matched by name
+/// under any qualifier.
+fn needed_columns_for_relation(
+    columns: &[ColumnMeta],
+    usage: &QueryColumnUsage,
+) -> Option<Vec<bool>> {
+    if usage.all_columns {
+        return None;
+    }
+    Some(
+        columns
+            .iter()
+            .map(|column| {
+                usage
+                    .unqualified
+                    .iter()
+                    .chain(usage.qualified.iter().map(|(_, name)| name))
+                    .any(|name| name.eq_ignore_ascii_case(&column.name))
+            })
+            .collect(),
+    )
+}
+
+/// The top-level `AND` conjuncts of `filter` that compare a character column
+/// with character literals.
+fn pushable_filters(
+    filter: &BoundExpr,
+    columns: &[ColumnMeta],
+    out: &mut Vec<trixdb_catalog::ColumnFilter>,
+) {
+    let column = |expr: &BoundExpr| match expr {
+        BoundExpr::Column { index, .. }
+            if columns
+                .get(*index)
+                .is_some_and(|c| matches!(c.data_type, DataType::Varchar { .. })) =>
+        {
+            Some(*index)
+        }
+        _ => None,
+    };
+    let literal = |expr: &BoundExpr| match expr {
+        BoundExpr::Literal(Value::Varchar(text)) if !text.is_empty() && !text.ends_with(' ') => {
+            Some(text.clone())
+        }
+        _ => None,
+    };
+    match filter {
+        BoundExpr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            pushable_filters(left, columns, out);
+            pushable_filters(right, columns, out);
+        }
+        BoundExpr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => {
+            let pair = column(left)
+                .zip(literal(right))
+                .or_else(|| column(right).zip(literal(left)));
+            if let Some((column, value)) = pair {
+                out.push(trixdb_catalog::ColumnFilter {
+                    column,
+                    values: vec![value],
+                });
+            }
+        }
+        BoundExpr::InList {
+            expr,
+            list,
+            negated: false,
+        } => {
+            let values: Option<Vec<String>> = list.iter().map(literal).collect();
+            if let Some((column, values)) = column(expr).zip(values) {
+                out.push(trixdb_catalog::ColumnFilter { column, values });
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The heading of a column a `*` expands to: MySQL shows the declared

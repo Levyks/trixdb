@@ -71,6 +71,8 @@ pub(super) enum Node {
     Dictionary {
         parts: Vec<String>,
         columns: Vec<ColumnMeta>,
+        needed: Option<Vec<bool>>,
+        filters: Vec<trixdb_catalog::ColumnFilter>,
     },
     Nested(Box<CompiledQuery>),
     View {
@@ -393,9 +395,19 @@ fn open_node(
         }
         Node::Lateral(lateral) => open_lateral(lateral, ctx, frame)?,
         Node::Scan(scan) => open_scan(scan, ctx, frame, reorder)?,
-        Node::Dictionary { parts, columns } => Opened::leaf(PhysicalPlan::Source(system_relation(
+        Node::Dictionary {
+            parts,
+            columns,
+            needed,
+            filters,
+        } => Opened::leaf(PhysicalPlan::Source(virtual_relation(
             parts,
             columns.clone(),
+            trixdb_catalog::RelationRequest {
+                needed: needed.clone(),
+                filters: filters.clone(),
+                explain_only: ctx.explain_only,
+            },
             ctx,
         )?)),
         Node::Nested(query) => open_block(query, ctx, frame)?.0,
@@ -1028,12 +1040,14 @@ fn open_general(
 }
 
 /// The rows of a dictionary relation as this statement sees them.
-fn system_relation(
+fn virtual_relation(
     parts: &[String],
     columns: Vec<ColumnMeta>,
+    request: trixdb_catalog::RelationRequest,
     ctx: &ReadContext<'_, '_>,
 ) -> Result<Box<dyn Executor>, DbError> {
-    let resolved = crate::sysrel::resolve(ctx.config.dialect, parts, ctx.config)
+    let relation = crate::dialect::Frontend::for_dialect(ctx.config.dialect)
+        .virtual_relation(parts)
         .ok_or_else(|| DbError::TableNotFound(parts.join(".")))?;
     let scan_ctx = crate::sysrel::ScanContext {
         catalog: ctx.catalog,
@@ -1041,13 +1055,14 @@ fn system_relation(
         session: ctx.config,
         catalog_pin: ctx.catalog_pin.clone(),
         cancel: ctx.cancel.clone(),
-        explain_only: ctx.explain_only,
         rights: Arc::clone(&ctx.rights),
     };
-    let rows = resolved.relation.scan(&scan_ctx, None)?;
-    Ok(Box::new(
-        crate::sysrel::SystemRelationExec::new(columns, rows).with_cancel(ctx.cancel.clone()),
-    ))
+    Ok(Box::new(crate::sysrel::open(
+        relation.as_ref(),
+        columns,
+        &scan_ctx,
+        request,
+    )?))
 }
 
 fn is_single_scan_chain(plan: &PhysicalPlan) -> bool {

@@ -291,19 +291,40 @@ pub(crate) struct QueryColumnUsage {
     pub(crate) output_qualified: HashSet<(String, String)>,
 }
 
+/// Whether any branch or `WITH` entry of `query` expands a `*`.
+fn projects_wildcard(query: &Query) -> bool {
+    fn body(expr: &SetExpr) -> bool {
+        match expr {
+            SetExpr::Select(select) => select.projection.iter().any(|item| {
+                matches!(
+                    item,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+                )
+            }),
+            SetExpr::Query(query) => projects_wildcard(query),
+            SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
+            SetExpr::Values(_) => false,
+            _ => true,
+        }
+    }
+    body(&query.body)
+        || query.with.as_ref().is_some_and(|with| {
+            with.cte_tables
+                .iter()
+                .any(|cte| projects_wildcard(&cte.query))
+        })
+}
+
 /// Collect every column reference in the query before binding.
 pub(crate) fn analyze_query_column_usage(
     query: &Query,
     dialect: trixdb_core::Dialect,
 ) -> QueryColumnUsage {
-    let mut usage = QueryColumnUsage::default();
+    let mut usage = QueryColumnUsage {
+        all_columns: projects_wildcard(query),
+        ..Default::default()
+    };
     if let SetExpr::Select(select) = query.body.as_ref() {
-        usage.all_columns = select.projection.iter().any(|item| {
-            matches!(
-                item,
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
-            )
-        });
         let has_natural_join = select.from.iter().any(|table| {
             table.joins.iter().any(|join| {
                 matches!(

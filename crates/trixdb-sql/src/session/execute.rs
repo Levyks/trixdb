@@ -2591,7 +2591,7 @@ impl Session {
             Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowCreate { .. }
                 if matches!(config.dialect, trixdb_core::Dialect::MySql) =>
             {
-                let (schema, rows) = crate::sysrel::mysql::execute_show(
+                let (schema, rows) = trixdb_dialect_mysql::dictionary::execute_show(
                     &parsed.statement,
                     catalog_state,
                     &config.schema,

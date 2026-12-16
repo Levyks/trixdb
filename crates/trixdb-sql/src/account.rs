@@ -13,8 +13,9 @@ use trixdb_storage::Transaction;
 
 use crate::catalog::CatalogState;
 use crate::password::{Password, PasswordVerifiers, encode_verifiers, password_key};
+use trixdb_catalog::ObjectRef;
 use crate::security::{
-    Access, Action, GrantKey, META_GRANT, ObjectClass, ObjectRef, Principal, PrincipalKind,
+    Access, Action, GrantKey, META_GRANT, ObjectClass, Principal, PrincipalKind,
     Privilege, SYS_ID, Subject, SYSTEM_PRIVILEGES, decode_grant_key, decode_grant_value,
     encode_grant_value, encode_principal, grant_key,
     principal_key,

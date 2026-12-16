@@ -205,6 +205,8 @@ fn compile_node(
         LogicalPlan::SysRelScan(sys) => Lowered::unordered(Node::Dictionary {
             parts: sys.parts.clone(),
             columns: sys.columns.clone(),
+            needed: sys.needed_columns.clone(),
+            filters: sys.filters.clone(),
         }),
         LogicalPlan::Derived {
             query,

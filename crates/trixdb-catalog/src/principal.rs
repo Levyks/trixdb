@@ -91,6 +91,15 @@ pub struct Principal {
     pub definition_version: u64,
 }
 
+/// A relation or sequence as privileges see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectRef {
+    pub class: ObjectClass,
+    pub id: u32,
+    pub owner: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObjectClass {
     Table,
