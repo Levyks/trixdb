@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, Ident, Query, TableAlias, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
+    Ident, Query, TableAlias, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
 };
 use trixdb_core::DbError;
 

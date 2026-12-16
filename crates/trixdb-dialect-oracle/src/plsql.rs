@@ -5330,13 +5330,13 @@ mod staged {
             if let Some(slot) = self.lookup_var_mut(cursor_name)
                 && let RuntimeVal::RefCursor(opt_rc) = &mut slot.val
             {
-                let Some(rc) = opt_rc.take() else {
+                // Closing a result set is releasing it.
+                let Some(_released) = opt_rc.take() else {
                     return Err(ExecSignal::RuntimeErr(ActiveException {
                         error: crate::raise::invalid_cursor(format!("invalid cursor `{cursor_name}`")),
                         user_exc_id: None,
                     }));
                 };
-                let _ = rc.cursor.close();
                 return Ok(());
             }
             Err(ExecSignal::CompileErr(DbError::PlsqlCompile(format!(
