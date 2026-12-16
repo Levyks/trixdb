@@ -47,7 +47,7 @@ pub enum Visit {
 /// send network data or retain the slices after returning.
 pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<Visit, DbError> + 'a;
 
-type KvVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), DbError> + 'a;
+pub(crate) type KvVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), DbError> + 'a;
 
 pub trait KvSnapshot: Send + Sync {
     fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError>;
@@ -466,7 +466,50 @@ const STORAGE_PARTITION_LIFECYCLE: u8 = 0x17;
 /// or malformed bytes are explicit errors — never a reason to delete or
 /// convert anything.
 pub const FORMAT_MARKER_KEY: [u8; 1] = [0x1a];
-pub const FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
+/// Current marker value: legacy prefix plus the persisted layout id.
+pub const FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
+#[cfg(feature = "redb")]
+const LEGACY_FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
+
+/// Persistent storage layout identifier. The layout decides how physical
+/// redb files are mapped to logical partitions; an unknown id is rejected on
+/// open rather than guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageLayout {
+    FilePerPartition,
+    SingleFile,
+    Grouped4,
+    Grouped16,
+    Grouped64,
+}
+
+impl StorageLayout {
+    pub const ALL: [Self; 5] = [
+        Self::FilePerPartition,
+        Self::SingleFile,
+        Self::Grouped4,
+        Self::Grouped16,
+        Self::Grouped64,
+    ];
+
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::FilePerPartition => 1,
+            Self::SingleFile => 2,
+            Self::Grouped4 => 3,
+            Self::Grouped16 => 4,
+            Self::Grouped64 => 5,
+        }
+    }
+
+    pub fn from_id(id: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|layout| layout.id() == id)
+    }
+
+    pub fn as_bytes(self) -> [u8; 1] {
+        [self.id()]
+    }
+}
 
 /// Whether `key` belongs to a backend's own bookkeeping (format marker or
 /// partition lifecycle record) rather than to database content. A logical copy
@@ -633,7 +676,7 @@ mod redb_backend {
     }
 
     impl RedbDurability {
-        pub(super) fn redb(self) -> redb::Durability {
+        pub(crate) fn redb(self) -> redb::Durability {
             match self {
                 Self::Immediate => redb::Durability::Immediate,
                 Self::Eventual => redb::Durability::Eventual,
@@ -717,6 +760,7 @@ mod redb_backend {
         wal_in_doubt: AtomicBool,
         next_wal_id: AtomicU64,
         durability: RedbDurability,
+        layout: StorageLayout,
         /// Test-only fault arming. `None` in every production build.
         #[cfg(feature = "fault-injection")]
         fault: RwLock<Option<ArmedFault>>,
@@ -803,7 +847,7 @@ mod redb_backend {
                 }
             }
             std::fs::create_dir_all(root.join("chunks"))?;
-            let kv = Self {
+            let mut kv = Self {
                 root,
                 partitions: RwLock::new(BTreeMap::new()),
                 lifecycle: RwLock::new(BTreeMap::new()),
@@ -811,6 +855,7 @@ mod redb_backend {
                 wal_in_doubt: AtomicBool::new(false),
                 next_wal_id: AtomicU64::new(1),
                 durability,
+                layout: StorageLayout::FilePerPartition,
                 #[cfg(feature = "fault-injection")]
                 fault: RwLock::new(armed),
                 #[cfg(feature = "fault-injection")]
@@ -822,7 +867,7 @@ mod redb_backend {
             // The format marker is validated before any replay, catalog decoding
             // or orphan cleanup: those steps interpret bytes that are only
             // meaningful within the supported format.
-            kv.bootstrap_or_validate_format_marker()?;
+            kv.layout = kv.bootstrap_or_validate_format_marker()?;
             // Roll forward every durable commit-WAL record before classifying or
             // cleaning partition files. A lazy partition referenced only by an
             // incomplete committed batch is authoritative WAL data, not an orphan.
@@ -838,7 +883,7 @@ mod redb_backend {
         /// simply retries on the next open. A store is "populated" when partition
         /// zero carries any key at all; populated-without-marker is corruption,
         /// while empty-without-marker is a fresh or interrupted initialization.
-        fn bootstrap_or_validate_format_marker(&self) -> Result<(), DbError> {
+        fn bootstrap_or_validate_format_marker(&self) -> Result<StorageLayout, DbError> {
             let meta = self.handle(0)?;
             let read = meta.begin_read()?;
             let table = read.open_table(KV_TABLE).map_err(storage_error)?;
@@ -852,16 +897,32 @@ mod redb_backend {
             // and the first key in the partition answers it — at most one entry
             // is ever inspected, never a full count of partition zero.
             if let Some(bytes) = marker {
-                drop(table);
-                drop(read);
-                return if bytes == FORMAT_MARKER_VALUE {
-                    Ok(())
+                let layout = if bytes == LEGACY_FORMAT_MARKER_VALUE {
+                    StorageLayout::FilePerPartition
+                } else if let Some(suffix) = bytes.strip_prefix(LEGACY_FORMAT_MARKER_VALUE) {
+                    match suffix {
+                        [id] => StorageLayout::from_id(*id).ok_or_else(|| {
+                            DbError::Storage(format!(
+                                "unsupported storage layout id {id} in {}",
+                                self.root.display()
+                            ))
+                        })?,
+                        malformed => {
+                            return Err(DbError::Storage(format!(
+                                "malformed storage layout id {malformed:?} in {}",
+                                self.root.display()
+                            )));
+                        }
+                    }
                 } else {
-                    Err(DbError::Storage(format!(
+                    return Err(DbError::Storage(format!(
                         "unsupported store format marker {bytes:?} in {};                  this build supports only the first supported format",
                         self.root.display()
-                    )))
+                    )));
                 };
+                drop(table);
+                drop(read);
+                return Ok(layout);
             }
             let populated = {
                 let mut rows = table.range::<&[u8]>(..).map_err(storage_error)?;
@@ -883,6 +944,7 @@ mod redb_backend {
             } else {
                 // Fresh or interrupted initialization: write the marker in one
                 // atomic transaction before admitting SQL writes.
+                let layout = StorageLayout::FilePerPartition;
                 let write = meta.begin_write()?;
                 {
                     let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
@@ -891,8 +953,13 @@ mod redb_backend {
                         .map_err(storage_error)?;
                 }
                 write.commit().map_err(storage_error)?;
-                Ok(())
+                Ok(layout)
             }
+        }
+
+        /// The persistent layout recorded by this store.
+        pub fn layout(&self) -> StorageLayout {
+            self.layout
         }
 
         /// Load storage-private lifecycle state and open only committed live

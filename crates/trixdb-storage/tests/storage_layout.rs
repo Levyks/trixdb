@@ -1,0 +1,314 @@
+//! Persisted storage-layout id and the single-file redb layout prototype:
+//! namespaces, adjacent bounds, reverse scans, snapshots, lifecycle, recovery
+//! and touched-file measurement.
+
+use trixdb_storage::key_codec::meta_partition_key;
+use trixdb_storage::{
+    FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, OrderedKv, RedbKv, SingleFileRedbKv, StorageLayout,
+    WriteOp,
+};
+
+const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
+
+type Batch = Vec<(u64, Vec<(Vec<u8>, WriteOp)>)>;
+
+fn write_directly(path: &std::path::Path, entries: &[(&[u8], &[u8])]) {
+    let db = redb::Database::create(path).unwrap();
+    let write = db.begin_write().unwrap();
+    {
+        let mut table = write.open_table(KV_TABLE).unwrap();
+        for (key, value) in entries {
+            table.insert(*key, *value).unwrap();
+        }
+    }
+    write.commit().unwrap();
+}
+
+fn recursive_file_count(root: &std::path::Path) -> usize {
+    let mut count = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn redb_persists_layout_id_and_rejects_unknown_or_malformed_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let kv = RedbKv::open(dir.path()).unwrap();
+        assert_eq!(kv.layout(), StorageLayout::FilePerPartition);
+        kv.close().unwrap();
+    }
+    {
+        let db = redb::Database::create(dir.path().join("meta.redb")).unwrap();
+        let read = db.begin_read().unwrap();
+        let table = read.open_table(KV_TABLE).unwrap();
+        let stored = table
+            .get(&FORMAT_MARKER_KEY[..])
+            .unwrap()
+            .map(|value| value.value().to_vec());
+        assert_eq!(stored.as_deref(), Some(FORMAT_MARKER_VALUE));
+    }
+    {
+        let kv = RedbKv::open(dir.path()).unwrap();
+        assert_eq!(kv.layout(), StorageLayout::FilePerPartition);
+        kv.close().unwrap();
+    }
+
+    write_directly(
+        &dir.path().join("meta.redb"),
+        &[(&FORMAT_MARKER_KEY, b"TRIXDB\x01\x7f")],
+    );
+    let error = RedbKv::open(dir.path())
+        .err()
+        .expect("unknown layout must fail");
+    assert!(
+        error.to_string().contains("unsupported storage layout id"),
+        "unexpected error: {error}"
+    );
+
+    write_directly(
+        &dir.path().join("meta.redb"),
+        &[(&FORMAT_MARKER_KEY, b"TRIXDB\x01\x01\x02")],
+    );
+    let error = RedbKv::open(dir.path())
+        .err()
+        .expect("malformed layout must fail");
+    assert!(
+        error.to_string().contains("malformed storage layout id"),
+        "unexpected error: {error}"
+    );
+
+    // Legacy marker-only stores without a layout suffix are explicitly treated
+    // as the original file-per-partition layout rather than guessed.
+    let legacy = tempfile::tempdir().unwrap();
+    write_directly(
+        &legacy.path().join("meta.redb"),
+        &[(&FORMAT_MARKER_KEY, b"TRIXDB\x01")],
+    );
+    let kv = RedbKv::open(legacy.path()).unwrap();
+    assert_eq!(kv.layout(), StorageLayout::FilePerPartition);
+    kv.close().unwrap();
+}
+
+#[test]
+fn single_file_layout_namespaces_snapshots_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv = SingleFileRedbKv::open(dir.path()).unwrap();
+    assert_eq!(kv.layout(), StorageLayout::SingleFile);
+    assert_eq!(recursive_file_count(dir.path()), 1);
+
+    kv.ensure_partition(1).unwrap();
+    kv.ensure_partition(2).unwrap();
+    kv.apply_batch(&[
+        (
+            0,
+            vec![
+                (meta_partition_key(42, 1), WriteOp::Put(vec![1])),
+                (meta_partition_key(42, 2), WriteOp::Put(vec![1])),
+            ],
+        ),
+        (
+            1,
+            vec![
+                (b"a".to_vec(), WriteOp::Put(b"one".to_vec())),
+                (b"b".to_vec(), WriteOp::Put(b"two".to_vec())),
+                (b"c".to_vec(), WriteOp::Put(b"three".to_vec())),
+                (b"d".to_vec(), WriteOp::Put(b"four".to_vec())),
+            ],
+        ),
+        (
+            2,
+            vec![
+                (b"a".to_vec(), WriteOp::Put(b"right-a".to_vec())),
+                (b"z".to_vec(), WriteOp::Put(b"right-z".to_vec())),
+            ],
+        ),
+    ])
+    .unwrap();
+    assert_eq!(kv.live_partition_ids().unwrap(), vec![0, 1, 2]);
+    assert_eq!(recursive_file_count(dir.path()), 1);
+
+    let snapshot = kv.snapshot().unwrap();
+    assert_eq!(snapshot.get(1, b"b").unwrap(), Some(b"two".to_vec()));
+    let mut visited = Vec::new();
+    assert!(
+        snapshot
+            .get_with(1, b"c", &mut |value| {
+                visited.push(value.to_vec());
+                Ok(())
+            })
+            .unwrap()
+    );
+    assert_eq!(visited, vec![b"three".to_vec()]);
+
+    let forward: Vec<Vec<u8>> = snapshot
+        .scan(1, b"b", b"d")
+        .unwrap()
+        .map(|item| item.unwrap().0)
+        .collect();
+    assert_eq!(forward, vec![b"b".to_vec(), b"c".to_vec()]);
+    assert!(
+        snapshot.scan(1, b"z", b"a").unwrap().next().is_none(),
+        "reversed adjacent bounds are empty"
+    );
+    assert_eq!(snapshot.scan(1, b"c", b"\xff").unwrap().count(), 2);
+    assert_eq!(snapshot.scan(2, b"", b"\xff").unwrap().count(), 2);
+
+    let mut walk = Vec::new();
+    snapshot
+        .visit(1, b"", b"\xff", &mut |key, _| {
+            walk.push(key.to_vec());
+            Ok(trixdb_storage::Visit::Continue)
+        })
+        .unwrap();
+    assert_eq!(
+        walk,
+        vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+    );
+    let mut reverse = Vec::new();
+    snapshot
+        .visit_reverse(1, b"", b"\xff", &mut |key, _| {
+            reverse.push(key.to_vec());
+            Ok(trixdb_storage::Visit::Continue)
+        })
+        .unwrap();
+    assert_eq!(
+        reverse,
+        vec![b"d".to_vec(), b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]
+    );
+    let mut all = Vec::new();
+    snapshot
+        .for_each(1, &mut |key, _| {
+            all.push(key.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        all,
+        vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+    );
+
+    // Snapshot isolation across a multi-partition atomic batch.
+    kv.apply_batch(&[
+        (
+            1,
+            vec![
+                (b"a".to_vec(), WriteOp::Put(b"ONE".to_vec())),
+                (b"b".to_vec(), WriteOp::Delete),
+                (b"e".to_vec(), WriteOp::Put(b"five".to_vec())),
+            ],
+        ),
+        (2, vec![(b"z".to_vec(), WriteOp::Delete)]),
+    ])
+    .unwrap();
+    assert_eq!(snapshot.get(1, b"a").unwrap(), Some(b"one".to_vec()));
+    assert_eq!(snapshot.get(1, b"b").unwrap(), Some(b"two".to_vec()));
+    assert_eq!(snapshot.get(2, b"z").unwrap(), Some(b"right-z".to_vec()));
+    let newer = kv.snapshot().unwrap();
+    assert_eq!(newer.get(1, b"a").unwrap(), Some(b"ONE".to_vec()));
+    assert_eq!(newer.get(1, b"b").unwrap(), None);
+    assert_eq!(newer.get(1, b"e").unwrap(), Some(b"five".to_vec()));
+    assert_eq!(newer.get(2, b"z").unwrap(), None);
+
+    // A missing partition rejects the whole batch before changing anything.
+    let error = kv
+        .apply_batch(&[
+            (1, vec![(b"a".to_vec(), WriteOp::Put(b"bad".to_vec()))]),
+            (99, vec![(b"x".to_vec(), WriteOp::Put(b"y".to_vec()))]),
+        ])
+        .unwrap_err();
+    assert!(matches!(error, trixdb_core::DbError::Partition(_)));
+    assert_eq!(newer.get(1, b"a").unwrap(), Some(b"ONE".to_vec()));
+    assert_eq!(newer.get(99, b"x").unwrap(), None);
+
+    // Dropping a partition is invisible to new snapshots and old snapshots
+    // keep their MVCC view; reopen preserves the tombstone.
+    let before_drop = kv.snapshot().unwrap();
+    kv.mark_partition_dropped(2).unwrap();
+    assert_eq!(before_drop.get(2, b"a").unwrap(), Some(b"right-a".to_vec()));
+    assert_eq!(newer.get(2, b"a").unwrap(), Some(b"right-a".to_vec()));
+    let after_drop = kv.snapshot().unwrap();
+    assert_eq!(after_drop.get(2, b"a").unwrap(), None);
+    assert_eq!(kv.live_partition_ids().unwrap(), vec![0, 1]);
+    assert!(kv.ensure_partition(2).is_err());
+    drop(snapshot);
+    drop(newer);
+    drop(before_drop);
+    drop(after_drop);
+    kv.close().unwrap();
+
+    let reopened = SingleFileRedbKv::open(dir.path()).unwrap();
+    assert_eq!(reopened.live_partition_ids().unwrap(), vec![0, 1]);
+    let snapshot = reopened.snapshot().unwrap();
+    assert_eq!(snapshot.get(1, b"a").unwrap(), Some(b"ONE".to_vec()));
+    assert_eq!(snapshot.get(1, b"e").unwrap(), Some(b"five".to_vec()));
+    assert_eq!(snapshot.get(2, b"a").unwrap(), None);
+    assert_eq!(recursive_file_count(dir.path()), 1);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn layout_file_touch_measurement_single_file_vs_per_partition() {
+    let partitions: Vec<u64> = (1..=8).collect();
+    let per_partition_dir = tempfile::tempdir().unwrap();
+    {
+        let kv = RedbKv::open(per_partition_dir.path()).unwrap();
+        for partition in &partitions {
+            kv.ensure_partition(*partition).unwrap();
+        }
+        let batch: Batch = partitions
+            .iter()
+            .chain(std::iter::once(&0))
+            .map(|partition| {
+                let key = if *partition == 0 {
+                    meta_partition_key(42, 1)
+                } else {
+                    b"k".to_vec()
+                };
+                (*partition, vec![(key, WriteOp::Put(b"v".to_vec()))])
+            })
+            .collect();
+        kv.apply_batch(&batch).unwrap();
+        kv.close().unwrap();
+    }
+    let single_dir = tempfile::tempdir().unwrap();
+    {
+        let kv = SingleFileRedbKv::open(single_dir.path()).unwrap();
+        for partition in &partitions {
+            kv.ensure_partition(*partition).unwrap();
+        }
+        let batch: Batch = partitions
+            .iter()
+            .chain(std::iter::once(&0))
+            .map(|partition| {
+                let key = if *partition == 0 {
+                    meta_partition_key(42, 1)
+                } else {
+                    b"k".to_vec()
+                };
+                (*partition, vec![(key, WriteOp::Put(b"v".to_vec()))])
+            })
+            .collect();
+        kv.apply_batch(&batch).unwrap();
+        kv.close().unwrap();
+    }
+    let per_partition_files = recursive_file_count(per_partition_dir.path());
+    let single_files = recursive_file_count(single_dir.path());
+    assert_eq!(
+        per_partition_files,
+        1 + partitions.len(),
+        "meta.redb plus one file per partition"
+    );
+    assert_eq!(single_files, 1, "the single-file layout touches one file");
+}

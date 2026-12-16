@@ -9,16 +9,21 @@ pub mod key_codec;
 mod kv;
 pub mod memory_tree;
 pub mod profile;
+#[cfg(feature = "redb")]
+mod single_file;
 mod txn;
 
 #[cfg(all(feature = "redb", feature = "fault-injection"))]
 pub use kv::FaultMode;
 pub use kv::{
     FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, InMemoryKv, KvPair, KvSnapshot, MemoryImage, OrderedKv,
-    PartitionWrites, RedbDurability, Visit, Visitor, WriteOp, is_storage_private_key,
+    PartitionWrites, RedbDurability, StorageLayout, Visit, Visitor, WriteOp,
+    is_storage_private_key,
 };
 #[cfg(feature = "redb")]
 pub use kv::{FaultPoint, PartitionHandle, RedbKv};
+#[cfg(feature = "redb")]
+pub use single_file::SingleFileRedbKv;
 pub use txn::{
     CommitCompletion, CommitMetrics, CommitRequest, CommitWaiter, ConflictKey, FrozenReadView,
     LeaseRegistry, LockMode, LockWait, PartitionWriteOverlay, Publication, Savepoint,
