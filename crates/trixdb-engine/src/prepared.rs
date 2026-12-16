@@ -261,6 +261,8 @@ pub(crate) struct Compiled {
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
     /// Compiled program for queries that bypass `simple_plan`.
     pub(crate) query_program: Option<Arc<crate::planner::QueryProgram>>,
+    /// Session-owned compiled write program for UPDATE/DELETE re-execution.
+    pub(crate) write_program: crate::mutation_program::WriteProgramSlot,
     /// Identity token of the engine this handle was compiled against. The
     /// strong reference keeps the comparison unambiguous for the handle's
     /// lifetime; sessions holding the engine anyway make this free.
@@ -342,6 +344,7 @@ impl Prepared {
                 simple_plan: parts.simple_plan,
                 column_usage: parts.column_usage,
                 query_program: parts.query_program,
+                write_program: Default::default(),
                 engine: parts.engine,
                 validity: parts.validity,
                 description: parts.description,

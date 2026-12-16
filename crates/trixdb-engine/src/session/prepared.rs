@@ -10,6 +10,7 @@ use trixdb_ir::{ObjectKind, ObjectVersion, Validity};
 
 use super::*;
 use crate::config::LanguageState;
+use crate::mutation_program::WriteProgramSlot;
 use crate::parser::{ParsedStatement, parse_statement};
 use crate::planner::direct::{self, DirectPlan};
 use crate::planner::{
@@ -17,7 +18,12 @@ use crate::planner::{
 };
 use trixdb_frontend_support::script::ProceduralEntry;
 
-pub(crate) type ExactProbeHit = (Arc<ParsedStatement>, Arc<str>, Option<Arc<[Value]>>);
+pub(crate) type ExactProbeHit = (
+    Arc<ParsedStatement>,
+    Arc<str>,
+    Option<Arc<[Value]>>,
+    Arc<WriteProgramSlot>,
+);
 
 /// What, besides its text, decides how a statement parses and normalizes. A
 /// session runs stored units in their definition language, so one text can
@@ -36,6 +42,7 @@ pub(crate) struct TextCacheEntry {
     text: Arc<str>,
     /// Bound literals extracted when an exact text entry aliases a normalized statement.
     norm_binds: Option<Arc<[Value]>>,
+    write_program: Arc<WriteProgramSlot>,
     usage: Option<Arc<QueryColumnUsage>>,
     /// Plans are valid for one catalog generation and one unified
     /// [`trixdb_ir::BindKey`] (schema, search path, dialect, modes, NLS
@@ -55,6 +62,7 @@ impl TextCacheEntry {
     fn switch_language(&mut self, language: ParseLanguage) {
         if self.language != language {
             self.language = language;
+            self.write_program = Arc::new(WriteProgramSlot::default());
             self.usage = None;
             self.simple_plan = None;
             self.query_program = None;
@@ -347,12 +355,13 @@ impl TextCache {
         assert!(self.total_bytes <= Self::MAX_BYTES);
     }
 
-    pub(super) fn parsed(
+    pub(super) fn parsed_with_slot(
         &mut self,
         sql: &str,
         language: ParseLanguage,
-    ) -> Option<Arc<ParsedStatement>> {
-        self.probe(sql, language).map(|(parsed, _)| parsed)
+    ) -> Option<(Arc<ParsedStatement>, Arc<WriteProgramSlot>)> {
+        self.probe(sql, language)
+            .map(|(parsed, _, write_program)| (parsed, write_program))
     }
 
     /// One hash lookup per probe: parse output and validated statement text
@@ -361,8 +370,9 @@ impl TextCache {
         &mut self,
         sql: &str,
         language: ParseLanguage,
-    ) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
-        self.probe_with_binds(sql, language).map(|(p, t, _)| (p, t))
+    ) -> Option<(Arc<ParsedStatement>, Arc<str>, Arc<WriteProgramSlot>)> {
+        self.probe_with_binds(sql, language)
+            .map(|(p, t, _, write_program)| (p, t, write_program))
     }
 
     pub(super) fn probe_with_binds(
@@ -383,6 +393,7 @@ impl TextCache {
                 Arc::clone(&entry.parsed),
                 Arc::clone(&entry.text),
                 entry.norm_binds.clone(),
+                Arc::clone(&entry.write_program),
             ));
         }
         self.misses += 1;
@@ -393,7 +404,7 @@ impl TextCache {
         &mut self,
         norm_sql: &str,
         language: ParseLanguage,
-    ) -> Option<(Arc<ParsedStatement>, Arc<str>)> {
+    ) -> Option<(Arc<ParsedStatement>, Arc<str>, Arc<WriteProgramSlot>)> {
         self.tick += 1;
         let tick = self.tick;
         if let Some(entry) = self
@@ -402,7 +413,11 @@ impl TextCache {
             .filter(|entry| entry.language == language)
         {
             entry.tick = tick;
-            return Some((Arc::clone(&entry.parsed), Arc::clone(&entry.text)));
+            return Some((
+                Arc::clone(&entry.parsed),
+                Arc::clone(&entry.text),
+                Arc::clone(&entry.write_program),
+            ));
         }
         None
     }
@@ -412,11 +427,11 @@ impl TextCache {
         norm_sql: &str,
         language: ParseLanguage,
         parsed: &Arc<ParsedStatement>,
-    ) -> Arc<str> {
+    ) -> (Arc<str>, Arc<WriteProgramSlot>) {
         let text: Arc<str> = Arc::from(norm_sql);
         let estimated = Self::estimate(norm_sql);
         if estimated > Self::MAX_BYTES {
-            return text;
+            return (text, Arc::new(WriteProgramSlot::default()));
         }
         self.compilations += 1;
         self.tick += 1;
@@ -425,16 +440,20 @@ impl TextCache {
             existing.switch_language(language);
             existing.parsed = Arc::clone(parsed);
             existing.text = Arc::clone(&text);
+            existing.write_program = Arc::new(WriteProgramSlot::default());
             existing.tick = tick;
             existing.base_bytes = Self::base_bytes(norm_sql, existing.norm_binds.as_ref());
+            let slot = Arc::clone(&existing.write_program);
             self.store_entry(true, norm_sql, existing);
-            return text;
+            return (text, slot);
         }
+        let write_program = Arc::new(WriteProgramSlot::default());
         let entry = TextCacheEntry {
             language,
             parsed: Arc::clone(parsed),
             text: Arc::clone(&text),
             norm_binds: None,
+            write_program: Arc::clone(&write_program),
             usage: None,
             simple_plan: None,
             query_program: None,
@@ -442,7 +461,7 @@ impl TextCache {
             base_bytes: Self::base_bytes(norm_sql, None),
         };
         self.store_entry(true, norm_sql, entry);
-        text
+        (text, write_program)
     }
 
     pub(super) fn insert_normalized_exact(
@@ -452,6 +471,7 @@ impl TextCache {
         norm_text: Arc<str>,
         parsed: &Arc<ParsedStatement>,
         norm_binds: Arc<[Value]>,
+        write_program: Arc<WriteProgramSlot>,
     ) {
         let estimated = Self::estimate(exact_sql);
         if estimated > Self::MAX_BYTES {
@@ -464,6 +484,7 @@ impl TextCache {
             existing.parsed = Arc::clone(parsed);
             existing.text = norm_text;
             existing.norm_binds = Some(norm_binds);
+            existing.write_program = write_program;
             existing.tick = tick;
             existing.base_bytes = Self::base_bytes(exact_sql, existing.norm_binds.as_ref());
             self.store_entry(false, exact_sql, existing);
@@ -475,6 +496,7 @@ impl TextCache {
             parsed: Arc::clone(parsed),
             text: norm_text,
             norm_binds: Some(norm_binds),
+            write_program,
             usage: None,
             simple_plan: None,
             query_program: None,
@@ -490,6 +512,7 @@ impl TextCache {
         language: ParseLanguage,
         text: Arc<str>,
         parsed: &Arc<ParsedStatement>,
+        write_program: Arc<WriteProgramSlot>,
     ) {
         let estimated = Self::estimate(sql);
         if estimated > Self::MAX_BYTES {
@@ -503,6 +526,7 @@ impl TextCache {
             existing.parsed = Arc::clone(parsed);
             existing.text = text;
             existing.norm_binds = None;
+            existing.write_program = write_program;
             existing.tick = tick;
             existing.base_bytes = Self::base_bytes(sql, None);
             self.store_entry(false, sql, existing);
@@ -513,6 +537,7 @@ impl TextCache {
             parsed: Arc::clone(parsed),
             text,
             norm_binds: None,
+            write_program,
             usage: None,
             simple_plan: None,
             query_program: None,
@@ -644,24 +669,33 @@ impl Session {
         &mut self,
         key: &str,
         sql: &str,
-    ) -> Result<Arc<ParsedStatement>, DbError> {
+    ) -> Result<(Arc<ParsedStatement>, Arc<WriteProgramSlot>), DbError> {
         if self.instrumentation.controls.disable_cache {
-            return Ok(Arc::new(parse_statement(sql, self.language.dialect)?));
+            return Ok((
+                Arc::new(parse_statement(sql, self.language.dialect)?),
+                Arc::new(WriteProgramSlot::default()),
+            ));
         }
         let language = parse_language(&self.language);
-        if let Some(parsed) = self.text_cache.parsed(key, language) {
+        if let Some((parsed, slot)) = self.text_cache.parsed_with_slot(key, language) {
             self.instrumentation
                 .stats
                 .count(&self.instrumentation.stats.parse_cache_hits, 1);
-            return Ok(parsed);
+            return Ok((parsed, slot));
         }
         let parsed = Arc::new(parse_statement(sql, self.language.dialect)?);
+        let write_program = Arc::new(WriteProgramSlot::default());
         // Account statements can carry a password; keep no copy of their text.
         if parsed.account.is_none() {
-            self.text_cache
-                .insert(key, language, Arc::from(sql), &parsed);
+            self.text_cache.insert(
+                key,
+                language,
+                Arc::from(sql),
+                &parsed,
+                Arc::clone(&write_program),
+            );
         }
-        Ok(parsed)
+        Ok((parsed, write_program))
     }
 
     pub(super) fn query_usage_cached(
@@ -776,7 +810,7 @@ impl Session {
                 statements.len()
             )));
         }
-        let mut parsed = self.parse_statement_cached(&statements[0], &statements[0])?;
+        let (mut parsed, _) = self.parse_statement_cached(&statements[0], &statements[0])?;
         let typed = declared.iter().any(Option::is_some);
         if typed {
             if declared.len() != parsed.bind_layout.arity {
@@ -1908,7 +1942,7 @@ mod tests {
         let parsed =
             Arc::new(parse_statement("SELECT id FROM t WHERE id = :1", Dialect::Oracle).unwrap());
         let norm = "SELECT id FROM t WHERE id = :1";
-        let text = cache.insert_norm(norm, language, &parsed);
+        let (text, write_program) = cache.insert_norm(norm, language, &parsed);
         cache.assert_accounted();
         let binds: Arc<[Value]> = Arc::from(vec![Value::Int64(1)]);
         cache.insert_normalized_exact(
@@ -1917,6 +1951,7 @@ mod tests {
             Arc::clone(&text),
             &parsed,
             binds,
+            Arc::clone(&write_program),
         );
         cache.assert_accounted();
         let parsed_key = (BackingKind::Parsed, TextCache::arc_ptr(&parsed));
@@ -1933,7 +1968,14 @@ mod tests {
                 "value-{index}-{}",
                 "y".repeat(1024)
             ))]);
-            cache.insert_normalized_exact(&sql, language, Arc::clone(&text), &parsed, binds);
+            cache.insert_normalized_exact(
+                &sql,
+                language,
+                Arc::clone(&text),
+                &parsed,
+                binds,
+                Arc::clone(&write_program),
+            );
             cache.assert_accounted();
             assert!(cache.entry_count <= TextCache::MAX_ENTRIES);
             assert!(cache.total_bytes <= TextCache::MAX_BYTES);
@@ -1950,6 +1992,7 @@ mod tests {
             Arc::from("SELECT id FROM t WHERE id = :1"),
             &parsed,
             oversized,
+            Arc::new(WriteProgramSlot::default()),
         );
         fresh.assert_accounted();
         assert_eq!(

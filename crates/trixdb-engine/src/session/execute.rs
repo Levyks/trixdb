@@ -12,6 +12,7 @@ use crate::ddl::{
     create_index, create_sequence, create_view, drop_object, truncate_table_partitions,
 };
 use crate::dml::{delete_tracked, insert_tracked, update_tracked};
+use crate::mutation_program::WriteProgramSlot;
 use crate::parser::{ParsedStatement, StatementExtension};
 use crate::planner::direct::{DirectOutput, DirectPlan, execute_snapshot, execute_txn};
 use crate::planner::{
@@ -27,7 +28,10 @@ type PreparedExecution<'b> = (
     Arc<str>,
     Arc<ParsedStatement>,
     std::borrow::Cow<'b, [Value]>,
+    Arc<WriteProgramSlot>,
 );
+
+type PreparedParse = (Arc<str>, Arc<ParsedStatement>, Arc<WriteProgramSlot>);
 
 pub(crate) enum DoneOutput {
     Rows {
@@ -372,6 +376,7 @@ impl TriggerHost<'_, '_> {
             nested.sequence_currval.clone_from(&self.sequence_currval);
             nested.sequence_currval.clone()
         };
+        let nested_write_program = WriteProgramSlot::default();
         let executed = Session::execute_statement(
             &def_env,
             &nested,
@@ -379,6 +384,7 @@ impl TriggerHost<'_, '_> {
             &mut self.sequence_currval,
             &parsed,
             binds,
+            &nested_write_program,
             PreparedQuery {
                 column_usage: None,
                 simple_plan: None,
@@ -527,12 +533,14 @@ impl Session {
         {
             return Ok(execution);
         }
-        let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
+        let (text, parsed, eff_binds, write_program) =
+            self.prepare_execution_with_norm(sql, binds)?;
         let result = self.execute_parsed_core_with(
             &text,
             parsed.clone(),
             &eff_binds,
             Precompiled::default(),
+            write_program.as_ref(),
         )?;
         Ok(self.execution_of(&parsed, result))
     }
@@ -613,11 +621,13 @@ impl Session {
     ) -> Result<crate::prepared::Execution, DbError> {
         self.repair_pending_statement()?;
         let parsed = Arc::new(parsed);
+        let write_program = Arc::new(WriteProgramSlot::default());
         let result = self.execute_parsed_core_with(
             &parsed.original_sql,
             Arc::clone(&parsed),
             &[],
             Precompiled::default(),
+            write_program.as_ref(),
         )?;
         Ok(self.execution_of(&parsed, result))
     }
@@ -657,7 +667,8 @@ impl Session {
                 };
             }
         }
-        let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
+        let (text, parsed, eff_binds, write_program) =
+            self.prepare_execution_with_norm(sql, binds)?;
         let row_producing = matches!(parsed.statement, Statement::Query(_))
             || (self.language.semantics().session_commands
                 && matches!(
@@ -672,8 +683,13 @@ impl Session {
                 statement_kind_name(&parsed.statement),
             )));
         }
-        let result =
-            self.execute_parsed_core_with(&text, parsed, &eff_binds, Precompiled::default())?;
+        let result = self.execute_parsed_core_with(
+            &text,
+            parsed,
+            &eff_binds,
+            Precompiled::default(),
+            write_program.as_ref(),
+        )?;
         match result {
             StatementOutput::Stream {
                 exec,
@@ -703,7 +719,7 @@ impl Session {
     ) -> Result<PreparedExecution<'b>, DbError> {
         use std::borrow::Cow;
         if !self.instrumentation.controls.disable_cache {
-            if let Some((parsed, text, norm_binds)) = self
+            if let Some((parsed, text, norm_binds, write_program)) = self
                 .text_cache
                 .probe_with_binds(sql, super::prepared::parse_language(&self.language))
             {
@@ -714,7 +730,7 @@ impl Session {
                     && binds.is_empty()
                 {
                     self.repair_pending_statement()?;
-                    return Ok((text, parsed, Cow::Owned(nb.to_vec())));
+                    return Ok((text, parsed, Cow::Owned(nb.to_vec()), write_program));
                 }
                 // A text that was normalized had no placeholders of its own: the
                 // arity of the text the client sent is zero, whatever the
@@ -726,7 +742,7 @@ impl Session {
                 };
                 check_exact_bind_arity(sent_arity, binds)?;
                 self.repair_pending_statement()?;
-                return Ok((text, parsed, Cow::Borrowed(binds)));
+                return Ok((text, parsed, Cow::Borrowed(binds), write_program));
             }
             if binds.is_empty()
                 && let Some((norm_sql, norm_binds)) =
@@ -737,7 +753,7 @@ impl Session {
                     )
             {
                 self.repair_pending_statement()?;
-                let (parsed, norm_text) = if let Some(hit) = self
+                let (parsed, norm_text, write_program) = if let Some(hit) = self
                     .text_cache
                     .probe_norm(&norm_sql, super::prepared::parse_language(&self.language))
                 {
@@ -747,16 +763,19 @@ impl Session {
                         &norm_sql,
                         self.language.dialect,
                     )?);
-                    let text = if parsed.account.is_none() {
+                    let (text, slot) = if parsed.account.is_none() {
                         self.text_cache.insert_norm(
                             &norm_sql,
                             super::prepared::parse_language(&self.language),
                             &parsed,
                         )
                     } else {
-                        Arc::from(norm_sql.as_str())
+                        (
+                            Arc::from(norm_sql.as_str()),
+                            Arc::new(WriteProgramSlot::default()),
+                        )
                     };
-                    (parsed, text)
+                    (parsed, text, slot)
                 };
                 let nb: Arc<[Value]> = Arc::from(norm_binds.clone());
                 if parsed.account.is_none() {
@@ -766,27 +785,24 @@ impl Session {
                         Arc::clone(&norm_text),
                         &parsed,
                         nb,
+                        Arc::clone(&write_program),
                     );
                 }
-                return Ok((norm_text, parsed, Cow::Owned(norm_binds)));
+                return Ok((norm_text, parsed, Cow::Owned(norm_binds), write_program));
             }
         }
-        let (text, parsed) = self.prepare_execution(sql, binds)?;
-        Ok((text, parsed, Cow::Borrowed(binds)))
+        let (text, parsed, write_program) = self.prepare_execution(sql, binds)?;
+        Ok((text, parsed, Cow::Borrowed(binds), write_program))
     }
 
-    fn prepare_execution(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<(Arc<str>, Arc<ParsedStatement>), DbError> {
+    fn prepare_execution(&mut self, sql: &str, binds: &[Value]) -> Result<PreparedParse, DbError> {
         // Probe the exact original text before allocating anything (P2/E9a):
         // a hit means this identical text already passed single-statement
         // validation and parsing, so the hot path performs one hash lookup
         // and no string copies. Repair and bind validation below run
         // regardless of hits.
         if !self.instrumentation.controls.disable_cache
-            && let Some((parsed, text)) = self
+            && let Some((parsed, text, write_program)) = self
                 .text_cache
                 .probe(sql, super::prepared::parse_language(&self.language))
         {
@@ -795,7 +811,7 @@ impl Session {
                 .count(&self.instrumentation.stats.parse_cache_hits, 1);
             check_exact_bind_arity(parsed.bind_layout.arity, binds)?;
             self.repair_pending_statement()?;
-            return Ok((text, parsed));
+            return Ok((text, parsed, write_program));
         }
         let statements = self.language.frontend().split_statements(sql)?;
         if statements.len() != 1 {
@@ -814,7 +830,7 @@ impl Session {
         // Parsing deliberately happens BEFORE any transaction work (D3.6):
         // transaction-control statements are session operations dispatched
         // without opening a storage snapshot first.
-        let initially_parsed = self.parse_statement_cached(sql, &statements[0])?;
+        let (initially_parsed, write_program) = self.parse_statement_cached(sql, &statements[0])?;
         // Verify exact bind arity before any engine side effect â€” including
         // sequence number consumption and the implicit DDL commit. The
         // embedded boundary is exact (E4): wire-protocol extras are
@@ -830,7 +846,7 @@ impl Session {
         // statement boundary (Q2.2).
         let parsed = initially_parsed;
 
-        Ok((Arc::from(statements[0].as_str()), parsed))
+        Ok((Arc::from(statements[0].as_str()), parsed, write_program))
     }
 
     /// The execution core shared by text execution and prepared handles
@@ -846,6 +862,7 @@ impl Session {
         parsed: Arc<ParsedStatement>,
         binds: &[Value],
         precompiled: Precompiled,
+        write_program: &WriteProgramSlot,
     ) -> Result<StatementOutput, DbError> {
         let st_entry_start = st_clock();
         // Admission comes first: a refusal precedes the namespace write, any
@@ -859,6 +876,7 @@ impl Session {
             parsed,
             binds,
             precompiled,
+            write_program,
         )
     }
 
@@ -877,6 +895,7 @@ impl Session {
         parsed: Arc<ParsedStatement>,
         binds: &[Value],
         precompiled: Precompiled,
+        write_program: &WriteProgramSlot,
     ) -> Result<StatementOutput, DbError> {
         let Precompiled {
             usage: precompiled_usage,
@@ -1313,6 +1332,7 @@ impl Session {
                     sequence_currval,
                     &parsed,
                     binds,
+                    write_program,
                     PreparedQuery {
                         column_usage: query_usage.as_deref(),
                         simple_plan: simple_plan.clone(),
@@ -1721,20 +1741,26 @@ impl Session {
         let compiled = &stmt.inner;
         check_exact_bind_arity(compiled.parsed.bind_layout.arity, args)?;
         let mut parsed = Arc::clone(&compiled.parsed);
+        let declared_slot;
         let mut precompiled = Precompiled {
             usage: compiled.column_usage.clone(),
             plan: compiled.simple_plan.clone(),
             program: compiled.query_program.clone(),
             validity: Some(compiled.validity.clone()),
         };
-        if !declared.is_empty() {
+        let write_program = if !declared.is_empty() {
             let mut declaring = parsed.as_ref().clone();
             declaring.bind_layout.declared = declared;
             parsed = Arc::new(declaring);
             precompiled.plan = None;
             precompiled.program = None;
-        }
-        let result = self.execute_parsed_core_with(&compiled.sql, parsed, args, precompiled)?;
+            declared_slot = WriteProgramSlot::default();
+            &declared_slot
+        } else {
+            &compiled.write_program
+        };
+        let result =
+            self.execute_parsed_core_with(&compiled.sql, parsed, args, precompiled, write_program)?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -1910,6 +1936,7 @@ impl Session {
                 program: compiled.query_program.clone(),
                 validity: Some(compiled.validity.clone()),
             },
+            &compiled.write_program,
         )?;
         let generated = self.sequence_currval.generated_id.take();
         self.note_rows(BatchPath::PerStatement, 1);
@@ -2537,6 +2564,7 @@ impl Session {
         sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
         parsed: &ParsedStatement,
         binds: &[Value],
+        write_program: &WriteProgramSlot,
         prepared_query: PreparedQuery<'_>,
         stat_churn_out: &mut Vec<(u32, u64)>,
     ) -> Result<(StatementOutput, Vec<u64>), DbError> {
@@ -3078,7 +3106,7 @@ impl Session {
                     config,
                     trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
-                    &parsed.write_program,
+                    write_program,
                     sequence_currval,
                 )?;
                 give_back(env, returned, &returned_schema);
@@ -3119,7 +3147,7 @@ impl Session {
                     config,
                     trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
-                    &parsed.write_program,
+                    write_program,
                 )?;
                 give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, counts.affected));

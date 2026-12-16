@@ -19,7 +19,7 @@ use crate::config::LanguageState;
 use crate::dialect::normalize_ident;
 use crate::dialect::{object_name_parts, resolve_schema_name};
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use crate::mutation_program::{WriteExprs, WriteProgram, resolve};
+use crate::mutation_program::{WriteExprs, WriteProgram, WriteProgramSlot};
 use crate::rowstore::find_or_create_partition;
 use crate::subquery_runner::DmlSubqueryEvaluator;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
@@ -879,7 +879,7 @@ pub(crate) fn insert_tracked(
         (!value_captures.is_empty()).then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut value_subq_eval = match &value_frozen {
         None => None,
-        Some(frozen) => Some(DmlSubqueryEvaluator::new(
+        Some(frozen) => Some(DmlSubqueryEvaluator::new_fresh(
             &value_captures,
             txn,
             frozen,
@@ -1670,7 +1670,7 @@ fn compile_update(
     Ok((
         WriteProgram {
             target,
-            captures,
+            captures: captures.into_iter().map(Into::into).collect(),
             exprs,
             access,
         },
@@ -1740,7 +1740,7 @@ fn compile_delete(
     Ok((
         WriteProgram {
             target,
-            captures,
+            captures: captures.into_iter().map(Into::into).collect(),
             exprs,
             access,
         },
@@ -1761,7 +1761,7 @@ pub(crate) fn update_tracked(
     config: &LanguageState,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
-    slot: &trixdb_frontend_support::ProgramCache,
+    slot: &WriteProgramSlot,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
@@ -1779,7 +1779,7 @@ pub(crate) fn update_tracked(
         ));
     }
     let returned = env.collector(update.returning.is_some())?;
-    let program = resolve(slot, env.engine_id, catalog, config, |deferred| {
+    let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
         compile_update(
             catalog,
             config,
@@ -1979,7 +1979,7 @@ pub(crate) fn delete_tracked(
     config: &LanguageState,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     delete: &Delete,
-    slot: &trixdb_frontend_support::ProgramCache,
+    slot: &WriteProgramSlot,
 ) -> Result<(u32, DmlCounts), DbError> {
     let catalog = env.catalog;
     let cancel = &env.cancel;
@@ -1996,7 +1996,7 @@ pub(crate) fn delete_tracked(
         ));
     }
     let returned = env.collector(delete.returning.is_some())?;
-    let program = resolve(slot, env.engine_id, catalog, config, |deferred| {
+    let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
         compile_delete(
             catalog,
             config,
@@ -2811,7 +2811,7 @@ pub(crate) fn merge_tracked(
     let mut subq_eval = if captures.is_empty() {
         None
     } else {
-        Some(DmlSubqueryEvaluator::new(
+        Some(DmlSubqueryEvaluator::new_fresh(
             &captures,
             txn,
             &frozen,
@@ -3354,7 +3354,7 @@ pub(crate) fn try_execute_insert_all(
     let mut subq_eval = if captures.is_empty() {
         None
     } else {
-        Some(DmlSubqueryEvaluator::new(
+        Some(DmlSubqueryEvaluator::new_fresh(
             &captures,
             txn,
             &frozen,

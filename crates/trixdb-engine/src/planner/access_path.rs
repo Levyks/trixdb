@@ -10,6 +10,7 @@ use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{DataType, DbError, Domain};
 use trixdb_executor::UniqueKey;
 use trixdb_frontend_support::CatalogScope;
+use trixdb_frontend_support::expr_utils::lookup_types_exactly_compatible;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, SortKey};
@@ -776,27 +777,6 @@ fn check_indexed_nested_loop(
         right_keys,
         residual,
     })
-}
-
-pub(super) fn lookup_types_exactly_compatible(left: &DataType, right: &DataType) -> bool {
-    let exact_numeric = |ty: &DataType| matches!(ty, DataType::Int64 | DataType::Decimal { .. });
-    if exact_numeric(left) && exact_numeric(right) {
-        return true;
-    }
-    matches!(
-        (left, right),
-        (DataType::Float64, DataType::Float64)
-            | (DataType::Varchar { .. }, DataType::Varchar { .. })
-            | (DataType::Timestamp { .. }, DataType::Timestamp { .. })
-            | (DataType::Date, DataType::Date)
-            | (DataType::Timestamp { .. }, DataType::Date)
-            | (DataType::Date, DataType::Timestamp { .. })
-            | (
-                DataType::Bytes | DataType::Blob,
-                DataType::Bytes | DataType::Blob
-            )
-            | (DataType::Bool, DataType::Bool)
-    )
 }
 
 fn ordered_lookup_access(table: &TableDef, column_idx: usize) -> bool {

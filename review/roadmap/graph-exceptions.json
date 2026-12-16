@@ -165,10 +165,9 @@
    "category": "module-edge",
    "from": "planner",
    "to": "planner::semijoin",
-   "sites": 2,
+   "sites": 1,
    "files": [
-    "crates/trixdb-engine/src/planner/access_path.rs",
-    "crates/trixdb-engine/src/planner/compiled.rs"
+    "crates/trixdb-engine/src/planner/access_path.rs"
    ],
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
@@ -218,7 +217,7 @@
    "category": "module-edge",
    "from": "planner::bind",
    "to": "planner",
-   "sites": 11,
+   "sites": 10,
    "files": [
     "crates/trixdb-engine/src/planner/bind.rs"
    ],
@@ -244,7 +243,7 @@
    "category": "module-edge",
    "from": "planner::semijoin",
    "to": "planner",
-   "sites": 6,
+   "sites": 5,
    "files": [
     "crates/trixdb-engine/src/planner/semijoin.rs"
    ],
@@ -296,7 +295,7 @@
    "category": "module-external",
    "from": "planner",
    "to": "sqlparser",
-   "sites": 25,
+   "sites": 19,
    "files": [
     "crates/trixdb-engine/src/planner/direct.rs",
     "crates/trixdb-engine/src/planner/mod.rs",

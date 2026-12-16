@@ -1,47 +1,27 @@
 //! Decorrelation of `EXISTS` / `IN` predicates into hash semi-joins.
 
-use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, Query, SelectItem, SetExpr, TableFactor};
-use std::sync::Arc;
-use trixdb_core::{DataType, Domain};
+use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
+use trixdb_core::DataType;
 use trixdb_frontend_support::CatalogScope;
+use trixdb_frontend_support::expr_utils::{
+    expr_has_subquery_syntax, lookup_types_exactly_compatible,
+};
 
-use crate::expr::{Binder, ScalarSubqueryCapture};
+use crate::expr::Binder;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 
-use super::access_path::lookup_types_exactly_compatible;
 use super::bind::collect_ast_conjuncts;
-use super::subquery::expr_has_subquery_syntax;
-use super::{QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage};
+use super::subquery::{PlannedSubqueryCapture, SemiJoinPlan};
+use super::{QueryProgram, ReadContext, analyze_query_column_usage};
 use crate::dialect::{object_name_parts, resolve_schema_name};
-
-/// A subquery predicate expressed as "read `query` once, then look outer rows
-/// up in the result".
-pub(crate) struct SemiJoinPlan {
-    /// The subquery without its correlation: it selects the correlated inner
-    /// columns, then the `IN` column.
-    pub(super) query: Query,
-    /// `query` compiled once; `None` when each execution has to bind it.
-    pub(super) program: Option<QueryProgram>,
-    pub(super) usage: QueryColumnUsage,
-    /// Outer values matched against those columns, position by position.
-    pub(super) probes: Vec<BoundExpr>,
-    /// Inner column type and resolved domain of each position. Both sides are
-    /// keyed in that domain, the one the column's stored and index keys use.
-    pub(super) types: Vec<(DataType, Domain)>,
-    pub(super) negated: bool,
-    pub(super) needle: bool,
-    /// Whether probing the inner table once per outer row is indexed, which
-    /// makes it the better choice for the first few rows.
-    pub(super) indexed: bool,
-}
 
 /// Recognize a whole conjunct that is `[NOT] EXISTS (...)` or
 /// `x [NOT] IN (...)` over one base table whose only references to the outer
 /// row are column equalities.
 pub(super) fn decorrelate(
     conjunct: &BoundExpr,
-    captures: &[ScalarSubqueryCapture],
+    captures: &[PlannedSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
 ) -> Option<std::sync::Arc<SemiJoinPlan>> {
     let (capture, needle, negated) = match conjunct.node() {
@@ -71,15 +51,13 @@ pub(super) fn decorrelate(
         }
         _ => return None,
     };
-    capture
-        .compiled_semi_join
-        .cached(ctx.catalog.generation(), || {
-            derive(capture, needle, negated, ctx).map(Arc::new)
-        })
+    capture.semi_join(ctx.catalog.generation(), || {
+        derive(capture, needle, negated, ctx)
+    })
 }
 
 fn derive(
-    capture: &ScalarSubqueryCapture,
+    capture: &PlannedSubqueryCapture,
     needle: Option<ExprRef<'_>>,
     negated: bool,
     ctx: &ReadContext<'_, '_>,

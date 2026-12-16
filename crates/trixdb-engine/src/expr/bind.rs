@@ -39,10 +39,6 @@ pub struct ScalarSubqueryCapture {
     pub first_row_only: bool,
     /// `IN` evaluation: every row of the single output column is wanted.
     pub list: bool,
-    /// What the planner derived from `query`, kept with the program that
-    /// captured it so later executions reuse it.
-    pub(crate) compiled_spec: trixdb_frontend_support::SharedProgramCache,
-    pub(crate) compiled_semi_join: trixdb_frontend_support::SharedProgramCache,
 }
 
 /// A bind value under the type its caller declared, when the value alone would
@@ -330,8 +326,6 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: false,
                     list: false,
-                    compiled_spec: Default::default(),
-                    compiled_semi_join: Default::default(),
                 });
                 // Type is refined by the planner's probe-plan rewrite before
                 // any consumer can observe it.
@@ -362,8 +356,6 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: false,
                     list: true,
-                    compiled_spec: Default::default(),
-                    compiled_semi_join: Default::default(),
                 });
                 Ok(BoundExpr::in_subquery(
                     needle,
@@ -423,8 +415,6 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: true,
                     list: false,
-                    compiled_spec: Default::default(),
-                    compiled_semi_join: Default::default(),
                 });
                 // EXISTS == the rewritten scalar IS NOT NULL; NOT EXISTS
                 // inverts. Both ride the ordinary IsNull machinery.

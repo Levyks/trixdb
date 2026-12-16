@@ -1,74 +1,135 @@
 //! Subquery AST detection and runtime evaluator construction.
 
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
-use sqlparser::ast::Expr;
-use trixdb_core::{DataType, DbError};
+use trixdb_core::{DataType, DbError, Domain};
+use trixdb_ir::expr::BoundExpr;
 
 use crate::expr::ScalarSubqueryCapture;
 use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSubquerySpec};
 use trixdb_executor::operators::ScalarSubqueryEvaluator;
 use trixdb_ir::expr::SubqueryHandle;
 
-use super::{QueryProgram, ReadContext, analyze_query_column_usage, bind};
+use super::{QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, bind};
 
-/// Whether an AST expression contains a subquery anywhere.
-pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
-    use sqlparser::ast::Expr as E;
-    match expr {
-        E::Exists { .. } | E::InSubquery { .. } | E::Subquery(_) => true,
-        E::Nested(inner) => expr_has_subquery_syntax(inner),
-        E::UnaryOp { expr, .. } => expr_has_subquery_syntax(expr),
-        E::BinaryOp { left, right, .. } => {
-            expr_has_subquery_syntax(left) || expr_has_subquery_syntax(right)
+/// Planning results of one captured subquery, each tied to the catalog
+/// generation it was derived under. Clones share it.
+#[derive(Clone, Default)]
+pub(crate) struct SubqueryPlanCache {
+    spec: Arc<OnceLock<(u64, Arc<ScalarSubquerySpec>)>>,
+    semi_join: Arc<OnceLock<(u64, Option<Arc<SemiJoinPlan>>)>>,
+}
+
+impl SubqueryPlanCache {
+    fn spec(&self, generation: u64) -> Option<Arc<ScalarSubquerySpec>> {
+        self.spec
+            .get()
+            .filter(|(compiled, _)| *compiled == generation)
+            .map(|(_, spec)| Arc::clone(spec))
+    }
+
+    /// Keep a spec whose body compiled to a program; any other shape depends
+    /// on the execution that planned it.
+    fn keep_spec(&self, generation: u64, spec: &Arc<ScalarSubquerySpec>) {
+        if spec.program.is_some() {
+            let _ = self.spec.set((generation, Arc::clone(spec)));
         }
-        E::IsNull(expr) | E::IsNotNull(expr) => expr_has_subquery_syntax(expr),
-        E::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_subquery_syntax(expr)
-                || expr_has_subquery_syntax(low)
-                || expr_has_subquery_syntax(high)
+    }
+
+    fn semi_join(
+        &self,
+        generation: u64,
+        derive: impl FnOnce() -> Option<SemiJoinPlan>,
+    ) -> Option<Arc<SemiJoinPlan>> {
+        if let Some((compiled, plan)) = self.semi_join.get()
+            && *compiled == generation
+        {
+            return plan.clone();
         }
-        E::InList { expr, list, .. } => {
-            expr_has_subquery_syntax(expr) || list.iter().any(expr_has_subquery_syntax)
+        let plan = derive().map(Arc::new);
+        let _ = self.semi_join.set((generation, plan.clone()));
+        plan
+    }
+}
+
+impl std::fmt::Debug for SubqueryPlanCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubqueryPlanCache")
+            .field("spec", &self.spec.get().is_some())
+            .field("semi_join", &self.semi_join.get().is_some())
+            .finish()
+    }
+}
+
+/// A subquery predicate expressed as "read `query` once, then look outer rows
+/// up in the result".
+pub(crate) struct SemiJoinPlan {
+    /// The subquery without its correlation: it selects the correlated inner
+    /// columns, then the `IN` column.
+    pub(super) query: sqlparser::ast::Query,
+    /// `query` compiled once; `None` when each execution has to bind it.
+    pub(super) program: Option<QueryProgram>,
+    pub(super) usage: QueryColumnUsage,
+    /// Outer values matched against those columns, position by position.
+    pub(super) probes: Vec<BoundExpr>,
+    /// Inner column type and resolved domain of each position. Both sides are
+    /// keyed in that domain, the one the column's stored and index keys use.
+    pub(super) types: Vec<(DataType, Domain)>,
+    pub(super) negated: bool,
+    pub(super) needle: bool,
+    /// Whether probing the inner table once per outer row is indexed, which
+    /// makes it the better choice for the first few rows.
+    pub(super) indexed: bool,
+}
+
+/// A captured subquery body together with its planner-owned compiled plan
+/// cache. The frontend capture itself carries no planner or cache state.
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedSubqueryCapture {
+    source: ScalarSubqueryCapture,
+    cache: SubqueryPlanCache,
+}
+
+impl PlannedSubqueryCapture {
+    pub(crate) fn spec(&self, generation: u64) -> Option<Arc<ScalarSubquerySpec>> {
+        self.cache.spec(generation)
+    }
+
+    pub(crate) fn keep_spec(&self, generation: u64, spec: &Arc<ScalarSubquerySpec>) {
+        self.cache.keep_spec(generation, spec);
+    }
+
+    pub(super) fn semi_join(
+        &self,
+        generation: u64,
+        derive: impl FnOnce() -> Option<SemiJoinPlan>,
+    ) -> Option<Arc<SemiJoinPlan>> {
+        self.cache.semi_join(generation, derive)
+    }
+}
+
+impl From<ScalarSubqueryCapture> for PlannedSubqueryCapture {
+    fn from(source: ScalarSubqueryCapture) -> Self {
+        Self {
+            source,
+            cache: SubqueryPlanCache::default(),
         }
-        E::Function(func) => match &func.args {
-            sqlparser::ast::FunctionArguments::List(list) => {
-                list.args.iter().any(|arg| match arg {
-                    sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(e),
-                    ) => expr_has_subquery_syntax(e),
-                    sqlparser::ast::FunctionArg::Named {
-                        arg: sqlparser::ast::FunctionArgExpr::Expr(e),
-                        ..
-                    } => expr_has_subquery_syntax(e),
-                    _ => false,
-                })
-            }
-            _ => false,
-        },
-        E::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_has_subquery_syntax)
-                || conditions.iter().any(|when| {
-                    expr_has_subquery_syntax(&when.condition)
-                        || expr_has_subquery_syntax(&when.result)
-                })
-                || else_result.as_deref().is_some_and(expr_has_subquery_syntax)
-        }
-        _ => false,
+    }
+}
+
+impl Deref for PlannedSubqueryCapture {
+    type Target = ScalarSubqueryCapture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.source
     }
 }
 
 /// Probe-bind captured scalar/EXISTS subqueries for shape validation and
 /// runtime specification without constructing executors.
 pub(crate) fn build_subquery_specs(
-    captures: &[ScalarSubqueryCapture],
+    captures: &[PlannedSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
 ) -> Result<(Vec<Arc<ScalarSubquerySpec>>, Vec<DataType>), DbError> {
     let storage = ctx.storage.clone().ok_or_else(|| {
@@ -86,27 +147,25 @@ pub(crate) fn build_subquery_specs(
         .as_ref()
         .is_some_and(|i| i.controls.disable_cache || i.controls.force_base_scan);
     for capture in captures {
-        if reusable
-            && let Some(spec) = capture
-                .compiled_spec
-                .get::<Arc<ScalarSubquerySpec>>(generation)
-        {
+        if reusable && let Some(spec) = capture.spec(generation) {
             slot_types.push(spec.data_type.clone());
             specs.push(spec);
             continue;
         }
-        let kept = capture.compiled_spec.clone();
+        let kept = capture.clone();
         let routine = trixdb_dialect_oracle::routine::split_marker(&capture.query);
-        let capture = &match routine.as_ref() {
-            Some((_, args)) => ScalarSubqueryCapture {
-                query: Box::new(args.clone()),
-                outer_scope: capture.outer_scope.clone(),
-                first_row_only: false,
-                list: false,
-                compiled_spec: Default::default(),
-                compiled_semi_join: Default::default(),
-            },
-            None => capture.clone(),
+        let synthetic;
+        let capture = match routine.as_ref() {
+            Some((_, args)) => {
+                synthetic = PlannedSubqueryCapture::from(ScalarSubqueryCapture {
+                    query: Box::new(args.clone()),
+                    outer_scope: capture.outer_scope.clone(),
+                    first_row_only: false,
+                    list: false,
+                });
+                &synthetic
+            }
+            None => capture,
         };
         if capture.query.body.as_ref().to_string().is_empty() {
             return Err(DbError::Internal("empty scalar subquery".into()));
@@ -198,8 +257,8 @@ pub(crate) fn build_subquery_specs(
             simple_plan,
             routine: routine.map(|(name, _)| name),
         });
-        if reusable && spec.program.is_some() {
-            kept.set(generation, Arc::clone(&spec));
+        if reusable {
+            kept.keep_spec(generation, &spec);
         }
         specs.push(spec);
     }
@@ -232,7 +291,7 @@ pub(crate) fn subquery_runtime(
 }
 
 pub(crate) fn build_subquery_evaluator(
-    captures: &[ScalarSubqueryCapture],
+    captures: &[PlannedSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
 ) -> Result<(SubqueryHandle, Vec<DataType>), DbError> {
     let (specs, slot_types) = build_subquery_specs(captures, ctx)?;

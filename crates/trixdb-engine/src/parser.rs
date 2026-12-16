@@ -36,8 +36,6 @@ pub struct ParsedStatement {
     pub create_hints: trixdb_dialect_oracle::ddl::OracleCreateHints,
     /// What the statement is, classified once by its frontend.
     class: Classification,
-    /// The compiled form of an `UPDATE` or `DELETE`, built on first execution.
-    pub(crate) write_program: trixdb_frontend_support::ProgramCache,
 }
 
 /// The parsed query of a stored view.
@@ -103,7 +101,6 @@ impl ParsedStatement {
             for_update_wait: None,
             extension: None,
             create_hints: Default::default(),
-            write_program: Default::default(),
         }
     }
 }
@@ -127,7 +124,6 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
                 extension: parsed.extension,
                 create_hints: parsed.create_hints,
                 class: parsed.class,
-                write_program: Default::default(),
             }
         }
         crate::dialect::Frontend::MySql(_) => {
@@ -142,7 +138,6 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
                 extension: None,
                 create_hints: Default::default(),
                 class: parsed.class,
-                write_program: Default::default(),
             }
         }
     })

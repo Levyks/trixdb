@@ -7,7 +7,7 @@
 //! on every execution.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use trixdb_core::{DbError, Value};
 use trixdb_ir::access::AccessPath;
@@ -16,7 +16,7 @@ use trixdb_planner::access::{AccessTemplate, choose_access, partition_bounds};
 use crate::catalog::CatalogState;
 use crate::config::LanguageState;
 use crate::dml::CompiledTarget;
-use crate::expr::ScalarSubqueryCapture;
+use crate::planner::subquery::PlannedSubqueryCapture;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, child_exprs};
 
 /// The expressions one execution evaluates.
@@ -32,7 +32,7 @@ pub(crate) struct WriteExprs {
 
 pub(crate) struct WriteProgram {
     pub(crate) target: CompiledTarget,
-    pub(crate) captures: Vec<ScalarSubqueryCapture>,
+    pub(crate) captures: Vec<PlannedSubqueryCapture>,
     pub(crate) exprs: WriteExprs,
     /// How candidate rows are read, decided with the program from the
     /// predicate's subquery-free conjuncts.
@@ -138,25 +138,34 @@ struct ProgramKey {
 /// `None`: the statement binds on every execution.
 type Cached = (ProgramKey, Option<Arc<WriteProgram>>);
 
-/// Resolve the compiled program for this parsed statement, cut and settings.
-/// `compile(true)` binds with deferred slots and reports whether the result may
-/// be kept; `compile(false)` binds this execution's values.
-pub(crate) fn resolve(
-    slot: &trixdb_frontend_support::ProgramCache,
-    engine_id: u64,
-    catalog: &CatalogState,
-    config: &LanguageState,
-    compile: impl Fn(bool) -> Result<(WriteProgram, bool), DbError>,
-) -> Result<Arc<WriteProgram>, DbError> {
-    let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();
-    let generation = catalog.generation();
-    slot.with(|cached: &mut Option<Cached>| {
-        let known = cached.as_ref().and_then(|(key, program)| {
-            (key.engine_id == engine_id
-                && key.generation == generation
-                && key.bind.same_context(&bind))
-            .then(|| program.clone())
-        });
+/// Owns the compiled write program for one statement and bind context. The
+/// session text-cache entry or prepared handle owns this slot; the parser
+/// carries no engine compilation state.
+#[derive(Default)]
+pub(crate) struct WriteProgramSlot(Mutex<Option<Cached>>);
+
+impl WriteProgramSlot {
+    /// Resolve the program for this cut and these settings. `compile(true)`
+    /// binds with deferred slots and reports whether the result may be kept;
+    /// `compile(false)` binds this execution's values.
+    pub(crate) fn resolve(
+        &self,
+        engine_id: u64,
+        catalog: &CatalogState,
+        config: &LanguageState,
+        compile: impl Fn(bool) -> Result<(WriteProgram, bool), DbError>,
+    ) -> Result<Arc<WriteProgram>, DbError> {
+        let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();
+        let generation = catalog.generation();
+        let known = {
+            let cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            cached.as_ref().and_then(|(key, program)| {
+                (key.engine_id == engine_id
+                    && key.generation == generation
+                    && key.bind.same_context(&bind))
+                .then(|| program.clone())
+            })
+        };
         match known {
             Some(Some(program)) => return Ok(program),
             Some(None) => return Ok(Arc::new(compile(false)?.0)),
@@ -173,10 +182,10 @@ pub(crate) fn resolve(
             generation,
             bind,
         };
-        *cached = Some((key, reusable.clone()));
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, reusable.clone()));
         match reusable {
             Some(program) => Ok(program),
             None => Ok(Arc::new(compile(false)?.0)),
         }
-    })
+    }
 }

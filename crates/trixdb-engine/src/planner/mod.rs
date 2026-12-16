@@ -55,7 +55,7 @@ use trixdb_ir::expr::map_bound_children;
 pub(crate) struct SqlPayload;
 
 impl PlanPayload for SqlPayload {
-    type Subquery = crate::expr::ScalarSubqueryCapture;
+    type Subquery = crate::planner::subquery::PlannedSubqueryCapture;
     type ViewEnv = LanguageState;
     type Correlated = std::sync::Arc<recursive::Member>;
     type Recursion = std::sync::Arc<recursive::RecursiveTable>;

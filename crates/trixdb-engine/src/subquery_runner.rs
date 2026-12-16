@@ -21,6 +21,7 @@ use trixdb_dialect_oracle::routine::{GET_DDL, resolve_callable};
 
 use crate::config::LanguageState;
 use crate::expr::ScalarSubqueryCapture;
+use crate::planner::subquery::PlannedSubqueryCapture;
 use crate::planner::{ReadContext, analyze_query_column_usage};
 use trixdb_ir::SubqueryRunner;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
@@ -494,8 +495,29 @@ impl<'a> DmlSubqueryEvaluator<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn new_fresh(
         captures: &[ScalarSubqueryCapture],
+        probe_txn: &Transaction,
+        frozen: &'a std::sync::Arc<FrozenReadView>,
+        catalog: &'a crate::catalog::CatalogState,
+        storage: Option<&'a Storage>,
+        config: &'a LanguageState,
+        binds: &'a [Value],
+        layout: &'a trixdb_frontend_support::bind::BindLayout,
+        cancel: &'a trixdb_core::cancel::Cancel,
+        rights: std::sync::Arc<crate::rights::RightsContext>,
+        slots: &trixdb_ir::RuntimeSlotFrame,
+    ) -> Result<Self, DbError> {
+        let wrapped: Vec<_> = captures.iter().cloned().map(Into::into).collect();
+        Self::new(
+            &wrapped, probe_txn, frozen, catalog, storage, config, binds, layout, cancel, rights,
+            slots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        captures: &[PlannedSubqueryCapture],
         probe_txn: &Transaction,
         frozen: &'a std::sync::Arc<FrozenReadView>,
         catalog: &'a crate::catalog::CatalogState,
@@ -511,10 +533,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         let mut specs = Vec::with_capacity(captures.len());
         let generation = catalog.generation();
         for capture in captures {
-            if let Some(spec) = capture
-                .compiled_spec
-                .get::<std::sync::Arc<ScalarSubquerySpec>>(generation)
-            {
+            if let Some(spec) = capture.spec(generation) {
                 specs.push(spec);
                 continue;
             }
@@ -591,11 +610,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 program,
                 simple_plan,
             });
-            if spec.program.is_some() {
-                capture
-                    .compiled_spec
-                    .set(generation, std::sync::Arc::clone(&spec));
-            }
+            capture.keep_spec(generation, &spec);
             specs.push(spec);
         }
         let n = specs.len();

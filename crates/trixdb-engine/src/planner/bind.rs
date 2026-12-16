@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use trixdb_core::Decimal;
 use trixdb_frontend_support::CatalogScope;
+use trixdb_frontend_support::expr_utils::expr_has_subquery_syntax;
 use trixdb_ir::expr::HierarchyExtras;
 use trixdb_ir::expr::{ExprKind, ExprRef, HierarchyPath, ScalarFunc, WindowOrderKey};
 use trixdb_ir::spec::{FetchCount, FetchWindow};
@@ -27,7 +28,6 @@ use trixdb_ir::spec::JoinType;
 use trixdb_ir::{Scope, ScopeColumn};
 
 use super::map_bound_children;
-use super::subquery::expr_has_subquery_syntax;
 use super::{
     LogicalPlan, LogicalQuery, LogicalSubqueryBatch, LogicalViewScan, QueryColumnUsage,
     ReadContext, analyze_query_column_usage, needed_columns_for_table,
@@ -952,7 +952,10 @@ fn bind_select<'t>(
                 ));
             }
             Some(LogicalSubqueryBatch {
-                captures: std::mem::take(&mut binder.scalar_subqueries),
+                captures: std::mem::take(&mut binder.scalar_subqueries)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
             })
         } else {
             None
@@ -1025,7 +1028,10 @@ fn bind_select<'t>(
                 "nested scalar subqueries are not supported".into(),
             ));
         }
-        let captures = std::mem::take(&mut binder.scalar_subqueries);
+        let captures = std::mem::take(&mut binder.scalar_subqueries)
+            .into_iter()
+            .map(Into::into)
+            .collect();
         if output_exprs.iter().any(contains_aggregate) {
             return Err(DbError::Unsupported(
                 "scalar subqueries in aggregate projections are not supported".into(),

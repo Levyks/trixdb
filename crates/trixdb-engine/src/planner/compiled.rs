@@ -28,7 +28,7 @@ use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockSpec, RowL
 
 use super::program::Frame;
 use super::recursive::{Member, RecursiveTable};
-use super::semijoin::SemiJoinPlan;
+use super::subquery::SemiJoinPlan;
 use super::subquery::build_subquery_evaluator;
 use super::{LogicalSubqueryBatch, PartitionScanTrace, ReadContext};
 use crate::catalog::{TableDef, ViewDef, scan_partitions_visible};
