@@ -21,7 +21,8 @@ use crate::config::CreationContext;
 pub use trixdb_catalog::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,
     PUBLIC_ID, Principal, PrincipalKind, Privilege, RESOURCE_ID, SYS_ID, SYSTEM_PRIVILEGES,
-    builtin_role_id, decode_grant_key, decode_principal, encode_principal, grant_key,
+    builtin_role_id, decode_grant_key, decode_grant_value, decode_principal,
+    encode_grant_value, encode_principal, grant_key,
     principal_key,
 };
 

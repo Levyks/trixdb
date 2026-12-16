@@ -2,7 +2,7 @@
 
 use crate::CatalogScope;
 use crate::config::CreationContextExt as _;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef as AstColumnDef,
@@ -26,7 +26,8 @@ use crate::catalog::{
     delete_partition_metadata, delete_sequence_catalog_entry, delete_synonym_catalog_entry,
     delete_table_catalog_entry, delete_table_comment, delete_table_extras,
     delete_view_catalog_entry, ensure_namespace_in_txn, persist_column_comment, persist_partition,
-    persist_sequence, persist_synonym, persist_table, persist_table_comment, persist_table_extras,
+    persist_sequence, persist_synonym, persist_table, persist_table_comment,
+    persist_table_dependencies, persist_table_extras,
     persist_view, read_sequence_state, scan_partitions, write_partition_bucket_guard,
 };
 use crate::config::LanguageState;
@@ -57,42 +58,84 @@ use trixdb_executor::{
 };
 use crate::values::convert_data_type;
 
-/// Leave exactly the tables named in `targets` carrying the `(kind, name)`
-/// dependency edge (G11.B). Each record is re-read from the transaction so that
-/// several edges changed by one statement compose.
-fn sync_dependency(
-    txn: &mut Transaction,
+/// The edges other objects draw to tables: views through their queries,
+/// triggers through their target and routines through the names in their text.
+fn external_edges(
     catalog: &CatalogState,
-    kind: DependencyKind,
-    name: &str,
-    targets: &[(String, String)],
-) -> Result<(), DbError> {
-    for table in catalog.tables() {
-        let wanted = targets
-            .iter()
-            .any(|(schema, object)| *schema == table.schema && *object == table.name);
-        let recorded = table
-            .dependencies
-            .iter()
-            .any(|edge| edge.kind == kind && edge.name == name);
-        if !wanted && !recorded {
-            continue;
-        }
-        let Some(bytes) = txn.get(0, &key_codec::meta_table_catalog_key(table.id))? else {
+) -> Result<BTreeMap<(String, String), BTreeSet<(DependencyKind, String)>>, DbError> {
+    let mut edges: BTreeMap<(String, String), BTreeSet<(DependencyKind, String)>> =
+        BTreeMap::new();
+    for view in catalog.views() {
+        let parsed = crate::definitions::view_statement(catalog, view)?;
+        let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
             continue;
         };
-        let mut updated = crate::catalog_codec::decode_table(&bytes)?;
-        if wanted {
-            updated.record_dependency(ObjectDependency {
+        for table in crate::definitions::query_tables(catalog, query, &view.creation) {
+            edges
+                .entry(table)
+                .or_default()
+                .insert((DependencyKind::View, view.qualified_name()));
+        }
+    }
+    for unit in catalog.program_units() {
+        if unit.kind == crate::catalog::ProgramUnitKind::Trigger {
+            // A trigger whose header no longer parses is reported when fired.
+            let Ok(header) = crate::trigger::header(unit) else {
+                continue;
+            };
+            let target = match header.table.as_slice() {
+                [name] => (unit.creation.schema.clone(), name.clone()),
+                [schema, name] => (schema.clone(), name.clone()),
+                _ => continue,
+            };
+            edges.entry(target).or_default().insert((
+                DependencyKind::Trigger,
+                format!("{}.{}", unit.schema, unit.name),
+            ));
+            continue;
+        }
+        let name = format!("{} {}.{}", unit.kind.object_type(), unit.schema, unit.name);
+        for table in crate::definitions::unit_tables(catalog, &unit.source, &unit.creation) {
+            edges
+                .entry(table)
+                .or_default()
+                .insert((DependencyKind::Routine, name.clone()));
+        }
+    }
+    Ok(edges)
+}
+
+/// Bring every table's dependency list in line with the objects this DDL
+/// transaction leaves behind (G11.B), whatever order they were created,
+/// replaced or dropped in. Edges are derived, so rewriting them does not
+/// advance the table's definition version.
+pub(crate) fn refresh_dependency_edges(txn: &mut Transaction) -> Result<(), DbError> {
+    let catalog = crate::catalog::Catalog::read_state(txn)?;
+    let mut edges = external_edges(&catalog)?;
+    for table in catalog.tables() {
+        let wanted = edges
+            .remove(&(table.schema.clone(), table.name.clone()))
+            .unwrap_or_default();
+        let recorded: BTreeSet<(DependencyKind, String)> = table
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind.is_external())
+            .map(|edge| (edge.kind, edge.name.clone()))
+            .collect();
+        if wanted == recorded {
+            continue;
+        }
+        let mut updated = table.as_ref().clone();
+        updated.dependencies.retain(|edge| !edge.kind.is_external());
+        for (kind, name) in wanted {
+            updated.dependencies.push(ObjectDependency {
                 kind,
-                name: name.to_string(),
+                name,
                 target_id: None,
                 definition_version: updated.definition_version,
             });
-        } else {
-            updated.remove_dependency(kind, name);
         }
-        persist_table(txn, &updated)?;
+        persist_table_dependencies(txn, &updated);
     }
     Ok(())
 }
@@ -1457,14 +1500,6 @@ pub fn create_view(
     };
     crate::catalog::ensure_namespace_in_txn(txn, &view.schema)?;
     persist_view(txn, &view)?;
-    let sources = crate::definitions::query_tables(catalog, create.query.as_ref(), &view.creation);
-    sync_dependency(
-        txn,
-        catalog,
-        DependencyKind::View,
-        &view.qualified_name(),
-        &sources,
-    )?;
     Ok(Some(view))
 }
 
@@ -2047,13 +2082,6 @@ pub fn drop_object(
                     });
                 };
                 delete_view_catalog_entry(txn, &view);
-                sync_dependency(
-                    txn,
-                    catalog,
-                    DependencyKind::View,
-                    &view.qualified_name(),
-                    &[],
-                )?;
                 delete_table_comment(txn, &view.schema, &view.name);
                 for col in &view.columns {
                     delete_column_comment(txn, &view.schema, &view.name, &col.name);
@@ -2480,7 +2508,7 @@ pub fn comment_on_table(
     if catalog.table(&schema, &name).is_none() && catalog.view(&schema, &name).is_none() {
         return Err(DbError::TableNotFound(format!("{schema}.{name}")));
     }
-    persist_table_comment(txn, &schema, &name, comment.unwrap_or(""));
+    persist_table_comment(txn, &schema, &name, comment.unwrap_or(""))?;
     Ok(())
 }
 
@@ -2515,7 +2543,7 @@ pub fn comment_on_column(
             "{schema}.{table_name}.{col_name}"
         )));
     }
-    persist_column_comment(txn, &schema, &table_name, &col_name, comment.unwrap_or(""));
+    persist_column_comment(txn, &schema, &table_name, &col_name, comment.unwrap_or(""))?;
     Ok(())
 }
 
@@ -4322,7 +4350,7 @@ fn alter_rename_column(
     if let Some(bytes) = txn.get(0, &old_comment_prefix)? {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         delete_column_comment(txn, &table.schema, &table.name, &old_name);
-        persist_column_comment(txn, &table.schema, &table.name, &new_name, &text);
+        persist_column_comment(txn, &table.schema, &table.name, &new_name, &text)?;
     }
     Ok(())
 }
@@ -4367,7 +4395,7 @@ fn alter_rename_table(
     if let Some(comment) = catalog.table_comment(&table.schema, &old_name) {
         let comment = comment.to_string();
         delete_table_comment(txn, &table.schema, &old_name);
-        persist_table_comment(txn, &table.schema, &new_name, &comment);
+        persist_table_comment(txn, &table.schema, &new_name, &comment)?;
     }
     for col in &table.columns {
         if !col.hidden
@@ -4375,7 +4403,7 @@ fn alter_rename_table(
         {
             let comment = comment.to_string();
             delete_column_comment(txn, &table.schema, &old_name, &col.name);
-            persist_column_comment(txn, &table.schema, &new_name, &col.name, &comment);
+            persist_column_comment(txn, &table.schema, &new_name, &col.name, &comment)?;
         }
     }
     txn.delete(
@@ -4463,7 +4491,6 @@ pub fn execute_oracle_ddl_command(
             ) {
                 crate::plsql::unit_invoker_rights(source)?;
             }
-            let mut trigger_target: Option<(String, String)> = None;
             if *kind == crate::catalog::ProgramUnitKind::Trigger {
                 let header = crate::plsql::parse_trigger(source)?;
                 let (table_schema, table_name) = match header.table.as_slice() {
@@ -4491,9 +4518,6 @@ pub fn execute_oracle_ddl_command(
                     return Err(DbError::Unsupported(
                         "INSTEAD OF triggers are supported for INSERT only".into(),
                     ));
-                }
-                if !on_view {
-                    trigger_target = Some((table_schema, table_name));
                 }
             }
             let parts = object_name_parts(name, config)?;
@@ -4531,7 +4555,6 @@ pub fn execute_oracle_ddl_command(
                 )));
             }
             ensure_namespace_in_txn(txn, &schema)?;
-            let dependency_name = format!("{schema}.{name}");
             // Capture the definition context and revision at creation (G13.A):
             // language/settings/schema and the stable owner identity, never
             // passwords or transaction options.
@@ -4558,15 +4581,6 @@ pub fn execute_oracle_ddl_command(
                     .map(|spec| spec.rights)
                     .unwrap_or(crate::catalog::RightsPolicy::Definer),
             };
-            if *kind != crate::catalog::ProgramUnitKind::Trigger {
-                sync_dependency(
-                    txn,
-                    catalog,
-                    DependencyKind::Routine,
-                    &format!("{} {schema}.{name}", kind.object_type()),
-                    &crate::definitions::unit_tables(catalog, source, &creation),
-                )?;
-            }
             // Only a user principal can be a definer; the embedded owner's
             // schemas have none.
             let owner_id = catalog
@@ -4587,15 +4601,6 @@ pub fn execute_oracle_ddl_command(
                     compiled: Default::default(),
                 },
             )?;
-            if *kind == crate::catalog::ProgramUnitKind::Trigger {
-                sync_dependency(
-                    txn,
-                    catalog,
-                    DependencyKind::Trigger,
-                    &dependency_name,
-                    trigger_target.as_slice(),
-                )?;
-            }
             Ok(Vec::new())
         }
         OracleDdlCommand::DropProgramUnit { kind, name } => {
@@ -4605,37 +4610,6 @@ pub fn execute_oracle_ddl_command(
                 return Err(DbError::DropTargetMissing { kind: program_unit_object_kind(*kind), name: format!("{schema}.{name}") });
             }
             crate::catalog::delete_program_unit(txn, &schema, *kind, &name);
-            if *kind != crate::catalog::ProgramUnitKind::Trigger {
-                sync_dependency(
-                    txn,
-                    catalog,
-                    DependencyKind::Routine,
-                    &format!("{} {schema}.{name}", kind.object_type()),
-                    &[],
-                )?;
-            }
-            if *kind == crate::catalog::ProgramUnitKind::PackageSpec
-                && catalog
-                    .program_unit(&schema, crate::catalog::ProgramUnitKind::PackageBody, &name)
-                    .is_some()
-            {
-                sync_dependency(
-                    txn,
-                    catalog,
-                    DependencyKind::Routine,
-                    &format!("PACKAGE BODY {schema}.{name}"),
-                    &[],
-                )?;
-            }
-            if *kind == crate::catalog::ProgramUnitKind::Trigger {
-                sync_dependency(
-                    txn,
-                    catalog,
-                    DependencyKind::Trigger,
-                    &format!("{schema}.{name}"),
-                    &[],
-                )?;
-            }
             // A unit created later under this name starts without grants.
             if matches!(
                 kind,

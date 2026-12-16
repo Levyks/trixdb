@@ -270,7 +270,7 @@ impl IndexDef {
 
 /// Kind of a table-local catalog dependency edge (G11.B). Lists are persisted
 /// with the immutable table record and published only from commit completion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DependencyKind {
     Trigger,
     Check,
@@ -282,6 +282,12 @@ pub enum DependencyKind {
 }
 
 impl DependencyKind {
+    /// Whether the edge is drawn by another catalog object rather than by the
+    /// table record itself.
+    pub fn is_external(self) -> bool {
+        matches!(self, Self::Trigger | Self::View | Self::Routine)
+    }
+
     pub fn tag(self) -> u8 {
         match self {
             Self::Trigger => 1,
@@ -485,8 +491,9 @@ impl TableDef {
 
     /// Replace one dependency edge kind from local definition records and
     /// keep the list sorted for deterministic persistence. Checks, foreign
-    /// keys and the partition spec are derivable locally; callers add
-    /// trigger/view/routine/statistics edges when those owners change.
+    /// keys and the partition spec are derived here; the DDL layer derives the
+    /// external edges once per statement. Statistics are not catalog records:
+    /// they carry the definition version they were gathered from.
     pub fn refresh_local_dependencies(&mut self) {
         self.dependencies
             .retain(|dep| !matches!(dep.kind, DependencyKind::Check | DependencyKind::ForeignKey | DependencyKind::Partition));
@@ -522,20 +529,7 @@ impl TableDef {
         self.dependencies.dedup();
     }
 
-    /// Drop one external dependency edge.
-    pub fn remove_dependency(&mut self, kind: DependencyKind, name: &str) {
-        self.dependencies
-            .retain(|existing| !(existing.kind == kind && existing.name == name));
-    }
 
-    /// Add or refresh one external dependency edge (trigger, view, routine,
-    /// statistics) without disturbing local derivations.
-    pub fn record_dependency(&mut self, dependency: ObjectDependency) {
-        self.dependencies
-            .retain(|existing| !(existing.kind == dependency.kind && existing.name == dependency.name));
-        self.dependencies.push(dependency);
-        self.refresh_local_dependencies();
-    }
 }
 
 /// Persistent definition of a read-only relational view. The defining query is
@@ -777,9 +771,9 @@ pub struct CatalogState {
     namespaces: Arc<BTreeMap<String, u64>>,
     principals: Arc<BTreeMap<String, crate::principal::Principal>>,
     /// Grant records and whether each carries its grant or admin option.
-    grants: Arc<BTreeMap<crate::principal::GrantKey, bool>>,
+    grants: Arc<BTreeMap<crate::principal::GrantKey, (bool, u64)>>,
     /// Table/view/column comments (`COMMENT ON TABLE / COLUMN`).
-    comments: Arc<BTreeMap<CommentTarget, String>>,
+    comments: Arc<BTreeMap<CommentTarget, (String, u64)>>,
     /// Oracle synonyms (`CREATE [OR REPLACE] [PUBLIC] SYNONYM`).
     synonyms: Arc<BTreeMap<(String, String), Arc<SynonymDef>>>,
     /// Stored procedures, functions, packages and triggers.
@@ -952,7 +946,17 @@ impl CatalogState {
 
     /// Every grant with whether it carries its grant or admin option.
     pub fn grants(&self) -> impl Iterator<Item = (&crate::principal::GrantKey, bool)> + '_ {
-        self.grants.iter().map(|(grant, option)| (grant, *option))
+        self.grants.iter().map(|(grant, (option, _))| (grant, *option))
+    }
+
+    /// Definition version of one grant record (0 = written before versions).
+    pub fn grant_version(&self, grant: &crate::principal::GrantKey) -> Option<u64> {
+        self.grants.get(grant).map(|(_, version)| *version)
+    }
+
+    /// Definition version of one comment record (0 = written before versions).
+    pub fn comment_version(&self, target: &CommentTarget) -> Option<u64> {
+        self.comments.get(target).map(|(_, version)| *version)
     }
 
     /// Every registered namespace in stable id-allocation order.
@@ -1022,7 +1026,7 @@ impl CatalogState {
                 schema: schema.to_string(),
                 table: table.to_string(),
             })
-            .map(String::as_str)
+            .map(|(text, _)| text.as_str())
     }
 
     /// Comment recorded via `COMMENT ON COLUMN`, if any.
@@ -1033,12 +1037,12 @@ impl CatalogState {
                 table: table.to_string(),
                 column: column.to_string(),
             })
-            .map(String::as_str)
+            .map(|(text, _)| text.as_str())
     }
 
     /// Every recorded table/view/column comment.
     pub fn comments(&self) -> impl Iterator<Item = (&CommentTarget, &str)> + '_ {
-        self.comments.iter().map(|(k, v)| (k, v.as_str()))
+        self.comments.iter().map(|(k, (text, _))| (k, text.as_str()))
     }
 
     /// Exact synonym entry in `schema`, if present.
@@ -1266,15 +1270,12 @@ impl Catalog {
         for (key, value) in scan_prefix(txn, 0, &[crate::principal::META_GRANT])? {
             grants.insert(
                 crate::principal::decode_grant_key(&key)?,
-                value.first() == Some(&1),
+                crate::principal::decode_grant_value(&value)?,
             );
         }
         let mut comments = BTreeMap::new();
         for (key, value) in scan_prefix(txn, 0, &[META_COMMENT_CATALOG])? {
-            let target = decode_comment_key(&key)?;
-            let text = String::from_utf8(value)
-                .map_err(|_| DbError::Storage("corrupt comment catalog entry".into()))?;
-            comments.insert(target, text);
+            comments.insert(decode_comment_key(&key)?, decode_comment_value(&value)?);
         }
         let mut synonyms = BTreeMap::new();
         for (key, value) in scan_prefix(txn, 0, &[META_SYNONYM_CATALOG])? {
@@ -1483,6 +1484,15 @@ pub fn persist_table(txn: &mut Transaction, table: &TableDef) -> Result<(), DbEr
     Ok(())
 }
 
+/// Rewrite a table record for a change to its derived dependency edges only:
+/// the definition, and so its version, is unchanged.
+pub fn persist_table_dependencies(txn: &mut Transaction, table: &TableDef) {
+    let mut record = table.clone();
+    record.refresh_local_dependencies();
+    let payload = crate::catalog_codec::encode_table(&record);
+    txn.put(0, key_codec::meta_table_catalog_key(record.id), payload);
+}
+
 pub fn delete_table_catalog_entry(txn: &mut Transaction, table: &TableDef) {
     txn.delete(0, key_codec::meta_table_catalog_key(table.id));
     txn.delete(
@@ -1645,21 +1655,56 @@ fn decode_comment_key(key: &[u8]) -> Result<CommentTarget, DbError> {
     }
 }
 
+/// Comment values are `[0xFF][version u64 BE][text]`. 0xFF never starts
+/// UTF-8, so a bare-text record written before versions is still read.
+const COMMENT_VERSIONED: u8 = 0xFF;
+
+fn decode_comment_value(value: &[u8]) -> Result<(String, u64), DbError> {
+    let corrupt = || DbError::Storage("corrupt comment catalog entry".into());
+    let (version, text) = match value.split_first() {
+        Some((&COMMENT_VERSIONED, rest)) => {
+            let (version, text) = rest.split_first_chunk::<8>().ok_or_else(corrupt)?;
+            (u64::from_be_bytes(*version), text)
+        }
+        _ => (0, value),
+    };
+    let text = String::from_utf8(text.to_vec()).map_err(|_| corrupt())?;
+    Ok((text, version))
+}
+
+/// Write `comment` on `target` with the next version; empty text removes it.
+fn persist_comment(
+    txn: &mut Transaction,
+    target: &CommentTarget,
+    comment: &str,
+) -> Result<(), DbError> {
+    let key = comment_catalog_key(target);
+    if comment.is_empty() {
+        txn.delete(0, key);
+        return Ok(());
+    }
+    let previous = match txn.get(0, &key)? {
+        Some(value) => decode_comment_value(&value)?.1,
+        None => 0,
+    };
+    let mut value = vec![COMMENT_VERSIONED];
+    value.extend_from_slice(&next_definition_version(previous).to_be_bytes());
+    value.extend_from_slice(comment.as_bytes());
+    txn.put(0, key, value);
+    Ok(())
+}
+
 pub fn persist_table_comment(
     txn: &mut Transaction,
     schema: &str,
     table: &str,
     comment: &str,
-) {
-    let key = comment_catalog_key(&CommentTarget::Table {
+) -> Result<(), DbError> {
+    let target = CommentTarget::Table {
         schema: schema.to_string(),
         table: table.to_string(),
-    });
-    if comment.is_empty() {
-        txn.delete(0, key);
-    } else {
-        txn.put(0, key, comment.as_bytes().to_vec());
-    }
+    };
+    persist_comment(txn, &target, comment)
 }
 
 pub fn persist_column_comment(
@@ -1668,17 +1713,13 @@ pub fn persist_column_comment(
     table: &str,
     column: &str,
     comment: &str,
-) {
-    let key = comment_catalog_key(&CommentTarget::Column {
+) -> Result<(), DbError> {
+    let target = CommentTarget::Column {
         schema: schema.to_string(),
         table: table.to_string(),
         column: column.to_string(),
-    });
-    if comment.is_empty() {
-        txn.delete(0, key);
-    } else {
-        txn.put(0, key, comment.as_bytes().to_vec());
-    }
+    };
+    persist_comment(txn, &target, comment)
 }
 
 pub fn delete_table_comment(txn: &mut Transaction, schema: &str, table: &str) {
@@ -2228,7 +2269,7 @@ pub enum CatalogDiffOp {
     DropNamespace(String),
     PutPrincipal(String, crate::principal::Principal),
     DropPrincipal(String),
-    PutGrant(crate::principal::GrantKey, bool),
+    PutGrant(crate::principal::GrantKey, bool, u64),
     DropGrant(crate::principal::GrantKey),
     PutTable(Arc<TableDef>),
     DropTable(u32),
@@ -2238,7 +2279,7 @@ pub enum CatalogDiffOp {
     DropSequence(String, String),
     PutPartition(u32, PartitionMeta),
     DropPartition(u32, u64),
-    PutComment(CommentTarget, String),
+    PutComment(CommentTarget, String, u64),
     DropComment(CommentTarget),
     PutSynonym(Arc<SynonymDef>),
     DropSynonym(String, String),
@@ -2355,7 +2396,8 @@ impl CatalogDiff {
                 let grant = crate::principal::decode_grant_key(key)?;
                 diff.ops.push(match op {
                     trixdb_storage::WriteOp::Put(payload) => {
-                        CatalogDiffOp::PutGrant(grant, payload.first() == Some(&1))
+                        let (option, version) = crate::principal::decode_grant_value(payload)?;
+                        CatalogDiffOp::PutGrant(grant, option, version)
                     }
                     trixdb_storage::WriteOp::Delete => CatalogDiffOp::DropGrant(grant),
                 });
@@ -2381,10 +2423,9 @@ impl CatalogDiff {
                 let target = decode_comment_key(key)?;
                 match op {
                     trixdb_storage::WriteOp::Put(payload) => {
-                        let text = String::from_utf8(payload.clone()).map_err(|_| {
-                            DbError::Storage("staged comment decode: invalid UTF-8".into())
-                        })?;
-                        diff.ops.push(CatalogDiffOp::PutComment(target, text));
+                        let (text, version) = decode_comment_value(payload)?;
+                        diff.ops
+                            .push(CatalogDiffOp::PutComment(target, text, version));
                     }
                     trixdb_storage::WriteOp::Delete => {
                         diff.ops.push(CatalogDiffOp::DropComment(target));
@@ -2528,14 +2569,14 @@ impl CatalogDiff {
                 CatalogDiffOp::DropPrincipal(name) => {
                     Arc::make_mut(&mut principals).remove(name);
                 }
-                CatalogDiffOp::PutGrant(grant, option) => {
-                    Arc::make_mut(&mut grants).insert(grant.clone(), *option);
+                CatalogDiffOp::PutGrant(grant, option, version) => {
+                    Arc::make_mut(&mut grants).insert(grant.clone(), (*option, *version));
                 }
                 CatalogDiffOp::DropGrant(grant) => {
                     Arc::make_mut(&mut grants).remove(grant);
                 }
-                CatalogDiffOp::PutComment(target, text) => {
-                    Arc::make_mut(&mut comments).insert(target.clone(), text.clone());
+                CatalogDiffOp::PutComment(target, text, version) => {
+                    Arc::make_mut(&mut comments).insert(target.clone(), (text.clone(), *version));
                 }
                 CatalogDiffOp::DropComment(target) => {
                     Arc::make_mut(&mut comments).remove(target);
@@ -2717,6 +2758,7 @@ mod shared_maps {
             crate::principal::Principal {
                 id: 1,
                 kind: crate::principal::PrincipalKind::User,
+                definition_version: 1,
             },
         );
         live.generation = 7;

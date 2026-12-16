@@ -1307,6 +1307,12 @@ impl Session {
                         self.poisoned = true;
                         return Err(error);
                     }
+                    // The statement's catalog writes are complete: derive the
+                    // dependency edges they leave before the DDL commits.
+                    if is_ddl && let Err(error) = crate::ddl::refresh_dependency_edges(txn) {
+                        self.discard_ddl_private_txn();
+                        return Err(error);
+                    }
                     for (table_id, rows) in stmt_churn {
                         if rows > 0 {
                             *self.pending_stat_churn.entry(table_id).or_default() += rows;
