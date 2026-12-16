@@ -20,10 +20,46 @@ use crate::values::convert_data_type;
 use super::ScalarSubqueryCapture;
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 use trixdb_ir::expr::{
-    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExtractField, FrameBound, JsonFunc, MySqlFunc,
+    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ConcatMode, ExtractField, FrameBound, JsonFunc, MySqlFunc,
     OrderedAggregate, ScalarFunc, SequenceOp, TimeUnit, TrimSide, WindowFrame, WindowFunc,
     WindowOrderKey, WindowSpec, shift_bound_columns, value_to_i64,
 };
+
+/// A bind value under the type its caller declared, when the value alone would
+/// be read as another type.
+pub(crate) fn typed_bind(value: Value, declared: Option<&DataType>) -> BoundExpr {
+    let literal = BoundExpr::Literal(value);
+    match declared {
+        Some(data_type) if literal.data_type() != *data_type => BoundExpr::Cast {
+            expr: Box::new(literal),
+            data_type: data_type.clone(),
+        },
+        _ => literal,
+    }
+}
+
+/// A placeholder compared against something is read as its value alone: the
+/// declared type matters for results, and a cast would hide the key from
+/// access planning.
+fn untype_compared_bind(ast: &Expr, bound: &mut BoundExpr) {
+    let mut ast = ast;
+    while let Expr::Nested(inner) = ast {
+        ast = inner;
+    }
+    if !matches!(ast, Expr::Value(value) if matches!(value.value, AstValue::Placeholder(_))) {
+        return;
+    }
+    match bound {
+        BoundExpr::Cast { expr, .. } if matches!(**expr, BoundExpr::Literal(_)) => {
+            let value = std::mem::replace(&mut **expr, BoundExpr::Literal(Value::Null));
+            *bound = value;
+        }
+        BoundExpr::BindSlot { data_type, .. } => {
+            *data_type = DataType::Varchar { max_len: None };
+        }
+        _ => {}
+    }
+}
 
 fn bind_like_escape_char(
     escape_char: Option<&sqlparser::ast::ValueWithSpan>,
@@ -200,6 +236,10 @@ pub struct Binder<'a> {
     /// When true, `USER` / `UID` / `LAST_INSERT_ID` / session zone compile to
     /// runtime slots resolved once from the statement frame, not literals.
     pub capture_bind_slots: bool,
+    /// With `capture_bind_slots`, also keeps MySQL `CURDATE()` and `USER()`
+    /// free of bind-time values, and leaves variable reads to the caller's
+    /// cache key, so a column default stays reusable.
+    pub(crate) slot_definition_values: bool,
     /// Set if binding observed constructs whose structure depends on the
     /// execution moment or bind value types (statement clock, temporal `+/-` bind).
     pub template_uncacheable: bool,
@@ -227,6 +267,7 @@ impl<'a> Binder<'a> {
             statement_instant: now_micros(),
             defer_binds: false,
             capture_bind_slots: false,
+            slot_definition_values: false,
             template_uncacheable: false,
         }
     }
@@ -620,6 +661,8 @@ impl<'a> Binder<'a> {
                         | BinaryOperator::Gt
                         | BinaryOperator::GtEq
                 ) {
+                    untype_compared_bind(left, &mut bound_left);
+                    untype_compared_bind(right, &mut bound_right);
                     normalize_literal(&bound_left, &mut bound_right);
                     normalize_literal(&bound_right, &mut bound_left);
                 }
@@ -662,12 +705,19 @@ impl<'a> Binder<'a> {
                 negated,
                 low,
                 high,
-            } => Ok(BoundExpr::Between {
-                expr: Box::new(self.bind(inner, scope)?),
-                negated: *negated,
-                low: Box::new(self.bind(low, scope)?),
-                high: Box::new(self.bind(high, scope)?),
-            }),
+            } => {
+                let probe = self.bind(inner, scope)?;
+                let mut lower = self.bind(low, scope)?;
+                let mut upper = self.bind(high, scope)?;
+                untype_compared_bind(low, &mut lower);
+                untype_compared_bind(high, &mut upper);
+                Ok(BoundExpr::Between {
+                    expr: Box::new(probe),
+                    negated: *negated,
+                    low: Box::new(lower),
+                    high: Box::new(upper),
+                })
+            }
             Expr::InList {
                 expr: inner,
                 list,
@@ -678,7 +728,8 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|item| self.bind(item, scope))
                     .collect::<Result<Vec<_>, _>>()?;
-                for item in &mut items {
+                for (ast, item) in list.iter().zip(&mut items) {
+                    untype_compared_bind(ast, item);
                     normalize_literal(&probe, item);
                 }
                 Ok(BoundExpr::InList {
@@ -968,7 +1019,8 @@ impl<'a> Binder<'a> {
             && matches!(self.config.dialect, Dialect::MySql)
             && let Some(variable) = name.strip_prefix("@@")
         {
-            self.template_uncacheable = true;
+            // A column default keys its cache by the value instead.
+            self.template_uncacheable |= !self.slot_definition_values;
             return Ok(BoundExpr::Literal(crate::mysql_vars::system_variable(
                 self.config,
                 variable,
@@ -980,7 +1032,7 @@ impl<'a> Binder<'a> {
             && !variable.starts_with('@')
         {
             // Reads the session's value now, so the plan is not reusable.
-            self.template_uncacheable = true;
+            self.template_uncacheable |= !self.slot_definition_values;
             return Ok(BoundExpr::Literal(crate::mysql_vars::user_variable(
                 self.config,
                 variable,
@@ -1234,7 +1286,11 @@ impl<'a> Binder<'a> {
                 if self.defer_binds {
                     return self.bind_placeholder_slot(text);
                 }
-                self.bind_value_for_placeholder(text)?
+                let value = self.bind_value_for_placeholder(text)?;
+                let declared = crate::params::BindLayout::decode_internal(text)
+                    .and_then(|id| self.layout.occurrence(id))
+                    .and_then(|occurrence| self.layout.declared_type(occurrence.slot as usize));
+                return Ok(typed_bind(value, declared));
             }
             other => {
                 return Err(DbError::Unsupported(format!(
@@ -1262,10 +1318,13 @@ impl<'a> Binder<'a> {
         let occurrence = self.layout.occurrence(id).ok_or_else(|| {
             DbError::Internal(format!("unknown bind occurrence id {id} in this statement"))
         })?;
-        Ok(BoundExpr::BindSlot {
-            index: occurrence.slot as usize,
-            data_type: DataType::Varchar { max_len: None },
-        })
+        let index = occurrence.slot as usize;
+        let data_type = self
+            .layout
+            .declared_type(index)
+            .cloned()
+            .unwrap_or(DataType::Varchar { max_len: None });
+        Ok(BoundExpr::BindSlot { index, data_type })
     }
 
     fn bind_value_for_placeholder(&mut self, text: &str) -> Result<Value, DbError> {
@@ -1321,6 +1380,10 @@ impl<'a> Binder<'a> {
             args,
         };
         Ok(Some(match (name, args.len()) {
+            ("CURDATE", 0) if self.slot_definition_values => {
+                let now = self.statement_timestamp();
+                call(MySqlFunc::Date, vec![now])
+            }
             ("CURDATE", 0) => {
                 self.template_uncacheable = true;
                 BoundExpr::Literal(Value::Timestamp(
@@ -1336,6 +1399,20 @@ impl<'a> Binder<'a> {
                 Value::Varchar(self.config.schema.to_lowercase())
             }),
             ("VERSION", 0) => BoundExpr::Literal(Value::Varchar(crate::mysql_vars::SERVER_VERSION.into())),
+            ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0)
+                if self.slot_definition_values =>
+            {
+                BoundExpr::Scalar {
+                    func: ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
+                    args: vec![
+                        BoundExpr::RuntimeSlot {
+                            slot: trixdb_ir::RuntimeSlot::User,
+                            data_type: DataType::Varchar { max_len: None },
+                        },
+                        BoundExpr::Literal(Value::Varchar("@%".into())),
+                    ],
+                }
+            }
             ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
                 self.template_uncacheable = true;
                 BoundExpr::Literal(Value::Varchar(format!("{}@%", self.config.user)))

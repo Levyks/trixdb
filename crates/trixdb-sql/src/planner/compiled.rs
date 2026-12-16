@@ -629,7 +629,7 @@ pub(super) fn view_context<'b, 't>(
         pending_stat_churn: ctx.pending_stat_churn,
         for_update: None,
         cte_rows: &[],
-        rights: ctx.rights.definer(&view.schema),
+        rights: ctx.rights.definer(&view.schema, view.creation.owner_id),
         slots: None,
     }
 }

@@ -308,12 +308,13 @@ impl CompiledTarget {
     fn compile(
         catalog: &crate::catalog::CatalogState,
         table: std::sync::Arc<TableDef>,
+        output: &crate::rights::FunctionOutput,
     ) -> Result<Self, DbError> {
         Ok(Self {
             constraints: std::sync::Arc::new(crate::constraints::TableConstraints::bind(
-                catalog, &table,
+                catalog, &table, output,
             )?),
-            virtuals: std::sync::Arc::new(VirtualColumns::compile(catalog, &table)?),
+            virtuals: std::sync::Arc::new(VirtualColumns::compile(catalog, &table, output)?),
             dependencies: std::sync::Arc::new(update_dependency_columns(&table)),
             table,
         })
@@ -325,7 +326,7 @@ impl<'a> TableWriter<'a> {
         env: &WriteEnv<'a>,
         table: std::sync::Arc<TableDef>,
     ) -> Result<Self, DbError> {
-        Self::compiled(env, CompiledTarget::compile(env.catalog, table)?)
+        Self::compiled(env, CompiledTarget::compile(env.catalog, table, &env.rights.output)?)
     }
 
     fn compiled(env: &WriteEnv<'a>, target: CompiledTarget) -> Result<Self, DbError> {
@@ -843,7 +844,7 @@ pub(crate) fn insert_tracked(
     let binds = inputs.values;
     let layout = inputs.layout;
     let returned = env.collector(insert.returning.is_some())?;
-    let program = InsertProgram::compile(catalog, config, insert)?;
+    let program = InsertProgram::compile(catalog, config, insert, &env.rights.output)?;
     let table = std::sync::Arc::clone(&program.table);
     let target_columns = &program.target_columns;
     let input_rows = insert_input_rows(
@@ -1016,6 +1017,7 @@ impl VirtualColumns {
     fn compile(
         catalog: &crate::catalog::CatalogState,
         table: &TableDef,
+        output: &crate::rights::FunctionOutput,
     ) -> Result<Self, DbError> {
         if catalog.table_extras(table.id).is_none() {
             return Ok(Self(Default::default()));
@@ -1057,11 +1059,24 @@ impl VirtualColumns {
                         version: table.definition_version,
                         column: *index,
                     };
-                    let expr =
-                        crate::definitions::column_expression(catalog, key, sql, &config)?;
                     let mut binder =
                         Binder::new(&[], &config, crate::params::BindLayout::empty());
-                    Ok((*index, binder.bind(&expr, &scope)?))
+                    let bound = crate::definitions::column_expression(catalog, key, sql, &config)
+                        .and_then(|expr| binder.bind(&expr, &scope))
+                        .map_err(|error| {
+                            crate::definitions::note_definition(
+                                output,
+                                format_args!(
+                                    "generated column {}.{}",
+                                    table.qualified_name(),
+                                    table.columns[*index].name
+                                ),
+                                sql,
+                                config.dialect,
+                                error,
+                            )
+                        })?;
+                    Ok((*index, bound))
                 })
                 .collect::<Result<Vec<_>, DbError>>()
         })?;
@@ -1118,6 +1133,7 @@ impl InsertProgram {
         catalog: &crate::catalog::CatalogState,
         config: &LanguageState,
         insert: &Insert,
+        output: &crate::rights::FunctionOutput,
     ) -> Result<Self, DbError> {
         if insert.overwrite
             || insert.partitioned.is_some()
@@ -1150,7 +1166,13 @@ impl InsertProgram {
             .table(&schema, &name)
             .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
         let target_columns = insert_target_columns(&table, insert, config)?;
-        let mut program = compile_insert_program_for_columns(table, target_columns, catalog, config)?;
+        let mut program = compile_insert_program_for_columns(
+            table,
+            target_columns,
+            catalog,
+            config,
+            output,
+        )?;
         program.offset_minutes = config.time_zone_minutes;
         Ok(program)
     }
@@ -1515,9 +1537,10 @@ fn compile_update(
     inputs: crate::params::BindInputs<'_>,
     update: &Update,
     deferred: bool,
+    output: &crate::rights::FunctionOutput,
 ) -> Result<(WriteProgram, bool), DbError> {
     let (table, scope) = single_write_table(&update.table, catalog, config)?;
-    let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table))?;
+    let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table), output)?;
     let table = std::sync::Arc::clone(&target.table);
     let mut binder = Binder::new(inputs.values, config, inputs.layout);
     binder.defer_binds = deferred;
@@ -1591,6 +1614,7 @@ fn compile_delete(
     inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
     deferred: bool,
+    output: &crate::rights::FunctionOutput,
 ) -> Result<(WriteProgram, bool), DbError> {
     let tables = match &delete.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
@@ -1601,7 +1625,7 @@ fn compile_delete(
         ));
     }
     let (table, scope) = single_write_table(&tables[0], catalog, config)?;
-    let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table))?;
+    let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table), output)?;
     let mut binder = Binder::new(inputs.values, config, inputs.layout);
     binder.defer_binds = deferred;
     binder.capture_bind_slots = deferred;
@@ -1668,7 +1692,7 @@ pub(crate) fn update_tracked(
     }
     let returned = env.collector(update.returning.is_some())?;
     let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
-        compile_update(catalog, config, inputs, update, deferred)
+        compile_update(catalog, config, inputs, update, deferred, &env.rights.output)
     })?;
     let exprs = program.instantiate(binds, config, env.slots)?;
     let WriteExprs {
@@ -1875,7 +1899,7 @@ pub(crate) fn delete_tracked(
     }
     let returned = env.collector(delete.returning.is_some())?;
     let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
-        compile_delete(catalog, config, inputs, delete, deferred)
+        compile_delete(catalog, config, inputs, delete, deferred, &env.rights.output)
     })?;
     let exprs = program.instantiate(binds, config, env.slots)?;
     let WriteExprs {
@@ -2690,8 +2714,11 @@ fn compile_insert_program_for_columns(
     target_columns: Vec<usize>,
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
+    output: &crate::rights::FunctionOutput,
 ) -> Result<InsertProgram, DbError> {
     let mut defaults = Vec::with_capacity(table.columns.len());
+    // One instant for every default of this program.
+    let clock = trixdb_core::datetime::now_micros();
     for (index, column) in table.columns.iter().enumerate() {
         if let Some(default_sql) = &column.default_sql {
             let mut creation_config = column
@@ -2703,21 +2730,31 @@ fn compile_insert_program_for_columns(
             if catalog.column_identity(table.id, &column.name).is_some() {
                 creation_config.dialect = trixdb_core::Dialect::Oracle;
             }
-            let key = DefinitionKey::Default {
-                table: table.id,
-                version: table.definition_version,
-                column: index,
-            };
-            let expr =
-                crate::definitions::column_expression(catalog, key, default_sql, &creation_config)?;
-            let mut binder =
-                Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
-            binder.allow_sequence_refs = true;
-            let bound = binder.bind(&expr, &Scope::default())?;
-            let bound = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?
-                .into_iter()
-                .next()
-                .expect("one in one out");
+            let bound = crate::definitions::bound_default(
+                catalog,
+                &table,
+                index,
+                default_sql,
+                &creation_config,
+            )
+            .and_then(|template| {
+                crate::definitions::instantiate_default(&template, &creation_config, clock)
+            })
+            .and_then(|bound| {
+                crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
+            })
+            .map_err(|error| {
+                crate::definitions::note_definition(
+                    output,
+                    format_args!("default of {}.{}", table.qualified_name(), column.name),
+                    default_sql,
+                    creation_config.dialect,
+                    error,
+                )
+            })?
+            .into_iter()
+            .next()
+            .expect("one in one out");
             defaults.push(Some(bound));
         } else {
             defaults.push(None);
@@ -2745,7 +2782,7 @@ fn compile_insert_program_for_columns(
         .iter()
         .map(|column| identity(column) == Some(IdentityGeneration::Always))
         .collect();
-    let virtuals = VirtualColumns::compile(catalog, &table)?;
+    let virtuals = VirtualColumns::compile(catalog, &table, output)?;
     let auto = table.columns.iter().enumerate().find_map(|(index, column)| {
         let identity = catalog
             .column_identity(table.id, &column.name)
@@ -3081,6 +3118,7 @@ pub(crate) fn merge_tracked(
                     target_cols,
                     env.catalog,
                     config,
+                    &env.rights.output,
                 )?;
                 let MergeInsertKind::Values(values) = &ins.kind else {
                     return Err(DbError::Unsupported(
@@ -3730,10 +3768,11 @@ fn compile_multi_into(
     binder: &mut Binder<'_>,
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
+    output: &crate::rights::FunctionOutput,
 ) -> Result<CompiledMultiInto, DbError> {
     let table = resolve_table_by_name(&into.table, catalog, config)?;
     let target_cols = resolve_target_columns(&table, &into.columns, config)?;
-    let program = compile_insert_program_for_columns(table, target_cols, catalog, config)?;
+    let program = compile_insert_program_for_columns(table, target_cols, catalog, config, output)?;
     let values = match &into.values {
         None => {
             if source_scope.columns.len() != program.target_columns.len() {
@@ -3867,6 +3906,7 @@ pub(crate) fn try_execute_insert_all(
                     &mut binder,
                     env.catalog,
                     config,
+                    &env.rights.output,
                 )?);
             }
             CompiledPlan::Unconditional(compiled)
@@ -3888,6 +3928,7 @@ pub(crate) fn try_execute_insert_all(
                         &mut binder,
                         env.catalog,
                         config,
+                        &env.rights.output,
                     )?);
                 }
                 whens.push((cond, compiled));
@@ -3900,6 +3941,7 @@ pub(crate) fn try_execute_insert_all(
                     &mut binder,
                     env.catalog,
                     config,
+                    &env.rights.output,
                 )?);
             }
             CompiledPlan::Conditional {

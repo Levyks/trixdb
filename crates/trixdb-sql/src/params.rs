@@ -70,6 +70,10 @@ pub struct BindLayout {
     pub occurrences: Vec<Occurrence>,
     /// Number of values a caller must supply: one past the largest slot.
     pub arity: usize,
+    /// Types the caller declared, by slot, for one typed preparation or
+    /// execution (G19.A); empty otherwise. The binder reads placeholders under
+    /// them, so every expression over a bind is typed from them.
+    pub declared: Vec<Option<trixdb_core::DataType>>,
 }
 
 impl BindLayout {
@@ -80,8 +84,14 @@ impl BindLayout {
         static EMPTY: BindLayout = BindLayout {
             occurrences: Vec::new(),
             arity: 0,
+            declared: Vec::new(),
         };
         &EMPTY
+    }
+
+    /// The type the caller declared for `slot`.
+    pub fn declared_type(&self, slot: usize) -> Option<&trixdb_core::DataType> {
+        self.declared.get(slot).and_then(Option::as_ref)
     }
 
     /// Look up an occurrence by its internal id.
@@ -475,7 +485,11 @@ pub fn scan_tokens(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<ScannedState
 
     Ok(ScannedStatement {
         tokens: out,
-        layout: BindLayout { occurrences, arity },
+        layout: BindLayout {
+            occurrences,
+            arity,
+            declared: Vec::new(),
+        },
     })
 }
 

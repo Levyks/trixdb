@@ -4,7 +4,7 @@ Traces at code revision `e115b7c`, updated where the second round (`round2-ir`, 
 
 ## A. Prepared read and generic query
 
-- **Point and index-range reads.** `Database::session_with` -> `Session::prepare` (`trixdb-sql/src/session/prepared.rs`: parse, `QueryProgram::compile_body`, `QueryProgram::direct_select`, `Validity`) -> `execute_prepared` -> validity rechecked on the pinned cut -> `planner::direct::{execute_snapshot, execute_txn}` -> `trixdb_executor::{read_row_bytes_with, unique_index_row_key, IndexWalk}`. A text statement derives its `DirectPlan` once per cache entry (`planner::direct::compile`).
+- **Point and index-range reads.** `Database::session_with` -> `Session::prepare` (`trixdb-sql/src/session/prepared.rs`: parse, `QueryProgram::compile_body`, `QueryProgram::direct_select`, `Validity`) -> `execute_prepared` -> validity rechecked on the pinned cut -> `planner::direct::{execute_snapshot, execute_txn}` -> `trixdb_executor::{read_row_bytes_with, unique_index_row_key, IndexWalk}`. A text statement derives its `DirectPlan` once per cache entry (`planner::direct::compile`). Declared bind types (`prepare_typed`, or an execution whose values would be read as other types) take no direct plan; such an execution is bound again from the parsed statement.
 - **Everything else.** `execute_statement` -> `PreparedQuery::plan` -> `planner/program.rs::QueryProgram` (physical plan compiled once per `PlanKey`) -> `planner/compiled.rs::open_query` -> `trixdb_executor::build_query_executor` -> volcano operators -> `QueryCursor::streaming(..).tracked(..).owned_by(..)`.
 - **Removed.** Per-execution logical-template instantiation, the thread-local evaluation guard, the materializing simple-select path.
 - **Remaining.** Some shapes are still planned from the AST each time; lowering is still in `trixdb-sql`. `prepare` describes a query from its compiled program and probe-plans only queries that have none.
@@ -35,7 +35,7 @@ Traces at code revision `e115b7c`, updated where the second round (`round2-ir`, 
 
 Embedded: `Database` -> `Engine` -> `Session`; `typed::query_*` -> `query_statement_ref`; `fetch_bounded` and `execute_many_stream` bound memory.
 
-**Remaining.** LOB locators only for compact thin TNS clients; typed bind metadata not kept past validation; TNS describes raw text while execute renumbers binds (sparse `:2`, `:4` labels may differ); TNS batch errors carry the row only in text.
+**Remaining.** LOB locators only for compact thin TNS clients; declared bind types reach the binder only when a value would be read as another type; TNS describes raw text while execute renumbers binds (sparse `:2`, `:4` labels may differ); TNS batch errors carry the row only in text.
 
 ## E. Dependencies, gaps and deferred checks
 

@@ -455,7 +455,10 @@ impl Session {
         layout: &crate::params::BindLayout,
         pinned: &crate::catalog::CatalogState,
     ) -> Option<Arc<DirectPlan>> {
-        if self.instrumentation.controls.disable_cache || self.instrumentation.controls.generic_only
+        if self.instrumentation.controls.disable_cache
+            || self.instrumentation.controls.generic_only
+            // A direct plan reads bind values without their declared types.
+            || !layout.declared.is_empty()
         {
             return None;
         }
@@ -505,6 +508,26 @@ impl Session {
     }
 
     pub fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
+        self.prepare_declared(sql, Vec::new())
+    }
+
+    /// Prepare with the bind types the caller will declare, given as sample
+    /// parameters (their values are not read). The description then types
+    /// every column computed from a bind, including a bind projected as it is,
+    /// which has no type of its own.
+    pub fn prepare_typed(
+        &mut self,
+        sql: &str,
+        params: &[crate::prepared::BoundParam],
+    ) -> Result<crate::prepared::Prepared, DbError> {
+        self.prepare_declared(sql, declared_types(params))
+    }
+
+    fn prepare_declared(
+        &mut self,
+        sql: &str,
+        declared: Vec<Option<trixdb_core::DataType>>,
+    ) -> Result<crate::prepared::Prepared, DbError> {
         self.begin_call();
         use crate::prepared::{
             ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
@@ -522,7 +545,20 @@ impl Session {
                 statements.len()
             )));
         }
-        let parsed = self.parse_statement_cached(&statements[0], &statements[0])?;
+        let mut parsed = self.parse_statement_cached(&statements[0], &statements[0])?;
+        let typed = declared.iter().any(Option::is_some);
+        if typed {
+            if declared.len() != parsed.bind_layout.arity {
+                return Err(DbError::TypeMismatch(format!(
+                    "statement has {} parameters, but {} types were declared",
+                    parsed.bind_layout.arity,
+                    declared.len()
+                )));
+            }
+            let mut declaring = parsed.as_ref().clone();
+            declaring.bind_layout.declared = declared;
+            parsed = Arc::new(declaring);
+        }
         let mut parameters: Vec<ParameterMeta> = (0..parsed.bind_layout.arity)
             .map(|position| ParameterMeta {
                 position,
@@ -653,6 +689,8 @@ impl Session {
                 prepared_simple = program
                     .as_ref()
                     .and_then(|program| program.direct_select())
+                    // A direct plan reads bind values without their declared types.
+                    .filter(|_| !typed)
                     .map(Arc::new);
                 prepared_program = program;
                 drop(probe);
@@ -714,6 +752,11 @@ impl Session {
             }
         }
         super::bind_types::infer(&parsed, &self.language, &pin, &mut parameters);
+        for meta in &mut parameters {
+            if meta.data_type.is_none() {
+                meta.data_type = parsed.bind_layout.declared_type(meta.position).cloned();
+            }
+        }
         let fingerprint = ContextFingerprint::from_config(&self.language);
         let bind_types = parameters
             .iter()
@@ -754,15 +797,25 @@ impl Session {
         params: &[crate::prepared::BoundParam],
     ) -> Result<crate::prepared::Execution, DbError> {
         let values = admit_bound_params(stmt.describe(), params)?;
-        let mut execution = self.execute_prepared(stmt, &values)?;
-        if let crate::prepared::Outcome::Rows(cursor) = &mut execution.outcome {
-            for (column, data_type) in
-                declared_projection_types(&stmt.inner.parsed, params)
-            {
-                cursor.declare_column_type(column, data_type);
-            }
+        let projects = matches!(
+            stmt.describe().kind,
+            crate::prepared::StatementKind::Query
+                | crate::prepared::StatementKind::MutationReturning
+        );
+        let declared = declared_types(params);
+        // Only a value that would be read as another type than declared needs
+        // to be bound again for it; the rest runs the compiled artifacts.
+        let retyped = projects
+            && declared.iter().zip(&values).any(|(data_type, value)| {
+                data_type.as_ref().is_some_and(|data_type| {
+                    trixdb_ir::expr::BoundExpr::Literal(value.clone()).data_type() != *data_type
+                })
+            });
+        if retyped {
+            self.execute_prepared_as(stmt, &values, declared)
+        } else {
+            self.execute_prepared(stmt, &values)
         }
-        Ok(execution)
     }
 
     /// Execute a prepared row query after row-only preflight, returning its
@@ -1052,50 +1105,17 @@ pub fn validate_bound_params(
     Ok(())
 }
 
-/// Result columns that project a bind unchanged, with the type the caller
-/// declared for it (G19.A). Positions after a wildcard are unknown here and
-/// keep the type the value implies.
-fn declared_projection_types(
-    parsed: &crate::parser::ParsedStatement,
-    params: &[crate::prepared::BoundParam],
-) -> Vec<(usize, trixdb_core::DataType)> {
-    use sqlparser::ast::{Expr, SelectItem, SetExpr, Value as SqlValue};
-    let Statement::Query(query) = &parsed.statement else {
-        return Vec::new();
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return Vec::new();
-    };
-    let mut declared = Vec::new();
-    for (column, item) in select.projection.iter().enumerate() {
-        let mut expr = match item {
-            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
-            _ => break,
-        };
-        while let Expr::Nested(inner) = expr {
-            expr = inner;
-        }
-        let Expr::Value(value) = expr else {
-            continue;
-        };
-        let SqlValue::Placeholder(text) = &value.value else {
-            continue;
-        };
-        let Some(param) = crate::params::BindLayout::decode_internal(text)
-            .and_then(|id| parsed.bind_layout.occurrence(id))
-            .and_then(|occurrence| params.get(occurrence.slot as usize))
-        else {
-            continue;
-        };
-        let data_type = param
-            .data_type
-            .clone()
-            .or_else(|| param.null_domain.as_ref().map(domain_data_type));
-        if let Some(data_type) = data_type {
-            declared.push((column, data_type));
-        }
-    }
-    declared
+/// The type each parameter declares, by slot.
+fn declared_types(params: &[crate::prepared::BoundParam]) -> Vec<Option<trixdb_core::DataType>> {
+    params
+        .iter()
+        .map(|param| {
+            param
+                .data_type
+                .clone()
+                .or_else(|| param.null_domain.as_ref().map(domain_data_type))
+        })
+        .collect()
 }
 
 /// The wire type that carries a typed NULL of `domain`.

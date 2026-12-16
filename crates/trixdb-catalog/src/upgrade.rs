@@ -571,6 +571,9 @@ pub fn upgrade_catalog_copy(
     if let Some(kind) = state.contents_difference(&committed) {
         return Err(failed(format_args!("the committed {kind} differ")));
     }
+    // Only now, with the copy proved equal, give records without an owner id
+    // the real one.
+    crate::catalog::assign_missing_owners(dest, &committed)?;
     inspect_catalog(dest)
 }
 

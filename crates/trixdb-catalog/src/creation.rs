@@ -118,6 +118,8 @@ impl RightsPolicy {
 pub enum DefinitionKey {
     View { id: u32, version: u64 },
     Default { table: u32, version: u64, column: usize },
+    /// The bound forms of one column default, per caller setting.
+    BoundDefault { table: u32, version: u64, column: usize },
     Generated { table: u32, version: u64, column: usize },
     /// The bound CHECK predicates of one table version.
     BoundChecks { table: u32, version: u64 },

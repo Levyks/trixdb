@@ -870,7 +870,8 @@ pub struct Span {
 /// A stored definition a condition left on its way to the outer caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinitionFrame {
-    /// `SCHEMA.NAME` of the definition.
+    /// `SCHEMA.NAME` of the definition; a table expression is named with its
+    /// kind (`default of SCHEMA.TABLE.COLUMN`).
     pub definition: String,
     /// The failing statement in the definition's stored source, when known.
     pub span: Option<Span>,

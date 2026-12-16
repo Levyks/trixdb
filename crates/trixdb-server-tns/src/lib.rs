@@ -415,6 +415,12 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
         handshake_timeout: options.handshake_timeout,
         db_unique_name: options.db_unique_name,
         service_name: options.service_name,
+        // Client delivery of a stage profile: the sibling writes the socket.
+        write_observer: trixdb_core::stage::ENABLED.then(|| {
+            Arc::new(|elapsed| {
+                trixdb_core::stage::record(trixdb_core::stage::Stage::Sink, elapsed);
+            }) as tnswire::tns::WriteObserver
+        }),
         ..Default::default()
     };
     let limits = TrixdbLimits {

@@ -209,7 +209,10 @@ impl Engine {
     }
 
     pub fn new_with_options(storage: Storage, options: EngineOptions) -> Result<Self, DbError> {
-        let catalog = Catalog::load(&storage)?;
+        let mut catalog = Catalog::load(&storage)?;
+        if crate::catalog::assign_missing_owners(&storage, &catalog.pin())? != 0 {
+            catalog = Catalog::load(&storage)?;
+        }
         Ok(Self::with_catalog(storage, options, catalog))
     }
 

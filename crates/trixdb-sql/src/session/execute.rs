@@ -233,7 +233,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         let frame = self
             .authorized
             .context()
-            .trigger_frame(&unit.schema, &unit.creation);
+            .trigger_frame(&unit.schema, unit.owner_id, &unit.creation);
         let (output, sequence_currval) = {
             let mut nested = self.env.nested.borrow_mut();
             (
@@ -1525,6 +1525,21 @@ impl Session {
         self.execute_prepared_inner(stmt, args)
     }
 
+    /// [`Self::execute_prepared`] with the binds read under `declared` types.
+    /// The handle's compiled artifacts assume other types, so the statement is
+    /// bound again from its parsed form.
+    pub(super) fn execute_prepared_as(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        args: &[Value],
+        declared: Vec<Option<trixdb_core::DataType>>,
+    ) -> Result<crate::prepared::Execution, DbError> {
+        self.begin_call();
+        self.forget_origin();
+        self.repair_pending_statement()?;
+        self.execute_prepared_declared(stmt, args, declared)
+    }
+
     /// Execute a prepared handle with owned binds. A NULL keeps the domain
     /// the caller supplied and is checked against the handle's parameter
     /// metadata before any side effect. The value stored for the cell is
@@ -1646,20 +1661,35 @@ impl Session {
         stmt: &crate::prepared::Prepared,
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
+        self.execute_prepared_declared(stmt, args, Vec::new())
+    }
+
+    /// An empty `declared` runs the handle as prepared.
+    fn execute_prepared_declared(
+        &mut self,
+        stmt: &crate::prepared::Prepared,
+        args: &[Value],
+        declared: Vec<Option<trixdb_core::DataType>>,
+    ) -> Result<crate::prepared::Execution, DbError> {
         self.validate_handle(stmt)?;
         let compiled = &stmt.inner;
         check_exact_bind_arity(compiled.parsed.bind_layout.arity, args)?;
-        let result = self.execute_parsed_core_with(
-            &compiled.sql,
-            Arc::clone(&compiled.parsed),
-            args,
-            Precompiled {
-                usage: compiled.column_usage.clone(),
-                plan: compiled.simple_plan.clone(),
-                program: compiled.query_program.clone(),
-                validity: Some(compiled.validity.clone()),
-            },
-        )?;
+        let mut parsed = Arc::clone(&compiled.parsed);
+        let mut precompiled = Precompiled {
+            usage: compiled.column_usage.clone(),
+            plan: compiled.simple_plan.clone(),
+            program: compiled.query_program.clone(),
+            validity: Some(compiled.validity.clone()),
+        };
+        if !declared.is_empty() {
+            let mut declaring = parsed.as_ref().clone();
+            declaring.bind_layout.declared = declared;
+            parsed = Arc::new(declaring);
+            precompiled.plan = None;
+            precompiled.program = None;
+        }
+        let result =
+            self.execute_parsed_core_with(&compiled.sql, parsed, args, precompiled)?;
         let status = crate::prepared::SessionStatus {
             in_transaction: self.txn.is_some(),
             autocommit: self.effective_autocommit(),
@@ -2127,9 +2157,13 @@ impl Session {
             self.authorize(permit, &pinned, parsed)
                 .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         }
-        let program = crate::dml::InsertProgram::compile(&pinned, &self.language, insert).map_err(
-            |error| crate::prepared::BatchFailure::new(0, error),
-        )?;
+        let program = crate::dml::InsertProgram::compile(
+            &pinned,
+            &self.language,
+            insert,
+            &self.function_output,
+        )
+        .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         // Hidden rowids allocate in one block for the whole batch, exactly as
         // a multi-row VALUES statement allocates once per statement.
         let first_rowid = if program.needs_rowid && !rows.is_empty() {
@@ -2161,8 +2195,12 @@ impl Session {
             )
         {
             use crate::dml::InputCell;
-            let mut constraints = crate::constraints::Statement::new(&pinned, &program.table)
-                .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
+            let mut constraints = crate::constraints::Statement::new(
+                &pinned,
+                &program.table,
+                &self.function_output,
+            )
+            .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
             let has_partitions = program.table.partition.is_some();
             let empty_as_null = self.language.empty_string_as_null;
             let mut input: Vec<InputCell> = Vec::with_capacity(batch_cells.len());
@@ -2270,8 +2308,12 @@ impl Session {
             }
             return Ok(affected);
         }
-        let mut constraints = crate::constraints::Statement::new(&pinned, &program.table)
-            .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
+        let mut constraints = crate::constraints::Statement::new(
+            &pinned,
+            &program.table,
+            &self.function_output,
+        )
+        .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         let mut affected = 0u64;
         for (index, args) in rows.iter().enumerate() {
             // Cancellation + executor fairness at the batch level (G): the

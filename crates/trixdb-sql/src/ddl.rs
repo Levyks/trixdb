@@ -1226,7 +1226,11 @@ pub fn create_table_as_select(
         } else {
             None
         };
-        let mut stmt_constraints = crate::constraints::Statement::new(catalog, &table)?;
+        let mut stmt_constraints = crate::constraints::Statement::new(
+            catalog,
+            &table,
+            &Default::default(),
+        )?;
         for (row_idx, src_row) in rows.into_iter().enumerate() {
             let mut phys_row = Vec::with_capacity(table.columns.len());
             let mut src_iter = src_row.values.into_iter();
@@ -3595,7 +3599,11 @@ fn alter_add_constraints(
                 // Validate existing rows against the new check constraint.
                 let rows = scan_all_table_rows_raw(txn, table)?;
                 if !rows.is_empty() {
-                    let mut stmt = crate::constraints::Statement::new(catalog, &temp)?;
+                    let mut stmt = crate::constraints::Statement::new(
+                        catalog,
+                        &temp,
+                        &Default::default(),
+                    )?;
                     for (_, _, values) in &rows {
                         stmt.row_written(values)?;
                     }
@@ -3641,7 +3649,11 @@ fn alter_add_constraints(
                 temp.foreign_keys.push(new_fk.clone());
                 let rows = scan_all_table_rows_raw(txn, table)?;
                 if !rows.is_empty() {
-                    let mut stmt = crate::constraints::Statement::new(catalog, &temp)?;
+                    let mut stmt = crate::constraints::Statement::new(
+                        catalog,
+                        &temp,
+                        &Default::default(),
+                    )?;
                     for (_, _, values) in &rows {
                         stmt.row_written(values)?;
                     }

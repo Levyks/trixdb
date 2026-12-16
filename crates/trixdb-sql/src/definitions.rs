@@ -2,23 +2,30 @@
 //!
 //! Parsing depends only on a definition's own text and creation language, so
 //! the parsed forms are kept with the catalog (`CatalogState::definitions`) or
-//! with the definition object itself. Binding stays per statement. References
+//! with the definition object itself, as are bound checks, generated columns
+//! and column defaults. Views are bound per statement. References
 //! are read from the parsed text and resolved against the cut that asks, so a
 //! dependency that is dropped and created again is simply found again.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use sqlparser::ast::{Expr, ObjectName, Query, Statement, Visit, Visitor};
-use sqlparser::dialect::OracleDialect;
+use sqlparser::ast::{
+    Expr, ObjectName, Query, Statement, Visit, Visitor, visit_expressions,
+};
+use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::tokenizer::{Token, Tokenizer};
-use trixdb_core::DbError;
+use trixdb_core::{DbError, Dialect, Span};
+use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::{RuntimeSlotFrame, Scope};
 
 use crate::catalog::{
     CatalogState, DefinitionKey, ProgramUnitDef, ProgramUnitKind, TableDef, ViewDef,
 };
 use crate::config::{CreationContext, CreationContextExt as _, LanguageState};
+use crate::expr::Binder;
 use crate::parser::{ParsedStatement, parse_statement};
 
 /// The parsed query of a stored view.
@@ -45,6 +52,245 @@ pub(crate) fn column_expression(
     catalog
         .definitions()
         .get_or_try_init(key, || crate::dml::parse_default_expr(sql, config))
+}
+
+/// Name the definition a bind failure of stored text came out of, in the
+/// statement's definition chain (G13.B). The condition is returned unchanged,
+/// so it keeps its vendor code. Failures that are not the definition's fault
+/// name nothing: a conflict restarts the statement.
+pub(crate) fn note_definition(
+    output: &crate::rights::FunctionOutput,
+    definition: std::fmt::Arguments<'_>,
+    sql: &str,
+    dialect: Dialect,
+    error: DbError,
+) -> DbError {
+    if !matches!(
+        error,
+        DbError::Storage(_)
+            | DbError::Internal(_)
+            | DbError::SerializationConflict
+            | DbError::Partition(_)
+    ) {
+        output.note_origin(trixdb_core::DefinitionFrame {
+            definition: definition.to_string(),
+            span: Some(source_span(sql, dialect, &error)),
+        });
+    }
+    error
+}
+
+/// Where in a definition's stored `sql` a bind failure points: the first token
+/// spelling the table or column the error reports missing, else the whole text.
+pub(crate) fn source_span(sql: &str, dialect: Dialect, error: &DbError) -> Span {
+    let whole = Span {
+        start: 0,
+        end: u32::try_from(sql.len()).unwrap_or(u32::MAX),
+    };
+    let missing = match error {
+        DbError::ColumnNotFound(name) | DbError::TableNotFound(name) => {
+            name.rsplit('.').next().unwrap_or(name)
+        }
+        _ => return whole,
+    };
+    let tokens = match dialect {
+        Dialect::MySql => Tokenizer::new(&MySqlDialect {}, sql).tokenize_with_location(),
+        Dialect::Oracle => Tokenizer::new(&OracleDialect {}, sql).tokenize_with_location(),
+    };
+    let Ok(tokens) = tokens else {
+        return whole;
+    };
+    tokens
+        .iter()
+        .find_map(|token| {
+            let Token::Word(word) = &token.token else {
+                return None;
+            };
+            if !word.value.eq_ignore_ascii_case(missing) {
+                return None;
+            }
+            let start = byte_offset(sql, token.span.start.line, token.span.start.column)?;
+            let end = byte_offset(sql, token.span.end.line, token.span.end.column)?;
+            Some(Span {
+                start: u32::try_from(start).ok()?,
+                end: u32::try_from(end).ok()?,
+            })
+        })
+        .unwrap_or(whole)
+}
+
+/// The byte offset of a tokenizer position: lines and columns count from one,
+/// columns in characters.
+fn byte_offset(sql: &str, line: u64, column: u64) -> Option<usize> {
+    let skip = usize::try_from(line.checked_sub(1)?).ok()?;
+    let line_start: usize = sql.split_inclusive('\n').take(skip).map(str::len).sum();
+    let rest = &sql[line_start..];
+    let column = usize::try_from(column.checked_sub(1)?).ok()?;
+    Some(
+        line_start
+            + rest
+                .char_indices()
+                .nth(column)
+                .map_or(rest.len(), |(at, _)| at),
+    )
+}
+
+/// What a bound column default was built from: its text and everything of the
+/// caller's binding reads.
+#[derive(PartialEq)]
+struct DefaultSettings {
+    sql: String,
+    dialect: Dialect,
+    schema: String,
+    empty_string_as_null: bool,
+    user: String,
+    user_id: u64,
+    date_format: Option<String>,
+    timestamp_format: Option<String>,
+    time_zone_minutes: i16,
+    time_zone_region: Option<String>,
+    /// The MySQL variables the text reads, with their typed values: they are
+    /// folded into the bound form.
+    variables: Vec<String>,
+}
+
+/// The current value of every MySQL user or system variable `expr` reads.
+fn variable_values(expr: &Expr, config: &LanguageState) -> Result<Vec<String>, DbError> {
+    let mut values = Vec::new();
+    if config.dialect != Dialect::MySql {
+        return Ok(values);
+    }
+    let failed = visit_expressions(expr, |node| {
+        let Expr::Identifier(ident) = node else {
+            return ControlFlow::Continue(());
+        };
+        if ident.quote_style.is_some() {
+            return ControlFlow::Continue(());
+        }
+        let name = crate::ident::normalize_ident(ident, config.dialect);
+        let value = if let Some(variable) = name.strip_prefix("@@") {
+            match crate::mysql_vars::system_variable(config, variable) {
+                Ok(value) => value,
+                Err(error) => return ControlFlow::Break(error),
+            }
+        } else if let Some(variable) = name.strip_prefix('@') {
+            crate::mysql_vars::user_variable(config, variable)
+        } else {
+            return ControlFlow::Continue(());
+        };
+        values.push(format!("{name}={value:?}"));
+        ControlFlow::Continue(())
+    });
+    match failed {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(values),
+    }
+}
+
+/// Distinct caller settings one column default is kept bound for.
+const MAX_DEFAULT_SETTINGS: usize = 16;
+
+#[derive(Default)]
+struct BoundDefaults(Mutex<Vec<(DefaultSettings, Arc<BoundExpr>)>>);
+
+/// The default of one column bound under `config`, kept in the catalog under
+/// the table's version and the caller settings (G13.B). Clock and identity
+/// reads are left as runtime slots, which [`instantiate_default`] fills for
+/// each statement, and MySQL variables are part of the key. A form that folds
+/// any other session value is not kept.
+pub(crate) fn bound_default(
+    catalog: &CatalogState,
+    table: &TableDef,
+    column: usize,
+    sql: &str,
+    config: &LanguageState,
+) -> Result<Arc<BoundExpr>, DbError> {
+    let version = table.definition_version;
+    let parsed = column_expression(
+        catalog,
+        DefinitionKey::Default {
+            table: table.id,
+            version,
+            column,
+        },
+        sql,
+        config,
+    )?;
+    let settings = DefaultSettings {
+        variables: variable_values(&parsed, config)?,
+        sql: sql.to_string(),
+        dialect: config.dialect,
+        schema: config.schema.clone(),
+        empty_string_as_null: config.empty_string_as_null,
+        user: config.user.clone(),
+        user_id: config.user_id,
+        date_format: config.date_format.clone(),
+        timestamp_format: config.timestamp_format.clone(),
+        time_zone_minutes: config.time_zone_minutes,
+        time_zone_region: config.time_zone_region.clone(),
+    };
+    let key = DefinitionKey::BoundDefault {
+        table: table.id,
+        version,
+        column,
+    };
+    let cache = catalog
+        .definitions()
+        .get_or_try_init(key, || Ok::<_, DbError>(BoundDefaults::default()))?;
+    let stored = cache
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(known, _)| *known == settings)
+        .map(|(_, bound)| Arc::clone(bound));
+    if let Some(bound) = stored {
+        return Ok(bound);
+    }
+    let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
+    binder.allow_sequence_refs = true;
+    binder.capture_bind_slots = true;
+    binder.slot_definition_values = true;
+    let bound = Arc::new(binder.bind(&parsed, &Scope::default())?);
+    if !binder.template_uncacheable {
+        let mut entries = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= MAX_DEFAULT_SETTINGS {
+            entries.clear();
+        }
+        entries.push((settings, Arc::clone(&bound)));
+    }
+    Ok(bound)
+}
+
+/// A bound default with the values of this statement: `clock` is its instant,
+/// the rest comes from `config`, which is read only if the default needs it.
+pub(crate) fn instantiate_default(
+    expr: &BoundExpr,
+    config: &LanguageState,
+    clock: i64,
+) -> Result<BoundExpr, DbError> {
+    fn fill(
+        expr: BoundExpr,
+        frame: &OnceCell<RuntimeSlotFrame>,
+        config: &LanguageState,
+        clock: i64,
+    ) -> Result<BoundExpr, DbError> {
+        match expr {
+            BoundExpr::RuntimeSlot { slot, .. } => {
+                let frame = frame.get_or_init(|| {
+                    let mut frame = crate::session::execute::capture_runtime_frame(config);
+                    frame.clock_micros = clock;
+                    frame.clock_offset_minutes = config.offset_at(clock);
+                    frame
+                });
+                Ok(BoundExpr::Literal(frame.resolve(&slot)))
+            }
+            other => trixdb_ir::expr::map_bound_children(other, |child| {
+                fill(child, frame, config, clock)
+            }),
+        }
+    }
+    fill(expr.clone(), &OnceCell::new(), config, clock)
 }
 
 /// What a bound form of a table's stored expressions was built from. A
@@ -212,7 +458,7 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
         pending_stat_churn: None,
         for_update: None,
         cte_rows: &[],
-        rights: ctx.rights.definer(&view.schema),
+        rights: ctx.rights.definer(&view.schema, view.creation.owner_id),
         slots: None,
     };
     let usage = crate::planner::analyze_query_column_usage(query, config.dialect);

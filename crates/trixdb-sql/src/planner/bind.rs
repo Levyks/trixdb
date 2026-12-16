@@ -2197,7 +2197,11 @@ fn bind_table_factor<'t>(
                 // Every kind of failure names the view it came out of.
                 ctx.rights.output.note_origin(trixdb_core::DefinitionFrame {
                     definition: view.qualified_name(),
-                    span: None,
+                    span: Some(crate::definitions::source_span(
+                        &view.query_sql,
+                        view.creation.dialect,
+                        &error,
+                    )),
                 });
                 invalid_view_error(&view, error)
             })?

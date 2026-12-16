@@ -316,7 +316,11 @@ impl<'a> Frame<'a> {
     }
 
     fn fill(&self, expr: BoundExpr) -> Result<BoundExpr, DbError> {
-        if let BoundExpr::BindSlot { index, .. } = expr {
+        if let BoundExpr::BindSlot {
+            index,
+            ref data_type,
+        } = expr
+        {
             let Some(raw) = self.binds.get(index) else {
                 return Err(DbError::TypeMismatch(format!(
                     "bind requires value at index {index}, but only {} values were supplied",
@@ -329,7 +333,9 @@ impl<'a> Frame<'a> {
                 }
                 other => other.clone(),
             };
-            return Ok(BoundExpr::Literal(normalized));
+            // A slot carries a type only when the caller declared one.
+            let declared = (*data_type != (trixdb_core::DataType::Varchar { max_len: None })).then_some(data_type);
+            return Ok(crate::expr::typed_bind(normalized, declared));
         }
         if let BoundExpr::Outer { index, .. } = expr {
             let value = self.outer.get(index).cloned().ok_or_else(|| {

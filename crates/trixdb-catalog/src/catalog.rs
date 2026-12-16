@@ -1548,6 +1548,97 @@ fn stamp_owner(
     Ok(())
 }
 
+/// Give every stored definition of `schema` that has no owner id the id of the
+/// user who owns the schema now (G13.A), so that running it never resolves the
+/// definer by name. `state` holds the definitions as committed. Definitions are
+/// unchanged otherwise, so their versions stay. Returns how many records were
+/// rewritten.
+pub fn assign_definition_owner(
+    txn: &mut Transaction,
+    state: &CatalogState,
+    schema: &str,
+    owner_id: u64,
+) -> Result<usize, DbError> {
+    fn take(creation: &mut crate::creation::CreationContext, owner_id: u64) -> bool {
+        let missing = creation.owner_id == 0;
+        if missing {
+            creation.owner_id = owner_id;
+        }
+        missing
+    }
+    let mut written = 0;
+    for table in state.tables().filter(|table| table.schema == schema) {
+        let mut record = table.as_ref().clone();
+        let mut changed = take(&mut record.creation, owner_id);
+        for column in &mut record.columns {
+            if let Some(creation) = &mut column.default_creation {
+                changed |= take(creation, owner_id);
+            }
+        }
+        for check in &mut record.checks {
+            if let Some(creation) = &mut check.creation {
+                changed |= take(creation, owner_id);
+            }
+        }
+        if changed {
+            let payload = crate::catalog_codec::encode_table(&record);
+            txn.put(0, key_codec::meta_table_catalog_key(record.id), payload);
+            written += 1;
+        }
+        if let Some(extras) = state.table_extras(table.id) {
+            let mut extras = extras.clone();
+            let mut changed = false;
+            for column in extras.columns.values_mut() {
+                if let Some(creation) = &mut column.generated_creation {
+                    changed |= take(creation, owner_id);
+                }
+            }
+            if changed {
+                let payload = crate::catalog_codec::encode_table_extras(&extras);
+                txn.put(0, table_extras_key(table.id), payload);
+                written += 1;
+            }
+        }
+    }
+    for view in state.views().filter(|view| view.schema == schema) {
+        let mut record = view.as_ref().clone();
+        if take(&mut record.creation, owner_id) {
+            let payload = crate::catalog_codec::encode_view(&record);
+            txn.put(0, view_catalog_key(record.id), payload);
+            written += 1;
+        }
+    }
+    for unit in state.program_units().filter(|unit| unit.schema == schema) {
+        if unit.owner_id == 0 {
+            let mut record = unit.as_ref().clone();
+            record.owner_id = owner_id;
+            let payload = crate::catalog_codec::encode_program_unit(&record);
+            let key = program_unit_catalog_key(&record.schema, record.kind, &record.name);
+            txn.put(0, key, payload);
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
+/// Assign the owner id of every user-owned schema to the definitions written
+/// before owner ids existed. Writes nothing when none is missing.
+pub fn assign_missing_owners(storage: &Storage, state: &CatalogState) -> Result<usize, DbError> {
+    let mut txn = storage.begin()?;
+    let mut written = 0;
+    for (name, principal) in state.principals() {
+        if principal.kind == crate::principal::PrincipalKind::User {
+            written += assign_definition_owner(&mut txn, state, name, principal.id)?;
+        }
+    }
+    if written == 0 {
+        txn.rollback();
+    } else {
+        txn.commit()?;
+    }
+    Ok(written)
+}
+
 pub fn delete_table_catalog_entry(txn: &mut Transaction, table: &TableDef) {
     txn.delete(0, key_codec::meta_table_catalog_key(table.id));
     txn.delete(

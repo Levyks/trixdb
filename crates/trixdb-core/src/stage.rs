@@ -71,14 +71,22 @@ impl Drop for Span {
     #[inline(always)]
     fn drop(&mut self) {
         #[cfg(all(feature = "stage-profile", not(target_arch = "wasm32")))]
-        {
-            use std::sync::atomic::Ordering;
-            let index = self.stage as usize;
-            totals::NANOS[index]
-                .fetch_add(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            totals::CALLS[index].fetch_add(1, Ordering::Relaxed);
-        }
+        record(self.stage, self.start.elapsed());
     }
+}
+
+/// Add one interval that was timed elsewhere to `stage`.
+#[inline(always)]
+pub fn record(stage: Stage, elapsed: std::time::Duration) {
+    #[cfg(all(feature = "stage-profile", not(target_arch = "wasm32")))]
+    {
+        use std::sync::atomic::Ordering;
+        let index = stage as usize;
+        totals::NANOS[index].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        totals::CALLS[index].fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(all(feature = "stage-profile", not(target_arch = "wasm32"))))]
+    let _ = (stage, elapsed);
 }
 
 #[inline(always)]

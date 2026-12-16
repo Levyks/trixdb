@@ -393,6 +393,7 @@ pub(crate) struct BoundCheck {
 fn cached_checks(
     catalog: &CatalogState,
     table: &TableDef,
+    output: &crate::rights::FunctionOutput,
 ) -> Result<Arc<Vec<BoundCheck>>, DbError> {
     if table.checks.is_empty() {
         return Ok(Arc::default());
@@ -412,10 +413,15 @@ fn cached_checks(
         table: table.id,
         version: table.definition_version,
     };
-    crate::definitions::bound_table_expressions(catalog, key, table, text, || bind_checks(table))
+    crate::definitions::bound_table_expressions(catalog, key, table, text, || {
+        bind_checks(table, output)
+    })
 }
 
-fn bind_checks(table: &TableDef) -> Result<Vec<BoundCheck>, DbError> {
+fn bind_checks(
+    table: &TableDef,
+    output: &crate::rights::FunctionOutput,
+) -> Result<Vec<BoundCheck>, DbError> {
     table
         .checks
         .iter()
@@ -425,11 +431,25 @@ fn bind_checks(table: &TableDef) -> Result<Vec<BoundCheck>, DbError> {
                 .as_ref()
                 .unwrap_or(&table.creation)
                 .binding_config();
-            let expr = crate::dml::parse_default_expr(&check.expr_sql, &config)?;
             let mut binder = Binder::new(&[], &config, crate::params::BindLayout::empty());
+            let expr = crate::dml::parse_default_expr(&check.expr_sql, &config)
+                .and_then(|expr| binder.bind(&expr, &table.scope(None)))
+                .map_err(|error| {
+                    crate::definitions::note_definition(
+                        output,
+                        format_args!(
+                            "check constraint {} on {}",
+                            check.name,
+                            table.qualified_name()
+                        ),
+                        &check.expr_sql,
+                        config.dialect,
+                        error,
+                    )
+                })?;
             Ok(BoundCheck {
                 name: check.name.clone(),
-                expr: binder.bind(&expr, &table.scope(None))?,
+                expr,
             })
         })
         .collect()
@@ -459,9 +479,13 @@ pub(crate) struct TableConstraints {
 }
 
 impl TableConstraints {
-    pub(crate) fn bind(catalog: &CatalogState, table: &TableDef) -> Result<Self, DbError> {
+    pub(crate) fn bind(
+        catalog: &CatalogState,
+        table: &TableDef,
+        output: &crate::rights::FunctionOutput,
+    ) -> Result<Self, DbError> {
         Ok(Self {
-            checks: cached_checks(catalog, table)?,
+            checks: cached_checks(catalog, table, output)?,
             referenced_by: referencing(catalog, table),
         })
     }
@@ -479,8 +503,12 @@ pub(crate) struct Statement<'a> {
 }
 
 impl<'a> Statement<'a> {
-    pub(crate) fn new(catalog: &'a CatalogState, table: &TableDef) -> Result<Self, DbError> {
-        let constraints = Arc::new(TableConstraints::bind(catalog, table)?);
+    pub(crate) fn new(
+        catalog: &'a CatalogState,
+        table: &TableDef,
+        output: &crate::rights::FunctionOutput,
+    ) -> Result<Self, DbError> {
+        let constraints = Arc::new(TableConstraints::bind(catalog, table, output)?);
         Ok(Self::bound(catalog, Arc::new(table.clone()), constraints))
     }
 
