@@ -358,13 +358,11 @@ impl SpillWriter {
 }
 
 /// Sequential reader that verifies framing, checksum, row width and exact
-/// file length.
+/// file length. Borrows its file handle from an owner; use [`SpillFileReader`]
+/// for repeated scans of another owner's files.
 pub struct SpillReader {
-    reader: Option<BufReader<File>>,
-    owned: SpillFile,
-    width: usize,
-    consumed: u64,
-    done: bool,
+    reader: Option<SpillFileReader>,
+    _owned: SpillFile,
 }
 
 impl Drop for SpillReader {
@@ -375,41 +373,72 @@ impl Drop for SpillReader {
 
 impl SpillReader {
     pub fn open(file: SpillFile, width: usize) -> Result<Self, DbError> {
-        let handle = File::open(file.path()).map_err(|error| {
+        let reader = SpillFileReader::open(&file, width)?;
+        Ok(Self {
+            reader: Some(reader),
+            _owned: file,
+        })
+    }
+
+    pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        self.reader
+            .as_mut()
+            .expect("spill reader open")
+            .next_row()
+    }
+}
+
+/// Non-owning checked reader for a [`SpillFile`] kept alive by its owner.
+pub(crate) struct SpillFileReader {
+    reader: BufReader<File>,
+    width: usize,
+    expected_bytes: u64,
+    consumed: u64,
+    done: bool,
+}
+
+impl SpillFileReader {
+    pub(crate) fn open(file: &SpillFile, width: usize) -> Result<Self, DbError> {
+        Self::open_path(file.path(), file.bytes(), width)
+    }
+
+    pub(crate) fn open_path(
+        path: &std::path::Path,
+        expected_bytes: u64,
+        width: usize,
+    ) -> Result<Self, DbError> {
+        let handle = File::open(path).map_err(|error| {
             DbError::ResourceExceeded(format!("spill read failed: {error}"))
         })?;
         let actual = handle
             .metadata()
             .map_err(|error| DbError::ResourceExceeded(format!("spill metadata failed: {error}")))?
             .len();
-        if actual != file.bytes() {
+        if actual != expected_bytes {
             return Err(corrupt(format!(
-                "file length {actual} does not match recorded {} bytes",
-                file.bytes()
+                "file length {actual} does not match recorded {expected_bytes} bytes"
             )));
         }
         Ok(Self {
-            reader: Some(BufReader::new(handle)),
-            owned: file,
+            reader: BufReader::new(handle),
             width,
+            expected_bytes,
             consumed: 0,
             done: false,
         })
     }
 
-    pub fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+    pub(crate) fn next_row(&mut self) -> Result<Option<Row>, DbError> {
         if self.done {
             return Ok(None);
         }
-        let reader = self.reader.as_mut().expect("spill reader open");
         let mut header = [0u8; 12];
-        match reader.read(&mut header[..1]) {
+        match self.reader.read(&mut header[..1]) {
             Ok(0) => {
-                if self.consumed != self.owned.bytes() {
+                if self.consumed != self.expected_bytes {
                     return Err(corrupt(format!(
                         "truncated file: consumed {} of {} bytes",
-                        self.consumed,
-                        self.owned.bytes()
+                        self.consumed, self.expected_bytes
                     )));
                 }
                 self.done = true;
@@ -423,22 +452,22 @@ impl SpillReader {
                 )));
             }
         }
-        reader
+        self.reader
             .read_exact(&mut header[1..4])
             .map_err(|error| corrupt(format!("truncated record length: {error}")))?;
-        reader
+        self.reader
             .read_exact(&mut header[4..12])
             .map_err(|error| corrupt(format!("truncated record checksum: {error}")))?;
         let length = u32::from_le_bytes(header[0..4].try_into().expect("four bytes")) as usize;
         let expected = u64::from(u32::from_le_bytes(
             header[0..4].try_into().expect("four bytes"),
         )) + RECORD_HEADER;
-        if self.consumed.saturating_add(expected) > self.owned.bytes() {
+        if self.consumed.saturating_add(expected) > self.expected_bytes {
             return Err(corrupt("record length exceeds file size"));
         }
         let checksum = u64::from_le_bytes(header[4..12].try_into().expect("eight bytes"));
         let mut payload = vec![0u8; length];
-        reader
+        self.reader
             .read_exact(&mut payload)
             .map_err(|error| corrupt(format!("truncated record payload: {error}")))?;
         if row_checksum(&payload) != checksum {

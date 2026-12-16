@@ -1,6 +1,7 @@
 //! Nested-loop, indexed nested-loop, merge, and hash join operators.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use trixdb_core::numeric::{NumericDomain, domain_value_cmp};
@@ -8,6 +9,8 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_ir::spec::JoinType;
 use trixdb_storage::profile::{Phase, timed};
 
+use crate::operators::{SpillRun, SpillRunReader, SpillRunWriter};
+use crate::spill::{SpillFile, SpillFileReader};
 use super::{
     Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr, VolcanoShape,
     coerce_key_row, estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal,
@@ -980,8 +983,361 @@ fn eval_split_truth<'e, E: VolcanoExpr>(
     Ok(SplitTruth::Fallback)
 }
 
+struct SpillRowsExec {
+    reader: Option<SpillRunReader>,
+    schema: Vec<ColumnMeta>,
+}
+
+impl SpillRowsExec {
+    fn new(files: Vec<SpillFile>, width: usize, schema: Vec<ColumnMeta>) -> Result<Self, DbError> {
+        let reader = if files.is_empty() {
+            None
+        } else {
+            Some(SpillRunReader::new(files, width)?)
+        };
+        Ok(Self { reader, schema })
+    }
+}
+
+impl Executor for SpillRowsExec {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(false);
+        };
+        match reader.next_row() {
+            Ok(Some(row)) => {
+                *out.values_mut() = row.values;
+                Ok(true)
+            }
+            Ok(None) => {
+                self.reader = None;
+                Ok(false)
+            }
+            Err(error) => {
+                self.reader = None;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn partition_index(
+    values: &[Value],
+    keys: &[usize],
+    domains: &[Option<NumericDomain>],
+    partitions: usize,
+) -> Result<usize, DbError> {
+    let mut key_values = Vec::with_capacity(keys.len());
+    for &index in keys {
+        let value = values.get(index).cloned().ok_or_else(|| {
+            DbError::Internal(format!("join partition key column {index} out of bounds"))
+        })?;
+        key_values.push(value);
+    }
+    let coerced = coerce_key_row(&key_values, domains)?;
+    let hash = hash_key_row(&coerced, domains);
+    Ok((hash as usize) % partitions.max(1))
+}
+
+enum SpilledPartition<E: VolcanoExpr> {
+    Nested(Box<HashJoinExec<E>>),
+    Fallback(Box<SpillNestedJoinExec<E>>),
+}
+
+struct SpillPathScan {
+    files: Vec<(PathBuf, u64)>,
+    next: usize,
+    width: usize,
+    current: Option<SpillFileReader>,
+}
+
+impl SpillPathScan {
+    fn new(files: Vec<(PathBuf, u64)>, width: usize) -> Self {
+        Self {
+            files,
+            next: 0,
+            width,
+            current: None,
+        }
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, DbError> {
+        loop {
+            if let Some(reader) = self.current.as_mut() {
+                match reader.next_row() {
+                    Ok(Some(row)) => return Ok(Some(row)),
+                    Ok(None) => self.current = None,
+                    Err(error) => {
+                        self.current = None;
+                        return Err(error);
+                    }
+                }
+            }
+            if self.next >= self.files.len() {
+                return Ok(None);
+            }
+            let (path, bytes) = &self.files[self.next];
+            self.next += 1;
+            self.current = Some(SpillFileReader::open_path(path, *bytes, self.width)?);
+        }
+    }
+}
+
+fn run_paths(run: &SpillRun) -> Vec<(PathBuf, u64)> {
+    run.files
+        .iter()
+        .map(|file| (file.path().to_path_buf(), file.bytes()))
+        .collect()
+}
+
+struct SpillNestedJoinExec<E: VolcanoExpr> {
+    join_type: JoinType,
+    left_width: usize,
+    right_width: usize,
+    left_keys: Vec<usize>,
+    right_keys: Vec<usize>,
+    key_domains: Vec<Option<NumericDomain>>,
+    residual: Option<E>,
+    schema: Vec<ColumnMeta>,
+    _left_owner: SpillRun,
+    _right_owner: SpillRun,
+    left_paths: Vec<(PathBuf, u64)>,
+    right_paths: Vec<(PathBuf, u64)>,
+    cancel: trixdb_core::cancel::Cancel,
+    pass: usize,
+    outer_is_right: bool,
+    keep_unmatched: bool,
+    only_unmatched: bool,
+    outer_scan: Option<SpillPathScan>,
+    inner_scan: Option<SpillPathScan>,
+    current_outer: Option<Row>,
+    current_outer_matched: bool,
+    finished: bool,
+}
+
+impl<E: VolcanoExpr> SpillNestedJoinExec<E> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        join_type: JoinType,
+        left_width: usize,
+        right_width: usize,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
+        key_domains: Vec<Option<NumericDomain>>,
+        residual: Option<E>,
+        schema: Vec<ColumnMeta>,
+        left_run: SpillRun,
+        right_run: SpillRun,
+        cancel: trixdb_core::cancel::Cancel,
+    ) -> Self {
+        let left_paths = run_paths(&left_run);
+        let right_paths = run_paths(&right_run);
+        let (outer_is_right, keep_unmatched) = match join_type {
+            JoinType::Inner | JoinType::Cross => (false, false),
+            JoinType::Left => (false, true),
+            JoinType::Right => (true, true),
+            JoinType::Full => (false, true),
+        };
+        Self {
+            join_type,
+            left_width,
+            right_width,
+            left_keys,
+            right_keys,
+            key_domains,
+            residual,
+            schema,
+            _left_owner: left_run,
+            _right_owner: right_run,
+            left_paths,
+            right_paths,
+            cancel,
+            pass: 0,
+            outer_is_right,
+            keep_unmatched,
+            only_unmatched: false,
+            outer_scan: None,
+            inner_scan: None,
+            current_outer: None,
+            current_outer_matched: false,
+            finished: false,
+        }
+    }
+
+    fn rows_match(&self, left: &Row, right: &Row) -> Result<bool, DbError> {
+        let left_values: Vec<Value> = self
+            .left_keys
+            .iter()
+            .map(|index| left.values[*index].clone())
+            .collect();
+        let right_values: Vec<Value> = self
+            .right_keys
+            .iter()
+            .map(|index| right.values[*index].clone())
+            .collect();
+        let coerced_left = coerce_key_row(&left_values, &self.key_domains)?;
+        let coerced_right = coerce_key_row(&right_values, &self.key_domains)?;
+        if coerced_left.iter().any(Value::is_null)
+            || coerced_right.iter().any(Value::is_null)
+            || !key_rows_equal(&coerced_left, &coerced_right, &self.key_domains)
+        {
+            return Ok(false);
+        }
+        let Some(residual) = &self.residual else {
+            return Ok(true);
+        };
+        match eval_split_truth::<E>(residual.shape(), &left.values, &right.values)? {
+            SplitTruth::Bool(true) => Ok(true),
+            SplitTruth::Bool(false) | SplitTruth::Null => Ok(false),
+            SplitTruth::Fallback => {
+                let mut combined = Vec::with_capacity(left.values.len() + right.values.len());
+                combined.extend_from_slice(&left.values);
+                combined.extend_from_slice(&right.values);
+                Ok(residual.eval_row(&Row::new(combined))?.truthy() == Some(true))
+            }
+        }
+    }
+
+    fn output_pair(
+        &self,
+        left: &Row,
+        right: &Row,
+        out: &mut RowBuf,
+    ) {
+        let values = out.values_mut();
+        values.clear();
+        values.extend_from_slice(&left.values);
+        values.extend_from_slice(&right.values);
+    }
+
+    fn output_right_unmatched(&self, right: &Row, out: &mut RowBuf) {
+        let values = out.values_mut();
+        values.clear();
+        values.extend(std::iter::repeat_n(Value::Null, self.left_width));
+        values.extend_from_slice(&right.values);
+    }
+
+    fn output_left_unmatched(&self, left: &Row, out: &mut RowBuf) {
+        let values = out.values_mut();
+        values.clear();
+        values.extend_from_slice(&left.values);
+        values.extend(std::iter::repeat_n(Value::Null, self.right_width));
+    }
+
+    fn start_outer_scan(&mut self) {
+        let paths = if self.outer_is_right {
+            self.right_paths.clone()
+        } else {
+            self.left_paths.clone()
+        };
+        let width = if self.outer_is_right {
+            self.right_width
+        } else {
+            self.left_width
+        };
+        self.outer_scan = Some(SpillPathScan::new(paths, width));
+        self.current_outer = None;
+        self.inner_scan = None;
+    }
+
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        if self.finished {
+            return Ok(false);
+        }
+        if self.outer_scan.is_none() {
+            self.start_outer_scan();
+        }
+        loop {
+            self.cancel.check()?;
+            if self.current_outer.is_none() {
+                let next = self
+                    .outer_scan
+                    .as_mut()
+                    .expect("outer scan active")
+                    .next_row()?;
+                match next {
+                    Some(row) => {
+                        self.current_outer = Some(row);
+                        self.current_outer_matched = false;
+                        let (inner_paths, inner_width) = if self.outer_is_right {
+                            (self.left_paths.clone(), self.left_width)
+                        } else {
+                            (self.right_paths.clone(), self.right_width)
+                        };
+                        self.inner_scan = Some(SpillPathScan::new(inner_paths, inner_width));
+                    }
+                    None => {
+                        if self.join_type == JoinType::Full && self.pass == 0 {
+                            self.pass = 1;
+                            self.outer_is_right = true;
+                            self.keep_unmatched = true;
+                            self.only_unmatched = true;
+                            self.start_outer_scan();
+                            continue;
+                        }
+                        self.finished = true;
+                        return Ok(false);
+                    }
+                }
+            }
+            let next = self
+                .inner_scan
+                .as_mut()
+                .expect("inner scan active")
+                .next_row()?;
+            match next {
+                Some(inner) => {
+                    let (left, right) = if self.outer_is_right {
+                        (&inner, self.current_outer.as_ref().expect("outer row"))
+                    } else {
+                        (self.current_outer.as_ref().expect("outer row"), &inner)
+                    };
+                    let matched = self.rows_match(left, right)?;
+                    if matched {
+                        self.current_outer_matched = true;
+                        if self.only_unmatched {
+                            self.inner_scan = None;
+                            self.current_outer = None;
+                            continue;
+                        }
+                        self.output_pair(left, right, out);
+                        return Ok(true);
+                    }
+                }
+                None => {
+                    let outer = self.current_outer.take().expect("outer row");
+                    let matched = self.current_outer_matched;
+                    self.inner_scan = None;
+                    if !matched && self.keep_unmatched {
+                        if self.outer_is_right {
+                            self.output_right_unmatched(&outer, out);
+                        } else {
+                            self.output_left_unmatched(&outer, out);
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<E: VolcanoExpr> Executor for SpillNestedJoinExec<E> {
+    fn schema(&self) -> &[ColumnMeta] {
+        &self.schema
+    }
+
+    fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        SpillNestedJoinExec::next_into(self, out)
+    }
+}
+
 pub struct HashJoinExec<E: VolcanoExpr> {
-    left: Box<dyn Executor>,
+    left: Option<Box<dyn Executor>>,
     right: Option<Box<dyn Executor>>,
     right_rows: Vec<Row>,
     next_build_row: Vec<u32>,
@@ -1008,6 +1364,12 @@ pub struct HashJoinExec<E: VolcanoExpr> {
     emitted_unmatched_right: bool,
     limits: OperatorLimits,
     examined: u64,
+    spilled_active: bool,
+    spilled_left_runs: Vec<SpillRun>,
+    spilled_right_runs: Vec<SpillRun>,
+    spilled_partition: usize,
+    spilled_right_estimated: Vec<u64>,
+    spilled_current: Option<SpilledPartition<E>>,
 }
 
 impl<E: VolcanoExpr> HashJoinExec::<E> {
@@ -1061,7 +1423,7 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
         };
         let exact_bucket_match = !matches!(hash_index, JoinHashIndex::Generic(_));
         Self {
-            left,
+            left: Some(left),
             right: Some(right),
             right_rows: Vec::new(),
             next_build_row: Vec::new(),
@@ -1088,6 +1450,12 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
             emitted_unmatched_right: false,
             limits: OperatorLimits::default(),
             examined: 0,
+            spilled_active: false,
+            spilled_left_runs: Vec::new(),
+            spilled_right_runs: Vec::new(),
+            spilled_partition: 0,
+            spilled_right_estimated: Vec::new(),
+            spilled_current: None,
         }
     }
 
@@ -1106,6 +1474,28 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
         };
         let mut buf = RowBuf::with_capacity(self.right_width);
         while right.next_into(&mut buf)? {
+            let row_bytes = estimate_row_bytes(buf.as_row());
+            if self.limits.spill_scope().is_some()
+                && self
+                    .limits
+                    .charged_bytes()
+                    .saturating_add(row_bytes)
+                    > self.limits.budget_bytes
+            {
+                let seed = std::mem::take(&mut self.right_rows);
+                let charged: u64 = seed.iter().map(estimate_row_bytes).sum();
+                self.limits.release_workspace(charged);
+                self.next_build_row.clear();
+                self.right_keys_coerced.clear();
+                self.matched_right.clear();
+                self.hash_index = match &self.hash_index {
+                    JoinHashIndex::Int(_) => JoinHashIndex::Int(FxHashMap::default()),
+                    JoinHashIndex::Str(_) => JoinHashIndex::Str(FxHashMap::default()),
+                    JoinHashIndex::Generic(_) => JoinHashIndex::Generic(FxHashMap::default()),
+                };
+                let overflow_row = buf.to_row();
+                return self.initialize_spilled_join(right, overflow_row, seed);
+            }
             self.examined += 1;
             self.limits
                 .account_row(self.examined, buf.as_row(), "hash join build")?;
@@ -1162,6 +1552,190 @@ impl<E: VolcanoExpr> HashJoinExec::<E> {
         self.matched_right = vec![false; self.right_rows.len()];
         self.initialized_right = true;
         Ok(())
+    }
+
+    fn initialize_spilled_join(
+        &mut self,
+        mut right: Box<dyn Executor>,
+        overflow_row: Row,
+        seed_rows: Vec<Row>,
+    ) -> Result<(), DbError> {
+        let scope = std::sync::Arc::clone(
+            self.limits
+                .spill_scope()
+                .expect("caller checked spill scope"),
+        );
+        let mut temp_writer = SpillRunWriter::new(std::sync::Arc::clone(&scope));
+        let mut total_estimated = 0u64;
+        for row in &seed_rows {
+            self.limits.cancel.check()?;
+            total_estimated = total_estimated.saturating_add(estimate_row_bytes(row));
+            temp_writer.push(row)?;
+        }
+        drop(seed_rows);
+        self.limits.cancel.check()?;
+        total_estimated = total_estimated.saturating_add(estimate_row_bytes(&overflow_row));
+        temp_writer.push(&overflow_row)?;
+        let mut buf = RowBuf::with_capacity(self.right_width);
+        while right.next_into(&mut buf)? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            let row = buf.to_row();
+            total_estimated = total_estimated.saturating_add(estimate_row_bytes(&row));
+            temp_writer.push(&row)?;
+        }
+        let temp_files = temp_writer.finish()?;
+        let budget = self.limits.budget_bytes.max(1);
+        let target = (budget / 2).max(1);
+        let needed_u64 = total_estimated
+            .saturating_add(target - 1)
+            .checked_div(target)
+            .unwrap_or(1)
+            .max(1);
+        let needed = usize::try_from(needed_u64).map_err(|_| {
+            DbError::ResourceExceeded("spill join partition count overflow".into())
+        })?;
+        let partitions = needed.max(2).checked_next_power_of_two().ok_or_else(|| {
+            DbError::ResourceExceeded("spill join partition count overflow".into())
+        })?;
+        let max_files = scope.policy().max_files;
+        if partitions.saturating_mul(2) > max_files {
+            return Err(DbError::ResourceExceeded(format!(
+                "spill join requires {} partition files (2 x {partitions}) but spill max_files is {max_files}",
+                partitions.saturating_mul(2)
+            )));
+        }
+        let mut reader = SpillRunReader::new(temp_files, self.right_width)?;
+        let mut right_writers: Vec<SpillRunWriter> = (0..partitions)
+            .map(|_| SpillRunWriter::new(std::sync::Arc::clone(&scope)))
+            .collect();
+        let mut right_estimated = vec![0u64; partitions];
+        while let Some(row) = reader.next_row()? {
+            self.limits.cancel.check()?;
+            let partition =
+                partition_index(&row.values, &self.right_keys, &self.key_domains, partitions)?;
+            right_estimated[partition] = right_estimated[partition]
+                .saturating_add(estimate_row_bytes(&row));
+            right_writers[partition].push(&row)?;
+        }
+        drop(reader);
+        let mut right_runs = Vec::with_capacity(partitions);
+        for writer in right_writers {
+            right_runs.push(SpillRun {
+                files: writer.finish()?,
+            });
+        }
+        let Some(mut left_exec) = self.left.take() else {
+            return Err(DbError::Internal("hash join left input already consumed".into()));
+        };
+        let mut left_writers: Vec<SpillRunWriter> = (0..partitions)
+            .map(|_| SpillRunWriter::new(std::sync::Arc::clone(&scope)))
+            .collect();
+        let mut left_buf = RowBuf::with_capacity(self.left_width);
+        while left_exec.next_into(&mut left_buf)? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            let row = left_buf.to_row();
+            let partition =
+                partition_index(&row.values, &self.left_keys, &self.key_domains, partitions)?;
+            left_writers[partition].push(&row)?;
+        }
+        let mut left_runs = Vec::with_capacity(partitions);
+        for writer in left_writers {
+            left_runs.push(SpillRun {
+                files: writer.finish()?,
+            });
+        }
+        self.spilled_left_runs = left_runs;
+        self.spilled_right_runs = right_runs;
+        self.spilled_partition = 0;
+        self.spilled_right_estimated = right_estimated;
+        self.spilled_current = None;
+        self.spilled_active = true;
+        self.initialized_right = true;
+        Ok(())
+    }
+
+    fn next_spilled_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        loop {
+            if let Some(current) = self.spilled_current.as_mut() {
+                let result = match current {
+                    SpilledPartition::Nested(nested) => nested.next_into(out),
+                    SpilledPartition::Fallback(fallback) => fallback.next_into(out),
+                };
+                match result {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => self.spilled_current = None,
+                    Err(error) => {
+                        self.spilled_current = None;
+                        return Err(error);
+                    }
+                }
+            }
+            let index = self.spilled_partition;
+            if index >= self.spilled_right_runs.len() {
+                self.spilled_active = false;
+                return Ok(false);
+            }
+            self.spilled_partition += 1;
+            let right_run = std::mem::replace(
+                &mut self.spilled_right_runs[index],
+                SpillRun { files: Vec::new() },
+            );
+            let left_run = std::mem::replace(
+                &mut self.spilled_left_runs[index],
+                SpillRun { files: Vec::new() },
+            );
+            let right_estimated = self
+                .spilled_right_estimated
+                .get(index)
+                .copied()
+                .unwrap_or(0);
+            if right_run.files.is_empty() && left_run.files.is_empty() {
+                continue;
+            }
+            if right_estimated > self.limits.budget_bytes {
+                let fallback = SpillNestedJoinExec::new(
+                    self.join_type,
+                    self.left_width,
+                    self.right_width,
+                    self.left_keys.clone(),
+                    self.right_keys.clone(),
+                    self.key_domains.clone(),
+                    self.residual.clone(),
+                    self.schema.clone(),
+                    left_run,
+                    right_run,
+                    self.limits.cancel.clone(),
+                );
+                self.spilled_current = Some(SpilledPartition::Fallback(Box::new(fallback)));
+                continue;
+            }
+            let left_schema = self.schema[..self.left_width].to_vec();
+            let right_schema = self.schema[self.left_width..].to_vec();
+            let left_exec = Box::new(SpillRowsExec::new(
+                left_run.files,
+                self.left_width,
+                left_schema,
+            )?);
+            let right_exec = Box::new(SpillRowsExec::new(
+                right_run.files,
+                self.right_width,
+                right_schema,
+            )?);
+            let limits =
+                OperatorLimits::new(self.limits.cancel.clone(), self.limits.budget_bytes);
+            let nested = HashJoinExec::new(
+                left_exec,
+                right_exec,
+                self.join_type,
+                self.left_keys.clone(),
+                self.right_keys.clone(),
+                self.residual.clone(),
+            )
+            .with_limits(limits);
+            self.spilled_current = Some(SpilledPartition::Nested(Box::new(nested)));
+        }
     }
 
     fn combine_into(left: &Row, right: &Row, out: &mut Vec<Value>) {
@@ -1275,6 +1849,9 @@ impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
 
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         self.initialize_right()?;
+        if self.spilled_active {
+            return self.next_spilled_into(out);
+        }
         loop {
             if let Some(row) = self.unmatched_right.pop_front() {
                 *out.values_mut() = row.values;
@@ -1284,7 +1861,12 @@ impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
                 self.probe_cursor = EMPTY_BUCKET;
                 self.current_left_matched = false;
                 self.emitted_left_null = false;
-                if self.left.next_into(&mut self.left_scratch)? {
+                if self
+                    .left
+                    .as_mut()
+                    .expect("hash join left active")
+                    .next_into(&mut self.left_scratch)?
+                {
                     self.current_left_present = true;
                     self.load_probe_candidates()?;
                 } else {
@@ -1368,6 +1950,13 @@ impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
             return Ok(());
         }
         self.initialize_right()?;
+        if self.spilled_active {
+            let mut buf = RowBuf::with_capacity(self.schema.len());
+            while self.next_into(&mut buf)? {
+                sink(buf.as_row_mut())?;
+            }
+            return Ok(());
+        }
         let hash_index = &self.hash_index;
         let left_keys = &self.left_keys;
         let key_domains = &self.key_domains;
@@ -1383,7 +1972,10 @@ impl<E: VolcanoExpr> Executor for HashJoinExec::<E> {
         let mut probe_key_values: Option<Vec<Value>> = None;
         let mut out = RowBuf::with_capacity(self.schema.len());
 
-        self.left.drain(&mut |left_row| {
+        self.left
+            .as_mut()
+            .expect("hash join left active")
+            .drain(&mut |left_row| {
             let mut cursor = Self::probe_row(
                 hash_index,
                 left_keys,

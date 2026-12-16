@@ -537,3 +537,117 @@ fn spilled_window_partitions_and_frames_preserve_rows() {
         root_entries(temp.path())
     );
 }
+
+
+#[test]
+fn spilled_hash_join_partitions_inner_and_outer_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = spill_config(temp.path());
+    config.operator_budget_bytes = 512;
+    let mut session = Engine::in_memory().unwrap().session(config);
+    session
+        .execute(
+            "CREATE TABLE l (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE r (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)",
+            &[],
+        )
+        .unwrap();
+    let insert_l = session.prepare("INSERT INTO l VALUES (?, ?, ?)").unwrap();
+    let mut left_batch: Vec<Vec<Value>> = (0..32)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Int64(id % 8),
+                Value::Int64(id),
+            ]
+        })
+        .collect();
+    left_batch.push(vec![
+        Value::Int64(99),
+        Value::Int64(99),
+        Value::Int64(99),
+    ]);
+    session.execute_many(&insert_l, &left_batch).unwrap();
+    let insert_r = session.prepare("INSERT INTO r VALUES (?, ?, ?)").unwrap();
+    let mut right_batch: Vec<Vec<Value>> = (0..40)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                Value::Int64(id % 8),
+                Value::Int64(id),
+            ]
+        })
+        .collect();
+    right_batch.push(vec![
+        Value::Int64(100),
+        Value::Int64(100),
+        Value::Int64(100),
+    ]);
+    session.execute_many(&insert_r, &right_batch).unwrap();
+    session.commit().unwrap();
+
+    let count = |session: &mut Session, sql: &str| -> i64 {
+        let rows = session.query(sql, &[]).unwrap().into_rows().unwrap();
+        match rows[0].values[0] {
+            Value::Int64(value) => value,
+            ref other => panic!("expected count, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        count(
+            &mut session,
+            "SELECT COUNT(*) FROM l JOIN r ON r.k = l.k"
+        ),
+        160
+    );
+    assert_eq!(
+        count(
+            &mut session,
+            "SELECT COUNT(*) FROM l LEFT JOIN r ON r.k = l.k"
+        ),
+        161
+    );
+    assert_eq!(
+        count(
+            &mut session,
+            "SELECT COUNT(*) FROM l RIGHT JOIN r ON r.k = l.k"
+        ),
+        161
+    );
+    assert_eq!(
+        count(
+            &mut session,
+            "SELECT COUNT(*) FROM l FULL OUTER JOIN r ON r.k = l.k"
+        ),
+        162
+    );
+    assert_eq!(
+        count(
+            &mut session,
+            "SELECT COUNT(*) FROM l JOIN r ON r.k = l.k AND r.v > l.v"
+        ),
+        80
+    );
+    let unmatched = session
+        .query(
+            "SELECT l.id, r.id FROM l LEFT JOIN r ON r.k = l.k WHERE l.k = 99",
+            &[],
+        )
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    assert_eq!(
+        unmatched[0].values,
+        vec![Value::Int64(99), Value::Null]
+    );
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "join spill must clean up: {:?}",
+        root_entries(temp.path())
+    );
+}
