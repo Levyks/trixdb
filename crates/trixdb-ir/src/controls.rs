@@ -74,6 +74,12 @@ pub struct PlanStats {
     /// Direct-access shapes that fell back to the generic planner because no
     /// compiled program was available.
     pub program_fallbacks: AtomicU64,
+    /// Query programs compiled for reuse.
+    pub program_compiles: AtomicU64,
+    /// Compilations that found the statement cannot be reused.
+    pub program_uncacheable: AtomicU64,
+    /// Executions opened from a compiled query program.
+    pub program_opens: AtomicU64,
 }
 
 impl PlanStats {
@@ -107,7 +113,10 @@ impl PlanStats {
             cost_hash_joins,
             program_executions,
             program_validation_failures,
-            program_fallbacks
+            program_fallbacks,
+            program_compiles,
+            program_uncacheable,
+            program_opens
         )
     }
 
@@ -130,6 +139,9 @@ impl PlanStats {
             &self.program_executions,
             &self.program_validation_failures,
             &self.program_fallbacks,
+            &self.program_compiles,
+            &self.program_uncacheable,
+            &self.program_opens,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -156,6 +168,9 @@ pub struct PlanStatsSnapshot {
     pub program_executions: u64,
     pub program_validation_failures: u64,
     pub program_fallbacks: u64,
+    pub program_compiles: u64,
+    pub program_uncacheable: u64,
+    pub program_opens: u64,
 }
 
 /// Session-owned instrumentation bundle threaded through planning and scan

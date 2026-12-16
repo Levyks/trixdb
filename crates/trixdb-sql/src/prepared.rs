@@ -213,8 +213,8 @@ pub(crate) struct Compiled {
     pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
     /// Column usage analysis computed once at prepare.
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
-    /// Reusable bind-slot logical template for queries that bypass `simple_plan`.
-    pub(crate) logical_template: Option<Arc<crate::planner::CompiledQueryTemplate>>,
+    /// Compiled program for queries that bypass `simple_plan`.
+    pub(crate) query_program: Option<Arc<crate::planner::QueryProgram>>,
     /// Identity token of the engine this handle was compiled against. The
     /// strong reference keeps the comparison unambiguous for the handle's
     /// lifetime; sessions holding the engine anyway make this free.
@@ -232,7 +232,7 @@ pub(crate) struct CompiledParts {
     pub(crate) parsed: Arc<ParsedStatement>,
     pub(crate) simple_plan: Option<Arc<crate::simple_plan::SimpleSelectPlan>>,
     pub(crate) column_usage: Option<Arc<crate::planner::QueryColumnUsage>>,
-    pub(crate) logical_template: Option<Arc<crate::planner::CompiledQueryTemplate>>,
+    pub(crate) query_program: Option<Arc<crate::planner::QueryProgram>>,
     pub(crate) engine: Arc<crate::session::EngineInnerToken>,
     pub(crate) validity: trixdb_ir::Validity,
     pub(crate) description: Description,
@@ -269,7 +269,7 @@ impl Prepared {
                 parsed: parts.parsed,
                 simple_plan: parts.simple_plan,
                 column_usage: parts.column_usage,
-                logical_template: parts.logical_template,
+                query_program: parts.query_program,
                 engine: parts.engine,
                 validity: parts.validity,
                 description: parts.description,

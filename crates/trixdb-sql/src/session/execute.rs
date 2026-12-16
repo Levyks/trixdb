@@ -14,7 +14,7 @@ use crate::dml::{delete_tracked, insert_tracked, update_tracked};
 use crate::executor::collect;
 use crate::parser::{ParsedStatement, StatementExtension, split_statements};
 use crate::planner::{
-    CompiledQueryTemplate, QueryColumnUsage, ReadContext, compile_logical_template, plan_from_logical_template, plan_query,
+    QueryColumnUsage, QueryProgram, ReadContext, plan_query,
     plan_query_with_column_usage,
 };
 use crate::simple_plan::{
@@ -58,7 +58,7 @@ pub(crate) enum StatementOutput {
 pub(crate) struct Precompiled {
     pub(crate) usage: Option<Arc<QueryColumnUsage>>,
     pub(crate) plan: Option<Arc<SimpleSelectPlan>>,
-    pub(crate) template: Option<Arc<CompiledQueryTemplate>>,
+    pub(crate) program: Option<Arc<QueryProgram>>,
     /// Prepared-handle validity proof rechecked against the statement's
     /// actual pinned cut immediately before effects (G05.B).
     pub(crate) validity: Option<trixdb_ir::Validity>,
@@ -67,10 +67,42 @@ pub(crate) struct Precompiled {
 pub(crate) struct PreparedQuery<'a> {
     pub(crate) column_usage: Option<&'a QueryColumnUsage>,
     pub(crate) simple_plan: Option<Arc<SimpleSelectPlan>>,
-    pub(crate) logical_template: Option<Arc<CompiledQueryTemplate>>,
-    pub(crate) compile_template: bool,
-    pub(crate) compiled_template_out: &'a mut Option<Option<Arc<CompiledQueryTemplate>>>,
+    pub(crate) query_program: Option<Arc<QueryProgram>>,
+    pub(crate) compile_program: bool,
+    pub(crate) compiled_program_out: &'a mut Option<Option<Arc<QueryProgram>>>,
     pub(crate) instr: &'a std::sync::Arc<crate::controls::PlanInstrumentation>,
+}
+
+impl PreparedQuery<'_> {
+    /// Operators for one execution of `query`: opened from the compiled
+    /// program when one applies to this catalog cut, compiling it first if
+    /// this statement's cache entry asks for one, otherwise planned from the
+    /// syntax tree.
+    fn plan(
+        self,
+        query: &sqlparser::ast::Query,
+        ctx: &ReadContext<'_, '_>,
+    ) -> Result<crate::planner::PlannedQuery, DbError> {
+        let generation = ctx.catalog.generation();
+        if let Some(program) = self
+            .query_program
+            .as_ref()
+            .filter(|program| program.is_current(generation))
+        {
+            return program.open(ctx);
+        }
+        let Some(usage) = self.column_usage else {
+            return plan_query(query, ctx);
+        };
+        if self.compile_program {
+            let compiled = QueryProgram::compile(query, ctx, usage)?.map(Arc::new);
+            *self.compiled_program_out = Some(compiled.clone());
+            if let Some(program) = compiled {
+                return program.open(ctx);
+            }
+        }
+        plan_query_with_column_usage(query, ctx, usage)
+    }
 }
 
 /// Immutable execution environment for one statement (C3): engine handle,
@@ -283,9 +315,9 @@ impl TriggerHost<'_, '_> {
             PreparedQuery {
                 column_usage: None,
                 simple_plan: None,
-                logical_template: None,
-                compile_template: false,
-                compiled_template_out: &mut compiled,
+                query_program: None,
+                compile_program: false,
+                compiled_program_out: &mut compiled,
                 instr: &self.instr,
             },
             &mut churn,
@@ -754,7 +786,7 @@ impl Session {
         let Precompiled {
             usage: precompiled_usage,
             plan: precompiled_plan,
-            template: precompiled_template,
+            program: precompiled_program,
             validity: precompiled_validity,
         } = precompiled;
         // One cancellation generation per statement. The signal half lives in
@@ -1028,10 +1060,10 @@ impl Session {
             _ => None,
         };
         let bind_key = crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key();
-        let (logical_template, compile_template) = match &parsed.statement {
+        let (query_program, compile_program) = match &parsed.statement {
             Statement::Query(_) => {
                 if is_prepared {
-                    (precompiled_template, false)
+                    (precompiled_program, false)
                 } else if self.instrumentation.controls.disable_cache
                     || simple_plan.as_ref().is_some_and(|p| p.uniquely_bounded)
                 {
@@ -1040,7 +1072,7 @@ impl Session {
                     let generation = cut_pin.generation();
                     match self
                         .text_cache
-                        .logical_template_get(sql, generation, &bind_key)
+                        .query_program_get(sql, generation, &bind_key)
                     {
                         Some(cached) => (cached, false),
                         None => (None, true),
@@ -1135,7 +1167,7 @@ impl Session {
             if inherited.is_none() && authorized.effects().has_effect() {
                 self.note(AdmissionEvent::FirstEffect);
             }
-            let mut newly_compiled_template: Option<Option<Arc<CompiledQueryTemplate>>> = None;
+            let mut newly_compiled_program: Option<Option<Arc<QueryProgram>>> = None;
             let mut failed_row = None;
             let statement_slots = self.capture_runtime_slots();
             // Only trigger bodies read the session's `CURRVAL` through here.
@@ -1174,9 +1206,9 @@ impl Session {
                     PreparedQuery {
                         column_usage: query_usage.as_deref(),
                         simple_plan: simple_plan.clone(),
-                        logical_template: logical_template.clone(),
-                        compile_template,
-                        compiled_template_out: &mut newly_compiled_template,
+                        query_program: query_program.clone(),
+                        compile_program,
+                        compiled_program_out: &mut newly_compiled_program,
                         instr: &self.instrumentation,
                     },
                     &mut stmt_churn,
@@ -1203,12 +1235,12 @@ impl Session {
             if !in_block {
                 self.last_fault_row = if result.is_err() { failed_row } else { None };
             }
-            if compile_template && let Some(compiled_tpl) = newly_compiled_template {
-                self.text_cache.set_logical_template(
+            if compile_program && let Some(compiled_program) = newly_compiled_program {
+                self.text_cache.set_query_program(
                     sql,
                     pinned.generation(),
                     crate::prepared::ContextFingerprint::from_config(&self.language).to_bind_key(),
-                    compiled_tpl,
+                    compiled_program,
                 );
             }
             let st_exec_end = st_clock();
@@ -1531,7 +1563,7 @@ impl Session {
             Precompiled {
                 usage: compiled.column_usage.clone(),
                 plan: compiled.simple_plan.clone(),
-                template: compiled.logical_template.clone(),
+                program: compiled.query_program.clone(),
                 validity: Some(compiled.validity.clone()),
             },
         )?;
@@ -1702,7 +1734,7 @@ impl Session {
             Precompiled {
                 usage: compiled.column_usage.clone(),
                 plan: compiled.simple_plan.clone(),
-                template: compiled.logical_template.clone(),
+                program: compiled.query_program.clone(),
                 validity: Some(compiled.validity.clone()),
             },
         )?;
@@ -2409,7 +2441,7 @@ impl Session {
             }
             Statement::Query(query) => {
                 let instr = prepared_query.instr;
-                if let Some(plan) = prepared_query.simple_plan
+                if let Some(plan) = prepared_query.simple_plan.as_ref()
                     && query.locks.is_empty()
                     && plan.catalog_generation == catalog_state.generation()
                     && !instr.controls.generic_only
@@ -2511,28 +2543,7 @@ impl Session {
                 };
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
-                        let planned = if let Some(tpl) = prepared_query
-                    .logical_template
-                    .as_ref()
-                    .filter(|tpl| tpl.catalog_generation == catalog_state.generation())
-                {
-                    let usage = prepared_query.column_usage.expect("query column usage");
-                    plan_from_logical_template(&tpl.logical, &ctx, usage)?
-                } else if prepared_query.compile_template
-                    && let Some(usage) = prepared_query.column_usage
-                {
-                    let compiled = compile_logical_template(query, &ctx, usage)?.map(Arc::new);
-                    *prepared_query.compiled_template_out = Some(compiled.clone());
-                    if let Some(tpl) = compiled {
-                        plan_from_logical_template(&tpl.logical, &ctx, usage)?
-                    } else {
-                        plan_query_with_column_usage(query, &ctx, usage)?
-                    }
-                } else if let Some(usage) = prepared_query.column_usage {
-                            plan_query_with_column_usage(query, &ctx, usage)?
-                        } else {
-                            plan_query(query, &ctx)?
-                        };
+                        let planned = prepared_query.plan(query, &ctx)?;
                         let crate::planner::PlannedQuery { exec, deferred } = planned;
                         if let Some(deferred) = deferred {
                             let (_, input_rows) = collect(exec)?;
@@ -2563,28 +2574,7 @@ impl Session {
                         }
                     };
                 }
-                let planned = if let Some(tpl) = prepared_query
-                    .logical_template
-                    .as_ref()
-                    .filter(|tpl| tpl.catalog_generation == catalog_state.generation())
-                {
-                    let usage = prepared_query.column_usage.expect("query column usage");
-                    plan_from_logical_template(&tpl.logical, &ctx, usage)?
-                } else if prepared_query.compile_template
-                    && let Some(usage) = prepared_query.column_usage
-                {
-                    let compiled = compile_logical_template(query, &ctx, usage)?.map(Arc::new);
-                    *prepared_query.compiled_template_out = Some(compiled.clone());
-                    if let Some(tpl) = compiled {
-                        plan_from_logical_template(&tpl.logical, &ctx, usage)?
-                    } else {
-                        plan_query_with_column_usage(query, &ctx, usage)?
-                    }
-                } else if let Some(usage) = prepared_query.column_usage {
-                    plan_query_with_column_usage(query, &ctx, usage)?
-                } else {
-                    plan_query(query, &ctx)?
-                };
+                let planned = prepared_query.plan(query, &ctx)?;
                 let crate::planner::PlannedQuery { exec, deferred } = planned;
                 if let Some(deferred) = deferred {
                     // Sequence-projection queries allocate values across the

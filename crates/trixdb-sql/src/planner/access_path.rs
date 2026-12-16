@@ -17,8 +17,9 @@ use trixdb_core::numeric::NumericDomain;
 use trixdb_core::Domain;
 use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
 
+use super::program::Frame;
 use super::logical::{
-    ConjunctId, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSubqueryBatch, LogicalTableScan,
+    ConjunctId, LogicalConjunct, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSubqueryBatch, LogicalTableScan,
 };
 use super::physical::{PhysicalPlan, PhysicalQuery, PhysicalScanSpec};
 use super::subquery::build_subquery_evaluator;
@@ -34,27 +35,32 @@ struct LoweredNode {
 }
 
 pub(crate) fn lower_query(
-    mut logical: LogicalQuery,
+    logical: &LogicalQuery,
     ctx: &ReadContext<'_, '_>,
     column_usage: &QueryColumnUsage,
+    frame: &Frame<'_>,
 ) -> Result<PhysicalQuery, DbError> {
-    let body = lower_node(*logical.body, ctx, column_usage)?;
+    let body = lower_node(&logical.body, ctx, column_usage, frame, false)?;
     let mut plan = if let Some(lock_spec) = logical.locks {
         attach_for_update(body.plan, lock_spec)?
     } else {
         body.plan
     };
-    let output_width = logical.output_schema.len();
+    let mut output_schema = logical.output_schema.clone();
+    let output_width = output_schema.len();
     // A scalar subquery is typed only once lowering has planned it; until
     // then its column carries the unsized VARCHAR placeholder.
-    for (column, lowered) in logical.output_schema.iter_mut().zip(plan.output_schema()) {
+    for (column, lowered) in output_schema.iter_mut().zip(plan.output_schema()) {
         if column.data_type == (DataType::Varchar { max_len: None }) {
             column.data_type = lowered.data_type.clone();
         }
     }
 
     if logical.order_by.is_some() || logical.window.is_some() {
-        let keys: Vec<SortKey> = logical.order_by.take().unwrap_or_default();
+        let keys = match &logical.order_by {
+            Some(keys) => frame.sort_keys(keys)?,
+            None => Vec::new(),
+        };
         let eliminate = logical.window.is_none()
             && (body.scan_ordering.as_ref().is_some_and(|(ordering, scan_desc)| {
                 keys.len() <= ordering.len()
@@ -76,14 +82,13 @@ pub(crate) fn lower_query(
                 keys,
                 window: logical.window,
                 top: logical.limit.map(|limit| limit.saturating_add(logical.offset)),
-                output_schema: logical.output_schema.clone(),
+                output_schema: output_schema.clone(),
             };
         }
     }
 
     if logical.carry_input_for_order {
-        let strip_exprs = logical
-            .output_schema
+        let strip_exprs = output_schema
             .iter()
             .enumerate()
             .map(|(index, column)| BoundExpr::Column {
@@ -95,7 +100,7 @@ pub(crate) fn lower_query(
         plan = PhysicalPlan::Project {
             input: Box::new(plan),
             exprs: strip_exprs,
-            schema: logical.output_schema.clone(),
+            schema: output_schema.clone(),
         };
     }
 
@@ -104,14 +109,19 @@ pub(crate) fn lower_query(
             input: Box::new(plan),
             limit: logical.limit.unwrap_or(u64::MAX),
             offset: logical.offset,
-            output_schema: logical.output_schema.clone(),
+            output_schema: output_schema.clone(),
         };
     }
 
+    let deferred_projection = logical
+        .deferred_projection
+        .as_ref()
+        .map(|exprs| frame.exprs(exprs))
+        .transpose()?;
     Ok(PhysicalQuery {
         plan,
-        output_schema: logical.output_schema,
-        deferred_projection: logical.deferred_projection,
+        output_schema,
+        deferred_projection,
     })
 }
 
@@ -216,14 +226,20 @@ fn attach_for_update(
     }
 }
 
+/// `count_only` marks the input of a lone `COUNT(*)`: a join reached through
+/// selections then only has to produce its cardinality.
 fn lower_node(
-    node: LogicalPlan,
+    node: &LogicalPlan,
     ctx: &ReadContext<'_, '_>,
     column_usage: &QueryColumnUsage,
+    frame: &Frame<'_>,
+    count_only: bool,
 ) -> Result<LoweredNode, DbError> {
     match node {
         LogicalPlan::Dual { output_schema } => Ok(LoweredNode {
-            plan: PhysicalPlan::Dual { output_schema },
+            plan: PhysicalPlan::Dual {
+                output_schema: output_schema.clone(),
+            },
             enforced_conjuncts: Vec::new(),
             scan_ordering: None,
             scan_enforced_selection: false,
@@ -233,18 +249,18 @@ fn lower_node(
             output_schema,
         } => Ok(LoweredNode {
             plan: PhysicalPlan::Materialized {
-                rows,
-                schema: output_schema,
+                rows: Arc::clone(rows),
+                schema: output_schema.clone(),
             },
             enforced_conjuncts: Vec::new(),
             scan_ordering: None,
             scan_enforced_selection: false,
         }),
-        LogicalPlan::TableScan(scan) => lower_table_scan(*scan, ctx),
+        LogicalPlan::TableScan(scan) => lower_table_scan(scan, ctx, frame),
         LogicalPlan::SysRelScan(sys) => Ok(LoweredNode {
             plan: PhysicalPlan::SysRel {
-                parts: sys.parts,
-                columns: sys.columns,
+                parts: sys.parts.clone(),
+                columns: sys.columns.clone(),
             },
             enforced_conjuncts: Vec::new(),
             scan_ordering: None,
@@ -255,7 +271,7 @@ fn lower_node(
             output_schema: _,
         } => {
             let child_usage = super::QueryColumnUsage::default();
-            let sub = lower_query(*query, ctx, &child_usage)?;
+            let sub = lower_query(query, ctx, &child_usage, frame)?;
             Ok(LoweredNode {
                 plan: sub.plan,
                 enforced_conjuncts: Vec::new(),
@@ -287,7 +303,7 @@ fn lower_node(
                 slots: None,
             };
             let child_usage = super::QueryColumnUsage::default();
-            let sub = lower_query(*view.query, &view_ctx, &child_usage)?;
+            let sub = lower_query(&view.query, &view_ctx, &child_usage, frame)?;
             Ok(LoweredNode {
                 plan: sub.plan,
                 enforced_conjuncts: Vec::new(),
@@ -305,17 +321,17 @@ fn lower_node(
             extras,
             output_schema,
         } => {
-            let child = lower_node(*input, ctx, column_usage)?;
+            let child = lower_node(input, ctx, column_usage, frame, false)?;
             Ok(LoweredNode {
                 plan: PhysicalPlan::ConnectBy {
                     input: Box::new(child.plan),
-                    condition,
-                    start_with,
-                    nocycle,
-                    has_prior,
-                    scan_width,
-                    extras,
-                    output_schema,
+                    condition: frame.expr(condition)?,
+                    start_with: frame.option(start_with)?,
+                    nocycle: *nocycle,
+                    has_prior: *has_prior,
+                    scan_width: *scan_width,
+                    extras: Box::new(frame.hierarchy(extras)?),
+                    output_schema: output_schema.clone(),
                 },
                 enforced_conjuncts: child.enforced_conjuncts,
                 scan_ordering: None,
@@ -335,35 +351,62 @@ fn lower_node(
             output_schema,
             right_candidate,
             propagate_enforced,
-        } => lower_join(
-            *left,
-            *right,
-            join_type,
-            predicate,
-            coalesce_pairs,
-            left_width,
-            right_width,
-            left_scope,
-            merged_scope,
-            output_schema,
-            right_candidate,
-            propagate_enforced,
-            ctx,
-            column_usage,
-        ),
+        } => {
+            let right_candidate = right_candidate
+                .as_ref()
+                .map(|candidate| {
+                    let mut candidate = candidate.clone();
+                    candidate.constraint_on = frame.option(&candidate.constraint_on)?;
+                    candidate.count_only |= count_only;
+                    Ok::<_, DbError>(candidate)
+                })
+                .transpose()?;
+            lower_join(
+                left,
+                right,
+                *join_type,
+                frame.option(predicate)?,
+                coalesce_pairs,
+                *left_width,
+                *right_width,
+                left_scope,
+                merged_scope,
+                output_schema,
+                right_candidate,
+                *propagate_enforced,
+                ctx,
+                column_usage,
+                frame,
+            )
+        }
         LogicalPlan::Selection {
             input,
             scope,
             direct_filter,
-            mut post_conjuncts,
+            post_conjuncts,
             subqueries,
             has_rownum,
         } => {
-            let child = lower_node(*input, ctx, column_usage)?;
+            let child = lower_node(input, ctx, column_usage, frame, count_only)?;
+            // A filter the frame's values made trivially true is no filter.
+            let is_true = |expr: &BoundExpr| {
+                matches!(expr, BoundExpr::Literal(trixdb_core::Value::Bool(true)))
+            };
+            let direct_filter = frame.option(direct_filter)?.filter(|expr| !is_true(expr));
+            let mut post_conjuncts = post_conjuncts
+                .iter()
+                .map(|conjunct| {
+                    Ok(LogicalConjunct {
+                        id: conjunct.id,
+                        expr: frame.expr(&conjunct.expr)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, DbError>>()?;
+            post_conjuncts.retain(|conjunct| !is_true(&conjunct.expr));
             // `EXISTS` / `IN` conjuncts that can become semi-joins leave the
             // ordinary predicate.
             let mut semi_joins = Vec::new();
-            if let Some(LogicalSubqueryBatch { captures }) = &subqueries
+            if let Some(LogicalSubqueryBatch { captures }) = subqueries
                 && !ctx.explain_only
                 && ctx.subquery_outer.is_none()
             {
@@ -388,7 +431,7 @@ fn lower_node(
                         let usage = super::analyze_query_column_usage(&plan.query, ctx.config.dialect);
                         let logical = super::bind::bind_query(&plan.query, ctx, &usage)?;
                         let logical = super::optimize::optimize_logical(logical);
-                        let inner = lower_query(logical, ctx, &usage)?.plan;
+                        let inner = lower_query(&logical, ctx, &usage, frame)?.plan;
                         semi_joins.push((inner, plan, fallback));
                     }
                 }
@@ -402,7 +445,7 @@ fn lower_node(
                     drop_bound_enforced_conjuncts(post_conjuncts, &child.enforced_conjuncts);
                 match (remaining, subqueries) {
                     (Some(predicate), Some(LogicalSubqueryBatch { captures })) => {
-                        let (evaluator, slot_types) = build_subquery_evaluator(&captures, ctx)?;
+                        let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
                         Some(crate::expr::rewrite_scalar_subqueries_lazy(
                             &predicate,
                             &slot_types,
@@ -444,7 +487,7 @@ fn lower_node(
                     output_schema,
                 };
             }
-            if has_rownum {
+            if *has_rownum {
                 let mut schema = plan.output_schema().to_vec();
                 schema.push(ColumnMeta::new(
                     "ROWNUM".to_string(),
@@ -481,25 +524,24 @@ fn lower_node(
             physical_schema,
             carry_input_for_order,
         } => {
-            let mut input = input;
-            if group_exprs.is_empty()
+            let lone_count = group_exprs.is_empty()
                 && matches!(specs.as_slice(), [spec] if spec.func == crate::expr::AggregateFunc::Count
                     && spec.arg.is_none()
-                    && !spec.distinct)
-            {
-                mark_count_only(&mut input);
-            }
-            let child = lower_node(*input, ctx, column_usage)?;
+                    && !spec.distinct);
+            let child = lower_node(input, ctx, column_usage, frame, lone_count)?;
             Ok(LoweredNode {
                 plan: PhysicalPlan::HashAggregate {
                     input: Box::new(child.plan),
-                    input_width,
-                    group_exprs,
-                    specs,
-                    output_exprs,
-                    having,
-                    physical_schema,
-                    carry_input_for_order,
+                    input_width: *input_width,
+                    group_exprs: frame.exprs(group_exprs)?,
+                    specs: specs
+                        .iter()
+                        .map(|spec| frame.aggregate(spec))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    output_exprs: frame.exprs(output_exprs)?,
+                    having: frame.option(having)?,
+                    physical_schema: physical_schema.clone(),
+                    carry_input_for_order: *carry_input_for_order,
                 },
                 enforced_conjuncts: Vec::new(),
                 scan_ordering: None,
@@ -508,14 +550,16 @@ fn lower_node(
         }
         LogicalPlan::Project {
             input,
-            mut exprs,
+            exprs,
             subqueries,
-            mut physical_schema,
+            physical_schema,
             carry_input_for_order,
         } => {
-            let child = lower_node(*input, ctx, column_usage)?;
+            let child = lower_node(input, ctx, column_usage, frame, false)?;
+            let mut exprs = frame.exprs(exprs)?;
+            let mut physical_schema = physical_schema.clone();
             if let Some(LogicalSubqueryBatch { captures }) = subqueries {
-                let (evaluator, slot_types) = build_subquery_evaluator(&captures, ctx)?;
+                let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
                 exprs = exprs
                     .iter()
                     .map(|expr| {
@@ -528,7 +572,7 @@ fn lower_node(
                     }
                 }
             }
-            let plan = if carry_input_for_order {
+            let plan = if *carry_input_for_order {
                 PhysicalPlan::ProjectWithInputCarry {
                     input: Box::new(child.plan),
                     exprs,
@@ -553,12 +597,15 @@ fn lower_node(
             specs,
             output_schema,
         } => {
-            let child = lower_node(*input, ctx, column_usage)?;
+            let child = lower_node(input, ctx, column_usage, frame, false)?;
             Ok(LoweredNode {
                 plan: PhysicalPlan::Window {
                     input: Box::new(child.plan),
-                    specs,
-                    output_schema,
+                    specs: specs
+                        .iter()
+                        .map(|spec| frame.window(spec))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    output_schema: output_schema.clone(),
                 },
                 enforced_conjuncts: Vec::new(),
                 scan_ordering: None,
@@ -570,12 +617,12 @@ fn lower_node(
             width,
             output_schema,
         } => {
-            let child = lower_node(*input, ctx, column_usage)?;
+            let child = lower_node(input, ctx, column_usage, frame, false)?;
             Ok(LoweredNode {
                 plan: PhysicalPlan::Distinct {
                     input: Box::new(child.plan),
-                    width,
-                    output_schema,
+                    width: *width,
+                    output_schema: output_schema.clone(),
                 },
                 enforced_conjuncts: Vec::new(),
                 scan_ordering: None,
@@ -590,16 +637,16 @@ fn lower_node(
             right_coercions,
             output_schema,
         } => {
-            let l = lower_node(*left, ctx, column_usage)?;
-            let r = lower_node(*right, ctx, column_usage)?;
+            let l = lower_node(left, ctx, column_usage, frame, false)?;
+            let r = lower_node(right, ctx, column_usage, frame, false)?;
             Ok(LoweredNode {
                 plan: PhysicalPlan::SetOp {
                     left: Box::new(l.plan),
                     right: Box::new(r.plan),
-                    op,
-                    left_coercions,
-                    right_coercions,
-                    output_schema,
+                    op: *op,
+                    left_coercions: left_coercions.clone(),
+                    right_coercions: right_coercions.clone(),
+                    output_schema: output_schema.clone(),
                 },
                 enforced_conjuncts: Vec::new(),
                 scan_ordering: None,
@@ -610,10 +657,12 @@ fn lower_node(
 }
 
 fn lower_table_scan(
-    scan: LogicalTableScan,
+    scan: &LogicalTableScan,
     ctx: &ReadContext<'_, '_>,
+    frame: &Frame<'_>,
 ) -> Result<LoweredNode, DbError> {
-    let scan_predicate = scan.scan_predicate.as_ref();
+    let bound_predicate = frame.option(&scan.scan_predicate)?;
+    let scan_predicate = bound_predicate.as_ref();
     let partition_list: Vec<PartitionMeta> = crate::rowstore::partitions_for_scan_controlled(
         ctx.txn,
         ctx.catalog,
@@ -709,12 +758,12 @@ fn lower_table_scan(
     let plan = if let Some(lazy) = lazy_scan {
         PhysicalPlan::Scan(PhysicalScanSpec {
             scan: Some(lazy),
-            schema: scan.scan_schema,
-            predicate: scan.scan_predicate,
+            schema: scan.scan_schema.clone(),
+            predicate: bound_predicate,
         })
     } else {
         PhysicalPlan::EmptyVec {
-            schema: scan.scan_schema,
+            schema: scan.scan_schema.clone(),
         }
     };
 
@@ -728,28 +777,29 @@ fn lower_table_scan(
 
 #[allow(clippy::too_many_arguments)]
 fn lower_join(
-    left: LogicalPlan,
-    right: LogicalPlan,
+    left: &LogicalPlan,
+    right: &LogicalPlan,
     join_type: JoinType,
     predicate: Option<BoundExpr>,
-    coalesce_pairs: Vec<(usize, usize)>,
+    coalesce_pairs: &[(usize, usize)],
     left_width: usize,
     right_width: usize,
-    left_scope: Scope,
-    merged_scope: Scope,
-    output_schema: Vec<ColumnMeta>,
+    left_scope: &Scope,
+    merged_scope: &Scope,
+    output_schema: &[ColumnMeta],
     right_candidate: Option<LogicalRightJoinCandidate>,
     propagate_enforced: bool,
     ctx: &ReadContext<'_, '_>,
     column_usage: &QueryColumnUsage,
+    frame: &Frame<'_>,
 ) -> Result<LoweredNode, DbError> {
-    let outer_estimate = super::cost::estimate_outer(&left, ctx);
-    let l = lower_node(left, ctx, column_usage)?;
+    let outer_estimate = super::cost::estimate_outer(left, ctx, frame);
+    let l = lower_node(left, ctx, column_usage, frame, false)?;
 
     if !propagate_enforced
         && let Some(cand) = right_candidate.as_ref()
     {
-        if let Some(plan) = check_merge_join(&l.scan_ordering, &left_scope, join_type, cand, ctx)? {
+        if let Some(plan) = check_merge_join(&l.scan_ordering, left_scope, join_type, cand, ctx)? {
             let partitions = crate::rowstore::partitions_for_scan_controlled(
                 ctx.txn,
                 ctx.catalog,
@@ -788,7 +838,7 @@ fn lower_join(
             let start = trixdb_storage::key_codec::index_prefix(plan.table.id, index.id);
             let end = trixdb_storage::key_codec::prefix_successor(&start)
                 .unwrap_or_else(|| trixdb_storage::key_codec::row_prefix_end(plan.table.id));
-            let (needed_columns, output_reachable) = right_columns(&right, &plan.table);
+            let (needed_columns, output_reachable) = right_columns(right, &plan.table);
             let scan = LazyScan::with_covering_layout(
                 Arc::clone(ctx.frozen),
                 Arc::clone(&plan.table),
@@ -835,7 +885,7 @@ fn lower_join(
         }
 
         if coalesce_pairs.is_empty()
-            && let Some(lookup) = check_unique_lookup(&left_scope, join_type, cand, ctx)
+            && let Some(lookup) = check_unique_lookup(left_scope, join_type, cand, ctx)
         {
             let partitions = crate::rowstore::partitions_for_scan_controlled(
                 ctx.txn,
@@ -848,7 +898,7 @@ fn lower_join(
                 if let Some(instr) = &ctx.instr {
                     instr.stats.count(&instr.stats.join_lookup_scans, 1);
                 }
-                let (needed_columns, _) = right_columns(&right, &lookup.table);
+                let (needed_columns, _) = right_columns(right, &lookup.table);
                 return Ok(LoweredNode {
                     plan: PhysicalPlan::LookupJoin {
                         left: Box::new(l.plan),
@@ -870,7 +920,7 @@ fn lower_join(
             }
         }
 
-        let indexed = check_indexed_nested_loop(&left_scope, join_type, cand, ctx).filter(|plan| {
+        let indexed = check_indexed_nested_loop(left_scope, join_type, cand, ctx).filter(|plan| {
             let hash = !cand.count_only
                 && outer_estimate.as_ref().is_some_and(|outer| {
                     super::cost::prefer_hash(
@@ -897,7 +947,7 @@ fn lower_join(
                 None,
                 ctx.instr.as_deref(),
             )?;
-            let (needed_columns, output_reachable) = right_columns(&right, &plan.table);
+            let (needed_columns, output_reachable) = right_columns(right, &plan.table);
             let left_key_types: Vec<DataType> = plan
                 .left_keys
                 .iter()
@@ -924,7 +974,7 @@ fn lower_join(
         }
     }
 
-    let r = lower_node(right, ctx, column_usage)?;
+    let r = lower_node(right, ctx, column_usage, frame, false)?;
     let hash_join = if join_type == JoinType::Cross {
         None
     } else {
@@ -955,10 +1005,10 @@ fn lower_join(
     if !coalesce_pairs.is_empty() {
         plan = PhysicalPlan::UsingCoalesce {
             input: Box::new(plan),
-            coalesce_pairs,
+            coalesce_pairs: coalesce_pairs.to_vec(),
             raw_width: joined_schema.len(),
             physical_width: left_width + right_width,
-            output_schema,
+            output_schema: output_schema.to_vec(),
         };
     }
     let mut enforced_conjuncts = l.enforced_conjuncts;
@@ -971,18 +1021,6 @@ fn lower_join(
         scan_ordering: None,
         scan_enforced_selection: false,
     })
-}
-
-/// Tell the join feeding a lone `COUNT(*)` that only its cardinality matters.
-fn mark_count_only(plan: &mut LogicalPlan) {
-    match plan {
-        LogicalPlan::Selection { input, .. } => mark_count_only(input),
-        LogicalPlan::Join {
-            right_candidate: Some(candidate),
-            ..
-        } => candidate.count_only = true,
-        _ => {}
-    }
 }
 
 /// The columns a join must decode from its right table, and those that can

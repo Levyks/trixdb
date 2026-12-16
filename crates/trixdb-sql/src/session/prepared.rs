@@ -11,8 +11,8 @@ use trixdb_ir::{ObjectKind, ObjectVersion, Validity};
 use crate::config::LanguageState;
 use crate::parser::{ParsedStatement, parse_statement, split_statements};
 use crate::planner::{
-    CompiledQueryTemplate, QueryColumnUsage, ReadContext, analyze_query_column_usage,
-    compile_logical_template, plan_query,
+    QueryProgram, QueryColumnUsage, ReadContext, analyze_query_column_usage,
+    plan_query,
 };
 use crate::simple_plan::{SimpleSelectPlan, compile_simple_select};
 use super::*;
@@ -24,17 +24,17 @@ pub(crate) struct TextCacheEntry {
     /// The validated single-statement text of the cached form, shared
     /// allocation-free on hits so hot text execution never copies the SQL.
     text: Arc<str>,
-    /// Bound literals extracted when an exact text entry aliases a normalized template.
+    /// Bound literals extracted when an exact text entry aliases a normalized statement.
     norm_binds: Option<Arc<[Value]>>,
     usage: Option<Arc<QueryColumnUsage>>,
     /// Plans are valid for one catalog generation and one unified
     /// [`trixdb_ir::BindKey`] (schema, search path, dialect, modes, NLS
     /// formats, time zone, package context, language epoch and collation).
     simple_plan: Option<(u64, trixdb_ir::BindKey, Arc<SimpleSelectPlan>)>,
-    logical_template: Option<(
+    query_program: Option<(
         u64,
         trixdb_ir::BindKey,
-        Option<Arc<CompiledQueryTemplate>>,
+        Option<Arc<QueryProgram>>,
     )>,
     tick: u64,
     estimated_bytes: usize,
@@ -56,7 +56,7 @@ impl TextCache {
     const MAX_ENTRIES: usize = 128;
     const MAX_BYTES: usize = 2 * 1024 * 1024;
     const SIMPLE_PLAN_BYTES: usize = 1024;
-    const TEMPLATE_BYTES: usize = 2048;
+    const PROGRAM_BYTES: usize = 2048;
 
     pub(super) fn new() -> Self {
         Self::default()
@@ -142,7 +142,7 @@ impl TextCache {
                 norm_binds: None,
                 usage: None,
                 simple_plan: None,
-                logical_template: None,
+                query_program: None,
                 tick,
                 estimated_bytes: estimated,
             },
@@ -191,7 +191,7 @@ impl TextCache {
                 norm_binds: Some(norm_binds),
                 usage: None,
                 simple_plan: None,
-                logical_template: None,
+                query_program: None,
                 tick,
                 estimated_bytes: estimated,
             },
@@ -223,7 +223,7 @@ impl TextCache {
                 norm_binds: None,
                 usage: None,
                 simple_plan: None,
-                logical_template: None,
+                query_program: None,
                 tick,
                 estimated_bytes: estimated,
             },
@@ -308,17 +308,17 @@ impl TextCache {
         Some(plan)
     }
 
-    pub(super) fn logical_template_get(
+    pub(super) fn query_program_get(
         &mut self,
         sql: &str,
         generation: u64,
         bind: &trixdb_ir::BindKey,
-    ) -> Option<Option<Arc<CompiledQueryTemplate>>> {
+    ) -> Option<Option<Arc<QueryProgram>>> {
         let cached = self
             .entries
             .get(sql)
             .or_else(|| self.norm_entries.get(sql))
-            .and_then(|entry| entry.logical_template.clone());
+            .and_then(|entry| entry.query_program.clone());
         if let Some((tpl_generation, tpl_bind, tpl)) = cached {
             if tpl_generation == generation && tpl_bind.same_context(bind) {
                 self.touch(sql);
@@ -326,26 +326,26 @@ impl TextCache {
             }
             self.invalidations += 1;
             if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-                entry.logical_template = None;
+                entry.query_program = None;
             }
         }
         None
     }
 
-    pub(super) fn set_logical_template(
+    pub(super) fn set_query_program(
         &mut self,
         sql: &str,
         generation: u64,
         bind: trixdb_ir::BindKey,
-        tpl: Option<Arc<CompiledQueryTemplate>>,
+        tpl: Option<Arc<QueryProgram>>,
     ) {
         self.compilations += 1;
         if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-            if entry.logical_template.is_none() && tpl.is_some() {
-                entry.estimated_bytes += Self::TEMPLATE_BYTES;
-                self.total_bytes += Self::TEMPLATE_BYTES;
+            if entry.query_program.is_none() && tpl.is_some() {
+                entry.estimated_bytes += Self::PROGRAM_BYTES;
+                self.total_bytes += Self::PROGRAM_BYTES;
             }
-            entry.logical_template = Some((generation, bind, tpl));
+            entry.query_program = Some((generation, bind, tpl));
         }
     }
 }
@@ -486,7 +486,7 @@ impl Session {
         }
         let mut prepared_usage: Option<Arc<QueryColumnUsage>> = None;
         let mut prepared_simple: Option<Arc<SimpleSelectPlan>> = None;
-        let mut prepared_template: Option<Arc<CompiledQueryTemplate>> = None;
+        let mut prepared_program: Option<Arc<QueryProgram>> = None;
         let (kind, columns) = match &parsed.statement {
             _ if matches!(
                 parsed.extension.as_deref(),
@@ -550,15 +550,23 @@ impl Session {
                     self.engine.inner.engine_id,
                 )
                 .map(Arc::new);
-                let logical_tpl = if !simple.as_ref().is_some_and(|p| p.uniquely_bounded) {
-                    compile_logical_template(query, &ctx, &usage)?
-                        .map(Arc::new)
+                let program = if !simple.as_ref().is_some_and(|p| p.uniquely_bounded) {
+                    let compiled = QueryProgram::compile(query, &ctx, &usage)?;
+                    // The probe context carries no instrumentation.
+                    let stats = &self.instrumentation.stats;
+                    let counter = if compiled.is_some() {
+                        &stats.program_compiles
+                    } else {
+                        &stats.program_uncacheable
+                    };
+                    stats.count(counter, 1);
+                    compiled.map(Arc::new)
                 } else {
                     None
                 };
                 prepared_usage = Some(usage);
                 prepared_simple = simple;
-                prepared_template = logical_tpl;
+                prepared_program = program;
                 drop(probe);
                 (
                     StatementKind::Query,
@@ -622,14 +630,14 @@ impl Session {
             catalog_generation: pin.generation(),
             objects: Arc::from(objects),
         };
-        let (simple_plan, column_usage, logical_template) =
-            (prepared_simple, prepared_usage, prepared_template);
+        let (simple_plan, column_usage, query_program) =
+            (prepared_simple, prepared_usage, prepared_program);
         Ok(Prepared::new(crate::prepared::CompiledParts {
             sql: statements[0].clone(),
             parsed,
             simple_plan,
             column_usage,
-            logical_template,
+            query_program,
             engine: Arc::clone(&self.engine.inner),
             validity,
             description: crate::prepared::Description {
@@ -1129,7 +1137,7 @@ pub(super) fn object_version_matches(
 /// Conservatively parameterizes literal-only single `SELECT ... WHERE` equality/range
 /// predicates into positional binds (`:1` / `?`) so varying literal predicates
 /// share one parsed statement, column-usage analysis, `SimpleSelectPlan`, and
-/// `CompiledQueryTemplate`. Returns `None` for any construct whose semantics could
+/// `QueryProgram`. Returns `None` for any construct whose semantics could
 /// depend on literal form (e.g. `ORDER BY 1`, arithmetic, typed literals, subqueries).
 pub(super) fn try_normalize_literals(
     sql: &str,

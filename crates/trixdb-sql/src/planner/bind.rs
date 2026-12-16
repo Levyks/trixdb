@@ -1808,7 +1808,12 @@ fn bind_lateral_join<'t>(
         ..QueryColumnUsage::default()
     };
     let optimized = super::optimize::optimize_logical(logical);
-    let physical = super::access_path::lower_query(optimized, ctx, &all_columns)?;
+    let physical = super::access_path::lower_query(
+        &optimized,
+        ctx,
+        &all_columns,
+        &super::program::Frame::new(ctx),
+    )?;
     let mut left_exec = super::physical::build_query_executor(physical, ctx)?.exec;
     let mut left_rows = Vec::new();
     while let Some(row) = left_exec.next_row()? {
