@@ -3531,6 +3531,12 @@ mod staged {
 
         fn assign_row(&mut self, schema: &[ColumnMeta], row: &Row) -> Result<(), DbError> {
             if self.field_order.is_empty() {
+                // Without declared fields the source must name every value.
+                if schema.len() != row.values.len() {
+                    return Err(DbError::PlsqlCompile(
+                        "record has no declared fields to receive these values".into(),
+                    ));
+                }
                 *self = Self::from_row(schema, row);
                 return Ok(());
             }

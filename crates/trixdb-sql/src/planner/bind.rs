@@ -1604,7 +1604,7 @@ fn bind_table_with_joins<'t>(
             JoinConstraint::Using(columns) => columns
                 .iter()
                 .filter_map(|object| {
-                    object_name_parts(object, &LanguageState::oracle())
+                    object_name_parts(object, ctx.config)
                         .ok()
                         .and_then(|mut parts| parts.pop())
                 })
@@ -1633,10 +1633,7 @@ fn bind_table_with_joins<'t>(
                     None
                 } else {
                     Some(build_using_predicate(
-                        &using_columns
-                            .iter()
-                            .map(|name| ObjectName::from(vec![sqlparser::ast::Ident::new(name)]))
-                            .collect::<Vec<_>>(),
+                        &using_columns,
                         &left.scope,
                         &right.scope,
                         left_width,
@@ -1800,19 +1797,17 @@ fn bind_lateral_join<'t>(
     }))
 }
 
+/// `columns` are already normalized under the statement\'s dialect.
 fn build_using_predicate(
-    columns: &[ObjectName],
+    columns: &[String],
     left: &Scope,
     right: &Scope,
     left_width: usize,
 ) -> Result<BoundExpr, DbError> {
     let mut predicate: Option<BoundExpr> = None;
-    for object in columns {
-        let name = object_name_parts(object, &LanguageState::oracle())?
-            .pop()
-            .ok_or_else(|| DbError::Syntax("empty USING column".into()))?;
-        let l = left.resolve(None, &name)?;
-        let r = right.resolve(None, &name)? + left_width;
+    for name in columns {
+        let l = left.resolve(None, name)?;
+        let r = right.resolve(None, name)? + left_width;
         let equality = BoundExpr::Binary {
             left: Box::new(BoundExpr::Column {
                 index: l,

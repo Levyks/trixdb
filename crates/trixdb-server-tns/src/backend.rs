@@ -1,10 +1,10 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tnswire::backend::{DescribeCaps, LoginContext, OracleBackendFactory};
 use tnswire::error::Result;
 use tnswire::runtime::AsyncRuntime;
-use trixdb_core::cancel::{CancelFlag, CancelHandle};
+use trixdb_core::cancel::{Cancel, CancelFlag, CancelSignal};
 use trixdb_core::DbError;
 use trixdb_engine::{BatchFailure, Engine, MutationResult, Prepared, Session, SessionConfig};
 
@@ -51,9 +51,8 @@ pub(crate) struct CancelClaims {
 
 struct ActiveClaim {
     generation: u64,
-    handle: Option<CancelHandle>,
+    signal: CancelSignal,
     cursor: Option<Arc<CancelFlag>>,
-    cancelled: Arc<AtomicBool>,
 }
 
 /// Cancellation view shared with one blocking worker. Cancelling a stale token
@@ -62,16 +61,22 @@ struct ActiveClaim {
 pub(crate) struct ClaimToken {
     claims: Arc<CancelClaims>,
     generation: u64,
-    cancelled: Arc<AtomicBool>,
+    request: Cancel,
+    signal: CancelSignal,
 }
 
 impl ClaimToken {
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.request.is_cancelled()
+    }
+
+    /// The token the engine polls while it runs this request.
+    pub(crate) fn request(&self) -> &Cancel {
+        &self.request
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.signal.cancel();
         self.claims.cancel_generation(self.generation);
     }
 }
@@ -79,7 +84,8 @@ impl ClaimToken {
 pub(crate) struct Claim {
     claims: Arc<CancelClaims>,
     generation: u64,
-    cancelled: Arc<AtomicBool>,
+    request: Cancel,
+    signal: CancelSignal,
     done: bool,
 }
 
@@ -88,12 +94,13 @@ impl Claim {
         ClaimToken {
             claims: Arc::clone(&self.claims),
             generation: self.generation,
-            cancelled: Arc::clone(&self.cancelled),
+            request: self.request.clone(),
+            signal: self.signal.clone(),
         }
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.signal.cancel();
         self.claims.cancel_generation(self.generation);
     }
 
@@ -124,38 +131,32 @@ impl Default for CancelClaims {
 }
 
 impl CancelClaims {
-    pub(crate) fn begin(
-        self: &Arc<Self>,
-        handle: Option<CancelHandle>,
-        cursor: Option<Arc<CancelFlag>>,
-    ) -> Claim {
+    pub(crate) fn begin(self: &Arc<Self>, cursor: Option<Arc<CancelFlag>>) -> Claim {
         let generation = self
             .next_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let (request, signal) = Cancel::new();
         let mut active = self
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(old) = active.take() {
-            old.cancelled.store(true, Ordering::Release);
+            old.signal.cancel();
             if let Some(cursor) = old.cursor {
                 cursor.cancel();
-            } else if let Some(handle) = old.handle {
-                handle.cancel();
             }
         }
         *active = Some(ActiveClaim {
             generation,
-            handle: handle.clone(),
-            cursor: cursor.clone(),
-            cancelled: Arc::clone(&cancelled),
+            signal: signal.clone(),
+            cursor,
         });
         Claim {
             claims: Arc::clone(self),
             generation,
-            cancelled,
+            request,
+            signal,
             done: false,
         }
     }
@@ -168,11 +169,9 @@ impl CancelClaims {
         if let Some(claim) = active.as_ref()
             && claim.generation == generation
         {
-            claim.cancelled.store(true, Ordering::Release);
+            claim.signal.cancel();
             if let Some(cursor) = &claim.cursor {
                 cursor.cancel();
-            } else if let Some(handle) = &claim.handle {
-                handle.cancel();
             }
         }
     }
@@ -183,11 +182,9 @@ impl CancelClaims {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(claim) = active.as_ref() {
-            claim.cancelled.store(true, Ordering::Release);
+            claim.signal.cancel();
             if let Some(cursor) = &claim.cursor {
                 cursor.cancel();
-            } else if let Some(handle) = &claim.handle {
-                handle.cancel();
             }
             true
         } else {
@@ -381,10 +378,8 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             .open_session(identity, config)
             .map_err(crate::convert::db_error)?;
         session.set_read_only(self.read_only);
-        let cancellation = session.cancellation();
         Ok(Arc::new(TrixdbBackend {
             session: Arc::new(StdMutex::new(session)),
-            cancellation,
             runtime: self.runtime.clone(),
             read_only: self.read_only,
             limits: self.limits,
@@ -414,10 +409,6 @@ impl<R: AsyncRuntime> OracleBackendFactory for TrixdbBackendFactory<R> {
 /// Typed backend session over an embedded [`Session`].
 pub struct TrixdbBackend<R: AsyncRuntime> {
     pub(crate) session: Arc<StdMutex<Session>>,
-    /// Generation-scoped cancellation handle captured before the session
-    /// enters its mutex — backend cancellation never needs the session lock
-    /// that `execute` holds for the whole statement (W1.2).
-    cancellation: CancelHandle,
     pub(crate) runtime: R,
     pub(crate) read_only: bool,
     pub(crate) limits: TrixdbLimits,
@@ -432,13 +423,6 @@ impl<R: AsyncRuntime> Drop for TrixdbBackend<R> {
         // Connection drop/abort cancels the claimed generation and any exact
         // streaming cursor generation without waiting for the session lock.
         self.claims.cancel_active();
-    }
-}
-
-impl<R: AsyncRuntime> TrixdbBackend<R> {
-    /// The generation-scoped cancellation handle (W1.2).
-    pub(crate) fn cancel_handle(&self) -> CancelHandle {
-        self.cancellation.clone()
     }
 }
 
@@ -481,11 +465,11 @@ mod tests {
     #[test]
     fn claims_cancel_only_the_claimed_generation() {
         let claims = Arc::new(CancelClaims::default());
-        let first = claims.begin(None, None);
+        let first = claims.begin(None);
         let token = first.token();
         claims.cancel_active();
         assert!(token.is_cancelled());
-        let mut second = claims.begin(None, None);
+        let mut second = claims.begin(None);
         assert!(!second.token().is_cancelled());
         first.cancel();
         assert!(!second.token().is_cancelled());

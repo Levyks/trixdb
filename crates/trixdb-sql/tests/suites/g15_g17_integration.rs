@@ -4,6 +4,7 @@
 //! 3. Late mutation error with full row and secondary-index rollback.
 
 use trixdb_core::Value;
+#[cfg(feature = "test-support")]
 use trixdb_sql::controls::PlanControls;
 use trixdb_sql::{Engine, SessionConfig};
 
@@ -49,6 +50,7 @@ fn cross_dialect_view_survives_reopen() {
     assert_eq!(r2.values[1], Value::Int64(42));
 }
 
+#[cfg(feature = "test-support")]
 #[test]
 fn indexed_vs_forced_generic_parity_with_path_witness() {
     let engine = Engine::in_memory().unwrap();

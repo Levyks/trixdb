@@ -841,13 +841,9 @@ impl Session {
         if !in_block {
             self.last_fault_row = None;
         }
-        let (cancel, slot_guard) = match &self.block_cancel {
-            Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
-            None => {
-                let (cancel, signal) = trixdb_core::cancel::Cancel::new();
-                self.cancel_handle.install(signal);
-                (cancel, CancelSlotGuard(Some(self.cancel_handle.clone())))
-            }
+        let (cancel, slot_guard) = match self.block_cancel.clone() {
+            Some(cancel) => (cancel, CancelSlotGuard(None)),
+            None => self.open_statement_cancel()?,
         };
         // Stable namespace identity: the session schema is registered once
         // per database through a metadata mini-transaction (invisible to user
@@ -2099,9 +2095,9 @@ impl Session {
         } else {
             None
         };
-        let (cancel, signal) = trixdb_core::cancel::Cancel::new();
-        self.cancel_handle.install(signal);
-        let _slot_guard = CancelSlotGuard(Some(self.cancel_handle.clone()));
+        let (cancel, _slot_guard) = self
+            .open_statement_cancel()
+            .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         let has_sequence = insert_values_has_sequence(insert);
         if !has_sequence
             && let Some(batch_cells) = compile_batch_insert_cells(

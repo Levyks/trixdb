@@ -77,6 +77,12 @@ impl Cancel {
         self.flag.clone()
     }
 
+    /// The signalling half of this same generation; `None` for
+    /// [`Cancel::never`].
+    pub fn signal(&self) -> Option<CancelSignal> {
+        self.flag.clone().map(|flag| CancelSignal { flag })
+    }
+
     /// Error-out when cancelled. Operators call this at least every 256
     /// examined rows and at batch boundaries.
     #[inline]
@@ -98,6 +104,7 @@ impl Cancel {
 }
 
 /// The signalling half of a [`Cancel`] token.
+#[derive(Clone)]
 pub struct CancelSignal {
     flag: Arc<CancelFlag>,
 }

@@ -119,6 +119,20 @@ impl Engine {
         lease: crate::auth::PrincipalLease,
         mut config: SessionConfig,
     ) -> Result<Session, DbError> {
+        self.check_lease(&lease)?;
+        config.user = lease.name.clone();
+        if config.schema.is_empty() {
+            config.schema = lease.name;
+        }
+        let mut session = self.session(config);
+        session.identity = SessionIdentity::Principal(lease.id);
+        Ok(session)
+    }
+
+    /// Whether `lease` may open a session now: the checks of
+    /// [`Engine::open_authenticated`], for a listener that must refuse the
+    /// login itself and opens the session later.
+    pub fn check_lease(&self, lease: &crate::auth::PrincipalLease) -> Result<(), DbError> {
         self.ensure_open()?;
         if lease.engine_id != self.inner.engine_id {
             return Err(DbError::WrongEngine(
@@ -132,28 +146,20 @@ impl Engine {
             id: Some(lease.id),
         };
         let Some(access) = Access::of_subject(&catalog, who) else {
-            return Err(DbError::UnknownPrincipal(lease.name));
+            return Err(DbError::UnknownPrincipal(lease.name.clone()));
         };
         let current = txn
             .get(0, &password_key(lease.id))?
             .map(|record| crate::password::credential_version(&record));
         if current != Some(lease.credential_version) {
             return Err(DbError::Identity(trixdb_core::IdentityFault::CredentialsChanged {
-                user: lease.name,
+                user: lease.name.clone(),
             }));
         }
         if !access.has_system("CREATE SESSION") {
-            return Err(DbError::CreateSessionDenied(lease.name));
+            return Err(DbError::CreateSessionDenied(lease.name.clone()));
         }
-        drop(access);
-        drop(txn);
-        config.user = lease.name.clone();
-        if config.schema.is_empty() {
-            config.schema = lease.name;
-        }
-        let mut session = self.session(config);
-        session.identity = SessionIdentity::Principal(lease.id);
-        Ok(session)
+        Ok(())
     }
 
     /// Open the unrestricted session of a development-listener user, one

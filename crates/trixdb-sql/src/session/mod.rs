@@ -385,6 +385,7 @@ impl Engine {
             temp_rows: Default::default(),
             dbms_output: crate::plsql::DbmsOutputBuffer::new(),
             block_cancel: None,
+            request_cancel: None,
             read_only,
             txn_read_only: false,
             definer_frames: Vec::new(),
@@ -932,6 +933,9 @@ pub struct Session {
     /// Set while an anonymous block runs: the token all its statements share.
     /// Autocommit waits until the block ends.
     pub(super) block_cancel: Option<trixdb_core::cancel::Cancel>,
+    /// The caller's token for the request being run, set only inside
+    /// [`Session::run_cancellable`].
+    pub(super) request_cancel: Option<trixdb_core::cancel::Cancel>,
     /// Refuse every statement that would change data or definitions.
     pub(super) read_only: bool,
     /// `SET TRANSACTION READ ONLY` for the current transaction.
@@ -990,6 +994,54 @@ impl Session {
     /// reached from inside PL/SQL blocks.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+    }
+
+    /// Run one client request under the caller's own token. Every statement
+    /// `work` starts polls that token instead of a generation minted at the
+    /// statement boundary, so a break signalled before the engine gets there
+    /// is kept, and signalling it never reaches an older streaming cursor.
+    /// Cursors opened by the request keep the token.
+    pub fn run_cancellable<T>(
+        &mut self,
+        cancel: &trixdb_core::cancel::Cancel,
+        work: impl FnOnce(&mut Session) -> T,
+    ) -> T {
+        struct Restore<'a> {
+            session: &'a mut Session,
+            outer: Option<trixdb_core::cancel::Cancel>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.session.request_cancel = self.outer.take();
+            }
+        }
+        let outer = self.request_cancel.replace(cancel.clone());
+        let scope = Restore {
+            session: self,
+            outer,
+        };
+        work(&mut *scope.session)
+    }
+
+    /// Open the cancellation generation of one statement and publish its
+    /// signal in the session slot. Refused before any effect when the
+    /// request was already cancelled.
+    pub(super) fn open_statement_cancel(
+        &mut self,
+    ) -> Result<(trixdb_core::cancel::Cancel, CancelSlotGuard), DbError> {
+        let request = self
+            .request_cancel
+            .as_ref()
+            .and_then(|cancel| Some((cancel.clone(), cancel.signal()?)));
+        let (cancel, signal) = match request {
+            Some(pair) => {
+                pair.0.check()?;
+                pair
+            }
+            None => trixdb_core::cancel::Cancel::new(),
+        };
+        self.cancel_handle.install(signal);
+        Ok((cancel, CancelSlotGuard(Some(self.cancel_handle.clone()))))
     }
 
     /// Cancellation handle for the in-flight statement. Cloning shares the

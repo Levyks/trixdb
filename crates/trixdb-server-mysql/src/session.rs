@@ -23,7 +23,7 @@ use rand::RngCore;
 use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
-use trixdb_core::cancel::CancelHandle;
+use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_engine::{
     Engine, FetchLimits, MutationResult, Outcome, Prepared, Session, SessionConfig, SessionStatus,
 };
@@ -47,9 +47,7 @@ pub struct TrixdbShim {
     connection_id: u32,
     salt: [u8; 20],
     authenticated: Mutex<Option<trixdb_engine::AuthenticatedIdentity>>,
-    database: Mutex<Option<String>>,
     session: Option<Arc<Mutex<Session>>>,
-    cancel_handle: Option<CancelHandle>,
     claims: Arc<CancelClaims>,
     /// Statement text kept beside each handle so a catalog change can
     /// prepare it again.
@@ -78,8 +76,7 @@ pub(crate) struct CancelClaims {
 
 struct ActiveClaim {
     generation: u64,
-    handle: Option<CancelHandle>,
-    cancelled: Arc<AtomicBool>,
+    signal: CancelSignal,
 }
 
 /// Cancellation view shared with one blocking worker or streaming task. A
@@ -88,16 +85,17 @@ struct ActiveClaim {
 struct ClaimToken {
     claims: Arc<CancelClaims>,
     generation: u64,
-    cancelled: Arc<AtomicBool>,
+    request: Cancel,
+    signal: CancelSignal,
 }
 
 impl ClaimToken {
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.request.is_cancelled()
     }
 
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.signal.cancel();
         self.claims.cancel_generation(self.generation);
     }
 }
@@ -107,7 +105,8 @@ impl ClaimToken {
 struct Claim {
     claims: Arc<CancelClaims>,
     generation: u64,
-    cancelled: Arc<AtomicBool>,
+    request: Cancel,
+    signal: CancelSignal,
     done: bool,
 }
 
@@ -116,12 +115,13 @@ impl Claim {
         ClaimToken {
             claims: Arc::clone(&self.claims),
             generation: self.generation,
-            cancelled: Arc::clone(&self.cancelled),
+            request: self.request.clone(),
+            signal: self.signal.clone(),
         }
     }
 
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.signal.cancel();
         self.claims.cancel_generation(self.generation);
     }
 
@@ -143,29 +143,29 @@ impl Drop for Claim {
 }
 
 impl CancelClaims {
-    fn begin(self: &Arc<Self>, handle: Option<CancelHandle>) -> Claim {
+    fn begin(self: &Arc<Self>) -> Claim {
         let generation = self
             .next_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
         let mut active = lock(&self.active);
         // Read under the lock `disconnect` takes, so no claim slips between.
-        let cancelled = Arc::new(AtomicBool::new(self.disconnected.load(Ordering::Acquire)));
+        let (request, signal) = Cancel::new();
+        if self.disconnected.load(Ordering::Acquire) {
+            signal.cancel();
+        }
         if let Some(old) = active.take() {
-            old.cancelled.store(true, Ordering::Release);
-            if let Some(handle) = old.handle {
-                handle.cancel();
-            }
+            old.signal.cancel();
         }
         *active = Some(ActiveClaim {
             generation,
-            handle: handle.clone(),
-            cancelled: Arc::clone(&cancelled),
+            signal: signal.clone(),
         });
         Claim {
             claims: Arc::clone(self),
             generation,
-            cancelled,
+            request,
+            signal,
             done: false,
         }
     }
@@ -186,20 +186,14 @@ impl CancelClaims {
         if let Some(claim) = active.as_ref()
             && claim.generation == generation
         {
-            claim.cancelled.store(true, Ordering::Release);
-            if let Some(handle) = &claim.handle {
-                handle.cancel();
-            }
+            claim.signal.cancel();
         }
     }
 
     fn cancel_active(&self) {
         let active = lock(&self.active);
         if let Some(claim) = active.as_ref() {
-            claim.cancelled.store(true, Ordering::Release);
-            if let Some(handle) = &claim.handle {
-                handle.cancel();
-            }
+            claim.signal.cancel();
         }
     }
 
@@ -367,9 +361,7 @@ impl TrixdbShim {
             connection_id,
             salt,
             authenticated: Mutex::new(None),
-            database: Mutex::new(None),
             session: None,
-            cancel_handle: None,
             claims: Arc::new(CancelClaims::default()),
             prepared: HashMap::new(),
             next_statement: 0,
@@ -394,17 +386,14 @@ impl TrixdbShim {
         let identity = lock(&self.authenticated)
             .clone()
             .ok_or_else(|| DbError::Identity(trixdb_core::IdentityFault::Unauthenticated))?;
-        let mut config = SessionConfig::mysql();
-        if let Some(database) = lock(&self.database).clone() {
-            config.schema =
-                trixdb_sql::ident::fold_unquoted(&database, trixdb_core::Dialect::Oracle);
-        }
+        // The initial database is applied by `on_init` through `USE`, which
+        // validates it; a refused name never becomes the session's schema.
+        let config = SessionConfig::mysql();
         // The identity the handshake verified, never a second lookup of the
         // user name: a catalog identity keeps its principal, a development
         // identity is refused once its name is a principal.
         let mut session = self.engine.open_session(identity, config)?;
         session.set_read_only(self.options.read_only);
-        self.cancel_handle = Some(session.cancellation());
         let session = Arc::new(Mutex::new(session));
         self.session = Some(Arc::clone(&session));
         Ok(session)
@@ -546,7 +535,9 @@ async fn run_worker<T: Send + 'static>(
         if token.is_cancelled() {
             return Err(unlocated(DbError::Cancelled));
         }
-        work(&mut session).map_err(|error| Fault::new(error, session.last_fault_context()))
+        session
+            .run_cancellable(&token.request, work)
+            .map_err(|error| Fault::new(error, session.last_fault_context()))
     })
     .await
     .map_err(|e| unlocated(DbError::Internal(format!("worker join: {e}"))))?
@@ -795,8 +786,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         // One consistent read of the principal and its verifiers; only a
         // successful verification against it yields the identity.
         let identity = match self.engine.login_ticket(&key) {
+            // A proven password without `CREATE SESSION` is still refused
+            // here, not at the first command.
             Ok(Some(ticket)) => ticket
                 .verify_mysql_native(salt, auth_data)
+                .and_then(|lease| self.engine.check_lease(&lease).map(|()| lease))
                 .ok()
                 .map(trixdb_sql::auth::AuthenticatedIdentity::Catalog),
             Ok(None) => match &self.options.auth {
@@ -838,7 +832,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 return info.error(kind, &text).await;
             }
         };
-        let mut claim = self.claims.begin(self.cancel_handle.clone());
+        let mut claim = self.claims.begin();
         let token = claim.token();
         let limiter = self.limiter.clone();
         let accounting = Arc::clone(&self.accounting);
@@ -923,7 +917,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             Ok(session) => session,
             Err(error) => return send(results, Err(unlocated(error))).await,
         };
-        let mut claim = self.claims.begin(self.cancel_handle.clone());
+        let mut claim = self.claims.begin();
         let token = claim.token();
         let limiter = self.limiter.clone();
         let accounting = Arc::clone(&self.accounting);
@@ -1002,7 +996,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             Ok(session) => session,
             Err(error) => return send(results, Err(unlocated(error))).await,
         };
-        let mut claim = self.claims.begin(self.cancel_handle.clone());
+        let mut claim = self.claims.begin();
         let token = claim.token();
         // A statement that ends the transaction releases the row locks other
         // workers may be waiting on, so it never waits for a worker permit.
@@ -1051,7 +1045,6 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
     }
 
     async fn on_init<'a>(&'a mut self, database: &'a str, writer: InitWriter<'a, W>) -> io::Result<()> {
-        *lock(&self.database) = Some(database.to_string());
         let session = match self.session() {
             Ok(session) => session,
             Err(error) => {
@@ -1059,7 +1052,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 return writer.error(kind, &text).await;
             }
         };
-        let mut claim = self.claims.begin(self.cancel_handle.clone());
+        let mut claim = self.claims.begin();
         let token = claim.token();
         let limiter = self.limiter.clone();
         let accounting = Arc::clone(&self.accounting);
@@ -1158,10 +1151,10 @@ mod tests {
     #[test]
     fn a_claim_after_disconnect_starts_cancelled() {
         let claims = Arc::new(CancelClaims::default());
-        let running = claims.begin(None);
+        let running = claims.begin();
         claims.disconnect();
         assert!(running.token().is_cancelled());
-        assert!(claims.begin(None).token().is_cancelled());
+        assert!(claims.begin().token().is_cancelled());
     }
 
     #[test]
@@ -1209,6 +1202,15 @@ mod tests {
     }
 
     #[test]
+    fn a_user_without_create_session_is_refused_at_the_handshake() {
+        let engine = engine_with_alice();
+        admin(&engine, "CREATE USER nobody IDENTIFIED BY secret1");
+        let now = shim(&engine, ListenerAuth::CatalogOnly);
+        assert!(!login(&now, "nobody", "secret1"));
+        assert!(lock(&now.authenticated).is_none());
+    }
+
+    #[test]
     fn development_identity_never_turns_into_a_catalog_session() {
         let engine = engine_with_alice();
         let mut zed = shim(&engine, dev());
@@ -1230,12 +1232,12 @@ mod tests {
     #[test]
     fn claims_cancel_only_the_claimed_generation() {
         let claims = Arc::new(CancelClaims::default());
-        let first = claims.begin(None);
+        let first = claims.begin();
         let token = first.token();
         assert!(!token.is_cancelled());
         claims.cancel_active();
         assert!(token.is_cancelled());
-        let mut second = claims.begin(None);
+        let mut second = claims.begin();
         assert!(!second.token().is_cancelled(), "a new claim must not inherit old cancellation");
         first.cancel();
         assert!(!second.token().is_cancelled(), "stale drop must not cancel a newer claim");
@@ -1280,11 +1282,8 @@ mod tests {
     fn credit_gate_has_one_queued_and_one_writing_permit() {
         let gate = CreditGate::new(STREAM_MAX_PENDING_BATCHES);
         assert_eq!(gate.available(), (2, 2));
-        let token = ClaimToken {
-            claims: Arc::new(CancelClaims::default()),
-            generation: 0,
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
+        let claim = Arc::new(CancelClaims::default()).begin();
+        let token = claim.token();
         assert!(gate.take(&token));
         assert!(gate.take(&token));
         assert_eq!(gate.available(), (0, 2));

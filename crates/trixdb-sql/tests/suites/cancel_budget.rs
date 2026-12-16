@@ -351,3 +351,23 @@ fn concurrent_cancel_interrupts_insert_batch() {
         assert_eq!(count(&mut session, "SELECT COUNT(*) FROM bi"), 3, "round {round}");
     }
 }
+
+#[test]
+fn a_break_signalled_before_the_statement_starts_is_kept_and_spares_older_cursors() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute("CREATE TABLE t (id NUMBER PRIMARY KEY)", &[])
+        .unwrap();
+    session.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    session.commit().unwrap();
+    let mut older = session.query("SELECT id FROM t ORDER BY id", &[]).unwrap();
+
+    let (cancel, signal) = trixdb_core::cancel::Cancel::new();
+    signal.cancel();
+    let refused = session.run_cancellable(&cancel, |session| {
+        session.execute("INSERT INTO t VALUES (2)", &[])
+    });
+    assert!(matches!(refused, Err(DbError::Cancelled)));
+    assert!(older.next_row().unwrap().is_some());
+}

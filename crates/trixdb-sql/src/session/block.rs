@@ -71,11 +71,7 @@ impl Session {
         let outer = self.block_cancel.clone();
         let (cancel, slot_guard) = match &outer {
             Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
-            None => {
-                let (cancel, signal) = trixdb_core::cancel::Cancel::new();
-                self.cancel_handle.install(signal);
-                (cancel, CancelSlotGuard(Some(self.cancel_handle.clone())))
-            }
+            None => self.open_statement_cancel()?,
         };
         let started_in = self.txn.as_ref().map(|txn| txn.txn_id());
         if started_in.is_some() {

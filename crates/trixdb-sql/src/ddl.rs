@@ -754,39 +754,6 @@ fn validate_virtual_expr(
     Ok(())
 }
 
-/// Evaluate any virtual generated columns on `table` into `row` (for DML/read
-/// integration). `row` must have length `table.columns.len()`.
-pub fn evaluate_virtual_columns(
-    table: &TableDef,
-    extras: Option<&TableExtras>,
-    row: &mut [Value],
-) -> Result<(), DbError> {
-    let Some(extras) = extras else {
-        return Ok(());
-    };
-    let scope = table.scope(None);
-    for (idx, col) in table.columns.iter().enumerate() {
-        if col.hidden {
-            continue;
-        }
-        let col_extras = extras.columns.get(&col.name);
-        let Some(expr_sql) = col_extras.and_then(|c| c.generated_expr_sql.as_deref()) else {
-            continue;
-        };
-        let creation_config = col_extras
-            .and_then(|c| c.generated_creation.as_ref())
-            .unwrap_or(&table.creation)
-            .binding_config();
-        let expr = crate::dml::parse_default_expr(expr_sql, &creation_config)?;
-        let mut binder = Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
-        let bound = binder.bind(&expr, &scope)?;
-        let eval_row = Row::new(row.to_vec());
-        let val = bound.eval(&eval_row)?;
-        row[idx] = crate::values::coerce_column(val, col)?;
-    }
-    Ok(())
-}
-
 /// Execute `CREATE [GLOBAL TEMPORARY] TABLE ... AS SELECT ...` inside `txn`.
 pub fn create_table_as_select(
     txn: &mut Transaction,

@@ -38,12 +38,24 @@ pub(crate) struct SemiJoinPlan {
     pub(super) indexed: bool,
 }
 
-/// The type both sides of the semi-join are keyed under. A MySQL `BOOLEAN`
-/// column is typed `Bool` but stores integers in its `tinyint(1)` domain, so
-/// keying it by the expression type would reject its own values.
+/// The type both sides of the semi-join are keyed under. It names only the
+/// value family: an expression's reported type can be narrower than a value it
+/// yields (a `CASE` typed from its first branch), and keying enforces declared
+/// length and precision. A MySQL `BOOLEAN` column is typed `Bool` but stores
+/// integers in its `tinyint(1)` domain.
 fn key_type(column: Option<&ColumnDef>, data_type: DataType) -> DataType {
     match (&data_type, column.map(|column| &column.domain)) {
         (DataType::Bool, Some(Domain::Signed { .. })) => DataType::Int64,
+        (DataType::Varchar { .. }, _) => DataType::Varchar { max_len: None },
+        (DataType::Decimal { .. }, _) => DataType::Decimal {
+            precision: None,
+            scale: None,
+        },
+        (DataType::Date | DataType::Timestamp { .. }, _) => {
+            DataType::Timestamp { precision: 9 }
+        }
+        (DataType::TimestampTz { .. }, _) => DataType::TimestampTz { precision: 9 },
+        (DataType::TimestampLtz { .. }, _) => DataType::TimestampLtz { precision: 9 },
         _ => data_type,
     }
 }

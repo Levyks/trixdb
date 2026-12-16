@@ -54,6 +54,33 @@ fn semi_join_on_mysql_boolean_columns_keys_the_stored_integers() {
     assert_eq!(absent.len(), 50);
 }
 
+#[test]
+fn semi_join_keys_a_value_wider_than_the_reported_type() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE probes (id NUMBER PRIMARY KEY, tag VARCHAR2(20))",
+        "CREATE TABLE source (id NUMBER PRIMARY KEY, short VARCHAR2(1), long VARCHAR2(20))",
+        "INSERT INTO source VALUES (1, 'a', 'a-long-tag')",
+    ] {
+        session.execute(sql, &[]).unwrap();
+    }
+    for id in 0..100i64 {
+        session
+            .execute("INSERT INTO probes VALUES (:1, 'a-long-tag')", &[Value::Int64(id)])
+            .unwrap();
+    }
+    session.commit().unwrap();
+
+    let found = run(
+        &mut session,
+        "SELECT id FROM probes WHERE tag IN \
+         (SELECT CASE WHEN id = 0 THEN short ELSE long END FROM source)",
+        &[],
+    );
+    assert_eq!(found.len(), 100);
+}
+
 fn codes() -> Session {
     let engine = Engine::in_memory().unwrap();
     let mut session = engine.session(SessionConfig::oracle());

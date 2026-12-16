@@ -100,6 +100,16 @@ fn looks_mutating_keyword(sql: &str) -> bool {
 
 /// Refuses statements a read-only listener can reject before running them.
 /// The session enforces the same rule, which covers what PL/SQL blocks do.
+/// Whether `sql` is COMMIT or ROLLBACK.
+fn settles_transaction(sql: &str) -> bool {
+    let first = trixdb_core::sqltext::skip_leading_comments(sql)
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|word| !word.is_empty());
+    first.is_some_and(|word| {
+        word.eq_ignore_ascii_case("COMMIT") || word.eq_ignore_ascii_case("ROLLBACK")
+    })
+}
+
 fn check_read_only(sql: &str) -> Result<()> {
     if crate::backend::alter_session_setting(sql.trim()).is_some()
         || trixdb_sql::plsql::is_plsql_block(sql)
@@ -353,7 +363,7 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
         let closed = Arc::clone(&self.closed);
         // Only this cursor's generation: a fetch must never cancel whatever
         // else the session has in its latest-statement slot.
-        let mut claim = self.claims.begin(None, self.cursor_cancel.clone());
+        let mut claim = self.claims.begin(self.cursor_cancel.clone());
         let worker_token = claim.token();
         let active = self.workers.admit().await;
         let joined = self
@@ -528,7 +538,6 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         let workers = self.workers.clone();
         let statements = Arc::clone(&self.statements);
         let claims = Arc::clone(&self.claims);
-        let cancel_handle = self.cancel_handle();
 
         match request.input {
             Input::Single(values) => {
@@ -539,7 +548,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                     .collect::<Result<Vec<_>>>()?;
                 let runtime_for_reply = runtime.clone();
                 let claims_for_reply = Arc::clone(&claims);
-                let mut claim = claims.begin(Some(cancel_handle), None);
+                let mut claim = claims.begin(None);
                 let claim_token = claim.token();
                 let worker_token = claim_token.clone();
                 let watcher = runtime.spawn(async move {
@@ -547,7 +556,13 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                     claim_token.cancel();
                 });
                 let watcher_guard = AbortOnDrop(Some(watcher));
-                let active = workers.admit().await;
+                // COMMIT and ROLLBACK release the row locks other workers may
+                // be waiting on, so they never queue for a permit.
+                let active = if settles_transaction(&sql) {
+                    workers.admit_settlement()
+                } else {
+                    workers.admit().await
+                };
                 let joined = runtime
                     .spawn_blocking(move || -> Result<Reply> {
                         let _active = active;
@@ -560,7 +575,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         // The text path: it runs every statement kind,
                         // including DDL, PL/SQL and transaction control that
                         // cannot be prepared.
-                        let reply = match session.execute(&sql, &values).map_err(db_error) {
+                        let executed = session.run_cancellable(worker_token.request(), |session| {
+                            session.execute(&sql, &values)
+                        });
+                        let reply = match executed.map_err(db_error) {
                             Ok(execution) => build_typed_reply(
                                 execution.outcome,
                                 describe,
@@ -597,7 +615,7 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                             .collect::<Result<Vec<_>>>()?,
                     );
                 }
-                let mut claim = claims.begin(Some(cancel_handle), None);
+                let mut claim = claims.begin(None);
                 let claim_token = claim.token();
                 let worker_token = claim_token.clone();
                 let watcher = runtime.spawn(async move {
@@ -613,9 +631,11 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         if worker_token.is_cancelled() {
                             return Err(db_error(trixdb_core::DbError::Cancelled));
                         }
-                        let outcome =
-                            execute_batch_cached(&mut session, &statements, &sql, &values)
-                                .map_err(in_phase(trixdb_core::Phase::Prepare))?;
+                        let outcome = session
+                            .run_cancellable(worker_token.request(), |session| {
+                                execute_batch_cached(session, &statements, &sql, &values)
+                            })
+                            .map_err(in_phase(trixdb_core::Phase::Prepare))?;
                         match outcome {
                             Ok(mutation) => {
                                 if auto_commit {
@@ -711,9 +731,9 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
     }
 
     async fn cancel(&self) {
-        if !self.claims.cancel_active() {
-            self.cancel_handle().cancel();
-        }
+        // Every running statement and fetch holds a claim; an idle break has
+        // nothing to reach, and must not cancel a cursor opened earlier.
+        self.claims.cancel_active();
     }
 
     fn cursors_survive_commit(&self) -> bool {
