@@ -1,6 +1,8 @@
 //! Stored keys and comparisons use the same domain as assignment.
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, SessionConfig, Value};
 
 fn rows(session: &mut trixdb::Session, sql: &str) -> Vec<trixdb::Row> {

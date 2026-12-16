@@ -1,5 +1,7 @@
 //! Users, roles, grants, session context and `ALTER SESSION`.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use crate::support;
 
 use support::rows;

@@ -1,6 +1,8 @@
 //! Client `RETURNING` and statement-level uniqueness regression cases (G17.B).
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, DbError, SessionConfig, Value, execute_returning, params};
 
 fn first(rows: &[trixdb::OwnedRow]) -> Vec<Value> {

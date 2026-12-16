@@ -1,6 +1,8 @@
 //! Guarded transaction and savepoint regression cases (G18.C).
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, Session, TransactionGuard, Value, params};
 
 fn count(session: &mut Session) -> Value {

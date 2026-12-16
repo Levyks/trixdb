@@ -3,6 +3,8 @@
 //! 2. Indexed vs forced-generic execution with PlanInstrumentation path witness.
 //! 3. Late mutation error with full row and secondary-index rollback.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 #[cfg(feature = "test-support")]
 use trixdb_sql::controls::PlanControls;

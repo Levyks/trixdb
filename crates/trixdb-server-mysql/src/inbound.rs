@@ -6,6 +6,8 @@
 //! connection once either a single command or the pending long data passes the
 //! budget.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::collections::HashMap;
 use std::io;
 

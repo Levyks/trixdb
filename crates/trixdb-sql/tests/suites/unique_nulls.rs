@@ -3,6 +3,8 @@
 //! remaining values are equal is rejected. The policy is persisted with the
 //! constraint at creation; writers never consult the session dialect.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn setup() -> (Engine, trixdb_sql::Session) {

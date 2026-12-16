@@ -2,6 +2,8 @@
 //! to the generic pairwise left-fold Ã¢â‚¬â€ same results, same overflow error
 //! positions, same mixed-type coercion order, same NULL handling.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

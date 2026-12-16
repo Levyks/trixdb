@@ -3,6 +3,8 @@
 //! gate Ã¢â‚¬â€ fresh, closed, reopened, reopened again Ã¢â‚¬â€ and must classify
 //! injected corruption into the right divergence bucket.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_rowstore::consistency::check_table_consistency;
 use trixdb_sql::{Engine, SessionConfig};
 

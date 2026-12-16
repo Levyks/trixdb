@@ -1,6 +1,8 @@
 //! Definition provenance and diagnostic origin regression cases (G13).
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, DbError, Session, Value};
 
 fn run(session: &mut Session, sql: &str) {

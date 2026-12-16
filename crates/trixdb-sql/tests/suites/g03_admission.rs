@@ -6,6 +6,8 @@
 //! things before any effect, and the MySQL database commands run through the
 //! same boundary. Cases that read the admission recorder need `test-support`.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, Session, SessionConfig};
 

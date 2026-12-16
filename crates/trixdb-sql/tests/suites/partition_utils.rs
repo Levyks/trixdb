@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{IntervalUnit, PartitionMeta};
 use trixdb_ir::CompareOp;
 use trixdb_rowstore::partition_runtime::{

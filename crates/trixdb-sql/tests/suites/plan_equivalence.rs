@@ -5,6 +5,8 @@
 //! decode, generic-only Ã¢â‚¬â€ on both backends. Values, bag multiplicity and
 //! column labels are compared exactly.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use crate::support;
 
 use support::rows;

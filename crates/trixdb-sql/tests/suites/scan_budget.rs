@@ -3,6 +3,8 @@
 //! for scan elimination Ã¢â‚¬â€ wall-clock timing cannot prove this on a shared
 //! host.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig};
 

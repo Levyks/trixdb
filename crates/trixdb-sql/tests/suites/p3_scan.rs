@@ -1,6 +1,8 @@
 //! P3.3 lazy scan proofs: bounded-prefix access for short-circuiting
 //! pipelines, chunk-boundary correctness, index scan streaming.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

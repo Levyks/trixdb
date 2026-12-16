@@ -1,6 +1,8 @@
 //! TO_CHAR Oracle builtin Ã¢â‚¬â€ no-format numeric conversion. Format models and
 //! datetime inputs are honestly rejected until implemented.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

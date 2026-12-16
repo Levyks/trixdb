@@ -7,6 +7,8 @@
 //! accumulated during seeding. Build with `--features join-profile` for the
 //! phase breakdown (its timers inflate the totals).
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
 use trixdb_engine::result::{Outcome};

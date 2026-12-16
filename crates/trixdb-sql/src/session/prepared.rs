@@ -1,23 +1,20 @@
 //! Statement preparation and LRU text/plan cache.
 
-use crate::dialect::BindConfigExt as _;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use sqlparser::ast::{Expr, Statement, visit_expressions, visit_relations, visit_statements};
 use trixdb_core::{DbError, Value};
-use trixdb_ir::{ObjectKind, ObjectVersion, Validity};
+use trixdb_ir::{ObjectKind, ObjectVersion};
 
-use super::*;
 use crate::config::LanguageState;
 use crate::frontend_compiler::direct::DirectPlan;
 use crate::frontend_compiler::{
-    QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, plan_query,
+    QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage,
 };
 use crate::mutation_program::WriteProgramSlot;
-use crate::parser::{ParsedStatement, parse_statement};
-use trixdb_frontend_support::script::ProceduralEntry;
+use crate::parser::ParsedStatement;
 
 pub(crate) type ExactProbeHit = (
     Arc<ParsedStatement>,
@@ -72,7 +69,7 @@ impl TextCacheEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum BackingKind {
+pub(super) enum BackingKind {
     Parsed,
     Text,
     Usage,
@@ -80,7 +77,7 @@ enum BackingKind {
     Program,
 }
 
-struct BackingCharge {
+pub(super) struct BackingCharge {
     refs: usize,
     bytes: usize,
 }
@@ -665,764 +662,9 @@ impl TextCache {
     }
 }
 
-impl Session {
-    pub(super) fn parse_statement_cached(
-        &mut self,
-        key: &str,
-        sql: &str,
-    ) -> Result<(Arc<ParsedStatement>, Arc<WriteProgramSlot>), DbError> {
-        if self.core.instrumentation.controls.disable_cache {
-            return Ok((
-                Arc::new(parse_statement(sql, self.core.language.dialect)?),
-                Arc::new(WriteProgramSlot::default()),
-            ));
-        }
-        let language = parse_language(&self.core.language);
-        if let Some((parsed, slot)) = self.text_cache.parsed_with_slot(key, language) {
-            self.core.instrumentation
-                .stats
-                .count(&self.core.instrumentation.stats.parse_cache_hits, 1);
-            return Ok((parsed, slot));
-        }
-        let parsed = Arc::new(parse_statement(sql, self.core.language.dialect)?);
-        let write_program = Arc::new(WriteProgramSlot::default());
-        // Account statements can carry a password; keep no copy of their text.
-        if parsed.account.is_none() {
-            self.text_cache.insert(
-                key,
-                language,
-                Arc::from(sql),
-                &parsed,
-                Arc::clone(&write_program),
-            );
-        }
-        Ok((parsed, write_program))
-    }
 
-    pub(super) fn query_usage_cached(
-        &mut self,
-        sql: &str,
-        query: &sqlparser::ast::Query,
-    ) -> Arc<QueryColumnUsage> {
-        if self.core.instrumentation.controls.disable_cache {
-            return Arc::new(analyze_query_column_usage(query, self.core.language.dialect));
-        }
-        self.text_cache.usage(sql, query, &self.core.language)
-    }
 
-    pub(super) fn simple_plan_cached(
-        &mut self,
-        sql: &str,
-        query: &sqlparser::ast::Query,
-        layout: &trixdb_frontend_support::bind::BindLayout,
-        pinned: &crate::catalog::CatalogState,
-    ) -> Option<Arc<DirectPlan>> {
-        if self.core.instrumentation.controls.disable_cache
-            || self.core.instrumentation.controls.generic_only
-            // A direct plan reads bind values without their declared types.
-            || !layout.declared.is_empty()
-        {
-            return None;
-        }
-        let instr = &self.core.instrumentation;
-        // Compiled for the schema the statement is authorized on: the frame's.
-        let rights = (!self.definer_frames.is_empty()).then(|| self.effective_rights());
-        let config = match &rights {
-            Some(rights) => rights.scoped_config(&self.core.language),
-            None => std::borrow::Cow::Borrowed(&self.core.language),
-        };
-        let cut_rights = self.rights_context(pinned);
-        let storage = &self.engine.inner.storage;
-        self.text_cache
-            .simple_plan(sql, &config, pinned, || {
-                // Binding reads no rows; the transaction only completes the
-                // binder's context.
-                let probe = storage.begin().ok()?;
-                let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&probe));
-                let nulls: Vec<Value> = vec![Value::Null; layout.arity];
-                let ctx = ReadContext {
-                    txn: &probe,
-                    frozen: &frozen,
-                    catalog: pinned,
-                    config: config.as_ref(),
-                    binds: &nulls,
-                    layout,
-                    partition_trace: None,
-                    explain_only: false,
-                    view_path: &[],
-                    instr: None,
-                    cancel: trixdb_core::cancel::Cancel::never(),
-                    subquery_outer: None,
-                    outer_used_out: None,
-                    storage: None,
-                    catalog_pin: None,
-                    pending_stat_churn: None,
-                    for_update: None,
-                    cte_rows: &[],
-                    rights: cut_rights,
-                    slots: None,
-                    virtual_relation: crate::sysrel::open_relation,
-                    subquery_runner: crate::subquery_runner::build_subquery_runner,
-                };
-                compile_direct_plan(query, &ctx)
-            })
-            .inspect(|_| {
-                instr.stats.count(&instr.stats.simple_plan_cache_hits, 1);
-            })
-    }
 
-    pub fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
-        self.prepare_declared(sql, Vec::new())
-    }
-
-    /// Prepare with the bind types the caller will declare, given as sample
-    /// parameters (their values are not read). The description then types
-    /// every column computed from a bind, including a bind projected as it is,
-    /// which has no type of its own.
-    pub fn prepare_typed(
-        &mut self,
-        sql: &str,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::Prepared, DbError> {
-        self.prepare_declared(sql, declared_types(params))
-    }
-
-    fn compile_resolution_context(&self) -> trixdb_compiler_port::ResolutionContext {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.core.language.user.hash(&mut hasher);
-        self.core.language.user_id.hash(&mut hasher);
-        self.core.language.schema.hash(&mut hasher);
-        self.core.language.dialect.hash(&mut hasher);
-        self.core.read_only.hash(&mut hasher);
-        self.txn_manager.txn_read_only.hash(&mut hasher);
-        self.identity_is_live().hash(&mut hasher);
-        trixdb_compiler_port::ResolutionContext {
-            engine_id: self.engine.inner.engine_id,
-            dialect: self.core.language.dialect,
-            schema: self.core.language.schema.clone(),
-            empty_string_as_null: self.core.language.empty_string_as_null,
-            date_format: self.core.language.date_format.clone(),
-            timestamp_format: self.core.language.timestamp_format.clone(),
-            time_zone_minutes: self.core.language.time_zone_minutes,
-            time_zone_region: self.core.language.time_zone_region.clone(),
-            routine_package: self.core.language.routine_package.clone(),
-            semantics_version: crate::dialect::SEMANTICS_VERSION,
-            collation_version: 0,
-            modes: 0,
-            user: self.core.language.user.clone(),
-            user_id: self.core.language.user_id,
-            operator_budget_bytes: self.core.language.operator_budget_bytes,
-            rights_fingerprint: hasher.finish(),
-            last_insert_id: self.core.language.last_insert_id,
-            row_count: self.core.language.row_count,
-            autocommit: self.core.language.autocommit,
-            user_variables: self.core.language.user_variables.clone(),
-            system_variables: self.core.language.system_variables.clone(),
-            display_params: self.core.language.display_params.clone(),
-        }
-    }
-
-    /// Compile one query through the injected compiler port. Returns `None`
-    /// when the compiler does not model the statement shape yet, allowing the
-    /// caller to use the transitional path for non-query statements.
-    fn try_prepare_with_compiler(
-        &mut self,
-        sql: &str,
-    ) -> Result<Option<crate::prepared::Prepared>, DbError> {
-        let pin = self.engine.inner.catalog.pin();
-        let context = self.compile_resolution_context();
-        let source = trixdb_compiler_port::Source {
-            text: sql,
-            dialect: self.core.language.dialect,
-        };
-        let compiler = Arc::clone(&self.engine.inner.compiler);
-        if self.restricted() {
-            let input = trixdb_compiler_port::CompileInput {
-                source: &source,
-                catalog: &pin,
-                context: &context,
-                parameters: &[],
-                storage: Some(&self.engine.inner.storage),
-                rights: crate::rights::as_plan_rights(self.rights_context(&pin)),
-            };
-            match compiler.access_plan(input) {
-                Ok(plan) => self.check_program_access_plan(&pin, &plan)?,
-                Err(fault) => {
-                    return match fault.condition {
-                        DbError::Unsupported(_) => Ok(None),
-                        error => Err(error),
-                    };
-                }
-            }
-        }
-        let rights = crate::rights::as_plan_rights(self.rights_context(&pin));
-        let input = trixdb_compiler_port::CompileInput {
-            source: &source,
-            catalog: &pin,
-            context: &context,
-            parameters: &[],
-            storage: Some(&self.engine.inner.storage),
-            rights,
-        };
-        let program = match compiler.compile(input) {
-            Ok(program) => program,
-            Err(fault) => {
-                return match fault.condition {
-                    DbError::Unsupported(_) => Ok(None),
-                    error => Err(error),
-                };
-            }
-        };
-        self.core.instrumentation
-            .stats
-            .count(&self.core.instrumentation.stats.program_compiles, 1);
-        Ok(Some(crate::prepared::Prepared::from_program(
-            &self.engine,
-            sql.to_string(),
-            program,
-            crate::prepared::SqlPreparedArtifacts::default(),
-        )))
-    }
-
-    pub(super) fn prepare_declared(
-        &mut self,
-        sql: &str,
-        declared: Vec<Option<trixdb_core::DataType>>,
-    ) -> Result<crate::prepared::Prepared, DbError> {
-        self.begin_call();
-        use crate::prepared::{
-            ContextFingerprint, ParameterMeta, ResultColumn, StatementKind,
-        };
-
-        if matches!(
-            self.core.language.frontend().procedural_entry(sql),
-            Some(ProceduralEntry::Block { callee: None, .. })
-        ) {
-            return Err(DbError::Unsupported(
-                "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
-            ));
-        }
-        let statements = self.core.language.frontend().split_statements(sql)?;
-        if statements.len() != 1 {
-            return Err(DbError::Syntax(format!(
-                "expected one SQL statement, got {}",
-                statements.len()
-            )));
-        }
-        if !declared.iter().any(Option::is_some)
-            && let Some(prepared) = self.try_prepare_with_compiler(&statements[0])?
-        {
-            return Ok(prepared);
-        }
-        let (mut parsed, _) = self.parse_statement_cached(&statements[0], &statements[0])?;
-        let typed = declared.iter().any(Option::is_some);
-        if typed {
-            if declared.len() != parsed.bind_layout.arity {
-                return Err(DbError::TypeMismatch(format!(
-                    "statement has {} parameters, but {} types were declared",
-                    parsed.bind_layout.arity,
-                    declared.len()
-                )));
-            }
-            let mut declaring = parsed.as_ref().clone();
-            declaring.bind_layout.declared = declared;
-            parsed = Arc::new(declaring);
-        }
-        let mut parameters: Vec<ParameterMeta> = (0..parsed.bind_layout.arity)
-            .map(|position| ParameterMeta {
-                position,
-                data_type: None,
-                kind: crate::prepared::BindKind::Positional,
-                occurrences: 0,
-            })
-            .collect();
-        for occurrence in &parsed.bind_layout.occurrences {
-            let Some(meta) = parameters.get_mut(occurrence.slot as usize) else {
-                continue;
-            };
-            meta.occurrences += 1;
-            if meta.occurrences == 1 {
-                meta.kind = match &occurrence.label {
-                    trixdb_frontend_support::bind::BindLabel::Numbered(position) => {
-                        crate::prepared::BindKind::Numbered {
-                            position: *position,
-                        }
-                    }
-                    trixdb_frontend_support::bind::BindLabel::Named { spelling, quoted } => {
-                        crate::prepared::BindKind::Named {
-                            name: spelling.clone(),
-                            quoted: *quoted,
-                        }
-                    }
-                    trixdb_frontend_support::bind::BindLabel::Anonymous => {
-                        crate::prepared::BindKind::Positional
-                    }
-                };
-            }
-        }
-        let pin = self.engine.inner.catalog.pin();
-        // Describing a statement reveals objects and columns, so it needs the
-        // privileges running it does, and is checked before anything is
-        // planned: a refusal must not depend on what the objects look like.
-        // Statements that cannot be prepared are refused as such below.
-        let describable = match parsed.extension.as_deref() {
-            Some(extension) => matches!(extension, crate::parser::StatementExtension::InsertAll),
-            None => matches!(
-                parsed.statement,
-                Statement::Query(_)
-                    | Statement::Insert(_)
-                    | Statement::Update(_)
-                    | Statement::Delete(_)
-                    | Statement::Merge(_)
-            ),
-        };
-        if describable {
-            self.check_privileges(&pin, &parsed)?;
-        }
-        let mut prepared_usage: Option<Arc<QueryColumnUsage>> = None;
-        let mut prepared_simple: Option<Arc<DirectPlan>> = None;
-        let mut prepared_program: Option<Arc<QueryProgram>> = None;
-        let (kind, columns) = match &parsed.statement {
-            _ if matches!(
-                parsed.extension.as_deref(),
-                Some(crate::parser::StatementExtension::InsertAll)
-            ) =>
-            {
-                (StatementKind::Mutation, Vec::new())
-            }
-            _ if parsed.extension.is_some() => {
-                return Err(DbError::Unsupported(
-                    "this statement is direct-only and cannot be prepared; execute it as text"
-                        .into(),
-                ));
-            }
-            Statement::Query(query) => {
-                // Result metadata comes from the compiled program's typed
-                // output, against a throwaway snapshot: nothing is written
-                // and no partition is created. Only a query with no program
-                // is described from operators, which are never pulled.
-                let mut probe = self.engine.inner.storage.begin()?;
-                let nulls: Vec<Value> = vec![Value::Null; parsed.bind_layout.arity];
-                let probe_frozen =
-                    std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(&probe));
-                let ctx = ReadContext {
-                    txn: &mut probe,
-                    frozen: &probe_frozen,
-                    catalog: &pin,
-                    config: &self.core.language,
-                    binds: &nulls,
-                    layout: &parsed.bind_layout,
-                    partition_trace: None,
-                    explain_only: false,
-                    view_path: &[],
-                    instr: None,
-                    // Describe probes never pull a row; cancellation is
-                    // irrelevant and the token is inert.
-                    cancel: trixdb_core::cancel::Cancel::never(),
-                    subquery_outer: None,
-                    outer_used_out: None,
-                    storage: Some(self.engine.inner.storage.clone()),
-                    catalog_pin: Some(Arc::clone(&pin)),
-                    pending_stat_churn: None,
-                    for_update: None,
-                    cte_rows: &[],
-                    // The probe plans with what running the statement would.
-                    rights: self.rights_context(&pin),
-                    slots: None,
-                    virtual_relation: crate::sysrel::open_relation,
-                    subquery_runner: crate::subquery_runner::build_subquery_runner,
-                };
-                let usage = Arc::new(analyze_query_column_usage(query, self.core.language.dialect));
-                // Also kept beside a direct path, for the values it declines.
-                let program = {
-                    let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Lowering);
-                    QueryProgram::compile_body(query, &ctx, &usage)?.map(Arc::new)
-                };
-                // The probe context carries no instrumentation.
-                let stats = &self.core.instrumentation.stats;
-                let counter = if program.is_some() {
-                    &stats.program_compiles
-                } else {
-                    &stats.program_uncacheable
-                };
-                stats.count(counter, 1);
-                // Lowering here keeps the physical plan the first execution
-                // opens.
-                let schema = match &program {
-                    Some(program) => program.describe(&ctx)?,
-                    None => {
-                        let planned = plan_query(query, &ctx)?;
-                        match &planned.deferred {
-                            Some(deferred) => deferred.schema.clone(),
-                            None => planned.exec.schema().to_vec(),
-                        }
-                    }
-                };
-                prepared_usage = Some(usage);
-                prepared_simple = program
-                    .as_ref()
-                    .and_then(|program| program.direct_select())
-                    // A direct plan reads bind values without their declared types.
-                    .filter(|_| !typed)
-                    .map(Arc::new);
-                prepared_program = program;
-                drop(probe);
-                (
-                    StatementKind::Query,
-                    schema
-                        .into_iter()
-                        .map(|meta| ResultColumn { meta })
-                        .collect::<Vec<_>>(),
-                )
-            }
-            Statement::Insert(insert) => {
-                let kind = if insert.returning.is_some() {
-                    StatementKind::MutationReturning
-                } else {
-                    StatementKind::Mutation
-                };
-                (kind, Vec::new())
-            }
-            Statement::Update(update) => {
-                let kind = if update.returning.is_some() {
-                    StatementKind::MutationReturning
-                } else {
-                    StatementKind::Mutation
-                };
-                (kind, Vec::new())
-            }
-            Statement::Merge(merge) => {
-                let kind = if merge.output.is_some() {
-                    StatementKind::MutationReturning
-                } else {
-                    StatementKind::Mutation
-                };
-                (kind, Vec::new())
-            }
-            Statement::Delete(delete) => {
-                let kind = if delete.returning.is_some() {
-                    StatementKind::MutationReturning
-                } else {
-                    StatementKind::Mutation
-                };
-                (kind, Vec::new())
-            }
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "{} statements are direct-only and cannot be prepared; execute them as text",
-                    statement_kind_name(other)
-                )));
-            }
-        };
-        if let Some(plan) = &prepared_simple {
-            let inferred_types = plan.bind_data_types(parameters.len());
-            for (meta, data_type) in parameters.iter_mut().zip(inferred_types) {
-                if meta.data_type.is_none() {
-                    meta.data_type = data_type;
-                }
-            }
-        }
-        super::bind_types::infer(&parsed, &self.core.language, &pin, &mut parameters);
-        for meta in &mut parameters {
-            if meta.data_type.is_none() {
-                meta.data_type = parsed.bind_layout.declared_type(meta.position).cloned();
-            }
-        }
-        let fingerprint = ContextFingerprint::from_config(&self.core.language);
-        let bind_types = parameters
-            .iter()
-            .map(|parameter| parameter.data_type.clone())
-            .collect::<Vec<_>>();
-        let objects = collect_object_versions(&parsed.statement, &self.core.language, &pin);
-        let validity = Validity {
-            engine_id: self.engine.inner.engine_id,
-            bind: fingerprint.to_bind_key_with_types(bind_types),
-            catalog_generation: pin.generation(),
-            objects: Arc::from(objects),
-        };
-        let (simple_plan, column_usage, query_program) =
-            (prepared_simple, prepared_usage, prepared_program);
-        Ok(crate::prepared::new_prepared(crate::prepared::CompiledParts {
-            sql: statements[0].clone(),
-            layout: parsed.bind_layout.clone(),
-            parsed: Some(parsed),
-            program: None,
-            simple_plan,
-            column_usage,
-            query_program,
-            engine: Arc::clone(&self.engine.inner),
-            validity,
-            description: crate::prepared::Description {
-                parameters,
-                columns,
-                kind,
-            },
-        }))
-    }
-
-    /// Execute a prepared handle with explicit bind metadata. Typed NULL
-    /// domains and declared bind types are validated against the compiler's
-    /// parameter description, and each value must be exactly representable in
-    /// its declared type, before the ordinary prepared path runs.
-    pub fn execute_prepared_bound(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::Execution, DbError> {
-        let values = admit_bound_params(stmt.describe(), params)?;
-        let projects = matches!(
-            stmt.describe().kind,
-            crate::prepared::StatementKind::Query
-                | crate::prepared::StatementKind::MutationReturning
-        );
-        let declared = declared_types(params);
-        // The compiled form must have been bound under exactly the caller's
-        // declared bind types: an open projected bind otherwise reports its
-        // placeholder type instead of the declared result type.
-        let compiled_declared = &stmt.inner.layout.declared;
-        let declaration_changed = declared.iter().any(Option::is_some)
-            && (declared.len() != compiled_declared.len()
-                || declared
-                    .iter()
-                    .zip(compiled_declared)
-                    .any(|(declared, compiled)| declared != compiled));
-        if projects && declaration_changed {
-            self.execute_prepared_as(stmt, &values, declared)
-        } else {
-            self.execute_prepared(stmt, &values)
-        }
-    }
-
-    /// Execute a prepared row query after row-only preflight, returning its
-    /// cursor directly. A mutation or command handle is refused before any
-    /// execution side effect.
-    pub fn query_prepared_bound(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::QueryCursor, DbError> {
-        if !matches!(stmt.describe().kind, crate::prepared::StatementKind::Query) {
-            return Err(DbError::Unsupported(format!(
-                "query() requires a row-producing query; {:?} statements must use execute()",
-                stmt.describe().kind
-            )));
-        }
-        let execution = self.execute_prepared_bound(stmt, params)?;
-        match execution.outcome {
-            crate::prepared::Outcome::Rows(cursor) => Ok(cursor),
-            _ => Err(DbError::Internal(
-                "query preflight expected a row-producing outcome".into(),
-            )),
-        }
-    }
-
-    /// Execute a [`crate::prepared::StatementRef`] with explicit bind metadata.
-    /// Prepared handles retain full typed validation; raw SQL with typed
-    /// metadata is validated through a prepared descriptor when the statement
-    /// is preparable.
-    pub fn execute_statement_ref(
-        &mut self,
-        statement: crate::prepared::StatementRef<'_>,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::Execution, DbError> {
-        match statement {
-            crate::prepared::StatementRef::Prepared(stmt) => {
-                self.execute_prepared_bound(stmt, params)
-            }
-            crate::prepared::StatementRef::Sql(sql) => {
-                if params
-                    .iter()
-                    .any(|param| param.null_domain.is_some() || param.data_type.is_some())
-                {
-                    match self.prepare(sql) {
-                        Ok(prepared) => return self.execute_prepared_bound(&prepared, params),
-                        // Direct-only statements have no descriptor; their
-                        // declared types still apply to the values.
-                        Err(DbError::Unsupported(_)) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                let values = params
-                    .iter()
-                    .map(declared_value)
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.execute(sql, &values)
-            }
-        }
-    }
-
-    /// Execute a [`crate::prepared::StatementRef`] as a row-only query with
-    /// preflight classification and explicit bind metadata validation.
-    pub fn query_statement_ref(
-        &mut self,
-        statement: crate::prepared::StatementRef<'_>,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::QueryCursor, DbError> {
-        match statement {
-            crate::prepared::StatementRef::Prepared(stmt) => {
-                self.query_prepared_bound(stmt, params)
-            }
-            crate::prepared::StatementRef::Sql(sql) => {
-                if params
-                    .iter()
-                    .any(|param| param.null_domain.is_some() || param.data_type.is_some())
-                {
-                    let prepared = self.prepare(sql)?;
-                    return self.query_prepared_bound(&prepared, params);
-                }
-                let values: Vec<Value> = params.iter().map(|param| param.value.clone()).collect();
-                self.query(sql, &values)
-            }
-        }
-    }
-
-    /// Execute one mutation shape over a streaming input iterator (G19.D).
-    ///
-    /// [`crate::prepared::BatchMode::Atomic`] buffers the entire input, up to
-    /// its byte ceiling, and runs one atomic statement scope - it never
-    /// silently splits into chunks.
-    /// [`crate::prepared::BatchMode::ChunkCommit`] executes and commits each
-    /// chunk of at most `max_rows` rows, requires no pre-existing active
-    /// transaction, stops at the first failing row (earlier chunks remain
-    /// committed), and reports the global row index and the committed row
-    /// count in [`crate::prepared::BatchFailure`].
-    pub fn execute_many_stream<I>(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        rows: I,
-        mode: crate::prepared::BatchMode,
-    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>
-    where
-        I: IntoIterator<Item = Result<Vec<Value>, DbError>>,
-    {
-        use crate::prepared::{BatchFailure, BatchMode, MutationResult, StatementKind};
-        match mode {
-            BatchMode::Atomic { max_bytes } => {
-                let mut all = Vec::new();
-                let mut buffered = 0usize;
-                for (index, item) in rows.into_iter().enumerate() {
-                    let row = item.map_err(|error| BatchFailure::new(index, error))?;
-                    let cost = row
-                        .iter()
-                        .map(crate::prepared::value_cost)
-                        .fold(std::mem::size_of::<Vec<Value>>(), usize::saturating_add);
-                    buffered = buffered.saturating_add(cost);
-                    if buffered > max_bytes {
-                        return Err(BatchFailure::new(
-                            index,
-                            DbError::ResourceExceeded(format!(
-                                "atomic batch input exceeds its {max_bytes} byte ceiling"
-                            )),
-                        ));
-                    }
-                    all.push(row);
-                }
-                self.execute_many(stmt, &all)
-            }
-            BatchMode::ChunkCommit { max_rows } => {
-                let mut iter = rows.into_iter().peekable();
-                if iter.peek().is_none() {
-                    return self.execute_many(stmt, &[]);
-                }
-                if self.in_transaction() || !self.txn_manager.txn_scope.is_idle() {
-                    return Err(BatchFailure::new(
-                        0,
-                        DbError::Unsupported(
-                            "chunk-commit batch requires no active transaction; commit or roll back first".into(),
-                        ),
-                    ));
-                }
-                if !matches!(stmt.describe().kind, StatementKind::Mutation) {
-                    return self.execute_many(stmt, &[]);
-                }
-                let mut next_index = 0usize;
-                let mut affected_total = 0u64;
-                let mut counts_total: Option<(u64, u64)> = None;
-                let mut first_generated: Option<u64> = None;
-                loop {
-                    // Every row before this chunk is committed.
-                    let chunk_start = next_index;
-                    let failed = |row, error| BatchFailure {
-                        row,
-                        error,
-                        committed_rows: chunk_start,
-                    };
-                    // Grows with the input: `max_rows` may be far larger.
-                    let mut chunk: Vec<Vec<Value>> = Vec::new();
-                    while chunk.len() < max_rows.get() {
-                        match iter.next() {
-                            Some(Ok(row)) => {
-                                chunk.push(row);
-                                next_index += 1;
-                            }
-                            Some(Err(error)) => return Err(failed(next_index, error)),
-                            None => break,
-                        }
-                    }
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    let result = match self.execute_many(stmt, &chunk) {
-                        Ok(result) => result,
-                        Err(failure) => {
-                            // No transaction preceded this batch, so the
-                            // scope left open by the failed chunk is ours.
-                            // A rollback failure must not hide the row error.
-                            let _ = self.rollback();
-                            return Err(failed(failure.row + chunk_start, failure.error));
-                        }
-                    };
-                    if (self.in_transaction() || !self.txn_manager.txn_scope.is_idle())
-                        && let Err(error) = self.commit()
-                    {
-                        return Err(failed(next_index.saturating_sub(1), error));
-                    }
-                    affected_total = affected_total.saturating_add(result.affected);
-                    if let Some((matched, changed)) = result.matched.zip(result.changed) {
-                        let total = counts_total.get_or_insert((0, 0));
-                        total.0 = total.0.saturating_add(matched);
-                        total.1 = total.1.saturating_add(changed);
-                    }
-                    if first_generated.is_none() {
-                        first_generated = result.generated_id;
-                    }
-                }
-                Ok(MutationResult {
-                    affected: affected_total,
-                    matched: counts_total.map(|counts| counts.0),
-                    changed: counts_total.map(|counts| counts.1),
-                    generated_id: first_generated,
-                    outputs: Vec::new(),
-                })
-            }
-        }
-    }
-}
-
-impl Session {
-    /// Streaming typed batch input (G19.A/D): each row carries explicit bind
-    /// metadata, is validated against the prepared description before any row
-    /// is executed, and then follows the explicit atomic or chunk-commit mode
-    /// of [`Self::execute_many_stream`]. A validation failure reports that
-    /// row's global index in [`crate::prepared::BatchFailure`].
-    pub fn execute_many_bound_stream<I>(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        rows: I,
-        mode: crate::prepared::BatchMode,
-    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>
-    where
-        I: IntoIterator<Item = Result<Vec<crate::prepared::BoundParam>, DbError>>,
-    {
-        let description = stmt.describe().clone();
-        let mapped = rows.into_iter().map(move |item| match item {
-            Err(error) => Err(error),
-            Ok(row) => admit_bound_params(&description, &row),
-        });
-        self.execute_many_stream(stmt, mapped, mode)
-    }
-}
 
 /// Validate explicit bind metadata against the compiler's parameter layout
 /// and inferred column domains (G19.A). Shared by prepared and statement-ref
@@ -1482,7 +724,7 @@ pub fn validate_bound_params(
 }
 
 /// The type each parameter declares, by slot.
-fn declared_types(params: &[crate::prepared::BoundParam]) -> Vec<Option<trixdb_core::DataType>> {
+pub(super) fn declared_types(params: &[crate::prepared::BoundParam]) -> Vec<Option<trixdb_core::DataType>> {
     params
         .iter()
         .map(|param| {
@@ -1495,7 +737,7 @@ fn declared_types(params: &[crate::prepared::BoundParam]) -> Vec<Option<trixdb_c
 }
 
 /// The wire type that carries a typed NULL of `domain`.
-fn domain_data_type(domain: &trixdb_core::Domain) -> trixdb_core::DataType {
+pub(super) fn domain_data_type(domain: &trixdb_core::Domain) -> trixdb_core::DataType {
     use trixdb_core::DataType;
     use trixdb_core::domain::{Domain, IntervalSpec, ZonePolicy};
     match domain {
@@ -1543,7 +785,7 @@ fn domain_data_type(domain: &trixdb_core::Domain) -> trixdb_core::DataType {
 }
 
 /// Validate explicit binds and produce the cells execution receives.
-fn admit_bound_params(
+pub(super) fn admit_bound_params(
     description: &crate::prepared::Description,
     params: &[crate::prepared::BoundParam],
 ) -> Result<Vec<Value>, DbError> {
@@ -1554,7 +796,7 @@ fn admit_bound_params(
 /// The cell for one bind under its declared type. Spelling is normalized as
 /// for an assignment (ENUM, UUID); a value the declared width, scale or
 /// temporal precision cannot hold exactly is refused, never rounded.
-fn declared_value(param: &crate::prepared::BoundParam) -> Result<Value, DbError> {
+pub(super) fn declared_value(param: &crate::prepared::BoundParam) -> Result<Value, DbError> {
     use trixdb_core::DataType;
     let Some(data_type) = &param.data_type else {
         return Ok(param.value.clone());
@@ -1599,7 +841,7 @@ fn declared_value(param: &crate::prepared::BoundParam) -> Result<Value, DbError>
     Ok(value)
 }
 
-fn value_matches_declared_type(value: &Value, data_type: &trixdb_core::DataType) -> bool {
+pub(super) fn value_matches_declared_type(value: &Value, data_type: &trixdb_core::DataType) -> bool {
     use trixdb_core::DataType;
     matches!(
         (value, data_type),
@@ -1999,7 +1241,7 @@ pub(super) fn try_normalize_literals(
 /// both a shape without a direct path and a query that does not bind; the
 /// caller's program reports the error. This parser-aware entry point stays in
 /// the session engine layer, keeping direct execution itself parser-free.
-fn compile_direct_plan(
+pub(super) fn compile_direct_plan(
     query: &sqlparser::ast::Query,
     ctx: &ReadContext<'_, '_>,
 ) -> Option<DirectPlan> {
@@ -2028,6 +1270,9 @@ fn compile_direct_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EngineExt as _;
+    use crate::session::SessionExt as _;
+    use crate::parser::parse_statement;
     use trixdb_core::Dialect;
 
     #[test]
@@ -2109,18 +1354,18 @@ mod tests {
         let sql = "SELECT v FROM items WHERE id = 1";
         for round in 0..12 {
             session.execute(sql, &[]).unwrap();
-            session.text_cache.assert_accounted();
+            session.frontend.text_cache.assert_accounted();
             session
                 .execute(
                     &format!("CREATE TABLE other_{round} (id NUMBER PRIMARY KEY)"),
                     &[],
                 )
                 .unwrap();
-            session.text_cache.assert_accounted();
+            session.frontend.text_cache.assert_accounted();
         }
         session.reset().unwrap();
-        session.text_cache.assert_accounted();
-        assert_eq!(session.text_cache.entry_count, 0);
-        assert_eq!(session.text_cache.total_bytes, 0);
+        session.frontend.text_cache.assert_accounted();
+        assert_eq!(session.frontend.text_cache.entry_count, 0);
+        assert_eq!(session.frontend.text_cache.total_bytes, 0);
     }
 }

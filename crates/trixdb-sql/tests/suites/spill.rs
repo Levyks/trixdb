@@ -1,6 +1,8 @@
 //! Opt-in private spill through the session API: bounded external sort,
 //! checked runs, quota enforcement, unavailable directories and cleanup.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{DbError, Row, Value};
 use trixdb_sql::{Engine, Session, SessionConfig, SpillPolicy};
 

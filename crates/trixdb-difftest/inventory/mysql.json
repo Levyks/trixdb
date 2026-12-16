@@ -1730,7 +1730,7 @@
         },
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:92",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: SET SESSION sql_mode stores Value in LanguageState.system_variables; no parser/binder consumes sql_mode"
         },
         {
@@ -2025,7 +2025,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1214",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: DivisionByZero exists as a condition; no sql_mode read; warning_count reset per statement"
         }
       ],
@@ -2125,7 +2125,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-set-statement",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:27",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "case_ids": [
         "meta::session_set_sql_mode",
         "meta::system_var_sql_mode_has_strict",
@@ -2140,12 +2140,12 @@
       "implementation_trace": [
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:27",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: SET single assignment stores typed Value into BTreeMap; @@sql_mode returns assigned value or hard-coded default string"
         },
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:92",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: SET single assignment stores typed Value into BTreeMap; @@sql_mode returns assigned value or hard-coded default string"
         },
         {
@@ -2197,14 +2197,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/sql-mode-changes",
-      "source_ref": "crates/trixdb-sql/src/session/prepared.rs:49",
+      "source_ref": "crates/trixdb-sql/src/session/prepared.rs:31",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/prepared.rs:49",
+          "ref": "crates/trixdb-sql/src/session/prepared.rs:31",
           "note": "source trace: ContextFingerprint includes language epoch fields; sql_mode is not part of any typed context, only generic map"
         },
         {
@@ -2255,7 +2255,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:92",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: SET @x evaluates scalar expression through synthetic SELECT and stores Value in BTreeMap keyed upper-case with @ prefix"
         }
       ],
@@ -2369,7 +2369,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:92",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: Read unknown name raises ER_UNKNOWN_SYSTEM_VARIABLE 1193; assignment path stores any name without validation or privilege check"
         }
       ],
@@ -2434,7 +2434,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-system-variable-reference",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:92",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "case_ids": [
         "select_advanced::group_concat_max_len_truncation",
         "charset::set_collation_connection_variable",
@@ -2447,7 +2447,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:92",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: Generic map round-trip; only autocommit and some session values have consumers"
         },
         {
@@ -2473,7 +2473,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/show-warnings-reset-statement",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:1214",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "case_ids": [
         "metadata_advanced::show_warnings_after_cast_warning",
         "prepared_session::session_reset_not_mysql_statement"
@@ -2483,12 +2483,12 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1214",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: warning_count reset at statement start and set from sequence_currval.warnings; RESET CONNECTION unsupported"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:166",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5288",
           "note": "source trace: warning_count reset at statement start and set from sequence_currval.warnings; RESET CONNECTION unsupported"
         }
       ],
@@ -2540,7 +2540,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/set-names-statement",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:31",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "case_ids": [
         "meta::set_names",
         "charset::set_names_utf8mb4_vars",
@@ -2558,7 +2558,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:31",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: SessionCommand::SetNames ignores parsed charset/collation and writes utf8mb4 to CHARACTER_SET_CLIENT/CONNECTION/RESULTS only"
         },
         {
@@ -2771,7 +2771,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:43",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: USE resolves last name, checks mysql_database_exists, sets language.schema and clears caches; DATABASE returns lower-case schema or NULL for DEFAULT"
         }
       ],
@@ -2883,7 +2883,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1467",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: row_count and last_insert_id live on LanguageState from completed statements; LAST_INSERT_ID(expr) lowering ignores argument"
         }
       ],
@@ -2935,7 +2935,7 @@
         },
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:92",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: RuntimeSlotFrame captures clock once per statement; SET time_zone only stored in system_variables, not LanguageState.time_zone_minutes"
         }
       ],
@@ -2968,7 +2968,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/session-state-tracking-reset-statement-8-4-3-1-sql-mode-changes",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:166",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5288",
       "case_ids": [
         "prepared_session::session_reset_not_mysql_statement",
         "prepared_session::change_user_sql_form",
@@ -2979,7 +2979,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:166",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5288",
           "note": "source trace: SessionStatus warning_count only; Session has no MySQL connection reset path; state lives on LanguageState clone"
         },
         {
@@ -3005,7 +3005,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-2-1-do-statement",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "case_ids": [
         "prepared_session::do_statement_expression"
       ],
@@ -3014,7 +3014,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:527",
           "note": "source trace: execute_statement has no Statement::Do match; falls to unsupported SQL statement error"
         }
       ],
@@ -5799,7 +5799,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-11-create-database-statement-13-1-24-drop-database-statement-use-statement",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:120",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "case_ids": [
         "meta::use_database",
         "meta::use_unknown_database",
@@ -5818,7 +5818,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:120",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: mysql_stmt create/drop namespace with precommit_for_namespace_ddl and catalog mutation; DROP only if no tables/views; DROP multiple names refused in session_command"
         },
         {
@@ -5856,7 +5856,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-7-7-15-show-databases-statement",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:53",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "case_ids": [
         "ddl_advanced::schema_show_databases_like",
         "meta::create_database"
@@ -5866,7 +5866,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:53",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: mysql_databases collects catalog namespaces and information_schema, hides DEFAULT, sorts lower-case; LIKE matcher is binary-ish case-fold"
         },
         {
@@ -5892,14 +5892,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/10-3-2-database-character-set-and-collation-13-1-11-create-database-statement-9-2-3-identifier-case-sensitivity",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:120",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:120",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
           "note": "source trace: CREATE DATABASE parser branch ignores charset/collation options; catalog namespace stores only name; identifiers always uppercase-folded except double-quoted"
         },
         {
@@ -5925,14 +5925,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/6-2-1-privileges-provided-by-mysql-create-database-statement",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:126",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5252",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:126",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:5252",
           "note": "source trace: create/drop use authorize_system with CREATE USER/DROP USER privileges and exclusive schema admission"
         }
       ],
@@ -5953,7 +5953,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-sql-statements-mysql-8-4-has-no-sequences-synonyms-packages",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3263",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "case_ids": [
         "ddl_advanced::sequence_ddl_not_mysql_syntax"
       ],
@@ -5962,7 +5962,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3263",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
           "note": "source trace: parser MySQL runs sqlparser MySQL over text; execute_statement accepts Statement::CreateSequence if parsed; no dialect guard blocks shared Oracle object kinds"
         },
         {
@@ -6399,7 +6399,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1141",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: alter_table loops operations over table_state and persists once; DDL runs in private transaction discarded on error"
         }
       ],
@@ -6503,14 +6503,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-9-alter-table-statement-metadata-locking",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:1149",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1149",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: Exclusive schema admission held across DDL; sqlparser ALTER lock options likely parsed in AlterTable AST but not inspected"
         }
       ],
@@ -6634,7 +6634,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3324",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
           "note": "source trace: rename_tables validates names/swaps atomically; truncate_table_partitions removes data/partitions; ReferencedKeyInUse renders 1701/1553/3730"
         }
       ],
@@ -6899,14 +6899,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-20-create-table-statement-retro-has-no-materialized-views",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3227",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3227",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
           "note": "source trace: execute_statement accepts CreateView when create.materialized and calls create_materialized_view; Classification::schema"
         },
         {
@@ -6941,7 +6941,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-7-3-1-analyze-table-statement-15-7-3-4-optimize-table-statement-15-7-3-2-check-table-statement-15-7-3-5-repair-table-statement",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3349",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "case_ids": [
         "metadata_advanced::analyze_table_basic",
         "metadata_advanced::optimize_table_basic",
@@ -6953,7 +6953,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3349",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
           "note": "source trace: Statement::Analyze gathers stats and returns Done (no result rows); other maintenance statements fall to unsupported SQL statement"
         }
       ],
@@ -7256,7 +7256,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-2-15-select-statement-15-2-data-manipulation-statements-no-merge-in-mysql",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3189",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "case_ids": [
         "prepared_session::merge_statement_not_mysql_syntax"
       ],
@@ -7265,7 +7265,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3189",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
           "note": "source trace: execute_statement accepts Statement::Merge unconditionally and routes to trixdb-engine merge_tracked"
         }
       ],
@@ -7517,14 +7517,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/14-19-aggregate-functions-8-2-1-16-configuring-query-optimizer",
-      "source_ref": "crates/trixdb-sql/src/session/mod.rs:216",
+      "source_ref": "crates/trixdb-sql/src/session/account.rs:229",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mod.rs:216",
+          "ref": "crates/trixdb-sql/src/session/account.rs:229",
           "note": "source trace: Engine has spill policy/operator budget; corpus variants include fullscan but no MySQL-specific group/window equivalence run recorded"
         }
       ],
@@ -7734,7 +7734,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-8-2-explain-statement-13-8-2-2-explain-output-format",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:2857",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "case_ids": [
         "metadata_advanced::explain_select_text",
         "metadata_advanced::explain_select_json",
@@ -7746,7 +7746,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:2857",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
           "note": "source trace: execute_statement Explain emits single PLAN_OUTPUT column with TRIXDB QUERY PLAN text/custom JSON; supports only Query statements; EXPLAIN UPDATE returns unsupported"
         }
       ],
@@ -7983,7 +7983,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-2-7-insert-statement-15-2-10-update-statement-18-6-3-insert-update-affected-rows",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:1467",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "case_ids": [
         "dml::insert_reports_rows",
         "writes_advanced::upsert_unchanged_affected_rows",
@@ -7997,7 +7997,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1467",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: MutationResult carries affected/matched/changed/generated_id; wire ok_response uses CLIENT_FOUND_ROWS to choose matched vs changed"
         },
         {
@@ -8061,14 +8061,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-2-7-insert-statement-13-5-prepared-statements",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:1828",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:816",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1828",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:816",
           "note": "source trace: execute_many shares batch savepoint; no corpus case binds multiple rows through prepared insert (corpus binds single statement)"
         }
       ],
@@ -8222,7 +8222,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/atomic-ddl-and-dml-15-2-17-update-statement",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:1273",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "case_ids": [
         "writes_advanced::update_late_failure_atomic",
         "types_more::multi_row_insert_partial_error_atomic",
@@ -8233,7 +8233,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1273",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: Statement savepoint frame rolled back on error; fault_row recorded for message row"
         }
       ],
@@ -8413,7 +8413,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/transaction-management-set-autocommit-statement",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs:69",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:548",
       "case_ids": [
         "dml::rollback_discards",
         "dml::commit_keeps",
@@ -8429,12 +8429,12 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/txn.rs:69",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:548",
           "note": "source trace: apply_autocommit_values commits on enable then flips flag; effective_autocommit suspends in explicit scope; scoped @@session assignment bypasses apply branch"
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1030",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: apply_autocommit_values commits on enable then flips flag; effective_autocommit suspends in explicit scope; scoped @@session assignment bypasses apply branch"
         }
       ],
@@ -8455,7 +8455,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/start-transaction-statement-set-transaction-statement-17-7-2-1-transaction-isolation-levels",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs:40",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:539",
       "case_ids": [
         "transactions_visibility::start_transaction_read_only_rejects_write",
         "transactions_visibility::start_transaction_read_only_allows_read",
@@ -8470,12 +8470,12 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/txn.rs:40",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:539",
           "note": "source trace: start_transaction accepts only ReadWrite; SET TRANSACTION supports ReadCommitted and (Oracle) Serializable/ReadOnly via strict_transaction_modes flag false for MySQL"
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:982",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: start_transaction accepts only ReadWrite; SET TRANSACTION supports ReadCommitted and (Oracle) Serializable/ReadOnly via strict_transaction_modes flag false for MySQL"
         }
       ],
@@ -8529,7 +8529,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/statements-that-cause-an-implicit-commit-atomic-ddl",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:1141",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "case_ids": [
         "transactions_visibility::ddl_implicitly_commits_pending_work",
         "transactions_visibility::temporary_table_ddl_does_not_commit",
@@ -8542,12 +8542,12 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1141",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: execute_statement always calls precommit_before_ddl(true) for is_ddl, no exception for temporary tables"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:201",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2166",
           "note": "source trace: execute_statement always calls precommit_before_ddl(true) for is_ddl, no exception for temporary tables"
         }
       ],
@@ -8598,7 +8598,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-3-8-xa-transactions",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "case_ids": [
         "transactions_visibility::xa_rollback_unknown_xid"
       ],
@@ -8607,7 +8607,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:527",
           "note": "source trace: No XA state machine or transaction coordinator integration"
         }
       ],
@@ -8703,7 +8703,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/17-7-2-1-transaction-isolation-levels-17-7-1-innodb-locking",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:1167",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "case_ids": [
         "transactions_visibility::uncommitted_write_visible_in_own_txn",
         "transactions_visibility::uncommitted_write_invisible_to_independent_session",
@@ -8725,12 +8725,12 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1167",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: DialectSemantics default_isolation Snapshot; effective_isolation uses session/txn isolation; ReadCommitted refreshes cut per statement; ForUpdateRuntime locks rows; other levels rejected"
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/mod.rs:470",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:504",
           "note": "source trace: DialectSemantics default_isolation Snapshot; effective_isolation uses session/txn isolation; ReadCommitted refreshes cut per statement; ForUpdateRuntime locks rows; other levels rejected"
         },
         {
@@ -8939,7 +8939,7 @@
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1043",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: supports_account_statements() false for MySQL sessions; parse_statement MySQL doesn't set account extension; SQLParser account statements fall to unsupported SQL or generic errors"
         },
         {
@@ -8981,7 +8981,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:1250",
+          "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
           "note": "source trace: Security context/authorization tokens evaluated per statement against catalog cut; supports_account_statements false blocks MySQL setup of grants"
         }
       ],
@@ -9015,7 +9015,7 @@
         },
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/account.rs:100",
+          "ref": "crates/trixdb-sql/src/session/account.rs:82",
           "note": "source trace: Shim implements on_init/on_query/on_prepare/on_execute/on_close only; opensrv may reject unsupported commands; no change-user/reset handlers"
         }
       ],
@@ -9102,7 +9102,7 @@
         "wire-text"
       ],
       "manual_section": "mysql-8.4/15-6-2-local-variable-declare-statement-15-6-6-cursors-15-6-7-condition-handling-15-6-5-flow-control-statements",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:526",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:516",
       "case_ids": [
         "routines::procedure_local_variables_loops",
         "routines::procedure_while_repeat_iterate",
@@ -9115,7 +9115,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:526",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:516",
           "note": "source trace: Block execution shares PL/SQL interpreter (ANSI/Oracle syntax); MySQL compound grammar not parsed"
         },
         {
@@ -9336,7 +9336,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-1-13-create-event-statement-15-1-4-alter-event-15-1-25-drop-event-19-4-using-the-event-scheduler",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "case_ids": [
         "routines::create_event_one_time",
         "routines::show_events"
@@ -9346,7 +9346,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:527",
           "note": "source trace: No CreateEvent execution branch or event scheduler process/storage"
         }
       ],
@@ -9367,14 +9367,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/19-4-using-the-event-scheduler-19-4-6-event-scheduler-status",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:527",
           "note": "source trace: No event scheduler, event catalog records or ownership state"
         }
       ],
@@ -9517,7 +9517,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-7-6-4-kill-statement-15-7-8-4-kill-statement",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "case_ids": [
         "prepared_session::kill_unknown_connection_id"
       ],
@@ -9526,7 +9526,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:527",
           "note": "source trace: No Statement::Kill handler or connection registry access from SQL engine"
         }
       ],
@@ -9847,7 +9847,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-2-9-load-data-statement-15-2-9-1-the-load-data-infile-statement",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "case_ids": [
         "load_data::load_data_infile_missing_file",
         "load_data::load_data_infile_fields_options",
@@ -9861,7 +9861,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:527",
           "note": "source trace: No LoadData branch in execute_statement; sqlparser/MySQL AST falls to unsupported SQL statement"
         }
       ],
@@ -9908,7 +9908,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-2-9-load-data-statement-15-2-9-2-load-data-local-13-2-15-1-select-into-statement",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "case_ids": [
         "load_data::load_data_xml_missing_file",
         "load_data::select_into_outfile_rejected"
@@ -9918,7 +9918,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:527",
           "note": "source trace: No LoadXml or SelectIntoOutfile handling; unsupported SQL error"
         }
       ],
@@ -9939,14 +9939,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/15-2-9-load-data-statement-13-2-15-1-select-into-statement",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "source_ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+          "ref": "crates/trixdb-sql/src/session/execute.rs:527",
           "note": "source trace: No bulk executor; only error-path cases exist"
         }
       ],
@@ -10286,7 +10286,7 @@
     {
       "id": "source-0020-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:27",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "entry_ids": [
         "MY02.mode_storage_validation_and_readback"
       ],
@@ -10306,7 +10306,7 @@
     {
       "id": "source-0022-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/prepared.rs:49",
+      "ref": "crates/trixdb-sql/src/session/prepared.rs:31",
       "entry_ids": [
         "MY02.prepared_reuse_across_mode_change"
       ],
@@ -10366,7 +10366,7 @@
     {
       "id": "source-0028-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:92",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "entry_ids": [
         "MY03.advertised_settings_without_consumer"
       ],
@@ -10376,7 +10376,7 @@
     {
       "id": "source-0029-advertised_variable_or_capability",
       "kind": "advertised_variable_or_capability",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:1214",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "entry_ids": [
         "MY03.warning_state_and_session_reset"
       ],
@@ -10396,7 +10396,7 @@
     {
       "id": "source-0031-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:31",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "entry_ids": [
         "MY04.set_names"
       ],
@@ -10506,7 +10506,7 @@
     {
       "id": "source-0042-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:166",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:5288",
       "entry_ids": [
         "MY05.warning_and_reset_state"
       ],
@@ -10516,7 +10516,7 @@
     {
       "id": "source-0043-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "entry_ids": [
         "MY06.utility_statements_do"
       ],
@@ -11186,7 +11186,7 @@
     {
       "id": "source-0110-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:120",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "entry_ids": [
         "MY15.create_drop_use_database"
       ],
@@ -11196,7 +11196,7 @@
     {
       "id": "source-0111-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:53",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "entry_ids": [
         "MY15.show_databases"
       ],
@@ -11206,7 +11206,7 @@
     {
       "id": "source-0112-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:120",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
       "entry_ids": [
         "MY15.database_charset_defaults_and_case_policy"
       ],
@@ -11216,7 +11216,7 @@
     {
       "id": "source-0113-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:126",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:5252",
       "entry_ids": [
         "MY15.database_permissions_and_two_sessions"
       ],
@@ -11226,7 +11226,7 @@
     {
       "id": "source-0114-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3263",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "entry_ids": [
         "MY15.sequences_synonyms_packages_not_in_mysql"
       ],
@@ -11366,7 +11366,7 @@
     {
       "id": "source-0128-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:1149",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "entry_ids": [
         "MY17.lock_options_and_cancellation"
       ],
@@ -11476,7 +11476,7 @@
     {
       "id": "source-0139-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3227",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "entry_ids": [
         "MY19.materialized_views_not_in_mysql"
       ],
@@ -11486,7 +11486,7 @@
     {
       "id": "source-0140-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3349",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "entry_ids": [
         "MY18.table_maintenance_statements"
       ],
@@ -11566,7 +11566,7 @@
     {
       "id": "source-0148-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3189",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "entry_ids": [
         "MY20.merge_statement_not_in_mysql"
       ],
@@ -11636,7 +11636,7 @@
     {
       "id": "source-0155-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/mod.rs:216",
+      "ref": "crates/trixdb-sql/src/session/account.rs:229",
       "entry_ids": [
         "MY21.aggregate_spill_and_plan_equivalence"
       ],
@@ -11686,7 +11686,7 @@
     {
       "id": "source-0160-dictionary_view_or_column",
       "kind": "dictionary_view_or_column",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:2857",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:4312",
       "entry_ids": [
         "MY22.explain_formats"
       ],
@@ -11746,7 +11746,7 @@
     {
       "id": "source-0166-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:1467",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "entry_ids": [
         "MY23.generated_ids_warnings_affected_counts"
       ],
@@ -11766,7 +11766,7 @@
     {
       "id": "source-0168-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:1828",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:816",
       "entry_ids": [
         "MY23.prepared_batch_insert_reuse"
       ],
@@ -11806,7 +11806,7 @@
     {
       "id": "source-0172-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:1273",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "entry_ids": [
         "MY24.late_failure_and_visibility"
       ],
@@ -11866,7 +11866,7 @@
     {
       "id": "source-0178-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/txn.rs:69",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:548",
       "entry_ids": [
         "MY26.autocommit_transitions"
       ],
@@ -11876,7 +11876,7 @@
     {
       "id": "source-0179-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/txn.rs:40",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:539",
       "entry_ids": [
         "MY26.start_transaction_options"
       ],
@@ -11896,7 +11896,7 @@
     {
       "id": "source-0181-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:1141",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "entry_ids": [
         "MY26.ddl_implicit_commit"
       ],
@@ -11916,7 +11916,7 @@
     {
       "id": "source-0183-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "entry_ids": [
         "MY26.xa_distributed_prepare_recover"
       ],
@@ -11946,7 +11946,7 @@
     {
       "id": "source-0186-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:1167",
+      "ref": "crates/trixdb-sql/src/session/ext.rs:2783",
       "entry_ids": [
         "MY27.isolation_levels_and_visibility"
       ],
@@ -12056,7 +12056,7 @@
     {
       "id": "source-0197-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:526",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:516",
       "entry_ids": [
         "MY29.procedure_control_flow_cursors_handlers"
       ],
@@ -12126,7 +12126,7 @@
     {
       "id": "source-0204-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "entry_ids": [
         "MY30.scheduled_events"
       ],
@@ -12136,7 +12136,7 @@
     {
       "id": "source-0205-stored_call",
       "kind": "stored_call",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "entry_ids": [
         "MY30.event_scheduler_execution_ownership"
       ],
@@ -12186,7 +12186,7 @@
     {
       "id": "source-0210-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "entry_ids": [
         "MY31.kill_and_admin_commands"
       ],
@@ -12286,7 +12286,7 @@
     {
       "id": "source-0220-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "entry_ids": [
         "MY33.load_data_infile_core"
       ],
@@ -12306,7 +12306,7 @@
     {
       "id": "source-0222-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "entry_ids": [
         "MY33.load_xml_and_into_outfile"
       ],
@@ -12316,7 +12316,7 @@
     {
       "id": "source-0223-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs:3399",
+      "ref": "crates/trixdb-sql/src/session/execute.rs:527",
       "entry_ids": [
         "MY33.successful_bulk_import_export"
       ],

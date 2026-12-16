@@ -1,6 +1,8 @@
 //! Source-pass regression tests for G18.A/B and G19.A/C/D (unrun during the
 //! source-only campaign; deferred to stabilization).
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::num::NonZeroUsize;
 
 use trixdb::{

@@ -3,6 +3,8 @@
 //! Oracle defaults to NULLs last ascending / first descending, MySQL to NULLs
 //! first ascending / last descending. Direction reversal never moves NULLs.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::sync::{Arc, Barrier};
 
 use trixdb_core::{DbError, Value};
@@ -60,8 +62,8 @@ fn isolation_switch_and_ora_01453_lifecycle() {
         .execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", &[])
         .unwrap_err();
     assert!(
-        matches!(err, DbError::Oracle { code: 1453, .. }),
-        "expected ORA-01453, got {err:?}"
+        matches!(err, DbError::Rule(trixdb_core::Rule::SetTransactionNotFirst)),
+        "expected structured ORA-01453 rule, got {err:?}"
     );
 
     // Commit clears txn_isolation back to session default.

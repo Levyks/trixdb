@@ -1,6 +1,8 @@
 //! MySQL-dialect targets: TrixDB behind its MySQL listener, and a real
 //! MariaDB/MySQL server as the reference.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use async_trait::async_trait;
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::*;

@@ -48,7 +48,7 @@ pub use program::{
     AdmissionObserver, CompiledProgramRequest, ProgramAuthorization,
     SessionChangeAuthorization, stale_program_validity_error,
 };
-pub use session::{CancelSlotGuard, SessionCore, SessionIdentity, TempRows};
+pub use session::{CancelSlotGuard, Session, SessionCore, SessionIdentity, TempRows};
 pub use transaction::{CommitSettlement, TransactionManager};
 pub use trixdb_executor::spill::SpillPolicy;
 pub use trixdb_compiler_port as compiler_port;

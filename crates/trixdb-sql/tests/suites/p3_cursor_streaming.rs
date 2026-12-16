@@ -3,6 +3,8 @@
 //! own-transaction commits, and other sessions' commits. Fetch budgets never
 //! drop or duplicate a row.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::prepared::Outcome;
 use trixdb_sql::{Engine, SessionConfig};

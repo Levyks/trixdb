@@ -4,6 +4,8 @@
 //! the wire server's own development-credential guard) are run over the same
 //! address table here and must agree with each other and the expectation.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::net::{IpAddr, SocketAddr};
 
 use trixdb_sql::{ListenerAuth, validate_listener_bind};

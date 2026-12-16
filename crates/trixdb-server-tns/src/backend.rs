@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_sql::EngineAuthExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -472,6 +474,8 @@ mod tests {
     use super::{CancelClaims, StatementCache, alter_session_setting};
     use std::sync::Arc;
     use trixdb_sql::EngineExt as _;
+    #[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 
 
     #[test]

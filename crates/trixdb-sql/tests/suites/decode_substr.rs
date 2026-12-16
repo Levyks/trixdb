@@ -1,6 +1,8 @@
 //! DECODE and SUBSTR Oracle builtins Ã¢â‚¬â€ the function surface ojdbc metadata
 //! queries depend on.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

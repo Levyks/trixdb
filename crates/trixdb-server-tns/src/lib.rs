@@ -5,6 +5,8 @@
 //! `trixdb-sql`. The adapter converts canonical values and sessions across
 //! that boundary.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 mod backend;
 mod convert;
 mod guard;

@@ -1,6 +1,8 @@
 //! Typed NULL retention on the prepared execution path, and in-memory commit
 //! durability. Not part of the source-only campaign's executed checks.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{DataType, Database, Domain, OwnedBind, Value};
 
 #[test]

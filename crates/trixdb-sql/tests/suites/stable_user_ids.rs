@@ -6,6 +6,8 @@
 //! the requirement is stability, and the registry now allocates them once
 //! in registration order, persisted with the catalog.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
 

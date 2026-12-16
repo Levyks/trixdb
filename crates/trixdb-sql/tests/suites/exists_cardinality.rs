@@ -5,6 +5,8 @@
 //! is TRUE. EXISTS is defined over row presence alone Ã¢â‚¬â€ never over the
 //! projection's values or their nullness.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
 

@@ -6,6 +6,8 @@
 //! of a driver or engine representation rather than of the result. Anything
 //! not in the table is a mismatch.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::collections::BTreeSet;
 
 use crate::observe::*;

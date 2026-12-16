@@ -2,6 +2,8 @@
 //! exposed by `tnswire` and the adapter-facing bind/row encoders. Seeds are
 //! fixed so every failure reproduces from the printed payload bytes.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use tnswire::bind::BindLayout;

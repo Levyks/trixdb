@@ -5,6 +5,8 @@
 //! verified against Oracle 23.4: `CASE WHEN 1=2 THEN (multi-row) ELSE 7 END`
 //! returns 7.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
 

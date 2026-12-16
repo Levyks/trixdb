@@ -449,6 +449,7 @@
       "trixdb_sql::ResultColumn",
       "trixdb_sql::ScopeId",
       "trixdb_sql::Session",
+      "trixdb_sql::SessionExt",
       "trixdb_sql::SessionConfig",
       "trixdb_sql::SessionStatus",
       "trixdb_sql::SpillPolicy",

@@ -15,6 +15,8 @@
 #![allow(dead_code)]
 
 /// Statement runner over an embedded owner session.
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 pub type Exec<'a> = &'a mut dyn FnMut(&str);
 
 /// A developer account for tests that exercise SQL over a socket and are not

@@ -9,6 +9,8 @@
 //! drop so reopen exercises real on-disk state. Two independent sessions are
 //! provided because several suites need reader/writer interleavings.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::path::PathBuf;
 
 use trixdb_core::{ColumnMeta, DbError, Value};

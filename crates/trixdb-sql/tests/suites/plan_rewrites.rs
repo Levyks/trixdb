@@ -1,5 +1,7 @@
 //! Rewrites that need a proof: they must not change any result.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use crate::support;
 
 use support::rows;

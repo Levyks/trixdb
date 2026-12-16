@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, DbError, Execution, Outcome, Row, Session, StorageLayout, Value};
 
 fn collect_rows(result: Execution) -> Result<Vec<Row>, DbError> {

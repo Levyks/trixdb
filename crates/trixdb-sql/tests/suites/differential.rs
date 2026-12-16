@@ -7,6 +7,8 @@
 //! Runs require the non-default feature:
 //!   cargo test -p trixdb-sql --features test-support --test differential
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use crate::support;
 
 use support::{Backend, Fixture, error_category, rows, rows_and_schema};

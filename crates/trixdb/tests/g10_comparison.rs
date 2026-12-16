@@ -1,6 +1,8 @@
 //! One column domain decides comparison, order, grouping, hashing, uniqueness
 //! and keys (G10.C), and every assignment path enforces it (G10.B).
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, Domain, Session, SessionConfig, Value};
 use trixdb_core::domain::{FloatWidth, Pad, SpecialPolicy, ZonePolicy};
 use trixdb_core::{CollationId, LengthUnit};

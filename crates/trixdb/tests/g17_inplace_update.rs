@@ -1,6 +1,8 @@
 //! In-place UPDATE of a non-key column must keep the secondary index.
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, Value};
 
 #[test]

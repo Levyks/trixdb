@@ -3,6 +3,8 @@
 //! spelling, backticks fold like ordinary names, and fold collisions are
 //! duplicate objects.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

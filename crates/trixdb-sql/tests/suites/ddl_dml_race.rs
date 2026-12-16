@@ -5,6 +5,8 @@
 //! An index build that commits while missing concurrently committed rows is
 //! corruption: unique violations can never fire for rows the backfill skipped.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

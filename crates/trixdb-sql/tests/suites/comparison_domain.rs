@@ -9,6 +9,8 @@
 //! Runs against the public API only (no test-support feature) on both
 //! backends.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use crate::support;
 
 use support::rows;

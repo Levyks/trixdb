@@ -4,6 +4,8 @@
 //! switching, recompilation after dependency and definition changes, session
 //! settings of stored defaults and frontend source fidelity.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

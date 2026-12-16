@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use chrono::{DateTime, NaiveDateTime};
 use tnswire::backend::DescribeCaps;
 use tnswire::encode;

@@ -988,7 +988,7 @@
         "tns"
       ],
       "manual_section": "oracle-11g/basic-elements-and-lexing",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs#retype_projected_bind_columns",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs#retype_projected_bind_columns",
       "case_ids": [
         "binds::float_bind",
         "binds::null_bind_becomes_sql_null",
@@ -1005,7 +1005,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#retype_projected_bind_columns",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#retype_projected_bind_columns",
           "note": "projected bind retyping"
         },
         {
@@ -1044,7 +1044,7 @@
         "tns"
       ],
       "manual_section": "oracle-23free/basic-elements-and-lexing",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs#retype_projected_bind_columns",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs#retype_projected_bind_columns",
       "case_ids": [
         "binds::float_bind",
         "binds::null_bind_becomes_sql_null",
@@ -1061,7 +1061,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#retype_projected_bind_columns",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#retype_projected_bind_columns",
           "note": "projected bind retyping"
         },
         {
@@ -1301,7 +1301,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
           "note": "effective session state transition"
         },
         {
@@ -1345,7 +1345,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
           "note": "effective session state transition"
         },
         {
@@ -1392,7 +1392,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
           "note": "writes display parameter into session"
         },
         {
@@ -1439,7 +1439,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
           "note": "writes display parameter into session"
         },
         {
@@ -1578,7 +1578,7 @@
         },
         {
           "kind": "source_comment",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "no Oracle pool-reset transcript or dedicated case in corpus"
         }
       ],
@@ -1612,7 +1612,7 @@
         },
         {
           "kind": "source_comment",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "no Oracle pool-reset transcript or dedicated case in corpus"
         }
       ],
@@ -1651,7 +1651,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#execute_account_ddl",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
           "note": "DDL transaction boundary"
         }
       ],
@@ -1690,7 +1690,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#execute_account_ddl",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
           "note": "DDL transaction boundary"
         }
       ],
@@ -1724,7 +1724,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#execute_account_ddl",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
           "note": "account DDL authorization"
         },
         {
@@ -1768,7 +1768,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#execute_account_ddl",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
           "note": "account DDL authorization"
         },
         {
@@ -1830,7 +1830,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
           "note": "CURRENT_SCHEMA switch"
         }
       ],
@@ -1882,7 +1882,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
           "note": "CURRENT_SCHEMA switch"
         }
       ],
@@ -4014,7 +4014,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#retype_projected_bind_columns",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#retype_projected_bind_columns",
           "note": "typed projected bind"
         }
       ],
@@ -4059,7 +4059,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#retype_projected_bind_columns",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#retype_projected_bind_columns",
           "note": "typed projected bind"
         }
       ],
@@ -9550,7 +9550,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#execute_statement",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_statement",
           "note": "InsertAll execution extension"
         },
         {
@@ -9597,7 +9597,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#execute_statement",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_statement",
           "note": "InsertAll execution extension"
         },
         {
@@ -9641,7 +9641,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#Statement::Merge",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#Statement::Merge",
           "note": "MERGE execution"
         },
         {
@@ -9690,7 +9690,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#Statement::Merge",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#Statement::Merge",
           "note": "MERGE execution"
         },
         {
@@ -9722,7 +9722,7 @@
         "tns"
       ],
       "manual_section": "oracle-11g/sql-statements",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs",
       "case_ids": [
         "dml::update_reports_affected_rows",
         "dml::update_changes_value_in_session",
@@ -9742,12 +9742,12 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#execute_statement",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_statement",
           "note": "UPDATE/DELETE dispatch"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#insert_target_triggered",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#insert_target_triggered",
           "note": "trigger-aware write path"
         }
       ],
@@ -9769,7 +9769,7 @@
         "tns"
       ],
       "manual_section": "oracle-23free/sql-statements",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs",
       "case_ids": [
         "dml::update_reports_affected_rows",
         "dml::update_changes_value_in_session",
@@ -9789,12 +9789,12 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#execute_statement",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_statement",
           "note": "UPDATE/DELETE dispatch"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#insert_target_triggered",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#insert_target_triggered",
           "note": "trigger-aware write path"
         }
       ],
@@ -9828,7 +9828,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#insert_target_triggered",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#insert_target_triggered",
           "note": "trigger-aware INSERT path"
         },
         {
@@ -9867,7 +9867,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#insert_target_triggered",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#insert_target_triggered",
           "note": "trigger-aware INSERT path"
         },
         {
@@ -9894,7 +9894,7 @@
         "tns"
       ],
       "manual_section": "oracle-11g/sql-statements",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs",
+      "source_ref": "crates/trixdb-engine/src/session.rs",
       "case_ids": [
         "dml::uncommitted_insert_not_visible_to_other_connection",
         "dml::commit_makes_insert_visible_to_other_connection",
@@ -9918,7 +9918,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/txn.rs",
+          "ref": "crates/trixdb-engine/src/session.rs",
           "note": "transaction scope/commit/rollback"
         },
         {
@@ -9945,7 +9945,7 @@
         "tns"
       ],
       "manual_section": "oracle-23free/sql-statements",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs",
+      "source_ref": "crates/trixdb-engine/src/session.rs",
       "case_ids": [
         "dml::uncommitted_insert_not_visible_to_other_connection",
         "dml::commit_makes_insert_visible_to_other_connection",
@@ -9969,7 +9969,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/txn.rs",
+          "ref": "crates/trixdb-engine/src/session.rs",
           "note": "transaction scope/commit/rollback"
         },
         {
@@ -10084,7 +10084,7 @@
         "tns"
       ],
       "manual_section": "oracle-11g/sql-statements",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs",
+      "source_ref": "crates/trixdb-engine/src/session.rs",
       "case_ids": [
         "transactions::set_transaction_isolation_read_committed",
         "transactions_concurrency::serializable_transaction_reads_its_snapshot",
@@ -10100,12 +10100,12 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
           "note": "session isolation transition"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/txn.rs",
+          "ref": "crates/trixdb-engine/src/session.rs",
           "note": "serializable snapshot transaction"
         }
       ],
@@ -10127,7 +10127,7 @@
         "tns"
       ],
       "manual_section": "oracle-23free/sql-statements",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs",
+      "source_ref": "crates/trixdb-engine/src/session.rs",
       "case_ids": [
         "transactions::set_transaction_isolation_read_committed",
         "transactions_concurrency::serializable_transaction_reads_its_snapshot",
@@ -10143,12 +10143,12 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
           "note": "session isolation transition"
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/txn.rs",
+          "ref": "crates/trixdb-engine/src/session.rs",
           "note": "serializable snapshot transaction"
         }
       ],
@@ -10263,7 +10263,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "lock acquisition on query/DML"
         },
         {
@@ -10315,7 +10315,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "lock acquisition on query/DML"
         },
         {
@@ -10356,7 +10356,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "skip-locked row selection"
         }
       ],
@@ -10392,7 +10392,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "skip-locked row selection"
         }
       ],
@@ -11615,7 +11615,7 @@
         "tns"
       ],
       "manual_section": "oracle-11g/triggers",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs",
       "case_ids": [
         "oracle_features::instead_of_update_trigger_on_view",
         "oracle_features::instead_of_delete_trigger_on_view",
@@ -11627,7 +11627,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "view INSTEAD OF trigger paths"
         },
         {
@@ -11654,7 +11654,7 @@
         "tns"
       ],
       "manual_section": "oracle-23free/triggers",
-      "source_ref": "crates/trixdb-sql/src/session/execute.rs",
+      "source_ref": "crates/trixdb-sql/src/session/ext.rs",
       "case_ids": [
         "oracle_features::instead_of_update_trigger_on_view",
         "oracle_features::instead_of_delete_trigger_on_view",
@@ -11666,7 +11666,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "view INSTEAD OF trigger paths"
         },
         {
@@ -11709,7 +11709,7 @@
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "ALTER TRIGGER statement not handled; compound trigger syntax not parsed"
         }
       ],
@@ -11747,7 +11747,7 @@
         },
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/execute.rs",
+          "ref": "crates/trixdb-sql/src/session/ext.rs",
           "note": "ALTER TRIGGER statement not handled; compound trigger syntax not parsed"
         }
       ],
@@ -11788,7 +11788,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#SessionTriggers",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#SessionTriggers",
           "note": "nested statement execution and undo"
         },
         {
@@ -11834,7 +11834,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/execute.rs#SessionTriggers",
+          "ref": "crates/trixdb-sql/src/session/ext.rs#SessionTriggers",
           "note": "nested statement execution and undo"
         },
         {
@@ -14382,7 +14382,7 @@
     {
       "id": "source-0081-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/execute.rs",
+      "ref": "crates/trixdb-sql/src/session/ext.rs",
       "entry_ids": [
         "OR26.trigger_enable_disable_ordering_compound.11g",
         "OR26.trigger_enable_disable_ordering_compound.23free"
@@ -15728,7 +15728,7 @@
     {
       "id": "source-0194-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/account.rs#alter_session",
+      "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
       "entry_ids": [
         "OR03.alter_session_core.11g",
         "OR03.alter_session_core.23free",
@@ -15745,7 +15745,7 @@
     {
       "id": "source-0195-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/account.rs#execute_account_ddl",
+      "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
       "entry_ids": [
         "OR04.grants_privileges_roles.11g",
         "OR04.grants_privileges_roles.23free",
@@ -15758,7 +15758,7 @@
     {
       "id": "source-0196-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs",
+      "ref": "crates/trixdb-sql/src/session/ext.rs",
       "entry_ids": [
         "OR03.session_reset_pool.11g",
         "OR03.session_reset_pool.23free",
@@ -15775,7 +15775,7 @@
     {
       "id": "source-0197-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs#SessionTriggers",
+      "ref": "crates/trixdb-sql/src/session/ext.rs#SessionTriggers",
       "entry_ids": [
         "OR26.trigger_mutating_table_and_failures.11g",
         "OR26.trigger_mutating_table_and_failures.23free"
@@ -15786,7 +15786,7 @@
     {
       "id": "source-0198-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs#Statement::Merge",
+      "ref": "crates/trixdb-sql/src/session/ext.rs#Statement::Merge",
       "entry_ids": [
         "OR21.merge_upsert.11g",
         "OR21.merge_upsert.23free"
@@ -15819,7 +15819,7 @@
     {
       "id": "source-0201-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs#execute_statement",
+      "ref": "crates/trixdb-sql/src/session/ext.rs#execute_statement",
       "entry_ids": [
         "OR21.insert_all_first.11g",
         "OR21.insert_all_first.23free",
@@ -15832,7 +15832,7 @@
     {
       "id": "source-0202-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs#insert_target_triggered",
+      "ref": "crates/trixdb-sql/src/session/ext.rs#insert_target_triggered",
       "entry_ids": [
         "OR21.insert_trigger_sequence_order.11g",
         "OR21.insert_trigger_sequence_order.23free",
@@ -15845,7 +15845,7 @@
     {
       "id": "source-0203-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/execute.rs#retype_projected_bind_columns",
+      "ref": "crates/trixdb-sql/src/session/ext.rs#retype_projected_bind_columns",
       "entry_ids": [
         "OR02.bind_types_typed_date.11g",
         "OR02.bind_types_typed_date.23free",
@@ -15858,7 +15858,7 @@
     {
       "id": "source-0204-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/txn.rs",
+      "ref": "crates/trixdb-engine/src/session.rs",
       "entry_ids": [
         "OR22.isolation_levels.11g",
         "OR22.isolation_levels.23free",

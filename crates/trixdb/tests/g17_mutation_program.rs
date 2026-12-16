@@ -1,6 +1,8 @@
 //! Referential actions, compiled writes, RETURNING and stored definitions.
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, DbError, Outcome, Session, SessionConfig, Value};
 
 fn run(session: &mut Session, sql: &str) {

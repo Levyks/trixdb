@@ -3,6 +3,8 @@
 //! workspace, while many distinct groups, large sorts and big distinct sets
 //! stop at the cap with a structured resource error.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, Session, SessionConfig};
 

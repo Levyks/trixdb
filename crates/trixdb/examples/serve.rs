@@ -14,6 +14,8 @@
 //! the listener refuses to start on a non-loopback address. The listener is
 //! plaintext (no TLS, no native encryption): keep it on loopback or a tunnel.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, TnsOptions};
 
 #[tokio::main]

@@ -1,5 +1,7 @@
 //! Compiler port connection proof through the public prepared API.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

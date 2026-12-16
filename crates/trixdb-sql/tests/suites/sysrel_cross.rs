@@ -3,6 +3,8 @@
 //! representations are individually correct, and dictionary names do not
 //! leak across dialects.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

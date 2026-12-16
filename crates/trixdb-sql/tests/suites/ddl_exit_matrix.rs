@@ -3,6 +3,8 @@
 //! ordering is deterministic: the writer must be rejected and none of its
 //! rows may survive, while the DDL's own effects must be complete.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

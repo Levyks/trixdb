@@ -1,6 +1,8 @@
 //! Copy upgrade from a hand-written legacy store: the interrupted column
 //! format, v1 rows, no catalog header and no uniqueness guard (G11.C).
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_catalog::{CATALOG_MAJOR, inspect_catalog};
 use trixdb_core::Value;
 use trixdb_rowstore::unique_index_guard_key;

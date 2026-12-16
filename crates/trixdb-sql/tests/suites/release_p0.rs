@@ -6,6 +6,8 @@
 //! corruption, torn template captures and partial batch commits with these
 //! exact schedules.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use crate::support;
 
 use std::sync::mpsc;

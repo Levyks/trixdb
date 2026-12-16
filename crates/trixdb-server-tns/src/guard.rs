@@ -8,6 +8,8 @@
 //! rejects those unsafe shapes at the packet boundary, before the decoders see
 //! them. Valid frames, including fragmented Execute frames, pass unchanged.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;

@@ -7,6 +7,8 @@
 //! session contract is complete enough that a second protocol frontend needs
 //! nothing else.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::DbError;
 use trixdb_core::Dialect;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

@@ -5,6 +5,8 @@
 //!
 //! Human-readable text (corpus goldens, mismatch logs) lives in `render.rs`.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::collections::BTreeMap;
 use std::fmt;
 

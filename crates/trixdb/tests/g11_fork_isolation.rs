@@ -1,6 +1,8 @@
 //! A memory-template fork shares immutable catalog objects only: parsed view
 //! text, the trigger index and compiled program units are private (G11.D).
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, Session, Value};
 
 fn run(session: &mut Session, sql: &str) {

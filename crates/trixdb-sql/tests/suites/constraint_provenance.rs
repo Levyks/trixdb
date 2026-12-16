@@ -5,6 +5,8 @@
 //! information_schema.TABLE_CONSTRAINTS; a standalone CREATE UNIQUE INDEX
 //! enforces identically but is NOT a constraint and produces no row.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Dialect;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};

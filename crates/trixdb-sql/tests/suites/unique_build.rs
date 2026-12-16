@@ -1,6 +1,8 @@
 //! K3.4 unique-index build workspace tests: exact guard-byte hash set,
 //! bounded workspace with explicit failure, atomic publish-or-discard.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::config::EngineOptions;
 use trixdb_sql::{Engine, SessionConfig};

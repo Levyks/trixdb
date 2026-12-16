@@ -1,5 +1,7 @@
 //! Behavioral regressions for the correctness contracts in ROADMAP.md.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, Outcome, Value};
 
 fn scalar(session: &mut trixdb::Session, sql: &str) -> Value {

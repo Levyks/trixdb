@@ -1,5 +1,7 @@
 //! Value, type and error conversion between TrixDB and the MySQL protocol.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::io::{self, Write};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};

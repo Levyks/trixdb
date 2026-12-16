@@ -5,6 +5,8 @@
 //! packages (DBMS_OUTPUT, DBMS_STATS, DBMS_METADATA, DBMS_LOB) executed
 //! against a real trixdb-sql Engine and Session via PlsqlHost.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_dialect_oracle::plsql::{
     DbmsOutputBuffer, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host,

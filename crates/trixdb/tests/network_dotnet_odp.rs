@@ -1,4 +1,6 @@
 #![cfg(feature = "tns")]
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

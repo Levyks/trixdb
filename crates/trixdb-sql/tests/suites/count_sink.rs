@@ -2,6 +2,8 @@
 //! row-by-row semantics under multiplicity, NULLs, own-transaction writes,
 //! deletes and rollback Ã¢â‚¬â€ and must never engage when a residual filters.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

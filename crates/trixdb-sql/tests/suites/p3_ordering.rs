@@ -1,6 +1,8 @@
 //! P3.3 sort-elimination correctness: elimination must never change row
 //! order. Every case compares against the semantically required order.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

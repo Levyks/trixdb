@@ -5,6 +5,8 @@
 //! value bytes. `TrixdbShim` catches that boundary and must return a protocol
 //! error while keeping the connection and listener healthy.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::time::Duration;
 
 use sha1::{Digest, Sha1};

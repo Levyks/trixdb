@@ -10,6 +10,8 @@
 //! All container and server access goes through [`Backend`] so the ownership
 //! rules are tested offline with a recording fake (see the tests below).
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::fmt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;

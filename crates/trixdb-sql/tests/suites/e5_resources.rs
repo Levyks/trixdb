@@ -4,6 +4,8 @@
 //! are accounted from acquisition until release, never leaked past the
 //! lifetime of the cursor or transaction that owns them.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig};

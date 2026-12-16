@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use sqlparser::ast::Statement;
 use trixdb_core::Dialect;
 use trixdb_core::{DataType, Row, Value};

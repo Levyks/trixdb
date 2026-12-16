@@ -4,6 +4,8 @@
 //! rollback never returns values, and allocation never happens for EXPLAIN,
 //! empty results or unused defaults.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

@@ -6,6 +6,8 @@
 //! `parse_oracle_ddl_statement`, `preprocess_oracle_ddl`) for coordinator
 //! wiring.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{DataType, DbError, Value};
 use trixdb_dialect_oracle::ddl::{
     OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl,

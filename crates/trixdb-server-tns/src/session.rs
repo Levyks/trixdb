@@ -10,6 +10,8 @@
 //! blocking pool with a settlement guard; the session mutex is never held
 //! across a socket await.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 

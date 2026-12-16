@@ -5,6 +5,8 @@
 //! sessions across that boundary and authenticates against the verifiers
 //! stored with each user.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 mod convert;
 mod inbound;
 mod session;

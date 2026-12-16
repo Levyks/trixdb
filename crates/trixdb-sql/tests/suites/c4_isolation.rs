@@ -4,6 +4,8 @@
 //! same-key write conflicts, plus rejection of unsupported isolation
 //! requests.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, IsolationLevel, SessionConfig, prepared::Outcome};
 

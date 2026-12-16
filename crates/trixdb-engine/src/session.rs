@@ -1,6 +1,7 @@
 //! Parser-free session runtime state owned by the engine.
 
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use std::sync::atomic::Ordering;
@@ -25,6 +26,56 @@ pub enum SessionIdentity {
     Owner,
     Development,
     Principal(u64),
+}
+
+/// Engine-owned session runtime. `F` is the frontend's opaque compile/plan
+/// state; the engine owns Engine/config/SessionCore/TransactionManager and
+/// every lifecycle, transaction, prepared and cursor operation. Deref gives
+/// the frontend access to its own state without duplicating session fields.
+pub struct Session<F = ()> {
+    pub engine: Engine,
+    pub config: SessionConfig,
+    pub core: SessionCore,
+    pub txn_manager: TransactionManager,
+    pub frontend: F,
+}
+
+impl<F> Session<F> {
+    pub fn new(
+        engine: Engine,
+        config: SessionConfig,
+        core: SessionCore,
+        txn_manager: TransactionManager,
+        frontend: F,
+    ) -> Self {
+        Self {
+            engine,
+            config,
+            core,
+            txn_manager,
+            frontend,
+        }
+    }
+}
+
+impl<F> Deref for Session<F> {
+    type Target = F;
+
+    fn deref(&self) -> &Self::Target {
+        &self.frontend
+    }
+}
+
+impl<F> DerefMut for Session<F> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.frontend
+    }
+}
+
+impl<F> Drop for Session<F> {
+    fn drop(&mut self) {
+        self.engine.release_session();
+    }
 }
 
 /// Parser-free mutable session state. Engine operations, cursors, transactions

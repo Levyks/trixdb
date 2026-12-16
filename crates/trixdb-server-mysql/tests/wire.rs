@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use mysql_async::prelude::*;
 use trixdb_server_mysql::{MysqlOptions, serve};
 use trixdb_sql::{Engine, SessionConfig};

@@ -2,6 +2,8 @@
 //! privacy, synonym resolution, dictionary comments, identity and virtual
 //! columns, MERGE, INSERT ALL and PL/SQL block atomicity.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::prepared::Outcome;
 use trixdb_sql::{Engine, Session, SessionConfig};

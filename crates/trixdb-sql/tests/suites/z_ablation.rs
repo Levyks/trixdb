@@ -3,6 +3,8 @@
 //! per-row cost enters. Run with:
 //!   cargo test -p trixdb-sql --release --test z_ablation -- --nocapture --test-threads=1
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::time::Instant;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_executor::LazyScan;

@@ -10,6 +10,8 @@
 //! the file.
 #![cfg(all(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 
 use mysql_async::prelude::*;

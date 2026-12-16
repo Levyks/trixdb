@@ -1,6 +1,8 @@
 //! Parameter shape and declared bind type regression cases (G19.A/B).
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{
     BoundParam, DataType, Database, Domain, StatementRef, Value, query_one, query_scalar,
 };

@@ -3,6 +3,8 @@
 //! session execution surface. Variable substitution is real host-variable
 //! semantics Ã¢â‚¬â€ the substituted values behave as data, never as text.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_dialect_oracle::plsql::VarValue;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

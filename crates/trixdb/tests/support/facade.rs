@@ -1,6 +1,8 @@
 //! Facade-level database fixtures for the network tests (G04).
 #![allow(dead_code)]
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 #[path = "accounts.rs"]
 pub mod accounts;
 

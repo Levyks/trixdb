@@ -2,6 +2,8 @@
 //! `run_group` (and `compare` for the ledger), the same code a real run uses.
 //! They prove the harness detects what it must and tolerates what it may.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;

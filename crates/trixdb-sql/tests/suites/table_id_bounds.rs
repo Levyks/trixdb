@@ -3,6 +3,8 @@
 //! collide with the metadata keyspace (0x10..=0x1a). Allocation must reject
 //! exhaustion explicitly and never wrap the counter.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 /// Mirror of the storage-private counter key layout: `[0x15]["TABLE_ID"]`

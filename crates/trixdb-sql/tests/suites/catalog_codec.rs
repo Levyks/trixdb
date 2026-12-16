@@ -2,6 +2,8 @@
 //! Golden bytes are the on-disk format: if a change alters them deliberately,
 //! bump the format version instead of editing the expectations.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::{DataType, IntervalUnit, PartitionMeta, PartitionSpec};
 use trixdb_sql::catalog::{ColumnDef, IndexColumnDef, IndexDef, TableDef};
 use trixdb_sql::catalog_codec::{

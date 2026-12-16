@@ -2,6 +2,8 @@
 //! top-N sorts, unique-lookup joins, hash semi-joins) must answer exactly as
 //! the plain ones. Expected results are computed here from the same rows.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::collections::HashSet;
 
 use trixdb_core::Value;

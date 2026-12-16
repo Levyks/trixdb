@@ -1,6 +1,8 @@
 //! Source fidelity of stored and re-executed text (G14.C).
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, Session, Value};
 
 fn run(session: &mut Session, sql: &str) {

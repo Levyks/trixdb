@@ -10,6 +10,8 @@
 //! its number, and nothing tuned against the development shapes covers
 //! the held-out ones. Do not use the held-out set while developing a feature.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use crate::case::{Bind, Case, Expect, Group, Step};
 use crate::observe::Dialect;
 

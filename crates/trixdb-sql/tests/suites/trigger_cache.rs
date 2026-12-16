@@ -1,5 +1,7 @@
 //! Trigger index/body compilation cache and failure scoping regressions.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_engine::trigger::stats;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());

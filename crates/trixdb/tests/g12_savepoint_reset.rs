@@ -1,6 +1,8 @@
 //! SQL savepoints and pool reset go through `TxnState`.
 //! Not executed during the source-only campaign.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb::{Database, Value};
 
 fn rows(session: &mut trixdb::Session, sql: &str) -> Vec<trixdb::Row> {

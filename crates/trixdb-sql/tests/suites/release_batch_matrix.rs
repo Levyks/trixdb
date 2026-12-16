@@ -3,6 +3,8 @@
 //! across both profiles and both backends. Every scenario asserts the batch
 //! is all-or-nothing and preexisting user writes survive batch undo.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use crate::support;
 
 use support::{Backend, Fixture, rows};

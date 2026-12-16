@@ -3,6 +3,8 @@
 //! matches a session that plans from the syntax tree each time.
 //! Source-only regression cases; not executed during the source pass.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::controls::PlanControls;
 use trixdb_engine::result::{Outcome};

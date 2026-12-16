@@ -4,6 +4,8 @@
 //! without trimming traversal, NOCYCLE cutting loop edges, ORA-01436 without
 //! it, and the `LEVEL <= n` row-generator idiom over DUAL.
 
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

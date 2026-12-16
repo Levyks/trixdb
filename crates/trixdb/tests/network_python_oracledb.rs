@@ -1,4 +1,6 @@
 #![cfg(feature = "tns")]
+#[allow(unused_imports)]
+use trixdb_sql::SessionExt as _;
 use std::process::Command;
 
 #[path = "support/facade.rs"]
