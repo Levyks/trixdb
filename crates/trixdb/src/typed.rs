@@ -391,6 +391,13 @@ impl ToParam for Decimal {
     }
 }
 
+/// Lets an explicit [`Param`], typed NULL included, appear in `params!`.
+impl ToParam for Param<'_> {
+    fn to_param(&self) -> Param<'_> {
+        self.clone()
+    }
+}
+
 /// Build an owned parameter vector from heterogeneous typed arguments (G19.B).
 #[macro_export]
 macro_rules! params {

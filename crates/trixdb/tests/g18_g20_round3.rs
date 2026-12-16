@@ -8,7 +8,7 @@ use trixdb::{Database, TransactionGuard, Value, query_one, query_optional};
 #[test]
 fn embedded_builder_transaction_guard_and_cardinality_helpers() {
     let db = Database::builder().in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute("CREATE TABLE kv (k NUMBER PRIMARY KEY, v VARCHAR2(32))", &[])
         .unwrap();
 

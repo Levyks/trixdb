@@ -6,7 +6,7 @@ use trixdb::{DataType, Database, Domain, OwnedBind, Value};
 #[test]
 fn prepared_point_read_rejects_text_null_for_numeric_key() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute(
             "CREATE TABLE items (id NUMBER PRIMARY KEY, name VARCHAR2(20))",
@@ -44,7 +44,7 @@ fn prepared_point_read_rejects_text_null_for_numeric_key() {
 #[test]
 fn in_memory_commit_receipt_is_not_durable() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute("CREATE TABLE t (id NUMBER PRIMARY KEY)", &[])
         .unwrap();

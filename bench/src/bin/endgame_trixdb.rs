@@ -97,7 +97,7 @@ fn batch_rows(start: i64, count: i64, label: &str) -> Vec<Vec<Value>> {
 async fn run() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = Database::open(dir.path().join("endgame.redb"))?;
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
 
     // ---- schema ----
     for sql in [

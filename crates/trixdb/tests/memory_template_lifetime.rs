@@ -28,7 +28,7 @@ fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbError> {
     }
     for _ in 0..20 {
         let child = image.fork()?;
-        let mut s = child.session();
+        let mut s = child.session().unwrap();
         s.execute("SELECT 1 FROM dual", &[])?;
         drop(s);
         drop(child);

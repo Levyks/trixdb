@@ -39,6 +39,7 @@ impl CreationContextExt for CreationContext {
             user: self.schema.clone(),
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
+            read_only: false,
             operator_budget_bytes: 1 << 30,
         });
         state.date_format = self.settings.date_format.clone();
@@ -78,6 +79,9 @@ pub struct SessionConfig {
     pub empty_string_as_null: bool,
     /// Initial value of the `SET autocommit` session setting.
     pub autocommit: bool,
+    /// Refuse every statement that would change data or definitions. A host
+    /// restriction: `Session::reset` keeps it.
+    pub read_only: bool,
     /// Byte budget for one blocking operator's materialization. The estimate
     /// counts value payload bytes plus per-row overhead and is deliberately
     /// conservative.
@@ -269,6 +273,7 @@ impl SessionConfig {
             user: String::new(),
             empty_string_as_null: true,
             autocommit: false,
+            read_only: false,
             operator_budget_bytes: 1 << 30,
         }
     }
@@ -280,8 +285,24 @@ impl SessionConfig {
             user: String::new(),
             empty_string_as_null: false,
             autocommit: true,
+            read_only: false,
             operator_budget_bytes: 1 << 30,
         }
+    }
+
+    /// Refuse options that would silently degrade a session (G18.A/B).
+    pub fn validate(&self) -> Result<(), DbError> {
+        if self.schema.trim().is_empty() {
+            return Err(DbError::TypeMismatch(
+                "session schema must not be empty".into(),
+            ));
+        }
+        if self.operator_budget_bytes == 0 {
+            return Err(DbError::TypeMismatch(
+                "session operator_budget_bytes must be nonzero".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

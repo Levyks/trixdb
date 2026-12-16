@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 use trixdb_engine::Engine;
@@ -372,6 +372,40 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
     }
 }
 
+/// Client bytes buffered ahead of the protocol reader. A client that pipelines
+/// more than this is noticed leaving only once the reader catches up.
+const SOCKET_RELAY_BYTES: usize = 64 * 1024;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Copy the socket to the protocol reader and cancel the connection's work when
+/// the client closes its side or the socket fails.
+async fn relay_socket<R: AsyncRead + Unpin>(
+    mut socket: R,
+    mut feed: tokio::io::DuplexStream,
+    claims: Arc<session::CancelClaims>,
+) {
+    let mut buffer = [0u8; 8 * 1024];
+    loop {
+        match socket.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                // The protocol side is gone: nothing left to cancel.
+                if feed.write_all(&buffer[..read]).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    claims.disconnect();
+}
+
 /// Start a MySQL listener on `listen_addr` over an already shared [`Engine`].
 /// Use `127.0.0.1:0` in tests and read [`MysqlHandle::local_addr`].
 pub async fn serve(
@@ -452,9 +486,14 @@ pub async fn serve_with_listener(
                     );
                     let conn_acc = Arc::clone(&accept_accounting);
                     let established = shim.established();
+                    let claims = shim.claims();
                     let _ = stream.set_nodelay(true);
                     connections.spawn(async move {
-                        let (reader, writer) = stream.into_split();
+                        let (socket, writer) = stream.into_split();
+                        // The socket is read by its own task, so a client that
+                        // leaves while a statement computes is seen at once.
+                        let (feed, reader) = tokio::io::duplex(SOCKET_RELAY_BYTES);
+                        let _relay = AbortOnDrop(tokio::spawn(relay_socket(socket, feed, claims)));
                         let reader = ReadDeadline {
                             inner: reader,
                             timeout: DirectionTimeout::new(read_timeout),
@@ -514,4 +553,24 @@ pub async fn serve_with_listener(
         accounting,
         task: Some(task),
     })
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn end_of_client_input_is_relayed_and_cancels_the_connection() {
+        let claims = Arc::new(session::CancelClaims::default());
+        let (mut client, socket) = tokio::io::duplex(64);
+        let (feed, mut reader) = tokio::io::duplex(64);
+        let relay = tokio::spawn(relay_socket(socket, feed, Arc::clone(&claims)));
+        client.write_all(b"ping").await.unwrap();
+        drop(client);
+        relay.await.unwrap();
+        let mut seen = Vec::new();
+        reader.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(seen, b"ping");
+        assert!(claims.is_disconnected());
+    }
 }

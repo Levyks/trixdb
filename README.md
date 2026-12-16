@@ -22,7 +22,7 @@ use trixdb::{Database, Outcome, Value};
 fn main() {
     // Ephemeral in-memory database; use Database::open(path) for persistence.
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute("CREATE TABLE people (id NUMBER PRIMARY KEY, name VARCHAR2(100))", &[])
         .unwrap();
@@ -52,13 +52,13 @@ configuration; `--features tns` adds the listener.
 ## Builder, transaction guards and typed results
 
 ```rust
-use trixdb::{Database, DbError, SessionOptions, params, query_one, query_optional_scalar};
+use trixdb::{Database, DbError, SessionConfig, params, query_one, query_optional_scalar};
 
 fn main() -> Result<(), DbError> {
     // `Database::builder().open(path)` configures a persistent database;
     // durability defaults to `Durability::Immediate`. No listener starts.
     let db = Database::builder().in_memory()?;
-    let mut s = db.session_with(SessionOptions::oracle("APP"))?;
+    let mut s = db.session_with(SessionConfig { schema: "APP".into(), ..SessionConfig::oracle() })?;
     s.execute("CREATE TABLE t (id NUMBER PRIMARY KEY, note VARCHAR2(20))", &[])?;
 
     let mut tx = trixdb::TransactionGuard::begin(&mut s)?;
@@ -78,7 +78,7 @@ fn main() -> Result<(), DbError> {
 `query`, `query_one`, `query_optional`, `query_scalar` and
 `query_optional_scalar` accept row-producing statements only and refuse
 others before execution. `Session::execute_many_stream` takes streamed rows
-with an explicit `BatchMode::Atomic` or `BatchMode::ChunkCommit`.
+with an explicit `BatchMode::Atomic` (byte-bounded) or `BatchMode::ChunkCommit`.
 `Database::close` stops maintenance and syncs; `Database::shutdown` also
 refuses new sessions while open sessions finish.
 
@@ -137,7 +137,7 @@ Provision accounts through an embedded owner session, or with
 `Database::ensure_bootstrap_admin` (or `TnsOptions::bootstrap_admin`).
 
 ```rust
-let mut owner = db.session();
+let mut owner = db.session()?;
 owner.execute("CREATE USER app IDENTIFIED BY \"s3cret\"", &[])?;
 owner.execute("GRANT CREATE SESSION, CREATE TABLE TO app", &[])?;
 ```

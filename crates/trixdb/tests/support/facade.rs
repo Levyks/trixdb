@@ -7,7 +7,7 @@ pub mod accounts;
 use trixdb::Database;
 
 fn provision(db: &Database, provision: impl FnOnce(&mut dyn FnMut(&str))) {
-    let mut owner = db.session();
+    let mut owner = db.session().unwrap();
     provision(&mut |sql| {
         owner
             .execute(sql, &[])

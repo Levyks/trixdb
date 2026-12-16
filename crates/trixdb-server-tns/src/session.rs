@@ -17,7 +17,7 @@ use trixdb_core::cancel::CancelFlag;
 use trixdb_engine::{FetchLimits, QueryCursor};
 
 use tnswire::backend::{DescribeCaps, OracleCursor};
-use tnswire::contract::{BackendSession, CancelToken, Input, Reply, Request, Statement};
+use tnswire::contract::{BackendSession, Input, Reply, Request, Statement};
 use tnswire::error::Error;
 use tnswire::runtime::{AsyncJoinHandle, AsyncRuntime};
 use tnswire::wire::ColumnMeta;
@@ -252,14 +252,6 @@ fn build_typed_reply<R: AsyncRuntime>(
             })
         }
     }
-}
-
-/// Arm the request's token for this execution and report whether an armed
-/// generation was already cancelled. `tnswire` reports a token nobody armed as
-/// cancelled (generation 0 against cancel mark 0), which is not a break.
-fn cancelled_before_start(token: &CancelToken) -> bool {
-    let cancelled = token.is_cancelled();
-    token.arm() > 1 && cancelled
 }
 
 /// Aborts a cancellation-watcher task when the execute future finishes or is
@@ -526,7 +518,8 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         let describe = request.describe;
         let auto_commit = request.auto_commit;
         let cancel_token = request.cancel.clone();
-        if cancelled_before_start(&cancel_token) {
+        // The wire armed this request's token; only a break since then counts.
+        if cancel_token.is_cancelled() {
             return Err(db_error(trixdb_core::DbError::Cancelled));
         }
         let session = Arc::clone(&self.session);
@@ -723,23 +716,5 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
 
     fn cursors_survive_commit(&self) -> bool {
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unarmed_token_is_not_a_break_and_an_armed_cancel_is() {
-        let unarmed = CancelToken::new();
-        assert!(!cancelled_before_start(&unarmed));
-        let armed = CancelToken::new();
-        armed.arm();
-        assert!(!cancelled_before_start(&armed));
-        let broken = CancelToken::new();
-        broken.arm();
-        broken.cancel();
-        assert!(cancelled_before_start(&broken));
     }
 }

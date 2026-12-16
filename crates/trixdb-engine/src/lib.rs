@@ -9,13 +9,12 @@
 //! - `trixdb-dialect-oracle` & `trixdb-dialect-mysql` (frontends, through `trixdb-sql`)
 
 pub mod classify;
-pub mod lifecycle;
 
 use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::{Storage, Transaction};
 
 pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
-pub use lifecycle::{OpenOptions, Scope, ScopeId, TxnState};
+pub use trixdb_core::{Scope, ScopeId, TxnState};
 
 // Re-export the engine runtime types owned by the engine layer.
 pub use trixdb_catalog::{

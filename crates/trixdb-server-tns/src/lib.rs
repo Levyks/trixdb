@@ -50,6 +50,9 @@ pub struct TnsOptions {
     pub oracle_version: OracleVersion,
     /// Idle frame-read timeout for clients.
     pub idle_timeout: Option<Duration>,
+    /// Deadline for one socket write making progress, so a client that stops
+    /// reading releases its session and cursor snapshots. `None` disables.
+    pub write_timeout: Option<Duration>,
     /// Maximum concurrent wire sessions.
     pub max_sessions: Option<usize>,
     /// Maximum open cursors per TNS wire session (G20.A).
@@ -85,6 +88,7 @@ impl Default for TnsOptions {
             auth: trixdb_engine::ListenerAuth::CatalogOnly,
             oracle_version: OracleVersion::V19c,
             idle_timeout: Some(Duration::from_secs(15 * 60)),
+            write_timeout: Some(Duration::from_secs(30)),
             max_sessions: Some(256),
             max_cursors_per_session: 64,
             max_cached_statements: 256,
@@ -107,6 +111,7 @@ impl std::fmt::Debug for TnsOptions {
         f.debug_struct("TnsOptions")
             .field("auth", &self.auth)
             .field("idle_timeout", &self.idle_timeout)
+            .field("write_timeout", &self.write_timeout)
             .field("max_sessions", &self.max_sessions)
             .field("max_cursors_per_session", &self.max_cursors_per_session)
             .field("max_cached_statements", &self.max_cached_statements)
@@ -397,6 +402,7 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
         listen_addr: local_addr.to_string(),
         credentials,
         idle_timeout: options.idle_timeout,
+        write_timeout: options.write_timeout,
         oracle_version: options.oracle_version,
         max_sessions: options.max_sessions,
         max_cursors_per_session: options.max_cursors_per_session,

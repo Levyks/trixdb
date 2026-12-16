@@ -610,6 +610,7 @@ impl Session {
                 }
             }
         }
+        super::bind_types::infer(&parsed, &self.language, &pin, &mut parameters);
         let fingerprint = ContextFingerprint::from_config(&self.language);
         let bind_types = parameters
             .iter()
@@ -642,21 +643,15 @@ impl Session {
 
     /// Execute a prepared handle with explicit bind metadata. Typed NULL
     /// domains and declared bind types are validated against the compiler's
-    /// parameter description before the ordinary prepared path runs.
+    /// parameter description, and each value must be exactly representable in
+    /// its declared type, before the ordinary prepared path runs.
     pub fn execute_prepared_bound(
         &mut self,
         stmt: &crate::prepared::Prepared,
         params: &[crate::prepared::BoundParam],
     ) -> Result<crate::prepared::Execution, DbError> {
-        validate_bound_params(stmt.describe(), params)?;
-        let owned: Vec<trixdb_core::OwnedBind> = params
-            .iter()
-            .map(|param| trixdb_core::OwnedBind {
-                value: param.value.clone(),
-                null_domain: param.null_domain.clone(),
-            })
-            .collect();
-        self.execute_prepared_typed(stmt, &owned)
+        let values = admit_bound_params(stmt.describe(), params)?;
+        self.execute_prepared(stmt, &values)
     }
 
     /// Execute a prepared row query after row-only preflight, returning its
@@ -683,9 +678,9 @@ impl Session {
     }
 
     /// Execute a [`crate::prepared::StatementRef`] with explicit bind metadata.
-    /// Prepared handles retain full typed validation; raw SQL converts to the
-    /// canonical values and, when typed metadata is present, is validated via
-    /// a prepared descriptor when the statement is preparable.
+    /// Prepared handles retain full typed validation; raw SQL with typed
+    /// metadata is validated through a prepared descriptor when the statement
+    /// is preparable.
     pub fn execute_statement_ref(
         &mut self,
         statement: crate::prepared::StatementRef<'_>,
@@ -699,11 +694,19 @@ impl Session {
                 if params
                     .iter()
                     .any(|param| param.null_domain.is_some() || param.data_type.is_some())
-                    && let Ok(prepared) = self.prepare(sql)
                 {
-                    return self.execute_prepared_bound(&prepared, params);
+                    match self.prepare(sql) {
+                        Ok(prepared) => return self.execute_prepared_bound(&prepared, params),
+                        // Direct-only statements have no descriptor; their
+                        // declared types still apply to the values.
+                        Err(DbError::Unsupported(_)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
-                let values: Vec<Value> = params.iter().map(|param| param.value.clone()).collect();
+                let values = params
+                    .iter()
+                    .map(declared_value)
+                    .collect::<Result<Vec<_>, _>>()?;
                 self.execute(sql, &values)
             }
         }
@@ -736,12 +739,14 @@ impl Session {
 
     /// Execute one mutation shape over a streaming input iterator (G19.D).
     ///
-    /// [`crate::prepared::BatchMode::Atomic`] buffers the entire input and
-    /// runs one atomic statement scope - it never silently splits into chunks.
+    /// [`crate::prepared::BatchMode::Atomic`] buffers the entire input, up to
+    /// its byte ceiling, and runs one atomic statement scope - it never
+    /// silently splits into chunks.
     /// [`crate::prepared::BatchMode::ChunkCommit`] executes and commits each
     /// chunk of at most `max_rows` rows, requires no pre-existing active
     /// transaction, stops at the first failing row (earlier chunks remain
-    /// committed), and reports the global row index in [`BatchFailure`].
+    /// committed), and reports the global row index and the committed row
+    /// count in [`BatchFailure`].
     pub fn execute_many_stream<I>(
         &mut self,
         stmt: &crate::prepared::Prepared,
@@ -753,13 +758,25 @@ impl Session {
     {
         use crate::prepared::{BatchFailure, BatchMode, MutationResult, StatementKind};
         match mode {
-            BatchMode::Atomic => {
+            BatchMode::Atomic { max_bytes } => {
                 let mut all = Vec::new();
+                let mut buffered = 0usize;
                 for (index, item) in rows.into_iter().enumerate() {
-                    match item {
-                        Ok(row) => all.push(row),
-                        Err(error) => return Err(BatchFailure { row: index, error }),
+                    let row = item.map_err(|error| BatchFailure::new(index, error))?;
+                    let cost = row
+                        .iter()
+                        .map(crate::prepared::value_cost)
+                        .fold(std::mem::size_of::<Vec<Value>>(), usize::saturating_add);
+                    buffered = buffered.saturating_add(cost);
+                    if buffered > max_bytes {
+                        return Err(BatchFailure::new(
+                            index,
+                            DbError::ResourceExceeded(format!(
+                                "atomic batch input exceeds its {max_bytes} byte ceiling"
+                            )),
+                        ));
                     }
+                    all.push(row);
                 }
                 self.execute_many(stmt, &all)
             }
@@ -769,34 +786,37 @@ impl Session {
                     return self.execute_many(stmt, &[]);
                 }
                 if self.in_transaction() || !self.txn_scope.is_idle() {
-                    return Err(BatchFailure {
-                        row: 0,
-                        error: DbError::Unsupported(
+                    return Err(BatchFailure::new(
+                        0,
+                        DbError::Unsupported(
                             "chunk-commit batch requires no active transaction; commit or roll back first".into(),
                         ),
-                    });
+                    ));
                 }
                 if !matches!(stmt.describe().kind, StatementKind::Mutation) {
                     return self.execute_many(stmt, &[]);
                 }
                 let mut next_index = 0usize;
                 let mut affected_total = 0u64;
+                let mut counts_total: Option<(u64, u64)> = None;
                 let mut first_generated: Option<u64> = None;
                 loop {
+                    // Every row before this chunk is committed.
                     let chunk_start = next_index;
-                    let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(max_rows.get());
+                    let failed = |row, error| BatchFailure {
+                        row,
+                        error,
+                        committed_rows: chunk_start,
+                    };
+                    // Grows with the input: `max_rows` may be far larger.
+                    let mut chunk: Vec<Vec<Value>> = Vec::new();
                     while chunk.len() < max_rows.get() {
                         match iter.next() {
                             Some(Ok(row)) => {
                                 chunk.push(row);
                                 next_index += 1;
                             }
-                            Some(Err(error)) => {
-                                return Err(BatchFailure {
-                                    row: next_index,
-                                    error,
-                                });
-                            }
+                            Some(Err(error)) => return Err(failed(next_index, error)),
                             None => break,
                         }
                     }
@@ -805,32 +825,33 @@ impl Session {
                     }
                     let result = match self.execute_many(stmt, &chunk) {
                         Ok(result) => result,
-                        Err(mut failure) => {
-                            failure.row += chunk_start;
+                        Err(failure) => {
                             // No transaction preceded this batch, so the
                             // scope left open by the failed chunk is ours.
                             // A rollback failure must not hide the row error.
                             let _ = self.rollback();
-                            return Err(failure);
+                            return Err(failed(failure.row + chunk_start, failure.error));
                         }
                     };
+                    if (self.in_transaction() || !self.txn_scope.is_idle())
+                        && let Err(error) = self.commit()
+                    {
+                        return Err(failed(next_index.saturating_sub(1), error));
+                    }
                     affected_total = affected_total.saturating_add(result.affected);
+                    if let Some((matched, changed)) = result.matched.zip(result.changed) {
+                        let total = counts_total.get_or_insert((0, 0));
+                        total.0 = total.0.saturating_add(matched);
+                        total.1 = total.1.saturating_add(changed);
+                    }
                     if first_generated.is_none() {
                         first_generated = result.generated_id;
-                    }
-                    if self.in_transaction() || !self.txn_scope.is_idle() {
-                        if let Err(error) = self.commit() {
-                            return Err(BatchFailure {
-                                row: chunk_start + chunk.len().saturating_sub(1),
-                                error,
-                            });
-                        }
                     }
                 }
                 Ok(MutationResult {
                     affected: affected_total,
-                    matched: None,
-                    changed: None,
+                    matched: counts_total.map(|counts| counts.0),
+                    changed: counts_total.map(|counts| counts.1),
                     generated_id: first_generated,
                     outputs: Vec::new(),
                 })
@@ -857,13 +878,7 @@ impl Session {
         let description = stmt.describe().clone();
         let mapped = rows.into_iter().map(move |item| match item {
             Err(error) => Err(error),
-            Ok(row) => {
-                validate_bound_params(&description, &row)?;
-                Ok(row
-                    .into_iter()
-                    .map(|param| param.value)
-                    .collect::<Vec<Value>>())
-            }
+            Ok(row) => admit_bound_params(&description, &row),
         });
         self.execute_many_stream(stmt, mapped, mode)
     }
@@ -885,8 +900,7 @@ pub fn validate_bound_params(
                 )));
             }
             if let Some(expected) = &meta.data_type {
-                let expected_domain = trixdb_core::Domain::from_data_type(expected);
-                if !expected_domain.accepts_null_from(domain) {
+                if !trixdb_core::Domain::from_data_type(expected)?.accepts_null_from(domain) {
                     return Err(DbError::TypeMismatch(format!(
                         "typed NULL {domain:?} is not valid for parameter {index} ({expected:?})"
                     )));
@@ -906,8 +920,8 @@ pub fn validate_bound_params(
                 )));
             }
             if let Some(expected) = &meta.data_type {
-                let expected_domain = trixdb_core::Domain::from_data_type(expected);
-                let given_domain = trixdb_core::Domain::from_data_type(given_type);
+                let expected_domain = trixdb_core::Domain::from_data_type(expected)?;
+                let given_domain = trixdb_core::Domain::from_data_type(given_type)?;
                 // ENUM, JSON and UUID cells are written as text.
                 let textual = matches!(given_type, trixdb_core::DataType::Varchar { .. })
                     && matches!(
@@ -925,6 +939,58 @@ pub fn validate_bound_params(
         }
     }
     Ok(())
+}
+
+/// Validate explicit binds and produce the cells execution receives.
+fn admit_bound_params(
+    description: &crate::prepared::Description,
+    params: &[crate::prepared::BoundParam],
+) -> Result<Vec<Value>, DbError> {
+    validate_bound_params(description, params)?;
+    params.iter().map(declared_value).collect()
+}
+
+/// The cell for one bind under its declared type. Spelling is normalized as
+/// for an assignment (ENUM, UUID); a value the declared width, scale or
+/// temporal precision cannot hold exactly is refused, never rounded.
+fn declared_value(param: &crate::prepared::BoundParam) -> Result<Value, DbError> {
+    use trixdb_core::DataType;
+    let Some(data_type) = &param.data_type else {
+        return Ok(param.value.clone());
+    };
+    if !value_matches_declared_type(&param.value, data_type) {
+        return Err(DbError::TypeMismatch(format!(
+            "bind value {:?} does not match declared bind type {data_type:?}",
+            param.value
+        )));
+    }
+    let value = trixdb_core::Domain::from_data_type(data_type)?
+        .normalize_input("bind", param.value.clone())?;
+    // Microseconds per representable step.
+    let step = |precision: u8| 10_i64.pow(6 - u32::from(precision.min(6)));
+    let exact = match (data_type, &value) {
+        (DataType::Date, Value::Timestamp(micros)) => micros % step(0) == 0,
+        (DataType::DateOnly, Value::Timestamp(micros)) => micros % 86_400_000_000 == 0,
+        (
+            DataType::Timestamp { precision } | DataType::TimestampLtz { precision },
+            Value::Timestamp(micros),
+        )
+        | (DataType::TimestampTz { precision }, Value::TimestampTz { utc_micros: micros, .. })
+        | (DataType::Time { precision }, Value::Time(micros)) => micros % step(*precision) == 0,
+        (
+            DataType::IntervalDs {
+                fraction_precision, ..
+            },
+            Value::IntervalDs(micros),
+        ) => micros % step(*fraction_precision) == 0,
+        _ => true,
+    };
+    if !exact {
+        return Err(DbError::TypeMismatch(format!(
+            "bind value {value:?} has more precision than its declared type {data_type:?}"
+        )));
+    }
+    Ok(value)
 }
 
 fn value_matches_declared_type(value: &Value, data_type: &trixdb_core::DataType) -> bool {

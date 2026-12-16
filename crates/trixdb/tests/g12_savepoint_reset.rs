@@ -14,7 +14,7 @@ fn rows(session: &mut trixdb::Session, sql: &str) -> Vec<trixdb::Row> {
 #[test]
 fn rollback_to_savepoint_undoes_only_later_insert() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute("CREATE TABLE t (id NUMBER PRIMARY KEY)", &[])
         .unwrap();
@@ -35,7 +35,7 @@ fn rollback_to_savepoint_undoes_only_later_insert() {
 #[test]
 fn reset_rolls_back_open_work_and_restores_opening_schema() {
     let db = Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute("CREATE TABLE t (id NUMBER PRIMARY KEY)", &[])
         .unwrap();

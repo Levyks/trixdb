@@ -1,4 +1,4 @@
-use trixdb::{prepared::Outcome as Outcome, Database, DbError, Execution, Row, Session, Value};
+use trixdb::{Outcome, Database, DbError, Execution, Row, Session, Value};
 
 fn collect_rows(result: Execution) -> Result<Vec<Row>, DbError> {
     let Outcome::Rows(mut rows) = result.outcome else {
@@ -28,7 +28,7 @@ fn scalar(session: &mut Session, sql: &str) -> Value {
 #[test]
 fn embedded_crud_and_constraints() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
 
     assert!(matches!(
         s.execute(
@@ -88,7 +88,7 @@ fn embedded_crud_and_constraints() {
 #[test]
 fn transactions_savepoints_and_binds() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute(
         "CREATE TABLE accounts (id NUMBER PRIMARY KEY, balance NUMBER)",
         &[],
@@ -122,7 +122,7 @@ fn transactions_savepoints_and_binds() {
 #[test]
 fn oracle_empty_string_is_null_and_dual() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     assert_eq!(scalar(&mut s, "SELECT 1 FROM DUAL"), Value::Int64(1));
     assert_eq!(
         scalar(&mut s, "SELECT NVL('', 'fallback') FROM DUAL"),
@@ -133,7 +133,7 @@ fn oracle_empty_string_is_null_and_dual() {
 #[test]
 fn joins_grouping_order_and_limit() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute(
         "CREATE TABLE dept (id NUMBER PRIMARY KEY, name VARCHAR2(50))",
         &[],
@@ -170,7 +170,7 @@ fn persistent_catalog_and_rows_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open(dir.path()).unwrap();
-        let mut s = db.session();
+        let mut s = db.session().unwrap();
         s.execute(
             "CREATE TABLE persisted (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
             &[],
@@ -181,7 +181,7 @@ fn persistent_catalog_and_rows_survive_reopen() {
         s.commit().unwrap();
     }
     let db = Database::open(dir.path()).unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     assert_eq!(
         scalar(&mut s, "SELECT v FROM persisted WHERE id = 1"),
         Value::Varchar("yes".into())
@@ -191,7 +191,7 @@ fn persistent_catalog_and_rows_survive_reopen() {
 #[test]
 fn interval_partitions_and_manual_retention() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute(
         "CREATE TABLE events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, msg VARCHAR2(100)) \
          PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH')) \
@@ -223,7 +223,7 @@ fn interval_partitions_and_manual_retention() {
 #[test]
 fn concurrent_sessions_snapshot_isolation_and_occ() {
     let db = Database::in_memory().unwrap();
-    let mut setup = db.session();
+    let mut setup = db.session().unwrap();
     setup
         .execute(
             "CREATE TABLE occ_accounts (id NUMBER PRIMARY KEY, balance NUMBER)",
@@ -235,8 +235,8 @@ fn concurrent_sessions_snapshot_isolation_and_occ() {
         .unwrap();
     setup.commit().unwrap();
 
-    let mut a = db.session();
-    let mut b = db.session();
+    let mut a = db.session().unwrap();
+    let mut b = db.session().unwrap();
     b
         .execute("ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE", &[])
         .unwrap();
@@ -261,7 +261,7 @@ fn concurrent_sessions_snapshot_isolation_and_occ() {
         Err(DbError::SerializationConflict)
     ));
 
-    let mut c = db.session();
+    let mut c = db.session().unwrap();
     assert_eq!(
         scalar(&mut c, "SELECT balance FROM occ_accounts WHERE id = 1"),
         Value::Int64(40)
@@ -271,7 +271,7 @@ fn concurrent_sessions_snapshot_isolation_and_occ() {
 #[test]
 fn virtual_catalog_tables_reflect_ddl() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute(
         "CREATE TABLE catalog_probe (id NUMBER PRIMARY KEY, label VARCHAR2(30) NOT NULL)",
         &[],
@@ -301,7 +301,7 @@ fn virtual_catalog_tables_reflect_ddl() {
 #[test]
 fn sequences_nextval_and_currval() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute(
         "CREATE SEQUENCE probe_seq START WITH 10 INCREMENT BY 5",
         &[],
@@ -324,7 +324,7 @@ fn sequences_nextval_and_currval() {
 #[test]
 fn update_delete_and_secondary_unique_index() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute(
         "CREATE TABLE indexed_people (id NUMBER PRIMARY KEY, email VARCHAR2(100) UNIQUE, age NUMBER)",
         &[],
@@ -383,7 +383,7 @@ fn update_delete_and_secondary_unique_index() {
 fn disk_partitions_file_layout_and_explain_pruning_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute(
         "CREATE TABLE disk_events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, msg VARCHAR2(20)) \
          PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
@@ -448,7 +448,7 @@ fn disk_partitions_file_layout_and_explain_pruning_evidence() {
 fn retention_with_open_reader_snapshot_unlinks_file_after_reader_drops() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
-    let mut setup = db.session();
+    let mut setup = db.session().unwrap();
     setup
         .execute(
             "CREATE TABLE retained_events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL) \
@@ -476,7 +476,7 @@ fn retention_with_open_reader_snapshot_unlinks_file_after_reader_drops() {
         .expect("one interval partition file");
     assert!(partition_path.exists());
 
-    let mut reader = db.session();
+    let mut reader = db.session().unwrap();
     assert_eq!(
         scalar(&mut reader, "SELECT COUNT(*) FROM retained_events"),
         Value::Int64(1)
@@ -505,7 +505,7 @@ fn persistent_interval_partitions_and_constraints_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open(dir.path()).unwrap();
-        let mut s = db.session();
+        let mut s = db.session().unwrap();
         s.execute(
             "CREATE TABLE persistent_events (id NUMBER PRIMARY KEY, ts TIMESTAMP NOT NULL, email VARCHAR2(40) UNIQUE) \
              PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
@@ -523,7 +523,7 @@ fn persistent_interval_partitions_and_constraints_survive_reopen() {
     }
 
     let db = Database::open(dir.path()).unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     let rows = collect_rows(
         s.execute("SELECT id, email FROM persistent_events ORDER BY id", &[])
             .unwrap(),
@@ -559,7 +559,7 @@ fn persistent_views_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open(dir.path()).unwrap();
-        let mut s = db.session();
+        let mut s = db.session().unwrap();
         s.execute(
             "CREATE TABLE persisted_view_base (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
             &[],
@@ -575,7 +575,7 @@ fn persistent_views_survive_reopen() {
         s.commit().unwrap();
     }
     let db = Database::open(dir.path()).unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     let rows = collect_rows(
         s.execute(
             "SELECT renamed_id, renamed_v FROM persisted_view WHERE renamed_id = 1",

@@ -171,7 +171,7 @@ impl TrixdbEngine {
             trixdb::Database::open_with_options(path.expect("persistent trixdb path"), options)
         }
         .map_err(|error| anyhow!(error.to_string()))?;
-        let session = db.session();
+        let session = db.session().unwrap();
         Ok(Self { session, name })
     }
 

@@ -7,7 +7,7 @@
 //! (which include this file with `#[path]`) share one copy:
 //!
 //! ```ignore
-//! let mut owner = db.session();
+//! let mut owner = db.session()?;
 //! accounts::provision_developer(&mut |sql| { owner.execute(sql, &[]).unwrap(); });
 //! ```
 //!

@@ -67,9 +67,11 @@ impl Drop for TrixdbShim {
 
 /// Cancellation claim bookkeeping per connection (G20.B/C).
 #[derive(Default)]
-struct CancelClaims {
+pub(crate) struct CancelClaims {
     next_generation: AtomicU64,
     active: Mutex<Option<ActiveClaim>>,
+    /// Set once the client's read side closed; later claims start cancelled.
+    disconnected: AtomicBool,
 }
 
 struct ActiveClaim {
@@ -144,8 +146,9 @@ impl CancelClaims {
             .next_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
         let mut active = lock(&self.active);
+        // Read under the lock `disconnect` takes, so no claim slips between.
+        let cancelled = Arc::new(AtomicBool::new(self.disconnected.load(Ordering::Acquire)));
         if let Some(old) = active.take() {
             old.cancelled.store(true, Ordering::Release);
             if let Some(handle) = old.handle {
@@ -163,6 +166,17 @@ impl CancelClaims {
             cancelled,
             done: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    /// The client is gone: cancel what is running and anything claimed later.
+    pub(crate) fn disconnect(&self) {
+        self.disconnected.store(true, Ordering::Release);
+        self.cancel_active();
     }
 
     fn cancel_generation(&self, generation: u64) {
@@ -361,6 +375,10 @@ impl TrixdbShim {
         }
     }
 
+    pub(crate) fn claims(&self) -> Arc<CancelClaims> {
+        Arc::clone(&self.claims)
+    }
+
     pub(crate) fn established(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.established)
     }
@@ -462,6 +480,27 @@ async fn acquire_permit(
             .map(Some)
             .map_err(|_| unlocated(DbError::Internal("mysql worker limiter closed".into()))),
         None => Ok(None),
+    }
+}
+
+/// Whether `sql` is COMMIT, ROLLBACK or an autocommit change.
+fn settles_transaction(sql: &str) -> bool {
+    let mut words = trixdb_core::sqltext::skip_leading_comments(sql)
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty());
+    match words.next() {
+        Some(word) if word.eq_ignore_ascii_case("COMMIT") => true,
+        Some(word) if word.eq_ignore_ascii_case("ROLLBACK") => true,
+        Some(word) if word.eq_ignore_ascii_case("SET") => {
+            let rest: Vec<_> = words.take(3).collect();
+            // `SET [SESSION | @@[session.]] autocommit = ...` alone: a later
+            // assignment in the same statement may not skip the bound.
+            !sql.contains(',')
+                && rest
+                    .iter()
+                    .any(|word| word.eq_ignore_ascii_case("AUTOCOMMIT"))
+        }
+        _ => false,
     }
 }
 
@@ -839,18 +878,18 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 .await;
         };
         let max_packet_bytes = self.options.max_packet_bytes;
-        let binds: Result<Vec<trixdb_core::OwnedBind>, DbError> = params
+        let binds: Result<Vec<trixdb_core::Value>, DbError> = params
             .into_iter()
             .map(param_value)
             .collect::<Result<Vec<_>, _>>()
             .and_then(|binds| {
                 if let Some(oversize) = binds
                     .iter()
-                    .find(|bind| trixdb_engine::value_cost(&bind.value) > max_packet_bytes)
+                    .find(|value| trixdb_engine::value_cost(value) > max_packet_bytes)
                 {
                     Err(DbError::ResourceExceeded(format!(
                         "parameter value exceeds MySQL packet limit {max_packet_bytes}: {}",
-                        trixdb_engine::value_cost(&oversize.value)
+                        trixdb_engine::value_cost(oversize)
                     )))
                 } else {
                     Ok(binds)
@@ -876,7 +915,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                     &token,
                     session,
                     move |s| {
-                        let execution = s.execute_prepared_typed(&prepared, &binds)?;
+                        let execution = s.execute_prepared(&prepared, &binds)?;
                         Ok(Executed {
                             outcome: execution.outcome,
                             status: execution.status,
@@ -933,7 +972,13 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         };
         let mut claim = self.claims.begin(self.cancel_handle.clone());
         let token = claim.token();
-        let limiter = self.limiter.clone();
+        // A statement that ends the transaction releases the row locks other
+        // workers may be waiting on, so it never waits for a worker permit.
+        let limiter = if settles_transaction(query) {
+            None
+        } else {
+            self.limiter.clone()
+        };
         let accounting = Arc::clone(&self.accounting);
         let sql = query.to_string();
         let executed = run_worker(&limiter, &accounting, &token, session, move |s| {
@@ -1066,6 +1111,25 @@ mod tests {
     fn runs(shim: &mut TrixdbShim, sql: &str) -> bool {
         let session = shim.session().unwrap();
         lock(&session).execute(sql, &[]).is_ok()
+    }
+
+    #[test]
+    fn only_settlement_statements_skip_the_worker_bound() {
+        for sql in ["COMMIT", " /* c */ rollback", "SET autocommit=1", "set @@session.autocommit = 0"] {
+            assert!(settles_transaction(sql), "{sql}");
+        }
+        for sql in ["SELECT 'commit'", "UPDATE t SET autocommit = 1", "SET @a = 1, autocommit = 1"] {
+            assert!(!settles_transaction(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_claim_after_disconnect_starts_cancelled() {
+        let claims = Arc::new(CancelClaims::default());
+        let running = claims.begin(None);
+        claims.disconnect();
+        assert!(running.token().is_cancelled());
+        assert!(claims.begin(None).token().is_cancelled());
     }
 
     #[test]

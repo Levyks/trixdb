@@ -1,7 +1,7 @@
 //! F1 memory template integration tests.
 use std::sync::Arc;
 use std::sync::Barrier;
-use trixdb::{Database, DbError, EngineOptions, prepared::Outcome as Outcome, MemoryTemplate, Value};
+use trixdb::{Database, DbError, EngineOptions, Outcome, MemoryTemplate, Value};
 
 fn empty_db() -> Result<Database, DbError> {
     Database::in_memory_with_options(EngineOptions {
@@ -12,7 +12,7 @@ fn empty_db() -> Result<Database, DbError> {
 
 fn seed_image() -> Result<(Database, MemoryTemplate), DbError> {
     let db = empty_db()?;
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     for sql in [
         "CREATE TABLE items(id INTEGER PRIMARY KEY, label VARCHAR2(20) UNIQUE)",
         "CREATE VIEW labels AS SELECT id,label FROM items",
@@ -29,7 +29,7 @@ fn seed_image() -> Result<(Database, MemoryTemplate), DbError> {
 }
 
 fn scalar(db: &Database, sql: &str) -> Result<Value, DbError> {
-    let Outcome::Rows(r) = db.session().execute(sql, &[])?.outcome else {
+    let Outcome::Rows(r) = db.session().unwrap().execute(sql, &[])?.outcome else {
         panic!("query returned no result set: {sql}");
     };
     let mut rows = r.into_rows().unwrap();
@@ -56,7 +56,7 @@ fn clone_shares_fork_isolates() -> Result<(), DbError> {
     check_count(&alias, 2)?;
     check_count(&live_child, 2)?;
     check_count(&sibling, 1)?;
-    let mut writer = alias.session();
+    let mut writer = alias.session().unwrap();
     writer.execute("DELETE FROM items", &[])?;
     writer.commit()?;
     check_count(&db, 0)?;
@@ -83,7 +83,7 @@ fn survives_runtime_drop() -> Result<(), DbError> {
             scalar(&child, "SELECT tick.NEXTVAL FROM dual")?,
             Value::Int64(11)
         );
-        let mut s = child.session();
+        let mut s = child.session().unwrap();
         assert!(matches!(
             s.execute("INSERT INTO items VALUES (2,'seed')", &[]),
             Err(DbError::UniqueViolation(_))
@@ -106,7 +106,7 @@ fn parallel_children() -> Result<(), DbError> {
         tasks.push(std::thread::spawn(move || {
             gate.wait();
             let child = img.fork()?;
-            let mut s = child.session();
+            let mut s = child.session().unwrap();
             let label = Value::Varchar(format!("child{i}"));
             s.execute(
                 "INSERT INTO items VALUES (2,:1)",
@@ -142,7 +142,7 @@ fn file_rejects_template() -> Result<(), DbError> {
     let dir = tempfile::tempdir()?;
     {
         let db = Database::open(dir.path())?;
-        let mut s = db.session();
+        let mut s = db.session().unwrap();
         s.execute("CREATE TABLE sentinel(id INTEGER PRIMARY KEY)", &[])?;
         s.execute("INSERT INTO sentinel VALUES(1)", &[])?;
         s.commit()?;
@@ -171,7 +171,7 @@ fn template_has_only_commits() -> Result<(), DbError> {
     check_count(&child, 1)?;
     // A fresh child session has no CURRVAL for the sequence even though the
     // committed sequence state itself travels with the image.
-    let mut s = child.session();
+    let mut s = child.session().unwrap();
     assert!(
         s.execute("SELECT tick.CURRVAL FROM dual", &[])
             .is_err()
@@ -184,7 +184,7 @@ fn template_has_only_commits() -> Result<(), DbError> {
     // The same primary key can be inserted independently in two siblings.
     let sibling = image.fork()?;
     for db in [&child, &sibling] {
-        let mut writer = db.session();
+        let mut writer = db.session().unwrap();
         writer
             .execute("INSERT INTO items VALUES (2,'mine')", &[])?;
         writer.commit()?;
@@ -199,7 +199,7 @@ fn schema_objects_survive_in_children() -> Result<(), DbError> {
         retention_janitor_interval: None,
         ..Default::default()
     })?;
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     for sql in [
         "CREATE TABLE rich(id INTEGER PRIMARY KEY, label VARCHAR2(20) DEFAULT 'dflt', amount NUMBER(10,2))",
         "CREATE INDEX rich_label_idx ON rich(label)",
@@ -229,7 +229,7 @@ fn schema_objects_survive_in_children() -> Result<(), DbError> {
     );
     // DDL in one child never affects a sibling.
     let sibling = image.fork()?;
-    let mut ddl = child.session();
+    let mut ddl = child.session().unwrap();
     ddl.execute("DROP VIEW rich_view", &[])?;
     ddl.commit()?;
     assert_eq!(
@@ -237,7 +237,7 @@ fn schema_objects_survive_in_children() -> Result<(), DbError> {
         Value::Int64(2)
     );
     // Uniqueness still enforced inside a child.
-    let mut writer = sibling.session();
+    let mut writer = sibling.session().unwrap();
     writer
         .execute("INSERT INTO rich VALUES (3, 'alpha', 0)", &[])?;
     assert!(
@@ -258,14 +258,14 @@ fn atomic_image_never_shows_partial_commits() -> Result<(), DbError> {
         retention_janitor_interval: None,
         ..Default::default()
     })?;
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute(
         "CREATE TABLE pairs(id INTEGER PRIMARY KEY, grp INTEGER)",
         &[],
     )?;
     s.commit()?;
     for round in 0..30i64 {
-        let mut w = db.session();
+        let mut w = db.session().unwrap();
         w.execute(
             "INSERT INTO pairs VALUES (:1, :2)",
             &[Value::Int64(round * 2), Value::Int64(round)],
@@ -282,6 +282,7 @@ fn atomic_image_never_shows_partial_commits() -> Result<(), DbError> {
         // visible or invisible at the captured instant.
         let Outcome::Rows(r) = child
             .session()
+            .unwrap()
             .execute("SELECT grp, COUNT(*) FROM pairs GROUP BY grp", &[])?
             .outcome
         else {
@@ -311,7 +312,7 @@ fn shared_test_db() -> Result<Database, DbError> {
         return image.fork();
     }
     let db = empty_db()?;
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     s.execute("CREATE TABLE shared_items(id INTEGER PRIMARY KEY)", &[])?;
     s.execute("INSERT INTO shared_items VALUES (1)", &[])?;
     s.commit()?;
@@ -323,7 +324,7 @@ fn shared_test_db() -> Result<Database, DbError> {
 #[test]
 fn oncecell_child_a_writes_without_dirtying_b() -> Result<(), DbError> {
     let a = shared_test_db()?;
-    let mut s = a.session();
+    let mut s = a.session().unwrap();
     s.execute("INSERT INTO shared_items VALUES (2)", &[])?;
     s.commit()?;
     Ok(())
@@ -332,7 +333,7 @@ fn oncecell_child_a_writes_without_dirtying_b() -> Result<(), DbError> {
 #[test]
 fn oncecell_child_b_can_insert_same_key() -> Result<(), DbError> {
     let b = shared_test_db()?;
-    let mut other = b.session();
+    let mut other = b.session().unwrap();
     other
         .execute("INSERT INTO shared_items VALUES (2)", &[])?;
     other.commit()
@@ -354,7 +355,7 @@ fn oncecell_template_shares_across_runtimes() -> Result<(), DbError> {
             .expect("second runtime");
         other_runtime.block_on(async {
             let child = shared_test_db()?;
-            let mut s = child.session();
+            let mut s = child.session().unwrap();
             s.execute("INSERT INTO shared_items VALUES (5)", &[])?;
             s.commit()
         })
@@ -377,7 +378,7 @@ fn parallel_children_current_thread_runtime() -> Result<(), DbError> {
         tasks.push(std::thread::spawn(move || {
             gate.wait();
             let child = img.fork()?;
-            let mut s = child.session();
+            let mut s = child.session().unwrap();
             let label = Value::Varchar(format!("ct{i}"));
             s.execute(
                 "INSERT INTO items VALUES (2,:1)",
@@ -399,7 +400,7 @@ fn parallel_children_current_thread_runtime() -> Result<(), DbError> {
 #[test]
 fn templated_catalog_matches_reload_and_isolates_children() {
     let db = empty_db().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     for index in 0..50 {
         session
             .execute(
@@ -416,7 +417,7 @@ fn templated_catalog_matches_reload_and_isolates_children() {
 
     // The child's query path resolves objects through the templated catalog.
     let child = template.fork().unwrap();
-    let mut child_session = child.session();
+    let mut child_session = child.session().unwrap();
     let result = child_session
         .execute("SELECT v FROM m23_t7 WHERE id = 1", &[])
         .unwrap();
@@ -444,7 +445,7 @@ fn templated_catalog_matches_reload_and_isolates_children() {
         .unwrap();
     child_session.commit().unwrap();
     let sibling = template.fork().unwrap();
-    let mut sibling_session = sibling.session();
+    let mut sibling_session = sibling.session().unwrap();
     assert!(
         sibling_session
             .execute("SELECT * FROM child_only", &[])

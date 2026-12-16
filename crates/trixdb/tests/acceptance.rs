@@ -10,7 +10,7 @@ use std::time::Duration;
 #[path = "support/facade.rs"]
 mod facade;
 
-use trixdb::{Database, DbError, prepared::Outcome as Outcome, MemoryTemplate, SessionConfig, Value};
+use trixdb::{Database, DbError, Outcome, MemoryTemplate, SessionConfig, Value};
 
 fn scott_oracle() -> SessionConfig {
     SessionConfig {

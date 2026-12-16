@@ -98,7 +98,7 @@ async fn run() -> Result<()> {
     // ---- SQL layers over a real engine table, file mode. ----
     let dir = tempfile::tempdir()?;
     let db = Database::open(dir.path().join("probe.redb"))?;
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     session
         .execute(
             "CREATE TABLE probe_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
@@ -154,7 +154,7 @@ async fn run() -> Result<()> {
     // Layer 5: same queries against the memory backend — splits redb cost
     // from engine-pipeline cost.
     let mem = Database::in_memory()?;
-    let mut msession = mem.session();
+    let mut msession = mem.session().unwrap();
     msession
         .execute(
             "CREATE TABLE probe_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",

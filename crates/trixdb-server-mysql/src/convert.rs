@@ -444,7 +444,7 @@ impl RowEncoder {
 }
 
 /// The value of a parameter a client bound to a prepared statement.
-pub(crate) fn param_value(param: ParamValue<'_>) -> Result<trixdb_core::OwnedBind, DbError> {
+pub(crate) fn param_value(param: ParamValue<'_>) -> Result<Value, DbError> {
     let blob = matches!(
         param.coltype,
         ColumnType::MYSQL_TYPE_BLOB
@@ -452,66 +452,28 @@ pub(crate) fn param_value(param: ParamValue<'_>) -> Result<trixdb_core::OwnedBin
             | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
             | ColumnType::MYSQL_TYPE_LONG_BLOB
     );
-    let coltype = param.coltype;
+    // The wire type that accompanies a NULL is the client library's buffer
+    // type, not a declared domain: MySQL ignores it, so it is not asserted.
     Ok(match param.value.into_inner() {
-        ValueInner::NULL => trixdb_core::OwnedBind {
-            value: Value::Null,
-            null_domain: mysql_null_domain(coltype),
-        },
-        ValueInner::Int(v) => trixdb_core::OwnedBind::value(Value::Int64(v)),
-        ValueInner::UInt(v) => trixdb_core::OwnedBind::value(match i64::try_from(v) {
+        ValueInner::NULL => Value::Null,
+        ValueInner::Int(v) => Value::Int64(v),
+        ValueInner::UInt(v) => match i64::try_from(v) {
             Ok(v) => Value::Int64(v),
             Err(_) => Value::Decimal(
                 v.to_string()
                     .parse()
                     .map_err(|_| DbError::TypeMismatch("unsigned parameter out of range".into()))?,
             ),
-        }),
-        ValueInner::Double(v) => trixdb_core::OwnedBind::value(Value::Float64(v)),
-        ValueInner::Bytes(bytes) => trixdb_core::OwnedBind::value(match std::str::from_utf8(bytes) {
+        },
+        ValueInner::Double(v) => Value::Float64(v),
+        ValueInner::Bytes(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) if !blob => Value::Varchar(text.to_string()),
             _ => Value::Bytes(bytes.to_vec()),
-        }),
-        ValueInner::Date(bytes) => {
-            trixdb_core::OwnedBind::value(Value::Timestamp(parse_datetime(bytes)?))
-        }
-        ValueInner::Datetime(bytes) => {
-            trixdb_core::OwnedBind::value(Value::Timestamp(parse_datetime(bytes)?))
-        }
-        ValueInner::Time(bytes) => trixdb_core::OwnedBind::value(Value::Time(parse_time(bytes)?)),
-    })
-}
-
-fn mysql_null_domain(coltype: ColumnType) -> Option<trixdb_core::Domain> {
-    use trixdb_core::{DataType, Domain};
-    let data_type = match coltype {
-        ColumnType::MYSQL_TYPE_TINY
-        | ColumnType::MYSQL_TYPE_SHORT
-        | ColumnType::MYSQL_TYPE_INT24
-        | ColumnType::MYSQL_TYPE_LONG
-        | ColumnType::MYSQL_TYPE_LONGLONG => DataType::Int64,
-        ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE => DataType::Float64,
-        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => DataType::Decimal {
-            precision: None,
-            scale: None,
         },
-        ColumnType::MYSQL_TYPE_VARCHAR
-        | ColumnType::MYSQL_TYPE_VAR_STRING
-        | ColumnType::MYSQL_TYPE_STRING
-        | ColumnType::MYSQL_TYPE_ENUM
-        | ColumnType::MYSQL_TYPE_SET => DataType::Varchar { max_len: None },
-        ColumnType::MYSQL_TYPE_BLOB
-        | ColumnType::MYSQL_TYPE_TINY_BLOB
-        | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
-        | ColumnType::MYSQL_TYPE_LONG_BLOB
-        | ColumnType::MYSQL_TYPE_BIT => DataType::Bytes,
-        ColumnType::MYSQL_TYPE_DATE => DataType::DateOnly,
-        ColumnType::MYSQL_TYPE_TIMESTAMP
-        | ColumnType::MYSQL_TYPE_DATETIME => DataType::Timestamp { precision: 0 },
-        ColumnType::MYSQL_TYPE_TIME => DataType::Time { precision: 0 },
-        _ => return None,
-    };
-    Domain::from_data_type(&data_type).ok()
+        ValueInner::Date(bytes) => Value::Timestamp(parse_datetime(bytes)?),
+        ValueInner::Datetime(bytes) => Value::Timestamp(parse_datetime(bytes)?),
+        ValueInner::Time(bytes) => Value::Time(parse_time(bytes)?),
+    })
 }
 
 fn parse_datetime(bytes: &[u8]) -> Result<i64, DbError> {

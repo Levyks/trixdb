@@ -29,7 +29,7 @@ fn scan_us(sql: &str, session: &mut trixdb::Session, rows_expect: usize) -> f64 
 
 fn main() {
     let db = trixdb::Database::in_memory().unwrap();
-    let mut session = db.session();
+    let mut session = db.session().unwrap();
     // Narrow rows: 3 int columns. Wide rows: 12 mixed columns with text.
     session
         .execute("CREATE TABLE dec_narrow(a NUMBER PRIMARY KEY, b NUMBER, c NUMBER)", &[])
