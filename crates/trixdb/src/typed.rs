@@ -4,7 +4,7 @@
 use trixdb_core::domain::Domain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Decimal, OwnedBind, Row, Value};
 use trixdb_engine::{
-    BoundParam, FetchLimits, FetchedBatch, QueryCursor, Session, StatementRef,
+    BoundParam, FetchLimits, FetchedBatch, Outcome, QueryCursor, Session, StatementRef,
 };
 
 /// Borrowed reference to one canonical cell value or bound value (G19.A).
@@ -875,6 +875,38 @@ impl LendingCursor {
 
     pub fn close(self) -> Result<(), DbError> {
         self.inner.close()
+    }
+}
+
+/// Run one `INSERT`, `UPDATE`, `DELETE` or `MERGE` with a `RETURNING` clause and
+/// return its rows, one per written row. The Oracle OUT bind form
+/// `RETURNING a, b INTO :x, :y` is accepted: pass values for the input binds
+/// only, and read the OUT binds as the columns of each row, in order.
+pub fn execute_returning<'a, S, P>(
+    session: &mut Session,
+    statement: S,
+    params: P,
+) -> Result<Vec<OwnedRow>, DbError>
+where
+    S: Into<StatementRef<'a>>,
+    P: BindParams,
+{
+    let binds = params.into_bound_params();
+    match session
+        .execute_statement_ref(statement.into(), &binds)?
+        .outcome
+    {
+        Outcome::Rows(cursor) => {
+            let schema = cursor.schema().to_vec();
+            Ok(cursor
+                .into_rows()?
+                .into_iter()
+                .map(|row| OwnedRow::new(schema.clone(), row))
+                .collect())
+        }
+        _ => Err(DbError::TypeMismatch(
+            "execute_returning requires a statement with RETURNING".into(),
+        )),
     }
 }
 

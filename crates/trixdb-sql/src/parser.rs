@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sqlparser::ast::Statement;
 use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
 use trixdb_core::DbError;
 
 use trixdb_core::Dialect;
@@ -373,6 +374,11 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         .finish());
     }
     let original = sql;
+    let sql = match dialect {
+        Dialect::Oracle => without_returning_into(sql)?,
+        Dialect::MySql => sql,
+    };
+    let text = sql;
     let mut create_hints = Default::default();
     let mut rewritten_ddl = None;
     // Every Oracle clause pass lexes the whole statement, to find DDL,
@@ -401,7 +407,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
             rewritten_ddl = Some(preprocessed.sql);
         }
     }
-    let sql = rewritten_ddl.as_deref().unwrap_or(original);
+    let sql = rewritten_ddl.as_deref().unwrap_or(text);
     // Tokenize once per text variant, rewriting every placeholder occurrence
     // into an internal occurrence token and fixing its slot lexically before
     // the planner ever visits an expression.
@@ -467,6 +473,78 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         write_program: Default::default(),
     }
     .finish())
+}
+
+/// A client's `RETURNING <items> INTO <binds>` without its `INTO` list. The
+/// OUT binds take no input value: the statement's rows carry one column per
+/// OUT bind, in order. Other text, stored program bodies included, is returned
+/// unchanged.
+fn without_returning_into(sql: &str) -> Result<&str, DbError> {
+    let verb: String = sql
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if !matches!(verb.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")
+        || !sql.to_ascii_uppercase().contains("RETURNING")
+    {
+        return Ok(sql);
+    }
+    let scanned = crate::params::scan_statement(sql, Dialect::Oracle)?;
+    let mut depth = 0usize;
+    let mut returning = false;
+    let mut items = 1usize;
+    let mut into = false;
+    let mut targets = 0usize;
+    for token in &scanned.tokens {
+        match &token.token {
+            Token::Whitespace(_) | Token::SemiColon | Token::EOF => {}
+            Token::Word(word)
+                if depth == 0
+                    && word.quote_style.is_none()
+                    && word.value.eq_ignore_ascii_case("RETURNING") =>
+            {
+                returning = true;
+                items = 1;
+                into = false;
+            }
+            Token::Word(word)
+                if depth == 0
+                    && returning
+                    && !into
+                    && word.quote_style.is_none()
+                    && word.value.eq_ignore_ascii_case("INTO") =>
+            {
+                into = true;
+            }
+            Token::Placeholder(_) if into => targets += 1,
+            Token::Comma if into => {}
+            _ if into => return Ok(sql),
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Comma if returning && depth == 0 => items += 1,
+            _ => {}
+        }
+    }
+    if !into || targets == 0 {
+        return Ok(sql);
+    }
+    if targets != items {
+        return Err(DbError::Syntax(format!(
+            "RETURNING names {items} expressions but INTO names {targets} binds"
+        )));
+    }
+    let occurrences = &scanned.layout.occurrences;
+    let Some(first) = occurrences.get(occurrences.len().saturating_sub(targets)) else {
+        return Ok(sql);
+    };
+    // Only whitespace separates `INTO` from the first OUT bind.
+    let head = sql[..first.byte_start].trim_end();
+    let cut = head.len().saturating_sub("INTO".len());
+    match head.get(cut..) {
+        Some(word) if word.eq_ignore_ascii_case("INTO") => Ok(head[..cut].trim_end()),
+        _ => Ok(sql),
+    }
 }
 
 #[cfg(test)]

@@ -657,7 +657,14 @@ impl Session {
                 };
                 (kind, Vec::new())
             }
-            Statement::Merge(_) => (StatementKind::Mutation, Vec::new()),
+            Statement::Merge(merge) => {
+                let kind = if merge.output.is_some() {
+                    StatementKind::MutationReturning
+                } else {
+                    StatementKind::Mutation
+                };
+                (kind, Vec::new())
+            }
             Statement::Delete(delete) => {
                 let kind = if delete.returning.is_some() {
                     StatementKind::MutationReturning

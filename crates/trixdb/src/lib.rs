@@ -139,7 +139,7 @@ pub use trixdb_engine::ListenerAuth;
 pub use trixdb_storage::RedbDurability as Durability;
 pub use typed::{
     BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,
-    query_one, query_optional, query_optional_scalar, query_scalar,
+    execute_returning, query_one, query_optional, query_optional_scalar, query_scalar,
 };
 
 use trixdb_engine::Engine;
@@ -381,6 +381,16 @@ impl<'s> TransactionGuard<'s> {
         let binds = params.into_bound_params();
         self.session
             .query_statement_ref(StatementRef::Sql(sql), &binds)
+    }
+
+    /// Run DML with `RETURNING` inside the guarded scope.
+    pub fn execute_returning(
+        &mut self,
+        sql: &str,
+        params: impl BindParams,
+    ) -> Result<Vec<OwnedRow>, DbError> {
+        trixdb_engine::enforce_guard_sql(sql, self.session.config().dialect)?;
+        execute_returning(self.session, sql, params)
     }
 
     /// Typed cardinality helpers scoped to this guarded transaction (G19.C).

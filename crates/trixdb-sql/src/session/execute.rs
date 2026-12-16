@@ -145,6 +145,8 @@ pub(crate) struct NestedState {
     /// Present when the caller of the running statement wants its `RETURNING`
     /// rows, which it then holds.
     returning: Option<Vec<Row>>,
+    /// Descriptors of those rows.
+    returning_schema: Vec<ColumnMeta>,
 }
 
 impl NestedState {
@@ -1215,7 +1217,10 @@ impl Session {
             } else {
                 NestedState::default()
             });
-            nested.borrow_mut().returning = self.returning.is_some().then(Vec::new);
+            // Outside stored code the client itself receives the rows.
+            let client_returning = self.returning.is_none() && has_returning(&parsed.statement);
+            nested.borrow_mut().returning =
+                (self.returning.is_some() || client_returning).then(Vec::new);
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
@@ -1258,8 +1263,14 @@ impl Session {
             };
             // Output and allocated values stay even when the statement failed.
             let mut nested = nested.into_inner();
+            let mut client_rows = None;
             if self.returning.is_some() {
                 self.returning = Some(nested.returning.take().unwrap_or_default());
+            } else if client_returning {
+                client_rows = Some((
+                    std::mem::take(&mut nested.returning_schema),
+                    nested.returning.take().unwrap_or_default(),
+                ));
             }
             nested.merge_into(&mut self.dbms_output, &mut self.sequence_currval);
             self.function_output.drain_into(&mut self.dbms_output);
@@ -1378,6 +1389,9 @@ impl Session {
                         slot_guard.disarm();
                     }
                     st_add(&ST_CLOSE, st_elapsed(st_exec_end));
+                    if let Some((schema, rows)) = client_rows {
+                        return Ok(StatementOutput::Done(DoneOutput::Rows { schema, rows }));
+                    }
                     return Ok(result);
                 }
                 Err(DbError::SerializationConflict)
@@ -2432,6 +2446,7 @@ impl Session {
             .returning
             .take()
             .map(std::cell::RefCell::new);
+        let returned_schema = std::cell::RefCell::new(Vec::new());
         let write_env = crate::dml::WriteEnv {
             storage: &engine.inner.storage,
             catalog: catalog_state,
@@ -2446,6 +2461,7 @@ impl Session {
             engine_id: engine.inner.engine_id,
             slots: env.slots,
             returning: returned.as_ref(),
+            returning_schema: &returned_schema,
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -2764,7 +2780,7 @@ impl Session {
                     statement,
                     sequence_currval,
                 )?;
-                give_back(env, returned);
+                give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
@@ -2781,7 +2797,7 @@ impl Session {
                     &parsed.write_program,
                     sequence_currval,
                 )?;
-                give_back(env, returned);
+                give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -2801,7 +2817,7 @@ impl Session {
                     statement,
                     &parsed.write_program,
                 )?;
-                give_back(env, returned);
+                give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -2821,6 +2837,7 @@ impl Session {
                     merge,
                     sequence_currval,
                 )?;
+                give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
@@ -3219,9 +3236,29 @@ fn lock_new_writes(
 }
 
 /// Hand the collected `RETURNING` rows back to the caller that asked.
-fn give_back(env: &StatementEnv<'_>, returned: Option<std::cell::RefCell<Vec<Row>>>) {
+fn give_back(
+    env: &StatementEnv<'_>,
+    returned: Option<std::cell::RefCell<Vec<Row>>>,
+    schema: &std::cell::RefCell<Vec<ColumnMeta>>,
+) {
     if let Some(rows) = returned {
-        env.nested.borrow_mut().returning = Some(rows.into_inner());
+        let mut nested = env.nested.borrow_mut();
+        nested.returning = Some(rows.into_inner());
+        nested.returning_schema = schema.take();
+    }
+}
+
+/// Whether the statement asks for the rows it writes.
+fn has_returning(statement: &Statement) -> bool {
+    match statement {
+        Statement::Insert(insert) => insert.returning.is_some(),
+        Statement::Update(update) => update.returning.is_some(),
+        Statement::Delete(delete) => delete.returning.is_some(),
+        Statement::Merge(merge) => matches!(
+            merge.output,
+            Some(sqlparser::ast::OutputClause::Returning { .. })
+        ),
+        _ => false,
     }
 }
 
