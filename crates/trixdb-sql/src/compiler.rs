@@ -793,7 +793,7 @@ impl DialectPolicy for SqlDialectPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trixdb_compiler_port::CatalogRead;
+    use trixdb_compiler_port::{CatalogRead, Source};
 
     #[test]
     fn compile_query_program_reuses_binder_and_carries_typed_output() {
