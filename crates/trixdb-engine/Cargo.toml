@@ -9,6 +9,8 @@ description = "Production database engine: sessions, access control, transaction
 [features]
 default = ["redb"]
 redb = ["trixdb-storage/redb"]
+# Diagnostic-only grouped layout prototypes, not compiled into normal builds.
+grouped-layouts = ["redb", "trixdb-storage/grouped-layouts"]
 test-support = [
     "trixdb-core/test-support",
     "trixdb-executor/test-support",

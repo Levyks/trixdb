@@ -24,7 +24,9 @@ use super::kv::FaultMode;
 use super::kv::{
     KvSnapshot, OrderedKv, RedbDurability, RedbKv, StorageLayout, WriteOp, is_storage_private_key,
 };
-use super::single_file::{GroupedRedbKv, SingleFileRedbKv};
+#[cfg(feature = "grouped-layouts")]
+use super::single_file::GroupedRedbKv;
+use super::single_file::SingleFileRedbKv;
 
 /// Maximum number of logical keys copied in one atomic destination batch.
 pub const LAYOUT_MIGRATION_MAX_BATCH_KEYS: usize = 512;
@@ -158,9 +160,19 @@ pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<Storage
         return Ok(Some(StorageLayout::SingleFile));
     }
     if has_grouped {
-        let layout = super::single_file::detect_grouped_layout(root)?;
-        validate_store_shape(root, layout)?;
-        return Ok(Some(layout));
+        #[cfg(feature = "grouped-layouts")]
+        {
+            let layout = super::single_file::detect_grouped_layout(root)?;
+            validate_store_shape(root, layout)?;
+            return Ok(Some(layout));
+        }
+        #[cfg(not(feature = "grouped-layouts"))]
+        {
+            return Err(DbError::Storage(format!(
+                "persistent store {} uses the diagnostic grouped layout prototype, which is not compiled into this build; enable the grouped-layouts feature to open or migrate it",
+                root.display()
+            )));
+        }
     }
     Err(DbError::Storage(format!(
         "persistent store {} contains unrecognized or ambiguous entries {names:?}; refusing to guess layout",
@@ -184,6 +196,7 @@ fn open_layout_raw(
             check_layout(kv.layout(), layout, root)?;
             Ok(Arc::new(kv))
         }
+        #[cfg(feature = "grouped-layouts")]
         StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64 => {
             let kv = GroupedRedbKv::open_layout_with_durability(root, layout, durability)?;
             check_layout(kv.layout(), layout, root)?;
@@ -1195,6 +1208,7 @@ fn validate_store_shape(root: &Path, layout: StorageLayout) -> Result<(), DbErro
                 )));
             }
         }
+        #[cfg(feature = "grouped-layouts")]
         StorageLayout::Grouped4 | StorageLayout::Grouped16 | StorageLayout::Grouped64 => {
             let divider = match layout {
                 StorageLayout::Grouped4 => 4u64,

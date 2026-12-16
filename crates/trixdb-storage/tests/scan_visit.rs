@@ -173,6 +173,7 @@ fn snapshot_stability_during_walk() {
     assert_eq!(rows.len(), 2, "old snapshot must not see newer commits");
 }
 
+#[cfg(feature = "redb")]
 #[test]
 fn redb_backend_streams_natively() {
     // The redb visitor walks the range cursor without materializing: prove

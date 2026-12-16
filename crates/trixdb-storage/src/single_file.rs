@@ -1,14 +1,15 @@
-//! Competing redb layouts: one file for all partitions or one file per group
-//! of 4/16/64 logical partitions.
+//! Single-file redb layout: one file for all logical partitions.
 //!
-//! Every group file has one table with checked big-endian namespaces: a
-//! reserved metadata range (`0x00`) for the format marker, layout id, partition
-//! lifecycle and the multi-group commit journal, and a data range (`0x01`)
-//! followed by the logical partition id and the caller key. A single-group
-//! batch commits in one redb transaction. A batch spanning groups first writes
-//! a durable journal record in group zero, applies each group transaction
-//! idempotently, then clears the journal; reopen completes any interrupted
-//! replay before serving snapshots.
+//! The file has one table with checked big-endian namespaces: a reserved
+//! metadata range (`0x00`) for the format marker, layout id, partition
+//! lifecycle and (in the diagnostic grouped prototype) the multi-group commit
+//! journal, and a data range (`0x01`) followed by the logical partition id and
+//! the caller key. A batch commits in one redb transaction. The losing grouped
+//! 4/16/64 variants are compiled only with the non-default `grouped-layouts`
+//! feature; there a batch spanning groups writes a durable journal record in
+//! group zero, applies each group transaction idempotently, then clears the
+//! journal, and reopen completes any interrupted replay before serving
+//! snapshots.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -84,11 +85,14 @@ fn storage_error(error: impl std::fmt::Display) -> DbError {
 fn layout_divider(layout: StorageLayout) -> Result<Option<u64>, DbError> {
     match layout {
         StorageLayout::SingleFile => Ok(None),
+        #[cfg(feature = "grouped-layouts")]
         StorageLayout::Grouped4 => Ok(Some(4)),
+        #[cfg(feature = "grouped-layouts")]
         StorageLayout::Grouped16 => Ok(Some(16)),
+        #[cfg(feature = "grouped-layouts")]
         StorageLayout::Grouped64 => Ok(Some(64)),
         StorageLayout::FilePerPartition => Err(DbError::Storage(
-            "file-per-partition is implemented by RedbKv, not the grouped layout".into(),
+            "file-per-partition is implemented by RedbKv, not the single-file layout".into(),
         )),
     }
 }
@@ -477,10 +481,10 @@ struct GroupedArmedFault {
     mode: FaultMode,
 }
 
-/// Competing redb layout used to compare file-touch, recovery and snapshot
-/// behavior against `RedbKv`. `SingleFileRedbKv` is an alias opening the
-/// single-file layout; grouped layouts map partitions `p` to group `p / N`.
-pub struct GroupedRedbKv {
+/// Single-file redb backend: the default persistent layout. The grouped
+/// diagnostic variants map partitions `p` to group `p / N` when the
+/// non-default `grouped-layouts` feature is enabled.
+pub struct SingleFileRedbKv {
     root: PathBuf,
     layout: StorageLayout,
     divider: Option<u64>,
@@ -495,17 +499,20 @@ pub struct GroupedRedbKv {
     next_batch_id: AtomicU64,
 }
 
-/// Single-file redb backend used to compare its file-touch, recovery and
-/// snapshot behavior against the file-per-partition `RedbKv` layout.
-pub type SingleFileRedbKv = GroupedRedbKv;
+/// Diagnostic grouped layout prototype. Only exported with the non-default
+/// `grouped-layouts` feature.
+#[cfg(feature = "grouped-layouts")]
+pub type GroupedRedbKv = SingleFileRedbKv;
 
-impl GroupedRedbKv {
+impl SingleFileRedbKv {
     /// Open the single-file layout.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
-        Self::open_layout_with_durability(
-            root,
+        Self::open_layout_impl(
+            root.as_ref().to_path_buf(),
             StorageLayout::SingleFile,
             RedbDurability::Immediate,
+            #[cfg(feature = "fault-injection")]
+            None,
         )
     }
 
@@ -513,14 +520,23 @@ impl GroupedRedbKv {
         root: impl AsRef<Path>,
         durability: RedbDurability,
     ) -> Result<Self, DbError> {
-        Self::open_layout_with_durability(root, StorageLayout::SingleFile, durability)
+        Self::open_layout_impl(
+            root.as_ref().to_path_buf(),
+            StorageLayout::SingleFile,
+            durability,
+            #[cfg(feature = "fault-injection")]
+            None,
+        )
     }
 
-    /// Open a grouped layout (`Grouped4`, `Grouped16` or `Grouped64`).
+    /// Open a diagnostic grouped layout (`Grouped4`, `Grouped16` or
+    /// `Grouped64`). Requires the non-default `grouped-layouts` feature.
+    #[cfg(feature = "grouped-layouts")]
     pub fn open_grouped(root: impl AsRef<Path>, layout: StorageLayout) -> Result<Self, DbError> {
         Self::open_layout_with_durability(root, layout, RedbDurability::Immediate)
     }
 
+    #[cfg(feature = "grouped-layouts")]
     pub fn open_layout_with_durability(
         root: impl AsRef<Path>,
         layout: StorageLayout,
@@ -535,7 +551,7 @@ impl GroupedRedbKv {
         )
     }
 
-    #[cfg(feature = "fault-injection")]
+    #[cfg(all(feature = "fault-injection", feature = "grouped-layouts"))]
     pub fn open_with_fault_armed(
         root: impl AsRef<Path>,
         layout: StorageLayout,
@@ -957,6 +973,7 @@ impl GroupedRedbKv {
 /// Read the persisted layout id from a grouped-layout root without guessing.
 /// Every root entry must be a checked grouped file and group zero must carry
 /// the exact grouped format marker and a supported grouped layout id.
+#[cfg(feature = "grouped-layouts")]
 pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbError> {
     let mut saw_zero = false;
     let mut saw_any = false;
@@ -1127,7 +1144,7 @@ fn touched_groups(
     groups
 }
 
-impl OrderedKv for GroupedRedbKv {
+impl OrderedKv for SingleFileRedbKv {
     fn ordinary_commit_durable(&self) -> bool {
         self.durability.ordinary_commit_is_durable()
     }
@@ -1479,13 +1496,13 @@ impl OrderedKv for GroupedRedbKv {
     }
 }
 
-impl Drop for GroupedRedbKv {
+impl Drop for SingleFileRedbKv {
     fn drop(&mut self) {
         let _ = OrderedKv::close(self);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grouped-layouts"))]
 mod tests {
     use super::*;
 

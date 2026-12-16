@@ -29,6 +29,8 @@ mysql_async = { version = "0.36", default-features = false, features = ["default
 [features]
 default = ["redb"]
 redb = ["trixdb-engine/redb"]
+# Diagnostic-only grouped layout prototypes, not compiled into normal builds.
+grouped-layouts = ["redb", "trixdb-engine/grouped-layouts"]
 # Oracle TNS/TTI listener. Default builds are embedded-only.
 tns = ["dep:trixdb-server-tns", "trixdb-server-tns/runtime-tokio"]
 # MySQL wire listener (Tokio).

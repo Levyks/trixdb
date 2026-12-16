@@ -184,29 +184,33 @@ fn new_stores_default_to_single_file_and_explicit_layouts_round_trip() {
     assert!(!default_path.join("meta.redb").exists());
     assert!(!default_path.join("chunks").exists());
 
-    // Explicit grouped layout selection remains available and auto-detected.
-    let grouped_path = root.path().join("grouped");
-    let db = Database::builder()
-        .layout(StorageLayout::Grouped4)
-        .open(&grouped_path)
-        .unwrap();
-    assert_eq!(db.storage_layout(), Some(StorageLayout::Grouped4));
-    let mut session = db.session().unwrap();
-    session
-        .execute("CREATE TABLE g (id NUMBER PRIMARY KEY)", &[])
-        .unwrap();
-    session.execute("INSERT INTO g VALUES (7)", &[]).unwrap();
-    session.commit().unwrap();
-    drop(session);
-    db.close().unwrap();
-    assert!(grouped_path.join("group-0000000000000000.redb").is_file());
-    let reopened = Database::open(&grouped_path).unwrap();
-    assert_eq!(reopened.storage_layout(), Some(StorageLayout::Grouped4));
-    assert_eq!(
-        scalar(&mut reopened.session().unwrap(), "SELECT id FROM g"),
-        Value::Int64(7)
-    );
-    reopened.close().unwrap();
+    // Explicit grouped layout selection is diagnostic-only and compiled only
+    // with the non-default grouped-layouts feature.
+    #[cfg(feature = "grouped-layouts")]
+    {
+        let grouped_path = root.path().join("grouped");
+        let db = Database::builder()
+            .layout(StorageLayout::Grouped4)
+            .open(&grouped_path)
+            .unwrap();
+        assert_eq!(db.storage_layout(), Some(StorageLayout::Grouped4));
+        let mut session = db.session().unwrap();
+        session
+            .execute("CREATE TABLE g (id NUMBER PRIMARY KEY)", &[])
+            .unwrap();
+        session.execute("INSERT INTO g VALUES (7)", &[]).unwrap();
+        session.commit().unwrap();
+        drop(session);
+        db.close().unwrap();
+        assert!(grouped_path.join("group-0000000000000000.redb").is_file());
+        let reopened = Database::open(&grouped_path).unwrap();
+        assert_eq!(reopened.storage_layout(), Some(StorageLayout::Grouped4));
+        assert_eq!(
+            scalar(&mut reopened.session().unwrap(), "SELECT id FROM g"),
+            Value::Int64(7)
+        );
+        reopened.close().unwrap();
+    }
 }
 
 #[test]
@@ -391,6 +395,306 @@ fn migration_verification_failure_rolls_back_destination_and_preserves_source() 
 
 fn fs_entry_count(path: &Path) -> usize {
     std::fs::read_dir(path).unwrap().count()
+}
+
+fn seed_release_fixture(path: &Path) {
+    let db = Database::builder()
+        .layout(StorageLayout::FilePerPartition)
+        .open(path)
+        .unwrap();
+    let mut session = db.session().unwrap();
+    for sql in [
+        "CREATE TABLE customers ( \
+            customer_id NUMBER PRIMARY KEY, \
+            name VARCHAR2(50) NOT NULL UNIQUE, \
+            region VARCHAR2(20), \
+            created_at TIMESTAMP NOT NULL)",
+        "CREATE INDEX customers_region_ix ON customers(region)",
+        "CREATE TABLE orders ( \
+            order_id NUMBER PRIMARY KEY, \
+            customer_id NUMBER NOT NULL, \
+            order_code VARCHAR2(30) NOT NULL UNIQUE, \
+            amount NUMBER(12,2) NOT NULL, \
+            order_status VARCHAR2(10) DEFAULT 'NEW', \
+            placed_at TIMESTAMP NOT NULL, \
+            CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) \
+                REFERENCES customers(customer_id) ON DELETE CASCADE)",
+        "CREATE INDEX orders_status_ix ON orders(order_status)",
+        "CREATE TABLE audit_log ( \
+            log_id NUMBER PRIMARY KEY, \
+            order_id NUMBER NOT NULL, \
+            action_name VARCHAR2(20) NOT NULL)",
+        "CREATE SEQUENCE audit_seq START WITH 1",
+        "CREATE TRIGGER orders_audit AFTER INSERT ON orders FOR EACH ROW \
+            BEGIN INSERT INTO audit_log VALUES (audit_seq.NEXTVAL, :NEW.order_id, 'INSERT'); END;",
+        "CREATE SEQUENCE order_seq START WITH 100",
+        "CREATE VIEW order_summary AS \
+            SELECT c.name AS customer_name, o.order_code, o.amount, o.order_status \
+            FROM customers c JOIN orders o ON c.customer_id = o.customer_id",
+        "CREATE OR REPLACE FUNCTION order_double(p NUMBER) RETURN NUMBER IS \
+            BEGIN RETURN p * 2; END;",
+        "CREATE TABLE shipment_events ( \
+            event_id NUMBER PRIMARY KEY, \
+            ts TIMESTAMP NOT NULL, \
+            order_id NUMBER NOT NULL, \
+            event_note VARCHAR2(40)) \
+            PARTITION BY RANGE (ts) INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))",
+    ] {
+        session
+            .execute(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "INSERT INTO customers VALUES \
+            (1, 'Acme', 'EAST', TIMESTAMP '2024-01-05 09:00:00')",
+        "INSERT INTO customers VALUES \
+            (2, 'Globex', 'WEST', TIMESTAMP '2024-02-05 09:00:00')",
+        "INSERT INTO orders VALUES \
+            (101, 1, 'O-1001', 120.50, 'NEW', TIMESTAMP '2024-01-10 10:00:00')",
+        "INSERT INTO orders VALUES \
+            (102, 1, 'O-1002', 80.00, 'PAID', TIMESTAMP '2024-02-10 10:00:00')",
+        "INSERT INTO orders VALUES \
+            (103, 2, 'O-1003', 42.25, 'NEW', TIMESTAMP '2024-03-10 10:00:00')",
+        "INSERT INTO shipment_events VALUES \
+            (1, TIMESTAMP '2024-01-15 00:00:00', 101, 'jan')",
+        "INSERT INTO shipment_events VALUES \
+            (2, TIMESTAMP '2024-02-15 00:00:00', 102, 'feb')",
+        "INSERT INTO shipment_events VALUES \
+            (3, TIMESTAMP '2024-03-15 00:00:00', 102, 'mar')",
+        "INSERT INTO shipment_events VALUES \
+            (4, TIMESTAMP '2024-04-15 00:00:00', 103, 'apr')",
+    ] {
+        session.execute(sql, &[]).unwrap();
+    }
+    assert_eq!(
+        scalar(&mut session, "SELECT order_seq.NEXTVAL FROM DUAL"),
+        Value::Int64(100)
+    );
+    session.commit().unwrap();
+    drop(session);
+    db.close().unwrap();
+}
+
+fn assert_release_fixture_queries(session: &mut Session, orders: i64, audit_rows: i64) {
+    assert_eq!(
+        scalar(session, "SELECT COUNT(*) FROM customers"),
+        Value::Int64(2)
+    );
+    assert_eq!(
+        scalar(session, "SELECT COUNT(*) FROM orders"),
+        Value::Int64(orders)
+    );
+    assert_eq!(
+        scalar(session, "SELECT COUNT(*) FROM orders WHERE amount = 120.50"),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM customers WHERE region = 'EAST'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM orders WHERE order_status = 'PAID'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(session, "SELECT COUNT(*) FROM order_summary"),
+        Value::Int64(orders)
+    );
+    assert_eq!(
+        scalar(session, "SELECT COUNT(*) FROM audit_log"),
+        Value::Int64(audit_rows)
+    );
+    assert_eq!(
+        scalar(session, "SELECT COUNT(*) FROM shipment_events"),
+        Value::Int64(4)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM shipment_events \
+             WHERE ts >= TIMESTAMP '2024-03-01 00:00:00' \
+               AND ts < TIMESTAMP '2024-04-01 00:00:00'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM DUAL WHERE order_double(21) = 42"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM USER_TAB_COLUMNS WHERE TABLE_NAME = 'ORDERS'"
+        ),
+        Value::Int64(6)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM USER_INDEXES \
+             WHERE TABLE_NAME = 'ORDERS' AND INDEX_NAME = 'ORDERS_STATUS_IX'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM USER_CONSTRAINTS \
+             WHERE TABLE_NAME = 'ORDERS' AND CONSTRAINT_NAME = 'FK_ORDERS_CUSTOMER'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM USER_VIEWS WHERE VIEW_NAME = 'ORDER_SUMMARY'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM USER_TRIGGERS WHERE TRIGGER_NAME = 'ORDERS_AUDIT'"
+        ),
+        Value::Int64(1)
+    );
+    assert_eq!(
+        scalar(
+            session,
+            "SELECT COUNT(*) FROM USER_TAB_PARTITIONS WHERE TABLE_NAME = 'SHIPMENT_EVENTS'"
+        ),
+        Value::Int64(4)
+    );
+}
+
+#[test]
+fn release_fixture_migration_cutover_rehearsal() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("release-source");
+    let dest = root.path().join("release-single");
+    seed_release_fixture(&source);
+    assert!(source.join("meta.redb").is_file());
+    assert!(source.join("chunks").is_dir());
+    let source_before = tree(&source);
+
+    let report = Database::migrate_layout(&source, &dest, StorageLayout::SingleFile).unwrap();
+    assert_eq!(report.source_layout, StorageLayout::FilePerPartition);
+    assert_eq!(report.target_layout, StorageLayout::SingleFile);
+    assert!(report.keys_copied >= 20, "{report:?}");
+    assert!(report.live_partitions.len() >= 5, "{report:?}");
+    assert_eq!(
+        tree(&source),
+        source_before,
+        "rehearsal migration must preserve the legacy source bytes"
+    );
+    assert_eq!(recursive_file_count(&dest), 1);
+    assert!(dest.join("single.redb").is_file());
+    assert!(!dest.join("meta.redb").exists());
+    assert!(!dest.join("chunks").exists());
+    assert!(!partial_path(&dest).exists());
+
+    // Cutover: reopen in single-file layout and exercise queries, dictionary,
+    // routine, sequence, unique/FK enforcement and trigger behavior.
+    let cutover = Database::open(&dest).unwrap();
+    assert_eq!(cutover.storage_layout(), Some(StorageLayout::SingleFile));
+    let mut session = cutover.session().unwrap();
+    assert_release_fixture_queries(&mut session, 3, 3);
+    assert_eq!(
+        scalar(&mut session, "SELECT order_seq.NEXTVAL FROM DUAL"),
+        Value::Int64(101)
+    );
+    session
+        .execute(
+            "INSERT INTO orders VALUES \
+             (104, 2, 'O-1004', 75.00, 'NEW', TIMESTAMP '2024-05-10 10:00:00')",
+            &[],
+        )
+        .unwrap();
+    session.commit().unwrap();
+    assert_release_fixture_queries(&mut session, 4, 4);
+    assert_eq!(
+        scalar(
+            &mut session,
+            "SELECT COUNT(*) FROM audit_log WHERE order_id = 104 AND log_id = 4"
+        ),
+        Value::Int64(1)
+    );
+    assert!(matches!(
+        session.execute(
+            "INSERT INTO orders VALUES \
+             (105, 1, 'O-1001', 1.00, 'NEW', TIMESTAMP '2024-05-11 10:00:00')",
+            &[],
+        ),
+        Err(DbError::UniqueViolation(_))
+    ));
+    session.rollback().unwrap();
+    assert!(
+        session
+            .execute(
+                "INSERT INTO orders VALUES \
+             (106, 999, 'O-1006', 1.00, 'NEW', TIMESTAMP '2024-05-12 10:00:00')",
+                &[],
+            )
+            .is_err()
+    );
+    session.rollback().unwrap();
+    assert_release_fixture_queries(&mut session, 4, 4);
+    drop(session);
+    cutover.close().unwrap();
+
+    // Rollback path: source remains an intact legacy layout database and can
+    // accept work independently of the cut-over destination.
+    let rollback = Database::open(&source).unwrap();
+    assert_eq!(
+        rollback.storage_layout(),
+        Some(StorageLayout::FilePerPartition)
+    );
+    let mut session = rollback.session().unwrap();
+    assert_release_fixture_queries(&mut session, 3, 3);
+    assert_eq!(
+        scalar(&mut session, "SELECT order_seq.NEXTVAL FROM DUAL"),
+        Value::Int64(101)
+    );
+    session
+        .execute(
+            "INSERT INTO orders VALUES \
+             (199, 1, 'O-1199', 5.00, 'NEW', TIMESTAMP '2024-06-10 10:00:00')",
+            &[],
+        )
+        .unwrap();
+    session.commit().unwrap();
+    assert_release_fixture_queries(&mut session, 4, 4);
+    drop(session);
+    rollback.close().unwrap();
+
+    let dest_check = Database::open(&dest).unwrap();
+    assert_eq!(dest_check.storage_layout(), Some(StorageLayout::SingleFile));
+    let mut session = dest_check.session().unwrap();
+    assert_eq!(
+        scalar(
+            &mut session,
+            "SELECT COUNT(*) FROM orders WHERE order_id = 199"
+        ),
+        Value::Int64(0)
+    );
+    assert_eq!(
+        scalar(
+            &mut session,
+            "SELECT COUNT(*) FROM orders WHERE order_id = 104"
+        ),
+        Value::Int64(1)
+    );
+    drop(session);
+    dest_check.close().unwrap();
 }
 
 #[test]

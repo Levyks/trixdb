@@ -152,6 +152,7 @@ fn reverse_overlay_only_range_emits_descending() {
     );
 }
 
+#[cfg(feature = "redb")]
 #[test]
 fn redb_backend_reverse_streams_natively() {
     // The persistent backend's reverse visitor must walk the range cursor

@@ -479,13 +479,17 @@ const LEGACY_FORMAT_MARKER_VALUE: &[u8] = b"TRIXDB";
 
 /// Persistent storage layout identifier. The layout decides how physical
 /// redb files are mapped to logical partitions; an unknown id is rejected on
-/// open rather than guessed.
+/// open rather than guessed. Grouped 4/16/64 entries are diagnostic-only
+/// prototypes compiled with the non-default `grouped-layouts` feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageLayout {
     FilePerPartition,
     SingleFile,
+    #[cfg(feature = "grouped-layouts")]
     Grouped4,
+    #[cfg(feature = "grouped-layouts")]
     Grouped16,
+    #[cfg(feature = "grouped-layouts")]
     Grouped64,
 }
 
@@ -497,11 +501,14 @@ pub enum StorageLayout {
 pub const DEFAULT_PERSISTENT_LAYOUT: StorageLayout = StorageLayout::SingleFile;
 
 impl StorageLayout {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: &'static [Self] = &[
         Self::FilePerPartition,
         Self::SingleFile,
+        #[cfg(feature = "grouped-layouts")]
         Self::Grouped4,
+        #[cfg(feature = "grouped-layouts")]
         Self::Grouped16,
+        #[cfg(feature = "grouped-layouts")]
         Self::Grouped64,
     ];
 
@@ -509,14 +516,17 @@ impl StorageLayout {
         match self {
             Self::FilePerPartition => 1,
             Self::SingleFile => 2,
+            #[cfg(feature = "grouped-layouts")]
             Self::Grouped4 => 3,
+            #[cfg(feature = "grouped-layouts")]
             Self::Grouped16 => 4,
+            #[cfg(feature = "grouped-layouts")]
             Self::Grouped64 => 5,
         }
     }
 
     pub fn from_id(id: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|layout| layout.id() == id)
+        Self::ALL.iter().copied().find(|layout| layout.id() == id)
     }
 
     pub fn as_bytes(self) -> [u8; 1] {

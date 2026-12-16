@@ -1,3 +1,5 @@
+#![cfg(feature = "redb")]
+
 use std::cmp::Ordering;
 use std::sync::Arc;
 

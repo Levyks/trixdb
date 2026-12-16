@@ -32,8 +32,10 @@ pub use layout_migration::{
 };
 #[cfg(all(feature = "redb", feature = "fault-injection"))]
 pub use layout_migration::{MigrationFaultPoint, migrate_layout_with_fault};
+#[cfg(all(feature = "redb", feature = "grouped-layouts"))]
+pub use single_file::GroupedRedbKv;
 #[cfg(feature = "redb")]
-pub use single_file::{GroupedRedbKv, SingleFileRedbKv};
+pub use single_file::SingleFileRedbKv;
 pub use txn::{
     CommitCompletion, CommitMetrics, CommitRequest, CommitWaiter, ConflictKey, FrozenReadView,
     LeaseRegistry, LockMode, LockWait, PartitionWriteOverlay, Publication, Savepoint,

@@ -1,12 +1,16 @@
 //! Persistent layout migration/export tests: safe quarantine, bounded atomic
 //! copying, reopen verification, refusal cases and interruption safety.
 
+#![cfg(feature = "redb")]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "grouped-layouts")]
+use trixdb_storage::GroupedRedbKv;
 use trixdb_storage::key_codec::meta_partition_key;
 use trixdb_storage::{
-    DEFAULT_PERSISTENT_LAYOUT, FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, GroupedRedbKv,
+    DEFAULT_PERSISTENT_LAYOUT, FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE,
     LAYOUT_MIGRATION_MAX_BATCH_BYTES, LAYOUT_MIGRATION_MAX_BATCH_KEYS, OrderedKv, RedbDurability,
     RedbKv, SingleFileRedbKv, StorageLayout, WriteOp, detect_persistent_layout, migrate_layout,
     open_persistent_layout, open_persistent_layout_with_durability, open_persistent_with_default,
@@ -269,6 +273,7 @@ fn migration_copies_in_bounded_batches_and_handles_empty_destination() {
     reopened.close().unwrap();
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn migrates_to_each_grouped_layout_and_back_from_grouped() {
     let dir = tempfile::tempdir().unwrap();
@@ -639,15 +644,18 @@ fn explicit_layout_selection_validates_persisted_layout_ids() {
     let single = dir.path().join("single");
     let built = open_persistent_layout(&single, StorageLayout::SingleFile).unwrap();
     built.close().unwrap();
-    let error = open_persistent_layout(&single, StorageLayout::Grouped4)
-        .err()
-        .expect("grouped selection on single-file root must fail");
-    assert!(
-        error.to_string().contains("single-file")
-            || error.to_string().contains("layout")
-            || error.to_string().contains("expected"),
-        "unexpected error: {error}"
-    );
+    #[cfg(feature = "grouped-layouts")]
+    {
+        let error = open_persistent_layout(&single, StorageLayout::Grouped4)
+            .err()
+            .expect("grouped selection on single-file root must fail");
+        assert!(
+            error.to_string().contains("single-file")
+                || error.to_string().contains("layout")
+                || error.to_string().contains("expected"),
+            "unexpected error: {error}"
+        );
+    }
 
     let storage =
         trixdb_storage::Storage::redb_with_layout(&single, StorageLayout::SingleFile).unwrap();
@@ -743,30 +751,51 @@ fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
     assert!(error.to_string().contains("migrate explicitly"), "{error}");
     assert_eq!(tree(&legacy), after_open);
 
-    // Grouped layout detection validates the persisted marker and layout id.
-    let grouped = dir.path().join("grouped");
+    // Grouped layout detection validates the persisted marker and layout id
+    // only when the diagnostic prototype feature is compiled.
+    #[cfg(feature = "grouped-layouts")]
     {
-        let kv = GroupedRedbKv::open_grouped(&grouped, StorageLayout::Grouped4).unwrap();
-        kv.apply_batch(&[(0, vec![(b"g".to_vec(), WriteOp::Put(b"four".to_vec()))])])
-            .unwrap();
-        kv.close().unwrap();
+        let grouped = dir.path().join("grouped");
+        {
+            let kv = GroupedRedbKv::open_grouped(&grouped, StorageLayout::Grouped4).unwrap();
+            kv.apply_batch(&[(0, vec![(b"g".to_vec(), WriteOp::Put(b"four".to_vec()))])])
+                .unwrap();
+            kv.close().unwrap();
+        }
+        assert_eq!(
+            detect_persistent_layout(&grouped).unwrap(),
+            Some(StorageLayout::Grouped4)
+        );
+        let (opened, actual) = open_persistent_with_default(
+            &grouped,
+            StorageLayout::SingleFile,
+            RedbDurability::Immediate,
+        )
+        .unwrap();
+        assert_eq!(actual, StorageLayout::Grouped4);
+        assert_eq!(
+            opened.snapshot().unwrap().get(0, b"g").unwrap(),
+            Some(b"four".to_vec())
+        );
+        opened.close().unwrap();
     }
-    assert_eq!(
-        detect_persistent_layout(&grouped).unwrap(),
-        Some(StorageLayout::Grouped4)
-    );
-    let (opened, actual) = open_persistent_with_default(
-        &grouped,
-        StorageLayout::SingleFile,
-        RedbDurability::Immediate,
-    )
-    .unwrap();
-    assert_eq!(actual, StorageLayout::Grouped4);
-    assert_eq!(
-        opened.snapshot().unwrap().get(0, b"g").unwrap(),
-        Some(b"four".to_vec())
-    );
-    opened.close().unwrap();
+    #[cfg(not(feature = "grouped-layouts"))]
+    {
+        let grouped = dir.path().join("grouped");
+        std::fs::create_dir(&grouped).unwrap();
+        std::fs::write(grouped.join("group-0000000000000000.redb"), b"prototype").unwrap();
+        let error = detect_persistent_layout(&grouped).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("diagnostic grouped layout prototype"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(grouped.join("group-0000000000000000.redb")).unwrap(),
+            b"prototype"
+        );
+    }
 
     // Mixed, incomplete and unrecognized roots are refused instead of guessed.
     let mixed = dir.path().join("mixed");

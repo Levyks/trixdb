@@ -1,6 +1,8 @@
 //! K1 format-marker tests: fresh initialization, interrupted bootstrap,
 //! corrupted or missing markers and reopen validation.
 
+#![cfg(feature = "redb")]
+
 use trixdb_storage::FORMAT_MARKER_VALUE;
 use trixdb_storage::{OrderedKv, RedbKv, WriteOp};
 

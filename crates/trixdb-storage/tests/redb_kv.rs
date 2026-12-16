@@ -1,3 +1,5 @@
+#![cfg(feature = "redb")]
+
 use trixdb_storage::key_codec::meta_partition_key;
 use trixdb_storage::{OrderedKv, RedbDurability, RedbKv, WriteOp};
 

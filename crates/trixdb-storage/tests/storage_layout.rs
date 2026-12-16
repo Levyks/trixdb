@@ -2,10 +2,14 @@
 //! namespaces, adjacent bounds, reverse scans, snapshots, lifecycle, recovery
 //! and touched-file measurement.
 
+#![cfg(feature = "redb")]
+
+#[cfg(feature = "grouped-layouts")]
+use trixdb_storage::GroupedRedbKv;
 use trixdb_storage::key_codec::meta_partition_key;
 use trixdb_storage::{
-    FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, GroupedRedbKv, OrderedKv, RedbKv, SingleFileRedbKv,
-    StorageLayout, WriteOp,
+    FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, OrderedKv, RedbKv, SingleFileRedbKv, StorageLayout,
+    WriteOp,
 };
 
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
@@ -313,6 +317,7 @@ fn layout_file_touch_measurement_single_file_vs_per_partition() {
     assert_eq!(single_files, 1, "the single-file layout touches one file");
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn grouped_layouts_bound_file_count_and_keep_snapshots_consistent() {
     for (layout, group_size) in [
@@ -500,6 +505,7 @@ fn layout_file_count_scales_with_partition_count_and_group_size() {
             "single file ({count} partitions)"
         );
 
+        #[cfg(feature = "grouped-layouts")]
         for (layout, size) in [
             (StorageLayout::Grouped4, 4u64),
             (StorageLayout::Grouped16, 16u64),
@@ -569,23 +575,27 @@ fn measure_storage_layout_candidates() {
     ];
     let partition_counts = [1u64, 10, 100, 1_000];
     type OpenLayout = fn(&std::path::Path) -> Box<dyn OrderedKv>;
-    let layouts: [(&str, OpenLayout); 5] = [
+    #[allow(unused_mut)]
+    let mut layouts: Vec<(&str, OpenLayout)> = vec![
         ("file_per_partition", |root| {
             Box::new(RedbKv::open(root).unwrap())
         }),
         ("single_file", |root| {
             Box::new(SingleFileRedbKv::open(root).unwrap())
         }),
-        ("grouped4", |root| {
-            Box::new(GroupedRedbKv::open_grouped(root, StorageLayout::Grouped4).unwrap())
-        }),
-        ("grouped16", |root| {
-            Box::new(GroupedRedbKv::open_grouped(root, StorageLayout::Grouped16).unwrap())
-        }),
-        ("grouped64", |root| {
-            Box::new(GroupedRedbKv::open_grouped(root, StorageLayout::Grouped64).unwrap())
-        }),
     ];
+    #[cfg(feature = "grouped-layouts")]
+    {
+        layouts.push(("grouped4", |root| {
+            Box::new(GroupedRedbKv::open_grouped(root, StorageLayout::Grouped4).unwrap())
+        }));
+        layouts.push(("grouped16", |root| {
+            Box::new(GroupedRedbKv::open_grouped(root, StorageLayout::Grouped16).unwrap())
+        }));
+        layouts.push(("grouped64", |root| {
+            Box::new(GroupedRedbKv::open_grouped(root, StorageLayout::Grouped64).unwrap())
+        }));
+    }
     let value = vec![b'v'; 64];
     for scenario in &scenarios {
         for partition_count in partition_counts {
@@ -596,7 +606,7 @@ fn measure_storage_layout_candidates() {
                     _ => unreachable!(),
                 };
             let total_rows = rows_per_partition * partition_count;
-            for (layout_name, open) in layouts {
+            for &(layout_name, open) in &layouts {
                 let dir = tempfile::tempdir().unwrap();
                 let started = Instant::now();
                 let kv = open(dir.path());

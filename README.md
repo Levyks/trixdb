@@ -149,7 +149,7 @@ Oracle and MySQL sessions can address the same tables. Stored domains, constrain
 
 New persistent stores default to the single-file layout (`single.redb`, layout id 2), the measured simplest qualifying candidate. Existing stores are never converted implicitly: `Database::open` validates the persisted physical shape, format marker and layout id, then opens legacy file-per-partition stores (`meta.redb`/`chunks`, including marker-only legacy format) in their recorded layout. Mixed, unknown, malformed or ambiguous roots fail closed instead of guessing.
 
-Use `Database::builder().layout(StorageLayout::FilePerPartition)` (or `StorageLayout::SingleFile`) to select the layout explicitly. Explicit selection requires an existing store to match that layout and refuses a mismatch without modifying it. Grouped layouts remain available only as explicit selection and are not the default.
+Use `Database::builder().layout(StorageLayout::FilePerPartition)` (or `StorageLayout::SingleFile`) to select the layout explicitly. Explicit selection requires an existing store to match that layout and refuses a mismatch without modifying it. The losing grouped 4/16/64 layout prototypes are not compiled into normal builds; they are available only with the non-default `grouped-layouts` diagnostic feature for storage/engine/facade comparisons.
 
 To migrate an existing file-per-partition database explicitly, stop writers and run:
 

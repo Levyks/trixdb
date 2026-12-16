@@ -6,14 +6,19 @@
 
 #![cfg(feature = "fault-injection")]
 
+#[cfg(feature = "grouped-layouts")]
 use std::process::Command;
 
 use trixdb_core::DbError;
-use trixdb_storage::{FaultMode, FaultPoint, GroupedRedbKv, OrderedKv, StorageLayout, WriteOp};
+use trixdb_storage::{FaultMode, FaultPoint, OrderedKv, SingleFileRedbKv, WriteOp};
+#[cfg(feature = "grouped-layouts")]
+use trixdb_storage::{GroupedRedbKv, StorageLayout};
 
 type Batch = Vec<(u64, Vec<(Vec<u8>, WriteOp)>)>;
 
+#[cfg(feature = "grouped-layouts")]
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
+#[cfg(feature = "grouped-layouts")]
 const WAL_KEY: [u8; 2] = [0x00, 0x04];
 
 fn multi_group_batch() -> Batch {
@@ -24,26 +29,27 @@ fn multi_group_batch() -> Batch {
     ]
 }
 
-fn prepare(kv: &GroupedRedbKv) {
+fn prepare(kv: &SingleFileRedbKv) {
     for partition in [1u64, 4] {
         kv.ensure_partition(partition).unwrap();
     }
 }
 
-fn assert_all_new(kv: &GroupedRedbKv) {
+fn assert_all_new(kv: &SingleFileRedbKv) {
     let snapshot = kv.snapshot().unwrap();
     assert_eq!(snapshot.get(0, b"meta-m").unwrap(), Some(b"M".to_vec()));
     assert_eq!(snapshot.get(1, b"data-a").unwrap(), Some(b"A".to_vec()));
     assert_eq!(snapshot.get(4, b"data-b").unwrap(), Some(b"B".to_vec()));
 }
 
-fn assert_all_old(kv: &GroupedRedbKv) {
+fn assert_all_old(kv: &SingleFileRedbKv) {
     let snapshot = kv.snapshot().unwrap();
     assert_eq!(snapshot.get(0, b"meta-m").unwrap(), None);
     assert_eq!(snapshot.get(1, b"data-a").unwrap(), None);
     assert_eq!(snapshot.get(4, b"data-b").unwrap(), None);
 }
 
+#[cfg(feature = "grouped-layouts")]
 fn journal_present(dir: &std::path::Path, layout: StorageLayout) -> bool {
     let name = match layout {
         StorageLayout::SingleFile => "single.redb".to_string(),
@@ -59,9 +65,8 @@ fn journal_present(dir: &std::path::Path, layout: StorageLayout) -> bool {
 fn single_file_single_transaction_faults() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let kv = GroupedRedbKv::open_layout_with_durability(
+        let kv = SingleFileRedbKv::open_with_durability(
             dir.path(),
-            StorageLayout::SingleFile,
             trixdb_storage::RedbDurability::Immediate,
         )
         .unwrap();
@@ -84,11 +89,12 @@ fn single_file_single_transaction_faults() {
         ));
         kv.close().unwrap();
     }
-    let reopened = GroupedRedbKv::open(dir.path()).unwrap();
+    let reopened = SingleFileRedbKv::open(dir.path()).unwrap();
     assert_all_new(&reopened);
     reopened.close().unwrap();
 }
 
+#[cfg(feature = "grouped-layouts")]
 fn grouped_unknown_outcome_case(point: FaultPoint) {
     let dir = tempfile::tempdir().unwrap();
     {
@@ -116,6 +122,7 @@ fn grouped_unknown_outcome_case(point: FaultPoint) {
     }
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn grouped_before_journal_failure_is_ordinary() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,26 +137,31 @@ fn grouped_before_journal_failure_is_ordinary() {
     kv.close().unwrap();
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn grouped_wal_commit_failure_is_unknown() {
     grouped_unknown_outcome_case(FaultPoint::WalCommit);
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn grouped_first_group_failure_is_unknown() {
     grouped_unknown_outcome_case(FaultPoint::FirstDataCommit);
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn grouped_second_group_failure_is_unknown() {
     grouped_unknown_outcome_case(FaultPoint::SecondDataCommit);
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn grouped_final_metadata_failure_is_unknown() {
     grouped_unknown_outcome_case(FaultPoint::FinalMetadataCommit);
 }
 
+#[cfg(feature = "grouped-layouts")]
 fn spawn_crash_child(dir: &std::path::Path, point: &str) -> std::process::ExitStatus {
     let exe = std::env::current_exe().unwrap();
     let output = Command::new(exe)
@@ -166,6 +178,7 @@ fn spawn_crash_child(dir: &std::path::Path, point: &str) -> std::process::ExitSt
     output.status
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn crash_child_entrypoint() {
     let Ok(point) = std::env::var("TRIXDB_LAYOUT_CRASH_CHILD") else {
@@ -199,6 +212,7 @@ fn crash_child_entrypoint() {
     }
 }
 
+#[cfg(feature = "grouped-layouts")]
 fn crash_reopen_validates(point: &str) {
     let dir = tempfile::tempdir().unwrap();
     {
@@ -221,21 +235,25 @@ fn crash_reopen_validates(point: &str) {
     }
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn crash_after_journal_durable_rolls_forward() {
     crash_reopen_validates("wal");
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn crash_after_first_group_rolls_forward() {
     crash_reopen_validates("first_data");
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn crash_after_final_metadata_clears_journal() {
     crash_reopen_validates("final_meta");
 }
 
+#[cfg(feature = "grouped-layouts")]
 #[test]
 fn crash_during_grouped_replay_completes_on_next_reopen() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "description": "Ignored storage-layout comparison sweep: fixed total rows=1000 and fixed rows per partition=10, partition counts 1/10/100/1000, five layouts. Times are microseconds from one run on the local Windows host; values are noisy single-sample baselines, not release pair verdicts.",
- "command": "python -B review/roadmap/check.py root 900 test --locked -p trixdb-storage --test storage_layout measure_storage_layout_candidates -- --ignored --nocapture",
+ "description": "Ignored storage-layout comparison sweep: fixed total rows=1000 and fixed rows per partition=10, partition counts 1/10/100/1000, five layouts (the losing grouped 4/16/64 prototypes require the non-default grouped-layouts diagnostic feature). Times are microseconds from one run on the local Windows host; values are noisy single-sample baselines, not release pair verdicts.",
+ "command": "python -B review/roadmap/check.py root 900 test --locked -p trixdb-storage --features grouped-layouts --test storage_layout measure_storage_layout_candidates -- --ignored --nocapture",
  "measurements": [
   {
    "layout": "file_per_partition",

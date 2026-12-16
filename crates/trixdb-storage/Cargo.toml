@@ -19,6 +19,10 @@ redb = ["dep:redb"]
 # Per-instance commit fault injection for the recovery matrix tests. Never
 # enabled in production builds; arming is per-instance, not global.
 fault-injection = ["redb"]
+# Diagnostic-only grouped 4/16/64 layout prototypes. Single-file is the default
+# persistent layout and file-per-partition remains the legacy compatibility
+# layout; grouped layouts are not compiled into normal builds.
+grouped-layouts = ["redb"]
 # Per-thread phase timers for the join probe (P8.3). Diagnostic builds only.
 join-profile = []
 
