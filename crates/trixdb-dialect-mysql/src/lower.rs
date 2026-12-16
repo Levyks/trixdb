@@ -15,7 +15,7 @@ use trixdb_frontend_support::lower::{
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
-    Node,
+    ExprKind,
     AggregateFunc, AggregateSpec, BoundExpr, ConcatMode, JsonFunc, MySqlBasic, MySqlFunc,
     OrderedAggregate,
     ScalarFunc, TimeUnit, WindowOrderKey,
@@ -121,7 +121,7 @@ fn special_arguments<H: LowerHost>(
         _ => Vec::new(),
     };
     let wrong_arguments = || DbError::TypeMismatch(format!("wrong arguments to function {name}"));
-    let call = |func: MySqlFunc, args: Vec<BoundExpr>| Node::Scalar {
+    let call = |func: MySqlFunc, args: Vec<BoundExpr>| ExprKind::Scalar {
         func: ScalarFunc::MySql(func),
         args,
     };

@@ -182,7 +182,7 @@ impl Op {
 /// A matched node. Every field is a reference, as matching a borrowed
 /// expression tree would bind it.
 #[derive(Debug, Clone, Copy)]
-pub enum Node<'a> {
+pub enum ExprKind<'a> {
     Literal(&'a Value),
     /// Placeholder of a compiled query program; lowering fills in the
     /// execution's bind value before an operator owns the expression.
@@ -247,7 +247,7 @@ pub enum Node<'a> {
         evaluator: &'a SubqueryHandle,
     },
     /// `expr IN (subquery)`. `list` is the subquery marker, rewritten to a
-    /// [`Node::ScalarSubqueryEval`] whose capture collects every row.
+    /// [`ExprKind::ScalarSubqueryEval`] whose capture collects every row.
     InSubquery {
         expr: ExprRef<'a>,
         list: ExprRef<'a>,
@@ -466,22 +466,22 @@ impl<'a> ExprRef<'a> {
         BoundExpr(self.0.to_vec())
     }
 
-    pub fn node(self) -> Node<'a> {
+    pub fn node(self) -> ExprKind<'a> {
         let list = |offsets: &'a [u32]| ExprList {
             nodes: self.0,
             offsets,
         };
         match &self.0[self.0.len() - 1].op {
-            Op::Literal(value) => Node::Literal(value),
-            Op::BindSlot { index, data_type } => Node::BindSlot { index, data_type },
-            Op::Outer { index, data_type } => Node::Outer { index, data_type },
-            Op::RuntimeSlot { slot, data_type } => Node::RuntimeSlot { slot, data_type },
+            Op::Literal(value) => ExprKind::Literal(value),
+            Op::BindSlot { index, data_type } => ExprKind::BindSlot { index, data_type },
+            Op::Outer { index, data_type } => ExprKind::Outer { index, data_type },
+            Op::RuntimeSlot { slot, data_type } => ExprKind::RuntimeSlot { slot, data_type },
             Op::SequenceRef {
                 sequence_id,
                 schema,
                 name,
                 op,
-            } => Node::SequenceRef {
+            } => ExprKind::SequenceRef {
                 sequence_id,
                 schema,
                 name,
@@ -491,17 +491,17 @@ impl<'a> ExprRef<'a> {
                 index,
                 data_type,
                 declared,
-            } => Node::Column {
+            } => ExprKind::Column {
                 index,
                 data_type,
                 declared,
             },
-            Op::ScalarSubquery { slot, data_type } => Node::ScalarSubquery { slot, data_type },
+            Op::ScalarSubquery { slot, data_type } => ExprKind::ScalarSubquery { slot, data_type },
             Op::ScalarSubqueryEval {
                 slot,
                 data_type,
                 evaluator,
-            } => Node::ScalarSubqueryEval {
+            } => ExprKind::ScalarSubqueryEval {
                 slot,
                 data_type,
                 evaluator,
@@ -510,21 +510,21 @@ impl<'a> ExprRef<'a> {
                 expr,
                 list,
                 negated,
-            } => Node::InSubquery {
+            } => ExprKind::InSubquery {
                 expr: self.child(*expr),
                 list: self.child(*list),
                 negated,
             },
-            Op::Unary { op, expr } => Node::Unary {
+            Op::Unary { op, expr } => ExprKind::Unary {
                 op,
                 expr: self.child(*expr),
             },
-            Op::Binary { left, op, right } => Node::Binary {
+            Op::Binary { left, op, right } => ExprKind::Binary {
                 left: self.child(*left),
                 op,
                 right: self.child(*right),
             },
-            Op::IsNull { expr, negated } => Node::IsNull {
+            Op::IsNull { expr, negated } => ExprKind::IsNull {
                 expr: self.child(*expr),
                 negated,
             },
@@ -532,7 +532,7 @@ impl<'a> ExprRef<'a> {
                 expr,
                 value,
                 negated,
-            } => Node::IsBool {
+            } => ExprKind::IsBool {
                 expr: self.child(*expr),
                 value,
                 negated,
@@ -542,7 +542,7 @@ impl<'a> ExprRef<'a> {
                 negated,
                 low,
                 high,
-            } => Node::Between {
+            } => ExprKind::Between {
                 expr: self.child(*expr),
                 negated,
                 low: self.child(*low),
@@ -552,7 +552,7 @@ impl<'a> ExprRef<'a> {
                 expr,
                 list: items,
                 negated,
-            } => Node::InList {
+            } => ExprKind::InList {
                 expr: self.child(*expr),
                 list: list(items),
                 negated,
@@ -563,18 +563,18 @@ impl<'a> ExprRef<'a> {
                 pattern,
                 case_insensitive,
                 escape_char,
-            } => Node::Like {
+            } => ExprKind::Like {
                 expr: self.child(*expr),
                 negated,
                 pattern: self.child(*pattern),
                 case_insensitive,
                 escape_char,
             },
-            Op::Scalar { func, args } => Node::Scalar {
+            Op::Scalar { func, args } => ExprKind::Scalar {
                 func,
                 args: list(args),
             },
-            Op::Cast { expr, data_type } => Node::Cast {
+            Op::Cast { expr, data_type } => ExprKind::Cast {
                 expr: self.child(*expr),
                 data_type,
             },
@@ -582,7 +582,7 @@ impl<'a> ExprRef<'a> {
                 operand,
                 conditions,
                 else_result,
-            } => Node::Case {
+            } => ExprKind::Case {
                 operand: operand.map(|offset| self.child(offset)),
                 conditions: Arms {
                     nodes: self.0,
@@ -590,8 +590,8 @@ impl<'a> ExprRef<'a> {
                 },
                 else_result: else_result.map(|offset| self.child(offset)),
             },
-            Op::Aggregate(spec) => Node::Aggregate(spec),
-            Op::AggregateRef(index) => Node::AggregateRef(index),
+            Op::Aggregate(spec) => ExprKind::Aggregate(spec),
+            Op::AggregateRef(index) => ExprKind::AggregateRef(index),
         }
     }
 
@@ -696,7 +696,7 @@ impl BoundExpr {
         ExprRef(&self.0)
     }
 
-    pub fn node(&self) -> Node<'_> {
+    pub fn node(&self) -> ExprKind<'_> {
         self.as_ref().node()
     }
 

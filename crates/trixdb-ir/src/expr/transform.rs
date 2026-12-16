@@ -2,7 +2,7 @@
 
 use trixdb_core::{DataType, DbError};
 
-use super::{BoundExpr, ExprRef, Node, SubqueryHandle};
+use super::{BoundExpr, ExprRef, ExprKind, SubqueryHandle};
 
 /// Rebuild a node with every direct child transformed. Aggregate arguments are
 /// left in place.
@@ -23,7 +23,7 @@ pub fn shift_bound_columns<'a>(
     shift: usize,
 ) -> Result<BoundExpr, DbError> {
     let expr = expr.into();
-    if let Node::Column {
+    if let ExprKind::Column {
         index,
         data_type,
         declared,
@@ -50,7 +50,7 @@ pub fn rewrite_scalar_subqueries_lazy<'a>(
     evaluator: &SubqueryHandle,
 ) -> Result<BoundExpr, DbError> {
     let expr = expr.into();
-    if let Node::ScalarSubquery { slot, data_type } = expr.node() {
+    if let ExprKind::ScalarSubquery { slot, data_type } = expr.node() {
         return Ok(BoundExpr::scalar_subquery_eval(
             *slot,
             slot_types

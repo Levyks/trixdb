@@ -6,7 +6,7 @@
 use serde_json::Value as Json;
 use trixdb_core::{DbError, FunctionFault, Row, Value};
 
-use super::{ExprList, ExprRef, Node};
+use super::{ExprList, ExprRef, ExprKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonFunc {
@@ -366,7 +366,7 @@ fn eval_spec(
     ctx: &crate::EvalCtx<'_>,
 ) -> Result<Option<Value>, DbError> {
     use crate::json_spec::{Act, Wrapper};
-    let Some(Node::Literal(Value::Varchar(encoded))) = args.get(2).map(ExprRef::node) else {
+    let Some(ExprKind::Literal(Value::Varchar(encoded))) = args.get(2).map(ExprRef::node) else {
         return Ok(None);
     };
     let Some((wrapper, on_empty, on_error)) = crate::json_spec::decode(encoded) else {

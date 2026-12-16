@@ -10,7 +10,7 @@ use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, PartitionMeta, Row};
 use trixdb_ir::access::{AccessPath, ProbeShape};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_ir::expr::{Node, AggregateSpec, BoundExpr, ExprRef, SortKey, map_bound_children};
+use trixdb_ir::expr::{ExprKind, AggregateSpec, BoundExpr, ExprRef, SortKey, map_bound_children};
 use trixdb_ir::spec::{JoinType, SetOperator};
 use trixdb_storage::FrozenReadView;
 
@@ -673,12 +673,12 @@ pub fn is_row_local<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
     let expr = expr.into();
     !matches!(
         expr.node(),
-        Node::SequenceRef { .. }
-            | Node::ScalarSubquery { .. }
-            | Node::ScalarSubqueryEval { .. }
-            | Node::InSubquery { .. }
-            | Node::Aggregate(_)
-            | Node::AggregateRef(_)
+        ExprKind::SequenceRef { .. }
+            | ExprKind::ScalarSubquery { .. }
+            | ExprKind::ScalarSubqueryEval { .. }
+            | ExprKind::InSubquery { .. }
+            | ExprKind::Aggregate(_)
+            | ExprKind::AggregateRef(_)
     ) && trixdb_ir::expr::child_exprs(expr).into_iter().all(is_row_local)
 }
 
@@ -688,7 +688,7 @@ fn resolve_sequence_identities(
 ) -> Result<Vec<BoundExpr>, DbError> {
     fn resolve(expr: BoundExpr, catalog: &CatalogState) -> Result<BoundExpr, DbError> {
         match expr.node() {
-            Node::SequenceRef {
+            ExprKind::SequenceRef {
                 sequence_id: None,
                 schema,
                 name,

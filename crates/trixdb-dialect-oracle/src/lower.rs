@@ -10,7 +10,7 @@ use trixdb_frontend_support::lower::{
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
-    Node,
+    ExprKind,
     AggregateFunc, AggregateSpec, BoundExpr, KeepInner, OracleFunc, OrderedAggregate,
     ScalarFunc, WindowOrderKey,
 };
@@ -111,7 +111,7 @@ fn json<H: LowerHost>(
     };
     reject_json_clauses(function, name)?;
     let mut args = host.arguments(function, scope)?;
-    if let Some(Node::Literal(Value::Varchar(text))) = args.get(2)
+    if let Some(ExprKind::Literal(Value::Varchar(text))) = args.get(2)
         && let Some(clauses) = crate::json_clause::lower(text)
     {
         let clauses = clauses?;
@@ -176,7 +176,7 @@ fn sys_context<H: LowerHost>(
     }
     let literal_string = |expr: &BoundExpr| -> Result<String, DbError> {
         match expr.node() {
-            Node::Literal(Value::Varchar(text)) => Ok(text.to_uppercase()),
+            ExprKind::Literal(Value::Varchar(text)) => Ok(text.to_uppercase()),
             _ => Err(DbError::Unsupported(
                 "SYS_CONTEXT arguments must be string literals".into(),
             )),
@@ -226,14 +226,14 @@ pub fn temporal_arithmetic(
     right: BoundExpr,
 ) -> Result<BoundExpr, (BoundExpr, BoundExpr)> {
     let days = |expr: &BoundExpr| {
-        matches!(expr.node(), Node::Literal(Value::Null))
+        matches!(expr.node(), ExprKind::Literal(Value::Null))
             || matches!(
                 expr.data_type(),
                 DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
             )
     };
     let temporal = |expr: &BoundExpr| expr.data_type().is_temporal();
-    let scalar = |func, args| Node::Scalar { func, args };
+    let scalar = |func, args| ExprKind::Scalar { func, args };
     match op {
         BinaryOperator::Plus if temporal(&left) && days(&right) => {
             Ok(scalar(ScalarFunc::DateAddDays, vec![left, right]))
@@ -277,15 +277,15 @@ fn is_timestamp(written: &Expr, bound: &BoundExpr) -> bool {
     }
     matches!(
         bound.node(),
-        Node::Column {
+        ExprKind::Column {
             data_type: DataType::Timestamp { .. }
                 | DataType::TimestampTz { .. }
                 | DataType::TimestampLtz { .. },
             ..
-        } | Node::Cast {
+        } | ExprKind::Cast {
             data_type: DataType::Timestamp { .. } | DataType::TimestampTz { .. },
             ..
-        } | Node::Scalar {
+        } | ExprKind::Scalar {
             func: ScalarFunc::ToTimestamp,
             ..
         }
@@ -314,8 +314,8 @@ pub fn ordered_aggregate<H: LowerHost>(
                 return Err(wrong_arguments());
             }
             let separator = match args.get(1) {
-                None | Some(Node::Literal(Value::Null)) => String::new(),
-                Some(Node::Literal(Value::Varchar(text))) => text.clone(),
+                None | Some(ExprKind::Literal(Value::Null)) => String::new(),
+                Some(ExprKind::Literal(Value::Varchar(text))) => text.clone(),
                 Some(_) => {
                     return Err(DbError::Unsupported(
                         "the LISTAGG delimiter must be a literal".into(),
@@ -354,9 +354,9 @@ pub fn ordered_aggregate<H: LowerHost>(
                     return Err(wrong_arguments());
                 }
                 let fraction = match args[0].node() {
-                    Node::Literal(Value::Int64(v)) => Some(*v as f64),
-                    Node::Literal(Value::Decimal(v)) => Some(v.to_f64()),
-                    Node::Literal(Value::Float64(v)) => Some(*v),
+                    ExprKind::Literal(Value::Int64(v)) => Some(*v as f64),
+                    ExprKind::Literal(Value::Decimal(v)) => Some(v.to_f64()),
+                    ExprKind::Literal(Value::Float64(v)) => Some(*v),
                     _ => None,
                 }
                 .filter(|v| (0.0..=1.0).contains(v))

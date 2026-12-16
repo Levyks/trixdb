@@ -12,7 +12,7 @@ use trixdb_core::{DataType, DbError, Domain};
 use trixdb_executor::UniqueKey;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::Scope;
-use trixdb_ir::expr::{Node, BoundExpr, SortKey};
+use trixdb_ir::expr::{ExprKind, BoundExpr, SortKey};
 use trixdb_ir::spec::JoinType;
 use trixdb_planner::access::{AccessTemplate, ScanOrderKey, equality_key_ordering, probe_shapes};
 use trixdb_planner::logical::{LogicalRightJoinCandidate, LogicalTableScan};
@@ -790,7 +790,7 @@ enum JoinColumnSide {
 }
 
 fn join_column_side(expr: &BoundExpr, left_width: usize) -> Option<(JoinColumnSide, &DataType)> {
-    let Node::Column { index, data_type, .. } = expr.node() else {
+    let ExprKind::Column { index, data_type, .. } = expr.node() else {
         return None;
     };
     if *index < left_width {
@@ -833,7 +833,7 @@ fn extract_hash_join(
     let mut residual = None;
 
     for conjunct in conjuncts {
-        let key = if let Node::Binary {
+        let key = if let ExprKind::Binary {
             left,
             op: BinaryOp::Eq,
             right,
@@ -872,12 +872,12 @@ fn resolve_scan_position(
     projection: &[BoundExpr],
     output_width: usize,
 ) -> Option<usize> {
-    let Node::Column { index, .. } = expr.node() else {
+    let ExprKind::Column { index, .. } = expr.node() else {
         return None;
     };
     if *index < output_width {
         if *index < projection.len() {
-            let Node::Column {
+            let ExprKind::Column {
                 index: scan_position,
                 ..
             } = projection[*index].node()

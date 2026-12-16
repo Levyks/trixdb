@@ -3,7 +3,7 @@
 
 use crate::CatalogScope;
 use crate::config::CreationContextExt as _;
-use trixdb_ir::expr::{Node, ScalarFunc, HierarchyPath, WindowOrderKey};
+use trixdb_ir::expr::{ExprKind, ScalarFunc, HierarchyPath, WindowOrderKey};
 use trixdb_ir::expr::HierarchyExtras;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
 use trixdb_core::Decimal;
@@ -330,7 +330,7 @@ fn rebase_order_key(
     output_width: usize,
 ) -> Result<BoundExpr, DbError> {
     match expr.node() {
-        Node::Column { index, .. } if *index < output_width => {
+        ExprKind::Column { index, .. } if *index < output_width => {
             let target = projection
                 .get(*index)
                 .ok_or_else(|| DbError::Internal("ORDER BY output index out of range".into()))?;
@@ -341,7 +341,7 @@ fn rebase_order_key(
             }
             Ok(target.clone())
         }
-        Node::Column {
+        ExprKind::Column {
             index,
             data_type,
             declared,
@@ -1129,7 +1129,7 @@ fn schema_with_input_carry(
 }
 
 fn aggregate_aware_type(expr: &BoundExpr, specs: &[AggregateSpec]) -> DataType {
-    if let Node::AggregateRef(index) = expr.node()
+    if let ExprKind::AggregateRef(index) = expr.node()
         && let Some(spec) = specs.get(*index)
     {
         return BoundExpr::aggregate(spec.clone()).data_type();
@@ -1142,8 +1142,8 @@ fn grouped_expression_valid(expr: &BoundExpr, group_exprs: &[BoundExpr]) -> bool
         return true;
     }
     match expr.node() {
-        Node::Literal(_) | Node::Aggregate(_) | Node::AggregateRef(_) => true,
-        Node::Column { .. } => false,
+        ExprKind::Literal(_) | ExprKind::Aggregate(_) | ExprKind::AggregateRef(_) => true,
+        ExprKind::Column { .. } => false,
         _ => trixdb_ir::expr::child_exprs(expr)
             .into_iter()
             .all(|child| grouped_expression_valid(child, group_exprs)),
@@ -1379,7 +1379,7 @@ fn bind_path(
     let [value, separator] = args[..] else {
         return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathArguments));
     };
-    let Node::Literal(Value::Varchar(separator)) = binder.bind(separator, scope)?.node() else {
+    let ExprKind::Literal(Value::Varchar(separator)) = binder.bind(separator, scope)?.node() else {
         return Err(DbError::Rule(trixdb_core::Rule::SysConnectByPathSeparator));
     };
     Ok(HierarchyPath::Path(binder.bind(value, scope)?, separator))
@@ -2323,7 +2323,7 @@ fn pushable_filters(
     out: &mut Vec<trixdb_catalog::ColumnFilter>,
 ) {
     let column = |expr: &BoundExpr| match expr.node() {
-        Node::Column { index, .. }
+        ExprKind::Column { index, .. }
             if columns
                 .get(*index)
                 .is_some_and(|c| matches!(c.data_type, DataType::Varchar { .. })) =>
@@ -2333,13 +2333,13 @@ fn pushable_filters(
         _ => None,
     };
     let literal = |expr: &BoundExpr| match expr.node() {
-        Node::Literal(Value::Varchar(text)) if !text.is_empty() && !text.ends_with(' ') => {
+        ExprKind::Literal(Value::Varchar(text)) if !text.is_empty() && !text.ends_with(' ') => {
             Some(text.clone())
         }
         _ => None,
     };
     match filter.node() {
-        Node::Binary {
+        ExprKind::Binary {
             left,
             op: BinaryOp::And,
             right,
@@ -2347,7 +2347,7 @@ fn pushable_filters(
             pushable_filters(left, columns, out);
             pushable_filters(right, columns, out);
         }
-        Node::Binary {
+        ExprKind::Binary {
             left,
             op: BinaryOp::Eq,
             right,
@@ -2362,7 +2362,7 @@ fn pushable_filters(
                 });
             }
         }
-        Node::InList {
+        ExprKind::InList {
             expr,
             list,
             negated: false,

@@ -14,7 +14,7 @@ use super::coerce::{
 use super::oracle::{self, trunc_datetime};
 use super::{MySqlFunc, OracleFunc};
 use super::{
-    ConcatMode, ExprList, ExprRef, Node, ExtractField, ExtremumNullMode, ModZeroMode, ReplaceMode, ScalarFunc,
+    ConcatMode, ExprList, ExprRef, ExprKind, ExtractField, ExtremumNullMode, ModZeroMode, ReplaceMode, ScalarFunc,
     SqrtNegativeMode, TrimSide,
 };
 

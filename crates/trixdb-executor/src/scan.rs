@@ -8,7 +8,7 @@ use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_ir::CompareOp;
 use trixdb_ir::access::{AccessPath, KeyBound};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_ir::expr::{BoundExpr, ExprRef, Node};
+use trixdb_ir::expr::{BoundExpr, ExprRef, ExprKind};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
 use trixdb_rowstore::keyutil::{index_key_pk_suffix, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
@@ -691,13 +691,13 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
     }
     fn collect(e: ExprRef<'_>, out: &mut Vec<RawSlicePred>) -> bool {
         match e.node() {
-            Node::Binary {
+            ExprKind::Binary {
                 left,
                 op: trixdb_ir::BinaryOp::And,
                 right,
             } => collect(left, out) && collect(right, out),
-            Node::IsNull { expr, negated } => {
-                if let Node::Column { index, .. } = expr.node() {
+            ExprKind::IsNull { expr, negated } => {
+                if let ExprKind::Column { index, .. } = expr.node() {
                     out.push(RawSlicePred::IsNull {
                         col: *index,
                         negated: *negated,
@@ -707,15 +707,15 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                     false
                 }
             }
-            Node::Binary { left, op, right } => {
+            ExprKind::Binary { left, op, right } => {
                 match (left.node(), right.node()) {
-                    (Node::Column { index, data_type, .. }, Node::Literal(val)) => {
+                    (ExprKind::Column { index, data_type, .. }, ExprKind::Literal(val)) => {
                         let Some(raw_op) = norm_op(op) else {
                             return false;
                         };
                         push_cmp(*index, data_type, raw_op, val, out)
                     }
-                    (Node::Literal(val), Node::Column { index, data_type, .. }) => {
+                    (ExprKind::Literal(val), ExprKind::Column { index, data_type, .. }) => {
                         let Some(raw_op) = flip_op(op) else {
                             return false;
                         };
@@ -724,16 +724,16 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                     _ => false,
                 }
             }
-            Node::Between {
+            ExprKind::Between {
                 expr,
                 negated: false,
                 low,
                 high,
             } => {
                 if let (
-                    Node::Column { index, data_type, .. },
-                    Node::Literal(lo),
-                    Node::Literal(hi),
+                    ExprKind::Column { index, data_type, .. },
+                    ExprKind::Literal(lo),
+                    ExprKind::Literal(hi),
                 ) = (expr.node(), low.node(), high.node())
                 {
                     push_cmp(*index, data_type, CompareOp::GtEq, lo, out)

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use trixdb_core::{DataType, DbError, Row, Value};
-use trixdb_ir::expr::{Node, self as coerce, BoundExpr, ExprRef, collect_expr_columns, compare_sql_values};
+use trixdb_ir::expr::{ExprKind, self as coerce, BoundExpr, ExprRef, collect_expr_columns, compare_sql_values};
 use trixdb_ir::value::{NumericOp, numeric_binary, value_to_display_string};
 use trixdb_ir::{BinaryOp, CompareOp, EvalCtx};
 
@@ -38,7 +38,7 @@ impl VolcanoExpr for BoundExpr {
     }
 
     fn is_aggregate_ref(&self) -> bool {
-        matches!(self.node(), Node::AggregateRef(_))
+        matches!(self.node(), ExprKind::AggregateRef(_))
     }
 
     fn collect_columns(&self, out: &mut Vec<usize>) {
@@ -84,28 +84,28 @@ impl VolcanoExpr for BoundExpr {
 impl<'a> VolcanoShape<'a> for ExprRef<'a> {
     fn column_index(self) -> Option<usize> {
         match self.node() {
-            Node::Column { index, .. } => Some(*index),
+            ExprKind::Column { index, .. } => Some(*index),
             _ => None,
         }
     }
 
     fn literal_value(self) -> Option<&'a Value> {
         match self.node() {
-            Node::Literal(value) => Some(value),
+            ExprKind::Literal(value) => Some(value),
             _ => None,
         }
     }
 
     fn null_test(self) -> Option<(Self, bool)> {
         match self.node() {
-            Node::IsNull { expr, negated } => Some((expr, *negated)),
+            ExprKind::IsNull { expr, negated } => Some((expr, *negated)),
             _ => None,
         }
     }
 
     fn logical_and(self) -> Option<(Self, Self)> {
         match self.node() {
-            Node::Binary {
+            ExprKind::Binary {
                 left,
                 op: BinaryOp::And,
                 right,
@@ -116,7 +116,7 @@ impl<'a> VolcanoShape<'a> for ExprRef<'a> {
 
     fn logical_or(self) -> Option<(Self, Self)> {
         match self.node() {
-            Node::Binary {
+            ExprKind::Binary {
                 left,
                 op: BinaryOp::Or,
                 right,
@@ -127,7 +127,7 @@ impl<'a> VolcanoShape<'a> for ExprRef<'a> {
 
     fn comparison(self) -> Option<(Self, CompareOp, Self)> {
         match self.node() {
-            Node::Binary { left, op, right } => Some((left, op.comparison()?, right)),
+            ExprKind::Binary { left, op, right } => Some((left, op.comparison()?, right)),
             _ => None,
         }
     }

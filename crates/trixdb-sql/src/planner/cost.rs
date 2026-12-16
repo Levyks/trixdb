@@ -6,7 +6,7 @@ use super::ReadContext;
 use super::compiled::{Node, ScanNode};
 use super::program::Frame;
 use crate::catalog::TableDef;
-use trixdb_ir::expr::{BoundExpr, Node};
+use trixdb_ir::expr::{BoundExpr, ExprKind};
 
 /// Relative costs, calibrated on the join probe (`examples/join_lab.rs`): one
 /// index probe per outer row, one row reached through it, one inner row read
@@ -65,13 +65,13 @@ fn estimate_scan(
     let predicate = frame.option(&scan.predicate).ok()?;
     let mut pending: Vec<&BoundExpr> = predicate.iter().collect();
     while let Some(expr) = pending.pop() {
-        let Node::Binary { left, op, right } = expr.node() else {
+        let ExprKind::Binary { left, op, right } = expr.node() else {
             continue;
         };
         match (op, left.as_ref(), right.as_ref()) {
             (BinaryOp::And, _, _) => pending.extend([left.as_ref(), right.as_ref()]),
-            (BinaryOp::Eq, Node::Column { index, data_type, .. }, Node::Literal(value))
-            | (BinaryOp::Eq, Node::Literal(value), Node::Column { index, data_type, .. }) => {
+            (BinaryOp::Eq, ExprKind::Column { index, data_type, .. }, ExprKind::Literal(value))
+            | (BinaryOp::Eq, ExprKind::Literal(value), ExprKind::Column { index, data_type, .. }) => {
                 if let Some(column) = stats.columns.get(index) {
                     let value = trixdb_core::Domain::from_data_type(data_type)
                         .ok()

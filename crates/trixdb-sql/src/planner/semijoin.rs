@@ -7,7 +7,7 @@ use sqlparser::ast::{
 use trixdb_core::{DataType, Domain};
 
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use trixdb_ir::expr::{BoundExpr, Node};
+use trixdb_ir::expr::{BoundExpr, ExprKind};
 use trixdb_ir::Scope;
 
 use super::access_path::lookup_types_exactly_compatible;
@@ -49,8 +49,8 @@ pub(super) fn decorrelate(
 ) -> Option<std::sync::Arc<SemiJoinPlan>> {
     let (capture, needle, negated) = match conjunct.node() {
         // EXISTS is bound as `(SELECT 1 ...) IS NOT NULL`.
-        Node::IsNull { expr, negated } => {
-            let Node::ScalarSubquery { slot, .. } = expr.node() else {
+        ExprKind::IsNull { expr, negated } => {
+            let ExprKind::ScalarSubquery { slot, .. } = expr.node() else {
                 return None;
             };
             let capture = captures.get(*slot)?;
@@ -59,15 +59,15 @@ pub(super) fn decorrelate(
             }
             (capture, None, !*negated)
         }
-        Node::InSubquery {
+        ExprKind::InSubquery {
             expr,
             list,
             negated,
         } => {
-            let Node::ScalarSubquery { slot, .. } = list.node() else {
+            let ExprKind::ScalarSubquery { slot, .. } = list.node() else {
                 return None;
             };
-            if !matches!(expr.node(), Node::Column { .. }) {
+            if !matches!(expr.node(), ExprKind::Column { .. }) {
                 return None;
             }
             (captures.get(*slot)?, Some(expr.as_ref()), *negated)
@@ -134,7 +134,7 @@ fn derive(
             return None;
         }
         match Binder::new(ctx.binds, ctx.config, ctx.layout).bind(expr, scope) {
-            Ok(Node::Column { index, data_type, .. }) => Some((index, data_type)),
+            Ok(ExprKind::Column { index, data_type, .. }) => Some((index, data_type)),
             _ => None,
         }
     };

@@ -219,9 +219,9 @@ pub enum ExtractField {
 pub fn collect_expr_columns<'a>(expr: impl Into<ExprRef<'a>>, out: &mut Vec<usize>) {
     let expr = expr.into();
     match expr.node() {
-        Node::Column { index, .. } => out.push(*index),
+        ExprKind::Column { index, .. } => out.push(*index),
         // An IN list is a plan-time marker with no input columns of its own.
-        Node::InSubquery { expr, .. } => collect_expr_columns(expr, out),
+        ExprKind::InSubquery { expr, .. } => collect_expr_columns(expr, out),
         // Aggregate inputs are ordinarily replaced by ordinal references
         // before execution, but retaining their columns costs nothing.
         _ => {

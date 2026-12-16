@@ -5,7 +5,7 @@
 //! an outer join discards every row the extension added, so the join may stop
 //! adding them.
 
-use trixdb_ir::expr::{Node, BoundExpr, NullBehavior};
+use trixdb_ir::expr::{ExprKind, BoundExpr, NullBehavior};
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::{BinaryOp, UnaryOp};
 
@@ -17,13 +17,13 @@ use crate::logical::{LogicalPlan, PlanPayload};
 fn null_result(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool {
     let inner = |expr: &BoundExpr| null_result(expr, is_null);
     match expr.node() {
-        Node::Column { index, .. } => is_null(*index),
-        Node::Unary {
+        ExprKind::Column { index, .. } => is_null(*index),
+        ExprKind::Unary {
             op: UnaryOp::Not | UnaryOp::Minus | UnaryOp::Plus,
             expr,
         } => inner(expr),
-        Node::Cast { expr, .. } => inner(expr),
-        Node::Binary { left, op, right } => match op {
+        ExprKind::Cast { expr, .. } => inner(expr),
+        ExprKind::Binary { left, op, right } => match op {
             BinaryOp::Eq
             | BinaryOp::NotEq
             | BinaryOp::Lt
@@ -40,12 +40,12 @@ fn null_result(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool {
             // Oracle concatenation reads NULL as the empty string.
             BinaryOp::StringConcat => false,
         },
-        Node::Between {
+        ExprKind::Between {
             expr, low, high, ..
         } => inner(expr) || inner(low) || inner(high),
-        Node::Like { expr, pattern, .. } => inner(expr) || inner(pattern),
-        Node::InList { expr, list, .. } => !list.is_empty() && inner(expr),
-        Node::Scalar { func, args } => {
+        ExprKind::Like { expr, pattern, .. } => inner(expr) || inner(pattern),
+        ExprKind::InList { expr, list, .. } => !list.is_empty() && inner(expr),
+        ExprKind::Scalar { func, args } => {
             func.null_behavior() == NullBehavior::Strict && args.iter().any(inner)
         }
         _ => false,
@@ -58,21 +58,21 @@ pub fn rejects_nulls(expr: &BoundExpr, is_null: &dyn Fn(usize) -> bool) -> bool 
         return true;
     }
     match expr.node() {
-        Node::Binary {
+        ExprKind::Binary {
             left,
             op: BinaryOp::And,
             right,
         } => rejects_nulls(left, is_null) || rejects_nulls(right, is_null),
-        Node::Binary {
+        ExprKind::Binary {
             left,
             op: BinaryOp::Or,
             right,
         } => rejects_nulls(left, is_null) && rejects_nulls(right, is_null),
-        Node::IsNull {
+        ExprKind::IsNull {
             expr,
             negated: true,
         }
-        | Node::IsBool {
+        | ExprKind::IsBool {
             expr,
             negated: false,
             ..

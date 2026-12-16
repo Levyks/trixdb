@@ -13,7 +13,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 use trixdb_executor::operators::{Executor, compare_keys_for_sort};
 use trixdb_executor::{IndexWalk, RangeBinding, RawEvalResult, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::RangeProgram;
-use trixdb_ir::expr::{Node, AggregateFunc, BoundExpr};
+use trixdb_ir::expr::{ExprKind, AggregateFunc, BoundExpr};
 use trixdb_ir::{BinaryOp, CompareOp};
 use trixdb_planner::access::{choose_access, exactly_enforced, partition_bounds};
 use trixdb_planner::simplify;
@@ -281,7 +281,7 @@ impl DirectPlan {
                         && spec.arg.is_none()
                         && !spec.distinct
                         && spec.ordered.is_none())
-                && matches!(output_exprs.as_slice(), [Node::AggregateRef(0)]) =>
+                && matches!(output_exprs.as_slice(), [ExprKind::AggregateRef(0)]) =>
             {
                 (input, None)
             }
@@ -319,12 +319,12 @@ impl DirectPlan {
                     match expr.node() {
                         // Positions past the table's columns are row numbers
                         // and other appended values.
-                        Node::Column { index, .. } if *index < width => {
+                        ExprKind::Column { index, .. } if *index < width => {
                             needed_columns[*index] = true;
                             proj_needed_columns[*index] = true;
                             projection.push(Projection::Column { source_idx: *index });
                         }
-                        Node::Literal(value) if subquery => {
+                        ExprKind::Literal(value) if subquery => {
                             projection.push(Projection::Literal(value.clone()));
                         }
                         _ => return None,
@@ -360,7 +360,7 @@ impl DirectPlan {
                 return None;
             }
             for key in keys {
-                let Node::Column { index, .. } = key.expr.node() else {
+                let ExprKind::Column { index, .. } = key.expr.node() else {
                     return None;
                 };
                 let source_idx = if *index < output_width {
@@ -430,7 +430,7 @@ fn collect_conjuncts(
     subquery: bool,
     out: &mut Vec<Conjunct>,
 ) -> Option<()> {
-    let Node::Binary { left, op, right } = expr.node() else {
+    let ExprKind::Binary { left, op, right } = expr.node() else {
         return None;
     };
     let op = match op {
@@ -447,7 +447,7 @@ fn collect_conjuncts(
         _ => return None,
     };
     let operand = |expr: &BoundExpr| match expr.node() {
-        Node::Column {
+        ExprKind::Column {
             index,
             data_type,
             declared,
@@ -457,9 +457,9 @@ fn collect_conjuncts(
             declared: declared.clone(),
             domain: column.domain.clone(),
         }),
-        Node::Literal(value) => Some(Operand::Literal(value.clone())),
-        Node::BindSlot { index, .. } => Some(Operand::Bind { index: *index }),
-        Node::Outer { index, .. } if subquery => Some(Operand::OuterCol { index: *index }),
+        ExprKind::Literal(value) => Some(Operand::Literal(value.clone())),
+        ExprKind::BindSlot { index, .. } => Some(Operand::Bind { index: *index }),
+        ExprKind::Outer { index, .. } if subquery => Some(Operand::OuterCol { index: *index }),
         _ => None,
     };
     out.push(Conjunct {

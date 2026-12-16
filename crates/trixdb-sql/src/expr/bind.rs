@@ -20,7 +20,7 @@ use super::ScalarSubqueryCapture;
 use trixdb_frontend_support::lower::{LowerHost, SessionValue};
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 use trixdb_ir::expr::{
-    Node,
+    ExprKind,
     AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExtractField, FrameBound, ScalarFunc,
     SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey, WindowSpec,
     shift_bound_columns, value_to_i64,
@@ -47,8 +47,8 @@ fn untype_compared_bind(ast: &Expr, bound: &mut BoundExpr) {
     if !matches!(ast, Expr::Value(value) if matches!(value.value, AstValue::Placeholder(_))) {
         return;
     }
-    if let Node::Cast { expr, .. } = bound.node()
-        && matches!(expr.node(), Node::Literal(_))
+    if let ExprKind::Cast { expr, .. } = bound.node()
+        && matches!(expr.node(), ExprKind::Literal(_))
     {
         let value = expr.to_expr();
         *bound = value;
@@ -112,7 +112,7 @@ fn bind_extract_field(field: &DateTimeField) -> Result<ExtractField, DbError> {
 /// comparison reads the literal as written.
 pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
     let data_type = side.data_type();
-    if let Node::Column { declared, .. } = side.node()
+    if let ExprKind::Column { declared, .. } = side.node()
         && !declared.is_empty()
         && let Some(value) = literal.literal_mut()
     {
@@ -448,7 +448,7 @@ impl<'a> Binder<'a> {
                     Err(operands) => operands,
                 };
                 let open = |side: &BoundExpr| {
-                    matches!(side.node(), Node::BindSlot { .. } | Node::Outer { .. })
+                    matches!(side.node(), ExprKind::BindSlot { .. } | ExprKind::Outer { .. })
                 };
                 if self.defer_binds
                     && (open(&bound_left) || open(&bound_right))
@@ -1211,8 +1211,8 @@ impl LowerHost for Binder<'_> {
     fn session_value(&mut self, value: SessionValue) -> BoundExpr {
         use trixdb_ir::RuntimeSlot;
         let text = DataType::Varchar { max_len: None };
-        let slot = |slot, data_type| Node::RuntimeSlot { slot, data_type };
-        let literal = |text: String| Node::Literal(Value::Varchar(text));
+        let slot = |slot, data_type| ExprKind::RuntimeSlot { slot, data_type };
+        let literal = |text: String| ExprKind::Literal(Value::Varchar(text));
         match value {
             SessionValue::Clock => self.statement_timestamp(),
             SessionValue::UtcZonedClock => self.zoned_timestamp(false),

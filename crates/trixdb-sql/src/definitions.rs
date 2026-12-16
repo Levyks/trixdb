@@ -17,7 +17,7 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::{Token, Tokenizer};
 use trixdb_core::{DbError, Dialect, Span};
-use trixdb_ir::expr::{BoundExpr, Node};
+use trixdb_ir::expr::{BoundExpr, ExprKind};
 use trixdb_ir::{RuntimeSlotFrame, Scope};
 
 use crate::catalog::{
@@ -273,7 +273,7 @@ pub(crate) fn instantiate_default(
         clock: i64,
     ) -> Result<BoundExpr, DbError> {
         match expr.node() {
-            Node::RuntimeSlot { slot, .. } => {
+            ExprKind::RuntimeSlot { slot, .. } => {
                 let frame = frame.get_or_init(|| {
                     let mut frame = crate::session::execute::capture_runtime_frame(config);
                     frame.clock_micros = clock;
