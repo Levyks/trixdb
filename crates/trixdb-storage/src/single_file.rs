@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "fault-injection")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -20,9 +22,11 @@ use serde::{Deserialize, Serialize};
 use trixdb_core::{DbError, PartitionId};
 
 use super::key_codec::META_PARTITION;
+#[cfg(feature = "fault-injection")]
+use super::kv::FaultMode;
 use super::kv::{
-    KV_TABLE, KvPair, KvSnapshot, KvVisitor, OrderedKv, PartitionWrites, RedbDurability,
-    StorageLayout, Visit, Visitor, WriteOp,
+    FaultPoint, KV_TABLE, KvPair, KvSnapshot, KvVisitor, OrderedKv, PartitionWrites,
+    RedbDurability, StorageLayout, Visit, Visitor, WriteOp,
 };
 
 const META_PREFIX: u8 = 0x00;
@@ -466,6 +470,13 @@ impl KvSnapshot for GroupedSnapshot {
     }
 }
 
+#[cfg(feature = "fault-injection")]
+#[derive(Debug, Clone, Copy)]
+struct GroupedArmedFault {
+    point: FaultPoint,
+    mode: FaultMode,
+}
+
 /// Competing redb layout used to compare file-touch, recovery and snapshot
 /// behavior against `RedbKv`. `SingleFileRedbKv` is an alias opening the
 /// single-file layout; grouped layouts map partitions `p` to group `p / N`.
@@ -478,6 +489,10 @@ pub struct GroupedRedbKv {
     consistency: RwLock<()>,
     in_doubt: AtomicBool,
     durability: RedbDurability,
+    #[cfg(feature = "fault-injection")]
+    fault: RwLock<Option<GroupedArmedFault>>,
+    #[cfg(feature = "fault-injection")]
+    next_batch_id: AtomicU64,
 }
 
 /// Single-file redb backend used to compare its file-touch, recovery and
@@ -511,8 +526,37 @@ impl GroupedRedbKv {
         layout: StorageLayout,
         durability: RedbDurability,
     ) -> Result<Self, DbError> {
+        Self::open_layout_impl(
+            root.as_ref().to_path_buf(),
+            layout,
+            durability,
+            #[cfg(feature = "fault-injection")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn open_with_fault_armed(
+        root: impl AsRef<Path>,
+        layout: StorageLayout,
+        point: FaultPoint,
+        mode: FaultMode,
+    ) -> Result<Self, DbError> {
+        Self::open_layout_impl(
+            root.as_ref().to_path_buf(),
+            layout,
+            RedbDurability::Immediate,
+            Some(GroupedArmedFault { point, mode }),
+        )
+    }
+
+    fn open_layout_impl(
+        root: PathBuf,
+        layout: StorageLayout,
+        durability: RedbDurability,
+        #[cfg(feature = "fault-injection")] armed: Option<GroupedArmedFault>,
+    ) -> Result<Self, DbError> {
         let divider = layout_divider(layout)?;
-        let root = root.as_ref().to_path_buf();
         std::fs::create_dir_all(&root).map_err(storage_error)?;
         let existing = discover_groups(&root, layout)?;
         let mut groups = BTreeMap::new();
@@ -539,10 +583,58 @@ impl GroupedRedbKv {
             consistency: RwLock::new(()),
             in_doubt: AtomicBool::new(false),
             durability,
+            #[cfg(feature = "fault-injection")]
+            fault: RwLock::new(armed),
+            #[cfg(feature = "fault-injection")]
+            next_batch_id: AtomicU64::new(1),
         };
         kv.load_lifecycle()?;
         kv.recover_pending_journal()?;
         Ok(kv)
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn arm_fault(&self, point: FaultPoint, mode: FaultMode) {
+        *self
+            .fault
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(GroupedArmedFault { point, mode });
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn disarm_fault(&self) {
+        *self
+            .fault
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn fault_fires(&self, point: FaultPoint) -> bool {
+        let mut guard = self
+            .fault
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(armed) = guard.as_mut().filter(|armed| armed.point == point) else {
+            return false;
+        };
+        match armed.mode {
+            FaultMode::Error => {
+                *guard = None;
+                true
+            }
+            FaultMode::ExitProcess => {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                std::process::exit(2);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "fault-injection"))]
+    #[inline(always)]
+    fn fault_fires(&self, _point: FaultPoint) -> bool {
+        false
     }
 
     pub fn layout(&self) -> StorageLayout {
@@ -590,10 +682,9 @@ impl GroupedRedbKv {
 
     fn ensure_not_in_doubt(&self) -> Result<(), DbError> {
         if self.in_doubt.load(Ordering::Acquire) {
-            return Err(DbError::Storage(format!(
-                "layout store {} has an uncertain multi-group commit; reopen to recover",
-                self.root.display()
-            )));
+            return Err(DbError::RecoveryRequired(
+                "a multi-group commit is in doubt after an I/O error".into(),
+            ));
         }
         Ok(())
     }
@@ -827,7 +918,7 @@ impl GroupedRedbKv {
     ) -> Result<(), DbError> {
         let (publish_live, mark_dropped) = self.lifecycle_transitions(writes);
         let groups = touched_groups(self.divider, writes, &publish_live, &mark_dropped);
-        for group in groups {
+        for (index, group) in groups.into_iter().enumerate() {
             let db = self.group(group)?;
             self.apply_group(
                 group,
@@ -837,6 +928,9 @@ impl GroupedRedbKv {
                 &mark_dropped,
                 durability.redb(),
             )?;
+            if index == 0 && self.fault_fires(FaultPoint::ExitDuringReplay) {
+                unreachable!("ExitProcess fault mode never returns");
+            }
         }
         self.apply_lifecycle_memory(&publish_live, &mark_dropped);
         Ok(())
@@ -1060,24 +1154,84 @@ impl OrderedKv for GroupedRedbKv {
         if groups.len() == 1 {
             let group = *groups.iter().next().expect("checked nonempty");
             let db = self.group_or_create(group)?;
-            self.apply_group(
+            if self.fault_fires(FaultPoint::BeforeSingleFileCommit) {
+                return Err(DbError::Storage(
+                    "injected fault before single-group commit".into(),
+                ));
+            }
+            if let Err(error) = self.apply_group(
                 group,
                 &db,
                 writes,
                 &publish_live,
                 &mark_dropped,
                 self.durability.redb(),
-            )?;
+            ) {
+                self.in_doubt.store(true, Ordering::Release);
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: None,
+                    detail: format!("single-group commit outcome uncertain: {error}"),
+                });
+            }
+            if self.fault_fires(FaultPoint::SingleFileCommitAcknowledgement) {
+                self.in_doubt.store(true, Ordering::Release);
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: None,
+                    detail: "injected lost acknowledgement of a durable single-group commit".into(),
+                });
+            }
             self.apply_lifecycle_memory(&publish_live, &mark_dropped);
             return Ok(());
         }
-        self.write_journal(writes)?;
-        for group in &groups {
+        #[cfg(feature = "fault-injection")]
+        let batch_id = self.next_batch_id.fetch_add(1, Ordering::AcqRel);
+        #[cfg(not(feature = "fault-injection"))]
+        let batch_id = 0u64;
+        if self.fault_fires(FaultPoint::BeforeWalWrite) {
+            return Err(DbError::Storage(
+                "injected fault before layout journal write".into(),
+            ));
+        }
+        if let Err(error) = self.write_journal(writes) {
+            self.in_doubt.store(true, Ordering::Release);
+            return Err(DbError::CommitOutcomeUnknown {
+                batch_id: Some(batch_id),
+                detail: format!("layout journal record outcome uncertain: {error}"),
+            });
+        }
+        if self.fault_fires(FaultPoint::WalCommit) {
+            self.in_doubt.store(true, Ordering::Release);
+            return Err(DbError::CommitOutcomeUnknown {
+                batch_id: Some(batch_id),
+                detail: "injected lost acknowledgement of durable layout journal commit".into(),
+            });
+        }
+        if self.fault_fires(FaultPoint::ExitAfterWalDurable) {
+            unreachable!("ExitProcess fault mode never returns");
+        }
+        for (index, group) in groups.iter().enumerate() {
+            let point = if index == 0 {
+                FaultPoint::FirstDataCommit
+            } else {
+                FaultPoint::SecondDataCommit
+            };
+            if self.fault_fires(point) {
+                self.in_doubt.store(true, Ordering::Release);
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: Some(batch_id),
+                    detail: "injected layout group commit failure after durable journal".into(),
+                });
+            }
             let db = match self.group_or_create(*group) {
                 Ok(db) => db,
                 Err(error) => {
                     self.in_doubt.store(true, Ordering::Release);
-                    return Err(error);
+                    return Err(DbError::CommitOutcomeUnknown {
+                        batch_id: Some(batch_id),
+                        detail: format!(
+                            "layout group commit failed after durable journal: {error}"
+                        ),
+                    });
                 }
             };
             if let Err(error) = self.apply_group(
@@ -1089,12 +1243,35 @@ impl OrderedKv for GroupedRedbKv {
                 self.durability.redb(),
             ) {
                 self.in_doubt.store(true, Ordering::Release);
-                return Err(error);
+                return Err(DbError::CommitOutcomeUnknown {
+                    batch_id: Some(batch_id),
+                    detail: format!(
+                        "layout group commit failed after durable journal; recovery will roll forward: {error}"
+                    ),
+                });
             }
+            if index == 0 && self.fault_fires(FaultPoint::ExitAfterFirstDataCommit) {
+                unreachable!("ExitProcess fault mode never returns");
+            }
+        }
+        if self.fault_fires(FaultPoint::FinalMetadataCommit) {
+            self.in_doubt.store(true, Ordering::Release);
+            return Err(DbError::CommitOutcomeUnknown {
+                batch_id: Some(batch_id),
+                detail: "injected layout final metadata commit failure".into(),
+            });
         }
         if let Err(error) = self.clear_journal() {
             self.in_doubt.store(true, Ordering::Release);
-            return Err(error);
+            return Err(DbError::CommitOutcomeUnknown {
+                batch_id: Some(batch_id),
+                detail: format!(
+                    "layout journal clear failed after group commits; recovery will finish: {error}"
+                ),
+            });
+        }
+        if self.fault_fires(FaultPoint::ExitAfterFinalMetadata) {
+            unreachable!("ExitProcess fault mode never returns");
         }
         self.apply_lifecycle_memory(&publish_live, &mark_dropped);
         Ok(())

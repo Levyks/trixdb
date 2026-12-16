@@ -1,0 +1,257 @@
+//! Fault and crash matrix for the single-file and grouped redb layouts.
+//!
+//! Compiled only with `--features fault-injection`. In-process tests inject
+//! returned errors at each commit stop point; child-process tests exit inside
+//! the commit and replay paths, then validate convergence on reopen.
+
+#![cfg(feature = "fault-injection")]
+
+use std::process::Command;
+
+use trixdb_core::DbError;
+use trixdb_storage::{FaultMode, FaultPoint, GroupedRedbKv, OrderedKv, StorageLayout, WriteOp};
+
+type Batch = Vec<(u64, Vec<(Vec<u8>, WriteOp)>)>;
+
+const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
+const WAL_KEY: [u8; 2] = [0x00, 0x04];
+
+fn multi_group_batch() -> Batch {
+    vec![
+        (0, vec![(b"meta-m".to_vec(), WriteOp::Put(b"M".to_vec()))]),
+        (1, vec![(b"data-a".to_vec(), WriteOp::Put(b"A".to_vec()))]),
+        (4, vec![(b"data-b".to_vec(), WriteOp::Put(b"B".to_vec()))]),
+    ]
+}
+
+fn prepare(kv: &GroupedRedbKv) {
+    for partition in [1u64, 4] {
+        kv.ensure_partition(partition).unwrap();
+    }
+}
+
+fn assert_all_new(kv: &GroupedRedbKv) {
+    let snapshot = kv.snapshot().unwrap();
+    assert_eq!(snapshot.get(0, b"meta-m").unwrap(), Some(b"M".to_vec()));
+    assert_eq!(snapshot.get(1, b"data-a").unwrap(), Some(b"A".to_vec()));
+    assert_eq!(snapshot.get(4, b"data-b").unwrap(), Some(b"B".to_vec()));
+}
+
+fn assert_all_old(kv: &GroupedRedbKv) {
+    let snapshot = kv.snapshot().unwrap();
+    assert_eq!(snapshot.get(0, b"meta-m").unwrap(), None);
+    assert_eq!(snapshot.get(1, b"data-a").unwrap(), None);
+    assert_eq!(snapshot.get(4, b"data-b").unwrap(), None);
+}
+
+fn journal_present(dir: &std::path::Path, layout: StorageLayout) -> bool {
+    let name = match layout {
+        StorageLayout::SingleFile => "single.redb".to_string(),
+        _ => "group-0000000000000000.redb".to_string(),
+    };
+    let db = redb::Database::open(dir.join(name)).unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table(KV_TABLE).unwrap();
+    table.get(&WAL_KEY[..]).unwrap().is_some()
+}
+
+#[test]
+fn single_file_single_transaction_faults() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let kv = GroupedRedbKv::open_layout_with_durability(
+            dir.path(),
+            StorageLayout::SingleFile,
+            trixdb_storage::RedbDurability::Immediate,
+        )
+        .unwrap();
+        prepare(&kv);
+        kv.arm_fault(FaultPoint::BeforeSingleFileCommit, FaultMode::Error);
+        let error = kv.apply_batch(&multi_group_batch()).unwrap_err();
+        assert!(matches!(error, DbError::Storage(_)));
+        assert_all_old(&kv);
+        kv.disarm_fault();
+        kv.arm_fault(
+            FaultPoint::SingleFileCommitAcknowledgement,
+            FaultMode::Error,
+        );
+        let error = kv.apply_batch(&multi_group_batch()).unwrap_err();
+        assert!(matches!(error, DbError::CommitOutcomeUnknown { .. }));
+        assert!(matches!(kv.snapshot(), Err(DbError::RecoveryRequired(_))));
+        assert!(matches!(
+            kv.apply_batch(&multi_group_batch()),
+            Err(DbError::RecoveryRequired(_))
+        ));
+        kv.close().unwrap();
+    }
+    let reopened = GroupedRedbKv::open(dir.path()).unwrap();
+    assert_all_new(&reopened);
+    reopened.close().unwrap();
+}
+
+fn grouped_unknown_outcome_case(point: FaultPoint) {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        prepare(&kv);
+        kv.arm_fault(point, FaultMode::Error);
+        let error = kv.apply_batch(&multi_group_batch()).unwrap_err();
+        match error {
+            DbError::CommitOutcomeUnknown { batch_id, .. } => assert!(batch_id.is_some()),
+            other => panic!("expected CommitOutcomeUnknown at {point:?}, got {other:?}"),
+        }
+        assert!(matches!(kv.snapshot(), Err(DbError::RecoveryRequired(_))));
+        assert!(matches!(
+            kv.apply_batch(&multi_group_batch()),
+            Err(DbError::RecoveryRequired(_))
+        ));
+        assert!(matches!(kv.sync(), Err(DbError::RecoveryRequired(_))));
+        kv.close().unwrap();
+    }
+    for _ in 0..2 {
+        let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        assert_all_new(&kv);
+        kv.close().unwrap();
+        assert!(!journal_present(dir.path(), StorageLayout::Grouped4));
+    }
+}
+
+#[test]
+fn grouped_before_journal_failure_is_ordinary() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+    prepare(&kv);
+    kv.arm_fault(FaultPoint::BeforeWalWrite, FaultMode::Error);
+    let error = kv.apply_batch(&multi_group_batch()).unwrap_err();
+    assert!(matches!(error, DbError::Storage(_)));
+    assert_all_old(&kv);
+    kv.apply_batch(&multi_group_batch()).unwrap();
+    assert_all_new(&kv);
+    kv.close().unwrap();
+}
+
+#[test]
+fn grouped_wal_commit_failure_is_unknown() {
+    grouped_unknown_outcome_case(FaultPoint::WalCommit);
+}
+
+#[test]
+fn grouped_first_group_failure_is_unknown() {
+    grouped_unknown_outcome_case(FaultPoint::FirstDataCommit);
+}
+
+#[test]
+fn grouped_second_group_failure_is_unknown() {
+    grouped_unknown_outcome_case(FaultPoint::SecondDataCommit);
+}
+
+#[test]
+fn grouped_final_metadata_failure_is_unknown() {
+    grouped_unknown_outcome_case(FaultPoint::FinalMetadataCommit);
+}
+
+fn spawn_crash_child(dir: &std::path::Path, point: &str) -> std::process::ExitStatus {
+    let exe = std::env::current_exe().unwrap();
+    let output = Command::new(exe)
+        .args([
+            "crash_child_entrypoint",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("TRIXDB_LAYOUT_CRASH_CHILD", point)
+        .env("TRIXDB_LAYOUT_CRASH_DIR", dir)
+        .output()
+        .unwrap();
+    output.status
+}
+
+#[test]
+fn crash_child_entrypoint() {
+    let Ok(point) = std::env::var("TRIXDB_LAYOUT_CRASH_CHILD") else {
+        return;
+    };
+    let dir = std::env::var("TRIXDB_LAYOUT_CRASH_DIR").unwrap();
+    let dir = std::path::PathBuf::from(dir);
+    match point.as_str() {
+        "wal" | "first_data" | "final_meta" => {
+            let kv = GroupedRedbKv::open_grouped(&dir, StorageLayout::Grouped4).unwrap();
+            prepare(&kv);
+            let fault = match point.as_str() {
+                "wal" => FaultPoint::ExitAfterWalDurable,
+                "first_data" => FaultPoint::ExitAfterFirstDataCommit,
+                _ => FaultPoint::ExitAfterFinalMetadata,
+            };
+            kv.arm_fault(fault, FaultMode::ExitProcess);
+            let _ = kv.apply_batch(&multi_group_batch());
+            panic!("crash fault {point} did not fire");
+        }
+        "replay" => {
+            let _ = GroupedRedbKv::open_with_fault_armed(
+                &dir,
+                StorageLayout::Grouped4,
+                FaultPoint::ExitDuringReplay,
+                FaultMode::ExitProcess,
+            );
+            panic!("replay crash fault did not fire");
+        }
+        other => panic!("unknown layout crash child scenario {other}"),
+    }
+}
+
+fn crash_reopen_validates(point: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        prepare(&kv);
+        kv.close().unwrap();
+    }
+    let status = spawn_crash_child(dir.path(), point);
+    assert!(
+        !status.success(),
+        "crash child must die mid-commit: {status:?}"
+    );
+    for round in 0..2 {
+        let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        assert_all_new(&kv);
+        kv.close().unwrap();
+        if round == 0 {
+            assert!(!journal_present(dir.path(), StorageLayout::Grouped4));
+        }
+    }
+}
+
+#[test]
+fn crash_after_journal_durable_rolls_forward() {
+    crash_reopen_validates("wal");
+}
+
+#[test]
+fn crash_after_first_group_rolls_forward() {
+    crash_reopen_validates("first_data");
+}
+
+#[test]
+fn crash_after_final_metadata_clears_journal() {
+    crash_reopen_validates("final_meta");
+}
+
+#[test]
+fn crash_during_grouped_replay_completes_on_next_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        prepare(&kv);
+        kv.close().unwrap();
+    }
+    let status = spawn_crash_child(dir.path(), "wal");
+    assert!(!status.success());
+    let status = spawn_crash_child(dir.path(), "replay");
+    assert!(!status.success());
+    for _ in 0..2 {
+        let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        assert_all_new(&kv);
+        kv.close().unwrap();
+    }
+    assert!(!journal_present(dir.path(), StorageLayout::Grouped4));
+}
