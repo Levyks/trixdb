@@ -570,4 +570,37 @@ class B5FlywayReworkTest {
                     "SELECT COUNT(*) FROM ALL_VIEWS WHERE OWNER = 'VIEW_ONLY'"));
         }
     }
+
+    @Test
+    void restrictedUserCannotCreateMigrationHistoryInForeignOracleSchema(@TempDir Path dir)
+            throws Exception {
+        String dbName = "flyway-restricted-" + UUID.randomUUID();
+        String adminUrl = "jdbc:trixdb:mem:" + dbName + "?dialect=oracle&keepAlive=true";
+        String restrictedUrl = "jdbc:trixdb:mem:" + dbName
+                + "?dialect=oracle&user=LIMITED&password=limpw&keepAlive=true";
+        try (Connection admin = DriverManager.getConnection(adminUrl);
+             Statement st = admin.createStatement()) {
+            st.execute("CREATE USER APP IDENTIFIED BY apppw");
+            st.execute("GRANT CREATE SESSION TO APP");
+            st.execute("CREATE USER LIMITED IDENTIFIED BY limpw");
+            st.execute("GRANT CREATE SESSION TO LIMITED");
+            st.execute("CREATE TABLE APP.existing_items (id NUMBER PRIMARY KEY)");
+            st.executeUpdate("INSERT INTO APP.existing_items VALUES (1)");
+            write(dir, "V1__restricted.sql",
+                    "CREATE TABLE APP.restricted_new (id NUMBER PRIMARY KEY);\n");
+        }
+        try (TrixDataSource restrictedDs = new TrixDataSource(restrictedUrl)) {
+            Flyway restricted = Flyway.configure()
+                    .dataSource(restrictedDs)
+                    .locations("filesystem:" + dir.toAbsolutePath())
+                    .defaultSchema("APP")
+                    .load();
+            assertThrows(FlywayException.class, restricted::migrate);
+        }
+        assertEquals(0, countRows(adminUrl,
+                "SELECT COUNT(*) FROM ALL_OBJECTS WHERE OWNER = 'APP' AND OBJECT_NAME = 'FLYWAY_SCHEMA_HISTORY'"));
+        assertEquals(0, countRows(adminUrl,
+                "SELECT COUNT(*) FROM ALL_OBJECTS WHERE OWNER = 'APP' AND OBJECT_NAME = 'RESTRICTED_NEW'"));
+        assertEquals(1, countRows(adminUrl, "SELECT COUNT(*) FROM APP.existing_items"));
+    }
 }
