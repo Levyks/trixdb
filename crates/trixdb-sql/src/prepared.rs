@@ -679,6 +679,14 @@ impl QueryCursor {
         &self.schema
     }
 
+    /// Report result column `index` under the type its bind declared. The
+    /// cell already holds the canonical value of that type.
+    pub(crate) fn declare_column_type(&mut self, index: usize, data_type: trixdb_core::DataType) {
+        if let Some(column) = self.schema.get_mut(index) {
+            column.data_type = data_type;
+        }
+    }
+
     /// Alias for embedded clients that think in terms of result columns.
     pub fn columns(&self) -> &[ColumnMeta] {
         self.schema()

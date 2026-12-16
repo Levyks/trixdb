@@ -145,6 +145,8 @@ pub(crate) struct NestedState {
     /// Present when the caller of the running statement wants its `RETURNING`
     /// rows, which it then holds.
     returning: Option<Vec<Row>>,
+    /// Descriptors of those rows.
+    returning_schema: Vec<ColumnMeta>,
 }
 
 impl NestedState {
@@ -248,7 +250,15 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             output,
             instr: Arc::new(crate::controls::PlanInstrumentation::new()),
         };
-        let result = crate::plsql::run_trigger(&mut host, header, event, old, new);
+        let definition = format!("{}.{}", unit.schema, unit.name);
+        let result = crate::plsql::run_trigger(
+            &mut host,
+            header,
+            event,
+            old,
+            new,
+            (&definition, &unit.source),
+        );
         {
             let mut nested = self.env.nested.borrow_mut();
             nested.output = host.output;
@@ -418,6 +428,14 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
     fn leave_routine(&mut self) {
         self.frames.leave();
     }
+
+    fn note_origin(&mut self, frame: trixdb_core::DefinitionFrame) {
+        self.authorized.context().output.note_origin(frame);
+    }
+
+    fn clear_origin(&mut self) {
+        self.authorized.context().output.clear_origin();
+    }
 }
 
 /// One statement-boundary snapshot of dynamic session values. Prepared
@@ -467,6 +485,7 @@ impl Session {
         binds: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
         self.begin_call();
+        self.forget_origin();
         // Anonymous PL/SQL blocks route to the procedural executor before any
         // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
         // only; the detection is lexical (first significant word).
@@ -498,6 +517,14 @@ impl Session {
             Precompiled::default(),
         )?;
         Ok(self.execution_of(&parsed, result))
+    }
+
+    /// Drop the definition frames of an earlier request. A statement inside a
+    /// block keeps them: its failure may still travel outward.
+    fn forget_origin(&mut self) {
+        if self.block_cancel.is_none() {
+            self.function_output.clear_origin();
+        }
     }
 
     /// Wrap a finished statement's output as the public result.
@@ -587,6 +614,7 @@ impl Session {
         binds: &[Value],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
         self.begin_call();
+        self.forget_origin();
         // MySQL SHOW/DESCRIBE row statements are session read commands that
         // execute before the ordinary parser path. Preflight the keyword
         // first so SET/USE never executes through query(); only a row result
@@ -838,6 +866,7 @@ impl Session {
         let in_block = self.block_cancel.is_some();
         if !in_block {
             self.last_fault_row = None;
+            self.function_output.clear_origin();
         }
         let (cancel, slot_guard) = match self.block_cancel.clone() {
             Some(cancel) => (cancel, CancelSlotGuard(None)),
@@ -1214,7 +1243,10 @@ impl Session {
             } else {
                 NestedState::default()
             });
-            nested.borrow_mut().returning = self.returning.is_some().then(Vec::new);
+            // Outside stored code the client itself receives the rows.
+            let client_returning = self.returning.is_none() && parsed.has_returning();
+            nested.borrow_mut().returning =
+                (self.returning.is_some() || client_returning).then(Vec::new);
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
@@ -1257,8 +1289,14 @@ impl Session {
             };
             // Output and allocated values stay even when the statement failed.
             let mut nested = nested.into_inner();
+            let mut client_rows = None;
             if self.returning.is_some() {
                 self.returning = Some(nested.returning.take().unwrap_or_default());
+            } else if client_returning {
+                client_rows = Some((
+                    std::mem::take(&mut nested.returning_schema),
+                    nested.returning.take().unwrap_or_default(),
+                ));
             }
             nested.merge_into(&mut self.dbms_output, &mut self.sequence_currval);
             self.function_output.drain_into(&mut self.dbms_output);
@@ -1383,6 +1421,9 @@ impl Session {
                         slot_guard.disarm();
                     }
                     st_add(&ST_CLOSE, st_elapsed(st_exec_end));
+                    if let Some((schema, rows)) = client_rows {
+                        return Ok(StatementOutput::Done(DoneOutput::Rows { schema, rows }));
+                    }
                     return Ok(result);
                 }
                 Err(DbError::SerializationConflict)
@@ -1479,6 +1520,7 @@ impl Session {
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
         self.begin_call();
+        self.forget_origin();
         self.repair_pending_statement()?;
         self.execute_prepared_inner(stmt, args)
     }
@@ -1692,6 +1734,7 @@ impl Session {
         rows: &[Vec<Value>],
     ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
         self.begin_call();
+        self.forget_origin();
         use crate::prepared::StatementKind;
         if !matches!(stmt.describe().kind, StatementKind::Mutation) {
             return Err(crate::prepared::BatchFailure {
@@ -1955,7 +1998,11 @@ impl Session {
                     &layout,
                     &mut first_generated,
                 ) {
-                    Ok(affected) => affected_total = affected,
+                    // Plain inserts: every row is matched and changed.
+                    Ok(affected) => {
+                        affected_total = affected;
+                        counts_total = Some((affected, affected));
+                    }
                     Err(batch_failure) => failure = Some(batch_failure),
                 }
             } else {
@@ -2438,6 +2485,7 @@ impl Session {
             .returning
             .take()
             .map(std::cell::RefCell::new);
+        let returned_schema = std::cell::RefCell::new(Vec::new());
         let write_env = crate::dml::WriteEnv {
             storage: &engine.inner.storage,
             catalog: catalog_state,
@@ -2452,6 +2500,7 @@ impl Session {
             engine_id: engine.inner.engine_id,
             slots: env.slots,
             returning: returned.as_ref(),
+            returning_schema: &returned_schema,
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -2480,7 +2529,11 @@ impl Session {
                 .ok_or_else(|| DbError::Internal("multitable insert expected".into()))?;
                 stat_churn_out.extend(churn);
                 return Ok((
-                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Write {
+                        affected,
+                        matched: Some(affected),
+                        changed: Some(affected),
+                    }),
                     Vec::new(),
                 ));
             }
@@ -2770,7 +2823,7 @@ impl Session {
                     statement,
                     sequence_currval,
                 )?;
-                give_back(env, returned);
+                give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -2791,7 +2844,7 @@ impl Session {
                     &parsed.write_program,
                     sequence_currval,
                 )?;
-                give_back(env, returned);
+                give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -2811,7 +2864,7 @@ impl Session {
                     statement,
                     &parsed.write_program,
                 )?;
-                give_back(env, returned);
+                give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -2831,6 +2884,7 @@ impl Session {
                     merge,
                     sequence_currval,
                 )?;
+                give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -3233,11 +3287,18 @@ fn lock_new_writes(
 }
 
 /// Hand the collected `RETURNING` rows back to the caller that asked.
-fn give_back(env: &StatementEnv<'_>, returned: Option<std::cell::RefCell<Vec<Row>>>) {
+fn give_back(
+    env: &StatementEnv<'_>,
+    returned: Option<std::cell::RefCell<Vec<Row>>>,
+    schema: &std::cell::RefCell<Vec<ColumnMeta>>,
+) {
     if let Some(rows) = returned {
-        env.nested.borrow_mut().returning = Some(rows.into_inner());
+        let mut nested = env.nested.borrow_mut();
+        nested.returning = Some(rows.into_inner());
+        nested.returning_schema = schema.take();
     }
 }
+
 
 /// Whether the compiled batch driver must step aside because the insert target
 /// has triggers. A target that cannot be resolved also steps aside, so the

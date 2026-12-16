@@ -867,14 +867,39 @@ pub struct Span {
     pub end: u32,
 }
 
+/// A stored definition a condition left on its way to the outer caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionFrame {
+    /// `SCHEMA.NAME` of the definition.
+    pub definition: String,
+    /// The failing statement in the definition's stored source, when known.
+    pub span: Option<Span>,
+}
+
+/// How many nested definitions one diagnostic names.
+pub const MAX_DEFINITION_FRAMES: usize = 8;
+
+/// The text a renderer appends for the definitions not already named in
+/// `text`, innermost first.
+pub fn definition_suffix(text: &str, origin: &[DefinitionFrame]) -> String {
+    origin
+        .iter()
+        .map(|frame| format!(" in definition {}", frame.definition))
+        .filter(|label| !text.contains(label.as_str()))
+        .collect()
+}
+
 /// Where a condition surfaced. Batch row offsets are zero-based here and
 /// converted by the renderer that needs another convention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FaultContext {
     pub phase: Phase,
     /// Zero-based row offset within a batch or multi-row operation.
     pub row: Option<u64>,
     pub span: Option<Span>,
+    /// The stored definitions the condition came out of, innermost first and
+    /// bounded by [`MAX_DEFINITION_FRAMES`], whatever the condition is.
+    pub origin: Vec<DefinitionFrame>,
 }
 
 impl FaultContext {

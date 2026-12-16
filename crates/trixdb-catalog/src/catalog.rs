@@ -662,6 +662,11 @@ pub struct ProgramUnitDef {
     pub owner_id: u64,
     /// Per-object definition version (0 = legacy record).
     pub definition_version: u64,
+    /// The relations and units, as `(schema, name)`, the source named that
+    /// existed when it was stored. One that no longer resolves makes the unit
+    /// `INVALID` until it exists again.
+    #[serde(default)]
+    pub references: Vec<(String, String)>,
     /// The interpreter's compiled form of `source`.
     #[serde(skip)]
     pub compiled: crate::creation::CompiledSlot,
@@ -1492,6 +1497,17 @@ fn next_definition_version(version: u64) -> u64 {
 pub fn persist_table(txn: &mut Transaction, table: &TableDef) -> Result<(), DbError> {
     crate::upgrade::stamp_header_in_txn(txn)?;
     let mut record = table.clone();
+    stamp_owner(txn, &record.schema, &mut record.creation)?;
+    for column in &mut record.columns {
+        if let Some(creation) = &mut column.default_creation {
+            stamp_owner(txn, &record.schema, creation)?;
+        }
+    }
+    for check in &mut record.checks {
+        if let Some(creation) = &mut check.creation {
+            stamp_owner(txn, &record.schema, creation)?;
+        }
+    }
     record.definition_version = next_definition_version(table.definition_version);
     record.refresh_local_dependencies();
     let payload = crate::catalog_codec::encode_table(&record);
@@ -1513,6 +1529,25 @@ pub fn persist_table_dependencies(txn: &mut Transaction, table: &TableDef) {
     txn.put(0, key_codec::meta_table_catalog_key(record.id), payload);
 }
 
+/// Pin the user owning `schema` into a definition context that has no owner
+/// yet (G13.A). A context that has one keeps it.
+fn stamp_owner(
+    txn: &Transaction,
+    schema: &str,
+    creation: &mut crate::creation::CreationContext,
+) -> Result<(), DbError> {
+    if creation.owner_id != 0 {
+        return Ok(());
+    }
+    if let Some(bytes) = txn.get(0, &crate::principal::principal_key(schema))? {
+        let principal = crate::principal::decode_principal(&bytes)?;
+        if principal.kind == crate::principal::PrincipalKind::User {
+            creation.owner_id = principal.id;
+        }
+    }
+    Ok(())
+}
+
 pub fn delete_table_catalog_entry(txn: &mut Transaction, table: &TableDef) {
     txn.delete(0, key_codec::meta_table_catalog_key(table.id));
     txn.delete(
@@ -1530,6 +1565,7 @@ fn view_catalog_key(view_id: u32) -> Vec<u8> {
 pub fn persist_view(txn: &mut Transaction, view: &ViewDef) -> Result<(), DbError> {
     crate::upgrade::stamp_header_in_txn(txn)?;
     let mut record = view.clone();
+    stamp_owner(txn, &record.schema, &mut record.creation)?;
     let previous = match txn.get(0, &view_catalog_key(view.id))? {
         Some(bytes) => crate::catalog_codec::decode_view(&bytes)?.definition_version,
         None => 0,
@@ -1924,6 +1960,7 @@ fn table_extras_key(table_id: u32) -> Vec<u8> {
 
 pub fn persist_table_extras(
     txn: &mut Transaction,
+    schema: &str,
     table_id: u32,
     extras: &TableExtras,
 ) -> Result<(), DbError> {
@@ -1931,10 +1968,16 @@ pub fn persist_table_extras(
         txn.delete(0, table_extras_key(table_id));
     } else {
         crate::upgrade::stamp_header_in_txn(txn)?;
+        let mut record = extras.clone();
+        for column in record.columns.values_mut() {
+            if let Some(creation) = &mut column.generated_creation {
+                stamp_owner(txn, schema, creation)?;
+            }
+        }
         txn.put(
             0,
             table_extras_key(table_id),
-            crate::catalog_codec::encode_table_extras(extras),
+            crate::catalog_codec::encode_table_extras(&record),
         );
     }
     Ok(())

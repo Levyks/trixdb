@@ -14,7 +14,7 @@ Traces at code revision `e115b7c`, updated where the second round (`round2-ir`, 
 - `execute_statement` -> `dml::insert_tracked` / `update_tracked` / `delete_tracked` / `merge_tracked` -> `TableWriter` (statement-before, row locks, BEFORE ROW, virtual columns, NOT NULL, CHECK) -> `insert_row_effects_parts` -> `trixdb_executor::publish_visible_row`, `remove_visible_row` or `rewrite_visible_payload` -> rowstore -> AFTER ROW -> `TableWriter::finish` (`verify_written`, `apply_referential_actions`) -> statement-after.
 - `UPDATE`/`DELETE`, including their candidate access, compile once per cut in `mutation_program.rs::ProgramSlot`. Array `INSERT` uses the same row effects for trigger-free targets.
 - Settlement: `Session::commit_outcome` -> `TxnState::apply_event` -> `CommitSettlement.durable`; `TransactionGuard::commit` copies it. Unknown outcome settles the guard and still returns the error.
-- **Remaining.** `RETURNING` only as PL/SQL `INTO`; a guarded scope can be ended by SQL run through `CALL`.
+- **Client rows.** `RETURNING` outside stored code returns rows from `run_admitted`; a guarded scope refuses `COMMIT` and `ROLLBACK` from stored code. Over TNS, OUT binds are framed for python-oracledb thin only.
 
 ## C. Persistence and stored definitions
 

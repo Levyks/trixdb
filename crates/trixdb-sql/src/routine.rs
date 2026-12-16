@@ -478,4 +478,12 @@ impl PlsqlHost for ReadOnlyHost<'_> {
     fn leave_routine(&mut self) {
         self.frames.leave();
     }
+
+    fn note_origin(&mut self, frame: trixdb_core::DefinitionFrame) {
+        self.runtime.rights.output.note_origin(frame);
+    }
+
+    fn clear_origin(&mut self) {
+        self.runtime.rights.output.clear_origin();
+    }
 }

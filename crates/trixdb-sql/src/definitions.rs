@@ -47,6 +47,52 @@ pub(crate) fn column_expression(
         .get_or_try_init(key, || crate::dml::parse_default_expr(sql, config))
 }
 
+/// What a bound form of a table's stored expressions was built from. A
+/// definition being altered keeps its version until it is persisted, so a
+/// cached form is reused only when this still matches.
+#[derive(PartialEq)]
+struct BoundSource {
+    columns: Vec<(String, trixdb_core::DataType)>,
+    text: Vec<(String, String, CreationContext)>,
+}
+
+/// The bound form of `text` (name, source, context) over `table`, cached in
+/// the catalog under the table's version (G13.B). Only for expressions that
+/// bind from their creation context alone: checks and generated columns.
+pub(crate) fn bound_table_expressions<T: Send + Sync + 'static>(
+    catalog: &CatalogState,
+    key: DefinitionKey,
+    table: &TableDef,
+    text: Vec<(String, String, CreationContext)>,
+    build: impl Fn() -> Result<T, DbError>,
+) -> Result<Arc<T>, DbError> {
+    let source = BoundSource {
+        columns: table
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.data_type.clone()))
+            .collect(),
+        text,
+    };
+    let cached = catalog.definitions().get_or_try_init(key, || {
+        let bound = Arc::new(build()?);
+        Ok::<_, DbError>((source.clone_source(), bound))
+    })?;
+    if cached.0 == source {
+        return Ok(Arc::clone(&cached.1));
+    }
+    Ok(Arc::new(build()?))
+}
+
+impl BoundSource {
+    fn clone_source(&self) -> Self {
+        Self {
+            columns: self.columns.clone(),
+            text: self.text.clone(),
+        }
+    }
+}
+
 /// Relation names a query reads, without the names its own `WITH` clauses bind.
 #[derive(Default)]
 struct Relations {
@@ -130,9 +176,63 @@ fn resolve_view(
     }
 }
 
-/// Whether every relation the view reaches exists on this cut.
-pub(crate) fn view_is_valid(catalog: &CatalogState, view: &ViewDef) -> bool {
-    resolve_view(catalog, view, 0, &mut Vec::new())
+/// Whether every relation the view reaches exists on this cut and its stored
+/// query still binds to the columns the view declares.
+pub(crate) fn view_is_valid(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
+    resolve_view(ctx.catalog, view, 0, &mut Vec::new()) && view_binds(ctx, view)
+}
+
+/// Bind the view as a query would, without opening any operator.
+fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
+    let Ok(parsed) = view_statement(ctx.catalog, view) else {
+        return false;
+    };
+    let Statement::Query(query) = &parsed.statement else {
+        return false;
+    };
+    let config = view.creation.caller_binding_config(ctx.session);
+    let frozen = Arc::new(trixdb_storage::FrozenReadView::capture(ctx.txn));
+    let view_path = [(view.schema.clone(), view.name.clone())];
+    let read = crate::planner::ReadContext {
+        txn: ctx.txn,
+        frozen: &frozen,
+        catalog: ctx.catalog,
+        config: &config,
+        binds: &[],
+        layout: &parsed.bind_layout,
+        partition_trace: None,
+        explain_only: true,
+        view_path: &view_path,
+        instr: None,
+        cancel: ctx.cancel.clone(),
+        subquery_outer: None,
+        outer_used_out: None,
+        storage: None,
+        catalog_pin: ctx.catalog_pin.clone(),
+        pending_stat_churn: None,
+        for_update: None,
+        cte_rows: &[],
+        rights: ctx.rights.definer(&view.schema),
+        slots: None,
+    };
+    let usage = crate::planner::analyze_query_column_usage(query, config.dialect);
+    match crate::planner::bind::bind_query_template(query, &read, &usage) {
+        Ok(Some(bound)) => {
+            bound.output_schema.len() == view.columns.len()
+                && bound
+                    .output_schema
+                    .iter()
+                    .zip(&view.columns)
+                    .all(|(runtime, stored)| runtime.data_type == stored.data_type)
+        }
+        // A shape that binds only with execution values cannot be judged here.
+        Ok(None) => true,
+        Err(_) => {
+            // The status answers the failure; no later diagnostic names it.
+            ctx.rights.output.clear_origin();
+            false
+        }
+    }
 }
 
 /// The base tables a view being created depends on.
@@ -190,8 +290,95 @@ pub(crate) fn unit_tables(
     found
 }
 
-/// Whether a stored unit compiles, and a trigger's table still exists.
+/// Whether `name` in `schema` is a relation, sequence or callable unit.
+fn object_exists(catalog: &CatalogState, schema: &str, name: &str) -> bool {
+    let (target_schema, target_name) = catalog.resolve_object_name(schema, name);
+    catalog.table(&target_schema, &target_name).is_some()
+        || catalog.view(&target_schema, &target_name).is_some()
+        || [
+            ProgramUnitKind::Procedure,
+            ProgramUnitKind::Function,
+            ProgramUnitKind::PackageSpec,
+        ]
+        .into_iter()
+        .any(|kind| {
+            catalog
+                .program_unit(&target_schema, kind, &target_name)
+                .is_some()
+        })
+}
+
+/// The relations and units a program unit's text names that exist now. Only
+/// relation positions (`FROM`, `JOIN`, `INTO`, `UPDATE`, `DELETE`, `%TYPE`)
+/// and call positions count, so a variable spelled like an object does not.
+pub(crate) fn unit_references(
+    catalog: &CatalogState,
+    source: &str,
+    creation: &CreationContext,
+) -> Vec<(String, String)> {
+    let Ok(tokens) = Tokenizer::new(&OracleDialect {}, source).tokenize() else {
+        return Vec::new();
+    };
+    let tokens: Vec<Token> = tokens
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    let name = |token: Option<&Token>| match token {
+        Some(Token::Word(word)) if word.quote_style.is_some() => Some(word.value.clone()),
+        Some(Token::Word(word)) => Some(word.value.to_uppercase()),
+        _ => None,
+    };
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let Some(first) = name(tokens.get(at)) else {
+            at += 1;
+            continue;
+        };
+        let mut parts = vec![first];
+        let mut end = at + 1;
+        while matches!(tokens.get(end), Some(Token::Period))
+            && let Some(part) = name(tokens.get(end + 1))
+        {
+            parts.push(part);
+            end += 2;
+        }
+        let before = at.checked_sub(1).and_then(|at| name(tokens.get(at)));
+        let relation = matches!(
+            before.as_deref(),
+            Some("FROM" | "JOIN" | "INTO" | "UPDATE" | "DELETE")
+        ) || matches!(tokens.get(end), Some(Token::Mod));
+        let call = matches!(tokens.get(end), Some(Token::LParen | Token::SemiColon));
+        if relation || call || parts.len() > 1 {
+            // `object`, `schema.object`, `package.member`, `table.column%TYPE`.
+            let mut candidates = vec![(creation.schema.clone(), parts[0].clone())];
+            if let Some(second) = parts.get(1) {
+                candidates.push((parts[0].clone(), second.clone()));
+            }
+            for (schema, object) in candidates {
+                let reference = (schema, object);
+                if object_exists(catalog, &reference.0, &reference.1)
+                    && !found.contains(&reference)
+                {
+                    found.push(reference);
+                }
+            }
+        }
+        at = end;
+    }
+    found
+}
+
+/// Whether a stored unit compiles, everything it named when stored still
+/// exists, and a trigger's table still exists.
 pub(crate) fn unit_is_valid(catalog: &CatalogState, unit: &Arc<ProgramUnitDef>) -> bool {
+    if !unit
+        .references
+        .iter()
+        .all(|(schema, name)| object_exists(catalog, schema, name))
+    {
+        return false;
+    }
     match unit.kind {
         ProgramUnitKind::Trigger => crate::trigger::header(unit).is_ok_and(|header| {
             let (schema, name) = match header.table.as_slice() {

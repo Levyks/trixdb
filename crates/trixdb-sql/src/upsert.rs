@@ -125,6 +125,7 @@ pub(crate) fn apply(
     partition: trixdb_core::PartitionId,
     row: &[Value],
     removed: &mut u64,
+    updated: &mut Option<Vec<Value>>,
 ) -> Result<Option<u64>, DbError> {
     let table = std::sync::Arc::clone(writer.table());
     while let Some(found) = find_conflicting_row(txn, env.catalog, &table, partition, row)? {
@@ -136,7 +137,7 @@ pub(crate) fn apply(
                 *removed += 1;
             }
             Upsert::Update(assignments) => {
-                return update(txn, env, writer, found, row, assignments).map(Some);
+                return update(txn, env, writer, found, row, assignments, updated).map(Some);
             }
         }
     }
@@ -150,6 +151,7 @@ fn update(
     found: ConflictingRow,
     rejected: &[Value],
     assignments: &[(usize, BoundExpr)],
+    updated: &mut Option<Vec<Value>>,
 ) -> Result<u64, DbError> {
     let table = std::sync::Arc::clone(writer.table());
     let mut combined = found.values.clone();
@@ -166,7 +168,7 @@ fn update(
         return Ok(0);
     }
     let assigned: Vec<usize> = assignments.iter().map(|(column, _)| *column).collect();
-    writer.update(
+    *updated = Some(writer.update(
         txn,
         env,
         found.partition,
@@ -174,6 +176,6 @@ fn update(
         &found.values,
         new_values,
         &assigned,
-    )?;
+    )?);
     Ok(2)
 }

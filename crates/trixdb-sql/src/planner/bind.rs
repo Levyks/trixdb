@@ -2188,12 +2188,19 @@ fn bind_table_factor<'t>(
             cte_rows: &[],
             // A view runs with its owner's rights: stored functions in its
             // body need EXECUTE for the owner, not for the caller.
-            rights: ctx.rights.definer(&view.schema),
+            rights: ctx.rights.view_frame(&view)?,
             slots: None,
         };
         let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect);
         let Some(inner) = bind_query_impl(query, &child_ctx, &view_usage, binder.defer_binds)
-            .map_err(|error| invalid_view_error(&view, error))?
+            .map_err(|error| {
+                // Every kind of failure names the view it came out of.
+                ctx.rights.output.note_origin(trixdb_core::DefinitionFrame {
+                    definition: view.qualified_name(),
+                    span: None,
+                });
+                invalid_view_error(&view, error)
+            })?
         else {
             binder.template_uncacheable = true;
             return Ok(None);

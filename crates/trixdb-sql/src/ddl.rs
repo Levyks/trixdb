@@ -696,7 +696,7 @@ pub fn create_table_with_hints(
     crate::constraints::define(&mut table, declared, catalog, config)?;
     crate::catalog::ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
-    persist_table_extras(txn, table.id, &table_extras)?;
+    persist_table_extras(txn, &table.schema, table.id, &table_extras)?;
 
     // Oracle allows one or more explicit range partitions before the interval
     // transition point. Their physical files are registered in the same
@@ -1191,7 +1191,7 @@ pub fn create_table_as_select(
         columns: BTreeMap::new(),
         materialized_query: None,
     };
-    persist_table_extras(txn, table.id, &extras)?;
+    persist_table_extras(txn, &table.schema, table.id, &extras)?;
 
     let mut initial_partitions = Vec::new();
     if let Some(clause) = partition_clause
@@ -1333,7 +1333,7 @@ pub fn create_materialized_view(
         columns: BTreeMap::new(),
         materialized_query: Some(query_sql),
     };
-    persist_table_extras(txn, built.id, &extras)?;
+    persist_table_extras(txn, &built.schema, built.id, &extras)?;
     Ok(())
 }
 
@@ -1632,7 +1632,7 @@ pub fn create_index(
         index_column.column.expr = Expr::Identifier(Ident::with_quote('"', hidden));
     }
     if extras_changed {
-        persist_table_extras(txn, table.id, &extras)?;
+        persist_table_extras(txn, &table.schema, table.id, &extras)?;
     }
     let columns = resolve_index_columns_with_direction(&table, &lowered_columns, config)?;
     if create.unique {
@@ -2885,7 +2885,7 @@ pub fn alter_table(
     }
     if modified_table {
         persist_table(txn, &table)?;
-        persist_table_extras(txn, table.id, &extras)?;
+        persist_table_extras(txn, &table.schema, table.id, &extras)?;
     }
     Ok(dropped_partitions)
 }
@@ -2967,7 +2967,7 @@ pub fn alter_table_oracle(
         }
     }
     persist_table(txn, &table)?;
-    persist_table_extras(txn, table.id, &extras)?;
+    persist_table_extras(txn, &table.schema, table.id, &extras)?;
     Ok(dropped_partitions)
 }
 
@@ -4564,6 +4564,7 @@ pub fn execute_oracle_ddl_command(
                     .map(|spec| spec.rights)
                     .unwrap_or(crate::catalog::RightsPolicy::Definer),
             };
+            let references = crate::definitions::unit_references(catalog, source, &creation);
             // Only a user principal can be a definer; the embedded owner's
             // schemas have none.
             let owner_id = catalog
@@ -4581,6 +4582,7 @@ pub fn execute_oracle_ddl_command(
                     rights,
                     owner_id,
                     definition_version: 0,
+                    references,
                     compiled: Default::default(),
                 },
             )?;

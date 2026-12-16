@@ -23,11 +23,12 @@ pub fn render(fault: &Fault, profile: &OracleProfile) -> Diagnostic {
 }
 
 /// Render a condition surfaced in `context` for an Oracle client.
-pub fn diagnose(error: &DbError, _context: &FaultContext, _profile: &OracleProfile) -> Diagnostic {
+pub fn diagnose(error: &DbError, context: &FaultContext, _profile: &OracleProfile) -> Diagnostic {
     // Oracle batch-error offsets are zero-based like the context row, so the
     // row needs no conversion; the TNS protocol reports it separately from the
     // text, not inside it.
-    let (code, text) = classify(error);
+    let (code, mut text) = classify(error);
+    text.push_str(&trixdb_core::definition_suffix(&text, &context.origin));
     Diagnostic {
         vendor: Vendor::Oracle,
         code,

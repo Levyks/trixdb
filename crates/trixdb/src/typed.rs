@@ -4,7 +4,7 @@
 use trixdb_core::domain::Domain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Decimal, OwnedBind, Row, Value};
 use trixdb_engine::{
-    BoundParam, FetchLimits, FetchedBatch, QueryCursor, Session, StatementRef,
+    BoundParam, FetchLimits, FetchedBatch, Outcome, QueryCursor, Session, StatementRef,
 };
 
 /// Borrowed reference to one canonical cell value or bound value (G19.A).
@@ -421,11 +421,14 @@ macro_rules! params_bound {
     };
 }
 
-/// Input accepted by the typed statement and query helpers (G19.A/C).
+/// Input accepted by the typed statement and query helpers (G19.A/B/C).
 ///
-/// Only `Value` has an array-reference implementation, so the empty literal
-/// `&[]` infers without annotation. Pass other bind kinds as a `Vec` (the
-/// `params!` and `params_bound!` forms) or an explicit slice.
+/// Positional parameters come as a tuple (`(1_i64, "a")`), an array of one
+/// Rust type (`[1_i64, 2]`), a slice or `Vec` of one Rust type, the `params!`
+/// and `params_bound!` vectors, or canonical [`Value`]s. Only `Value` has an
+/// array-reference implementation, so the empty literal `&[]` infers without
+/// annotation; pass other references as a slice (`&ids[..]`). Borrowed input
+/// is copied once into the execution frame.
 pub trait BindParams {
     fn into_bound_params(self) -> Vec<BoundParam>;
 }
@@ -504,6 +507,68 @@ impl BindParams for &Vec<Value> {
         self.as_slice().into_bound_params()
     }
 }
+
+/// Rust element types of typed arrays, slices and vectors. `Value`,
+/// `OwnedBind` and `BoundParam` collections have their own implementations.
+pub trait TypedBind: ToParam {}
+
+macro_rules! typed_binds {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl TypedBind for $ty {})+
+    };
+}
+typed_binds!(
+    i8, i16, i32, i64, u8, u16, u32, u64, f64, bool, &str, String, &[u8], Vec<u8>, Decimal,
+);
+impl TypedBind for Param<'_> {}
+
+impl<T: TypedBind> BindParams for &[T] {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.iter()
+            .map(|value| value.to_param().to_bound_param())
+            .collect()
+    }
+}
+
+impl<T: TypedBind, const N: usize> BindParams for [T; N] {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.as_slice().into_bound_params()
+    }
+}
+
+impl<T: TypedBind> BindParams for Vec<T> {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        self.as_slice().into_bound_params()
+    }
+}
+
+impl BindParams for () {
+    fn into_bound_params(self) -> Vec<BoundParam> {
+        Vec::new()
+    }
+}
+
+macro_rules! tuple_binds {
+    ($($name:ident : $index:tt),+) => {
+        impl<$($name: ToParam),+> BindParams for ($($name,)+) {
+            fn into_bound_params(self) -> Vec<BoundParam> {
+                vec![$(self.$index.to_param().to_bound_param()),+]
+            }
+        }
+    };
+}
+tuple_binds!(A: 0);
+tuple_binds!(A: 0, B: 1);
+tuple_binds!(A: 0, B: 1, C: 2);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10);
+tuple_binds!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10, L: 11);
 
 /// Typed extraction from a borrowed cell value (G19.A/B).
 pub trait FromCell<'r>: Sized {
@@ -810,6 +875,38 @@ impl LendingCursor {
 
     pub fn close(self) -> Result<(), DbError> {
         self.inner.close()
+    }
+}
+
+/// Run one `INSERT`, `UPDATE`, `DELETE` or `MERGE` with a `RETURNING` clause and
+/// return its rows, one per written row. The Oracle OUT bind form
+/// `RETURNING a, b INTO :x, :y` is accepted: pass values for the input binds
+/// only, and read the OUT binds as the columns of each row, in order.
+pub fn execute_returning<'a, S, P>(
+    session: &mut Session,
+    statement: S,
+    params: P,
+) -> Result<Vec<OwnedRow>, DbError>
+where
+    S: Into<StatementRef<'a>>,
+    P: BindParams,
+{
+    let binds = params.into_bound_params();
+    match session
+        .execute_statement_ref(statement.into(), &binds)?
+        .outcome
+    {
+        Outcome::Rows(cursor) => {
+            let schema = cursor.schema().to_vec();
+            Ok(cursor
+                .into_rows()?
+                .into_iter()
+                .map(|row| OwnedRow::new(schema.clone(), row))
+                .collect())
+        }
+        _ => Err(DbError::TypeMismatch(
+            "execute_returning requires a statement with RETURNING".into(),
+        )),
     }
 }
 

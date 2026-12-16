@@ -29,6 +29,8 @@ impl CreationContextExt for CreationContext {
                 time_zone_minutes: config.time_zone_minutes,
                 time_zone_region: config.time_zone_region.clone(),
             },
+            // The catalog stamps the owner when the record is persisted.
+            owner_id: 0,
         }
     }
 

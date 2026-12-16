@@ -69,10 +69,18 @@ impl Session {
         // One cancellation generation covers the whole block; a block run by
         // EXECUTE IMMEDIATE shares its caller's.
         let outer = self.block_cancel.clone();
+        if outer.is_none() {
+            self.function_output.clear_origin();
+        }
         let (cancel, slot_guard) = match &outer {
             Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
             None => self.open_statement_cancel()?,
         };
+        // A guarded scope must survive a failing block, so the block savepoint
+        // is taken even when the guard has run no statement yet.
+        if self.guarded() {
+            self.ensure_txn()?;
+        }
         let started_in = self.txn.as_ref().map(|txn| txn.txn_id());
         if started_in.is_some() {
             self.savepoint(BLOCK_SAVEPOINT)?;
@@ -282,6 +290,14 @@ impl PlsqlHost for SessionHost<'_> {
 
     fn leave_routine(&mut self) {
         self.session.pop_frame();
+    }
+
+    fn note_origin(&mut self, frame: trixdb_core::DefinitionFrame) {
+        self.session.function_output.note_origin(frame);
+    }
+
+    fn clear_origin(&mut self) {
+        self.session.function_output.clear_origin();
     }
 
     fn materialized_view(&mut self, name: &str) -> Result<(String, String), DbError> {

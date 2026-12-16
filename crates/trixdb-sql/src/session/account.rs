@@ -277,6 +277,8 @@ impl Session {
                 "cannot reset a session while a cursor shares its instrumentation".into(),
             ));
         }
+        // A guard that was leaked rather than dropped is recovered here.
+        self.guard_scope = None;
         self.rollback()?;
         self.txn_scope.apply_event(trixdb_core::TxnEvent::Reset)?;
         // Rebuild every mutable language/identity/display/last-result value

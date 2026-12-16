@@ -163,6 +163,38 @@ fn restore_bind_names(name: &str, labels: &[(usize, String)]) -> String {
     out
 }
 
+fn returns_without_into(sql: &str) -> bool {
+    sql.to_ascii_uppercase().contains("RETURNING")
+        && trixdb_sql::parser::parse_statement(sql, trixdb_core::Dialect::Oracle)
+            .is_ok_and(|parsed| parsed.has_returning())
+}
+
+/// The OUT binds of a `RETURNING ... INTO` statement: for each bind, the value
+/// of every written row.
+fn returning_reply(cursor: QueryCursor, caps: DescribeCaps) -> Result<Reply> {
+    // OUT binds carry values inline, never LOB locators.
+    let caps = DescribeCaps {
+        lob_locators: false,
+        ..caps
+    };
+    let encoders = cursor
+        .schema()
+        .iter()
+        .map(|column| ColumnEncoder::new(column, caps))
+        .collect::<Result<Vec<_>>>()?;
+    let rows = cursor.into_rows().map_err(db_error)?;
+    let mut by_bind: Vec<Vec<Option<Vec<u8>>>> = encoders.iter().map(|_| Vec::new()).collect();
+    for row in &rows {
+        for ((values, value), encoder) in by_bind.iter_mut().zip(&row.values).zip(&encoders) {
+            values.push(encoder.encode(value)?);
+        }
+    }
+    Ok(Reply::Returning {
+        affected: rows.len() as u64,
+        by_row: by_bind,
+    })
+}
+
 fn build_typed_reply<R: AsyncRuntime>(
     outcome: Outcome,
     caps: DescribeCaps,
@@ -545,10 +577,21 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         let statements = Arc::clone(&self.statements);
         let claims = Arc::clone(&self.claims);
 
+        // `RETURNING ... INTO :out`: the OUT binds take no input value, and the
+        // engine answers with one column per OUT bind.
+        let out_binds = tnswire::wire::split_returning_into(&sql).map(|split| split.out_bind_count);
+        let input_slots = layout.slots.saturating_sub(out_binds.unwrap_or(0));
+        // Oracle clients receive returned values through OUT binds only.
+        if out_binds.is_none() && returns_without_into(&sql) {
+            return Err(db_error(trixdb_core::DbError::Unsupported(
+                "RETURNING without INTO".into(),
+            )));
+        }
+
         match request.input {
             Input::Single(values) => {
                 let client_bind_count = values.len();
-                let values = values[..values.len().min(layout.slots)]
+                let values = values[..values.len().min(input_slots)]
                     .iter()
                     .map(bind_to_value)
                     .collect::<Result<Vec<_>>>()?;
@@ -584,17 +627,25 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         let executed = session.run_cancellable(worker_token.request(), |session| {
                             session.execute(&sql, &values)
                         });
-                        let reply = match executed.map_err(db_error) {
-                            Ok(execution) => build_typed_reply(
-                                execution.outcome,
-                                describe,
-                                client_bind_count,
-                                &bind_labels,
-                                &runtime_for_reply,
-                                &workers,
-                                limits,
-                                &claims_for_reply,
-                            ),
+                        let executed = executed.map_err(|error| {
+                            crate::convert::db_fault(error, session.last_fault_context())
+                        });
+                        let reply = match executed {
+                            Ok(execution) => match execution.outcome {
+                                Outcome::Rows(cursor) if out_binds.is_some() => {
+                                    returning_reply(cursor, describe)
+                                }
+                                outcome => build_typed_reply(
+                                    outcome,
+                                    describe,
+                                    client_bind_count,
+                                    &bind_labels,
+                                    &runtime_for_reply,
+                                    &workers,
+                                    limits,
+                                    &claims_for_reply,
+                                ),
+                            },
                             Err(e) => Err(e),
                         };
                         if reply.is_ok() && auto_commit {

@@ -2,20 +2,20 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage` and `round2-wire` were merged and reconciled. 45 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `c484b19` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
+**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire` and `round2-lang` were merged and reconciled. 50 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `c484b19` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
 
 ## Final state of the source pass
 
 **Nothing in this campaign was compiled, built, formatted, tested, benchmarked, served or checked by script.** A checked box means implemented, reached from a production caller and read in source. It is not runtime evidence. The per-assignment reports in [reports](reports/) are kept as claims; where they disagree with a box or a gap line, this record decides.
 
-- **Checked.** 45 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 27 of the other 52: G05.A-C, G07.D, G10.A-C, G11.A-D, G12.A-D, G17.A, G17.D, G18.A, G18.B, G19.C, G19.D, G20.A, G20.C, F1-F4.
-- **Still open from the `cd6c484` handoff.** G18.C, G19.B. G05.C, G11.C and G20.C were closed by the second round.
-- **Merge review.** G07.B (no span on the TNS socket write) and G20.B (LOB locators for compact thin clients only) are unchecked; see their gap lines.
+- **Checked.** 50 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 32 of the other 52: G05.A-C, G07.D, G10.A-C, G11.A-D, G12.A-D, G13.C, G17.A-D, G18.A-C, G19.B-D, G20.A, G20.C, F1-F4.
+- **Still open from the `cd6c484` handoff.** None. G18.C and G19.B were closed by the round-two language pass; G05.C, G11.C and G20.C by the earlier round-two merges.
+- **Merge review.** G07.B (no span on the TNS socket write), G13.A, G13.B, G19.A and G20.B (LOB locators for compact thin clients only) are unchecked; see their gap lines.
 - **Earlier approvals.** None reopened. G09.C needed a repair (e115b7c). The 4x and G06 approvals were not re-reviewed line by line.
 - **Pre-G08 revision.** `b773fc0`, with `bench/patches/build-fix-principal-name.patch` and `bench/patches/tools/pre-g08-api.patch`; never built.
 - **Sibling.** `../tnswire`, local branch `trixdb-v2`, commit `c484b19` required (LOB locators and chunked reads; includes `98d81f4`, `ServerConfig::write_timeout` and unarmed `CancelToken`). Not pushed.
 - **Lockfiles.** `Cargo.lock` and `bench/Cargo.lock` do not match the manifests (new crates, dependency edges and the vendored `vendor/opensrv-mysql` path dependency), so `--locked` commands fail until they are regenerated.
-- **Unresolved risks.** (1) No code since `6e61bfe` has been type-checked, so expect compile errors in several crates, most likely around moved modules, async `Send` bounds and borrows. (2) Behavior changes unconfirmed against vendors: `MERGE`/`INSERT ALL` fire triggers, parent-key `UPDATE` no longer cascades deletes, defaults and views follow the caller's NLS settings, views bind as templates. (3) `Domain::enforce` refuses values the old code passed through; reopen of existing data is unexercised. (4) The catalog copy upgrade builds the whole copy in one in-memory transaction, so a store larger than memory cannot be upgraded; it has never run on a real store. (5) `graph-exceptions.json` is unverified. (6) Partitioned inserts repeat partition creation per row (known engine defect). (7) The round-two merge was reconciled by reading only: the statement registries charge an estimate against a 16 MiB default.
+- **Unresolved risks.** (1) No code since `6e61bfe` has been type-checked, so expect compile errors in several crates, most likely around moved modules, async `Send` bounds and borrows. (2) Behavior changes unconfirmed against vendors: `MERGE`/`INSERT ALL` fire triggers, parent-key `UPDATE` no longer cascades deletes, defaults and views follow the caller's NLS settings, views bind as templates. (3) `Domain::enforce` refuses values the old code passed through; reopen of existing data is unexercised. (4) The catalog copy upgrade builds the whole copy in one in-memory transaction, so a store larger than memory cannot be upgraded; it has never run on a real store. (5) `graph-exceptions.json` is unverified. (6) Partitioned inserts repeat partition creation per row (known engine defect). (7) The round-two merges were reconciled by reading only. (8) The statement registries charge an estimate against a 16 MiB default.
 - **First stabilization action.** Regenerate the lockfiles, then a watchdog-wrapped workspace type-check of all targets with `test-support`, then the `trixdb-sql` integration binaries including `g09_vendor_guard`, then both server crates with the sibling above. Keep the three round lines OPEN until those pass.
 
 ## Checkpoint handoff at `cd6c484` (history, superseded by the final state)
@@ -243,11 +243,14 @@ Items that need a live reference run before they can be claimed; until then they
 ## [G13 — Persist executable definition contexts](../G13.md)
 
 - [ ] **G13.A** Definition settings and provenance
-  - Gap: views, checks and defaults persist no stable owner id (definer is found by schema name), and legacy program units are assumed Oracle.
+  - Gap: records written before owner ids, including those copied verbatim by the G11 upgrade, keep owner 0 and resolve the definer by schema name until rewritten. New writes stamp table, default, check, view and generated-column contexts (`catalog.rs::stamp_owner`); program units keep `owner_id` and `references`. Legacy raw-source units decode as Oracle.
 - [ ] **G13.B** Stored name resolution and rights
-  - Gap: bound views, defaults and unit bodies are not cached by object version and dependency key, errors carry no origin spans, and view column drift or missing unit references are not reported `INVALID`.
-- [ ] **G13.C** Nested invocation and shared state
-  - Gap: the bounded cause chain is attached only to `Oracle`, `PlsqlCompile` and `InvalidObject` errors; other nested failures carry no origin.
+  - Gap: view failures name the view without a source range; check, default and generated-column bind failures name no definition; defaults are bound on every statement (they read the caller's formats and the clock), not cached by version. Bound checks and generated columns are cached by table version, drifted views and dropped references report INVALID, and unit and trigger failures carry the statement range (`g13_origin.rs`, unrun).
+- [x] **G13.C** Nested invocation and shared state
+  - Path Every host notes the definitions an unhandled failure leaves (`PlsqlHost::note_origin`, bounded by `MAX_DEFINITION_FRAMES`) -> `Session::last_fault_context().origin` -> both renderers append them for any condition; handled failures clear them.
+  - Previous The chain was appended only to `Oracle`, `PlsqlCompile` and `InvalidObject` messages.
+  - Witness `nested_failures_name_their_definitions` (`g13_origin.rs`), unrun. The embedded `DbError` itself is unchanged; the chain travels in the fault context.
+  - Review 07a66ab SOURCE crates/trixdb-sql/src/plsql.rs report_origin
 
 ## [G14 — Extract both SQL frontends](../G14.md)
 
@@ -287,10 +290,16 @@ Items that need a live reference run before they can be claimed; until then they
   - Previous The scan predicate was used only for access selection, so residual-failing rows were written.
   - Witness `update_and_delete_apply_the_residual_predicate` in `crates/trixdb/tests/g12_g17_mutation.rs`, unrun. MySQL assigns left to right, Oracle from the old row.
   - Review 938398f SOURCE crates/trixdb-sql/src/dml.rs update_tracked
-- [ ] **G17.B** Ordered effects, constraints and triggers
-  - Gap: `RETURNING` works only as PL/SQL single-row `INTO` (client SQL, `MERGE`, upsert, view and `INSERT ... SELECT` forms are refused) and uniqueness is checked row by row.
-- [ ] **G17.C** Restart, undo and safe replay
-  - Gap: restart and batch undo are implemented, but no case exercises sequence values or trigger output across a READ COMMITTED restart, `INSERT` and `MERGE` now report matched/changed (fa89347).
+- [x] **G17.B** Ordered effects, constraints and triggers
+  - Path Client `INSERT`/`UPDATE`/`DELETE`/`MERGE` with `RETURNING` (upsert and `INSERT ... SELECT` included) -> `session/execute.rs::run_admitted` returns the stored, trigger-adjusted images as rows -> facade `execute_returning`; TNS `RETURNING ... INTO` is stripped in `parser.rs` and answered as `Reply::Returning` -> Oracle `UPDATE`/`MERGE` check primary and unique keys at statement end (`TableWriter::defer_uniqueness`), MySQL per row.
+  - Previous `RETURNING` only as PL/SQL `INTO`; uniqueness row by row in both dialects.
+  - Witness `crates/trixdb/tests/g17_returning.rs`, unrun. Limits: `tnswire` frames OUT binds for python-oracledb thin only and refuses other drivers before execution; array execution with `RETURNING` and `INSTEAD OF` views are refused. During a key-changing Oracle `UPDATE`, row triggers that read the updated table do not see the pending rows (Oracle raises ORA-04091).
+  - Review 4b801c9 SOURCE crates/trixdb-sql/src/dml.rs store_deferred
+- [x] **G17.C** Restart, undo and safe replay
+  - Path `insert_tracked` and `merge_tracked` return `DmlCounts` -> `DoneOutput::Write` -> `MutationResult.matched` / `changed`; for MySQL `ON DUPLICATE KEY UPDATE` and `REPLACE` these are the `CLIENT_FOUND_ROWS` and default affected-row values, not row counts; restart and batch undo as before.
+  - Previous `INSERT`, `INSERT ALL` and `MERGE` reported no matched or changed counts.
+  - Witness `crates/trixdb/tests/g17_restart.rs` (trigger writes undone and sequence values kept across a READ COMMITTED restart; timing based), unrun.
+  - Review 90d0b01 SOURCE crates/trixdb-sql/src/dml.rs DmlCounts
 - [x] **G17.D** All mutation entry points share the pipeline
   - Path text, prepared, `MERGE`, `INSERT ALL`, upsert, view, trigger-body and referential writes go through `TableWriter`; the array `INSERT` drivers call the same `insert_row_effects_parts` and `verify_written` and are used only for trigger-free targets. Referential actions: `TableWriter::finish` -> `apply_referential_actions`.
   - Previous `constraints::release_children` physical cascades, global trigger refusals and duplicate write sequences are removed.
@@ -309,15 +318,21 @@ Items that need a live reference run before they can be claimed; until then they
   - Previous `SessionOptions`, infallible constructors and a second guard scope counter.
   - Witness Compile-fail doctests pin exclusive borrow and non-`Clone` session; unrun.
   - Review de497d9 SOURCE crates/trixdb/src/lib.rs session_verified
-- [ ] **G18.C** Guarded transactions and savepoints
-  - Gap: a guarded scope can still be ended from SQL (MySQL `CALL` of a committing unit, `SET @a = 1, autocommit = 1`), `SavepointGuard` cannot nest and its `release` does not release the savepoint. Reopens the `89d2d05` claim.
+- [x] **G18.C** Guarded transactions and savepoints
+  - Path `TransactionGuard::begin` -> `Session::begin_guarded_transaction`; while that scope is active `commit`, `rollback`, `START TRANSACTION`, autocommit and implicit-commit DDL are refused from SQL, stored code and the raw API (`refuse_if_guarded`); `SavepointGuard` nests and `release` releases.
+  - Previous Only the statement text was classified, so `CALL` of a committing unit ended the scope; `release` did nothing.
+  - Witness `crates/trixdb/tests/g18_guard.rs`, unrun. A leaked (`mem::forget`) guard is recovered by `Session::reset`.
+  - Review cdb3c41 SOURCE crates/trixdb-sql/src/session/mod.rs refuse_if_guarded
 
 ## [G19 — Implement typed parameters and results](../G19.md)
 
 - [ ] **G19.A** Typed bind layout and borrowed values
-  - Gap: the declared bind type is validated and then dropped, so execution and describe see the canonical `Value` (a bare projected bind is described as text).
-- [ ] **G19.B** Parameter shapes and retention
-  - Gap: no tuple `BindParams` and no typed slice/array forms beyond `Value`. Reopens the `89d2d05` claim.
+  - Gap: a declared type or typed-NULL domain reaches result descriptors only for a bind projected unchanged by a single prepared `SELECT` before any wildcard (`declared_projection_types`). Expressions over binds, set operations and `RETURNING` type from the canonical value, so date and NULL-domain information can be lost; `describe` before execution cannot type a bare projected bind.
+- [x] **G19.B** Parameter shapes and retention
+  - Path `BindParams` for tuples (to 12), arrays, slices and vectors of one type, `params!`, `params_bound!` and explicit `Param` -> copied once into `BoundParam`.
+  - Previous No tuple or typed collection forms.
+  - Witness `tuples_arrays_and_slices_bind_positionally`, unrun. Array references are accepted only for `Value`, so `&[]` still infers.
+  - Review 49467f3 SOURCE crates/trixdb/src/typed.rs tuple_binds
 - [x] **G19.C** Result classification and cardinality
   - Path `typed::{query_one,query_optional,query_scalar,query_optional_scalar}` -> `query_statement_ref` -> `Session::query`/`query_prepared_bound` (row-only preflight), pulling one extra row; `OwnedRowIter` and `LendingCursor::next_ref`.
   - Previous Tuple-returning helpers in `lib.rs`.

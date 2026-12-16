@@ -236,6 +236,7 @@ impl Session {
             ));
         }
         self.repair_pending_statement()?;
+        self.refuse_if_guarded()?;
         // MySQL semantics: START TRANSACTION implicitly commits any active
         // transaction. The commit finishing the transaction returns the
         // scope to Idle; the explicit scope begins only if that succeeds.
@@ -301,6 +302,7 @@ impl Session {
     pub fn commit_outcome(&mut self) -> Result<CommitSettlement, DbError> {
         self.begin_call();
         self.repair_pending_statement()?;
+        self.refuse_if_guarded()?;
         self.txn_isolation = None;
         self.txn_read_only = false;
         let Some(mut txn) = self.txn.take() else {
@@ -537,6 +539,14 @@ impl Session {
 
     pub fn rollback(&mut self) -> Result<(), DbError> {
         self.begin_call();
+        self.refuse_if_guarded()?;
+        self.rollback_scope()
+    }
+
+    /// Discard the transaction. Callers that must not be refused by a guard
+    /// (a dead identity) use this directly; the guard then finds its scope
+    /// gone.
+    pub(super) fn rollback_scope(&mut self) -> Result<(), DbError> {
         if let Some(error) = self.fenced_session_error() {
             return Err(error);
         }

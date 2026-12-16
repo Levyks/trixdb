@@ -548,6 +548,9 @@ pub(crate) fn authorize(
             let (schema, name) = qualified(&relation_target(&merge.table)?, context);
             let (schema, name) = catalog.resolve_object_name(&schema, &name);
             if let Some(object) = catalog.relation_ref(&schema, &name) {
+                if merge.output.is_some() {
+                    access.require(&object, Action::Select)?;
+                }
                 for clause in &merge.clauses {
                     access.require(
                         &object,

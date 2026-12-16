@@ -1203,6 +1203,9 @@ fn encode_creation(creation: &crate::creation::CreationContext) -> Vec<u8> {
     if !creation.settings.is_default() {
         w.raw(4, &encode_bind_settings(&creation.settings));
     }
+    if creation.owner_id != 0 {
+        w.u64f(5, creation.owner_id);
+    }
     w.out
 }
 
@@ -1237,7 +1240,7 @@ fn decode_bind_settings(data: &[u8]) -> Result<crate::creation::BindSettings, Db
 
 fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5])?;
     let dialect = match r.required(1)? {
         [1] => trixdb_core::Dialect::Oracle,
         [2] => trixdb_core::Dialect::MySql,
@@ -1262,6 +1265,7 @@ fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbEr
         schema: r.strf(2)?,
         empty_string_as_null,
         settings,
+        owner_id: r.opt_u64f(5)?.unwrap_or(0),
     })
 }
 
@@ -1614,6 +1618,14 @@ pub fn encode_program_unit(unit: &crate::catalog::ProgramUnitDef) -> Vec<u8> {
     w.u64f(3, unit.owner_id);
     w.strf(4, &unit.source);
     w.u64f(5, unit.definition_version);
+    if !unit.references.is_empty() {
+        let references: Vec<Vec<u8>> = unit
+            .references
+            .iter()
+            .map(|(schema, name)| format!("{schema}\0{name}").into_bytes())
+            .collect();
+        w.raw(6, &encode_nested_list(&references));
+    }
     let mut out = Vec::with_capacity(PROGRAM_UNIT_FORMAT_MAGIC.len() + w.out.len());
     out.extend_from_slice(PROGRAM_UNIT_FORMAT_MAGIC);
     out.extend_from_slice(&w.out);
@@ -1628,7 +1640,7 @@ pub fn decode_program_unit(
     kind: crate::catalog::ProgramUnitKind,
     name: &str,
 ) -> Result<crate::catalog::ProgramUnitDef, DbError> {
-    let unit = |source, creation, rights, owner_id, definition_version| crate::catalog::ProgramUnitDef {
+    let unit = |source, creation, rights, owner_id, definition_version, references| crate::catalog::ProgramUnitDef {
         schema: schema.to_string(),
         name: name.to_string(),
         kind,
@@ -1637,17 +1649,42 @@ pub fn decode_program_unit(
         rights,
         owner_id,
         definition_version,
+        references,
         compiled: Default::default(),
     };
     let Some(body) = data.strip_prefix(PROGRAM_UNIT_FORMAT_MAGIC) else {
+        // Raw source predates stored contexts. Only the Oracle procedural
+        // frontend could create program units, so their language is known.
         let source = String::from_utf8(data.to_vec())
             .map_err(|_| corrupt("invalid UTF-8 in legacy program unit source"))?;
         let creation =
             crate::creation::CreationContext::new(trixdb_core::Dialect::Oracle, schema, true);
-        return Ok(unit(source, creation, crate::creation::RightsPolicy::Definer, 0, 0));
+        return Ok(unit(
+            source,
+            creation,
+            crate::creation::RightsPolicy::Definer,
+            0,
+            0,
+            Vec::new(),
+        ));
     };
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    let references = match r.fields.get(&6) {
+        None => Vec::new(),
+        Some(payload) => decode_nested_list(payload)?
+            .into_iter()
+            .map(|item| {
+                String::from_utf8(item)
+                    .ok()
+                    .and_then(|text| {
+                        text.split_once('\0')
+                            .map(|(schema, name)| (schema.to_string(), name.to_string()))
+                    })
+                    .ok_or_else(|| corrupt("malformed program unit reference"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     let version = if r.required(5).is_ok() { r.u64f(5)? } else { 0 };
     let rights_tag = r.u8f(2)?;
     let rights = crate::creation::RightsPolicy::from_tag(rights_tag)
@@ -1658,6 +1695,7 @@ pub fn decode_program_unit(
         rights,
         r.u64f(3)?,
         version,
+        references,
     ))
 }
 

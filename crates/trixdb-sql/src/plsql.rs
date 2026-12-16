@@ -462,6 +462,12 @@ mod staged {
         /// The subprogram entered last has finished, however it ended.
         fn leave_routine(&mut self) {}
 
+        /// The unhandled failure left this stored definition, innermost first.
+        fn note_origin(&mut self, _frame: trixdb_core::DefinitionFrame) {}
+
+        /// A handler caught the failure: the frames noted for it are stale.
+        fn clear_origin(&mut self) {}
+
         /// The qualified table name and defining query of a materialized view.
         fn materialized_view(&mut self, _name: &str) -> Result<(String, String), DbError> {
             Err(DbError::Unsupported("materialized views".into()))
@@ -1056,6 +1062,8 @@ mod staged {
     struct StagedBlock {
         declarations: Vec<StagedDecl>,
         statements: Vec<StagedStmt>,
+        /// Where each statement sits in the source that was parsed.
+        spans: Vec<trixdb_core::Span>,
         handlers: Vec<ExceptionHandler>,
     }
 
@@ -1500,7 +1508,7 @@ mod staged {
                 declarations = self.parse_declare_section()?;
             }
             self.expect_word("BEGIN")?;
-            let statements = self.parse_stmt_list(&["EXCEPTION", "END"])?;
+            let (statements, spans) = self.parse_block_body()?;
             let handlers = if self.eat_word("EXCEPTION") {
                 self.parse_exception_section()?
             } else {
@@ -1524,6 +1532,7 @@ mod staged {
             Ok(StagedBlock {
                 declarations,
                 statements,
+                spans,
                 handlers,
             })
         }
@@ -2021,6 +2030,28 @@ mod staged {
                 stmts.push(self.parse_stmt()?);
             }
             Ok(stmts)
+        }
+
+        /// The statements of a block body with their source ranges.
+        fn parse_block_body(
+            &mut self,
+        ) -> Result<(Vec<StagedStmt>, Vec<trixdb_core::Span>), DbError> {
+            let mut statements = Vec::new();
+            let mut spans = Vec::new();
+            while !matches!(self.peek_word(), Some("EXCEPTION" | "END")) {
+                let Some(start) = self.peek().map(|token| token.start) else {
+                    return Err(DbError::Syntax(
+                        "unexpected end of PL/SQL statement list".into(),
+                    ));
+                };
+                statements.push(self.parse_stmt()?);
+                let end = self.tokens[self.pos - 1].end;
+                spans.push(trixdb_core::Span {
+                    start: u32::try_from(start).unwrap_or(u32::MAX),
+                    end: u32::try_from(end).unwrap_or(u32::MAX),
+                });
+            }
+            Ok((statements, spans))
         }
 
         fn parse_stmt(&mut self) -> Result<StagedStmt, DbError> {
@@ -3689,6 +3720,7 @@ mod staged {
             packages: HashMap::new(),
             current_package: None,
             causes: Vec::new(),
+            fault_span: None,
         };
 
         match rt.exec_block(&block) {
@@ -3696,13 +3728,22 @@ mod staged {
             Ok(ExecFlow::Exit(_) | ExecFlow::Continue(_)) => Err(DbError::PlsqlCompile(
                 "EXIT or CONTINUE cannot be used outside a loop".into(),
             )),
-            Err(ExecSignal::CompileErr(e)) => Err(e),
-            Err(ExecSignal::RuntimeErr(active)) => Err(with_causes(active.error, &rt.causes)),
+            Err(ExecSignal::CompileErr(e)) => {
+                rt.report_origin();
+                Err(e)
+            }
+            Err(ExecSignal::RuntimeErr(active)) => {
+                rt.report_origin();
+                Err(with_causes(active.error, &rt.causes))
+            }
         }
     }
 
-    fn with_causes(error: DbError, causes: &[super::UnitIdentity]) -> DbError {
-        causes.iter().fold(error, |error, unit| {
+    fn with_causes(
+        error: DbError,
+        causes: &[(super::UnitIdentity, Option<trixdb_core::Span>)],
+    ) -> DbError {
+        causes.iter().fold(error, |error, (unit, _)| {
             with_definition_cause(error, &unit.owner, &unit.name)
         })
     }
@@ -3869,7 +3910,8 @@ mod staged {
                         && rest.as_bytes().get(word_len) == Some(&b'.')
                         && aliases.iter().any(|alias| alias.eq_ignore_ascii_case(word))
                     {
-                        // Drop the sigil; the alias and the rest follow.
+                        // Blank the sigil, so offsets still match the source.
+                        out.push(' ');
                         i += 1;
                     } else {
                         out.push(':');
@@ -3894,6 +3936,7 @@ mod staged {
         event: TriggerEvent,
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
+        (definition, source): (&str, &str),
     ) -> Result<Option<Vec<(String, Value)>>, DbError> {
         let aliases = [header.old_alias.as_str(), header.new_alias.as_str()];
         let body = strip_row_colons(&header.body, &aliases);
@@ -3955,13 +3998,38 @@ mod staged {
             packages: HashMap::new(),
             current_package: None,
             causes: Vec::new(),
+            fault_span: None,
         };
-        match rt.exec_block(&block) {
-            Ok(_) => {}
-            Err(ExecSignal::CompileErr(e)) => return Err(e),
-            Err(ExecSignal::RuntimeErr(active)) => {
-                return Err(with_causes(active.error, &rt.causes));
-            }
+        let failed = match rt.exec_block(&block) {
+            Ok(_) => None,
+            Err(ExecSignal::CompileErr(e)) => Some(e),
+            Err(ExecSignal::RuntimeErr(active)) => Some(with_causes(active.error, &rt.causes)),
+        };
+        if let Some(error) = failed {
+            rt.report_origin();
+            // The body runs inside an optional `WHEN` wrapper; take its
+            // length off and place the range back in the stored text.
+            let prefix = header
+                .when
+                .as_ref()
+                .map_or(0, |when| format!("BEGIN IF ({when}) THEN ").len());
+            let span = source
+                .find(header.body.as_str())
+                .zip(rt.fault_span)
+                .and_then(|(base, span)| {
+                    let shift = |at: u32| -> Option<u32> {
+                        u32::try_from((at as usize).checked_sub(prefix)? + base).ok()
+                    };
+                    Some(trixdb_core::Span {
+                        start: shift(span.start)?,
+                        end: shift(span.end)?,
+                    })
+                });
+            rt.host.note_origin(trixdb_core::DefinitionFrame {
+                definition: definition.to_string(),
+                span,
+            });
+            return Err(error);
         }
         let new_image = rt
             .scopes
@@ -4176,12 +4244,19 @@ mod staged {
             packages: HashMap::new(),
             current_package: None,
             causes: Vec::new(),
+            fault_span: None,
         };
         match rt.call_stored(name, &call_args, true) {
             Ok(Some(value)) => Ok(value),
             Ok(None) => Err(crate::dialect::oracle::raise::not_a_valid_subprogram(&name)),
-            Err(ExecSignal::CompileErr(e)) => Err(e),
-            Err(ExecSignal::RuntimeErr(active)) => Err(with_causes(active.error, &rt.causes)),
+            Err(ExecSignal::CompileErr(e)) => {
+                rt.report_origin();
+                Err(e)
+            }
+            Err(ExecSignal::RuntimeErr(active)) => {
+                rt.report_origin();
+                Err(with_causes(active.error, &rt.causes))
+            }
         }
     }
 
@@ -4208,8 +4283,12 @@ mod staged {
         packages: HashMap<String, std::sync::Arc<Vec<std::sync::Arc<StoredSub>>>>,
         /// The package whose member is running, for sibling calls.
         current_package: Option<String>,
-        /// Units the unhandled error has left, innermost first.
-        causes: Vec<super::UnitIdentity>,
+        /// Units the unhandled error has left, innermost first, each with the
+        /// statement of its source that failed.
+        causes: Vec<(super::UnitIdentity, Option<trixdb_core::Span>)>,
+        /// The failing statement of the innermost block not yet attributed to
+        /// a unit.
+        fault_span: Option<trixdb_core::Span>,
     }
 
     impl<'a> PlsqlRuntime<'a> {
@@ -4308,7 +4387,7 @@ mod staged {
             }
 
             // 2. Execute body statements; catch runtime errors if handlers exist
-            let body_res = self.exec_stmt_list(&block.statements);
+            let body_res = self.exec_block_statements(block);
             match body_res {
                 Ok(flow) => Ok(flow),
                 Err(ExecSignal::RuntimeErr(active)) if !block.handlers.is_empty() => {
@@ -4317,6 +4396,8 @@ mod staged {
                             // Handled: the units it left are no longer part
                             // of any diagnostic.
                             self.causes.clear();
+                            self.fault_span = None;
+                            self.host.clear_origin();
                             let prev_active = self.active_exception.replace(active);
                             let h_res = self.exec_stmt_list(&handler.body);
                             self.active_exception = prev_active;
@@ -4472,6 +4553,32 @@ mod staged {
                 }
             }
             false
+        }
+
+        fn exec_block_statements(&mut self, block: &StagedBlock) -> Result<ExecFlow, ExecSignal> {
+            for (index, stmt) in block.statements.iter().enumerate() {
+                match self.exec_stmt(stmt) {
+                    Ok(ExecFlow::Normal) => {}
+                    Ok(flow) => return Ok(flow),
+                    Err(signal) => {
+                        if self.fault_span.is_none() {
+                            self.fault_span = block.spans.get(index).copied();
+                        }
+                        return Err(signal);
+                    }
+                }
+            }
+            Ok(ExecFlow::Normal)
+        }
+
+        /// Tell the host which definitions the unhandled failure left.
+        fn report_origin(&mut self) {
+            for (unit, span) in &self.causes {
+                self.host.note_origin(trixdb_core::DefinitionFrame {
+                    definition: format!("{}.{}", unit.owner, unit.name),
+                    span: *span,
+                });
+            }
         }
 
         fn exec_stmt_list(&mut self, stmts: &[StagedStmt]) -> Result<ExecFlow, ExecSignal> {
@@ -5811,6 +5918,10 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                     unit, definition, ..
                 }) => {
                     let parsed = parsed_subprogram(&definition).map_err(|error| {
+                        self.host.note_origin(trixdb_core::DefinitionFrame {
+                            definition: format!("{}.{}", unit.owner, unit.name),
+                            span: None,
+                        });
                         ExecSignal::CompileErr(with_definition_cause(
                             error, &unit.owner, &unit.name,
                         ))
@@ -5827,6 +5938,10 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 }) => {
                     if !self.packages.contains_key(&qualifier) {
                         let parsed = parsed_package(&definition).map_err(|error| {
+                            self.host.note_origin(trixdb_core::DefinitionFrame {
+                                definition: format!("{}.{}", unit.owner, unit.name),
+                                span: None,
+                            });
                             ExecSignal::CompileErr(with_definition_cause(
                                 error, &unit.owner, &unit.name,
                             ))
@@ -5950,11 +6065,12 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             self.call_depth += 1;
             let flow = self.exec_block(&sub.block);
             self.call_depth -= 1;
-            if matches!(flow, Err(ExecSignal::RuntimeErr(_)))
+            if flow.is_err()
                 && let Some(unit) = &sub.unit
                 && self.causes.len() < MAX_DEFINITION_CAUSE_CHAIN
             {
-                self.causes.push(unit.clone());
+                let span = self.fault_span.take();
+                self.causes.push((unit.clone(), span));
             }
             self.host.enter_package(host_package);
             if sub.unit.is_some() {

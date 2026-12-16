@@ -295,6 +295,7 @@ pub mod tag_registry {
         TagDoc { tag: 2, name: "schema", note: "string" },
         TagDoc { tag: 3, name: "empty_string_as_null", note: "bool byte" },
         TagDoc { tag: 4, name: "settings", note: "BindSettings; absent = defaults" },
+        TagDoc { tag: 5, name: "owner_id", note: "u64 principal id; absent = none" },
     ];
 
     pub const BIND_SETTINGS_FIELDS: &[TagDoc] = &[
@@ -326,6 +327,7 @@ pub mod tag_registry {
         TagDoc { tag: 3, name: "owner_id", note: "u64 principal id; 0 none" },
         TagDoc { tag: 4, name: "source", note: "CREATE text" },
         TagDoc { tag: 5, name: "definition_version", note: "u64; absent = legacy version 0" },
+        TagDoc { tag: 6, name: "references", note: "nested list of schema NUL name; absent = none" },
     ];
 
     pub const TABLE_FIELDS: &[TagDoc] = &[

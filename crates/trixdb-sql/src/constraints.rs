@@ -390,10 +390,32 @@ pub(crate) struct BoundCheck {
     expr: BoundExpr,
 }
 
-fn bind_checks(table: &TableDef) -> Result<Vec<BoundCheck>, DbError> {
+fn cached_checks(
+    catalog: &CatalogState,
+    table: &TableDef,
+) -> Result<Arc<Vec<BoundCheck>>, DbError> {
     if table.checks.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Arc::default());
     }
+    let text = table
+        .checks
+        .iter()
+        .map(|check| {
+            (
+                check.name.clone(),
+                check.expr_sql.clone(),
+                check.creation.as_ref().unwrap_or(&table.creation).clone(),
+            )
+        })
+        .collect();
+    let key = crate::catalog::DefinitionKey::BoundChecks {
+        table: table.id,
+        version: table.definition_version,
+    };
+    crate::definitions::bound_table_expressions(catalog, key, table, text, || bind_checks(table))
+}
+
+fn bind_checks(table: &TableDef) -> Result<Vec<BoundCheck>, DbError> {
     table
         .checks
         .iter()
@@ -432,14 +454,14 @@ fn evaluate_checks(table: &TableDef, checks: &[BoundCheck], row: &[Value]) -> Re
 
 /// The constraints of one table bound against one catalog cut.
 pub(crate) struct TableConstraints {
-    checks: Vec<BoundCheck>,
+    checks: Arc<Vec<BoundCheck>>,
     referenced_by: ReferencingKeys,
 }
 
 impl TableConstraints {
     pub(crate) fn bind(catalog: &CatalogState, table: &TableDef) -> Result<Self, DbError> {
         Ok(Self {
-            checks: bind_checks(table)?,
+            checks: cached_checks(catalog, table)?,
             referenced_by: referencing(catalog, table),
         })
     }

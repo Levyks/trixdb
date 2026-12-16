@@ -663,7 +663,14 @@ impl Session {
                 };
                 (kind, Vec::new())
             }
-            Statement::Merge(_) => (StatementKind::Mutation, Vec::new()),
+            Statement::Merge(merge) => {
+                let kind = if merge.output.is_some() {
+                    StatementKind::MutationReturning
+                } else {
+                    StatementKind::Mutation
+                };
+                (kind, Vec::new())
+            }
             Statement::Delete(delete) => {
                 let kind = if delete.returning.is_some() {
                     StatementKind::MutationReturning
@@ -730,7 +737,15 @@ impl Session {
         params: &[crate::prepared::BoundParam],
     ) -> Result<crate::prepared::Execution, DbError> {
         let values = admit_bound_params(stmt.describe(), params)?;
-        self.execute_prepared(stmt, &values)
+        let mut execution = self.execute_prepared(stmt, &values)?;
+        if let crate::prepared::Outcome::Rows(cursor) = &mut execution.outcome {
+            for (column, data_type) in
+                declared_projection_types(&stmt.inner.parsed, params)
+            {
+                cursor.declare_column_type(column, data_type);
+            }
+        }
+        Ok(execution)
     }
 
     /// Execute a prepared row query after row-only preflight, returning its
@@ -1018,6 +1033,100 @@ pub fn validate_bound_params(
         }
     }
     Ok(())
+}
+
+/// Result columns that project a bind unchanged, with the type the caller
+/// declared for it (G19.A). Positions after a wildcard are unknown here and
+/// keep the type the value implies.
+fn declared_projection_types(
+    parsed: &crate::parser::ParsedStatement,
+    params: &[crate::prepared::BoundParam],
+) -> Vec<(usize, trixdb_core::DataType)> {
+    use sqlparser::ast::{Expr, SelectItem, SetExpr, Value as SqlValue};
+    let Statement::Query(query) = &parsed.statement else {
+        return Vec::new();
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    let mut declared = Vec::new();
+    for (column, item) in select.projection.iter().enumerate() {
+        let mut expr = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => break,
+        };
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        let Expr::Value(value) = expr else {
+            continue;
+        };
+        let SqlValue::Placeholder(text) = &value.value else {
+            continue;
+        };
+        let Some(param) = crate::params::BindLayout::decode_internal(text)
+            .and_then(|id| parsed.bind_layout.occurrence(id))
+            .and_then(|occurrence| params.get(occurrence.slot as usize))
+        else {
+            continue;
+        };
+        let data_type = param
+            .data_type
+            .clone()
+            .or_else(|| param.null_domain.as_ref().map(domain_data_type));
+        if let Some(data_type) = data_type {
+            declared.push((column, data_type));
+        }
+    }
+    declared
+}
+
+/// The wire type that carries a typed NULL of `domain`.
+fn domain_data_type(domain: &trixdb_core::Domain) -> trixdb_core::DataType {
+    use trixdb_core::domain::{Domain, IntervalSpec, ZonePolicy};
+    use trixdb_core::DataType;
+    match domain {
+        Domain::Signed { .. } | Domain::Year { .. } => DataType::Int64,
+        Domain::Unsigned { bits } => DataType::Unsigned { bits: *bits },
+        Domain::Decimal { precision, scale } => DataType::Decimal {
+            precision: *precision,
+            scale: scale.and_then(|scale| scale.try_into().ok()),
+        },
+        Domain::BinaryFloat { .. } => DataType::Float64,
+        Domain::Text { limit, .. } => DataType::Varchar { max_len: *limit },
+        Domain::Binary { .. } => DataType::Bytes,
+        Domain::CalendarDate => DataType::DateOnly,
+        Domain::DateTime { precision, zone } => match zone {
+            ZonePolicy::StoredOffset => DataType::TimestampTz {
+                precision: *precision,
+            },
+            ZonePolicy::Instant => DataType::TimestampLtz {
+                precision: *precision,
+            },
+            _ => DataType::Timestamp {
+                precision: *precision,
+            },
+        },
+        Domain::Time { precision } => DataType::Time {
+            precision: *precision,
+        },
+        Domain::Enum(members) => DataType::Enum {
+            members: members.clone(),
+        },
+        Domain::Json => DataType::Json,
+        Domain::Uuid => DataType::Uuid,
+        Domain::Bool => DataType::Bool,
+        Domain::Interval(IntervalSpec::YearToMonth { year_precision }) => DataType::IntervalYm {
+            precision: *year_precision,
+        },
+        Domain::Interval(IntervalSpec::DayToSecond {
+            day_precision,
+            frac_precision,
+        }) => DataType::IntervalDs {
+            day_precision: *day_precision,
+            fraction_precision: *frac_precision,
+        },
+    }
 }
 
 /// Validate explicit binds and produce the cells execution receives.
