@@ -18,7 +18,7 @@ use sqlparser::ast::{
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
-use crate::catalog::ViewDef;
+use crate::catalog::{TableDef, ViewDef};
 use trixdb_core::Dialect;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::spec::JoinType;
@@ -1495,10 +1495,577 @@ fn cross_join_relation(left: BoundRelation, right: BoundRelation) -> BoundRelati
     }
 }
 
+/// One FROM factor considered by the bounded inner join search. Only base
+/// tables with fresh statistics take part; anything whose shape or estimate
+/// is unknown keeps the written order.
+struct JoinOrderFactor {
+    qualifier: String,
+    table: std::sync::Arc<TableDef>,
+    stats: std::sync::Arc<trixdb_catalog::TableStats>,
+}
+
+/// One top-level ON comparison or conjunction of comparisons, with the
+/// factors it references and the selectivity divisor used for costing.
+struct JoinOrderPredicate<'a> {
+    expr: &'a Expr,
+    factors: Vec<usize>,
+    divisor: u128,
+}
+
+enum JoinOrderOperand {
+    Column { factor: usize, column: usize },
+    Literal,
+}
+
+struct JoinOrderPlan<'a> {
+    order: Vec<usize>,
+    predicates: Vec<JoinOrderPredicate<'a>>,
+}
+
+fn join_order_operand(
+    expr: &Expr,
+    factors: &[JoinOrderFactor],
+    dialect: trixdb_core::Dialect,
+) -> Option<JoinOrderOperand> {
+    match expr {
+        Expr::Nested(inner) => join_order_operand(inner, factors, dialect),
+        Expr::Value(_) => Some(JoinOrderOperand::Literal),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let qualifier = normalize_ident(&parts[parts.len() - 2], dialect);
+            let name = normalize_ident(&parts[parts.len() - 1], dialect);
+            let factor = factors
+                .iter()
+                .position(|factor| factor.qualifier == qualifier)?;
+            let column = factors[factor].table.column_index(&name)?;
+            Some(JoinOrderOperand::Column { factor, column })
+        }
+        _ => None,
+    }
+}
+
+fn join_order_factor(
+    factor: &TableFactor,
+    ctx: &ReadContext<'_, '_>,
+) -> Option<JoinOrderFactor> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        partitions,
+        index_hints,
+        ..
+    } = factor
+    else {
+        return None;
+    };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || !partitions.is_empty()
+        || !index_hints.is_empty()
+        || alias.as_ref().is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return None;
+    }
+    let parts = object_name_parts(name, ctx.config).ok()?;
+    let (schema, table_name) = resolve_schema_name(&parts, ctx.config);
+    if parts.len() == 1
+        && ctx.cte_rows.iter().rev().any(|cte| cte.name == table_name)
+    {
+        return None;
+    }
+    let (object_schema, object) = ctx.catalog.resolve_object_name(&schema, &table_name);
+    let table = ctx.catalog.table(&object_schema, &object)?.clone();
+    let extra = ctx
+        .pending_stat_churn
+        .and_then(|map| map.get(&table.id).copied())
+        .unwrap_or(0);
+    let stats = ctx
+        .catalog
+        .statistics()
+        .get_with_pending_churn(table.id, table.definition_version, extra)?;
+    let qualifier = alias
+        .as_ref()
+        .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
+        .unwrap_or(table_name);
+    Some(JoinOrderFactor {
+        qualifier,
+        table,
+        stats,
+    })
+}
+
+fn join_order_plan<'a>(
+    table: &'a sqlparser::ast::TableWithJoins,
+    selection: Option<&Expr>,
+    ctx: &ReadContext<'_, '_>,
+) -> Option<JoinOrderPlan<'a>> {
+    if ctx.for_update.is_some()
+        || ctx
+            .instr
+            .as_ref()
+            .is_some_and(|instr| instr.controls.force_merge_join)
+        || selection.is_some_and(expr_has_subquery_syntax)
+    {
+        return None;
+    }
+    let factor_count = table.joins.len() + 1;
+    // Two-table joins already have the left order chosen by the statement and
+    // are where the indexed/merge strategies are measured; search starts at
+    // three factors and is bounded to eight for dynamic programming.
+    if !(3..=64).contains(&factor_count) {
+        return None;
+    }
+    let mut on_exprs = Vec::with_capacity(table.joins.len());
+    for join in &table.joins {
+        match &join.join_operator {
+            JoinOperator::Join(JoinConstraint::On(expr))
+            | JoinOperator::Inner(JoinConstraint::On(expr)) => on_exprs.push(expr),
+            _ => return None,
+        }
+    }
+    let mut factor_asts = Vec::with_capacity(factor_count);
+    factor_asts.push(&table.relation);
+    for join in &table.joins {
+        factor_asts.push(&join.relation);
+    }
+    let mut factors = Vec::with_capacity(factor_count);
+    for factor in &factor_asts {
+        factors.push(join_order_factor(factor, ctx)?);
+    }
+    // Qualifiers must identify factors uniquely so predicate connectivity is
+    // unambiguous.
+    for (index, factor) in factors.iter().enumerate() {
+        if factors[..index]
+            .iter()
+            .any(|earlier| earlier.qualifier == factor.qualifier)
+        {
+            return None;
+        }
+    }
+    let mut predicates = Vec::with_capacity(on_exprs.len());
+    for expr in on_exprs {
+        let mut conjuncts = Vec::new();
+        collect_ast_conjuncts(expr, &mut conjuncts);
+        let mut referenced = Vec::new();
+        let mut divisor: u128 = 1;
+        for conjunct in conjuncts {
+            let mut conjunct = conjunct;
+            while let Expr::Nested(inner) = conjunct {
+                conjunct = inner;
+            }
+            let Expr::BinaryOp { left, op, right } = conjunct else {
+                return None;
+            };
+            if !matches!(
+                op,
+                BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+            ) {
+                return None;
+            }
+            let left = join_order_operand(left, &factors, ctx.config.dialect)?;
+            let right = join_order_operand(right, &factors, ctx.config.dialect)?;
+            if matches!(left, JoinOrderOperand::Literal)
+                && matches!(right, JoinOrderOperand::Literal)
+            {
+                return None;
+            }
+            let distinct = |factor: usize, column: usize| -> u128 {
+                factors[factor]
+                    .stats
+                    .columns
+                    .get(&column)
+                    .map_or_else(
+                        || u128::from(factors[factor].stats.rows.max(1)),
+                        |stats| u128::from(stats.distinct.max(1)),
+                    )
+            };
+            let piece = if *op == BinaryOperator::Eq {
+                match (&left, &right) {
+                    (
+                        JoinOrderOperand::Column {
+                            factor: lf,
+                            column: lc,
+                        },
+                        JoinOrderOperand::Column {
+                            factor: rf,
+                            column: rc,
+                        },
+                    ) => distinct(*lf, *lc).max(distinct(*rf, *rc)),
+                    (JoinOrderOperand::Column { factor, column }, _) => distinct(*factor, *column),
+                    (_, JoinOrderOperand::Column { factor, column }) => distinct(*factor, *column),
+                    _ => 3,
+                }
+            } else {
+                3
+            };
+            divisor = divisor.saturating_mul(piece.max(1)).min(1_000_000_000_000);
+            for operand in [&left, &right] {
+                if let JoinOrderOperand::Column { factor, .. } = operand
+                    && !referenced.contains(factor)
+                {
+                    referenced.push(*factor);
+                }
+            }
+        }
+        if referenced.is_empty() {
+            return None;
+        }
+        referenced.sort_unstable();
+        predicates.push(JoinOrderPredicate {
+            expr,
+            factors: referenced,
+            divisor,
+        });
+    }
+
+    // Connected components: predicates with two or more factors connect them;
+    // a component of one factor is already ordered.
+    let mut adjacency = vec![0u64; factors.len()];
+    for predicate in &predicates {
+        if predicate.factors.len() >= 2 {
+            for &left in &predicate.factors {
+                for &right in &predicate.factors {
+                    if left != right {
+                        adjacency[left] |= 1u64 << right;
+                    }
+                }
+            }
+        }
+    }
+    let estimate = |mask: u32, local: &[usize], local_predicates: &[(Vec<usize>, u128)]| -> u128 {
+        let mut rows: u128 = 1;
+        for (bit, &factor) in local.iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                rows = rows.saturating_mul(u128::from(factors[factor].stats.rows));
+                if rows == 0 {
+                    return 0;
+                }
+            }
+        }
+        for (refs, divisor) in local_predicates {
+            if refs.iter().all(|bit| mask & (1 << bit) != 0) {
+                rows = (rows / (*divisor).max(1)).max(1);
+            }
+        }
+        rows
+    };
+    let mut order = Vec::with_capacity(factor_count);
+    let mut seen = vec![false; factor_count];
+    for start in 0..factor_count {
+        if seen[start] {
+            continue;
+        }
+        let mut component = Vec::new();
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(factor) = stack.pop() {
+            component.push(factor);
+            for (other, is_seen) in seen.iter_mut().enumerate() {
+                if !*is_seen && adjacency[factor] & (1u64 << other) != 0 {
+                    *is_seen = true;
+                    stack.push(other);
+                }
+            }
+        }
+        component.sort_unstable();
+        if component.len() == 1 {
+            order.push(component[0]);
+            continue;
+        }
+        let local_predicates: Vec<(Vec<usize>, u128)> = predicates
+            .iter()
+            .filter_map(|predicate| {
+                let mut refs = Vec::new();
+                for &factor in &predicate.factors {
+                    let bit = component.iter().position(|&member| member == factor)?;
+                    refs.push(bit);
+                }
+                Some((refs, predicate.divisor))
+            })
+            .collect();
+        let local_order = if component.len() <= 8 {
+            let count = 1usize << component.len();
+            let mut dp: Vec<Option<(u128, Vec<usize>)>> = vec![None; count];
+            for bit in 0..component.len() {
+                let mask = 1u32 << bit;
+                let rows = estimate(mask, &component, &local_predicates);
+                dp[1usize << bit] = Some((rows, vec![bit]));
+            }
+            for mask in 1u32..count as u32 {
+                let Some((cost, order_so_far)) = dp[mask as usize].clone() else {
+                    continue;
+                };
+                for next in 0..component.len() {
+                    if mask & (1 << next) != 0 {
+                        continue;
+                    }
+                    let has_edge = predicates.iter().any(|predicate| {
+                        predicate.factors.contains(&component[next])
+                            && predicate
+                                .factors
+                                .iter()
+                                .any(|factor| mask & (1 << component.iter().position(|member| member == factor).unwrap()) != 0)
+                    });
+                    if !has_edge {
+                        continue;
+                    }
+                    let new_mask = mask | (1u32 << next);
+                    let rows = estimate(new_mask, &component, &local_predicates);
+                    let leaf_rows = factors[component[next]].stats.rows as u128;
+                    let new_cost = cost.saturating_add(rows).saturating_add(leaf_rows);
+                    let mut new_order = order_so_far.clone();
+                    new_order.push(next);
+                    let replace = match &dp[new_mask as usize] {
+                        None => true,
+                        Some((known_cost, known_order)) => {
+                            new_cost < *known_cost
+                                || (new_cost == *known_cost && new_order < *known_order)
+                        }
+                    };
+                    if replace {
+                        dp[new_mask as usize] = Some((new_cost, new_order));
+                    }
+                }
+            }
+            let mut chosen = dp[count - 1].as_ref().expect("connected component reached").1.clone();
+            for entry in &mut chosen {
+                *entry = component[*entry];
+            }
+            chosen
+        } else {
+            let mut remaining: Vec<usize> = component.clone();
+            let mut mask = 0u32;
+            let start = remaining
+                .iter()
+                .copied()
+                .min_by_key(|&factor| {
+                    let bit = component.iter().position(|member| *member == factor).unwrap();
+                    (estimate(1 << bit, &component, &local_predicates), factor)
+                })
+                .expect("component nonempty");
+            order.push(start);
+            mask |= 1 << component.iter().position(|member| *member == start).unwrap();
+            remaining.retain(|&factor| factor != start);
+            while !remaining.is_empty() {
+                let next = remaining
+                    .iter()
+                    .copied()
+                    .filter(|&factor| {
+                        predicates.iter().any(|predicate| {
+                            predicate.factors.contains(&factor)
+                                && predicate.factors.iter().any(|other| {
+                                    let other_bit = component
+                                        .iter()
+                                        .position(|member| member == other)
+                                        .unwrap();
+                                    mask & (1 << other_bit) != 0
+                                })
+                        })
+                    })
+                    .min_by_key(|&factor| {
+                        let bit = component
+                            .iter()
+                            .position(|member| *member == factor)
+                            .unwrap();
+                        (
+                            estimate(mask | (1 << bit), &component, &local_predicates),
+                            factor,
+                        )
+                    })
+                    .or_else(|| remaining.iter().copied().min());
+                let Some(next) = next else { break };
+                order.push(next);
+                let bit = component.iter().position(|member| *member == next).unwrap();
+                mask |= 1 << bit;
+                remaining.retain(|&factor| factor != next);
+            }
+            continue;
+        };
+        order.extend(local_order);
+    }
+    if order.iter().enumerate().all(|(index, factor)| index == *factor) {
+        return None;
+    }
+    Some(JoinOrderPlan { order, predicates })
+}
+
+fn bind_table_with_joins_ordered<'t>(
+    table: &sqlparser::ast::TableWithJoins,
+    plan: JoinOrderPlan<'_>,
+    ctx: &ReadContext<'_, 't>,
+    binder: &mut Binder<'_>,
+    selection: Option<&Expr>,
+    mode: ScanSelectionMode,
+    column_usage: &QueryColumnUsage,
+) -> Result<Option<BoundRelation>, DbError> {
+    let scan_selection = selection.filter(|_| {
+        table.joins.iter().all(|join| {
+            matches!(
+                join.join_operator,
+                JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+            )
+        })
+    });
+    let mut factor_asts: Vec<&TableFactor> = Vec::with_capacity(plan.order.len());
+    factor_asts.push(&table.relation);
+    for join in &table.joins {
+        factor_asts.push(&join.relation);
+    }
+    let mut leaf_scopes: Vec<Option<Scope>> = vec![None; factor_asts.len()];
+    let mut left: Option<BoundRelation> = None;
+    let mut applied = vec![false; plan.predicates.len()];
+    for (position, &factor_index) in plan.order.iter().enumerate() {
+        let factor = factor_asts[factor_index];
+        if position == 0 {
+            let Some(bound) = bind_table_factor(
+                factor,
+                ctx,
+                binder,
+                scan_selection,
+                mode,
+                column_usage,
+            )?
+            else {
+                return Ok(None);
+            };
+            leaf_scopes[factor_index] = Some(bound.scope.clone());
+            left = Some(bound);
+            continue;
+        }
+        let prefix_factors = &plan.order[..=position];
+        let active: Vec<usize> = plan
+            .predicates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, predicate)| {
+                (!applied[index]
+                    && predicate
+                        .factors
+                        .iter()
+                        .all(|factor| prefix_factors.contains(factor)))
+                .then_some(index)
+            })
+            .collect();
+        for &index in &active {
+            applied[index] = true;
+        }
+        let active_exprs: Vec<&Expr> = active
+            .iter()
+            .map(|&index| plan.predicates[index].expr)
+            .collect();
+        let left_relation = left.take().expect("seed bound first");
+        let right_candidate = bind_right_join_candidate(
+            &left_relation.scope,
+            factor,
+            &active_exprs,
+            JoinType::Inner,
+            ctx,
+            binder,
+        );
+        let Some(right) = bind_table_factor(
+            factor,
+            ctx,
+            binder,
+            scan_selection,
+            ScanSelectionMode {
+                whole_selection_in_scope: false,
+                owns_selection: false,
+                needs_rownum: false,
+                desc_order_hint: false,
+                below_hierarchy: mode.below_hierarchy,
+            },
+            column_usage,
+        )?
+        else {
+            return Ok(None);
+        };
+        leaf_scopes[factor_index] = Some(right.scope.clone());
+        let left_width = left_relation.scope.columns.len();
+        let right_width = right.scope.columns.len();
+        let merged_scope = left_relation.scope.merge(&right.scope);
+        let mut predicate: Option<BoundExpr> = None;
+        for expr in active_exprs {
+            let bound = binder.bind(expr, &merged_scope)?;
+            predicate = Some(match predicate {
+                None => bound,
+                Some(existing) => BoundExpr::binary(existing, BinaryOp::And, bound),
+            });
+        }
+        let output_schema = merged_scope.column_meta(true);
+        let join_plan = LogicalPlan::Join {
+            left: Box::new(left_relation.plan),
+            right: Box::new(right.plan),
+            join_type: JoinType::Inner,
+            predicate,
+            coalesce_pairs: Vec::new(),
+            left_width,
+            right_width,
+            left_scope: left_relation.scope,
+            merged_scope: merged_scope.clone(),
+            output_schema: output_schema.clone(),
+            right_candidate: Some(right_candidate),
+            propagate_enforced: false,
+        };
+        left = Some(BoundRelation {
+            plan: join_plan,
+            scope: merged_scope,
+            filter: None,
+            output_schema,
+        });
+    }
+    let joined = left.expect("at least one factor");
+    let leaf_widths: Vec<usize> = leaf_scopes
+        .iter()
+        .map(|scope| scope.as_ref().expect("every factor bound").columns.len())
+        .collect();
+    let mut original_scope = Scope::default();
+    for scope in &leaf_scopes {
+        original_scope = original_scope.merge(scope.as_ref().expect("every factor bound"));
+    }
+    let output_schema = original_scope.column_meta(true);
+    let mut offsets = vec![0usize; factor_asts.len()];
+    let mut offset = 0usize;
+    for &factor_index in &plan.order {
+        offsets[factor_index] = offset;
+        offset += leaf_widths[factor_index];
+    }
+    let mut exprs = Vec::with_capacity(original_scope.columns.len());
+    for (factor_index, &width) in leaf_widths.iter().enumerate() {
+        for local in 0..width {
+            let new_index = offsets[factor_index] + local;
+            let column = &original_scope.columns[exprs.len()];
+            exprs.push(BoundExpr::column(
+                new_index,
+                column.data_type.clone(),
+                column.declared.clone(),
+            ));
+        }
+    }
+    let plan = LogicalPlan::Project {
+        input: Box::new(joined.plan),
+        exprs,
+        subqueries: None,
+        physical_schema: output_schema.clone(),
+        carry_input_for_order: false,
+    };
+    Ok(Some(BoundRelation {
+        plan,
+        scope: original_scope,
+        filter: None,
+        output_schema,
+    }))
+}
+
 fn bind_right_join_candidate(
     left_scope: &Scope,
     factor: &TableFactor,
-    constraint: &JoinConstraint,
+    on_exprs: &[&Expr],
     join_type: JoinType,
     ctx: &ReadContext<'_, '_>,
     binder: &Binder<'_>,
@@ -1512,13 +2079,9 @@ fn bind_right_join_candidate(
     if join_type != JoinType::Inner {
         reject_reason.get_or_insert("merge join supports inner joins only");
     }
-    let on_expr = match constraint {
-        JoinConstraint::On(expr) => Some(expr),
-        _ => {
-            reject_reason.get_or_insert("merge join requires an ON equality constraint");
-            None
-        }
-    };
+    if on_exprs.is_empty() {
+        reject_reason.get_or_insert("merge join requires an ON equality constraint");
+    }
     if let TableFactor::Table {
         name,
         alias,
@@ -1551,10 +2114,24 @@ fn bind_right_join_candidate(
                     .map(|alias| normalize_ident(&alias.name, ctx.config.dialect))
                     .unwrap_or_else(|| table_name.clone());
                 qualifier_out = qualifier.clone();
-                if let Some(expr) = on_expr {
+                if !on_exprs.is_empty() {
                     let right_scope = table.scope(Some(qualifier));
                     let merged_scope = left_scope.merge(&right_scope);
-                    constraint_on = binder.clone().bind(expr, &merged_scope).ok();
+                    let mut combined: Option<BoundExpr> = None;
+                    let mut failed = false;
+                    for expr in on_exprs {
+                        let Ok(bound) = binder.clone().bind(expr, &merged_scope) else {
+                            failed = true;
+                            break;
+                        };
+                        combined = Some(match combined {
+                            None => bound,
+                            Some(existing) => BoundExpr::binary(existing, BinaryOp::And, bound),
+                        });
+                    }
+                    if !failed {
+                        constraint_on = combined;
+                    }
                 }
                 table_out = Some(table);
             } else {
@@ -1585,6 +2162,19 @@ fn bind_table_with_joins<'t>(
     mode: ScanSelectionMode,
     column_usage: &QueryColumnUsage,
 ) -> Result<Option<BoundRelation>, DbError> {
+    if !mode.below_hierarchy
+        && let Some(plan) = join_order_plan(table, selection, ctx)
+    {
+        return bind_table_with_joins_ordered(
+            table,
+            plan,
+            ctx,
+            binder,
+            selection,
+            mode,
+            column_usage,
+        );
+    }
     let scan_selection = selection.filter(|_| {
         table.joins.iter().all(|join| {
             matches!(
@@ -1641,8 +2231,18 @@ fn bind_table_with_joins<'t>(
             left = joined;
             continue;
         }
-        let right_candidate =
-            bind_right_join_candidate(&left.scope, &join.relation, constraint, join_type, ctx, binder);
+        let on_exprs: Vec<&Expr> = match constraint {
+            JoinConstraint::On(expr) => vec![expr],
+            _ => Vec::new(),
+        };
+        let right_candidate = bind_right_join_candidate(
+            &left.scope,
+            &join.relation,
+            &on_exprs,
+            join_type,
+            ctx,
+            binder,
+        );
         let Some(right) = bind_table_factor(
             &join.relation,
             ctx,

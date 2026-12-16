@@ -160,3 +160,173 @@ fn explain_reports_statistics_estimates_and_cut_metadata() {
     assert!(json.contains("\"confidence_bps\":10000"), "{json}");
     assert!(json.contains("\"stats_generation\":"), "{json}");
 }
+
+
+#[test]
+fn join_search_chooses_smaller_join_order_with_statistics() {
+    let (_engine, mut session) = fixture();
+    session
+        .execute("CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER)", &[])
+        .unwrap();
+    session
+        .execute("CREATE TABLE b(id INTEGER PRIMARY KEY, a_k INTEGER, c_k INTEGER)", &[])
+        .unwrap();
+    session
+        .execute("CREATE TABLE c(id INTEGER PRIMARY KEY, k INTEGER)", &[])
+        .unwrap();
+    for id in 0..400i64 {
+        session.execute("INSERT INTO a VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id % 20)]).unwrap();
+    }
+    for id in 0..200i64 {
+        session.execute("INSERT INTO b VALUES(?, ?, ?)", &[Value::Int64(id), Value::Int64(id % 20), Value::Int64(id % 50)]).unwrap();
+    }
+    for id in 0..50i64 {
+        session.execute("INSERT INTO c VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id)]).unwrap();
+    }
+    session.commit().unwrap();
+    for table in ["a", "b", "c"] {
+        session.execute(&format!("ANALYZE TABLE {table} COMPUTE STATISTICS"), &[]).unwrap();
+    }
+    let sql = "EXPLAIN SELECT a.id FROM a JOIN b ON b.a_k = a.k JOIN c ON c.k = b.c_k";
+    let plan = explain(&mut session, sql);
+    let b_at = plan.find("table=DEFAULT.B").expect("B scan");
+    let c_at = plan.find("table=DEFAULT.C").expect("C scan");
+    let a_at = plan.find("table=DEFAULT.A").expect("A scan");
+    assert!(
+        b_at < c_at && c_at < a_at,
+        "statistics-driven search must choose B, C, A: {plan}"
+    );
+    let result = rows(
+        &mut session,
+        "SELECT a.id FROM a JOIN b ON b.a_k = a.k JOIN c ON c.k = b.c_k",
+    );
+    assert_eq!(result.len(), 4000);
+    let wildcard = rows(
+        &mut session,
+        "SELECT * FROM a JOIN b ON b.a_k = a.k JOIN c ON c.k = b.c_k \
+         WHERE a.id = 5 AND b.id = 25 AND c.id = 25",
+    );
+    assert_eq!(wildcard.len(), 1);
+    assert_eq!(
+        wildcard[0],
+        vec![
+            Value::Int64(5),
+            Value::Int64(5),
+            Value::Int64(25),
+            Value::Int64(5),
+            Value::Int64(25),
+            Value::Int64(25),
+            Value::Int64(25),
+        ],
+        "SELECT * keeps the written relation column order"
+    );
+}
+
+#[test]
+fn join_search_keeps_written_order_without_statistics() {
+    let (_engine, mut session) = fixture();
+    for table in ["a", "b", "c"] {
+        session
+            .execute(
+                &format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, k INTEGER)"),
+                &[],
+            )
+            .unwrap();
+    }
+    let plan = explain(
+        &mut session,
+        "EXPLAIN SELECT a.id FROM a JOIN b ON b.k = a.k JOIN c ON c.k = b.k",
+    );
+    let a_at = plan.find("table=DEFAULT.A").expect("A scan");
+    let b_at = plan.find("table=DEFAULT.B").expect("B scan");
+    let c_at = plan.find("table=DEFAULT.C").expect("C scan");
+    assert!(a_at < b_at && b_at < c_at, "no statistics, written order: {plan}");
+}
+
+#[test]
+fn join_search_is_deterministic_for_long_chains() {
+    let (_engine, mut session) = fixture();
+    let counts = [10i64, 9, 8, 7, 6, 1, 2, 3, 4, 5];
+    for (index, count) in counts.iter().enumerate() {
+        session
+            .execute(
+                &format!("CREATE TABLE t{index}(id INTEGER PRIMARY KEY, k INTEGER)"),
+                &[],
+            )
+            .unwrap();
+        for id in 0..*count {
+            session
+                .execute(
+                    &format!("INSERT INTO t{index} VALUES(?, ?)"),
+                    &[Value::Int64(id), Value::Int64(id)],
+                )
+                .unwrap();
+        }
+    }
+    session.commit().unwrap();
+    let mut sql = String::from("SELECT t0.id FROM t0");
+    for index in 1..10 {
+        sql.push_str(&format!(
+            " JOIN t{index} ON t{index}.k = t{}.k",
+            index - 1
+        ));
+    }
+    for index in 0..10 {
+        session
+            .execute(&format!("ANALYZE TABLE t{index} COMPUTE STATISTICS"), &[])
+            .unwrap();
+    }
+    let scans = |plan: &str| {
+        plan.lines()
+            .filter(|line| line.starts_with("PARTITION SCAN"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let plan = explain(&mut session, &format!("EXPLAIN {sql}"));
+    let again = explain(&mut session, &format!("EXPLAIN {sql}"));
+    assert_eq!(scans(&plan), scans(&again), "greedy expansion must be deterministic");
+    assert!(
+        plan.find("table=DEFAULT.T5").unwrap() < plan.find("table=DEFAULT.T6").unwrap(),
+        "the smallest leaf seeds greedy expansion: {plan}"
+    );
+    let result = rows(&mut session, &sql);
+    assert_eq!(result, vec![vec![Value::Int64(0)]]);
+}
+
+#[test]
+fn join_search_preserves_outer_join_barriers() {
+    let (_engine, mut session) = fixture();
+    for table in ["a", "b", "c"] {
+        session
+            .execute(
+                &format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, k INTEGER)"),
+                &[],
+            )
+            .unwrap();
+    }
+    for id in 0..5i64 {
+        session
+            .execute("INSERT INTO a VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id)])
+            .unwrap();
+        session
+            .execute("INSERT INTO b VALUES(?, ?)", &[Value::Int64(id), Value::Int64(id)])
+            .unwrap();
+    }
+    session
+        .execute("INSERT INTO c VALUES(0, 0)", &[])
+        .unwrap();
+    session.commit().unwrap();
+    for table in ["a", "b", "c"] {
+        session
+            .execute(&format!("ANALYZE TABLE {table} COMPUTE STATISTICS"), &[])
+            .unwrap();
+    }
+    let result = rows(
+        &mut session,
+        "SELECT a.id, b.id, c.id FROM c LEFT JOIN b ON b.k = c.k JOIN a ON a.k = c.k",
+    );
+    assert_eq!(
+        result,
+        vec![vec![Value::Int64(0), Value::Int64(0), Value::Int64(0)]]
+    );
+}
