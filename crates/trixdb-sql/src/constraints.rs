@@ -598,6 +598,7 @@ fn release_children(
                     }
                     values[*slot] = Value::Null;
                 }
+                crate::dml::recompute_virtual_columns(catalog, child, &mut values)?;
                 evaluate_checks(child, &checks, &values)?;
                 crate::dml::delete_row_effects(
                     txn,

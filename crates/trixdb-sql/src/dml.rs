@@ -164,6 +164,16 @@ pub(crate) fn delete_row_effects(
     Ok(())
 }
 
+/// Recompute stored virtual columns for a row changed outside [`TableWriter`],
+/// as a referential SET NULL action does.
+pub(crate) fn recompute_virtual_columns(
+    catalog: &crate::catalog::CatalogState,
+    table: &TableDef,
+    values: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    VirtualColumns::compile(catalog, table)?.apply(table, values)
+}
+
 /// Physical effects of one updated row: validate, record the old and new
 /// images, then either rewrite the base payload in place or delete and
 /// reinsert with indexes and partition routing.
