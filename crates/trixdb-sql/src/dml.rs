@@ -1016,38 +1016,62 @@ pub(crate) struct InsertProgram {
 }
 
 /// The virtual generated columns of a table, compiled once per statement.
-struct VirtualColumns(Vec<(usize, trixdb_ir::expr::BoundExpr)>);
+struct VirtualColumns(std::sync::Arc<Vec<(usize, trixdb_ir::expr::BoundExpr)>>);
 
 impl VirtualColumns {
     fn compile(
         catalog: &crate::catalog::CatalogState,
         table: &TableDef,
     ) -> Result<Self, DbError> {
-        let mut columns = Vec::new();
         if catalog.table_extras(table.id).is_none() {
-            return Ok(Self(columns));
+            return Ok(Self(Default::default()));
         }
-        let scope = table.scope(None);
-        for (index, column) in table.columns.iter().enumerate() {
-            let Some(sql) = catalog.column_generated_expr(table.id, &column.name) else {
-                continue;
-            };
-            let creation = catalog
-                .table_extras(table.id)
-                .and_then(|extras| extras.columns.get(&column.name))
-                .and_then(|extras| extras.generated_creation.as_ref())
-                .unwrap_or(&table.creation);
-            let config = creation.binding_config();
-            let key = DefinitionKey::Generated {
-                table: table.id,
-                version: table.definition_version,
-                column: index,
-            };
-            let expr = crate::definitions::column_expression(catalog, key, sql, &config)?;
-            let mut binder = Binder::new(&[], &config, crate::params::BindLayout::empty());
-            columns.push((index, binder.bind(&expr, &scope)?));
+        // (slot, expression text, the context it was stored in)
+        let stored: Vec<(usize, &str, crate::config::CreationContext)> = table
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| {
+                let sql = catalog.column_generated_expr(table.id, &column.name)?;
+                let creation = catalog
+                    .table_extras(table.id)
+                    .and_then(|extras| extras.columns.get(&column.name))
+                    .and_then(|extras| extras.generated_creation.as_ref())
+                    .unwrap_or(&table.creation);
+                Some((index, sql, creation.clone()))
+            })
+            .collect();
+        if stored.is_empty() {
+            return Ok(Self(Default::default()));
         }
-        Ok(Self(columns))
+        let text = stored
+            .iter()
+            .map(|(index, sql, creation)| (index.to_string(), sql.to_string(), creation.clone()))
+            .collect();
+        let key = DefinitionKey::BoundGenerated {
+            table: table.id,
+            version: table.definition_version,
+        };
+        let bound = crate::definitions::bound_table_expressions(catalog, key, table, text, || {
+            let scope = table.scope(None);
+            stored
+                .iter()
+                .map(|(index, sql, creation)| {
+                    let config = creation.binding_config();
+                    let key = DefinitionKey::Generated {
+                        table: table.id,
+                        version: table.definition_version,
+                        column: *index,
+                    };
+                    let expr =
+                        crate::definitions::column_expression(catalog, key, sql, &config)?;
+                    let mut binder =
+                        Binder::new(&[], &config, crate::params::BindLayout::empty());
+                    Ok((*index, binder.bind(&expr, &scope)?))
+                })
+                .collect::<Result<Vec<_>, DbError>>()
+        })?;
+        Ok(Self(bound))
     }
 
     fn contains(&self, column: usize) -> bool {

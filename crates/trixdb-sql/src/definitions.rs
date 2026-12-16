@@ -47,6 +47,52 @@ pub(crate) fn column_expression(
         .get_or_try_init(key, || crate::dml::parse_default_expr(sql, config))
 }
 
+/// What a bound form of a table's stored expressions was built from. A
+/// definition being altered keeps its version until it is persisted, so a
+/// cached form is reused only when this still matches.
+#[derive(PartialEq)]
+struct BoundSource {
+    columns: Vec<(String, trixdb_core::DataType)>,
+    text: Vec<(String, String, CreationContext)>,
+}
+
+/// The bound form of `text` (name, source, context) over `table`, cached in
+/// the catalog under the table's version (G13.B). Only for expressions that
+/// bind from their creation context alone: checks and generated columns.
+pub(crate) fn bound_table_expressions<T: Send + Sync + 'static>(
+    catalog: &CatalogState,
+    key: DefinitionKey,
+    table: &TableDef,
+    text: Vec<(String, String, CreationContext)>,
+    build: impl Fn() -> Result<T, DbError>,
+) -> Result<Arc<T>, DbError> {
+    let source = BoundSource {
+        columns: table
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.data_type.clone()))
+            .collect(),
+        text,
+    };
+    let cached = catalog.definitions().get_or_try_init(key, || {
+        let bound = Arc::new(build()?);
+        Ok::<_, DbError>((source.clone_source(), bound))
+    })?;
+    if cached.0 == source {
+        return Ok(Arc::clone(&cached.1));
+    }
+    Ok(Arc::new(build()?))
+}
+
+impl BoundSource {
+    fn clone_source(&self) -> Self {
+        Self {
+            columns: self.columns.clone(),
+            text: self.text.clone(),
+        }
+    }
+}
+
 /// Relation names a query reads, without the names its own `WITH` clauses bind.
 #[derive(Default)]
 struct Relations {
