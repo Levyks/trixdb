@@ -58,6 +58,11 @@ pub trait Worker: Send {
     fn series(&self) -> &'static str {
         "op"
     }
+    /// True for workers that are protocol clients (TNS), so their allocations
+    /// are attributed to `client:*` rather than `worker:*` (G07.B).
+    fn is_client(&self) -> bool {
+        false
+    }
     fn op(&mut self, i: usize) -> Result<OpOut>;
     /// Runs before each operation, outside its timed bracket (barriers, pauses).
     fn before(&mut self, _i: usize) {}
@@ -178,7 +183,11 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
             let (warm, start, outs) = (warm.clone(), start.clone(), &outs);
             scope.spawn(move || {
                 let series = worker.series().to_string();
-                alloc::set_role(Role::Worker(t as u16));
+                if worker.is_client() {
+                    alloc::set_role(Role::Client(t as u16));
+                } else {
+                    alloc::set_role(Role::Worker(t as u16));
+                }
                 let mut first_error: Option<String> = None;
                 let guarded = |what: &str, f: &mut dyn FnMut()| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
@@ -207,12 +216,14 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
                 if let Err(e) = guarded("begin", &mut || worker.begin()) {
                     first_error.get_or_insert(e);
                 }
+                // Harness buffers are sized before the allocator scope opens so
+                // their growth is not charged to the measured operations.
+                let mut lat = Vec::with_capacity(ops);
+                let mut ttfr = Vec::with_capacity(ops);
+                let mut queue = Vec::with_capacity(if per_thread_rate.is_some() { ops } else { 0 });
                 warm.wait();
                 start.wait();
                 let t0 = Instant::now();
-                let mut lat = Vec::with_capacity(ops);
-                let mut ttfr = Vec::new();
-                let mut queue = Vec::new();
                 let (mut rows, mut sink, mut errors) = (0u64, 0u64, first_error.is_some() as u64);
                 for k in 0..ops {
                     let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.before(warmup + k)));
@@ -275,6 +286,9 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
         alloc_report = alloc::end_scope();
         commit = commit_delta(&c0, &commit_now());
     });
+    // Scope has joined every worker thread and end_scope has read the
+    // counters: return worker/client slots to the free list for the next run.
+    alloc::retire_worker_slots();
     let outs = outs.into_inner().unwrap();
     let t_min = outs.iter().map(|o| o.9).min().unwrap();
     let t_max = outs.iter().map(|o| o.10).max().unwrap();
@@ -345,6 +359,9 @@ pub struct RoleWorker {
 impl Worker for RoleWorker {
     fn series(&self) -> &'static str {
         self.role
+    }
+    fn is_client(&self) -> bool {
+        self.inner.is_client()
     }
     fn before(&mut self, i: usize) {
         self.inner.before(i);

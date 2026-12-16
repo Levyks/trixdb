@@ -4,22 +4,31 @@
 //! text is ever sniffed here. Bind values arrive indexed by logical slot;
 //! the layout renders occurrences as dense numeric placeholders exactly once
 //! per input shape, replacing the legacy textual re-normalization.
+//!
+//! Each connection owns its session, bounded statement cache and cancellation
+//! claims (G20.A/B). Every synchronous engine call runs on the runtime's
+//! blocking pool with a settlement guard; the session mutex is never held
+//! across a socket await.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use trixdb_core::cancel::CancelFlag;
 use trixdb_engine::{FetchLimits, QueryCursor};
 
 use tnswire::backend::{DescribeCaps, OracleCursor};
-use tnswire::contract::{BackendSession, Input, Reply, Request};
+use tnswire::contract::{BackendSession, CancelToken, Input, Reply, Request, Statement};
 use tnswire::error::Error;
-use tnswire::runtime::AsyncRuntime;
+use tnswire::runtime::{AsyncJoinHandle, AsyncRuntime};
 use tnswire::wire::ColumnMeta;
 use trixdb_sql::prepared::Outcome;
 
 use crate::Result;
-use crate::backend::TrixdbBackend;
-use crate::convert::{bind_to_value, column_meta, db_error, encode_value, in_phase};
+use crate::backend::{CancelClaims, TrixdbBackend, TrixdbLimits, execute_batch_cached};
+use crate::convert::{
+    ColumnEncoder, bind_to_value, column_meta, db_error, encode_value, in_phase,
+};
+use crate::workers::Workers;
 
 fn read_only_error() -> Error {
     db_error(trixdb_core::DbError::InsufficientPrivileges(
@@ -150,30 +159,33 @@ fn build_typed_reply<R: AsyncRuntime>(
     bind_count: usize,
     labels: &[(usize, String)],
     runtime: &R,
-    active_workers: &Arc<AtomicUsize>,
+    workers: &Workers,
+    limits: TrixdbLimits,
+    claims: &Arc<CancelClaims>,
 ) -> Result<Reply> {
     match outcome {
         Outcome::Mutation(mutation) => Ok(Reply::Affected(mutation.affected)),
         Outcome::Command => Ok(Reply::Affected(0)),
         Outcome::Rows(cursor) => {
-            let columns: Vec<ColumnMeta> = cursor
-                .schema()
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let mut c = c.clone();
-                    c.name = restore_bind_names(&c.name, labels);
-                    column_meta(&c, i + 1, caps)
-                })
-                .collect();
-            Ok(Reply::Rows(Box::new(TypedCursor {
+            let mut columns = Vec::with_capacity(cursor.schema().len());
+            let mut encoders = Vec::with_capacity(cursor.schema().len());
+            for (i, c) in cursor.schema().iter().enumerate() {
+                let mut meta = c.clone();
+                meta.name = restore_bind_names(&meta.name, labels);
+                encoders.push(ColumnEncoder::new(&meta, caps)?);
+                columns.push(column_meta(&meta, i + 1, caps));
+            }
+            let cursor_cancel = cursor.cancel_generation();
+            Ok(Reply::Rows(Box::new(TypedCursor::new(
                 columns,
-                cursor: Arc::new(StdMutex::new(Some(cursor))),
-                active_workers: Arc::clone(active_workers),
-                caps,
-                exhausted: false,
-                runtime: runtime.clone(),
-            })))
+                encoders,
+                cursor,
+                cursor_cancel,
+                limits,
+                Arc::clone(claims),
+                workers.clone(),
+                runtime.clone(),
+            ))))
         }
         // A block with no placeholders completes like any other statement.
         Outcome::Plsql(out_binds) if out_binds.is_empty() && bind_count == 0 => {
@@ -213,20 +225,23 @@ fn build_typed_reply<R: AsyncRuntime>(
                         tnswire::contract::PlsqlOutValue::Scalar(encoded)
                     }
                     trixdb_sql::plsql::VarValue::Cursor(cursor) => {
-                        let columns: Vec<ColumnMeta> = cursor
-                            .schema()
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| column_meta(c, i + 1, caps))
-                            .collect();
-                        tnswire::contract::PlsqlOutValue::Cursor(Box::new(TypedCursor {
+                        let mut columns = Vec::with_capacity(cursor.schema().len());
+                        let mut encoders = Vec::with_capacity(cursor.schema().len());
+                        for (i, c) in cursor.schema().iter().enumerate() {
+                            encoders.push(ColumnEncoder::new(c, caps)?);
+                            columns.push(column_meta(c, i + 1, caps));
+                        }
+                        let cursor_cancel = cursor.cancel_generation();
+                        tnswire::contract::PlsqlOutValue::Cursor(Box::new(TypedCursor::new(
                             columns,
-                            cursor: Arc::new(StdMutex::new(Some(cursor))),
-                            active_workers: Arc::clone(active_workers),
-                            caps,
-                            exhausted: false,
-                            runtime: runtime.clone(),
-                        }))
+                            encoders,
+                            cursor,
+                            cursor_cancel,
+                            limits,
+                            Arc::clone(claims),
+                            workers.clone(),
+                            runtime.clone(),
+                        )))
                     }
                 };
                 outputs.push((slot, value));
@@ -239,36 +254,86 @@ fn build_typed_reply<R: AsyncRuntime>(
     }
 }
 
-/// Soft byte budget per TNS wire fetch batch (2 MiB, bounded — G20.B).
-const TNS_BATCH_BYTES: usize = 2 * 1024 * 1024;
-
-/// RAII guard tracking active blocking TNS workers so shutdown accounting never
-/// claims completion while a blocking fetch is still running (G20.C).
-struct WorkerActiveGuard(Arc<AtomicUsize>);
-impl WorkerActiveGuard {
-    fn enter(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(counter))
-    }
+/// Arm the request's token for this execution and report whether an armed
+/// generation was already cancelled. `tnswire` reports a token nobody armed as
+/// cancelled (generation 0 against cancel mark 0), which is not a break.
+fn cancelled_before_start(token: &CancelToken) -> bool {
+    let cancelled = token.is_cancelled();
+    token.arm() > 1 && cancelled
 }
-impl Drop for WorkerActiveGuard {
+
+/// Aborts a cancellation-watcher task when the execute future finishes or is
+/// dropped, so no detached watcher outlives its statement.
+struct AbortOnDrop<J: AsyncJoinHandle<()>>(Option<J>);
+impl<J: AsyncJoinHandle<()>> Drop for AbortOnDrop<J> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if let Some(mut handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
-/// Lazy wire cursor over the engine's streaming query cursor (P3.1.3, G20.B/C).
+/// Bounded cursor over the engine's streaming query cursor (G20.B/C).
 ///
-/// The cursor lives behind an `Arc<StdMutex<Option<QueryCursor>>>` rather than
-/// being moved out and restored across an await boundary, so dropping/cancelling
-/// an in-flight fetch future never loses the cursor or panics on subsequent calls.
+/// The cursor lives in a shared slot so dropping an in-flight fetch future
+/// never loses it. Each fetch claims a fresh generation capped by row/byte
+/// budgets; an abandoned fetch cancels that exact cursor generation. The
+/// backend returns one owned batch per request and keeps no hidden queue:
+/// the wire layer's capped cursor bounds pending output bytes, while the
+/// backend enforces row count, soft batch bytes and the hard oversized-row
+/// cap.
 struct TypedCursor<R: AsyncRuntime> {
     columns: Vec<ColumnMeta>,
+    encoders: Vec<ColumnEncoder>,
     cursor: Arc<StdMutex<Option<QueryCursor>>>,
-    active_workers: Arc<AtomicUsize>,
-    caps: DescribeCaps,
+    cursor_cancel: Option<Arc<CancelFlag>>,
+    closed: Arc<AtomicBool>,
+    limits: TrixdbLimits,
+    claims: Arc<CancelClaims>,
+    workers: Workers,
     exhausted: bool,
     runtime: R,
+}
+
+impl<R: AsyncRuntime> TypedCursor<R> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        columns: Vec<ColumnMeta>,
+        encoders: Vec<ColumnEncoder>,
+        cursor: QueryCursor,
+        cursor_cancel: Option<Arc<CancelFlag>>,
+        limits: TrixdbLimits,
+        claims: Arc<CancelClaims>,
+        workers: Workers,
+        runtime: R,
+    ) -> Self {
+        Self {
+            columns,
+            encoders,
+            cursor: Arc::new(StdMutex::new(Some(cursor))),
+            cursor_cancel,
+            closed: Arc::new(AtomicBool::new(false)),
+            limits,
+            claims,
+            workers,
+            exhausted: false,
+            runtime,
+        }
+    }
+}
+
+impl<R: AsyncRuntime> Drop for TypedCursor<R> {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(flag) = &self.cursor_cancel {
+            flag.cancel();
+        }
+        if let Ok(mut guard) = self.cursor.try_lock()
+            && let Some(cursor) = guard.take()
+        {
+            let _ = cursor.close();
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -278,22 +343,34 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
     }
 
     fn is_exhausted(&self) -> bool {
-        self.exhausted
+        self.exhausted || self.closed.load(Ordering::Acquire)
     }
 
     async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+        if self.exhausted || self.closed.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
         let Some(nz) = std::num::NonZeroUsize::new(n) else {
             return Ok(Vec::new());
         };
-        if self.exhausted {
-            return Ok(Vec::new());
-        }
+        let max_rows = nz.get().min(self.limits.max_fetch_rows.max(1)).max(1);
+        let nz = std::num::NonZeroUsize::new(max_rows).expect("nonzero rows");
+        let mut limits = FetchLimits::new(nz, self.limits.max_batch_bytes.max(1024));
+        limits.hard_value_cap_bytes = self.limits.max_single_row_bytes.max(1);
         let cursor_arc = Arc::clone(&self.cursor);
-        let workers = Arc::clone(&self.active_workers);
-        let batch = self
+        let closed = Arc::clone(&self.closed);
+        // Only this cursor's generation: a fetch must never cancel whatever
+        // else the session has in its latest-statement slot.
+        let mut claim = self.claims.begin(None, self.cursor_cancel.clone());
+        let worker_token = claim.token();
+        let active = self.workers.admit().await;
+        let joined = self
             .runtime
-            .spawn_blocking(move || {
-                let _active = WorkerActiveGuard::enter(&workers);
+            .spawn_blocking(move || -> Result<trixdb_engine::FetchedBatch> {
+                let _active = active;
+                if worker_token.is_cancelled() {
+                    return Err(db_error(trixdb_core::DbError::Cancelled));
+                }
                 let mut guard = cursor_arc
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -304,25 +381,42 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
                         eof: true,
                     });
                 };
-                cursor.fetch_bounded(FetchLimits::new(nz, TNS_BATCH_BYTES))
+                let result = cursor.fetch_bounded(limits).map_err(db_error);
+                if result.is_ok() && closed.load(Ordering::Acquire) {
+                    if let Some(cursor) = guard.take() {
+                        let _ = cursor.close();
+                    }
+                    return Ok(trixdb_engine::FetchedBatch {
+                        rows: Vec::new(),
+                        bytes: 0,
+                        eof: true,
+                    });
+                }
+                result
             })
-            .await
-            .map_err(|join| {
-                db_error(trixdb_core::DbError::Internal(format!(
-                    "fetch worker join: {join}"
-                )))
-            })?
-            .map_err(db_error)?;
+            .await;
+        claim.finish();
+        let batch = joined.map_err(|join| {
+            db_error(trixdb_core::DbError::Internal(format!(
+                "fetch worker join: {join}"
+            )))
+        })??;
         // Explicit EOF from FetchedBatch — a short byte-capped batch is NOT EOF (G19.D, G20.B).
         if batch.eof {
             self.exhausted = true;
         }
         let mut out = Vec::with_capacity(batch.rows.len());
         for row in batch.rows {
-            let mut encoded = Vec::with_capacity(self.columns.len());
-            for (i, value) in row.values.iter().enumerate() {
-                let oracle_type = self.columns.get(i).map(|c| c.oracle_type).unwrap_or(1);
-                encoded.push(encode_value(value, oracle_type, self.caps.oci)?);
+            if row.values.len() != self.encoders.len() {
+                return Err(Error::DataConversionError(format!(
+                    "result row has {} values for {} described columns",
+                    row.values.len(),
+                    self.encoders.len()
+                )));
+            }
+            let mut encoded = Vec::with_capacity(self.encoders.len());
+            for (value, encoder) in row.values.iter().zip(&self.encoders) {
+                encoded.push(encoder.encode(value)?);
             }
             out.push(encoded);
         }
@@ -331,13 +425,25 @@ impl<R: AsyncRuntime> OracleCursor for TypedCursor<R> {
 
     async fn finish(&mut self) {
         self.exhausted = true;
-        if let Some(cursor) = self
-            .cursor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            let _ = cursor.close();
+        self.closed.store(true, Ordering::Release);
+        if let Some(flag) = &self.cursor_cancel {
+            flag.cancel();
+        }
+        match self.cursor.try_lock() {
+            Ok(mut guard) => {
+                if let Some(cursor) = guard.take() {
+                    let _ = cursor.close();
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let mut guard = poisoned.into_inner();
+                if let Some(cursor) = guard.take() {
+                    let _ = cursor.close();
+                }
+            }
+            // A fetch worker still owns the cursor; it closes it when it
+            // observes `closed` before releasing the lock.
+            Err(std::sync::TryLockError::WouldBlock) => {}
         }
     }
 }
@@ -419,8 +525,17 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
         }
         let describe = request.describe;
         let auto_commit = request.auto_commit;
+        let cancel_token = request.cancel.clone();
+        if cancelled_before_start(&cancel_token) {
+            return Err(db_error(trixdb_core::DbError::Cancelled));
+        }
         let session = Arc::clone(&self.session);
         let runtime = self.runtime.clone();
+        let limits = self.limits;
+        let workers = self.workers.clone();
+        let statements = Arc::clone(&self.statements);
+        let claims = Arc::clone(&self.claims);
+        let cancel_handle = self.cancel_handle();
 
         match request.input {
             Input::Single(values) => {
@@ -430,11 +545,26 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                     .map(bind_to_value)
                     .collect::<Result<Vec<_>>>()?;
                 let runtime_for_reply = runtime.clone();
-                let active_workers = Arc::clone(&self.active_workers);
-                runtime
-                    .spawn_blocking(move || {
-                        let _active = WorkerActiveGuard::enter(&active_workers);
+                let claims_for_reply = Arc::clone(&claims);
+                let mut claim = claims.begin(Some(cancel_handle), None);
+                let claim_token = claim.token();
+                let worker_token = claim_token.clone();
+                let watcher = runtime.spawn(async move {
+                    cancel_token.cancelled().await;
+                    claim_token.cancel();
+                });
+                let watcher_guard = AbortOnDrop(Some(watcher));
+                let active = workers.admit().await;
+                let joined = runtime
+                    .spawn_blocking(move || -> Result<Reply> {
+                        let _active = active;
+                        if worker_token.is_cancelled() {
+                            return Err(db_error(trixdb_core::DbError::Cancelled));
+                        }
                         let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+                        // The text path: it runs every statement kind,
+                        // including DDL, PL/SQL and transaction control that
+                        // cannot be prepared.
                         let reply = match session.execute(&sql, &values).map_err(db_error) {
                             Ok(execution) => build_typed_reply(
                                 execution.outcome,
@@ -442,7 +572,9 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                                 client_bind_count,
                                 &bind_labels,
                                 &runtime_for_reply,
-                                &active_workers,
+                                &workers,
+                                limits,
+                                &claims_for_reply,
                             ),
                             Err(e) => Err(e),
                         };
@@ -451,12 +583,14 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                         }
                         reply
                     })
-                    .await
-                    .map_err(|join| {
-                        db_error(trixdb_core::DbError::Internal(format!(
-                            "execute worker join: {join}"
-                        )))
-                    })?
+                    .await;
+                claim.finish();
+                drop(watcher_guard);
+                joined.map_err(|join| {
+                    db_error(trixdb_core::DbError::Internal(format!(
+                        "execute worker join: {join}"
+                    )))
+                })?
             }
             Input::Batch(rows) => {
                 let mut values = Vec::with_capacity(rows.len());
@@ -468,34 +602,91 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                             .collect::<Result<Vec<_>>>()?,
                     );
                 }
-                runtime
-                    .spawn_blocking(move || {
+                let mut claim = claims.begin(Some(cancel_handle), None);
+                let claim_token = claim.token();
+                let worker_token = claim_token.clone();
+                let watcher = runtime.spawn(async move {
+                    cancel_token.cancelled().await;
+                    claim_token.cancel();
+                });
+                let watcher_guard = AbortOnDrop(Some(watcher));
+                let active = workers.admit().await;
+                let joined = runtime
+                    .spawn_blocking(move || -> Result<Reply> {
+                        let _active = active;
+                        if worker_token.is_cancelled() {
+                            return Err(db_error(trixdb_core::DbError::Cancelled));
+                        }
                         let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-                        let prepared = session.prepare(&sql).map_err(in_phase(trixdb_core::Phase::Prepare))?;
-                        match session.execute_many(&prepared, &values) {
+                        let outcome =
+                            execute_batch_cached(&mut session, &statements, &sql, &values)
+                                .map_err(in_phase(trixdb_core::Phase::Prepare))?;
+                        match outcome {
                             Ok(mutation) => {
                                 if auto_commit {
-                                    session.commit().map_err(in_phase(trixdb_core::Phase::Commit))?;
+                                    session
+                                        .commit()
+                                        .map_err(in_phase(trixdb_core::Phase::Commit))?;
                                 }
                                 Ok(Reply::Affected(mutation.affected))
                             }
                             Err(failure) => Err(crate::convert::batch_failure_error(&failure)),
                         }
                     })
-                    .await
-                    .map_err(|join| {
-                        db_error(trixdb_core::DbError::Internal(format!(
-                            "batch worker join: {join}"
-                        )))
-                    })?
+                    .await;
+                claim.finish();
+                drop(watcher_guard);
+                joined.map_err(|join| {
+                    db_error(trixdb_core::DbError::Internal(format!(
+                        "batch worker join: {join}"
+                    )))
+                })?
             }
         }
     }
 
+    async fn describe_only(&self, statement: &Statement) -> Result<Vec<ColumnMeta>> {
+        let sql = statement.sql.to_string();
+        if self.read_only {
+            check_read_only(&sql)?;
+        }
+        let session = Arc::clone(&self.session);
+        let caps = self.caps;
+        let active = self.workers.admit().await;
+        self.runtime
+            .spawn_blocking(move || -> Result<Vec<ColumnMeta>> {
+                let _active = active;
+                let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+                // Prepared afresh: a cached handle could describe columns a
+                // later DDL changed.
+                let prepared = session
+                    .prepare(&sql)
+                    .map_err(in_phase(trixdb_core::Phase::Prepare))?;
+                prepared
+                    .describe()
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| -> Result<ColumnMeta> {
+                        ColumnEncoder::new(&c.meta, caps)?;
+                        Ok(column_meta(&c.meta, i + 1, caps))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|join| {
+                db_error(trixdb_core::DbError::Internal(format!(
+                    "describe worker join: {join}"
+                )))
+            })?
+    }
+
     async fn commit(&self) -> Result<()> {
         let session = Arc::clone(&self.session);
+        let active = self.workers.admit_settlement();
         self.runtime
             .spawn_blocking(move || {
+                let _active = active;
                 let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
                 session.commit().map_err(in_phase(trixdb_core::Phase::Commit))
             })
@@ -509,8 +700,10 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
 
     async fn rollback(&self) -> Result<()> {
         let session = Arc::clone(&self.session);
+        let active = self.workers.admit_settlement();
         self.runtime
             .spawn_blocking(move || {
+                let _active = active;
                 let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
                 session.rollback().map_err(in_phase(trixdb_core::Phase::Rollback))
             })
@@ -523,10 +716,30 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
     }
 
     async fn cancel(&self) {
-        self.cancel_handle().cancel();
+        if !self.claims.cancel_active() {
+            self.cancel_handle().cancel();
+        }
     }
 
     fn cursors_survive_commit(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unarmed_token_is_not_a_break_and_an_armed_cancel_is() {
+        let unarmed = CancelToken::new();
+        assert!(!cancelled_before_start(&unarmed));
+        let armed = CancelToken::new();
+        armed.arm();
+        assert!(!cancelled_before_start(&armed));
+        let broken = CancelToken::new();
+        broken.arm();
+        broken.cancel();
+        assert!(cancelled_before_start(&broken));
     }
 }

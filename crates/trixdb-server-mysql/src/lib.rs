@@ -6,13 +6,19 @@
 //! stored with each user.
 
 mod convert;
+mod inbound;
 mod session;
 
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 use trixdb_engine::Engine;
@@ -62,6 +68,28 @@ pub struct MysqlOptions {
     pub max_statements_per_conn: usize,
     /// Soft byte budget per streamed result batch (G20.B).
     pub max_batch_bytes: usize,
+    /// Row budget per streamed result batch (G20.A/B).
+    pub fetch_rows: usize,
+    /// Hard cap for one oversized result row (G20.B). A row above this fails
+    /// the stream instead of being pulled into memory without bound.
+    pub max_single_row_bytes: usize,
+    /// Maximum encoded result row / packet payload (G20.B). MySQL packets are
+    /// split at this protocol ceiling; a single value above it is rejected.
+    pub max_packet_bytes: usize,
+    /// Ceiling on one client command and on long data awaiting its execute
+    /// (G20.A). Passing it closes the connection.
+    pub max_inbound_bytes: usize,
+    /// Maximum concurrent blocking engine workers across this listener (G20.A).
+    /// Keep it at or above `max_sessions`: a statement holds its permit while
+    /// it runs and a result holds one until it is delivered.
+    pub max_workers: Option<usize>,
+    /// Absolute deadline from accept to completed login, however slowly the
+    /// client keeps the socket busy (G20.A).
+    pub handshake_timeout: Duration,
+    /// Inactivity deadline for reading the next client packet. `None` disables.
+    pub read_timeout: Option<Duration>,
+    /// Deadline for one write making progress on the socket. `None` disables.
+    pub write_timeout: Option<Duration>,
 }
 
 impl Default for MysqlOptions {
@@ -73,6 +101,14 @@ impl Default for MysqlOptions {
             max_sessions: Some(256),
             max_statements_per_conn: 1024,
             max_batch_bytes: 256 * 1024,
+            fetch_rows: 256,
+            max_single_row_bytes: 8 * 1024 * 1024,
+            max_packet_bytes: opensrv_mysql::U24_MAX,
+            max_inbound_bytes: 64 * 1024 * 1024,
+            max_workers: Some(256),
+            handshake_timeout: Duration::from_secs(30),
+            read_timeout: Some(Duration::from_secs(15 * 60)),
+            write_timeout: Some(Duration::from_secs(30)),
         }
     }
 }
@@ -85,6 +121,16 @@ impl std::fmt::Debug for MysqlOptions {
             .field("server_version", &self.server_version)
             .field("read_only", &self.read_only)
             .field("max_sessions", &self.max_sessions)
+            .field("max_statements_per_conn", &self.max_statements_per_conn)
+            .field("max_batch_bytes", &self.max_batch_bytes)
+            .field("fetch_rows", &self.fetch_rows)
+            .field("max_single_row_bytes", &self.max_single_row_bytes)
+            .field("max_packet_bytes", &self.max_packet_bytes)
+            .field("max_inbound_bytes", &self.max_inbound_bytes)
+            .field("max_workers", &self.max_workers)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
             .finish()
     }
 }
@@ -104,12 +150,30 @@ impl MysqlOptions {
 }
 
 /// Handle for a background MySQL listener sharing an embedded engine.
+///
+/// Dropping the handle without calling [`MysqlHandle::shutdown`] is an
+/// immediate best-effort stop: admission closes, live connection tasks are
+/// aborted, and their claimed generations are cancelled. Because drop cannot
+/// wait, it returns no report and cannot claim worker settlement; call
+/// `shutdown(grace)` for the accountable path.
 pub struct MysqlHandle {
     addr: SocketAddr,
     stop: Arc<Notify>,
     force: Arc<Notify>,
     accounting: Arc<WorkerAccounting>,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for MysqlHandle {
+    fn drop(&mut self) {
+        self.stop.notify_waiters();
+        self.stop.notify_one();
+        self.force.notify_waiters();
+        self.force.notify_one();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl MysqlHandle {
@@ -127,10 +191,10 @@ impl MysqlHandle {
     /// the connection tasks have left, wait until blocking engine workers
     /// drop their guards. The report's `outstanding_workers` is that observed
     /// remainder, not a snapshot taken at the signal (G20.C).
-    pub async fn shutdown(self, grace: Duration) -> MysqlShutdownReport {
+    pub async fn shutdown(mut self, grace: Duration) -> MysqlShutdownReport {
         self.stop.notify_waiters();
         self.stop.notify_one();
-        let mut task = self.task;
+        let mut task = self.task.take().expect("mysql listener task present until shutdown");
         let timed_out = tokio::select! {
             biased;
             _ = &mut task => false,
@@ -162,6 +226,149 @@ impl MysqlHandle {
     /// Stop accepting and wait up to 5 seconds for live connections to settle.
     pub async fn stop(self) {
         let _ = self.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+/// Wraps the socket read half with an inactivity deadline, restarted by every
+/// read that makes progress, and the inbound byte budget (G20.A).
+struct ReadDeadline<S> {
+    inner: S,
+    timeout: DirectionTimeout,
+    meter: inbound::InboundMeter,
+    /// Set by the shim once the login verified.
+    established: Arc<AtomicBool>,
+    handshake: DirectionTimeout,
+}
+
+struct DirectionTimeout {
+    duration: Option<Duration>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl DirectionTimeout {
+    fn new(duration: Option<Duration>) -> Self {
+        Self { duration, sleep: None }
+    }
+    fn reset(&mut self) {
+        self.sleep = None;
+    }
+    fn poll_deadline(&mut self, cx: &mut Context<'_>, what: &str) -> Poll<io::Result<()>> {
+        let Some(duration) = self.duration else {
+            return Poll::Pending;
+        };
+        if self.sleep.is_none() {
+            self.sleep = Some(Box::pin(tokio::time::sleep(duration)));
+        }
+        match self.sleep.as_mut().expect("sleep set").as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("mysql {what} deadline exceeded after {duration:?}"),
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ReadDeadline<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.established.load(Ordering::Acquire)
+            && let Poll::Ready(Err(error)) = self.handshake.poll_deadline(cx, "handshake")
+        {
+            return Poll::Ready(Err(error));
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(result) => {
+                self.timeout.reset();
+                if result.is_ok() {
+                    self.meter.observe(&buf.filled()[before..])?;
+                }
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.timeout.poll_deadline(cx, "read") {
+                Poll::Ready(err) => Poll::Ready(err),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+/// Writes are only bounded while a write is pending; progress resets the
+/// deadline so a large result can stream to a slow but live reader (G20.A/B).
+struct WriteDeadline<S> {
+    inner: S,
+    timeout: DirectionTimeout,
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(result) => {
+                self.timeout.reset();
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.timeout.poll_deadline(cx, "write") {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    // `opensrv-mysql` writes header and payload vectored; the default would
+    // send the header alone.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(result) => {
+                self.timeout.reset();
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.timeout.poll_deadline(cx, "write") {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(result) => {
+                self.timeout.reset();
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.timeout.poll_deadline(cx, "write") {
+                Poll::Ready(err) => Poll::Ready(err),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(result) => {
+                self.timeout.reset();
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.timeout.poll_deadline(cx, "write") {
+                Poll::Ready(err) => Poll::Ready(err),
+                Poll::Pending => Poll::Pending,
+            },
+        }
     }
 }
 
@@ -201,6 +408,11 @@ pub async fn serve_with_listener(
     let force = Arc::new(Notify::new());
     let accounting = Arc::new(WorkerAccounting::default());
     let limit = options.max_sessions.map(|n| Arc::new(Semaphore::new(n)));
+    let worker_limit = options.max_workers.map(|n| Arc::new(Semaphore::new(n.max(1))));
+    let read_timeout = options.read_timeout;
+    let write_timeout = options.write_timeout;
+    let handshake_timeout = options.handshake_timeout;
+    let max_inbound_bytes = options.max_inbound_bytes.max(1024);
     let options = Arc::new(options);
     let accept_stop = Arc::clone(&stop);
     let accept_force = Arc::clone(&force);
@@ -211,6 +423,13 @@ pub async fn serve_with_listener(
         loop {
             tokio::select! {
                 _ = accept_stop.notified() => break,
+                // Reap finished connections so the set stays bounded by the
+                // live ones.
+                Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                    if joined.is_err() {
+                        accept_accounting.errors.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
                     let permit = match &limit {
@@ -228,12 +447,25 @@ pub async fn serve_with_listener(
                         engine.clone(),
                         Arc::clone(&options),
                         Arc::clone(&accept_accounting),
+                        worker_limit.clone(),
                         next_id,
                     );
                     let conn_acc = Arc::clone(&accept_accounting);
+                    let established = shim.established();
                     let _ = stream.set_nodelay(true);
                     connections.spawn(async move {
                         let (reader, writer) = stream.into_split();
+                        let reader = ReadDeadline {
+                            inner: reader,
+                            timeout: DirectionTimeout::new(read_timeout),
+                            meter: inbound::InboundMeter::new(max_inbound_bytes),
+                            established,
+                            handshake: DirectionTimeout::new(Some(handshake_timeout)),
+                        };
+                        let writer = WriteDeadline {
+                            inner: writer,
+                            timeout: DirectionTimeout::new(write_timeout),
+                        };
                         let result = opensrv_mysql::AsyncMysqlIntermediary::run_with_options(
                             shim,
                             reader,
@@ -280,6 +512,6 @@ pub async fn serve_with_listener(
         stop,
         force,
         accounting,
-        task,
+        task: Some(task),
     })
 }

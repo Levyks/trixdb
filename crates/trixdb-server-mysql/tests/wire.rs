@@ -54,3 +54,38 @@ async fn text_and_prepared_statements_round_trip() {
     drop(conn);
     handle.stop().await;
 }
+
+/// Many credit round trips, then a row past the hard cap: the result ends with
+/// an error rather than a clean end, and the connection stays usable (G20.B).
+#[tokio::test]
+async fn small_batches_stream_every_row_and_an_oversized_row_is_an_error() {
+    let engine = provisioned_engine();
+    let options = MysqlOptions {
+        fetch_rows: 3,
+        max_batch_bytes: 1024,
+        max_single_row_bytes: 1024,
+        ..MysqlOptions::default()
+    };
+    let handle = serve(engine, "127.0.0.1:0", options).await.unwrap();
+    let mut conn = connect(handle.local_addr().port(), accounts::DEVELOPER_PASSWORD)
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE s (id INT PRIMARY KEY, body VARCHAR(4000))")
+        .await
+        .unwrap();
+    for id in 0..50 {
+        conn.query_drop(format!("INSERT INTO s VALUES ({id}, 'x')")).await.unwrap();
+    }
+    let ids: Vec<i64> = conn.query("SELECT id FROM s ORDER BY id").await.unwrap();
+    assert_eq!(ids, (0..50).collect::<Vec<i64>>());
+
+    conn.query_drop(format!("INSERT INTO s VALUES (50, '{}')", "y".repeat(2000)))
+        .await
+        .unwrap();
+    assert!(conn.query::<(i64, String), _>("SELECT id, body FROM s ORDER BY id").await.is_err());
+    let one: Option<i64> = conn.query_first("SELECT COUNT(*) FROM s").await.unwrap();
+    assert_eq!(one, Some(51));
+    drop(conn);
+    let report = handle.shutdown(std::time::Duration::from_secs(5)).await;
+    assert_eq!(report.outstanding_workers, 0);
+}

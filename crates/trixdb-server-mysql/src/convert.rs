@@ -27,9 +27,10 @@ pub(crate) fn column_type(data_type: &DataType) -> (ColumnType, ColumnFlags) {
         DataType::Float64 => (MYSQL_TYPE_DOUBLE, none),
         DataType::Bool => (MYSQL_TYPE_TINY, none),
         DataType::Bytes => (MYSQL_TYPE_BLOB, ColumnFlags::BINARY_FLAG),
-        DataType::Timestamp { .. } | DataType::Date | DataType::TimestampTz { .. } => {
-            (MYSQL_TYPE_DATETIME, none)
-        }
+        DataType::Timestamp { .. }
+        | DataType::Date
+        | DataType::TimestampTz { .. }
+        | DataType::TimestampLtz { .. } => (MYSQL_TYPE_DATETIME, none),
         DataType::DateOnly => (MYSQL_TYPE_DATE, none),
         DataType::Time { .. } => (MYSQL_TYPE_TIME, none),
         DataType::Json => (MYSQL_TYPE_JSON, none),
@@ -50,7 +51,16 @@ pub(crate) fn column(meta: &ColumnMeta) -> Column {
     }
 }
 
+/// Which MySQL result encoding a connection is writing. The encoder checks
+/// descriptor/encoder agreement for both text and binary result sets (G20.B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultMode {
+    Text,
+    Binary,
+}
+
 /// One result value, encoded for either result protocol.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Cell {
     Null,
     Int(i64),
@@ -215,6 +225,221 @@ impl ToMysqlValue for Cell {
 
     fn is_null(&self) -> bool {
         matches!(self, Cell::Null)
+    }
+}
+
+/// Encoder compiled once per result column from the negotiated descriptor.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnEncoder {
+    pub(crate) column: Column,
+    data_type: DataType,
+    nullable: bool,
+}
+
+impl ColumnEncoder {
+    pub(crate) fn new(meta: &ColumnMeta) -> Result<Self, DbError> {
+        if meta.name.len() > 64 * 1024 {
+            return Err(DbError::Internal(
+                "result column heading exceeds the MySQL metadata budget".into(),
+            ));
+        }
+        let (coltype, flags) = column_type(&meta.data_type);
+        let column = column(meta);
+        let expected_flags = flags
+            | if meta.nullable {
+                ColumnFlags::empty()
+            } else {
+                ColumnFlags::NOT_NULL_FLAG
+            };
+        if column.coltype != coltype || column.colflags != expected_flags {
+            return Err(DbError::Internal(
+                "result descriptor disagrees with the column encoder".into(),
+            ));
+        }
+        Ok(Self {
+            column,
+            data_type: meta.data_type.clone(),
+            nullable: meta.nullable,
+        })
+    }
+
+    /// Encode `value` as the described column type. Schema inference is not
+    /// exact for every expression, so a value of a neighbouring type is
+    /// converted to the described one; a value the column cannot carry is an
+    /// error, never bytes in the wrong layout.
+    pub(crate) fn encode(&self, value: Value) -> Result<Cell, DbError> {
+        if value.is_null() {
+            if self.nullable {
+                return Ok(Cell::Null);
+            }
+            return Err(DbError::Internal(format!(
+                "NULL value for NOT NULL result column {}",
+                self.column.column
+            )));
+        }
+        let found = value.clone();
+        self.conform(value).ok_or_else(|| {
+            DbError::Internal(format!(
+                "value {found:?} does not fit the {:?} result column {}",
+                self.data_type, self.column.column
+            ))
+        })
+    }
+
+    fn conform(&self, value: Value) -> Option<Cell> {
+        use ColumnType::*;
+        Some(match self.column.coltype {
+            MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_LONG | MYSQL_TYPE_LONGLONG => {
+                self.integer(value)?
+            }
+            MYSQL_TYPE_NEWDECIMAL => Cell::Text(match value {
+                Value::Decimal(n) => n.to_string(),
+                Value::Int64(v) => v.to_string(),
+                Value::Bool(v) => i64::from(v).to_string(),
+                Value::Float64(v) if v.is_finite() => v.to_string(),
+                _ => return None,
+            }),
+            MYSQL_TYPE_DOUBLE => Cell::Float(match value {
+                Value::Float64(v) => v,
+                Value::Int64(v) => v as f64,
+                Value::Decimal(n) => n.to_f64(),
+                _ => return None,
+            }),
+            MYSQL_TYPE_BLOB => Cell::Bytes(match value {
+                Value::Bytes(b) => b,
+                Value::Varchar(s) => s.into_bytes(),
+                _ => return None,
+            }),
+            MYSQL_TYPE_DATETIME => match cell(value, &self.data_type) {
+                Cell::DateTime(dt) => Cell::DateTime(dt),
+                Cell::Date(d) => Cell::DateTime(d.and_hms_opt(0, 0, 0)?),
+                _ => return None,
+            },
+            MYSQL_TYPE_DATE => match cell(value, &self.data_type) {
+                Cell::Date(d) => Cell::Date(d),
+                _ => return None,
+            },
+            MYSQL_TYPE_TIME => match value {
+                Value::Time(micros) => Cell::Time(micros),
+                _ => return None,
+            },
+            // Character columns carry any value as its text.
+            _ => match cell(value, &self.data_type) {
+                Cell::Int(v) => Cell::Text(v.to_string()),
+                Cell::UInt(v) => Cell::Text(v.to_string()),
+                Cell::Float(v) => Cell::Text(v.to_string()),
+                Cell::DateTime(dt) => Cell::Text(dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()),
+                Cell::Date(d) => Cell::Text(d.format("%Y-%m-%d").to_string()),
+                Cell::Time(micros) => Cell::Text(time_text(micros)),
+                other => other,
+            },
+        })
+    }
+
+    fn integer(&self, value: Value) -> Option<Cell> {
+        let unsigned = self.column.colflags.contains(ColumnFlags::UNSIGNED_FLAG);
+        let n: i128 = match value {
+            // An unsigned column stores its upper half as the same 64 bits.
+            Value::Int64(v) if unsigned => i128::from(v as u64),
+            Value::Int64(v) => i128::from(v),
+            Value::Bool(v) => i128::from(v),
+            Value::Decimal(n) => n.to_i128()?,
+            _ => return None,
+        };
+        let bits = match self.column.coltype {
+            ColumnType::MYSQL_TYPE_TINY => 8,
+            ColumnType::MYSQL_TYPE_SHORT => 16,
+            ColumnType::MYSQL_TYPE_LONG => 32,
+            _ => 64,
+        };
+        let (low, high) = if unsigned {
+            (0, (1i128 << bits) - 1)
+        } else {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        };
+        if n < low || n > high {
+            return None;
+        }
+        Some(match i64::try_from(n) {
+            Ok(n) => Cell::Int(n),
+            Err(_) => Cell::UInt(u64::try_from(n).ok()?),
+        })
+    }
+}
+
+/// Row encoder compiled from a result schema. Owns the column descriptors used
+/// by the wire writer and validates each row width/type before a batch is
+/// queued (G20.B).
+#[derive(Debug, Clone)]
+pub(crate) struct RowEncoder {
+    columns: Vec<Column>,
+    encoders: Vec<ColumnEncoder>,
+}
+
+impl RowEncoder {
+    pub(crate) fn new(schema: &[ColumnMeta]) -> Result<Self, DbError> {
+        let mut columns = Vec::with_capacity(schema.len());
+        let mut encoders = Vec::with_capacity(schema.len());
+        for meta in schema {
+            let encoder = ColumnEncoder::new(meta)?;
+            columns.push(encoder.column.clone());
+            encoders.push(encoder);
+        }
+        Ok(Self { columns, encoders })
+    }
+
+    pub(crate) fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    pub(crate) fn encode_row(&self, values: Vec<Value>) -> Result<Vec<Cell>, DbError> {
+        if values.len() != self.encoders.len() {
+            return Err(DbError::Internal(format!(
+                "result row has {} values for {} described columns",
+                values.len(),
+                self.encoders.len()
+            )));
+        }
+        values
+            .into_iter()
+            .zip(&self.encoders)
+            .map(|(value, encoder)| encoder.encode(value))
+            .collect()
+    }
+
+    /// Exact bytes `opensrv-mysql` will write for this row (without the packet
+    /// header), including the binary NULL bitmap. Used to enforce the protocol
+    /// packet limit before the row reaches the socket (G20.B).
+    pub(crate) fn wire_row_bytes(&self, row: &[Cell], mode: ResultMode) -> usize {
+        struct Counter(usize);
+        impl Write for Counter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = Counter(0);
+        match mode {
+            ResultMode::Text => {
+                for cell in row {
+                    let _ = cell.to_mysql_text(&mut counter);
+                }
+                counter.0
+            }
+            ResultMode::Binary => {
+                // 0x00 header + NULL bitmap ((columns + 7 + 2) / 8) + values.
+                counter.0 += 1 + (self.columns.len() + 7 + 2) / 8;
+                for (cell, column) in row.iter().zip(&self.columns) {
+                    if !matches!(cell, Cell::Null) {
+                        let _ = cell.to_mysql_bin(&mut counter, column);
+                    }
+                }
+                counter.0
+            }
+        }
     }
 }
 
@@ -401,5 +626,109 @@ mod wire_tests {
             let library = std::str::from_utf8(ErrorKind::from(*code).sqlstate()).unwrap();
             assert_eq!(ours, library, "SQLSTATE for {code}");
         }
+    }
+}
+
+#[cfg(test)]
+mod encoder_tests {
+    use super::*;
+
+    fn meta(name: &str, data_type: DataType, nullable: bool) -> ColumnMeta {
+        ColumnMeta::new(name, data_type, nullable)
+    }
+
+    #[test]
+    fn descriptor_and_encoder_agree_on_null_map_and_binary_width() {
+        let schema = vec![
+            meta("id", DataType::Int64, false),
+            meta("note", DataType::Varchar { max_len: Some(20) }, true),
+        ];
+        let encoder = RowEncoder::new(&schema).unwrap();
+        let cells = encoder
+            .encode_row(vec![Value::Int64(7), Value::Null])
+            .unwrap();
+        assert_eq!(cells[0], Cell::Int(7));
+        assert_eq!(cells[1], Cell::Null);
+        // Binary row: 0x00 header, one NULL-map byte for two columns, 8-byte
+        // little-endian integer; the NULL column contributes no payload bytes.
+        assert_eq!(encoder.wire_row_bytes(&cells, ResultMode::Binary), 1 + 1 + 8);
+        let mut binary = Vec::new();
+        cells[0].to_mysql_bin(&mut binary, &encoder.columns()[0]).unwrap();
+        assert_eq!(binary, 7i64.to_le_bytes());
+        let mut null_text = Vec::new();
+        cells[1].to_mysql_text(&mut null_text).unwrap();
+        assert_eq!(null_text, [0xFB]);
+    }
+
+    #[test]
+    fn exact_numeric_timezone_embedded_nul_and_long_heading_bytes() {
+        let long_name = "c".repeat(300);
+        let schema = vec![
+            meta(&long_name, DataType::Decimal { precision: Some(38), scale: Some(18) }, false),
+            meta("tz", DataType::TimestampTz { precision: 6 }, true),
+            meta("text", DataType::Varchar { max_len: None }, true),
+        ];
+        let encoder = RowEncoder::new(&schema).unwrap();
+        assert_eq!(encoder.columns()[0].column, long_name);
+        assert_eq!(encoder.columns()[0].coltype, ColumnType::MYSQL_TYPE_NEWDECIMAL);
+        assert_eq!(encoder.columns()[1].coltype, ColumnType::MYSQL_TYPE_DATETIME);
+
+        let decimal = "-12345678901234567890.123456789012345678";
+        let cells = encoder
+            .encode_row(vec![
+                Value::Decimal(decimal.parse().unwrap()),
+                Value::TimestampTz { utc_micros: 0, offset_minutes: -210 },
+                Value::Varchar("a\0b".into()),
+            ])
+            .unwrap();
+        let mut decimal_text = Vec::new();
+        cells[0].to_mysql_text(&mut decimal_text).unwrap();
+        assert_eq!(decimal_text[0] as usize, decimal.len());
+        assert_eq!(&decimal_text[1..], decimal.as_bytes());
+
+        let mut tz_text = Vec::new();
+        cells[1].to_mysql_text(&mut tz_text).unwrap();
+        assert_eq!(&tz_text[1..], b"1970-01-01 00:00:00");
+
+        let mut nul_text = Vec::new();
+        cells[2].to_mysql_text(&mut nul_text).unwrap();
+        assert_eq!(nul_text, vec![3, b'a', 0, b'b']);
+        assert_eq!(encoder.wire_row_bytes(&cells, ResultMode::Text), decimal_text.len() + tz_text.len() + nul_text.len());
+    }
+
+    #[test]
+    fn loosely_inferred_values_are_converted_to_the_described_type() {
+        let schema = vec![
+            meta("total", DataType::Int64, true),
+            meta("price", DataType::Decimal { precision: None, scale: None }, true),
+            meta("label", DataType::Varchar { max_len: None }, true),
+        ];
+        let encoder = RowEncoder::new(&schema).unwrap();
+        let cells = encoder
+            .encode_row(vec![
+                Value::Decimal("42".parse().unwrap()),
+                Value::Int64(7),
+                Value::Int64(9),
+            ])
+            .unwrap();
+        assert_eq!(cells, [Cell::Int(42), Cell::Text("7".into()), Cell::Text("9".into())]);
+        // A fraction cannot travel in an 8-byte integer slot.
+        assert!(encoder
+            .encode_row(vec![Value::Decimal("1.5".parse().unwrap()), Value::Null, Value::Null])
+            .is_err());
+        let tiny = RowEncoder::new(&[meta("t", DataType::Unsigned { bits: 8 }, true)]).unwrap();
+        assert_eq!(tiny.encode_row(vec![Value::Int64(255)]).unwrap(), [Cell::Int(255)]);
+        assert!(tiny.encode_row(vec![Value::Int64(256)]).is_err());
+    }
+
+    #[test]
+    fn encoder_rejects_row_width_type_and_not_null_disagreements() {
+        let schema = vec![meta("id", DataType::Int64, false)];
+        let encoder = RowEncoder::new(&schema).unwrap();
+        assert!(encoder.encode_row(vec![]).is_err());
+        assert!(encoder.encode_row(vec![Value::Null]).is_err());
+        let nullable = RowEncoder::new(&[meta("id", DataType::Int64, true)]).unwrap();
+        assert!(nullable.encode_row(vec![Value::Varchar("7".into())]).is_err());
+        assert!(ColumnEncoder::new(&meta(&"x".repeat(64 * 1024 + 1), DataType::Int64, true)).is_err());
     }
 }

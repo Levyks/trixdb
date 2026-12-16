@@ -210,6 +210,7 @@ pub fn numeric_point(ctx: &mut Ctx, name: &str) -> Result<()> {
         rows,
         raw: std::sync::OnceLock::new(),
         dir,
+        file: ctx.env.file,
     });
     let extra = params(&[("axis_numeric", name.to_string())]);
     for layer in [Layer::Wire] {
@@ -846,7 +847,7 @@ pub fn environment_point(ctx: &mut Ctx, name: &str) -> Result<()> {
             ctx.read_fix.clear();
             drop(fix);
             let engine = open_engine(true, &dir, "engine.redb")?;
-            let fix = Arc::new(ReadFix { engine, schema, rows, raw: std::sync::OnceLock::new(), dir });
+            let fix = Arc::new(ReadFix { engine, schema, rows, raw: std::sync::OnceLock::new(), dir, file: true });
             let table = fix.table("g07_pk")?;
             let plan = pk_plan(&Env { warmup: 0, ..ctx.env.clone() }, &table, rows);
             let saved = ctx.env.warmup;
@@ -991,6 +992,9 @@ fn disconnected_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
         rows: u64,
     }
     impl Worker for Disc {
+        fn is_client(&self) -> bool {
+            true
+        }
         fn op(&mut self, _i: usize) -> Result<OpOut> {
             // Open a result larger than one batch, read the first batch, then vanish.
             {

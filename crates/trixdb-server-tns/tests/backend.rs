@@ -490,3 +490,34 @@ async fn catalog_user_lacking_create_session_is_denied_ora_01045() {
         other => panic!("expected ORA-01045, got {other}"),
     }
 }
+
+/// Statements that cannot be prepared still run through the typed path, and a
+/// cached array-DML handle that DDL made stale is prepared again.
+#[tokio::test]
+async fn direct_only_statements_run_and_stale_batches_are_prepared_again() {
+    let backend = open_typed_backend().await;
+    let typed: &dyn BackendSession = backend.as_ref();
+    for sql in [
+        "CREATE TABLE d (id NUMBER)",
+        "SAVEPOINT a",
+        "BEGIN NULL; END;",
+        "COMMIT",
+    ] {
+        run(&backend, sql).await;
+    }
+    let insert = Statement::new("INSERT INTO d VALUES (:1)");
+    let rows = vec![
+        vec![BindValue::Number("1".into())],
+        vec![BindValue::Number("2".into())],
+    ];
+    typed
+        .execute(typed_request(&insert, Input::Batch(&rows), true))
+        .await
+        .unwrap();
+    run(&backend, "CREATE TABLE unrelated (id NUMBER)").await;
+    let reply = typed
+        .execute(typed_request(&insert, Input::Batch(&rows), true))
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Affected(2)));
+}

@@ -79,7 +79,7 @@ pub fn retire_worker_slots() {
     for index in 0..used {
         let slot = &SLOTS[index];
         let role = slot.role.load(Relaxed);
-        if role >= 1 + 0x1_0000 && role < 1 + 0x2_0000 {
+        if role >= 1 + 0x1_0000 && role < 1 + 0x3_0000 {
             slot.role.store(0, Relaxed);
             slot.allocs.store(0, Relaxed);
             slot.bytes.store(0, Relaxed);

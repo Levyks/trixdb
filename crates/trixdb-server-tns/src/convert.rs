@@ -152,6 +152,151 @@ fn interval_meta(
     meta
 }
 
+/// Encoder compiled once per result column from the descriptor and the
+/// capabilities negotiated with the client (G20.B). The wire server validates
+/// descriptor/encoder agreement up front and per value instead of guessing a
+/// type per row.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnEncoder {
+    oracle_type: u8,
+    oci: bool,
+    data_type: DataType,
+    heading: String,
+}
+
+impl ColumnEncoder {
+    pub(crate) fn new(
+        column: &trixdb_core::ColumnMeta,
+        caps: DescribeCaps,
+    ) -> Result<Self> {
+        if column.name.len() > 64 * 1024 {
+            return Err(Error::DataConversionError(
+                "result column heading exceeds the TNS metadata budget".into(),
+            ));
+        }
+        let descriptor = column_meta(column, 1, caps);
+        let expected = match &column.data_type {
+            DataType::Decimal { .. }
+            | DataType::Int64
+            | DataType::Bool
+            | DataType::Unsigned { .. } => 2,
+            DataType::Float64 if caps.native_binary_floats => 101,
+            DataType::Float64 => 2,
+            DataType::Varchar { .. }
+            | DataType::Json
+            | DataType::Uuid
+            | DataType::Enum { .. } => 1,
+            DataType::Date | DataType::DateOnly => 12,
+            DataType::Timestamp { .. } | DataType::TimestampTz { .. }
+                if caps.native_timestamps && !caps.datetime_as_date =>
+            {
+                if matches!(column.data_type, DataType::TimestampTz { .. }) {
+                    181
+                } else {
+                    180
+                }
+            }
+            DataType::Timestamp { .. } | DataType::TimestampTz { .. } => 12,
+            DataType::Time { .. } => 1,
+            DataType::IntervalYm { .. } => 182,
+            DataType::IntervalDs { .. } => 183,
+            DataType::Bytes => 23,
+            DataType::TimestampLtz { .. } => 180,
+        };
+        if descriptor.oracle_type != expected {
+            return Err(Error::DataConversionError(format!(
+                "descriptor for {} names type {} but the encoder expects {}",
+                column.name, descriptor.oracle_type, expected
+            )));
+        }
+        Ok(Self {
+            oracle_type: expected,
+            oci: caps.oci,
+            data_type: column.data_type.clone(),
+            heading: descriptor.name,
+        })
+    }
+
+    pub(crate) fn oracle_type(&self) -> u8 {
+        self.oracle_type
+    }
+
+    pub(crate) fn heading(&self) -> &str {
+        &self.heading
+    }
+
+    pub(crate) fn encode(&self, value: &Value) -> Result<Option<Vec<u8>>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        // Schema inference is not exact for every expression. Character
+        // columns carry a number or interval as its text, and a BINARY_DOUBLE
+        // slot takes any number as a double.
+        if self.oracle_type == 1 {
+            let text = match value {
+                Value::Bool(v) => Some(i64::from(*v).to_string()),
+                Value::Int64(v) => Some(v.to_string()),
+                Value::Float64(v) => Some(v.to_string()),
+                Value::Decimal(v) => Some(v.to_string()),
+                Value::Time(v) if !matches!(self.data_type, DataType::Time { .. }) => {
+                    Some(trixdb_core::datetime::time_to_string(*v))
+                }
+                Value::IntervalYm(v) => Some(trixdb_core::datetime::interval_ym_to_string(*v)),
+                Value::IntervalDs(v) => Some(trixdb_core::datetime::interval_ds_to_string(*v)),
+                _ => None,
+            };
+            if let Some(text) = text {
+                return Ok(Some(text.into_bytes()));
+            }
+        }
+        if self.oracle_type == 101 {
+            let number = match value {
+                Value::Int64(v) => Some(*v as f64),
+                Value::Decimal(v) => Some(v.to_f64()),
+                _ => None,
+            };
+            if let Some(number) = number {
+                return encode_value(&Value::Float64(number), 101, self.oci);
+            }
+        }
+        let agrees = match &self.data_type {
+            DataType::Bytes => matches!(value, Value::Bytes(_) | Value::Varchar(_)),
+            DataType::Varchar { .. }
+            | DataType::Json
+            | DataType::Uuid
+            | DataType::Enum { .. } => matches!(value, Value::Varchar(_)),
+            DataType::Date
+            | DataType::DateOnly
+            | DataType::Timestamp { .. }
+            | DataType::TimestampTz { .. }
+            | DataType::TimestampLtz { .. } => {
+                matches!(value, Value::Timestamp(_) | Value::TimestampTz { .. })
+            }
+            DataType::Time { .. } => matches!(value, Value::Time(_)),
+            DataType::IntervalYm { .. } => matches!(value, Value::IntervalYm(_)),
+            DataType::IntervalDs { .. } => matches!(value, Value::IntervalDs(_)),
+            DataType::Int64
+            | DataType::Unsigned { .. }
+            | DataType::Decimal { .. }
+            | DataType::Float64
+            | DataType::Bool => matches!(
+                value,
+                Value::Bool(_)
+                    | Value::Int64(_)
+                    | Value::Float64(_)
+                    | Value::Decimal(_)
+            ),
+        };
+        if !agrees {
+            return Err(Error::DataConversionError(format!(
+                "value does not match the compiled encoder for {:?} column {}",
+                self.data_type, self.heading
+            )));
+        }
+        encode_value(value, self.oracle_type, self.oci)
+    }
+}
+
 pub(crate) fn encode_value(value: &Value, oracle_type: u8, oci: bool) -> Result<Option<Vec<u8>>> {
     if value.is_null() {
         return Ok(None);
@@ -344,6 +489,95 @@ mod tests {
             error.to_string().contains("NUMBER out of Oracle range"),
             "unexpected error message: {error}"
         );
+    }
+
+    #[test]
+    fn compiled_encoder_preserves_long_heading_embedded_nul_and_null() {
+        let heading = format!("heading_{}", "x".repeat(300));
+        let meta = trixdb_core::ColumnMeta::new(
+            heading.clone(),
+            DataType::Varchar { max_len: None },
+            true,
+        );
+        let encoder = ColumnEncoder::new(&meta, DescribeCaps::LENIENT).unwrap();
+        assert_eq!(encoder.heading(), heading);
+        assert_eq!(encoder.oracle_type(), 1);
+        assert_eq!(encoder.encode(&Value::Null).unwrap(), None);
+        assert_eq!(
+            encoder.encode(&Value::Varchar("a\0b".into())).unwrap().unwrap(),
+            b"a\0b"
+        );
+        assert!(encoder.encode(&Value::Bytes(vec![1, 2])).is_err());
+        let too_long = trixdb_core::ColumnMeta::new(
+            "x".repeat(64 * 1024 + 1),
+            DataType::Varchar { max_len: None },
+            true,
+        );
+        assert!(ColumnEncoder::new(&too_long, DescribeCaps::LENIENT).is_err());
+    }
+
+    #[test]
+    fn compiled_encoder_converts_loosely_inferred_values() {
+        let text = trixdb_core::ColumnMeta::new("t", DataType::Varchar { max_len: None }, true);
+        let text = ColumnEncoder::new(&text, DescribeCaps::LENIENT).unwrap();
+        assert_eq!(text.encode(&Value::Int64(42)).unwrap().unwrap(), b"42");
+        let double = trixdb_core::ColumnMeta::new("d", DataType::Float64, true);
+        let caps = DescribeCaps {
+            native_binary_floats: true,
+            ..DescribeCaps::LENIENT
+        };
+        let double = ColumnEncoder::new(&double, caps).unwrap();
+        assert_eq!(
+            double.encode(&Value::Int64(2)).unwrap(),
+            encode_value(&Value::Float64(2.0), 101, false).unwrap()
+        );
+    }
+
+    #[test]
+    fn compiled_encoder_agrees_on_timezones_and_exact_numeric() {
+        let tz_meta = trixdb_core::ColumnMeta::new(
+            "tz",
+            DataType::TimestampTz { precision: 6 },
+            true,
+        );
+        let native = DescribeCaps {
+            native_timestamps: true,
+            ..DescribeCaps::LENIENT
+        };
+        let tz_native = ColumnEncoder::new(&tz_meta, native).unwrap();
+        assert_eq!(tz_native.oracle_type(), 181);
+        let value = Value::TimestampTz {
+            utc_micros: 1_000_000,
+            offset_minutes: -210,
+        };
+        assert_eq!(
+            tz_native.encode(&value).unwrap(),
+            encode_value(&value, 181, native.oci).unwrap()
+        );
+        let tz_lenient = ColumnEncoder::new(&tz_meta, DescribeCaps::LENIENT).unwrap();
+        assert_eq!(tz_lenient.oracle_type(), 12);
+        assert_eq!(
+            tz_lenient.encode(&value).unwrap(),
+            encode_value(&value, 12, false).unwrap()
+        );
+
+        let decimal_meta = trixdb_core::ColumnMeta::new(
+            "n",
+            DataType::Decimal {
+                precision: Some(38),
+                scale: Some(18),
+            },
+            false,
+        );
+        let decimal_encoder = ColumnEncoder::new(&decimal_meta, DescribeCaps::LENIENT).unwrap();
+        let text = "-12345678901234567890.123456789012345678";
+        let decimal = Value::Decimal(text.parse().unwrap());
+        assert_eq!(
+            decimal_encoder.encode(&decimal).unwrap().unwrap(),
+            wire::encode_oracle_number_decimal(text).unwrap()
+        );
+        let numeric = Value::Time(1);
+        assert!(decimal_encoder.encode(&numeric).is_err());
     }
 }
 

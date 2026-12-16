@@ -24,6 +24,16 @@ def sha(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
+def patch_bytes(path):
+    """The patch as committed: an autocrlf checkout rewrites it to CRLF, which
+    `git apply` rejects against LF sources."""
+    return pathlib.Path(path).read_bytes().replace(b"\r\n", b"\n")
+
+
+def patch_record(path):
+    return {"file": path.name, "sha256": hashlib.sha256(patch_bytes(path)).hexdigest()}
+
+
 def git(*args, cwd=ROOT):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -31,16 +41,17 @@ def git(*args, cwd=ROOT):
 def create(rev, target, refresh=False):
     if refresh:
         base = git("rev-parse", "HEAD", cwd=target)
-        patches = [{"file": p.name, "sha256": sha(p)} for p in sorted((ROOT / "bench/patches").glob("*.patch"))]
+        patches = [patch_record(p) for p in sorted((ROOT / "bench/patches").glob("*.patch"))]
     else:
         if target.exists():
             sys.exit(f"{target} exists; remove it first")
-        git("worktree", "add", "--detach", str(target), rev)
+        # LF checkout, so the committed patches match the sources they edit.
+        git("-c", "core.autocrlf=false", "worktree", "add", "--detach", str(target), rev)
         base = git("rev-parse", "HEAD", cwd=target)
         patches = []
         for patch in sorted((ROOT / "bench/patches").glob("*.patch")):
-            subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=target, check=True)
-            patches.append({"file": patch.name, "sha256": sha(patch)})
+            subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=target, check=True, input=patch_bytes(patch))
+            patches.append(patch_record(patch))
     files = []
     srcs = list(FILES)
     for d in DIRS:
