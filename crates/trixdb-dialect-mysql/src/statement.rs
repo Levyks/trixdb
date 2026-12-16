@@ -21,7 +21,7 @@ pub struct MysqlStatement {
 pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
     reject_reserved_markers(sql, &MySqlDialect {})?;
     let (mut statements, bind_layout) = crate::grammar::parse_statements(sql, |text| {
-        let scanned = scan_statement(text, &MySqlDialect {})?;
+        let scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;
         Parser::new(&MySqlDialect {})
             .with_tokens_with_locations(scanned.tokens)
             .parse_statements()

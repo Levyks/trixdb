@@ -6,18 +6,8 @@
 //! folding can duplicate or reorder expressions — none of that can change a
 //! slot, because slots are a pure function of the SQL text.
 //!
-//! Slot assignment rules (roadmap D2):
-//!
-//! - Oracle `:N` is explicit: `:1` = slot 0, `:2` = slot 1, even when the
-//!   numbers appear out of order. Sparse numbering is legal and requires the
-//!   caller to supply a slice through the largest slot.
-//! - `:0`, numeric overflow and more than 65,535 slots are rejected.
-//! - Named binds (`:name`, `$name`) reuse the slot of the first lexical
-//!   occurrence of the same name. Unquoted names fold case; quoted names
-//!   preserve it.
-//! - `?` receives one new slot per occurrence.
-//! - Explicit numeric positions are reserved first; names and anonymous
-//!   occurrences then take free slots in left-to-right order.
+//! Which spellings are placeholders and how occurrences are numbered are rules
+//! of the frontend that reads the statement, passed in as [`BindRules`].
 //!
 //! Occurrences carry an internal id embedded in the rewritten token stream as
 //! a placeholder token whose spelling no user input can produce: the tokenizer
@@ -183,83 +173,53 @@ struct RawOccurrence {
     byte_end: usize,
 }
 
-/// Assign slots to lexical occurrences per the rules in the module docs.
-/// Exposed for direct unit testing independent of the tokenizer.
-pub fn assign_slots(raw: &[RawOccurrence2]) -> Result<Vec<u32>, DbError> {
-    let mut reserved: Vec<bool> = vec![];
-    let mut numbered_slot = std::collections::HashMap::new();
-    // Pass 1: reserve explicit numeric positions.
-    for item in raw {
-        if let RawLabel::Numbered(number) = &item.label {
-            if *number == 0 {
-                return Err(DbError::Syntax(
-                    "bind `:0` is invalid: Oracle bind positions are one-based".into(),
-                ));
-            }
-            if *number > MAX_BIND_SLOTS {
-                return Err(DbError::Syntax(format!(
-                    "bind `:{number}` exceeds the maximum of {MAX_BIND_SLOTS} slots"
-                )));
-            }
-            let slot = number - 1;
-            numbered_slot.insert(*number, slot);
-            if reserved.len() <= slot as usize {
-                reserved.resize(slot as usize + 1, false);
-            }
-            reserved[slot as usize] = true;
+/// The placeholder spellings a frontend reads and how it numbers them.
+/// `?` is read by every frontend.
+#[derive(Debug, Clone, Copy)]
+pub struct BindRules {
+    /// `:N` and `:name`.
+    pub colon: bool,
+    /// `$name`.
+    pub dollar: bool,
+    /// The slot of every occurrence, in lexical order.
+    pub number: fn(&[RawLabel]) -> Result<Vec<u32>, DbError>,
+}
+
+/// Slot bookkeeping shared by the frontends' numbering rules.
+#[derive(Debug, Default)]
+pub struct SlotAllocator {
+    reserved: Vec<bool>,
+    next_free: u32,
+}
+
+impl SlotAllocator {
+    /// Keep the zero-based `slot` out of [`SlotAllocator::take_free`].
+    pub fn reserve(&mut self, slot: u32) {
+        if self.reserved.len() <= slot as usize {
+            self.reserved.resize(slot as usize + 1, false);
         }
+        self.reserved[slot as usize] = true;
     }
-    // Pass 2: names and anonymous occurrences take free slots left-to-right.
-    let mut slots = Vec::with_capacity(raw.len());
-    let mut named_slots: std::collections::HashMap<(String, bool), u32> =
-        std::collections::HashMap::new();
-    let mut next_free = 0u32;
-    let take_free = |reserved: &mut Vec<bool>, next_free: &mut u32| -> Result<u32, DbError> {
+
+    /// The lowest slot no earlier occurrence holds.
+    pub fn take_free(&mut self) -> Result<u32, DbError> {
         loop {
-            if *next_free >= MAX_BIND_SLOTS {
+            if self.next_free >= MAX_BIND_SLOTS {
                 return Err(DbError::Syntax(format!(
                     "statement exceeds the maximum of {MAX_BIND_SLOTS} bind slots"
                 )));
             }
-            let taken = reserved.get(*next_free as usize).copied().unwrap_or(false);
-            if !taken {
-                if reserved.len() <= *next_free as usize {
-                    reserved.resize(*next_free as usize + 1, false);
-                }
-                reserved[*next_free as usize] = true;
-                let slot = *next_free;
-                *next_free += 1;
+            let slot = self.next_free;
+            self.next_free += 1;
+            if !self.reserved.get(slot as usize).copied().unwrap_or(false) {
+                self.reserve(slot);
                 return Ok(slot);
             }
-            *next_free += 1;
         }
-    };
-    for item in raw {
-        let slot = match &item.label {
-            RawLabel::Numbered(number) => numbered_slot[number],
-            RawLabel::Named { key, quoted } => {
-                let map_key = (key.clone(), *quoted);
-                if let Some(slot) = named_slots.get(&map_key) {
-                    *slot
-                } else {
-                    let slot = take_free(&mut reserved, &mut next_free)?;
-                    named_slots.insert(map_key, slot);
-                    slot
-                }
-            }
-            RawLabel::Anonymous => take_free(&mut reserved, &mut next_free)?,
-        };
-        slots.push(slot);
     }
-    Ok(slots)
 }
 
-/// Tokenizer-independent occurrence description used by [`assign_slots`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawOccurrence2 {
-    pub label: RawLabel,
-}
-
+/// A placeholder as written, before slot assignment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawLabel {
     Numbered(u32),
@@ -294,16 +254,27 @@ pub struct ScannedStatement {
 /// occurrences and rewrite the token stream so every occurrence is a single
 /// placeholder token carrying its internal id. Byte ranges refer to `sql` as
 /// passed here.
-pub fn scan_statement(sql: &str, grammar: &dyn SqlpDialect) -> Result<ScannedStatement, DbError> {
-    let tokens = Tokenizer::new(grammar, sql)
+pub fn scan_statement(
+    sql: &str,
+    grammar: &dyn SqlpDialect,
+    rules: &BindRules,
+) -> Result<ScannedStatement, DbError> {
+    scan_tokens(sql, tokenize(sql, grammar)?, rules)
+}
+
+fn tokenize(sql: &str, grammar: &dyn SqlpDialect) -> Result<Vec<TokenWithSpan>, DbError> {
+    Tokenizer::new(grammar, sql)
         .tokenize_with_location()
-        .map_err(|error| DbError::Syntax(error.to_string()))?;
-    scan_tokens(sql, tokens)
+        .map_err(|error| DbError::Syntax(error.to_string()))
 }
 
 /// Separated from [`scan_statement`] for tests: scan an already-tokenized
 /// stream. `sql` must be the exact text the tokens were produced from.
-pub fn scan_tokens(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<ScannedStatement, DbError> {
+pub fn scan_tokens(
+    sql: &str,
+    tokens: Vec<TokenWithSpan>,
+    rules: &BindRules,
+) -> Result<ScannedStatement, DbError> {
     let index = LineIndex::new(sql);
     let byte_of = |location: Location| -> Option<usize> { index.byte_offset(sql, location) };
 
@@ -330,7 +301,7 @@ pub fn scan_tokens(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<ScannedState
                         byte_end: end,
                     });
                     consume.push((i, i));
-                } else if let Some(name) = text.strip_prefix('$') {
+                } else if let Some(name) = text.strip_prefix('$').filter(|_| rules.dollar) {
                     if name.is_empty() {
                         return Err(DbError::Syntax(
                             "unsupported empty dollar placeholder".into(),
@@ -351,7 +322,7 @@ pub fn scan_tokens(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<ScannedState
                     )));
                 }
             }
-            Token::Colon => {
+            Token::Colon if rules.colon => {
                 let colon_start = byte_of(tws.span.start).ok_or_else(|| {
                     DbError::Internal("colon token outside statement text".into())
                 })?;
@@ -427,20 +398,18 @@ pub fn scan_tokens(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<ScannedState
     }
 
     // Slot assignment over the lexical sequence.
-    let raw2: Vec<RawOccurrence2> = raw
+    let labels: Vec<RawLabel> = raw
         .iter()
-        .map(|occ| RawOccurrence2 {
-            label: match &occ.label {
-                BindLabel::Numbered(n) => RawLabel::Numbered(*n),
-                BindLabel::Named { spelling, quoted } => RawLabel::Named {
-                    key: spelling.clone(),
-                    quoted: *quoted,
-                },
-                BindLabel::Anonymous => RawLabel::Anonymous,
+        .map(|occ| match &occ.label {
+            BindLabel::Numbered(n) => RawLabel::Numbered(*n),
+            BindLabel::Named { spelling, quoted } => RawLabel::Named {
+                key: spelling.clone(),
+                quoted: *quoted,
             },
+            BindLabel::Anonymous => RawLabel::Anonymous,
         })
         .collect();
-    let slots = assign_slots(&raw2)?;
+    let slots = (rules.number)(&labels)?;
 
     let mut occurrences = Vec::with_capacity(raw.len());
     let mut arity = 0usize;
@@ -495,7 +464,7 @@ pub fn reject_reserved_markers(sql: &str, grammar: &dyn SqlpDialect) -> Result<(
     {
         return Ok(());
     }
-    for token in scan_statement(sql, grammar)?.tokens {
+    for token in tokenize(sql, grammar)? {
         let reserved = match &token.token {
             Token::Word(word) => {
                 let name = word.value.to_ascii_uppercase();
@@ -515,146 +484,4 @@ pub fn reject_reserved_markers(sql: &str, grammar: &dyn SqlpDialect) -> Result<(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sqlparser::dialect::OracleDialect;
-
-    fn slots_for(sql: &str) -> Vec<(u32, String)> {
-        let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
-        scanned
-            .layout
-            .occurrences
-            .iter()
-            .map(|occ| (occ.slot, sql[occ.byte_start..occ.byte_end].to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn anonymous_slots_are_lexical_not_visitation_order() {
-        let slots = slots_for("SELECT ? AS x FROM items WHERE id = ?");
-        assert_eq!(
-            slots,
-            vec![(0, "?".to_string()), (1, "?".to_string())],
-            "projection placeholder is occurrence 0 regardless of binder visitation"
-        );
-    }
-
-    #[test]
-    fn numbered_binds_keep_explicit_positions_even_reversed() {
-        let slots = slots_for("SELECT :2,:1,:2 FROM dual");
-        assert_eq!(
-            slots,
-            vec![
-                (1, ":2".to_string()),
-                (0, ":1".to_string()),
-                (1, ":2".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn repeated_names_share_one_slot_case_folded() {
-        let slots = slots_for("SELECT :x,:X,:x FROM items WHERE id = :id");
-        assert_eq!(slots[0].0, slots[1].0);
-        assert_eq!(slots[0].0, slots[2].0);
-        assert_ne!(slots[0].0, slots[3].0);
-    }
-
-    #[test]
-    fn numbered_positions_are_reserved_before_anonymous() {
-        // `:2` reserves slot 1 even though it appears textually after `?`.
-        let scanned = scan_statement("SELECT ? , :2 FROM dual", &OracleDialect {}).unwrap();
-        let slots: Vec<u32> = scanned.layout.occurrences.iter().map(|o| o.slot).collect();
-        assert_eq!(slots, vec![0, 1]);
-        // And in reversed order the same holds.
-        let scanned = scan_statement("SELECT :2 , ? FROM dual", &OracleDialect {}).unwrap();
-        let slots: Vec<u32> = scanned.layout.occurrences.iter().map(|o| o.slot).collect();
-        assert_eq!(slots, vec![1, 0]);
-        assert_eq!(scanned.layout.arity, 2);
-    }
-
-    #[test]
-    fn sparse_numbering_extends_arity_through_largest_slot() {
-        let scanned = scan_statement("SELECT :5 FROM dual", &OracleDialect {}).unwrap();
-        assert_eq!(scanned.layout.arity, 5);
-        assert_eq!(scanned.layout.occurrences[0].slot, 4);
-    }
-
-    #[test]
-    fn zero_and_overflow_positions_are_rejected() {
-        assert!(scan_statement("SELECT :0 FROM dual", &OracleDialect {}).is_err());
-        let overflow = format!("SELECT :{} FROM dual", MAX_BIND_SLOTS + 1);
-        assert!(scan_statement(&overflow, &OracleDialect {}).is_err());
-    }
-
-    #[test]
-    fn question_marks_in_strings_and_comments_are_not_binds() {
-        let scanned = scan_statement(
-            "SELECT '?' AS s, ? FROM items /* ? */ WHERE id = ?",
-            &OracleDialect {},
-        )
-        .unwrap();
-        assert_eq!(scanned.layout.arity, 2);
-    }
-
-    fn sql_for_test() -> &'static str {
-        "SELECT '?' AS s, ? FROM items /* ? */ WHERE id = ?"
-    }
-
-    #[test]
-    fn question_marks_in_strings_byte_ranges_are_exact() {
-        let sql = sql_for_test();
-        let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
-        assert_eq!(scanned.layout.occurrences.len(), 2);
-        for occ in &scanned.layout.occurrences {
-            assert_eq!(&sql[occ.byte_start..occ.byte_end], "?");
-        }
-    }
-
-    #[test]
-    fn non_ascii_before_bind_maps_correct_byte_range() {
-        let sql = "SELECT 'héllo' , :x FROM dual";
-        let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
-        assert_eq!(scanned.layout.occurrences.len(), 1);
-        let occ = &scanned.layout.occurrences[0];
-        assert_eq!(&sql[occ.byte_start..occ.byte_end], ":x");
-    }
-
-    #[test]
-    fn crlf_lines_map_correct_byte_range() {
-        let sql = "SELECT 1\r\nFROM dual\r\nWHERE x = :v";
-        let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
-        assert_eq!(scanned.layout.occurrences.len(), 1);
-        let occ = &scanned.layout.occurrences[0];
-        assert_eq!(&sql[occ.byte_start..occ.byte_end], ":v");
-    }
-
-    #[test]
-    fn decimal_number_after_colon_is_not_a_bind() {
-        // `:1.5` must not become slot 0 plus debris; the colon stays and the
-        // parser will reject it, which is correct for unsupported syntax.
-        let scanned = scan_statement("SELECT :1.5 FROM dual", &OracleDialect {}).unwrap();
-        assert!(scanned.layout.occurrences.is_empty());
-    }
-
-    #[test]
-    fn user_input_cannot_inject_internal_ids() {
-        // The internal spelling starts with a control character. No `?` or
-        // `$` placeholder can carry it, and colon syntax is never tokenized
-        // as a placeholder at all, so nothing the user types collides.
-        for sql in [
-            "SELECT ? FROM dual",
-            "SELECT $1 FROM dual",
-            "SELECT :x FROM dual",
-        ] {
-            let scanned = scan_statement(sql, &OracleDialect {}).unwrap();
-            for occ in &scanned.layout.occurrences {
-                let spelling = BindLayout::internal_spelling(occ.id);
-                assert!(spelling.starts_with('\u{1}'));
-            }
-        }
-    }
 }

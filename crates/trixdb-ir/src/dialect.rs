@@ -86,8 +86,6 @@ pub struct DialectSemantics {
     pub upsert_syntax: bool,
     /// The vendor DDL grammar handled outside the parser.
     pub oracle_ddl: bool,
-    /// Anonymous blocks and `CALL` run as PL/SQL.
-    pub procedural_blocks: bool,
     /// `SET`, `USE`, `SHOW` and `DESCRIBE` session statements.
     pub session_commands: bool,
     /// `START TRANSACTION` and `SET autocommit`.

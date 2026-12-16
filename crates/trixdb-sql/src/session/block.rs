@@ -206,6 +206,10 @@ impl SessionHost<'_> {
 }
 
 impl PlsqlHost for SessionHost<'_> {
+    fn numbered_binds(&self) -> bool {
+        self.session.language.semantics().numbered_binds
+    }
+
     fn query_rows(
         &mut self,
         sql: &str,

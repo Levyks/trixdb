@@ -75,7 +75,7 @@ fn parse_multi_table_into_clause(parser: &mut Parser<'_>) -> Result<MultiTableIn
 
 /// The tree and bind layout of `sql` when it is a multitable insert.
 pub fn parse(sql: &str) -> Result<Option<(MultiTableInsertAst, BindLayout)>, DbError> {
-    let scanned = scan_statement(sql, &OracleDialect {})?;
+    let scanned = scan_statement(sql, &OracleDialect {}, &crate::binds::RULES)?;
     let mut non_ws = scanned
         .tokens
         .iter()

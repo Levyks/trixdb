@@ -23,71 +23,6 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
-/// Is this statement text an anonymous PL/SQL block? Oracle dialect only;
-/// the leading significant word decides.
-pub fn is_plsql_block(sql: &str) -> bool {
-    let rest = trixdb_core::sqltext::skip_leading_comments(sql);
-    let upper = rest.to_uppercase();
-    for keyword in ["DECLARE", "BEGIN"] {
-        if let Some(after) = upper.strip_prefix(keyword) {
-            // The keyword must end at a word boundary; DECLAREX is not a block.
-            return match after.chars().next() {
-                None => true,
-                Some(c) => !is_word_byte(c as u8) || !c.is_ascii(),
-            };
-        }
-    }
-    false
-}
-
-/// `CALL name(args)` and `EXEC[UTE] name(args)` as the anonymous block that
-/// runs the same call. `None` when `sql` is neither form.
-pub fn call_statement_as_block(sql: &str) -> Option<String> {
-    let rest = trixdb_core::sqltext::skip_leading_comments(sql).trim_end();
-    let rest = rest.trim_end_matches(';').trim_end();
-    let word_end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
-    let word = rest[..word_end].to_uppercase();
-    if !matches!(word.as_str(), "CALL" | "EXEC" | "EXECUTE") {
-        return None;
-    }
-    let call = rest[word_end..].trim();
-    if call.is_empty() {
-        return None;
-    }
-    Some(format!("BEGIN {call}; END;"))
-}
-
-/// The name `CALL name(args)` or `EXEC name(args)` calls, as the catalog keys
-/// it (unquoted parts upper-cased, quoted parts as written), or `None` when
-/// `sql` is neither form or names nothing.
-pub fn call_target(sql: &str) -> Option<String> {
-    let rest = trixdb_core::sqltext::skip_leading_comments(sql).trim_start();
-    let word_end = rest.find(|c: char| c.is_whitespace())?;
-    if !matches!(
-        rest[..word_end].to_uppercase().as_str(),
-        "CALL" | "EXEC" | "EXECUTE"
-    ) {
-        return None;
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let mut part = String::new();
-    let mut quoted = false;
-    for c in rest[word_end..].trim_start().chars() {
-        match c {
-            '"' => quoted = !quoted,
-            '.' if !quoted => parts.push(std::mem::take(&mut part)),
-            c if quoted => part.push(c),
-            c if c.is_alphanumeric() || matches!(c, '_' | '$' | '#') => {
-                part.extend(c.to_uppercase());
-            }
-            _ => break,
-        }
-    }
-    parts.push(part);
-    parts.retain(|part| !part.is_empty());
-    (!parts.is_empty()).then(|| parts.join("."))
-}
-
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
 pub(crate) use staged::{
     call_function_with_host, compile_package_body, compile_subprogram, parse_trigger, run_trigger, stored_return_type,
@@ -393,6 +328,10 @@ mod staged {
         }
 
         fn dbms_output(&mut self) -> &mut DbmsOutputBuffer;
+
+        /// Whether the language this host runs statements in numbers its
+        /// placeholders (`:n`); otherwise each `?` reads the next value.
+        fn numbered_binds(&self) -> bool;
 
         /// Called before every statement so a client break stops the block.
         fn check_cancel(&mut self) -> Result<(), DbError> {
@@ -6799,6 +6738,15 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
             // Positions are in `pre`; the statement that runs is the written one.
             let origin = trixdb_frontend_support::origin::OriginMap::between(&pre, sql);
             edits.sort_unstable();
+            // `?` reads values in text order, which need not be the order the
+            // references were visited in.
+            let numbered = self.host.numbered_binds();
+            if !numbered {
+                sql_binds = edits
+                    .iter()
+                    .map(|edit| sql_binds[edit.2 - 1].clone())
+                    .collect();
+            }
             let mut out = String::with_capacity(sql.len() + edits.len() * 4);
             let mut copied = 0usize;
             for (start, end, bind) in edits {
@@ -6808,11 +6756,23 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                     return self.prepare_sql_token_fallback(sql);
                 };
                 out.push_str(before);
-                out.push_str(&format!(":{bind}"));
+                if numbered {
+                    out.push_str(&format!(":{bind}"));
+                } else {
+                    out.push('?');
+                }
                 copied = end;
             }
             out.push_str(sql.get(copied..).unwrap_or_default());
             Ok((out, sql_binds))
+        }
+
+        fn push_marker(&self, out: &mut String, position: usize) {
+            if self.host.numbered_binds() {
+                out.push_str(&format!(":{position}"));
+            } else {
+                out.push('?');
+            }
         }
 
         fn prepare_sql_token_fallback(&self, sql: &str) -> Result<(String, Vec<Value>), ExecSignal> {
@@ -6828,7 +6788,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                     STokKind::Bind(b) => {
                         let val = eval_bind_value(b, self.binds).map_err(ExecSignal::from)?;
                         sql_binds.push(val);
-                        out.push_str(&format!(":{}", sql_binds.len()));
+                        self.push_marker(&mut out, sql_binds.len());
                         cursor = tok.end;
                         i += 1;
                     }
@@ -6846,7 +6806,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                             if !col.is_empty() {
                                 let v = rec.get(col).map_err(ExecSignal::CompileErr)?.clone();
                                 sql_binds.push(v);
-                                out.push_str(&format!(":{}", sql_binds.len()));
+                                self.push_marker(&mut out, sql_binds.len());
                                 cursor = tokens[i + 2].end;
                                 i += 3;
                                 continue;
@@ -6862,7 +6822,7 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                             && let RuntimeVal::Scalar(v) = &slot.val
                         {
                             sql_binds.push(v.clone());
-                            out.push_str(&format!(":{}", sql_binds.len()));
+                            self.push_marker(&mut out, sql_binds.len());
                             cursor = tok.end;
                             i += 1;
                             continue;
@@ -7444,6 +7404,10 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
         }
 
         impl PlsqlHost for MockHost {
+            fn numbered_binds(&self) -> bool {
+                true
+            }
+
             fn gather_table_stats(&mut self, _schema: &str, _table: &str) -> Result<(), DbError> {
                 Ok(())
             }

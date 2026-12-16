@@ -4,3 +4,4 @@
 pub mod bind;
 pub mod classify;
 pub mod origin;
+pub mod script;

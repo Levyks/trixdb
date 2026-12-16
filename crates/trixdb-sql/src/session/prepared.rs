@@ -9,7 +9,8 @@ use trixdb_core::{DbError, Value};
 use trixdb_ir::{ObjectKind, ObjectVersion, Validity};
 
 use crate::config::LanguageState;
-use crate::parser::{ParsedStatement, parse_statement, split_statements};
+use crate::parser::{ParsedStatement, parse_statement};
+use trixdb_frontend_support::script::ProceduralEntry;
 use crate::planner::{
     QueryProgram, QueryColumnUsage, ReadContext, analyze_query_column_usage,
     plan_query,
@@ -533,12 +534,15 @@ impl Session {
             ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
         };
 
-        if self.language.semantics().procedural_blocks && crate::plsql::is_plsql_block(sql) {
+        if matches!(
+            self.language.frontend().procedural_entry(sql),
+            Some(ProceduralEntry::Block { callee: None, .. })
+        ) {
             return Err(DbError::Unsupported(
                 "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
             ));
         }
-        let statements = split_statements(sql)?;
+        let statements = self.language.frontend().split_statements(sql)?;
         if statements.len() != 1 {
             return Err(DbError::Syntax(format!(
                 "expected one SQL statement, got {}",

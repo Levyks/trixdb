@@ -12,7 +12,8 @@ use crate::ddl::{
 };
 use crate::dml::{delete_tracked, insert_tracked, update_tracked};
 use trixdb_executor::operators::collect;
-use crate::parser::{ParsedStatement, StatementExtension, split_statements};
+use crate::parser::{ParsedStatement, StatementExtension};
+use trixdb_frontend_support::script::ProceduralEntry;
 use crate::planner::{
     QueryColumnUsage, QueryProgram, ReadContext, plan_query,
     plan_query_with_column_usage,
@@ -356,6 +357,13 @@ impl TriggerHost<'_, '_> {
 }
 
 impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
+    fn numbered_binds(&self) -> bool {
+        self.frames
+            .config(self.env.config)
+            .semantics()
+            .numbered_binds
+    }
+
     fn query_rows(
         &mut self,
         sql: &str,
@@ -486,28 +494,25 @@ impl Session {
     ) -> Result<crate::prepared::Execution, DbError> {
         self.begin_call();
         self.forget_origin();
-        // Anonymous PL/SQL blocks route to the procedural executor before any
-        // SQL parsing â€” DECLARE/BEGIN never reach sqlparser. Oracle dialect
-        // only; the detection is lexical (first significant word).
-        if self.language.semantics().procedural_blocks {
-            if crate::plsql::is_plsql_block(sql) {
-                return self.execute_admitted_block(sql, binds, None);
+        // Blocks and calls leave for the procedural executor before any SQL
+        // parsing; the detection is the frontend's and lexical. A stored unit
+        // keeps its own language: a caller of another one only names it.
+        let frontend = self.language.frontend();
+        match frontend.procedural_entry(sql) {
+            Some(ProceduralEntry::Block { block, callee }) => {
+                return self.execute_admitted_block(&block, binds, callee);
             }
-            if let Some(block) = crate::plsql::call_statement_as_block(sql) {
-                return self.execute_admitted_block(&block, binds, crate::plsql::call_target(sql));
+            Some(ProceduralEntry::StoredCall { block, callee })
+                if self.names_stored_unit(&callee) =>
+            {
+                return self.execute_admitted_block(&block, binds, Some(callee));
             }
+            _ => {}
         }
         if self.language.semantics().session_commands
             && let Some(execution) = self.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
-        }
-        // A stored unit keeps its own language: the MySQL caller only names it.
-        if self.language.semantics().session_commands
-            && let Some((block, callee)) = trixdb_dialect_mysql::session::call_as_block(sql)
-            && self.names_stored_unit(&callee)
-        {
-            return self.execute_admitted_block(&block, binds, Some(callee));
         }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         let result = self.execute_parsed_core_with(
@@ -778,7 +783,7 @@ impl Session {
             self.repair_pending_statement()?;
             return Ok((text, parsed));
         }
-        let statements = split_statements(sql)?;
+        let statements = self.language.frontend().split_statements(sql)?;
         if statements.len() != 1 {
             return Err(DbError::Syntax(format!(
                 "expected one SQL statement, got {}",

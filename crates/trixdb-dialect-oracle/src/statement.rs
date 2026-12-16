@@ -143,7 +143,7 @@ pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
     // into an internal occurrence token and fixing its slot lexically before
     // the planner ever visits an expression.
     let parse_with = |text: &str| -> Result<(Vec<Statement>, BindLayout), DbError> {
-        let scanned = scan_statement(text, &OracleDialect {})?;
+        let scanned = scan_statement(text, &OracleDialect {}, &crate::binds::RULES)?;
         Parser::new(&OracleDialect {})
             .with_tokens_with_locations(scanned.tokens)
             .parse_statements()
@@ -154,7 +154,7 @@ pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
             })
     };
     let parsed = grammar::parse_statements(sql, plain, parse_with, |text| {
-        Ok(scan_statement(text, &OracleDialect {})?.layout)
+        Ok(scan_statement(text, &OracleDialect {}, &crate::binds::RULES)?.layout)
     })?;
     let mut statements = parsed.statements;
     if statements.len() != 1 {
@@ -193,7 +193,7 @@ fn without_returning_into(sql: &str) -> Result<&str, DbError> {
     {
         return Ok(sql);
     }
-    let scanned = scan_statement(sql, &OracleDialect {})?;
+    let scanned = scan_statement(sql, &OracleDialect {}, &crate::binds::RULES)?;
     let mut depth = 0usize;
     let mut returning = false;
     let mut items = 1usize;

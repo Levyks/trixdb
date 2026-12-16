@@ -2,6 +2,7 @@
 //! rendering, declared type spelling, parser with source fidelity, and
 //! virtual dictionary metadata (G09, G10, G14, T13).
 
+pub mod binds;
 pub mod diagnostic;
 pub mod dictionary;
 pub mod grammar;
@@ -11,6 +12,7 @@ pub mod mysql_type;
 pub mod naming;
 pub mod raise;
 pub mod relations;
+pub mod script;
 pub mod types;
 pub mod statement;
 pub mod session;
@@ -57,7 +59,6 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     deferred_uniqueness: false,
     upsert_syntax: true,
     oracle_ddl: false,
-    procedural_blocks: false,
     session_commands: true,
     explicit_transactions: true,
     strict_transaction_modes: false,

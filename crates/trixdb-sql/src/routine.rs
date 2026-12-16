@@ -399,6 +399,13 @@ struct ReadOnlyHost<'a> {
 }
 
 impl PlsqlHost for ReadOnlyHost<'_> {
+    fn numbered_binds(&self) -> bool {
+        self.frames
+            .config(&self.runtime.config)
+            .semantics()
+            .numbered_binds
+    }
+
     fn query_rows(
         &mut self,
         sql: &str,

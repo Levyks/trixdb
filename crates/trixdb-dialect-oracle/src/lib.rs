@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod ddl;
+pub mod binds;
 pub mod diagnostic;
 pub mod dictionary;
 pub mod functions;
@@ -14,6 +15,7 @@ pub mod naming;
 pub mod parameters;
 pub mod raise;
 pub mod relations;
+pub mod script;
 pub mod types;
 pub mod insert_all;
 pub mod statement;
@@ -58,7 +60,6 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     deferred_uniqueness: true,
     upsert_syntax: false,
     oracle_ddl: true,
-    procedural_blocks: true,
     session_commands: false,
     explicit_transactions: false,
     strict_transaction_modes: true,

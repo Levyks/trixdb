@@ -32,8 +32,9 @@ pub use trixdb_sql::auth::{
     is_literal_loopback, validate_listener_bind,
 };
 pub use trixdb_sql::ident::fold_unquoted;
-pub use trixdb_sql::parser::{is_program_unit_ddl, parse_statement, split_statements};
-pub use trixdb_sql::plsql::{VarValue, is_plsql_block};
+pub use trixdb_dialect_oracle::script::{is_plsql_block, is_program_unit_ddl, split_statements};
+pub use trixdb_sql::parser::parse_statement;
+pub use trixdb_sql::plsql::VarValue;
 pub use trixdb_sql::prepared::{
     BatchFailure, BatchMode, BindKind, BoundParam, Description,
     Execution as StatementExecution, FetchLimits, FetchedBatch, MutationResult, Outcome,

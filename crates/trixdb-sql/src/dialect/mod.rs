@@ -11,6 +11,7 @@ pub use trixdb_ir::dialect::{
 
 use sqlparser::ast::{BinaryOperator, Expr, Ident};
 use trixdb_core::Dialect;
+use trixdb_frontend_support::script::ProceduralEntry;
 use trixdb_ir::dialect::{SpecialCall, SystemValue};
 use trixdb_ir::expr::{BuiltinDef, JsonFunc};
 
@@ -182,6 +183,22 @@ impl Frontend {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::types::convert_data_type(ast),
             Self::MySql(_) => trixdb_dialect_mysql::types::convert_data_type(ast),
+        }
+    }
+
+    /// The statements of a script, split by this frontend's lexical rules.
+    pub fn split_statements(&self, sql: &str) -> Result<Vec<String>, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::script::split_statements(sql),
+            Self::MySql(_) => trixdb_dialect_mysql::script::split_statements(sql),
+        }
+    }
+
+    /// How `sql` enters the procedural language, if it does.
+    pub fn procedural_entry<'a>(&self, sql: &'a str) -> Option<ProceduralEntry<'a>> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::script::procedural_entry(sql),
+            Self::MySql(_) => trixdb_dialect_mysql::script::procedural_entry(sql),
         }
     }
 
