@@ -2,13 +2,13 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire` and `round2-lang` were merged and reconciled. 54 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `c484b19` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
+**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage`, `round2-wire` and `round2-lang` were merged and reconciled. 54 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `b80b461` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
 
 ## Final state of the source pass
 
 **Nothing in this campaign was compiled, built, formatted, tested, benchmarked, served or checked by script.** A checked box means implemented, reached from a production caller and read in source. It is not runtime evidence. The per-assignment reports in [reports](reports/) are kept as claims; where they disagree with a box or a gap line, this record decides.
 
-- **Checked.** 50 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 36 of the other 52: G05.A-C, G07.B, G07.D, G10.A-C, G11.A-D, G12.A-D, G13.A-C, G17.A-D, G18.A-C, G19.A-D, G20.A, G20.C, F1-F4.
+- **Checked.** 54 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 36 of the other 52: G05.A-C, G07.B, G07.D, G10.A-C, G11.A-D, G12.A-D, G13.A-C, G17.A-D, G18.A-C, G19.A-D, G20.A, G20.C, F1-F4.
 - **Still open from the `cd6c484` handoff.** None. G18.C and G19.B were closed by the round-two language pass; G05.C, G11.C and G20.C by the earlier round-two merges.
 - **Merge review.** G20.B (LOB locators for compact thin clients only) is unchecked; see its gap line.
 - **Earlier approvals.** None reopened. G09.C needed a repair (e115b7c). The 4x and G06 approvals were not re-reviewed line by line.
