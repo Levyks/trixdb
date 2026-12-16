@@ -232,6 +232,9 @@ fn classify(error: &DbError) -> (u32, String) {
         DbError::Oracle { code, .. } => plain(*code),
         // A MySQL-language error has no Oracle number; never guess one.
         DbError::Mysql { .. } => (600, format!("error raised by the MySQL dialect: {error}")),
+        DbError::DatabaseExists(_) | DbError::DatabaseMissing(_) | DbError::DatabaseNotEmpty(_) => {
+            plain(600)
+        }
         DbError::UnknownSystemVariable(name) => (
             600,
             format!(

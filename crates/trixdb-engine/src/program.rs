@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use trixdb_compiler_port::{Command, Program, QueryContext};
+use trixdb_compiler_port::{Command, Effects, Program, QueryContext, SessionChange, TxnAction};
 use trixdb_core::{DbError, IsolationLevel, StaleReason, TxnEvent, Value};
 use trixdb_executor::operators::collect;
 use trixdb_ir::PlanRights;
@@ -16,6 +16,7 @@ use trixdb_ir::PlanRights;
 use crate::catalog::CatalogState;
 use crate::cursor::{CursorCancelGuard, QueryCursor};
 use crate::engine::Engine;
+use trixdb_catalog::{commit_metadata_mutation, delete_namespace_in_txn, ensure_namespace_registered};
 use crate::prepared::object_version_matches;
 use crate::result::{ContextFingerprint, Execution, Outcome, SessionStatus};
 use crate::session::SessionCore;
@@ -24,16 +25,39 @@ use crate::transaction::TransactionManager;
 /// Admission and completion observations from one compiled program execution.
 /// Test adapters record them; production adapters may audit them without
 /// changing engine policy.
-pub trait ProgramExecutionObserver {
+pub trait AdmissionObserver {
     fn denied(&self) {}
     fn admitted(&self) {}
     fn namespace_write(&self) {}
     fn authorized(&self) {}
+    fn pre_commit(&self) {}
     fn first_effect(&self) {}
     fn executed(&self) {}
 }
 
-impl ProgramExecutionObserver for () {}
+impl AdmissionObserver for () {}
+
+/// Authorization hook for engine-applied session changes that change schema
+/// definitions, such as MySQL `CREATE DATABASE` / `DROP DATABASE`.
+pub trait SessionChangeAuthorization {
+    fn authorize_system(
+        &self,
+        cut: &CatalogState,
+        privilege: Option<&str>,
+    ) -> Result<(), DbError>;
+}
+
+impl SessionChangeAuthorization for () {
+    fn authorize_system(
+        &self,
+        _cut: &CatalogState,
+        _privilege: Option<&str>,
+    ) -> Result<(), DbError> {
+        Err(DbError::Internal(
+            "session change requires a system authorization decision".into(),
+        ))
+    }
+}
 
 /// Frontend authorization decision for one compiled program against the
 /// statement's pinned catalog cut. The frontend owns the parser-aware rights
@@ -110,7 +134,7 @@ impl SessionCore {
     ) -> Result<Execution, DbError>
     where
         A: ProgramAuthorization + ?Sized,
-        O: ProgramExecutionObserver + ?Sized,
+        O: AdmissionObserver + ?Sized,
     {
         let CompiledProgramRequest {
             engine,
@@ -306,7 +330,249 @@ impl SessionCore {
         }
     }
 
-    fn register_namespace_observed<O: ProgramExecutionObserver + ?Sized>(
+    /// Apply one parser-free session change produced by the frontend. Local
+    /// settings mutate engine-owned language/transaction state directly;
+    /// MySQL database DDL takes exclusive schema admission, authorizes on the
+    /// fresh cut and publishes/deletes the namespace atomically.
+    pub fn apply_session_change<A, O>(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        change: SessionChange,
+        authorization: &A,
+        observer: &O,
+    ) -> Result<(), DbError>
+    where
+        A: SessionChangeAuthorization + ?Sized,
+        O: AdmissionObserver + ?Sized,
+    {
+        match change {
+            SessionChange::SetCurrentSchema(schema) => {
+                if schema != "SYS"
+                    && engine
+                        .inner
+                        .catalog
+                        .pin()
+                        .namespace_user_id(&schema)
+                        .is_none()
+                {
+                    return Err(DbError::UnknownSchema(schema));
+                }
+                self.language.schema = schema.clone();
+                self.namespace_ensured = Some(schema);
+                Ok(())
+            }
+            SessionChange::SetDateFormat(format) => {
+                self.language.date_format = format;
+                Ok(())
+            }
+            SessionChange::SetTimestampFormat(format) => {
+                self.language.timestamp_format = format;
+                Ok(())
+            }
+            SessionChange::SetDisplayParameter { name, value } => {
+                self.language.set_display_parameter(&name, &value)
+            }
+            SessionChange::SetTimeZone { minutes, region } => {
+                self.language.time_zone_minutes = minutes;
+                self.language.time_zone_region = region;
+                Ok(())
+            }
+            SessionChange::SetIsolation(isolation) => {
+                txn_manager.session_isolation = isolation;
+                Ok(())
+            }
+            SessionChange::SetAutocommit(enabled) => {
+                self.apply_txn_action(engine, txn_manager, TxnAction::SetAutocommit(enabled))
+            }
+            SessionChange::SetUserVariable { name, value } => {
+                self.language.set_user_variable(&name, value);
+                Ok(())
+            }
+            SessionChange::SetSystemVariable { name, value } => {
+                self.language.set_system_variable(&name, value);
+                Ok(())
+            }
+            SessionChange::SetNames => {
+                for name in [
+                    "CHARACTER_SET_CLIENT",
+                    "CHARACTER_SET_CONNECTION",
+                    "CHARACTER_SET_RESULTS",
+                ] {
+                    self.language
+                        .set_system_variable(name, Value::Varchar("utf8mb4".into()));
+                }
+                Ok(())
+            }
+            SessionChange::UseSchema(schema) => {
+                if !self.mysql_database_exists(engine, &schema) {
+                    return Err(DbError::UnknownSchema(schema));
+                }
+                self.language.schema = schema;
+                self.namespace_ensured = None;
+                Ok(())
+            }
+            SessionChange::CreateDatabase {
+                name,
+                if_not_exists,
+            } => self.create_database_change(
+                engine,
+                txn_manager,
+                name,
+                if_not_exists,
+                authorization,
+                observer,
+            ),
+            SessionChange::DropDatabase { name, if_exists } => self.drop_database_change(
+                engine,
+                txn_manager,
+                name,
+                if_exists,
+                authorization,
+                observer,
+            ),
+        }
+    }
+
+    fn prepare_namespace_ddl<O: AdmissionObserver + ?Sized>(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        observer: &O,
+    ) -> Result<(), DbError> {
+        let effects = Effects::schema();
+        if self.read_only && effects.refused_by_read_only_session() {
+            observer.denied();
+            return Err(DbError::InsufficientPrivileges(
+                "connection is read-only".into(),
+            ));
+        }
+        if txn_manager.txn_read_only && effects.refused_by_read_only_transaction() {
+            observer.denied();
+            return Err(DbError::ReadOnlyTransaction);
+        }
+        observer.admitted();
+        self.refuse_if_guarded(txn_manager)?;
+        if txn_manager.txn.is_some() {
+            observer.pre_commit();
+            self.commit(engine, txn_manager)?;
+        }
+        txn_manager
+            .txn_scope
+            .apply_event(TxnEvent::DdlPrecommit)?;
+        Ok(())
+    }
+
+    fn create_database_change<A, O>(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        schema: String,
+        if_not_exists: bool,
+        authorization: &A,
+        observer: &O,
+    ) -> Result<(), DbError>
+    where
+        A: SessionChangeAuthorization + ?Sized,
+        O: AdmissionObserver + ?Sized,
+    {
+        self.prepare_namespace_ddl(engine, txn_manager, observer)?;
+        let admission = engine.inner.schema_admission.clone().write_owned();
+        let live = engine.inner.catalog.pin();
+        authorization.authorize_system(&live, Some("CREATE USER"))?;
+        observer.authorized();
+        if self.mysql_database_exists(engine, &schema) {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(DbError::DatabaseExists(schema.to_lowercase()));
+        }
+        observer.first_effect();
+        observer.namespace_write();
+        ensure_namespace_registered(&engine.inner.storage, &engine.inner.catalog, &schema)?;
+        drop(admission);
+        observer.executed();
+        Ok(())
+    }
+
+    fn drop_database_change<A, O>(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        schema: String,
+        if_exists: bool,
+        authorization: &A,
+        observer: &O,
+    ) -> Result<(), DbError>
+    where
+        A: SessionChangeAuthorization + ?Sized,
+        O: AdmissionObserver + ?Sized,
+    {
+        self.prepare_namespace_ddl(engine, txn_manager, observer)?;
+        let admission = engine.inner.schema_admission.clone().write_owned();
+        let live = engine.inner.catalog.pin();
+        authorization.authorize_system(&live, Some("DROP USER"))?;
+        observer.authorized();
+        if !self.mysql_database_exists(engine, &schema)
+            || schema.eq_ignore_ascii_case("information_schema")
+        {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(DbError::DatabaseMissing(schema.to_lowercase()));
+        }
+        let holds_objects = live.views().any(|view| view.schema == schema)
+            || live.tables().any(|table| table.schema == schema);
+        if holds_objects {
+            return Err(DbError::DatabaseNotEmpty(schema.to_lowercase()));
+        }
+        if self.language.schema == schema {
+            self.language.schema = "DEFAULT".into();
+            self.namespace_ensured = None;
+        }
+        observer.first_effect();
+        commit_metadata_mutation(
+            &engine.inner.storage,
+            Some(&engine.inner.catalog),
+            |txn| {
+                delete_namespace_in_txn(txn, &schema);
+                Ok(())
+            },
+        )?;
+        drop(admission);
+        observer.executed();
+        Ok(())
+    }
+
+    /// MySQL database names as `SHOW DATABASES` reports them.
+    pub fn mysql_database_names(&self, engine: &Engine) -> Vec<String> {
+        let mut names: Vec<String> = vec!["information_schema".into()];
+        let state = engine.inner.catalog.pin();
+        for (schema, _) in state.namespaces() {
+            let shown = schema.to_lowercase();
+            if !names.contains(&shown) {
+                names.push(shown);
+            }
+        }
+        names.retain(|name| name != "default");
+        let current = self.language.schema.to_lowercase();
+        if current != "default" && !names.contains(&current) {
+            names.push(current);
+        }
+        names.sort();
+        names
+    }
+
+    pub fn mysql_database_exists(&self, engine: &Engine, schema: &str) -> bool {
+        schema.eq_ignore_ascii_case("information_schema")
+            || schema.eq_ignore_ascii_case(&self.language.schema)
+            || self
+                .mysql_database_names(engine)
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(schema))
+    }
+
+    fn register_namespace_observed<O: AdmissionObserver + ?Sized>(
         &mut self,
         engine: &Engine,
         txn_manager: &mut TransactionManager,

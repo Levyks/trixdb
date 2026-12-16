@@ -2488,7 +2488,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:234",
+          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:166",
           "note": "source trace: warning_count reset at statement start and set from sequence_currval.warnings; RESET CONNECTION unsupported"
         }
       ],
@@ -2968,7 +2968,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/session-state-tracking-reset-statement-8-4-3-1-sql-mode-changes",
-      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:234",
+      "source_ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:166",
       "case_ids": [
         "prepared_session::session_reset_not_mysql_statement",
         "prepared_session::change_user_sql_form",
@@ -2979,7 +2979,7 @@
       "implementation_trace": [
         {
           "kind": "missing_consumer",
-          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:234",
+          "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:166",
           "note": "source trace: SessionStatus warning_count only; Session has no MySQL connection reset path; state lives on LanguageState clone"
         },
         {
@@ -10506,7 +10506,7 @@
     {
       "id": "source-0042-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:234",
+      "ref": "crates/trixdb-sql/src/session/mysql_stmt.rs:166",
       "entry_ids": [
         "MY05.warning_and_reset_state"
       ],

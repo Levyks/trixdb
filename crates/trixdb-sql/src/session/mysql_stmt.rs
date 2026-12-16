@@ -1,16 +1,21 @@
 //! Running MySQL session statements.
 //!
-//! They read or change session state rather than data, so they are answered
-//! here instead of going through the planner. The MySQL frontend owns their
-//! grammar.
+//! They read or change session state rather than data. The MySQL frontend owns
+//! their grammar; this adapter turns each parsed command into a parser-free
+//! engine `SessionChange` (plus a scalar evaluation where needed).
 
-use sqlparser::ast::{Expr, ObjectName};
+use sqlparser::ast::Expr;
+use trixdb_compiler_port::SessionChange;
+use trixdb_engine::SessionChangeAuthorization;
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_dialect_mysql::session::{SessionCommand, like_matches, session_command, value_query};
 
-use super::{AdmissionEvent, Session};
+use super::execute::SqlProgramObserver;
+use super::Session;
+use crate::catalog::CatalogState;
 use crate::parser::ParsedStatement;
 use crate::prepared::{Execution, Outcome, QueryCursor, SessionStatus};
+use crate::rights::EffectiveRights;
 
 impl Session {
     /// Run `sql` when it is a MySQL session statement; `None` otherwise.
@@ -23,35 +28,48 @@ impl Session {
         };
         // These run before the statement driver's identity gate.
         self.require_live_identity()?;
+        let observer = SqlProgramObserver::new(
+            #[cfg(feature = "test-support")]
+            self.admission_recorder.clone(),
+        );
+        let authorization = MysqlSessionAuthorization {
+            rights: self.effective_rights(),
+        };
         let done = match command {
             SessionCommand::Assign { name, value } => {
-                self.assign_variable(&name, &value)?;
+                let evaluated = self.scalar_of(&value)?;
+                let change = if name
+                    .strip_prefix('@')
+                    .is_some_and(|n| !n.starts_with('@'))
+                {
+                    SessionChange::SetUserVariable {
+                        name,
+                        value: evaluated,
+                    }
+                } else {
+                    SessionChange::SetSystemVariable {
+                        name,
+                        value: evaluated,
+                    }
+                };
+                self.apply_session_change(change, &authorization, &observer)?;
                 self.session_done()
             }
             SessionCommand::SetNames => {
-                for name in [
-                    "CHARACTER_SET_CLIENT",
-                    "CHARACTER_SET_CONNECTION",
-                    "CHARACTER_SET_RESULTS",
-                ] {
-                    self.core.language
-                        .set_system_variable(name, Value::Varchar("utf8mb4".into()));
-                }
-                self.clear_plan_caches();
+                self.apply_session_change(SessionChange::SetNames, &authorization, &observer)?;
                 self.session_done()
             }
             SessionCommand::Use(name) => {
                 let schema = crate::parser::object_last_name(&name, self.core.language.dialect)?;
-                if !self.mysql_database_exists(&schema) {
-                    return Err(DbError::UnknownSchema(schema));
-                }
-                self.core.language.schema = schema;
-                self.clear_plan_caches();
-                self.core.namespace_ensured = None;
+                self.apply_session_change(
+                    SessionChange::UseSchema(schema),
+                    &authorization,
+                    &observer,
+                )?;
                 self.session_done()
             }
             SessionCommand::ShowDatabases { pattern } => {
-                let mut names = self.mysql_databases();
+                let mut names = self.core.mysql_database_names(&self.engine);
                 if let Some(pattern) = pattern.as_deref() {
                     names.retain(|name| like_matches(pattern, name));
                 }
@@ -72,11 +90,27 @@ impl Session {
                 name,
                 if_not_exists,
             } => {
-                self.create_database(&name, if_not_exists)?;
+                let schema = crate::parser::object_last_name(&name, self.core.language.dialect)?;
+                self.apply_session_change(
+                    SessionChange::CreateDatabase {
+                        name: schema,
+                        if_not_exists,
+                    },
+                    &authorization,
+                    &observer,
+                )?;
                 self.session_done()
             }
             SessionCommand::DropDatabase { name, if_exists } => {
-                self.drop_database(&name, if_exists)?;
+                let schema = crate::parser::object_last_name(&name, self.core.language.dialect)?;
+                self.apply_session_change(
+                    SessionChange::DropDatabase {
+                        name: schema,
+                        if_exists,
+                    },
+                    &authorization,
+                    &observer,
+                )?;
                 self.session_done()
             }
             SessionCommand::Describe { statement, sql } => {
@@ -89,14 +123,22 @@ impl Session {
         Ok(Some(done))
     }
 
-    fn assign_variable(&mut self, name: &str, value: &Expr) -> Result<(), DbError> {
-        let evaluated = self.scalar_of(value)?;
-        if let Some(user) = name.strip_prefix('@').filter(|n| !n.starts_with('@')) {
-            self.core.language.set_user_variable(user, evaluated);
-            self.clear_plan_caches();
-            return Ok(());
-        }
-        self.core.language.set_system_variable(name, evaluated);
+    fn apply_session_change<A>(
+        &mut self,
+        change: SessionChange,
+        authorization: &A,
+        observer: &SqlProgramObserver,
+    ) -> Result<(), DbError>
+    where
+        A: SessionChangeAuthorization + ?Sized,
+    {
+        self.core.apply_session_change(
+            &self.engine,
+            &mut self.txn_manager,
+            change,
+            authorization,
+            observer,
+        )?;
         self.clear_plan_caches();
         Ok(())
     }
@@ -115,120 +157,6 @@ impl Session {
             .next_row()?
             .and_then(|row| row.values.into_iter().next())
             .unwrap_or(Value::Null))
-    }
-
-    /// `CREATE DATABASE`: register a namespace. A schema is a user here, so a
-    /// restricted session needs `CREATE USER`. MySQL DDL commits implicitly,
-    /// and it does so even when the statement is then refused or finds the
-    /// database in place; a read-only refusal comes first and commits nothing.
-    fn create_database(&mut self, name: &ObjectName, if_not_exists: bool) -> Result<(), DbError> {
-        let schema = crate::parser::object_last_name(name, self.core.language.dialect)?;
-        let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
-        self.precommit_for_namespace_ddl()?;
-        // Existence check and registration happen under exclusive schema
-        // admission on a fresh cut, so nothing can appear in between.
-        let admission = self.engine.inner.schema_admission.clone().write_owned();
-        let live = self.engine.catalog().pin();
-        let _authorized = self.authorize_system(&permit, &live, Some("CREATE USER"))?;
-        if self.mysql_database_exists(&schema) {
-            if if_not_exists {
-                return Ok(());
-            }
-            return Err(crate::dialect::mysql::raise::database_exists(&schema));
-        }
-        self.note(AdmissionEvent::FirstEffect);
-        self.note(AdmissionEvent::NamespaceWrite);
-        crate::catalog::ensure_namespace_registered(
-            self.engine.storage(),
-            self.engine.catalog(),
-            &schema,
-        )?;
-        drop(admission);
-        self.note(AdmissionEvent::Executed);
-        Ok(())
-    }
-
-    /// `DROP DATABASE` (one name; `DROP USER` for a restricted session). Only
-    /// an empty namespace is dropped, in one validated catalog mutation.
-    /// Dropping a populated one would need every table, view, index, trigger,
-    /// grant and dependency removed atomically; the earlier implementation
-    /// issued one committing DROP per object, so a failure in the middle left a
-    /// half-dropped database. Refuse nonempty databases until removal is atomic.
-    /// The emptiness check and the
-    /// deletion run under exclusive schema admission on one fresh cut, so a
-    /// concurrent CREATE TABLE cannot slip in between.
-    fn drop_database(&mut self, name: &ObjectName, if_exists: bool) -> Result<(), DbError> {
-        let schema = crate::parser::object_last_name(name, self.core.language.dialect)?;
-        let permit = self.admit(trixdb_frontend_support::classify::Effects::schema())?;
-        self.precommit_for_namespace_ddl()?;
-        let admission = self.engine.inner.schema_admission.clone().write_owned();
-        let live = self.engine.catalog().pin();
-        let authorized = self.authorize_system(&permit, &live, Some("DROP USER"))?;
-        if !self.mysql_database_exists(&schema) || schema.eq_ignore_ascii_case("information_schema")
-        {
-            if if_exists {
-                return Ok(());
-            }
-            return Err(crate::dialect::mysql::raise::database_missing(&schema));
-        }
-        let holds_objects = {
-            let state = authorized.cut();
-            state.views().any(|v| v.schema == schema) || state.tables().any(|t| t.schema == schema)
-        };
-        if holds_objects {
-            // ER_DB_DROP_RMDIR; nothing has been changed.
-            return Err(crate::dialect::mysql::raise::database_not_empty(&schema));
-        }
-        if self.core.language.schema == schema {
-            self.core.language.schema = "DEFAULT".into();
-            self.clear_plan_caches();
-            self.core.namespace_ensured = None;
-        }
-        self.note(AdmissionEvent::FirstEffect);
-        crate::catalog::commit_metadata_mutation(
-            self.engine.storage(),
-            Some(self.engine.catalog()),
-            |txn| {
-                crate::catalog::delete_namespace_in_txn(txn, &schema);
-                Ok(())
-            },
-        )?;
-        drop(admission);
-        self.note(AdmissionEvent::Executed);
-        Ok(())
-    }
-
-    /// MySQL DDL commits what is pending before it runs, whatever happens to
-    /// it next.
-    fn precommit_for_namespace_ddl(&mut self) -> Result<(), DbError> {
-        self.precommit_before_ddl(false)
-    }
-
-    fn mysql_databases(&self) -> Vec<String> {
-        let mut names: Vec<String> = vec!["information_schema".into()];
-        let state = self.engine.catalog().pin();
-        for (schema, _) in state.namespaces() {
-            let shown = schema.to_lowercase();
-            if !names.contains(&shown) {
-                names.push(shown);
-            }
-        }
-        names.retain(|n| n != "default");
-        let current = self.core.language.schema.to_lowercase();
-        if current != "default" && !names.contains(&current) {
-            names.push(current);
-        }
-        names.sort();
-        names
-    }
-
-    fn mysql_database_exists(&self, schema: &str) -> bool {
-        schema.eq_ignore_ascii_case("information_schema")
-            || schema.eq_ignore_ascii_case(&self.core.language.schema)
-            || self
-                .mysql_databases()
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(schema))
     }
 
     fn session_status(&self) -> SessionStatus {
@@ -251,5 +179,30 @@ impl Session {
             outcome: Outcome::Rows(QueryCursor::from_parts(schema, rows)),
             status: self.session_status(),
         }
+    }
+}
+
+/// System-authorization snapshot for MySQL database DDL through the engine's
+/// session-change dispatcher.
+struct MysqlSessionAuthorization {
+    rights: EffectiveRights,
+}
+
+impl SessionChangeAuthorization for MysqlSessionAuthorization {
+    fn authorize_system(
+        &self,
+        cut: &CatalogState,
+        privilege: Option<&str>,
+    ) -> Result<(), DbError> {
+        if let Some(who) = &self.rights.principal {
+            let access = crate::security::Access::of_subject(cut, who.as_subject())
+                .ok_or_else(|| crate::rights::no_longer_exists(&who.name))?;
+            if let Some(privilege) = privilege
+                && !access.has_system(privilege)
+            {
+                return Err(DbError::InsufficientPrivileges(privilege.to_string()));
+            }
+        }
+        Ok(())
     }
 }

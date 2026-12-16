@@ -207,6 +207,9 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::WrongEngine(_) => "wrong_engine",
         DbError::Function(_) => "function",
         DbError::UnknownSystemVariable(_) => "unknown_system_variable",
+        DbError::DatabaseExists(_) => "database_exists",
+        DbError::DatabaseMissing(_) => "database_missing",
+        DbError::DatabaseNotEmpty(_) => "database_not_empty",
     }
 }
 

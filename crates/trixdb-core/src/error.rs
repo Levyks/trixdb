@@ -126,6 +126,15 @@ pub enum DbError {
     /// MySQL system variable name that is not registered (ER_UNKNOWN_SYSTEM_VARIABLE).
     #[error("unknown system variable: {0}")]
     UnknownSystemVariable(String),
+    /// A database name is already registered in the session catalog.
+    #[error("database '{0}' already exists")]
+    DatabaseExists(String),
+    /// A named database does not exist in the session catalog.
+    #[error("database '{0}' does not exist")]
+    DatabaseMissing(String),
+    /// A database still holds tables or views and cannot be dropped.
+    #[error("database '{0}' is not empty")]
+    DatabaseNotEmpty(String),
     /// Frontend-owned raw MySQL error; the mirror of [`DbError::Oracle`] for
     /// conditions that exist in the MySQL language alone (SIGNAL, MySQL-only
     /// statements and system variables).

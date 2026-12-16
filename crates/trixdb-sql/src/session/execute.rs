@@ -1550,10 +1550,10 @@ impl Session {
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
         self.repair_pending_statement()?;
-        let observer = SqlProgramObserver {
+        let observer = SqlProgramObserver::new(
             #[cfg(feature = "test-support")]
-            recorder: self.admission_recorder.clone(),
-        };
+            self.admission_recorder.clone(),
+        );
         let authorization = CompiledProgramAuthorization {
             rights: self.effective_rights(),
             output: Arc::clone(&self.function_output),
@@ -3600,12 +3600,21 @@ pub(crate) fn statement_kind_name(statement: &Statement) -> &'static str {
 /// dispatch.
 /// Test-support admission observer adapted to the engine's compiled-program
 /// orchestration port.
-struct SqlProgramObserver {
+pub(super) struct SqlProgramObserver {
     #[cfg(feature = "test-support")]
     recorder: Option<Arc<crate::session::AdmissionRecorder>>,
 }
 
 impl SqlProgramObserver {
+    pub(super) fn new(
+        #[cfg(feature = "test-support")] recorder: Option<Arc<crate::session::AdmissionRecorder>>,
+    ) -> Self {
+        Self {
+            #[cfg(feature = "test-support")]
+            recorder,
+        }
+    }
+
     #[cfg(feature = "test-support")]
     fn note(&self, event: AdmissionEvent) {
         if let Some(recorder) = &self.recorder {
@@ -3617,7 +3626,7 @@ impl SqlProgramObserver {
     fn note(&self, _event: AdmissionEvent) {}
 }
 
-impl trixdb_engine::program::ProgramExecutionObserver for SqlProgramObserver {
+impl trixdb_engine::AdmissionObserver for SqlProgramObserver {
     fn denied(&self) {
         self.note(AdmissionEvent::Denied);
     }
@@ -3632,6 +3641,10 @@ impl trixdb_engine::program::ProgramExecutionObserver for SqlProgramObserver {
 
     fn authorized(&self) {
         self.note(AdmissionEvent::Authorized);
+    }
+
+    fn pre_commit(&self) {
+        self.note(AdmissionEvent::PreCommit);
     }
 
     fn first_effect(&self) {

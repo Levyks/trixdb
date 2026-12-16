@@ -282,7 +282,7 @@ impl Session {
     }
 
     pub fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
-        match setting {
+        let change = match setting {
             SessionSetting::CurrentSchema(schema) => {
                 // Inside a stored unit the schema is the unit's frame, not the
                 // session's to change: names would resolve against another
@@ -293,39 +293,40 @@ impl Session {
                             .into(),
                     ));
                 }
-                // SYS owns the data dictionary, which this engine serves as
-                // virtual views, so the schema always exists (and is empty).
-                if schema != "SYS"
-                    && self
-                        .engine
-                        .catalog()
-                        .pin()
-                        .namespace_user_id(schema)
-                        .is_none()
-                {
-                    return Err(DbError::UnknownSchema(schema.clone()));
-                }
-                self.core.language.schema = schema.clone();
-                self.core.namespace_ensured = Some(schema.clone());
+                trixdb_compiler_port::SessionChange::SetCurrentSchema(schema.clone())
             }
-            SessionSetting::DateFormat(format) => self.core.language.date_format = Some(format.clone()),
+            SessionSetting::DateFormat(format) => {
+                trixdb_compiler_port::SessionChange::SetDateFormat(Some(format.clone()))
+            }
             SessionSetting::TimestampFormat(format) => {
-                self.core.language.timestamp_format = Some(format.clone());
+                trixdb_compiler_port::SessionChange::SetTimestampFormat(Some(format.clone()))
             }
             SessionSetting::Param(name, value) => {
-                self.core.language.set_display_parameter(name, value)?;
+                trixdb_compiler_port::SessionChange::SetDisplayParameter {
+                    name: name.clone(),
+                    value: value.clone(),
+                }
             }
             SessionSetting::TimeZone(minutes, region) => {
-                self.core.language.time_zone_minutes = *minutes;
-                self.core.language.time_zone_region = region.clone();
+                trixdb_compiler_port::SessionChange::SetTimeZone {
+                    minutes: *minutes,
+                    region: region.clone(),
+                }
             }
             SessionSetting::Isolation(IsolationSetting::Serializable) => {
-                self.txn_manager.session_isolation = IsolationLevel::Snapshot;
+                trixdb_compiler_port::SessionChange::SetIsolation(IsolationLevel::Snapshot)
             }
             SessionSetting::Isolation(IsolationSetting::ReadCommitted) => {
-                self.txn_manager.session_isolation = IsolationLevel::ReadCommitted;
+                trixdb_compiler_port::SessionChange::SetIsolation(IsolationLevel::ReadCommitted)
             }
-        }
+        };
+        self.core.apply_session_change(
+            &self.engine,
+            &mut self.txn_manager,
+            change,
+            &(),
+            &(),
+        )?;
         self.clear_plan_caches();
         Ok(())
     }

@@ -293,6 +293,27 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         DbError::UnknownSchema(_) => plain(1049),
         DbError::NameConflict(_) => plain(1396),
         DbError::NotGranted(_) => plain(1141),
+        DbError::DatabaseExists(schema) => (
+            1007,
+            format!(
+                "Can't create database '{}'; database exists",
+                schema.to_lowercase()
+            ),
+        ),
+        DbError::DatabaseMissing(schema) => (
+            1008,
+            format!(
+                "Can't drop database '{}'; database doesn't exist",
+                schema.to_lowercase()
+            ),
+        ),
+        DbError::DatabaseNotEmpty(schema) => (
+            1010,
+            format!(
+                "Error dropping database '{}'; dropping a database that still holds tables or views is not supported yet (drop them first)",
+                schema.to_lowercase()
+            ),
+        ),
         DbError::UnknownSystemVariable(name) => (
             1193,
             format!("Unknown system variable '{}'", name.to_ascii_lowercase()),
