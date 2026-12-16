@@ -48,16 +48,15 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
         w.write_u16::<LittleEndian>(ok_packet.status_flags.bits())?;
     }
 
-    if client_capabilities.contains(CapabilityFlags::CLIENT_SESSION_TRACK) {
-        w.write_lenenc_str(ok_packet.info.as_bytes())?;
-        if ok_packet
+    // `net_send_ok` writes `info` as a length-encoded string even without
+    // CLIENT_SESSION_TRACK; drivers parse it as one either way.
+    w.write_lenenc_str(ok_packet.info.as_bytes())?;
+    if client_capabilities.contains(CapabilityFlags::CLIENT_SESSION_TRACK)
+        && ok_packet
             .status_flags
             .contains(StatusFlags::SERVER_SESSION_STATE_CHANGED)
-        {
-            w.write_lenenc_str(ok_packet.session_state_info.as_bytes())?;
-        }
-    } else {
-        w.write_all(ok_packet.info.as_bytes())?;
+    {
+        w.write_lenenc_str(ok_packet.session_state_info.as_bytes())?;
     }
     w.end_packet().await
 }
@@ -151,11 +150,21 @@ where
         w.write_lenenc_str(c.column.as_bytes())?;
         w.write_lenenc_str(b"")?;
         w.write_lenenc_int(0xC)?;
-        w.write_u16::<LittleEndian>(UTF8_GENERAL_CI)?;
+        // Binary-flagged columns use the binary character set (63), not the
+        // connection's UTF-8 collation.
+        let charset = if c
+            .colflags
+            .contains(crate::myc::constants::ColumnFlags::BINARY_FLAG)
+        {
+            63
+        } else {
+            UTF8_GENERAL_CI
+        };
+        w.write_u16::<LittleEndian>(charset)?;
         w.write_u32::<LittleEndian>(1024)?;
         w.write_u8(c.coltype as u8)?;
         w.write_u16::<LittleEndian>(c.colflags.bits())?;
-        w.write_all(&[0x00])?; // decimals
+        w.write_all(&[c.decimals])?;
         w.write_all(&[0x00, 0x00])?; // unused
 
         if is_com_field_list {

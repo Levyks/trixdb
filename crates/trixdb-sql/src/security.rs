@@ -558,6 +558,17 @@ pub(crate) fn authorize(
         }
         Statement::CreateTable(table) => {
             create(&table.name, "CREATE TABLE", "CREATE ANY TABLE")?;
+            if let Some(like) = &table.like {
+                let source = match like {
+                    sqlparser::ast::CreateTableLikeKind::Plain(like)
+                    | sqlparser::ast::CreateTableLikeKind::Parenthesized(like) => &like.name,
+                };
+                let (schema, name) = qualified(source, context);
+                let (schema, name) = catalog.resolve_object_name(&schema, &name);
+                if let Some(object) = catalog.relation_ref(&schema, &name) {
+                    access.require(&object, Action::Select)?;
+                }
+            }
             data(Some((&table.name, Action::Insert))).or_else(|error| match error {
                 // The table being created is not in the catalog yet.
                 DbError::TableNotFound(_) if table.query.is_none() => Ok(()),
@@ -591,6 +602,13 @@ pub(crate) fn authorize(
             names.iter().try_for_each(|name| own_or(name, any))
         }
         Statement::AlterTable(alter) => own_or(&alter.name, "ALTER ANY TABLE"),
+        Statement::RenameTable(renames) => {
+            for rename in renames {
+                own_or(&rename.old_name, "ALTER ANY TABLE")?;
+                create(&rename.new_name, "CREATE TABLE", "CREATE ANY TABLE")?;
+            }
+            Ok(())
+        }
         Statement::Truncate(truncate) => truncate
             .table_names
             .iter()

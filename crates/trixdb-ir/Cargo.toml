@@ -17,5 +17,4 @@ regex = "1"
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-chrono = { workspace = true, features = ["wasmbind"] }
 getrandom = { version = "0.2", features = ["js"] }

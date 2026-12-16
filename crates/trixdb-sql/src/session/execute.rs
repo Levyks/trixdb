@@ -2813,26 +2813,49 @@ impl Session {
                 ))
             }
             Statement::Explain {
+                describe_alias: _,
                 analyze,
-                verbose: _,
+                verbose,
                 query_plan: _,
                 estimate,
                 statement,
                 format,
                 options,
-                ..
             } => {
-                if *analyze || *estimate || format.is_some() || options.is_some() {
+                if *estimate || options.is_some() {
                     return Err(DbError::Unsupported(
-                        "EXPLAIN ANALYZE/ESTIMATE and output formats are not supported".into(),
+                        "EXPLAIN ESTIMATE and utility options are not supported".into(),
                     ));
                 }
+                let format = match format.as_ref() {
+                    None => ExplainOutputFormat::Text,
+                    Some(sqlparser::ast::AnalyzeFormatKind::Keyword(sqlparser::ast::AnalyzeFormat::TEXT))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(sqlparser::ast::AnalyzeFormat::TEXT))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Keyword(sqlparser::ast::AnalyzeFormat::TRADITIONAL))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(sqlparser::ast::AnalyzeFormat::TRADITIONAL))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Keyword(sqlparser::ast::AnalyzeFormat::TREE))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(sqlparser::ast::AnalyzeFormat::TREE)) => {
+                        ExplainOutputFormat::Text
+                    }
+                    Some(sqlparser::ast::AnalyzeFormatKind::Keyword(sqlparser::ast::AnalyzeFormat::JSON))
+                    | Some(sqlparser::ast::AnalyzeFormatKind::Assignment(sqlparser::ast::AnalyzeFormat::JSON)) => {
+                        ExplainOutputFormat::Json
+                    }
+                    Some(other) => {
+                        return Err(DbError::Unsupported(format!(
+                            "EXPLAIN format {other} is not supported"
+                        )));
+                    }
+                };
                 let Statement::Query(query) = statement.as_ref() else {
                     return Err(DbError::Unsupported(
                         "EXPLAIN currently supports SELECT queries".into(),
                     ));
                 };
+                let before = prepared_query.instr.stats.snapshot();
+                let started = std::time::Instant::now();
                 let trace = std::sync::Mutex::new(Vec::new());
+                let mut actual_rows = None;
                 {
                     let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
                     let ctx = ReadContext {
@@ -2843,7 +2866,7 @@ impl Session {
                         binds,
                         layout: &parsed.bind_layout,
                         partition_trace: Some(&trace),
-                        explain_only: true,
+                        explain_only: !*analyze,
                         view_path: &[],
                         instr: Some(std::sync::Arc::clone(prepared_query.instr)),
                         cancel: env.cancel.clone(),
@@ -2857,42 +2880,93 @@ impl Session {
                         rights: authorized.context(),
                         slots: Some(env.slots),
                     };
-                    // Build and validate the ordinary physical plan, including
-                    // access-path selection and pruning, but do not pull rows.
-                    drop(plan_query(query, &ctx)?);
+                    if *analyze {
+                        if !query.locks.is_empty() {
+                            return Err(DbError::Unsupported(
+                                "EXPLAIN ANALYZE does not execute locking reads".into(),
+                            ));
+                        }
+                        let planned = plan_query(query, &ctx)?;
+                        if planned.deferred.is_some() {
+                            return Err(DbError::Unsupported(
+                                "EXPLAIN ANALYZE cannot run sequence-allocating projections".into(),
+                            ));
+                        }
+                        let (_, rows) = collect(planned.exec)?;
+                        actual_rows = Some(rows.len());
+                    } else {
+                        // Build and validate the ordinary physical plan, including
+                        // access-path selection and pruning, but do not pull rows.
+                        drop(plan_query(query, &ctx)?);
+                    }
                 }
+                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let after = prepared_query.instr.stats.snapshot();
                 let trace = trace
                     .into_inner()
                     .unwrap_or_else(|error| error.into_inner());
-                let mut lines = vec!["TRIXDB QUERY PLAN".to_string()];
-                if trace.is_empty() {
-                    lines.push("NO PHYSICAL TABLE SCAN".to_string());
-                }
-                for scan in trace {
-                    let names = if scan.selected_partition_names.is_empty() {
-                        "<none>".to_string()
-                    } else {
-                        scan.selected_partition_names.join(",")
-                    };
+                let text = if matches!(format, ExplainOutputFormat::Json) {
+                    explain_json(
+                        statement,
+                        trace,
+                        *analyze,
+                        *verbose,
+                        actual_rows,
+                        elapsed_us,
+                        before,
+                        after,
+                    )
+                } else {
+                    let mut lines = vec![format!("TRIXDB QUERY PLAN v1")];
+                    if *verbose {
+                        lines.push(format!("STATEMENT {}", statement));
+                    }
+                    if trace.is_empty() {
+                        lines.push("NO PHYSICAL TABLE SCAN".to_string());
+                    }
+                    for scan in trace {
+                        let names = if scan.selected_partition_names.is_empty() {
+                            "<none>".to_string()
+                        } else {
+                            scan.selected_partition_names.join(",")
+                        };
+                        lines.push(format!(
+                            "PARTITION SCAN table={}.{} selected_partitions={} total_partitions={} partitions={}",
+                            scan.schema,
+                            scan.table,
+                            scan.selected_partitions,
+                            scan.total_partitions,
+                            names
+                        ));
+                    }
                     lines.push(format!(
-                        "PARTITION SCAN table={}.{} selected_partitions={} total_partitions={} partitions={}",
-                        scan.schema,
-                        scan.table,
-                        scan.selected_partitions,
-                        scan.total_partitions,
-                        names
+                        "ACTUAL rows={} elapsed_us={}",
+                        actual_rows
+                            .map(|rows| rows.to_string())
+                            .unwrap_or_else(|| "not_executed".to_string()),
+                        elapsed_us
                     ));
-                }
-                let rows = lines
-                    .into_iter()
-                    .map(|line| Row::new(vec![Value::Varchar(line)]))
-                    .collect();
+                    let delta = |a: u64, b: u64| b.saturating_sub(a);
+                    lines.push(format!(
+                        "COUNTERS point_scans={} index_scans={} covering_index_scans={} full_scans={} scan_visit_calls={} partitions_pruned={} rows={} fallbacks={}",
+                        delta(before.point_scans, after.point_scans),
+                        delta(before.index_scans, after.index_scans),
+                        delta(before.covering_index_scans, after.covering_index_scans),
+                        delta(before.full_scans, after.full_scans),
+                        delta(before.scan_visit_calls, after.scan_visit_calls),
+                        delta(before.partitions_pruned, after.partitions_pruned),
+                        actual_rows.unwrap_or(0),
+                        delta(before.program_fallbacks, after.program_fallbacks),
+                    ));
+                    lines.join("\n")
+                };
+                let rows = vec![Row::new(vec![Value::Varchar(text)])];
                 Ok((
                     StatementOutput::Done(DoneOutput::Rows {
                         schema: vec![ColumnMeta::new(
                             "PLAN_OUTPUT",
                             DataType::Varchar {
-                                max_len: Some(4000),
+                                max_len: Some(DataType::CLOB_LENGTH),
                             },
                             false,
                         )],
@@ -3165,6 +3239,13 @@ impl Session {
                     physical_partitions,
                 ))
             }
+            Statement::RenameTable(renames) => {
+                crate::ddl::rename_tables(txn, catalog_state, config, renames)?;
+                Ok((
+                    StatementOutput::Done(DoneOutput::Affected(0)),
+                    Vec::new(),
+                ))
+            }
             Statement::Truncate(truncate) => {
                 if truncate.table_names.len() != 1
                     || truncate.table_names[0].only
@@ -3305,6 +3386,89 @@ fn retype_projected_bind_columns(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExplainOutputFormat {
+    Text,
+    Json,
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn explain_json(
+    statement: &sqlparser::ast::Statement,
+    trace: Vec<crate::planner::PartitionScanTrace>,
+    analyze: bool,
+    verbose: bool,
+    actual_rows: Option<usize>,
+    elapsed_us: u64,
+    before: crate::controls::PlanStatsSnapshot,
+    after: crate::controls::PlanStatsSnapshot,
+) -> String {
+    let delta = |a: u64, b: u64| b.saturating_sub(a);
+    let scans: Vec<String> = trace
+        .iter()
+        .map(|scan| {
+            let names: Vec<String> = scan
+                .selected_partition_names
+                .iter()
+                .map(|name| json_escape(name))
+                .collect();
+            format!(
+                "{{\"schema\":{},\"table\":{},\"selected_partitions\":{},\"total_partitions\":{},\"partitions\":[{}]}}",
+                json_escape(&scan.schema),
+                json_escape(&scan.table),
+                scan.selected_partitions,
+                scan.total_partitions,
+                names.join(",")
+            )
+        })
+        .collect();
+    let counters = format!(
+        "{{\"point_scans\":{},\"index_scans\":{},\"covering_index_scans\":{},\"full_scans\":{},\"join_lookup_scans\":{},\"projected_row_decodes\":{},\"full_row_decodes\":{},\"scan_visit_calls\":{},\"partitions_pruned\":{},\"program_executions\":{},\"program_compiles\":{},\"program_opens\":{},\"program_fallbacks\":{},\"plan_lowerings\":{}}}",
+        delta(before.point_scans, after.point_scans),
+        delta(before.index_scans, after.index_scans),
+        delta(before.covering_index_scans, after.covering_index_scans),
+        delta(before.full_scans, after.full_scans),
+        delta(before.join_lookup_scans, after.join_lookup_scans),
+        delta(before.projected_row_decodes, after.projected_row_decodes),
+        delta(before.full_row_decodes, after.full_row_decodes),
+        delta(before.scan_visit_calls, after.scan_visit_calls),
+        delta(before.partitions_pruned, after.partitions_pruned),
+        delta(before.program_executions, after.program_executions),
+        delta(before.program_compiles, after.program_compiles),
+        delta(before.program_opens, after.program_opens),
+        delta(before.program_fallbacks, after.program_fallbacks),
+        delta(before.plan_lowerings, after.plan_lowerings),
+    );
+    format!(
+        "{{\"version\":1,\"verbose\":{},\"statement\":{},\"analyze\":{},\"rows_actual\":{},\"elapsed_us\":{},\"partition_scans\":[{}],\"counters\":{}}}",
+        verbose,
+        json_escape(&statement.to_string()),
+        analyze,
+        actual_rows.map(|rows| rows.to_string()).unwrap_or_else(|| "null".to_string()),
+        elapsed_us,
+        scans.join(","),
+        counters
+    )
+}
+
 fn literal_data_type(value: &Value) -> Option<DataType> {
     Some(match value {
         Value::Null => return None,
@@ -3360,6 +3524,7 @@ pub(crate) fn statement_kind_name(statement: &Statement) -> &'static str {
         Statement::CreateSequence { .. } => "CREATE SEQUENCE",
         Statement::Drop { .. } => "DROP",
         Statement::AlterTable(_) => "ALTER TABLE",
+        Statement::RenameTable(_) => "RENAME TABLE",
         Statement::Truncate(_) => "TRUNCATE",
         Statement::Commit { .. } | Statement::Rollback { .. } => "transaction control",
         Statement::Savepoint { .. } | Statement::ReleaseSavepoint { .. } => "savepoint control",

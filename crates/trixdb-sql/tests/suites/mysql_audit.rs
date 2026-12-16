@@ -227,3 +227,64 @@ fn mysql_show_columns_works_for_views_and_show_create_renders_fk_and_check() {
         "missing CHECK in SHOW CREATE TABLE: {ddl}"
     );
 }
+
+#[test]
+fn mysql_create_table_like_copies_schema_and_identity() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    session
+        .execute(
+            "CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10))",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO ai (name) VALUES ('a')", &[])
+        .unwrap();
+    session
+        .execute("CREATE TABLE ai2 LIKE ai", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO ai2 (name) VALUES ('b')", &[])
+        .unwrap();
+    let rows = rows_of(&mut session, "SELECT id FROM ai2");
+    assert_eq!(rows, vec![vec![Value::Int64(1)]]);
+    let rows = rows_of(&mut session, "SELECT COUNT(*) FROM ai");
+    assert_eq!(rows, vec![vec![Value::Int64(1)]]);
+}
+
+#[test]
+fn mysql_rename_table_swaps_names_atomically() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    session.execute("CREATE TABLE a (id INT PRIMARY KEY)", &[]).unwrap();
+    session.execute("CREATE TABLE b (id INT PRIMARY KEY)", &[]).unwrap();
+    session.execute("INSERT INTO a VALUES (1)", &[]).unwrap();
+    session.execute("INSERT INTO b VALUES (2)", &[]).unwrap();
+    session
+        .execute("RENAME TABLE a TO b, b TO a", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut session, "SELECT id FROM a"),
+        vec![vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        rows_of(&mut session, "SELECT id FROM b"),
+        vec![vec![Value::Int64(1)]]
+    );
+}
+
+#[test]
+fn mysql_coalesce_untyped_null_keeps_numeric_type() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    let rows = rows_of(&mut session, "SELECT COALESCE(NULL, NULL, 3)");
+    assert_eq!(rows, vec![vec![Value::Int64(3)]]);
+    let execution = session
+        .execute("SELECT COALESCE(NULL, NULL, 3)", &[])
+        .unwrap();
+    let Outcome::Rows(cursor) = execution.outcome else {
+        panic!("rows expected");
+    };
+    assert!(matches!(cursor.schema()[0].data_type, trixdb_core::DataType::Int64));
+}

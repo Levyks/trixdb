@@ -272,6 +272,23 @@ pub fn create_table_with_hints(
             txn, storage, catalog, config, rights, create, partition_clause, hints, source,
         );
     }
+    if let Some(like) = &create.like {
+        if create.or_replace
+            || create.external
+            || create.dynamic
+            || create.transient
+            || create.volatile
+            || create.iceberg
+            || create.snapshot
+            || create.clone.is_some()
+            || create.partition_of.is_some()
+        {
+            return Err(DbError::Unsupported(
+                "unsupported CREATE TABLE LIKE form".into(),
+            ));
+        }
+        return create_table_like(txn, storage, catalog, config, create, like);
+    }
     if create.or_replace
         || create.external
         || create.dynamic
@@ -279,7 +296,6 @@ pub fn create_table_with_hints(
         || create.volatile
         || create.iceberg
         || create.snapshot
-        || create.like.is_some()
         || create.clone.is_some()
         || create.partition_of.is_some()
     {
@@ -683,6 +699,117 @@ pub fn create_table_with_hints(
             low_bound = initial.high_bound;
         }
     }
+    Ok(Some(table))
+}
+
+/// Create an empty table with the source table's columns, indexes, checks,
+/// generated columns and identity defaults (`CREATE TABLE new LIKE old`).
+fn create_table_like(
+    txn: &mut Transaction,
+    storage: &Storage,
+    catalog: &CatalogState,
+    config: &LanguageState,
+    create: &CreateTable,
+    like: &sqlparser::ast::CreateTableLikeKind,
+) -> Result<Option<TableDef>, DbError> {
+    use sqlparser::ast::{CreateTableLikeDefaults, CreateTableLikeKind};
+    let like = match like {
+        CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => like,
+    };
+    if matches!(like.defaults, Some(CreateTableLikeDefaults::Excluding)) {
+        return Err(DbError::Unsupported(
+            "CREATE TABLE LIKE EXCLUDING DEFAULTS is not supported".into(),
+        ));
+    }
+    let temporary_scope = map_temporary_scope(create)?;
+    let parts = object_name_parts(&create.name, config)?;
+    let (schema, name) = resolve_schema_name(&parts, config);
+    if catalog.table(&schema, &name).is_some() {
+        if create.if_not_exists {
+            return Ok(None);
+        }
+        return Err(DbError::TableAlreadyExists(format!(
+            "table {schema}.{name}"
+        )));
+    }
+    if catalog.view(&schema, &name).is_some() {
+        return Err(DbError::TableAlreadyExists(format!(
+            "view {schema}.{name} already uses this object name"
+        )));
+    }
+    let source_parts = object_name_parts(&like.name, config)?;
+    let (source_schema, source_name) = resolve_schema_name(&source_parts, config);
+    let (source_schema, source_name) =
+        catalog.resolve_object_name(&source_schema, &source_name);
+    let source = catalog
+        .table(&source_schema, &source_name)
+        .ok_or_else(|| DbError::TableNotFound(format!("{source_schema}.{source_name}")))?;
+    if source.partition.is_some() {
+        return Err(DbError::Unsupported(
+            "CREATE TABLE LIKE of a partitioned table is not supported".into(),
+        ));
+    }
+    let source_id = source.id;
+
+    let table_id_u64 = allocate_counter_range(storage, "TABLE_ID", 1, 1)?;
+    if table_id_u64 > u64::from(crate::catalog::MAX_TABLE_ID) {
+        return Err(DbError::Unsupported(format!(
+            "table id space exhausted: maximum {} reached",
+            crate::catalog::MAX_TABLE_ID
+        )));
+    }
+    let table_id =
+        u32::try_from(table_id_u64).map_err(|_| DbError::Internal("table id overflow".into()))?;
+
+    let mut table = source.as_ref().clone();
+    table.id = table_id;
+    table.schema = schema.clone();
+    table.name = name;
+    table.spelling = crate::ident::raw_object_spelling(&create.name).unwrap_or_default();
+    table.creation = crate::config::CreationContext::capture(config);
+    table.definition_version = 0;
+    table.dependencies.clear();
+    // MySQL copies indexes and checks, not foreign keys.
+    table.foreign_keys.clear();
+
+    let mut extras = catalog.table_extras(source_id).cloned().unwrap_or_default();
+    extras.temporary = temporary_scope;
+    extras.materialized_query = None;
+    for (column_name, column_extras) in extras.columns.iter_mut() {
+        let Some(identity) = column_extras.identity.as_mut() else {
+            continue;
+        };
+        let source_sequence = catalog
+            .sequence(&identity.sequence_schema, &identity.sequence_name)
+            .ok_or_else(|| {
+                DbError::Internal(format!(
+                    "identity sequence {} is missing for {}",
+                    identity.sequence_name, source_name
+                ))
+            })?;
+        let column_idx = table
+            .columns
+            .iter()
+            .position(|column| &column.name == column_name)
+            .ok_or_else(|| DbError::Internal("identity column is missing".into()))?;
+        let sequence_name = format!("ISEQ$$_{table_id}_{column_idx}");
+        let sequence_id = u32::try_from(allocate_counter_range(storage, "SEQUENCE_ID", 1, 1)?)
+            .map_err(|_| DbError::Internal("sequence id overflow".into()))?;
+        let mut sequence = source_sequence.as_ref().clone();
+        sequence.id = sequence_id;
+        sequence.schema = schema.clone();
+        sequence.name = sequence_name.clone();
+        sequence.definition_version = 0;
+        persist_sequence(txn, &sequence)?;
+        identity.sequence_schema = schema.clone();
+        identity.sequence_name = sequence_name.clone();
+        table.columns[column_idx].default_sql =
+            Some(format!("\"{}\".\"{}\".NEXTVAL", schema, sequence_name));
+    }
+
+    crate::catalog::ensure_namespace_in_txn(txn, &table.schema)?;
+    persist_table(txn, &table)?;
+    persist_table_extras(txn, &table.schema, table.id, &extras)?;
     Ok(Some(table))
 }
 
@@ -4465,6 +4592,172 @@ fn alter_rename_table(
     );
     table.name = new_name;
     table.spelling = crate::ident::raw_object_spelling(target_name).unwrap_or_default();
+    Ok(())
+}
+
+/// Execute MySQL `RENAME TABLE old TO new [, ...]` atomically over the DDL
+/// transaction, including swaps of existing table names.
+pub fn rename_tables(
+    txn: &mut Transaction,
+    catalog: &CatalogState,
+    config: &LanguageState,
+    renames: &[sqlparser::ast::RenameTable],
+) -> Result<(), DbError> {
+    if renames.is_empty() {
+        return Err(DbError::Syntax(
+            "RENAME TABLE requires at least one table".into(),
+        ));
+    }
+    struct Pending {
+        old_schema: String,
+        old_name: String,
+        new_schema: String,
+        new_name: String,
+        spelling: String,
+        table: TableDef,
+        table_comment: Option<String>,
+        column_comments: Vec<(String, String)>,
+    }
+    let mut leaving: HashSet<(String, String)> = HashSet::new();
+    let mut pending: Vec<Pending> = Vec::with_capacity(renames.len());
+    for entry in renames {
+        let old_parts = object_name_parts(&entry.old_name, config)?;
+        let (old_schema, old_name) = resolve_schema_name(&old_parts, config);
+        let (old_schema, old_name) = catalog.resolve_object_name(&old_schema, &old_name);
+        if !leaving.insert((old_schema.clone(), old_name.clone())) {
+            return Err(DbError::TableAlreadyExists(format!(
+                "duplicate RENAME source {old_schema}.{old_name}"
+            )));
+        }
+        let source = catalog
+            .table(&old_schema, &old_name)
+            .ok_or_else(|| DbError::TableNotFound(format!("{old_schema}.{old_name}")))?;
+        let new_parts = object_name_parts(&entry.new_name, config)?;
+        let (new_schema, new_name) = resolve_schema_name(&new_parts, config);
+        let (new_schema, new_name) = catalog.resolve_object_name(&new_schema, &new_name);
+        let table_comment = catalog
+            .table_comment(&old_schema, &old_name)
+            .map(str::to_string);
+        let column_comments = source
+            .columns
+            .iter()
+            .filter(|column| !column.hidden)
+            .filter_map(|column| {
+                catalog
+                    .column_comment(&old_schema, &old_name, &column.name)
+                    .map(|text| (column.name.clone(), text.to_string()))
+            })
+            .collect();
+        pending.push(Pending {
+            old_schema,
+            old_name,
+            new_schema,
+            new_name,
+            spelling: crate::ident::raw_object_spelling(&entry.new_name).unwrap_or_default(),
+            table: source.as_ref().clone(),
+            table_comment,
+            column_comments,
+        });
+    }
+
+    let mut targets: HashSet<(String, String)> = HashSet::new();
+    for rename in &pending {
+        let target = (rename.new_schema.clone(), rename.new_name.clone());
+        if !targets.insert(target.clone()) {
+            return Err(DbError::TableAlreadyExists(format!(
+                "duplicate RENAME target {}.{}",
+                target.0, target.1
+            )));
+        }
+        let same = rename.old_schema == rename.new_schema && rename.old_name == rename.new_name;
+        if !same
+            && !leaving.contains(&target)
+            && (catalog.table(&target.0, &target.1).is_some()
+                || catalog.view(&target.0, &target.1).is_some())
+        {
+            return Err(DbError::TableAlreadyExists(format!(
+                "object {}.{} already exists",
+                target.0, target.1
+            )));
+        }
+    }
+
+    let mapping: std::collections::HashMap<(String, String), (String, String)> = pending
+        .iter()
+        .filter(|rename| {
+            rename.old_schema != rename.new_schema || rename.old_name != rename.new_name
+        })
+        .map(|rename| {
+            (
+                (rename.old_schema.clone(), rename.old_name.clone()),
+                (rename.new_schema.clone(), rename.new_name.clone()),
+            )
+        })
+        .collect();
+
+    // Rewrite foreign-key parent names. Renamed tables are updated in place
+    // below; other tables that reference them are persisted here.
+    for existing in catalog.tables() {
+        let mut updated = existing.as_ref().clone();
+        let mut changed = false;
+        for fk in &mut updated.foreign_keys {
+            if let Some((schema, table)) =
+                mapping.get(&(fk.parent_schema.clone(), fk.parent_table.clone()))
+            {
+                fk.parent_schema = schema.clone();
+                fk.parent_table = table.clone();
+                changed = true;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        if let Some(rename) = pending.iter_mut().find(|r| r.table.id == updated.id) {
+            rename.table = updated;
+        } else {
+            persist_table(txn, &updated)?;
+        }
+    }
+
+    // Delete all old names/comments before writing targets so swaps never
+    // erase a newly published comment or name index.
+    for rename in &pending {
+        if rename.old_schema == rename.new_schema && rename.old_name == rename.new_name {
+            continue;
+        }
+        if rename.table_comment.is_some() {
+            delete_table_comment(txn, &rename.old_schema, &rename.old_name);
+        }
+        for (column, _) in &rename.column_comments {
+            delete_column_comment(txn, &rename.old_schema, &rename.old_name, column);
+        }
+        txn.delete(
+            0,
+            key_codec::meta_name_index_key(&rename.old_schema, &rename.old_name),
+        );
+    }
+
+    for rename in &mut pending {
+        if rename.old_schema == rename.new_schema && rename.old_name == rename.new_name {
+            continue;
+        }
+        rename.table.schema = rename.new_schema.clone();
+        rename.table.name = rename.new_name.clone();
+        rename.table.spelling = rename.spelling.clone();
+        persist_table(txn, &rename.table)?;
+        if let Some(comment) = &rename.table_comment {
+            persist_table_comment(txn, &rename.new_schema, &rename.new_name, comment)?;
+        }
+        for (column, comment) in &rename.column_comments {
+            persist_column_comment(
+                txn,
+                &rename.new_schema,
+                &rename.new_name,
+                column,
+                comment,
+            )?;
+        }
+    }
     Ok(())
 }
 

@@ -142,6 +142,7 @@ impl Classification {
                     | Statement::CreateSchema { .. }
                     | Statement::Drop { .. }
                     | Statement::AlterTable(_)
+                    | Statement::RenameTable(_)
                     | Statement::Truncate(_)
                     | Statement::Analyze(_)
             ),
@@ -235,6 +236,7 @@ pub fn classify(statement: &Statement) -> Effects {
         | Statement::CreateSchema { .. }
         | Statement::Drop { .. }
         | Statement::AlterTable(_)
+        | Statement::RenameTable(_)
         | Statement::Truncate(_) => Effects::schema(),
         _ => Effects::write(),
     }

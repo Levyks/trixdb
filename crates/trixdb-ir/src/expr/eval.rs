@@ -208,7 +208,17 @@ impl<'a> ExprRef<'a> {
             }
             ExprKind::Scalar { func, args } => eval_scalar(*func, args, row, ctx),
             ExprKind::Cast { expr, data_type } => {
-                coerce_value(expr.eval_ctx(row, ctx)?, data_type)
+                let value = expr.eval_ctx(row, ctx)?;
+                // BINARY_DOUBLE/BINARY_FLOAT casts accept IEEE specials;
+                // storage and key domains still refuse them afterwards.
+                if matches!(data_type, DataType::Float64)
+                    && let Value::Varchar(text) = &value
+                    && let Ok(parsed) = text.trim().parse::<f64>()
+                    && !parsed.is_finite()
+                {
+                    return Ok(Value::Float64(parsed));
+                }
+                coerce_value(value, data_type)
             }
             ExprKind::Case {
                 operand,

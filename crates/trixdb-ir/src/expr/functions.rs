@@ -22,9 +22,12 @@ const MICROS_PER_DAY: i128 = 86_400_000_000;
 
 pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
     match func {
-        ScalarFunc::Nvl | ScalarFunc::Coalesce | ScalarFunc::NullIf => args
-            .first()
-            .map_or(DataType::Varchar { max_len: None }, ExprRef::data_type),
+        // Untyped NULL arguments do not determine the result type; the
+        // first non-null argument (and numeric widening across arguments)
+        // does, matching MySQL's COALESCE/IFNULL rules.
+        ScalarFunc::Nvl | ScalarFunc::Coalesce | ScalarFunc::NullIf => {
+            common_extremum_type(args)
+        }
         ScalarFunc::Upper
         | ScalarFunc::Lower
         | ScalarFunc::Concat(_)

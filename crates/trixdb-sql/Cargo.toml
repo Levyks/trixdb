@@ -46,7 +46,6 @@ test-support = [
 join-profile = ["trixdb-storage/join-profile"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-chrono = { workspace = true, features = ["wasmbind"] }
 getrandom = { version = "0.2", features = ["js"] }
 
 [[example]]

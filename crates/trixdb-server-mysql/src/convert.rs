@@ -43,11 +43,16 @@ pub(crate) fn column(meta: &ColumnMeta) -> Column {
     if !meta.nullable {
         colflags |= ColumnFlags::NOT_NULL_FLAG;
     }
+    let decimals = match &meta.data_type {
+        DataType::Decimal { scale: Some(scale), .. } => u8::try_from(*scale).unwrap_or(0),
+        _ => 0,
+    };
     Column {
         table: String::new(),
         column: meta.name.clone(),
         coltype,
         colflags,
+        decimals,
     }
 }
 
@@ -524,11 +529,6 @@ fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {
     Ok(if negative { -total } else { total })
 }
 
-/// Numbers the renderer emits that `opensrv-mysql` has no `ErrorKind` for
-/// (using one would panic). They travel as the generic error carrying the
-/// rendered text. Every other emitted number is put on the wire as itself.
-const UNSUPPORTED_CODES: &[u16] = &[3105, 3730, 3819];
-
 /// The protocol error for a condition surfaced in `phase`: number, SQLSTATE
 /// and text all come from the MySQL renderer.
 pub(crate) fn wire_error(error: &DbError, phase: Phase) -> (ErrorKind, Vec<u8>) {
@@ -549,12 +549,7 @@ pub(crate) fn wire_fault(fault: &trixdb_core::Fault) -> (ErrorKind, Vec<u8>) {
 
 fn kind_for(code: u32) -> ErrorKind {
     match u16::try_from(code) {
-        Ok(code)
-            if !UNSUPPORTED_CODES.contains(&code)
-                && trixdb_engine::mysql::EMITTED_CODES.contains(&code) =>
-        {
-            ErrorKind::from(code)
-        }
+        Ok(code) if trixdb_engine::mysql::EMITTED_CODES.contains(&code) => ErrorKind::from(code),
         _ => ErrorKind::ER_UNKNOWN_ERROR,
     }
 }
@@ -568,22 +563,18 @@ mod wire_tests {
     }
 
     #[test]
-    fn every_emitted_code_is_supported_or_explicitly_unsupported() {
+    fn every_emitted_code_is_supported() {
         for code in emitted() {
-            if UNSUPPORTED_CODES.contains(code) {
-                assert!(matches!(kind_for(u32::from(*code)), ErrorKind::ER_UNKNOWN_ERROR));
-            } else {
-                // `ErrorKind::from` panics on a number the library lacks.
-                let kind = ErrorKind::from(*code);
-                assert_eq!(kind as u16, *code);
-                assert_eq!(kind_for(u32::from(*code)) as u16, *code);
-            }
+            // `ErrorKind::from` panics on a number the library lacks.
+            let kind = ErrorKind::from(*code);
+            assert_eq!(kind as u16, *code);
+            assert_eq!(kind_for(u32::from(*code)) as u16, *code);
         }
     }
 
     #[test]
     fn library_sqlstate_agrees_with_the_renderer() {
-        for code in emitted().iter().filter(|c| !UNSUPPORTED_CODES.contains(c)) {
+        for code in emitted() {
             let ours = trixdb_engine::mysql::sqlstate(*code);
             let library = std::str::from_utf8(ErrorKind::from(*code).sqlstate()).unwrap();
             assert_eq!(ours, library, "SQLSTATE for {code}");
