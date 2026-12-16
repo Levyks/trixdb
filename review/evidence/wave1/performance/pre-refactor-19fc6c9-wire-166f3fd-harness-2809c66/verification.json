@@ -1,0 +1,133 @@
+{
+ "schema": 1,
+ "kind": "trixdb.wave1.performance-verification",
+ "promotion_decision": "accepted",
+ "failures": [],
+ "frozen_base_revision": "19fc6c960b000d0aeca486a8c6aa5dbcfa0178c5",
+ "frozen_base_engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+ "measured_engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+ "measured_engine_paths_delta_from_frozen": [],
+ "measured_harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+ "current_measured_paths_clean": true,
+ "wire_pin": {
+  "expected_pin": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+  "resolved_expected_commit": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+  "sibling_head": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+  "sibling_dirty": false,
+  "sibling_diff_sha256": "",
+  "sibling_tree_sha256": "221b6d00705f04c31719247337a89dee28422f85bd44eba2037dcb8d34876095",
+  "sibling_tree_entries": 32,
+  "matches_expected_clean_pin": true
+ },
+ "binaries": {
+  "default": {
+   "recorded_path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+   "recorded_sha256": "19219656e841c2d8b77b03c0e2639cd3e605cd3040a3bfcfef82021f207ebdc6",
+   "available_at_verification": true,
+   "actual_sha256": "19219656e841c2d8b77b03c0e2639cd3e605cd3040a3bfcfef82021f207ebdc6",
+   "sha256_matches_record": true,
+   "commands": [
+    "grid_representative",
+    "quick_default_1",
+    "quick_default_2",
+    "quick_default_3",
+    "quick_memory",
+    "warmup_discarded"
+   ],
+   "identities_from_embedded_report_manifests": {
+    "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+    "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+    "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+    "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+    "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+    "features": "default,wire"
+   }
+  },
+  "instrumented": {
+   "recorded_path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-instrument.exe",
+   "recorded_sha256": "74b3d8c69747a2e045e655d440c19858808789ec85a72c8812515bfe0cd34578",
+   "available_at_verification": true,
+   "actual_sha256": "74b3d8c69747a2e045e655d440c19858808789ec85a72c8812515bfe0cd34578",
+   "sha256_matches_record": true,
+   "commands": [
+    "quick_instrumented_1",
+    "quick_instrumented_2",
+    "quick_instrumented_3"
+   ],
+   "identities_from_embedded_report_manifests": {
+    "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+    "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+    "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+    "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+    "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+    "features": "default,instrument,wire"
+   }
+  },
+  "compare": {
+   "recorded_path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\g07_compare.exe",
+   "recorded_sha256": "a9f2adaf0a62bc706005ab1ba63c846fdf07232e5fa6b7206c77e3045dfeb4ae",
+   "available_at_verification": true,
+   "actual_sha256": "a9f2adaf0a62bc706005ab1ba63c846fdf07232e5fa6b7206c77e3045dfeb4ae",
+   "sha256_matches_record": true,
+   "commands": [],
+   "identities_from_embedded_report_manifests": {
+    "source_revision": [],
+    "harness_revision": [],
+    "tnswire_revision": [],
+    "engine_tree_sha256": [],
+    "harness_tree_sha256": [],
+    "features": []
+   }
+  }
+ },
+ "workload_identity": {
+  "quick_reports": [
+   "quick_default_1",
+   "quick_default_2",
+   "quick_default_3",
+   "quick_instrumented_1",
+   "quick_instrumented_2",
+   "quick_instrumented_3",
+   "warmup_discarded"
+  ],
+  "quick_workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a",
+  "quick_sample_count": 42,
+  "representative_report": "grid_representative",
+  "representative_workload_signature_sha256": "47a6ffed34e0a5aa720c65ad414eafe8263212b5d04204934069ff03b4dfbd15",
+  "representative_sample_count": 13,
+  "all_quick_signatures_match": true
+ },
+ "lock_timing_distinction": {
+  "publication_lock_held": {
+   "field": "counters.publication_lock_duration_ns",
+   "source": "trixdb_core::stage::Stage::Publication span entered inside the publication.write() guard in trixdb-storage commit coordinator",
+   "semantics": "duration holding the publication lock (includes physical apply, completion hooks and sequence publication); not lock acquisition wait",
+   "available_in": "instrumented reports when stage-profile is enabled; null with reason otherwise"
+  },
+  "publication_lock_wait": {
+   "field": null,
+   "semantics": "time blocked acquiring publication.write() before the lock-held span",
+   "status": "unavailable",
+   "reason": "not instrumented; CommitMetrics exposes publication_nanos but no publication-lock acquisition wait counter",
+   "hook_request": "record publication.write() acquisition wait separately in crates/trixdb-storage/src/txn.rs commit coordinator"
+  }
+ },
+ "report_validation": {
+  "g07_compare_validate_exit": 0,
+  "validation_file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/validation.txt",
+  "source_harness_tnswire_clean_at_build": true,
+  "replica_same_comparable": true,
+  "replica_deviations": [],
+  "replica_max_abs_elapsed_ratio_deviation": 1.2756680731364276,
+  "replica_max_abs_p50_ratio_deviation": 1.6333333333333333,
+  "replica_max_abs_p99_ratio_deviation": 34.01148947951273,
+  "all_reports_have_checksums_ok": true
+ },
+ "rejection_tests": {
+  "file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/rejection-tests.json",
+  "cases_tested": 13,
+  "cases_passed": 13,
+  "all_cases_rejected_as_expected": true
+ },
+ "provenance_file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/provenance.json"
+}

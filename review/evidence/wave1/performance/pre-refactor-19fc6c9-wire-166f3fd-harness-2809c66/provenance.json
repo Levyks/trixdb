@@ -1,0 +1,332 @@
+{
+ "schema": 1,
+ "kind": "trixdb.wave1.performance-provenance",
+ "generated_at_utc": "2026-12-16T19:13:26.253589+00:00",
+ "promotion_decision": "accepted",
+ "failures": [],
+ "frozen_base": {
+  "requested_revision": "19fc6c9",
+  "resolved_revision": "19fc6c960b000d0aeca486a8c6aa5dbcfa0178c5",
+  "engine_paths": [
+   "crates",
+   "Cargo.toml",
+   "Cargo.lock"
+  ],
+  "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+  "entries": 527,
+  "reviewed_build_only_deltas": []
+ },
+ "measured_sources": {
+  "grid_representative": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/grid-representative.json",
+   "sha256": "fbd9840a878bab062266e38515cb5a776aff806586a828ee7d210bbd1d460f49",
+   "bytes": 112177,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,wire",
+   "samples": 13,
+   "workload_signature_sha256": "47a6ffed34e0a5aa720c65ad414eafe8263212b5d04204934069ff03b4dfbd15"
+  },
+  "quick_default_1": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-1.json",
+   "sha256": "76a04a02e3fe8b1234de3e5def724839a2d08bffcf7bccf1e9376bb5952a5b7d",
+   "bytes": 311634,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,wire",
+   "samples": 42,
+   "workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a"
+  },
+  "quick_default_2": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-2.json",
+   "sha256": "c8b5433c4e532fc533e7f73dc94d38c7e1e35b15090cc1d0f3c461fafacf8a99",
+   "bytes": 311707,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,wire",
+   "samples": 42,
+   "workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a"
+  },
+  "quick_default_3": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-3.json",
+   "sha256": "da82d71ad2162ccfb2ec031f827e94c497e70bdafdc9b6b33d0e9ffcbf49e395",
+   "bytes": 311569,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,wire",
+   "samples": 42,
+   "workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a"
+  },
+  "quick_instrumented_1": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-1.json",
+   "sha256": "903e677f313dc6c4381e129720da21b388c08592b34e90b6fd5e0f9e86990a2c",
+   "bytes": 328662,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,instrument,wire",
+   "samples": 42,
+   "workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a"
+  },
+  "quick_instrumented_2": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-2.json",
+   "sha256": "22e23915bf839d79f2cbdbde7a8621d3bead55180fcc3874f71361412ed505ad",
+   "bytes": 328721,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,instrument,wire",
+   "samples": 42,
+   "workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a"
+  },
+  "quick_instrumented_3": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-3.json",
+   "sha256": "61c4e90742ba4cd30bb7edda0b008f020adcfeea1cbc3db221ca8ebade51caf7",
+   "bytes": 328585,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,instrument,wire",
+   "samples": 42,
+   "workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a"
+  },
+  "quick_memory": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-memory.json",
+   "sha256": "6d2e39ef5054d7823f7f3d54ec72593d662eb92abf138e34ac3525a87439244d",
+   "bytes": 306118,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,wire",
+   "samples": 42,
+   "workload_signature_sha256": "f2db94ae61646820459c3a799fa11cf3dfe954b986d2990ba1c0c10c9e3ff52d"
+  },
+  "warmup_discarded": {
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/warmup-discarded.json",
+   "sha256": "5eaf81fa542580baeea949f0ae8fc644c3f68a012c4cae87e9a747eccd5382d9",
+   "bytes": 311602,
+   "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "source_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "harness_dirty": "false",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "tnswire_dirty": "false",
+   "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "features": "default,wire",
+   "samples": 42,
+   "workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a"
+  }
+ },
+ "current_tree": {
+  "head": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+  "measured_paths_status_porcelain": "",
+  "clean_measured_paths": true,
+  "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+  "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+  "engine_tree_equals_frozen_base": true
+ },
+ "wire_pin": {
+  "expected_pin": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+  "resolved_expected_commit": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+  "sibling_head": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+  "sibling_dirty": false,
+  "sibling_diff_sha256": "",
+  "sibling_tree_sha256": "221b6d00705f04c31719247337a89dee28422f85bd44eba2037dcb8d34876095",
+  "sibling_tree_entries": 32,
+  "matches_expected_clean_pin": true
+ },
+ "binaries": {
+  "default": {
+   "recorded_path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+   "recorded_sha256": "19219656e841c2d8b77b03c0e2639cd3e605cd3040a3bfcfef82021f207ebdc6",
+   "available_at_verification": true,
+   "actual_sha256": "19219656e841c2d8b77b03c0e2639cd3e605cd3040a3bfcfef82021f207ebdc6",
+   "sha256_matches_record": true,
+   "commands": [
+    "grid_representative",
+    "quick_default_1",
+    "quick_default_2",
+    "quick_default_3",
+    "quick_memory",
+    "warmup_discarded"
+   ],
+   "identities_from_embedded_report_manifests": {
+    "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+    "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+    "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+    "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+    "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+    "features": "default,wire"
+   }
+  },
+  "instrumented": {
+   "recorded_path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-instrument.exe",
+   "recorded_sha256": "74b3d8c69747a2e045e655d440c19858808789ec85a72c8812515bfe0cd34578",
+   "available_at_verification": true,
+   "actual_sha256": "74b3d8c69747a2e045e655d440c19858808789ec85a72c8812515bfe0cd34578",
+   "sha256_matches_record": true,
+   "commands": [
+    "quick_instrumented_1",
+    "quick_instrumented_2",
+    "quick_instrumented_3"
+   ],
+   "identities_from_embedded_report_manifests": {
+    "source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+    "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+    "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+    "engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+    "harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+    "features": "default,instrument,wire"
+   }
+  },
+  "compare": {
+   "recorded_path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\g07_compare.exe",
+   "recorded_sha256": "a9f2adaf0a62bc706005ab1ba63c846fdf07232e5fa6b7206c77e3045dfeb4ae",
+   "available_at_verification": true,
+   "actual_sha256": "a9f2adaf0a62bc706005ab1ba63c846fdf07232e5fa6b7206c77e3045dfeb4ae",
+   "sha256_matches_record": true,
+   "commands": [],
+   "identities_from_embedded_report_manifests": {
+    "source_revision": [],
+    "harness_revision": [],
+    "tnswire_revision": [],
+    "engine_tree_sha256": [],
+    "harness_tree_sha256": [],
+    "features": []
+   }
+  }
+ },
+ "workload_identity": {
+  "quick_reports": [
+   "quick_default_1",
+   "quick_default_2",
+   "quick_default_3",
+   "quick_instrumented_1",
+   "quick_instrumented_2",
+   "quick_instrumented_3",
+   "warmup_discarded"
+  ],
+  "quick_workload_signature_sha256": "0fa00fd86b7c95b016bc85356e98a266eeabca4633bfc4297351fe23868ecc1a",
+  "quick_sample_count": 42,
+  "representative_report": "grid_representative",
+  "representative_workload_signature_sha256": "47a6ffed34e0a5aa720c65ad414eafe8263212b5d04204934069ff03b4dfbd15",
+  "representative_sample_count": 13,
+  "all_quick_signatures_match": true
+ },
+ "lock_timing_distinction": {
+  "publication_lock_held": {
+   "field": "counters.publication_lock_duration_ns",
+   "source": "trixdb_core::stage::Stage::Publication span entered inside the publication.write() guard in trixdb-storage commit coordinator",
+   "semantics": "duration holding the publication lock (includes physical apply, completion hooks and sequence publication); not lock acquisition wait",
+   "available_in": "instrumented reports when stage-profile is enabled; null with reason otherwise"
+  },
+  "publication_lock_wait": {
+   "field": null,
+   "semantics": "time blocked acquiring publication.write() before the lock-held span",
+   "status": "unavailable",
+   "reason": "not instrumented; CommitMetrics exposes publication_nanos but no publication-lock acquisition wait counter",
+   "hook_request": "record publication.write() acquisition wait separately in crates/trixdb-storage/src/txn.rs commit coordinator"
+  }
+ },
+ "artifact_digests": {
+  "baseline_manifest": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/baseline-manifest.json",
+  "artifacts_count": 30,
+  "reports": {
+   "warmup_discarded": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/warmup-discarded.json",
+    "sha256": "5eaf81fa542580baeea949f0ae8fc644c3f68a012c4cae87e9a747eccd5382d9",
+    "bytes": 311602
+   },
+   "quick_default_1": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-1.json",
+    "sha256": "76a04a02e3fe8b1234de3e5def724839a2d08bffcf7bccf1e9376bb5952a5b7d",
+    "bytes": 311634
+   },
+   "quick_instrumented_1": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-1.json",
+    "sha256": "903e677f313dc6c4381e129720da21b388c08592b34e90b6fd5e0f9e86990a2c",
+    "bytes": 328662
+   },
+   "quick_default_2": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-2.json",
+    "sha256": "c8b5433c4e532fc533e7f73dc94d38c7e1e35b15090cc1d0f3c461fafacf8a99",
+    "bytes": 311707
+   },
+   "quick_instrumented_2": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-2.json",
+    "sha256": "22e23915bf839d79f2cbdbde7a8621d3bead55180fcc3874f71361412ed505ad",
+    "bytes": 328721
+   },
+   "quick_default_3": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-3.json",
+    "sha256": "da82d71ad2162ccfb2ec031f827e94c497e70bdafdc9b6b33d0e9ffcbf49e395",
+    "bytes": 311569
+   },
+   "quick_instrumented_3": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-3.json",
+    "sha256": "61c4e90742ba4cd30bb7edda0b008f020adcfeea1cbc3db221ca8ebade51caf7",
+    "bytes": 328585
+   },
+   "quick_memory": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-memory.json",
+    "sha256": "6d2e39ef5054d7823f7f3d54ec72593d662eb92abf138e34ac3525a87439244d",
+    "bytes": 306118
+   },
+   "grid_representative": {
+    "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/grid-representative.json",
+    "sha256": "fbd9840a878bab062266e38515cb5a776aff806586a828ee7d210bbd1d460f49",
+    "bytes": 112177
+   }
+  }
+ },
+ "reproduction": {
+  "manifest_verify": "python -B bench/wave1_baseline.py verify --manifest review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/baseline-manifest.json",
+  "report_validate": "python -B review/roadmap/check.py bench 900 build --locked --release --bin g07_compare; then g07_compare validate <raw reports>",
+  "rerun": "build layer_baseline default and --features instrument at the measured commits, then run bench/wave1_baseline.py run with --default-bin/--instrument-bin/--compare-bin/--out-dir/--timing-marker"
+ }
+}

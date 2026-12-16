@@ -1,0 +1,765 @@
+{
+ "schema": 1,
+ "kind": "trixdb.wave1.performance-baseline-manifest",
+ "owner": "E",
+ "measured_at_utc": "2026-12-16T19:13:22.204005+00:00",
+ "artifacts": [
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/instrumentation-overhead.json",
+   "bytes": 55195,
+   "sha256": "55b5d91a61589ef2c34751ed18f2342b44728019ab09fe0a598088a8b1c82a9c"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/provenance.json",
+   "bytes": 16913,
+   "sha256": "c7dc1d50e5c76d5b5633848046e3bec2be1279a462fe4ea131f8a594fd1ddbd6"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/grid-representative.json",
+   "bytes": 112177,
+   "sha256": "fbd9840a878bab062266e38515cb5a776aff806586a828ee7d210bbd1d460f49"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/grid_representative.stderr.txt",
+   "bytes": 320,
+   "sha256": "b65527d3a3f6e8611fc0e75eed9e7954316b02eb03ddc5a18817ab1f32ffa2f0"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/grid_representative.stdout.txt",
+   "bytes": 1596,
+   "sha256": "49592e00c8475aa748f9f3d7c2555382c5137098b0f1c518cf23a3a7bcdc9fd6"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-1.json",
+   "bytes": 311634,
+   "sha256": "76a04a02e3fe8b1234de3e5def724839a2d08bffcf7bccf1e9376bb5952a5b7d"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-2.json",
+   "bytes": 311707,
+   "sha256": "c8b5433c4e532fc533e7f73dc94d38c7e1e35b15090cc1d0f3c461fafacf8a99"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-3.json",
+   "bytes": 311569,
+   "sha256": "da82d71ad2162ccfb2ec031f827e94c497e70bdafdc9b6b33d0e9ffcbf49e395"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-1.json",
+   "bytes": 328662,
+   "sha256": "903e677f313dc6c4381e129720da21b388c08592b34e90b6fd5e0f9e86990a2c"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-2.json",
+   "bytes": 328721,
+   "sha256": "22e23915bf839d79f2cbdbde7a8621d3bead55180fcc3874f71361412ed505ad"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-3.json",
+   "bytes": 328585,
+   "sha256": "61c4e90742ba4cd30bb7edda0b008f020adcfeea1cbc3db221ca8ebade51caf7"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-memory.json",
+   "bytes": 306118,
+   "sha256": "6d2e39ef5054d7823f7f3d54ec72593d662eb92abf138e34ac3525a87439244d"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_1.stderr.txt",
+   "bytes": 598,
+   "sha256": "79e0e6d30025a74b918081888d3a2db1d36b2bde6a0a63d4998b7c332aeae118"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_1.stdout.txt",
+   "bytes": 4902,
+   "sha256": "072dc12672ddf7ccbdeb71c35d805b1ba3ab9d256d071a36b70b6ebd6fac21d6"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_2.stderr.txt",
+   "bytes": 598,
+   "sha256": "de949238971c4fab36013f092a2ab8334cf65f0048663b68b7a5a0345d7e12b0"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_2.stdout.txt",
+   "bytes": 4902,
+   "sha256": "55dc40e2ac591a669557779e70547cd4db64a3a50bdd9a7c0414847bbbe2ae84"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_3.stderr.txt",
+   "bytes": 598,
+   "sha256": "7908decd7bc4973cde45445a3796122520bac96b40145fc43a961734ee07fe16"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_3.stdout.txt",
+   "bytes": 4902,
+   "sha256": "54ac6ba332e84576d2b0db881dddefa185b384623ebc9e588802206e6bdd69e2"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_1.stderr.txt",
+   "bytes": 603,
+   "sha256": "d1412dc8031bf5357eb13b27eaad4a4b9739da8f17b71df8c02d86b8b6ac7173"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_1.stdout.txt",
+   "bytes": 4902,
+   "sha256": "0d0d4bdfc7b3dff51d4f36bc8c191e49d4b78d83146d47f071b7f53e5ce9c2f5"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_2.stderr.txt",
+   "bytes": 603,
+   "sha256": "dd2ca751a6e4f0e992031ab5462db35fdc344cc31f71d8a8312c7cf28dead39c"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_2.stdout.txt",
+   "bytes": 4902,
+   "sha256": "460e12be123ee08dc5415c92c51f1d46a601593b2c517b4ae5a335934f96e2d9"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_3.stderr.txt",
+   "bytes": 603,
+   "sha256": "759a52ecfbfa75f22ed2460f38460506454d089b63190d8c747061676ea5f41d"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_3.stdout.txt",
+   "bytes": 4902,
+   "sha256": "3a4618167c6eac637e33c2221daa8b175ab81afe919580d2fb3dbe702eae9bad"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_memory.stderr.txt",
+   "bytes": 595,
+   "sha256": "db6db6f651a848a2ae0838fef1e50975689bb5624aecbbd048595282aa8a003b"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_memory.stdout.txt",
+   "bytes": 4902,
+   "sha256": "f4b404332bd2015146073186e0b2f48351af8b26d6d235a778f4cde14a719312"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/warmup-discarded.json",
+   "bytes": 311602,
+   "sha256": "5eaf81fa542580baeea949f0ae8fc644c3f68a012c4cae87e9a747eccd5382d9"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/warmup_discarded.stderr.txt",
+   "bytes": 599,
+   "sha256": "c4f56b0169365204bc5a74d8c11dd80254eae21524ef288eb366a51fc53d3fc0"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/warmup_discarded.stdout.txt",
+   "bytes": 4902,
+   "sha256": "b24b25aed1061a1fea4bd1711ed324e4a5212a46baa9646422a8669d9de8a808"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/rejection-tests.json",
+   "bytes": 6257,
+   "sha256": "2c28a9de16555f684c3b24cc1d5f11a57f8d8443c331394fc20f40b6b9bedecc"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/reproducibility.json",
+   "bytes": 129844,
+   "sha256": "f86dd9f120316e1d832e6fa5c1a76320580f6e649f435ec34de07a42551df566"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/validation.txt",
+   "bytes": 1780,
+   "sha256": "fce10f8b5fc7d5a843c3c77f8ddae2278551999acf9f9d4155b34b21d50a11bb"
+  },
+  {
+   "path": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/verification.json",
+   "bytes": 6187,
+   "sha256": "fa11f5c5f3f7d85c25d7715c73f78d1166907b7e8d5a7994c12dc210d90e48be"
+  }
+ ],
+ "measured_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+ "measured_harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+ "source": {
+  "revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+  "dirty": "false",
+  "dirty_diff_sha256": "",
+  "overlay": null
+ },
+ "harness": {
+  "revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+  "dirty": "false",
+  "diff_sha256": ""
+ },
+ "tnswire": {
+  "present": true,
+  "revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+  "dirty": "false",
+  "patch_sha256": ""
+ },
+ "git_state_at_manifest": {
+  "head": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+  "branch": "## wave1/E\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/baseline-manifest.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/baseline-manifest.sha256\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/instrumentation-overhead.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/provenance.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/grid-representative.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/grid_representative.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/grid_representative.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-default-1.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-default-2.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-default-3.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-instrumented-1.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-instrumented-2.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-instrumented-3.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick-memory.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_default_1.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_default_1.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_default_2.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_default_2.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_default_3.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_default_3.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_instrumented_1.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_instrumented_1.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_instrumented_2.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_instrumented_2.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_instrumented_3.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_instrumented_3.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_memory.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/quick_memory.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/warmup-discarded.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/warmup_discarded.stderr.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/raw/warmup_discarded.stdout.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/rejection-tests.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/reproducibility.json\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/validation.txt\n D review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/verification.json\n?? review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/",
+  "source": {
+   "revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "dirty": false,
+   "diff_sha256": ""
+  },
+  "harness": {
+   "revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "dirty": false,
+   "diff_sha256": ""
+  },
+  "tnswire": {
+   "revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "dirty": false,
+   "diff_sha256": ""
+  }
+ },
+ "contract": {
+  "measurement_contract": "PERFORMANCE.md#measurement-contract",
+  "frozen_base_sha": "19fc6c9",
+  "reviewed_build_only_deltas": [],
+  "seed": "6075999490727354406",
+  "seed_hex": "0x5452495844422026",
+  "quick_workload": {
+   "rows": "2000",
+   "ops_per_thread": "40",
+   "warmup": "10",
+   "txn_rows": "1",
+   "workers": "4",
+   "backend": "file (redb Immediate); separate quick-memory point uses memory",
+   "pace": "closed_loop",
+   "streamed": "false",
+   "sink": "pending_fold after timed bracket; every result row checksummed"
+  },
+  "representative_workload": {
+   "ops_per_thread": "40",
+   "warmup": "10",
+   "rows": "2000",
+   "points": [
+    "writes=rows10",
+    "projection=surv100",
+    "environment=cold_start"
+   ],
+   "durability": "redb:Immediate (file)"
+  },
+  "declared_service_targets": "unavailable: product targets are not yet declared in PERFORMANCE.md; tradeoff table left open per contract",
+  "declared_maximum_memory": "unavailable: no product cap declared; allocator count/bytes/high_water/retained are recorded",
+  "declared_offered_rates": "closed-loop for all baseline points; paced open-loop supported by --pace",
+  "declared_workload_weights": "unavailable: no weighted aggregate declared; per-workload results are kept separate",
+  "declared_durability": "redb:Immediate matches SQLite WAL FULL semantics; memory backend is not_applicable and reported separately",
+  "historical_b773fc0_comparison": {
+   "preserved": true,
+   "revision": "b773fc0",
+   "build_fix_patch": "bench/patches/build-fix-principal-name.patch",
+   "historical_results_preserved": [
+    "bench/results-baseline.json",
+    "bench/results-final.json",
+    "bench/results-optimized-sqlite-reference.json",
+    "bench/results-optimized-trixdb-only.json"
+   ],
+   "policy": "historical files were not modified or reused as current measurements"
+  }
+ },
+ "environment": {
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18); binary: rustc; commit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea; commit-date: 2026-08-18; host: x86_64-pc-windows-msvc; release: 1.98.0; LLVM version: 22.1.8",
+  "profile": "release",
+  "opt_level": "3",
+  "debug": "false",
+  "target": "x86_64-pc-windows-msvc",
+  "features": "default,wire",
+  "instrumented_features": "default,instrument,wire",
+  "allocator": "system",
+  "host": {
+   "os": "windows",
+   "arch": "x86_64",
+   "family": "windows",
+   "cpu_model": {
+    "value": "AMD Ryzen 7 8700F 8-Core Processor",
+    "unavailable": null
+   },
+   "logical_cpus": {
+    "value": 16,
+    "unavailable": null
+   },
+   "ram_bytes": {
+    "value": 33951571968,
+    "unavailable": null
+   },
+   "os_version": {
+    "value": "Microsoft Windows 11 Home",
+    "unavailable": null
+   },
+   "os_build": {
+    "value": "10.0.26300 build 26300",
+    "unavailable": null
+   },
+   "machine_model": {
+    "value": "MAXSUN MS-Terminator B850M PRO",
+    "unavailable": null
+   },
+   "filesystem": {
+    "value": "NTFS Fixed",
+    "unavailable": null
+   },
+   "device": {
+    "value": "PNY CS900 1TB SSD",
+    "unavailable": null
+   },
+   "power_policy": {
+    "value": "GUID do Esquema de Energia: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Alto desempenho)",
+    "unavailable": null
+   },
+   "available_ram_bytes": {
+    "value": 20082122752,
+    "unavailable": null
+   },
+   "background": {
+    "cpu_load_percent": "15.0",
+    "process_count": "348",
+    "timing_window": "owner=E; start=2026-12-16T19:11:44.978626+00:00; marker=C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag"
+   }
+  },
+  "build": {
+   "bench_lock_sha256": "271d635c4afa09f28d5784bb81933b9bd5e1cf9bbf7fe0159f460ec3fd7245d4",
+   "harness_diff_sha256": "",
+   "harness_dirty": "false",
+   "harness_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+   "lto": "lto = default (thin-local, no cross-crate LTO)",
+   "profile_settings": "cargo defaults",
+   "redb_version": "2.6.4",
+   "rustflags": "none",
+   "tnswire_lock_sha256": "b238f475f3aff7ae88169b9b2ab35607b067d2b5a711f7f5a62d14b022cf6bfd",
+   "workspace_lock_sha256": "1c81d80853fd0dde39873ddb2a2ae6d5e59543345b078aefc22ac16349ab962a"
+  },
+  "comparable": {
+   "allocator": "system",
+   "arch": "x86_64",
+   "backend": "file",
+   "cpu_model": "AMD Ryzen 7 8700F 8-Core Processor",
+   "dataset:numeric_rows": "2c5ea5043448ad751c9667810489a23be6c5f54a8bdef7941447eb6107a0caa4",
+   "dataset:partition_p10_r100": "8260cf51d2333e9366695df68f549c5e85732a3d897c0446839a1298919e23d4",
+   "dataset:pk": "9c7d0ef2c40942f206c1db1af90bc4cc5968445e67eab3f0fcc747f4382b1fc4",
+   "dataset:wide12": "24ccd05ba92af72c0955ca91b56cb41791e9967b5a2a3c7c5ad2bdd70cebfbac",
+   "dataset:write_chain_txn1": "9b40c2367557e3573718840171ed8d408b31156901aeb621851b8b29461b7b96",
+   "device": "PNY CS900 1TB SSD",
+   "features": "default,wire",
+   "filesystem": "NTFS Fixed",
+   "grid_selection": "axes=[];points=[];all=false;quick=true;matrix=true",
+   "harness_dirty": "false",
+   "layers": "Redb,OrderedKv,Transaction,RowStore,Physical,Session,Wire",
+   "logical_cpus": "16",
+   "machine_model": "MAXSUN MS-Terminator B850M PRO",
+   "ops": "40",
+   "opt_level": "3",
+   "os": "windows",
+   "os_build": "10.0.26300 build 26300",
+   "os_version": "Microsoft Windows 11 Home",
+   "pace": "closed_loop",
+   "power_policy": "GUID do Esquema de Energia: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Alto desempenho)",
+   "profile": "release",
+   "quick": "true",
+   "ram_bytes": "33951571968",
+   "rows": "2000",
+   "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18); binary: rustc; commit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea; commit-date: 2026-08-18; host: x86_64-pc-windows-msvc; release: 1.98.0; LLVM version: 22.1.8",
+   "seed": "6075999490727354406",
+   "streamed": "false",
+   "target": "x86_64-pc-windows-msvc",
+   "tnswire_dirty": "false",
+   "tnswire_patch_sha256": "",
+   "tnswire_revision": "166f3fdad39368161eda5b94521ee77e22ac4a3e",
+   "txn_rows": "1",
+   "warmup": "10",
+   "workers": "4"
+  },
+  "datasets_quick": [
+   {
+    "name": "numeric_rows",
+    "rows": 2000,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_num (id INTEGER PRIMARY KEY, sel INTEGER, c_signed INTEGER, c_dec_int NUMBER(18,0), c_dec_frac NUMBER(14,4), c_text VARCHAR2(24), c_time TIMESTAMP, c_w16 NUMBER(4,0), c_w32 NUMBER(9,0), c_f64 BINARY_DOUBLE)"
+    ],
+    "sha256": "2c5ea5043448ad751c9667810489a23be6c5f54a8bdef7941447eb6107a0caa4"
+   },
+   {
+    "name": "partition_p10_r100",
+    "rows": 100,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_pt (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, v INTEGER) PARTITION BY RANGE (ts) INTERVAL (NUMTODSINTERVAL(1, 'DAY'))"
+    ],
+    "sha256": "8260cf51d2333e9366695df68f549c5e85732a3d897c0446839a1298919e23d4"
+   },
+   {
+    "name": "pk",
+    "rows": 2000,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_pk (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_pk_grp ON g07_pk (grp)",
+     "CREATE TABLE g07_wr (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_wr_grp ON g07_wr (grp)",
+     "CREATE UNIQUE INDEX g07_wr_s ON g07_wr (s)"
+    ],
+    "sha256": "9c7d0ef2c40942f206c1db1af90bc4cc5968445e67eab3f0fcc747f4382b1fc4"
+   },
+   {
+    "name": "wide12",
+    "rows": 2000,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_w12 (c0 INTEGER PRIMARY KEY, c1 INTEGER, c2 INTEGER, c3 VARCHAR2(16), c4 INTEGER, c5 INTEGER, c6 VARCHAR2(16), c7 INTEGER, c8 INTEGER, c9 VARCHAR2(16), c10 INTEGER, c11 INTEGER)"
+    ],
+    "sha256": "24ccd05ba92af72c0955ca91b56cb41791e9967b5a2a3c7c5ad2bdd70cebfbac"
+   },
+   {
+    "name": "write_chain_txn1",
+    "rows": 50,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_wr (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_wr_grp ON g07_wr (grp)",
+     "CREATE UNIQUE INDEX g07_wr_s ON g07_wr (s)"
+    ],
+    "sha256": "9b40c2367557e3573718840171ed8d408b31156901aeb621851b8b29461b7b96"
+   }
+  ],
+  "datasets_memory": [
+   {
+    "name": "numeric_rows",
+    "rows": 2000,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_num (id INTEGER PRIMARY KEY, sel INTEGER, c_signed INTEGER, c_dec_int NUMBER(18,0), c_dec_frac NUMBER(14,4), c_text VARCHAR2(24), c_time TIMESTAMP, c_w16 NUMBER(4,0), c_w32 NUMBER(9,0), c_f64 BINARY_DOUBLE)"
+    ],
+    "sha256": "2c5ea5043448ad751c9667810489a23be6c5f54a8bdef7941447eb6107a0caa4"
+   },
+   {
+    "name": "partition_p10_r100",
+    "rows": 100,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_pt (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, v INTEGER) PARTITION BY RANGE (ts) INTERVAL (NUMTODSINTERVAL(1, 'DAY'))"
+    ],
+    "sha256": "8260cf51d2333e9366695df68f549c5e85732a3d897c0446839a1298919e23d4"
+   },
+   {
+    "name": "pk",
+    "rows": 2000,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_pk (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_pk_grp ON g07_pk (grp)",
+     "CREATE TABLE g07_wr (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_wr_grp ON g07_wr (grp)",
+     "CREATE UNIQUE INDEX g07_wr_s ON g07_wr (s)"
+    ],
+    "sha256": "9c7d0ef2c40942f206c1db1af90bc4cc5968445e67eab3f0fcc747f4382b1fc4"
+   },
+   {
+    "name": "wide12",
+    "rows": 2000,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_w12 (c0 INTEGER PRIMARY KEY, c1 INTEGER, c2 INTEGER, c3 VARCHAR2(16), c4 INTEGER, c5 INTEGER, c6 VARCHAR2(16), c7 INTEGER, c8 INTEGER, c9 VARCHAR2(16), c10 INTEGER, c11 INTEGER)"
+    ],
+    "sha256": "24ccd05ba92af72c0955ca91b56cb41791e9967b5a2a3c7c5ad2bdd70cebfbac"
+   },
+   {
+    "name": "write_chain_txn1",
+    "rows": 50,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_wr (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_wr_grp ON g07_wr (grp)",
+     "CREATE UNIQUE INDEX g07_wr_s ON g07_wr (s)"
+    ],
+    "sha256": "9b40c2367557e3573718840171ed8d408b31156901aeb621851b8b29461b7b96"
+   }
+  ],
+  "datasets_representative": [
+   {
+    "name": "pk",
+    "rows": 10000,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_pk (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_pk_grp ON g07_pk (grp)",
+     "CREATE TABLE g07_wr (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_wr_grp ON g07_wr (grp)",
+     "CREATE UNIQUE INDEX g07_wr_s ON g07_wr (s)"
+    ],
+    "sha256": "fc62faa71ca009d87bf586172445f89f13fe7279411df6129830d9f5326b4ae0"
+   },
+   {
+    "name": "wide12",
+    "rows": 10000,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_w12 (c0 INTEGER PRIMARY KEY, c1 INTEGER, c2 INTEGER, c3 VARCHAR2(16), c4 INTEGER, c5 INTEGER, c6 VARCHAR2(16), c7 INTEGER, c8 INTEGER, c9 VARCHAR2(16), c10 INTEGER, c11 INTEGER)"
+    ],
+    "sha256": "c00f8a69dc47123b3ef6e02d340293dc8df8937f8205f5e1c1bb561c42189f70"
+   },
+   {
+    "name": "write_chain_txn10",
+    "rows": 500,
+    "seed": 6075999490727354406,
+    "schema_sql": [
+     "CREATE TABLE g07_wr (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24))",
+     "CREATE INDEX g07_wr_grp ON g07_wr (grp)",
+     "CREATE UNIQUE INDEX g07_wr_s ON g07_wr (s)"
+    ],
+    "sha256": "6755fdb3a280f177d9d1c4a7b4902552c450d1bf71e6180c581c9a09b4f1f2a3"
+   }
+  ],
+  "binaries": {
+   "default": {
+    "path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+    "sha256": "19219656e841c2d8b77b03c0e2639cd3e605cd3040a3bfcfef82021f207ebdc6"
+   },
+   "instrumented": {
+    "path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-instrument.exe",
+    "sha256": "74b3d8c69747a2e045e655d440c19858808789ec85a72c8812515bfe0cd34578"
+   },
+   "compare": {
+    "path": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\g07_compare.exe",
+    "sha256": "a9f2adaf0a62bc706005ab1ba63c846fdf07232e5fa6b7206c77e3045dfeb4ae"
+   }
+  }
+ },
+ "commands": [
+  {
+   "name": "warmup_discarded",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+    "--quick",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\warmup-discarded.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/warmup-discarded.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:11:30.241978+00:00",
+   "timing_end_utc": "2026-12-16T19:11:44.971903+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/warmup_discarded.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/warmup_discarded.stderr.txt",
+   "discarded": true,
+   "discard_reason": "process/filesystem warmup; not used for measurements"
+  },
+  {
+   "name": "quick_default_1",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+    "--quick",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\quick-default-1.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-1.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:11:44.978626+00:00",
+   "timing_end_utc": "2026-12-16T19:11:57.740244+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_1.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_1.stderr.txt"
+  },
+  {
+   "name": "quick_instrumented_1",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-instrument.exe",
+    "--quick",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\quick-instrumented-1.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-1.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:11:57.745470+00:00",
+   "timing_end_utc": "2026-12-16T19:12:11.257694+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_1.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_1.stderr.txt"
+  },
+  {
+   "name": "quick_default_2",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+    "--quick",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\quick-default-2.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-2.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:12:11.263558+00:00",
+   "timing_end_utc": "2026-12-16T19:12:24.946281+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_2.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_2.stderr.txt"
+  },
+  {
+   "name": "quick_instrumented_2",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-instrument.exe",
+    "--quick",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\quick-instrumented-2.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-2.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:12:24.952323+00:00",
+   "timing_end_utc": "2026-12-16T19:12:37.799396+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_2.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_2.stderr.txt"
+  },
+  {
+   "name": "quick_default_3",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+    "--quick",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\quick-default-3.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-3.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:12:37.804701+00:00",
+   "timing_end_utc": "2026-12-16T19:12:50.395585+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_3.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_default_3.stderr.txt"
+  },
+  {
+   "name": "quick_instrumented_3",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-instrument.exe",
+    "--quick",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\quick-instrumented-3.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-3.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:12:50.401944+00:00",
+   "timing_end_utc": "2026-12-16T19:13:03.010681+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_3.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_instrumented_3.stderr.txt"
+  },
+  {
+   "name": "quick_memory",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+    "--quick",
+    "--backend",
+    "memory",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\quick-memory.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-memory.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:13:03.016309+00:00",
+   "timing_end_utc": "2026-12-16T19:13:10.552754+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_memory.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick_memory.stderr.txt"
+  },
+  {
+   "name": "grid_representative",
+   "command": [
+    "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\wave1-e-bin\\layer_baseline-default.exe",
+    "--ops",
+    "40",
+    "--warmup",
+    "10",
+    "--rows",
+    "2000",
+    "--no-matrix",
+    "--point",
+    "writes=rows10,projection=surv100,environment=cold_start",
+    "--out",
+    "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb\\review\\evidence\\wave1\\performance\\pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66\\raw\\grid-representative.json"
+   ],
+   "report": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/grid-representative.json",
+   "cwd": "C:\\Users\\Levyks\\dev\\libs\\trixdb-wave1\\workers\\E\\trixdb",
+   "timing_marker": "C:\\Users\\Levyks\\AppData\\Local\\Temp\\opencode\\timing-window.flag",
+   "timing_start_utc": "2026-12-16T19:13:10.558376+00:00",
+   "timing_end_utc": "2026-12-16T19:13:22.139226+00:00",
+   "exit_code": 0,
+   "stdout": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/grid_representative.stdout.txt",
+   "stderr": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/grid_representative.stderr.txt"
+  }
+ ],
+ "verification": {
+  "g07_compare_validate_exit": 0,
+  "validation_file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/validation.txt",
+  "source_harness_tnswire_clean_at_build": true,
+  "replica_same_comparable": true,
+  "replica_deviations": [],
+  "replica_max_abs_elapsed_ratio_deviation": 1.2756680731364276,
+  "replica_max_abs_p50_ratio_deviation": 1.6333333333333333,
+  "replica_max_abs_p99_ratio_deviation": 34.01148947951273,
+  "all_reports_have_checksums_ok": true,
+  "provenance": {
+   "file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/provenance.json",
+   "verification_file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/verification.json",
+   "promotion_decision": "accepted",
+   "frozen_engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "measured_engine_tree_sha256": "aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4",
+   "measured_engine_paths_delta_from_frozen": [],
+   "measured_harness_tree_sha256": "f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d",
+   "clean_measured_paths": true,
+   "wire_pin_matches_clean_expected": true,
+   "rejection_tests": {
+    "file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/rejection-tests.json",
+    "cases_tested": 13,
+    "cases_passed": 13,
+    "all_cases_rejected_as_expected": true
+   }
+  }
+ },
+ "reproducibility": {
+  "file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/reproducibility.json",
+  "summary": {
+   "sample_count": 42,
+   "max_abs_elapsed_ratio_deviation": 1.2756680731364276,
+   "max_abs_p50_ratio_deviation": 1.6333333333333333,
+   "max_abs_p99_ratio_deviation": 34.01148947951273,
+   "non_timing_deviations": []
+  }
+ },
+ "instrumentation_overhead": {
+  "file": "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/instrumentation-overhead.json",
+  "pairs": 3,
+  "median_elapsed_ratio": 1.0111131967636018,
+  "max_elapsed_ratio": 1.8115671641791045,
+  "min_elapsed_ratio": 0.8047124273909843,
+  "median_p50_ratio": 1.0115136347821045,
+  "max_p50_ratio": 1.9230769230769231
+ },
+ "missing_counters": {
+  "counters.applied_bytes": "trixdb-storage CommitMetrics does not expose bytes applied to the KV backend (only keys-cloned bytes); hook request: count applied key+value bytes in the commit coordinator",
+  "counters.conflicts": "workload does not record conflict responses (only contention hot_key/skew points record them)",
+  "counters.decoded_columns": "stage-profile feature is off (build bench with --features instrument to enable trixdb-core/stage-profile)",
+  "counters.decoded_rows": "layer does not run through a Session (PlanStats projected/full row decodes are per session)",
+  "counters.events": "stage-profile feature is off (build bench with --features instrument)",
+  "counters.flushes": "stage-profile feature is off (Stage::Sync calls require --features instrument)",
+  "counters.plan": "layer does not run through a Session (PlanStats are per session)",
+  "counters.publication_lock_duration_ns": "stage-profile feature is off (Stage::Publication records publication-lock-held duration when enabled); lock acquisition wait is not timed (hook request: record publication.write() acquisition in the commit coordinator)",
+  "counters.rejected_rows": "stage-profile feature is off (build bench with --features instrument) or layer has no predicate evaluation counter",
+  "counters.retries": "workload does not record retries (only contention hot_key/skew points record them)",
+  "counters.stages": "stage-profile feature is off (build bench with --features instrument)",
+  "counters.stmt_sections": "layer does not run through a Session",
+  "counters.storage_profile": "trixdb-storage `join-profile` feature is off (build bench with --features trixdb-engine/join-profile) or layer has no storage phases",
+  "counters.variants/fallbacks/compile_count": "layer does not run through a Session (PlanStats are per session); compiled-program counters are only in Session samples with --features instrument",
+  "counters.visited_cells": "no production counter for visited rows/cells in storage scans (counters.plan.scan_visit_calls counts scan_visit invocations); hook request: count visited rows/cells in the storage scan visitor",
+  "counters.waits": "stage-profile feature is off (wait-stage call counts require --features instrument)",
+  "counters.commit": "no commit coordinator on this raw layer's path; CommitMetrics do not describe it"
+ },
+ "limitations": [
+  "Quick and representative measurements are real host measurements, not a full release qualification grid; heavy 1M/10k-row/1000-partition points were not run.",
+  "Instrumented build enables trixdb-sql/trixdb-engine test-support and trixdb-core/stage-profile; trixdb-storage join-profile is disabled, so storage_profile remains null with a reason.",
+  "Missing production hooks: visited cells, applied bytes and publication-lock acquisition wait have no counter; publication-lock-held duration is the stage-profile Publication span; see missing_counters.",
+  "p99 verdicts need >=1000 requests per run; quick runs use 40 requests per thread, so the replica comparison is a pipeline/reproducibility check, not a regression claim.",
+  "A discarded warmup process precedes the three alternating default/instrument pairs; an earlier attempt without it showed cold/order bias and was discarded.",
+  "Power policy and background load were queried at manifest time; other workers may toggle build load outside the short timing window (recorded in host.background)."
+ ]
+}

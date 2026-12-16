@@ -19,19 +19,22 @@ Before optimizing, declare the service targets, maximum memory, fixture size, of
 
 ### Wave 1 frozen baseline
 
-Owner E measured the frozen pre-refactor engine at base `19fc6c9` with the final measuring harness at `07b8df6`
+Owner E measured the frozen pre-refactor engine at base `19fc6c9` with the final measuring harness at `2809c66`
 (harness-only commits after the frozen base; engine paths unchanged). Source, harness and the adjacent clean `tnswire`
-at `b17cff6c54f06025a0bb4ace2e47c4018aeb5d34` were all clean at build time. Evidence is under
-`review/evidence/wave1/performance/pre-refactor-19fc6c9-harness-07b8df6/`; `baseline-manifest.json` has SHA-256
-`26d4f9c3428cbaff04d103a71cb45ea54d55db65795114a5748800d67bdf2530` (sidecar `baseline-manifest.sha256`). The historical
+at `166f3fdad39368161eda5b94521ee77e22ac4a3e` were all clean at build time. Evidence is under
+`review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/`; `baseline-manifest.json` has SHA-256
+`e8c5b4595b462b97b2f8e1739c11947c3cbc6854ee257a1c19660639e09104ca` (sidecar `baseline-manifest.sha256`). The historical
 `b773fc0` overlay, build-fix patch and `bench/results-*.json` files remain untouched and are listed separately in the manifest.
+Earlier harness/wire-revision evidence was diagnostic only and is not promoted.
 
 Provenance is derived from checked Git tree objects, not a constant label:
-- engine paths (`crates/`, `Cargo.toml`, `Cargo.lock`) at measured revision `07b8df6`: tree SHA-256
+- engine paths (`crates/`, `Cargo.toml`, `Cargo.lock`) at measured revision `2809c66`: tree SHA-256
   `aeecabc9f28d372813e06e9dad3f958dd4c9c9ca54a004f721caf7c0dce2cde4`, identical to frozen base `19fc6c9`
   (`aeecabc9…2cde4`), changed-path delta `[]`, reviewed build-only deltas `[]`; current measured paths clean;
-- harness `bench/` tree SHA-256 `04bdd3c5…9579707`, matching the embedded report identity and current clean tree;
-- sibling `tnswire` tree SHA-256 `54c46279…6304c1`, 32 entries, clean at `b17cff6…`;
+- harness `bench/` tree SHA-256 `f3e5fa7dddffed9d21fa277c76731223d896d07eac38d8c6aee87a31056fd17d`, matching the
+  embedded report identity and current clean tree;
+- sibling `tnswire` tree SHA-256 `221b6d00705f04c31719247337a89dee28422f85bd44eba2037dcb8d34876095`, 32 entries, clean
+  at `166f3fd…`;
 - `provenance.json` and `verification.json` record identity for both measured binaries (default/`instrumented`) from
   their embedded report manifests, plus recorded binary hashes; `rejection-tests.json` records 13/13 expected rejections
   (source/harness/sibling dirty, live dirty measured tree, wrong wire pin, engine differs from frozen base, workload
@@ -57,37 +60,37 @@ noisy):
 
 | Workload | p50 ns | p99 ns | ops/s | allocs | bytes | high-water B | copied B | commit counters |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Redb pk read close | 800 | 1,300 | 985,222 | 81 | 8,160 | 1,760 | null | 0 |
-| OrderedKv pk read close | 800 | 1,500 | 1,139,601 | 121 | 8,996 | 1,760 | null | 0 |
-| Transaction pk read close | 700 | 1,200 | 1,219,512 | 121 | 8,996 | 1,760 | null | 0 |
-| RowStore pk read close | 1,800 | 3,900 | 498,132 | 481 | 44,992 | 1,760 | null | 0 |
-| Physical pk read close | 18,900 | 23,900 | 51,968 | 10,681 | 747,752 | 10,175 | null | 0 |
-| Session pk read close | 2,800 | 4,100 | 345,125 | 1,761 | 202,716 | 4,336 | null | 0 |
-| Wire pk read close | 96,700 | 168,700 | 9,685 | 8,186 | 1,287,964 | 15,605 | null | 0 |
-| Wire pk read end-to-end | 8,245,300 | 8,913,200 | 123 | 39,582 | 9,522,724 | 104,451 | null | 0 |
-| Redb write chain (1 row) | 924,700 | 1,210,500 | 1,024 | 3,439 | 1,924,733 | 57,108 | null | null (no coordinator) |
-| Transaction write chain | 1,035,700 | 1,966,400 | 890 | 5,790 | 2,279,637 | 60,673 | 3,720 | 40 enqueued/applied/published |
-| RowStore write chain | 1,047,000 | 1,336,600 | 978 | 7,312 | 2,532,273 | 72,792 | 3,720 | 40/40/40 |
-| Session write chain close | 1,054,900 | 1,369,000 | 930 | 12,831 | 3,055,393 | 72,914 | 3,720 | 40/40/40 |
-| Wire write chain close | 1,226,700 | 1,727,200 | 795 | 27,411 | 4,893,182 | 83,396 | 3,720 | 40/40/40 |
-| Session scan w12 surv10 | 394,300 | 422,400 | 2,477 | 66,601 | 11,930,120 | 159,976 | null | 0 |
-| Session partition p10 touch1 | 21,400 | 26,600 | 45,532 | 12,961 | 1,391,400 | 8,918 | null | 0 |
-| Session concurrency disjoint (2 workers) | 1,953,200 | 10,389,700 | 1,052 | 17,942 | 4,605,083 | 31,442 | 880 | 80 enqueued/62 published |
+| Redb pk read close | 600 | 1,100 | 1,179,941 | 81 | 8,160 | 1,760 | null | 0 |
+| OrderedKv pk read close | 1,000 | 1,600 | 915,332 | 121 | 8,996 | 1,760 | null | 0 |
+| Transaction pk read close | 400 | 700 | 2,072,539 | 121 | 8,996 | 1,760 | null | 0 |
+| RowStore pk read close | 1,100 | 1,800 | 847,458 | 481 | 44,992 | 1,760 | null | 0 |
+| Physical pk read close | 18,500 | 44,700 | 49,310 | 10,681 | 747,752 | 10,175 | null | 0 |
+| Session pk read close | 2,800 | 3,400 | 347,222 | 1,761 | 202,716 | 4,336 | null | 0 |
+| Wire pk read close | 95,700 | 154,600 | 9,463 | 8,192 | 1,288,191 | 15,764 | null | 0 |
+| Wire pk read end-to-end | 8,074,700 | 8,590,900 | 126 | 39,502 | 9,500,044 | 113,616 | null | 0 |
+| Redb write chain (1 row) | 4,204,600 | 4,516,600 | 239 | 3,439 | 1,924,733 | 57,108 | null | null (no coordinator) |
+| Transaction write chain | 4,212,000 | 6,343,300 | 233 | 5,790 | 2,279,637 | 60,673 | 3,720 | 40 enqueued/applied/published |
+| RowStore write chain | 4,245,800 | 4,520,100 | 235 | 7,312 | 2,532,273 | 72,792 | 3,720 | 40/40/40 |
+| Session write chain close | 4,330,200 | 4,552,800 | 233 | 12,831 | 3,055,393 | 72,914 | 3,720 | 40/40/40 |
+| Wire write chain close | 4,476,300 | 4,790,700 | 224 | 27,408 | 4,893,022 | 83,396 | 3,720 | 40/40/40 |
+| Session scan w12 surv10 | 387,300 | 441,000 | 2,510 | 66,601 | 11,930,120 | 159,976 | null | 0 |
+| Session partition p10 touch1 | 21,400 | 94,300 | 35,991 | 12,961 | 1,391,400 | 8,918 | null | 0 |
+| Session concurrency disjoint (2 workers) | 4,232,500 | 9,331,700 | 344 | 17,360 | 4,264,286 | 29,988 | 880 | 80 enqueued/56 published |
 
 Representative grid (`file`): `writes=rows10` (10 rows per transaction, 400 rows over 40 ops) Session close
-p50 1,204,100 ns, 861 ops/s, 45,166 allocs, high-water 269,954 B, 37,176 copied bytes, 40 commits;
-`projection=surv100` (400,000 rows) Session close p50 5,778,100 ns, 156 ops/s, 2,072,721 allocs, high-water
-2,824,218 B; `environment=cold_start` Session pk read p50 10,700 ns, p99 46,100 ns, 74,253 ops/s, high-water
+p50 4,331,200 ns, 234 ops/s, 45,166 allocs, high-water 269,954 B, 37,176 copied bytes, 40 commits;
+`projection=surv100` (400,000 rows) Session close p50 5,601,500 ns, 162 ops/s, 2,072,721 allocs, high-water
+2,824,218 B; `environment=cold_start` Session pk read p50 6,400 ns, p99 32,000 ns, 120,591 ops/s, high-water
 212,113 B (process-cold only: OS cache not dropped). Memory quick comparison (same logical work, no durability):
-Redb write chain p50 24,700 ns / 41,034 ops/s vs file 924,700 ns / 1,024 ops/s; Session write chain p50 14,200 ns /
-68,882 ops/s vs file 1,054,900 ns / 930 ops/s.
+Redb write chain p50 23,700 ns / 42,822 ops/s vs file 4,204,600 ns / 239 ops/s; Session write chain p50 14,000 ns /
+60,837 ops/s vs file 4,330,200 ns / 233 ops/s.
 
 Reproducibility: three default quick runs had zero non-timing deviations (identical workload set, ops, rows and
 checksums across 42 samples; 33 artifacts SHA-256 verified; `g07_compare validate` exit 0). Timing varies on this shared
-host at the tiny quick sample size (max elapsed ratio deviation 0.52–0.78 across pairs, p99 3.8–5.5× on microsecond
-samples); an earlier attempt without the discarded warmup had cold/order bias and was not promoted. Three alternating
+host at the tiny quick sample size (max elapsed ratio deviation 0.37–1.28 across pairs, p99 0.87–34× on microsecond
+samples); earlier cold/order attempts were discarded and not promoted. Three alternating
 default/instrumented pairs (`--features instrument`: `trixdb-sql/test-support` + `stage-profile`) show median elapsed
-ratio 1.0091 and median p50 ratio 1.0065 (max 1.783) — no clear median overhead at this sample size, but the spread is
+ratio 1.0111 and median p50 ratio 1.0115 (max 1.812) — no clear median overhead at this sample size, but the spread is
 too wide for a release-precision overhead claim. Instrumented builds supply `counters.plan` (including program
 executions/compiles/fallbacks/lowerings), `decoded_rows`, `variants`, `waits`, `flushes` (where wired) and the
 `Stage::Publication` lock-held duration (`publication_lock_duration_ns`) together with stage spans/events.

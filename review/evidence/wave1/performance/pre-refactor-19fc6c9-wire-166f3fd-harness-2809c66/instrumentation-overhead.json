@@ -1,0 +1,1916 @@
+{
+ "baseline_reports": [
+  "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-1.json",
+  "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-2.json",
+  "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-default-3.json"
+ ],
+ "instrumented_reports": [
+  "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-1.json",
+  "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-2.json",
+  "review/evidence/wave1/performance/pre-refactor-19fc6c9-wire-166f3fd-harness-2809c66/raw/quick-instrumented-3.json"
+ ],
+ "pairs": 3,
+ "pairing": "alternating default/instrument quick invocations after a discarded warmup process",
+ "baseline_features": "default,wire",
+ "instrumented_features": "default,instrument,wire",
+ "baseline_source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+ "instrumented_source_revision": "2809c66034e822ccf20436ac79c6d03c10f2f1e2",
+ "sample_pairs": 42,
+ "median_elapsed_ratio": 1.0111131967636018,
+ "max_elapsed_ratio": 1.8115671641791045,
+ "min_elapsed_ratio": 0.8047124273909843,
+ "median_p50_ratio": 1.0115136347821045,
+ "max_p50_ratio": 1.9230769230769231,
+ "rows": [
+  {
+   "key": "OrderedKv/pk_read/close/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    0.8348909657320872,
+    0.94,
+    0.7574370709382151
+   ],
+   "elapsed_ratio": 0.8348909657320872,
+   "p50_ratios": [
+    0.75,
+    0.9090909090909091,
+    0.8
+   ],
+   "p50_ratio": 0.8,
+   "p99_ratios": [
+    0.5625,
+    0.8235294117647058,
+    0.7857142857142857
+   ],
+   "p99_ratio": 0.7857142857142857,
+   "throughput_ratio": 1.1977611940298507,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 121,
+   "allocs_instrumented": 121,
+   "bytes_baseline": 8996,
+   "bytes_instrumented": 8996,
+   "high_water_baseline": 1760,
+   "high_water_instrumented": 1760,
+   "retained_baseline": -2816,
+   "retained_instrumented": -2816,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 80,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "OrderedKv/pk_read/end_to_end/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.091858037578288,
+    1.1823529411764706,
+    1.0647058823529412
+   ],
+   "elapsed_ratio": 1.091858037578288,
+   "p50_ratios": [
+    1.0909090909090908,
+    1.25,
+    1.0
+   ],
+   "p50_ratio": 1.0909090909090908,
+   "p99_ratios": [
+    1.7058823529411764,
+    1.2,
+    1.5333333333333334
+   ],
+   "p99_ratio": 1.5333333333333334,
+   "throughput_ratio": 0.9158699808795411,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 561,
+   "allocs_instrumented": 561,
+   "bytes_baseline": 174436,
+   "bytes_instrumented": 174436,
+   "high_water_baseline": 4074,
+   "high_water_instrumented": 4074,
+   "retained_baseline": 1098,
+   "retained_instrumented": 1098,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 80,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "OrderedKv/write_chain/close/axis_writes=rows1,backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.042202263923375,
+    1.0167385997584055,
+    0.9703619997049441
+   ],
+   "elapsed_ratio": 1.0167385997584055,
+   "p50_ratios": [
+    1.040411262882785,
+    1.0049935406936301,
+    0.9973102359095845
+   ],
+   "p50_ratio": 1.0049935406936301,
+   "p99_ratios": [
+    1.0145145957476407,
+    1.0291038575667655,
+    0.5282862938569032
+   ],
+   "p99_ratio": 1.0145145957476407,
+   "throughput_ratio": 0.9835369683393718,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 3750,
+   "allocs_instrumented": 3750,
+   "bytes_baseline": 1926425,
+   "bytes_instrumented": 1926425,
+   "high_water_baseline": 58099,
+   "high_water_instrumented": 58099,
+   "retained_baseline": 32980,
+   "retained_instrumented": 32980,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 40,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "OrderedKv/write_chain/close/backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    0.948002302507293,
+    0.9428448138758174,
+    0.959559787972035
+   ],
+   "elapsed_ratio": 0.948002302507293,
+   "p50_ratios": [
+    0.9576222980659841,
+    0.933138127406451,
+    0.9619552302647213
+   ],
+   "p50_ratio": 0.9576222980659841,
+   "p99_ratios": [
+    1.1401502180215968,
+    0.9360208983639946,
+    0.96594942324756
+   ],
+   "p99_ratio": 0.96594942324756,
+   "throughput_ratio": 1.054849758650567,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 3750,
+   "allocs_instrumented": 3750,
+   "bytes_baseline": 1926425,
+   "bytes_instrumented": 1926425,
+   "high_water_baseline": 58099,
+   "high_water_instrumented": 58099,
+   "retained_baseline": 32980,
+   "retained_instrumented": 32980,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 40,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Physical/pk_read/close/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    0.9579635108481263,
+    0.741155203580959,
+    1.063693417011617
+   ],
+   "elapsed_ratio": 0.9579635108481263,
+   "p50_ratios": [
+    1.027027027027027,
+    0.8916256157635468,
+    1.010989010989011
+   ],
+   "p50_ratio": 1.010989010989011,
+   "p99_ratios": [
+    0.5279642058165548,
+    0.7208008898776418,
+    1.9708029197080292
+   ],
+   "p99_ratio": 0.7208008898776418,
+   "throughput_ratio": 1.0438810963839917,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 10681,
+   "allocs_instrumented": 10681,
+   "bytes_baseline": 747752,
+   "bytes_instrumented": 747752,
+   "high_water_baseline": 10175,
+   "high_water_instrumented": 10175,
+   "retained_baseline": -19699,
+   "retained_instrumented": -19699,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 120,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Physical/pk_read/end_to_end/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.2363332093715136,
+    1.3848927038626608,
+    0.8135840492786514
+   ],
+   "elapsed_ratio": 1.2363332093715136,
+   "p50_ratios": [
+    1.0756756756756756,
+    1.5789473684210527,
+    0.968421052631579
+   ],
+   "p50_ratio": 1.0756756756756756,
+   "p99_ratios": [
+    1.701686121919585,
+    1.471023427866831,
+    0.3435054773082942
+   ],
+   "p99_ratio": 1.471023427866831,
+   "throughput_ratio": 0.8088434351030231,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 14601,
+   "allocs_instrumented": 14601,
+   "bytes_baseline": 1922712,
+   "bytes_instrumented": 1922712,
+   "high_water_baseline": 26891,
+   "high_water_instrumented": 26891,
+   "retained_baseline": -2981,
+   "retained_instrumented": -2981,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 120,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Physical/scan_g07_num_c_signed/close/axis_numeric=signed,backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=993,warmup=10",
+   "elapsed_ratios": [
+    1.0191422731071706,
+    0.991108876037214,
+    0.9408863049582572
+   ],
+   "elapsed_ratio": 0.991108876037214,
+   "p50_ratios": [
+    1.011673962893475,
+    0.992093216812318,
+    0.9821754101681183
+   ],
+   "p50_ratio": 0.992093216812318,
+   "p99_ratios": [
+    1.1683148734177216,
+    0.9733079122974261,
+    0.6481128478841022
+   ],
+   "p99_ratio": 0.9733079122974261,
+   "throughput_ratio": 1.008970885215291,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 87921,
+   "allocs_instrumented": 87921,
+   "bytes_baseline": 16855200,
+   "bytes_instrumented": 16855200,
+   "high_water_baseline": 248302,
+   "high_water_instrumented": 248302,
+   "retained_baseline": -19635,
+   "retained_instrumented": -19635,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Physical/scan_w12_p3_s10/close/axis_projection=surv10,backend=file,ops_per_thread=40,pace=closed_loop,projected_columns=3/12,rows=2000,rows_per_op=209,survivor_pct=10,warmup=10",
+   "elapsed_ratios": [
+    0.9948194926718575,
+    0.9557532558646834,
+    0.973150634765625
+   ],
+   "elapsed_ratio": 0.973150634765625,
+   "p50_ratios": [
+    0.99795605518651,
+    0.9974463738508682,
+    0.9766975695314457
+   ],
+   "p50_ratio": 0.9974463738508682,
+   "p99_ratios": [
+    0.9520278099652375,
+    0.6630554031815689,
+    0.9665769403319875
+   ],
+   "p99_ratio": 0.9520278099652375,
+   "throughput_ratio": 1.027590143062324,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 64801,
+   "allocs_instrumented": 64801,
+   "bytes_baseline": 11159880,
+   "bytes_instrumented": 11159880,
+   "high_water_baseline": 155906,
+   "high_water_instrumented": 155906,
+   "retained_baseline": -19715,
+   "retained_instrumented": -19715,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": null,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Redb/pk_read/close/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.168141592920354,
+    0.9,
+    1.7757009345794392
+   ],
+   "elapsed_ratio": 1.168141592920354,
+   "p50_ratios": [
+    1.0,
+    1.0,
+    1.75
+   ],
+   "p50_ratio": 1.0,
+   "p99_ratios": [
+    3.6666666666666665,
+    1.0909090909090908,
+    6.142857142857143
+   ],
+   "p99_ratio": 3.6666666666666665,
+   "throughput_ratio": 0.8560606060606061,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 81,
+   "allocs_instrumented": 81,
+   "bytes_baseline": 8160,
+   "bytes_instrumented": 8160,
+   "high_water_baseline": 1760,
+   "high_water_instrumented": 1760,
+   "retained_baseline": 752,
+   "retained_instrumented": 752,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 80,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Redb/pk_read/end_to_end/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    0.9745627980922098,
+    1.5394088669950738,
+    0.7788461538461539
+   ],
+   "elapsed_ratio": 0.9745627980922098,
+   "p50_ratios": [
+    0.9333333333333333,
+    1.4,
+    0.7857142857142857
+   ],
+   "p50_ratio": 0.9333333333333333,
+   "p99_ratios": [
+    1.2777777777777777,
+    1.5333333333333334,
+    0.5652173913043478
+   ],
+   "p99_ratio": 1.2777777777777777,
+   "throughput_ratio": 1.026101141924959,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 401,
+   "allocs_instrumented": 401,
+   "bytes_baseline": 11360,
+   "bytes_instrumented": 11360,
+   "high_water_baseline": 1760,
+   "high_water_instrumented": 1760,
+   "retained_baseline": 802,
+   "retained_instrumented": 802,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 80,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Redb/write_chain/close/axis_writes=rows1,backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    0.8899596342257955,
+    1.0187683856170924,
+    0.99621549228307
+   ],
+   "elapsed_ratio": 0.99621549228307,
+   "p50_ratios": [
+    1.0399733510992673,
+    1.0351781885019913,
+    0.9985187745327968
+   ],
+   "p50_ratio": 1.0351781885019913,
+   "p99_ratios": [
+    0.2623543200449962,
+    0.9583270504050775,
+    1.0045737848662226
+   ],
+   "p99_ratio": 0.9583270504050775,
+   "throughput_ratio": 1.0037988846251094,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 3439,
+   "allocs_instrumented": 3439,
+   "bytes_baseline": 1924733,
+   "bytes_instrumented": 1924733,
+   "high_water_baseline": 57108,
+   "high_water_instrumented": 57108,
+   "retained_baseline": 32724,
+   "retained_instrumented": 32724,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Redb/write_chain/close/backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    0.9645002763415725,
+    1.825860140657714,
+    0.9714690241580151
+   ],
+   "elapsed_ratio": 0.9714690241580151,
+   "p50_ratios": [
+    0.9631831803263092,
+    0.9314816517980318,
+    0.970481913289124
+   ],
+   "p50_ratio": 0.9631831803263092,
+   "p99_ratios": [
+    1.0352362429927926,
+    34.56620023911792,
+    0.6788676410753967
+   ],
+   "p99_ratio": 1.0352362429927926,
+   "throughput_ratio": 1.0293688991954355,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 3439,
+   "allocs_instrumented": 3439,
+   "bytes_baseline": 1924733,
+   "bytes_instrumented": 1924733,
+   "high_water_baseline": 57108,
+   "high_water_instrumented": 57108,
+   "retained_baseline": 32724,
+   "retained_instrumented": 32724,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "RowStore/pk_read/close/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.646186440677966,
+    0.9543568464730291,
+    1.686021505376344
+   ],
+   "elapsed_ratio": 1.646186440677966,
+   "p50_ratios": [
+    1.6363636363636365,
+    1.0,
+    1.7272727272727273
+   ],
+   "p50_ratio": 1.6363636363636365,
+   "p99_ratios": [
+    1.3888888888888888,
+    0.7222222222222222,
+    1.5
+   ],
+   "p99_ratio": 1.3888888888888888,
+   "throughput_ratio": 0.6074646074646074,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 481,
+   "allocs_instrumented": 481,
+   "bytes_baseline": 44992,
+   "bytes_instrumented": 44992,
+   "high_water_baseline": 1760,
+   "high_water_instrumented": 1760,
+   "retained_baseline": -2934,
+   "retained_instrumented": -2934,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "RowStore/pk_read/end_to_end/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    0.8873239436619719,
+    1.0228310502283104,
+    1.8066825775656326
+   ],
+   "elapsed_ratio": 1.0228310502283104,
+   "p50_ratios": [
+    1.0,
+    1.0476190476190477,
+    1.75
+   ],
+   "p50_ratio": 1.0476190476190477,
+   "p99_ratios": [
+    0.25252525252525254,
+    1.0416666666666667,
+    2.1724137931034484
+   ],
+   "p99_ratio": 1.0416666666666667,
+   "throughput_ratio": 0.9776785714285714,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 1001,
+   "allocs_instrumented": 1001,
+   "bytes_baseline": 212432,
+   "bytes_instrumented": 212432,
+   "high_water_baseline": 4552,
+   "high_water_instrumented": 4552,
+   "retained_baseline": 980,
+   "retained_instrumented": 980,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "RowStore/scan_g07_num_c_signed/close/axis_numeric=signed,backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=993,warmup=10",
+   "elapsed_ratios": [
+    1.0081930141246442,
+    1.0879553505781698,
+    0.9560718138388041
+   ],
+   "elapsed_ratio": 1.0081930141246442,
+   "p50_ratios": [
+    1.012038258575198,
+    1.195995785036881,
+    0.9727858293075684
+   ],
+   "p50_ratio": 1.012038258575198,
+   "p99_ratios": [
+    0.9326515704894083,
+    1.1087026161238656,
+    0.7156200765248706
+   ],
+   "p99_ratio": 0.9326515704894083,
+   "throughput_ratio": 0.9918735658650066,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 286961,
+   "allocs_instrumented": 286961,
+   "bytes_baseline": 64049400,
+   "bytes_instrumented": 64049400,
+   "high_water_baseline": 876913,
+   "high_water_instrumented": 876913,
+   "retained_baseline": -2950,
+   "retained_instrumented": -2950,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "RowStore/scan_w12_p3_s10/close/axis_projection=surv10,backend=file,ops_per_thread=40,pace=closed_loop,projected_columns=3/12,rows=2000,rows_per_op=209,survivor_pct=10,warmup=10",
+   "elapsed_ratios": [
+    0.8413787797183966,
+    1.0360445071305437,
+    0.9952069535335294
+   ],
+   "elapsed_ratio": 0.9952069535335294,
+   "p50_ratios": [
+    0.8799558458283506,
+    0.9898642365631393,
+    0.9972803916236062
+   ],
+   "p50_ratio": 0.9898642365631393,
+   "p99_ratios": [
+    0.8795126353790613,
+    1.0504195091351054,
+    1.0185990700464977
+   ],
+   "p99_ratio": 1.0185990700464977,
+   "throughput_ratio": 1.0048161304032819,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 352041,
+   "allocs_instrumented": 352041,
+   "bytes_baseline": 67834960,
+   "bytes_instrumented": 67834960,
+   "high_water_baseline": 1016682,
+   "high_water_instrumented": 1016682,
+   "retained_baseline": -2965,
+   "retained_instrumented": -2965,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": null,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "RowStore/write_chain/close/axis_writes=rows1,backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0318376385366048,
+    1.0143896461089732,
+    1.0002070751695011
+   ],
+   "elapsed_ratio": 1.0143896461089732,
+   "p50_ratios": [
+    1.033207601222307,
+    1.0323011145985221,
+    0.9944858347220861
+   ],
+   "p50_ratio": 1.0323011145985221,
+   "p99_ratios": [
+    1.0364784205693296,
+    0.9347264666637972,
+    1.4858932776469542
+   ],
+   "p99_ratio": 1.0364784205693296,
+   "throughput_ratio": 0.9858144785249244,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 7312,
+   "allocs_instrumented": 7312,
+   "bytes_baseline": 2532273,
+   "bytes_instrumented": 2532273,
+   "high_water_baseline": 72792,
+   "high_water_instrumented": 72792,
+   "retained_baseline": 41664,
+   "retained_instrumented": 41664,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "RowStore/write_chain/close/backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0058855669073454,
+    0.9521537762662541,
+    0.986246532664037
+   ],
+   "elapsed_ratio": 0.986246532664037,
+   "p50_ratios": [
+    1.0142258231664232,
+    0.9381208609271523,
+    0.9936746486576463
+   ],
+   "p50_ratio": 0.9936746486576463,
+   "p99_ratios": [
+    0.9938718169951992,
+    0.9378319342127805,
+    1.0028084115350366
+   ],
+   "p99_ratio": 0.9938718169951992,
+   "throughput_ratio": 1.0139452630558936,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 7312,
+   "allocs_instrumented": 7312,
+   "bytes_baseline": 2532273,
+   "bytes_instrumented": 2532273,
+   "high_water_baseline": 72792,
+   "high_water_instrumented": 72792,
+   "retained_baseline": 41664,
+   "retained_instrumented": 41664,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Session/concurrency_disjoint/close/axis_concurrency=disjoint,backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,warmup=10,workers=2",
+   "elapsed_ratios": [
+    0.9683783497729602,
+    0.8850655710910567,
+    0.9434719797778159
+   ],
+   "elapsed_ratio": 0.9434719797778159,
+   "p50_ratios": [
+    1.062870643827525,
+    0.9691261600661583,
+    0.9927003839408447
+   ],
+   "p50_ratio": 0.9927003839408447,
+   "p99_ratios": [
+    1.5000375065636486,
+    1.0250437799974057,
+    0.9985619417294113
+   ],
+   "p99_ratio": 1.0250437799974057,
+   "throughput_ratio": 1.0599148903558284,
+   "checksums_equal": true,
+   "ops_baseline": 80,
+   "ops_instrumented": 80,
+   "allocs_baseline": 16684,
+   "allocs_instrumented": 16490,
+   "bytes_baseline": 3875861,
+   "bytes_instrumented": 3762924,
+   "high_water_baseline": 30200,
+   "high_water_instrumented": 30200,
+   "retained_baseline": -25894,
+   "retained_instrumented": -26038,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 0,
+   "decoded_rows": 0,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 80,
+    "ReadGateWait": 80
+   }
+  },
+  {
+   "key": "Session/partition_scan_p10_touch1/close/axis_partition=p10_touch1,backend=file,ops_per_thread=40,pace=closed_loop,partitions=10,rows=100,touched_days=1,warmup=10",
+   "elapsed_ratios": [
+    0.8047124273909843,
+    0.8459938595622463,
+    0.7683102393377722
+   ],
+   "elapsed_ratio": 0.8047124273909843,
+   "p50_ratios": [
+    0.6242424242424243,
+    1.0452261306532664,
+    0.9719626168224299
+   ],
+   "p50_ratio": 0.9719626168224299,
+   "p99_ratios": [
+    0.5440084835630965,
+    0.6267605633802817,
+    0.22869955156950672
+   ],
+   "p99_ratio": 0.5440084835630965,
+   "throughput_ratio": 1.2426799511996747,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 12961,
+   "allocs_instrumented": 12961,
+   "bytes_baseline": 1391400,
+   "bytes_instrumented": 1391720,
+   "high_water_baseline": 8918,
+   "high_water_instrumented": 8926,
+   "retained_baseline": -30216,
+   "retained_instrumented": -30288,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": 200,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 80
+   }
+  },
+  {
+   "key": "Session/pk_read/close/allocator=system,axis_environment=warm,backend=file,host_os=windows,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    0.9486638537271449,
+    0.6894313967861557,
+    1.105220228384992
+   ],
+   "elapsed_ratio": 0.9486638537271449,
+   "p50_ratios": [
+    1.1,
+    0.6962025316455697,
+    1.1
+   ],
+   "p50_ratio": 1.1,
+   "p99_ratios": [
+    0.7413793103448276,
+    0.7261904761904762,
+    1.0731707317073171
+   ],
+   "p99_ratio": 0.7413793103448276,
+   "throughput_ratio": 1.0541141586360268,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 1761,
+   "allocs_instrumented": 1761,
+   "bytes_baseline": 202716,
+   "bytes_instrumented": 203036,
+   "high_water_baseline": 4336,
+   "high_water_instrumented": 4344,
+   "retained_baseline": -29926,
+   "retained_instrumented": -29998,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": 40,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Session/pk_read/close/axis_client=embedded_owned,backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.647644927536232,
+    1.08603066439523,
+    1.1327659574468085
+   ],
+   "elapsed_ratio": 1.1327659574468085,
+   "p50_ratios": [
+    1.2962962962962963,
+    1.1071428571428572,
+    1.1785714285714286
+   ],
+   "p50_ratio": 1.1785714285714286,
+   "p99_ratios": [
+    8.133333333333333,
+    0.8333333333333334,
+    1.0606060606060606
+   ],
+   "p99_ratio": 1.0606060606060606,
+   "throughput_ratio": 0.8827948910593537,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 1761,
+   "allocs_instrumented": 1761,
+   "bytes_baseline": 202716,
+   "bytes_instrumented": 203036,
+   "high_water_baseline": 4336,
+   "high_water_instrumented": 4344,
+   "retained_baseline": -29926,
+   "retained_instrumented": -29998,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": 40,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Session/pk_read/close/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.5771689497716894,
+    1.4935794542536116,
+    1.3767361111111112
+   ],
+   "elapsed_ratio": 1.4935794542536116,
+   "p50_ratios": [
+    1.5555555555555556,
+    1.4,
+    1.4285714285714286
+   ],
+   "p50_ratio": 1.4285714285714286,
+   "p99_ratios": [
+    2.28125,
+    4.5588235294117645,
+    1.3414634146341464
+   ],
+   "p99_ratio": 2.28125,
+   "throughput_ratio": 0.6695325094035465,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 1761,
+   "allocs_instrumented": 1761,
+   "bytes_baseline": 202716,
+   "bytes_instrumented": 203036,
+   "high_water_baseline": 4336,
+   "high_water_instrumented": 4344,
+   "retained_baseline": -29926,
+   "retained_instrumented": -29998,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": 40,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Session/pk_read/end_to_end/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.0444839857651245,
+    1.048868778280543,
+    1.0879227053140097
+   ],
+   "elapsed_ratio": 1.048868778280543,
+   "p50_ratios": [
+    1.12,
+    1.0769230769230769,
+    1.08
+   ],
+   "p50_ratio": 1.08,
+   "p99_ratios": [
+    0.2773109243697479,
+    0.5076923076923077,
+    0.918918918918919
+   ],
+   "p99_ratio": 0.5076923076923077,
+   "throughput_ratio": 0.9534081104400345,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 1321,
+   "allocs_instrumented": 1321,
+   "bytes_baseline": 203156,
+   "bytes_instrumented": 203476,
+   "high_water_baseline": 4274,
+   "high_water_instrumented": 4282,
+   "retained_baseline": -21046,
+   "retained_instrumented": -21118,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": 40,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Session/scan_g07_num_c_signed/close/axis_numeric=signed,backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=993,warmup=10",
+   "elapsed_ratios": [
+    0.9959880660732044,
+    0.9785875655373948,
+    0.9742337422605084
+   ],
+   "elapsed_ratio": 0.9785875655373948,
+   "p50_ratios": [
+    0.992820103709613,
+    0.9633885102239532,
+    0.975870253164557
+   ],
+   "p50_ratio": 0.975870253164557,
+   "p99_ratios": [
+    1.0096921322690993,
+    0.9722117202268431,
+    0.9542495815510508
+   ],
+   "p99_ratio": 0.9722117202268431,
+   "throughput_ratio": 1.021880959064554,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 115361,
+   "allocs_instrumented": 115361,
+   "bytes_baseline": 19639400,
+   "bytes_instrumented": 19639720,
+   "high_water_baseline": 252192,
+   "high_water_instrumented": 252200,
+   "retained_baseline": -31348,
+   "retained_instrumented": -31420,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": 80000,
+   "rejected_rows": null,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 80
+   }
+  },
+  {
+   "key": "Session/scan_w12_p3_s10/close/axis_client=embedded_owned,backend=file,ops_per_thread=40,pace=closed_loop,projected_columns=3/12,rows=2000,rows_per_op=209,survivor_pct=10,warmup=10",
+   "elapsed_ratios": [
+    1.0026867995813442,
+    1.0202308382182825,
+    1.0230792748372157
+   ],
+   "elapsed_ratio": 1.0202308382182825,
+   "p50_ratios": [
+    1.0065155069064373,
+    1.0174880763116056,
+    1.0169401799894124
+   ],
+   "p50_ratio": 1.0169401799894124,
+   "p99_ratios": [
+    0.9904878048780488,
+    1.002169197396963,
+    1.059766022380468
+   ],
+   "p99_ratio": 1.002169197396963,
+   "throughput_ratio": 0.980170332575309,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 66601,
+   "allocs_instrumented": 66601,
+   "bytes_baseline": 11930120,
+   "bytes_instrumented": 11930440,
+   "high_water_baseline": 159976,
+   "high_water_instrumented": 159984,
+   "retained_baseline": -33456,
+   "retained_instrumented": -33528,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": 80000,
+   "rejected_rows": null,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 80
+   }
+  },
+  {
+   "key": "Session/scan_w12_p3_s10/close/axis_projection=surv10,backend=file,ops_per_thread=40,pace=closed_loop,projected_columns=3/12,rows=2000,rows_per_op=209,survivor_pct=10,warmup=10",
+   "elapsed_ratios": [
+    0.9761659818518952,
+    1.0278187165944528,
+    0.9932990757994993
+   ],
+   "elapsed_ratio": 0.9932990757994993,
+   "p50_ratios": [
+    0.9922839506172839,
+    1.0183320423444358,
+    1.000258197779499
+   ],
+   "p50_ratio": 1.000258197779499,
+   "p99_ratios": [
+    0.9632792485055508,
+    1.110285006195787,
+    0.9380952380952381
+   ],
+   "p99_ratio": 0.9632792485055508,
+   "throughput_ratio": 1.0067461295029467,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 66601,
+   "allocs_instrumented": 66601,
+   "bytes_baseline": 11930120,
+   "bytes_instrumented": 11930440,
+   "high_water_baseline": 159976,
+   "high_water_instrumented": 159984,
+   "retained_baseline": -33456,
+   "retained_instrumented": -33528,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": 80000,
+   "rejected_rows": null,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 80
+   }
+  },
+  {
+   "key": "Session/write_chain/close/axis_writes=rows1,backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0621394320488258,
+    1.0785506737770536,
+    0.9639092363636363
+   ],
+   "elapsed_ratio": 1.0621394320488258,
+   "p50_ratios": [
+    1.039703951295213,
+    1.0386846717851235,
+    0.9992837189313086
+   ],
+   "p50_ratio": 1.0386846717851235,
+   "p99_ratios": [
+    0.9007745845007036,
+    2.802880658436214,
+    0.6034495868606479
+   ],
+   "p99_ratio": 0.9007745845007036,
+   "throughput_ratio": 0.9414959748467665,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 12831,
+   "allocs_instrumented": 12831,
+   "bytes_baseline": 3055393,
+   "bytes_instrumented": 3055713,
+   "high_water_baseline": 72914,
+   "high_water_instrumented": 72914,
+   "retained_baseline": 23227,
+   "retained_instrumented": 23155,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 0,
+   "decoded_rows": 0,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Session/write_chain/close/backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0166206923074235,
+    0.957899016993837,
+    0.9893844570373963
+   ],
+   "elapsed_ratio": 0.9893844570373963,
+   "p50_ratios": [
+    1.0039028220405524,
+    0.9627206574386521,
+    0.9925837889232232
+   ],
+   "p50_ratio": 0.9925837889232232,
+   "p99_ratios": [
+    1.0617474529175672,
+    0.9361656382361162,
+    1.2752152521525215
+   ],
+   "p99_ratio": 1.0617474529175672,
+   "throughput_ratio": 1.0107294418131358,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 12831,
+   "allocs_instrumented": 12831,
+   "bytes_baseline": 3055393,
+   "bytes_instrumented": 3055713,
+   "high_water_baseline": 72914,
+   "high_water_instrumented": 72914,
+   "retained_baseline": 23227,
+   "retained_instrumented": 23155,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 0,
+   "decoded_rows": 0,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Session/write_chain/end_to_end/axis_writes=rows1,backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0586226525913607,
+    1.0418754043162497,
+    0.9962444869067791
+   ],
+   "elapsed_ratio": 1.0418754043162497,
+   "p50_ratios": [
+    1.0456258347643579,
+    1.0324889326119036,
+    0.9966302607365629
+   ],
+   "p50_ratio": 1.0324889326119036,
+   "p99_ratios": [
+    1.0406450288529525,
+    1.5736131520940484,
+    0.9967127790713601
+   ],
+   "p99_ratio": 1.0406450288529525,
+   "throughput_ratio": 0.9598076659236128,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 12472,
+   "allocs_instrumented": 12472,
+   "bytes_baseline": 2769713,
+   "bytes_instrumented": 2770033,
+   "high_water_baseline": 72976,
+   "high_water_instrumented": 72976,
+   "retained_baseline": 24392,
+   "retained_instrumented": 24320,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 0,
+   "decoded_rows": 0,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Session/write_chain/end_to_end/backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0472083102572427,
+    0.9526803948068214,
+    1.00678262186838
+   ],
+   "elapsed_ratio": 1.00678262186838,
+   "p50_ratios": [
+    1.03432374613739,
+    0.9624267493967598,
+    1.0001908533530548
+   ],
+   "p50_ratio": 1.0001908533530548,
+   "p99_ratios": [
+    1.2469193678006965,
+    0.9318743154141879,
+    1.035965972586494
+   ],
+   "p99_ratio": 1.035965972586494,
+   "throughput_ratio": 0.9932630721656749,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 12472,
+   "allocs_instrumented": 12472,
+   "bytes_baseline": 2769713,
+   "bytes_instrumented": 2770033,
+   "high_water_baseline": 72976,
+   "high_water_instrumented": 72976,
+   "retained_baseline": 24392,
+   "retained_instrumented": 24320,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": true,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 0,
+   "decoded_rows": 0,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Transaction/pk_read/close/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.067357512953368,
+    1.1400966183574879,
+    1.173913043478261
+   ],
+   "elapsed_ratio": 1.1400966183574879,
+   "p50_ratios": [
+    1.25,
+    1.0,
+    1.25
+   ],
+   "p50_ratio": 1.25,
+   "p99_ratios": [
+    0.75,
+    1.8571428571428572,
+    1.0
+   ],
+   "p99_ratio": 1.0,
+   "throughput_ratio": 0.8771186440677966,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 121,
+   "allocs_instrumented": 121,
+   "bytes_baseline": 8996,
+   "bytes_instrumented": 8996,
+   "high_water_baseline": 1760,
+   "high_water_instrumented": 1760,
+   "retained_baseline": -2952,
+   "retained_instrumented": -2952,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 80,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Transaction/pk_read/end_to_end/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.1679245283018869,
+    2.017636684303351,
+    1.8115671641791045
+   ],
+   "elapsed_ratio": 1.8115671641791045,
+   "p50_ratios": [
+    1.1538461538461537,
+    2.0,
+    1.9230769230769231
+   ],
+   "p50_ratio": 1.9230769230769231,
+   "p99_ratios": [
+    1.0526315789473684,
+    5.533333333333333,
+    2.0
+   ],
+   "p99_ratio": 2.0,
+   "throughput_ratio": 0.5520082389289392,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 561,
+   "allocs_instrumented": 561,
+   "bytes_baseline": 174436,
+   "bytes_instrumented": 174436,
+   "high_water_baseline": 4074,
+   "high_water_instrumented": 4074,
+   "retained_baseline": 962,
+   "retained_instrumented": 962,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": 80,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Transaction/write_chain/close/axis_writes=rows1,backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.052740020101586,
+    0.5225919422760805,
+    0.9873282745017042
+   ],
+   "elapsed_ratio": 0.9873282745017042,
+   "p50_ratios": [
+    1.0446129604096908,
+    1.0058373939498875,
+    0.9930992141453832
+   ],
+   "p50_ratio": 1.0058373939498875,
+   "p99_ratios": [
+    1.0463039867109634,
+    0.0288065274147995,
+    1.0999009480684874
+   ],
+   "p99_ratio": 1.0463039867109634,
+   "throughput_ratio": 1.0128343589721374,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 5790,
+   "allocs_instrumented": 5790,
+   "bytes_baseline": 2279637,
+   "bytes_instrumented": 2279637,
+   "high_water_baseline": 60673,
+   "high_water_instrumented": 60673,
+   "retained_baseline": 32940,
+   "retained_instrumented": 32940,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 40,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Transaction/write_chain/close/backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.006109404577171,
+    0.9781941853881976,
+    0.9561675380326601
+   ],
+   "elapsed_ratio": 0.9781941853881976,
+   "p50_ratios": [
+    1.0043447293447294,
+    0.9397093706100453,
+    0.9718860192509292
+   ],
+   "p50_ratio": 0.9718860192509292,
+   "p99_ratios": [
+    1.0038456408660472,
+    1.1152397017325366,
+    0.5160487197637238
+   ],
+   "p99_ratio": 1.0038456408660472,
+   "throughput_ratio": 1.0222919078210924,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 5790,
+   "allocs_instrumented": 5790,
+   "bytes_baseline": 2279637,
+   "bytes_instrumented": 2279637,
+   "high_water_baseline": 60673,
+   "high_water_instrumented": 60673,
+   "retained_baseline": 32940,
+   "retained_instrumented": 32940,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 40,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Wire/pk_read/close/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.1225513390744772,
+    0.8595907399751964,
+    1.0391743094445798
+   ],
+   "elapsed_ratio": 1.0391743094445798,
+   "p50_ratios": [
+    1.071055381400209,
+    0.7886247877758913,
+    1.0460674157303371
+   ],
+   "p50_ratio": 1.0460674157303371,
+   "p99_ratios": [
+    1.3927613941018766,
+    0.9758408337280909,
+    1.0401034928848643
+   ],
+   "p99_ratio": 1.0401034928848643,
+   "throughput_ratio": 0.9623024654395876,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 8192,
+   "allocs_instrumented": 8192,
+   "bytes_baseline": 1288191,
+   "bytes_instrumented": 1289151,
+   "high_water_baseline": 22763,
+   "high_water_instrumented": 22491,
+   "retained_baseline": -87587,
+   "retained_instrumented": -87659,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Wire/pk_read/end_to_end/backend=file,ops_per_thread=40,pace=closed_loop,rows=2000,rows_per_op=1,warmup=10",
+   "elapsed_ratios": [
+    1.0188020457571798,
+    1.000198471890874,
+    1.0235204076130568
+   ],
+   "elapsed_ratio": 1.0188020457571798,
+   "p50_ratios": [
+    1.0115050713958413,
+    1.0050884628653098,
+    1.0081237227842672
+   ],
+   "p50_ratio": 1.0081237227842672,
+   "p99_ratios": [
+    0.9906271379703535,
+    1.0157492230150509,
+    1.0753365530435595
+   ],
+   "p99_ratio": 1.0157492230150509,
+   "throughput_ratio": 0.9815449469938922,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 39502,
+   "allocs_instrumented": 39542,
+   "bytes_baseline": 9500044,
+   "bytes_instrumented": 9504244,
+   "high_water_baseline": 104454,
+   "high_water_instrumented": 104526,
+   "retained_baseline": 554,
+   "retained_instrumented": 554,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 160
+   }
+  },
+  {
+   "key": "Wire/scan_w12_p3_s10/close/axis_projection=surv10,backend=file,ops_per_thread=40,pace=closed_loop,projected_columns=3/12,rows=2000,rows_per_op=209,survivor_pct=10,warmup=10",
+   "elapsed_ratios": [
+    1.001785618774506,
+    0.9779174421087958,
+    0.9673829826018269
+   ],
+   "elapsed_ratio": 0.9779174421087958,
+   "p50_ratios": [
+    1.0061979812289712,
+    0.9699663415897126,
+    0.9576688157448252
+   ],
+   "p50_ratio": 0.9699663415897126,
+   "p99_ratios": [
+    1.112118619903051,
+    1.026897214217099,
+    0.8544366899302094
+   ],
+   "p99_ratio": 1.026897214217099,
+   "throughput_ratio": 1.0225812087404689,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 280773,
+   "allocs_instrumented": 280773,
+   "bytes_baseline": 27733355,
+   "bytes_instrumented": 27740395,
+   "high_water_baseline": 301077,
+   "high_water_instrumented": 301093,
+   "retained_baseline": -101690,
+   "retained_instrumented": -101762,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": null,
+   "flushes": 0,
+   "waits": {
+    "QueueWait": 0,
+    "ReadGateWait": 0
+   }
+  },
+  {
+   "key": "Wire/write_chain/close/axis_writes=rows1,backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0391924314986956,
+    1.0297935118408135,
+    0.9875811520662725
+   ],
+   "elapsed_ratio": 1.0297935118408135,
+   "p50_ratios": [
+    1.0445516902383984,
+    1.0291391031657016,
+    0.9911579322479342
+   ],
+   "p50_ratio": 1.0291391031657016,
+   "p99_ratios": [
+    1.010277133889926,
+    1.0211301044634378,
+    0.9943001899936669
+   ],
+   "p99_ratio": 1.010277133889926,
+   "throughput_ratio": 0.971068460328949,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 27411,
+   "allocs_instrumented": 27411,
+   "bytes_baseline": 4893182,
+   "bytes_instrumented": 4893822,
+   "high_water_baseline": 83396,
+   "high_water_instrumented": 83404,
+   "retained_baseline": -41936,
+   "retained_instrumented": -42008,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Wire/write_chain/close/backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.030210795764502,
+    1.004017988344174,
+    1.0428778858231662
+   ],
+   "elapsed_ratio": 1.030210795764502,
+   "p50_ratios": [
+    1.0336661975292094,
+    0.9929096930497211,
+    1.0357766143106457
+   ],
+   "p50_ratio": 1.0336661975292094,
+   "p99_ratios": [
+    1.0395902547065339,
+    1.5133947469209217,
+    1.1558436136681487
+   ],
+   "p99_ratio": 1.1558436136681487,
+   "throughput_ratio": 0.9706751318383506,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 27411,
+   "allocs_instrumented": 27411,
+   "bytes_baseline": 4893182,
+   "bytes_instrumented": 4893822,
+   "high_water_baseline": 83396,
+   "high_water_instrumented": 83404,
+   "retained_baseline": -41936,
+   "retained_instrumented": -42008,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 40
+   }
+  },
+  {
+   "key": "Wire/write_chain/end_to_end/axis_writes=rows1,backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0149075867080484,
+    0.9990089711207865,
+    1.0140333794025596
+   ],
+   "elapsed_ratio": 1.0140333794025596,
+   "p50_ratios": [
+    1.0174768197891375,
+    1.0023938975898725,
+    1.0199729097401797
+   ],
+   "p50_ratio": 1.0174768197891375,
+   "p99_ratios": [
+    1.0585935895505019,
+    0.8669814747548129,
+    0.9871895121385024
+   ],
+   "p99_ratio": 0.9871895121385024,
+   "throughput_ratio": 0.9861608309079257,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 52921,
+   "allocs_instrumented": 52961,
+   "bytes_baseline": 12886707,
+   "bytes_instrumented": 12890587,
+   "high_water_baseline": 156168,
+   "high_water_instrumented": 156248,
+   "retained_baseline": 41308,
+   "retained_instrumented": 41308,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 120
+   }
+  },
+  {
+   "key": "Wire/write_chain/end_to_end/backend=file,indexes=pk+idx(grp)+unique(s),ops_per_thread=40,pace=closed_loop,txn_rows=1,warmup=10",
+   "elapsed_ratios": [
+    1.0159185493976426,
+    0.992226034080235,
+    1.0209812015377329
+   ],
+   "elapsed_ratio": 1.0159185493976426,
+   "p50_ratios": [
+    1.0135183732182556,
+    0.9891901499482937,
+    1.0161745594212257
+   ],
+   "p50_ratio": 1.0135183732182556,
+   "p99_ratios": [
+    1.0040647040669621,
+    0.9489180790147613,
+    1.0800506224888882
+   ],
+   "p99_ratio": 1.0040647040669621,
+   "throughput_ratio": 0.9843308802589726,
+   "checksums_equal": true,
+   "ops_baseline": 40,
+   "ops_instrumented": 40,
+   "allocs_baseline": 52921,
+   "allocs_instrumented": 52961,
+   "bytes_baseline": 12886707,
+   "bytes_instrumented": 12890587,
+   "high_water_baseline": 156168,
+   "high_water_instrumented": 156248,
+   "retained_baseline": 41308,
+   "retained_instrumented": 41308,
+   "counters_default_plan": false,
+   "counters_instrumented_plan": false,
+   "counters_instrumented_stages": true,
+   "counters_instrumented_events": true,
+   "decoded_columns": null,
+   "decoded_rows": null,
+   "rejected_rows": 0,
+   "flushes": null,
+   "waits": {
+    "QueueWait": 40,
+    "ReadGateWait": 120
+   }
+  }
+ ]
+}
