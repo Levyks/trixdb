@@ -1,0 +1,11 @@
+[package]
+name = "trixdb-migrations-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+trixdb-migrations = { path = "../.." }
+
+[build-dependencies]
+trixdb-migrations = { path = "../.." }

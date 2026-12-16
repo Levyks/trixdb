@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["tests/consumer"]
+
+[package]
+name = "trixdb-migrations"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Deterministic migration input fingerprinting and classpath resource packaging for TrixDB bindings"
+
+[lib]
+name = "trixdb_migrations"
+path = "src/lib.rs"
+
+[[bin]]
+name = "trixdb-migrations"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
