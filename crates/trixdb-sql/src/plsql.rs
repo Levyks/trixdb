@@ -1072,20 +1072,12 @@ mod staged {
             {
                 DbError::PlsqlCompile(format!("{message} in definition {label}"))
             }
-            DbError::Oracle { code, message }
-                if message.matches(" in definition ").count() < MAX_DEFINITION_CAUSE_CHAIN =>
-            {
-                DbError::Oracle {
-                    code,
-                    message: format!("{message} in definition {label}"),
-                }
-            }
             DbError::InvalidObject(message)
                 if message.matches(" in definition ").count() < MAX_DEFINITION_CAUSE_CHAIN =>
             {
                 DbError::InvalidObject(format!("{message} in definition {label}"))
             }
-            other => other,
+            other => crate::dialect::oracle::raise::in_definition(other, &label, MAX_DEFINITION_CAUSE_CHAIN),
         }
     }
 
@@ -3554,6 +3546,13 @@ mod staged {
         }
     }
 
+    fn too_many_rows_signal() -> ExecSignal {
+        ExecSignal::RuntimeErr(ActiveException {
+            error: crate::dialect::oracle::raise::too_many_rows(),
+            user_exc_id: None,
+        })
+    }
+
     enum RuntimeVal {
         Scalar(Value),
         Record(RecordVal),
@@ -4925,10 +4924,7 @@ mod staged {
             }
             if rows.len() > 1 {
                 self.last_sql_rowcount = Some(rows.len() as u64);
-                return Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::dialect::oracle::raise::too_many_rows(),
-                    user_exc_id: None,
-                }));
+                return Err(too_many_rows_signal());
             }
             self.last_sql_rowcount = Some(1);
             self.assign_row_to_targets(targets, &schema, &rows[0])
@@ -5467,10 +5463,7 @@ mod staged {
             match rows.as_slice() {
                 [] => Ok(()),
                 [row] => self.assign_row_to_targets(targets, &[], row),
-                _ => Err(ExecSignal::RuntimeErr(ActiveException {
-                    error: crate::dialect::oracle::raise::too_many_rows(),
-                    user_exc_id: None,
-                })),
+                _ => Err(too_many_rows_signal()),
             }
         }
 
@@ -5563,10 +5556,7 @@ mod staged {
                 }
                 if rows.len() > 1 {
                     self.last_sql_rowcount = Some(rows.len() as u64);
-                    return Err(ExecSignal::RuntimeErr(ActiveException {
-                        error: crate::dialect::oracle::raise::too_many_rows(),
-                        user_exc_id: None,
-                    }));
+                    return Err(too_many_rows_signal());
                 }
                 self.last_sql_rowcount = Some(1);
                 self.assign_row_to_targets(into_targets, &schema, &rows[0])

@@ -134,6 +134,8 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::WindowRequiresOrder(_) => 30485,
             Rule::CurrvalBeforeNextval { .. } => 8002,
             Rule::PivotAggregate => 56902,
+            Rule::RecursionDepth(_) => 36,
+            Rule::ImpureExpression => 54002,
             Rule::ZonedKey => 2329,
             Rule::TransactionControlInTrigger(_) => 4092,
             Rule::StatisticsUnavailable { .. } => 20000,

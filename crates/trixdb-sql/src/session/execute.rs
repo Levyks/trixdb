@@ -222,7 +222,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         const MAX_DEPTH: usize = 32;
         let depth = self.env.trigger_depth.get();
         if depth >= MAX_DEPTH {
-            return Err(crate::dialect::oracle::raise::recursive_sql_depth(MAX_DEPTH));
+            return Err(DbError::Rule(trixdb_core::Rule::RecursionDepth(MAX_DEPTH as u32)));
         }
         self.env.trigger_depth.set(depth + 1);
         // A trigger body always runs with the rights of the schema that owns

@@ -734,12 +734,12 @@ fn validate_virtual_expr(
             Expr::Function(call) => {
                 let name = call.name.to_string().to_ascii_uppercase();
                 if frontend.is_nondeterministic_call(&name) {
-                    failure = Some(raise::virtual_column_impure());
+                    failure = Some(DbError::Rule(trixdb_core::Rule::ImpureExpression));
                 }
             }
             Expr::Identifier(ident) if ident.quote_style.is_none() => {
                 if frontend.is_system_value(&ident.value.to_ascii_uppercase()) {
-                    failure = Some(raise::virtual_column_impure());
+                    failure = Some(DbError::Rule(trixdb_core::Rule::ImpureExpression));
                 }
             }
             _ => {}

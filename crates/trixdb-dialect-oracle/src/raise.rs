@@ -24,9 +24,6 @@ fn ora(code: u32, message: impl Into<String>) -> DbError {
 
 
 // Session and storage objects.
-pub fn recursive_sql_depth(limit: usize) -> DbError {
-    ora(36, format!("maximum number of recursive SQL levels ({limit}) exceeded"))
-}
 pub fn set_transaction_not_first() -> DbError {
     ora(1453, "SET TRANSACTION must be first statement of transaction")
 }
@@ -35,9 +32,6 @@ pub fn materialized_view_missing(schema: &str, object: &str) -> DbError {
 }
 
 // Oracle-only DDL rules.
-pub fn virtual_column_impure() -> DbError {
-    ora(54002, "only pure functions can be specified in a virtual column expression")
-}
 pub fn view_column_alias() -> DbError {
     ora(998, "must name this expression with a column alias")
 }
@@ -149,4 +143,15 @@ pub fn pls_error(message: impl Into<String>) -> DbError {
 }
 pub fn invalid_number_exception() -> DbError {
     ora(1722, "invalid number")
+}
+
+/// Append `label` to a frontend error raised inside a stored definition, at
+/// most `limit` times. Other conditions pass through unchanged.
+pub fn in_definition(error: DbError, label: &str, limit: usize) -> DbError {
+    match error {
+        DbError::Oracle { code, message } if message.matches(" in definition ").count() < limit => {
+            ora(code, format!("{message} in definition {label}"))
+        }
+        other => other,
+    }
 }

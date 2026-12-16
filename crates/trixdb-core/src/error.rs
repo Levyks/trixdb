@@ -381,6 +381,11 @@ pub enum Rule {
     /// Statistics cannot be gathered: insufficient privileges or the table
     /// does not exist.
     StatisticsUnavailable { schema: String, name: String },
+    /// Stored code nested through SQL or unit calls beyond the limit.
+    RecursionDepth(u32),
+    /// A generated column or function-based index calls a nondeterministic
+    /// function or reads a session value.
+    ImpureExpression,
 }
 
 impl std::fmt::Display for Rule {
@@ -481,6 +486,12 @@ impl std::fmt::Display for Rule {
             ),
             Self::PivotAggregate => {
                 f.write_str("expect aggregate function inside pivot operation")
+            }
+            Self::RecursionDepth(limit) => {
+                write!(f, "maximum number of recursive SQL levels ({limit}) exceeded")
+            }
+            Self::ImpureExpression => {
+                f.write_str("only pure functions can be specified in a virtual column expression")
             }
         }
     }
