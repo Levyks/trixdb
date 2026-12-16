@@ -14,8 +14,9 @@ use trixdb_core::cancel::Cancel;
 use trixdb_core::{DbError, Row, Value};
 use trixdb_ir::{
     BinaryOp, EvalCtx, ExprId, ExprNode, ExprOp, Program, ProgramOp,
-    RuntimeSlotFrame, SubqueryRunner, UnaryOp,
+    RuntimeSlotFrame, SubqueryRunner,
 };
+use trixdb_ir::expr::{eval_binary, eval_unary};
 use trixdb_storage::Transaction;
 
 mod index_range;
@@ -109,22 +110,7 @@ pub fn eval_ir_expr(
         ExprOp::Bind(idx) => ctx.bind(*idx).cloned(),
         ExprOp::Runtime(slot) => ctx.slot(slot),
         ExprOp::Subquery(sub) => ctx.eval_subquery(sub.0 as usize, row),
-        ExprOp::Unary { op, expr } => {
-            let v = eval_ir_expr(exprs, *expr, row, ctx)?;
-            match (op, v) {
-                (_, Value::Null) => Ok(Value::Null),
-                (UnaryOp::Plus, other) => Ok(other),
-                (UnaryOp::Minus, Value::Int64(i)) => i
-                    .checked_neg()
-                    .map(Value::Int64)
-                    .ok_or_else(|| DbError::Internal("integer negation overflow".into())),
-                (UnaryOp::Minus, Value::Float64(f)) => Ok(Value::Float64(-f)),
-                (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-                (op, other) => Err(DbError::TypeMismatch(format!(
-                    "unary {op:?} unsupported on {other:?}"
-                ))),
-            }
-        }
+        ExprOp::Unary { op, expr } => eval_unary(*op, &eval_ir_expr(exprs, *expr, row, ctx)?),
         ExprOp::IsNull { expr, negated } => {
             let value = eval_ir_expr(exprs, *expr, row, ctx)?;
             let is_null = value.is_null();
@@ -135,98 +121,19 @@ pub fn eval_ir_expr(
         } => {
             let l = eval_ir_expr(exprs, *left, row, ctx)?;
             let r = eval_ir_expr(exprs, *right, row, ctx)?;
-            if l.is_null() || r.is_null() {
-                return Ok(Value::Null);
-            }
-            let ord = trixdb_core::numeric::compare_values(&l, &r).ok_or_else(|| {
-                DbError::TypeMismatch(format!("incomparable values {l:?} and {r:?}"))
-            })?;
-            Ok(Value::Bool(op.holds(ord)))
+            eval_binary(&l, &BinaryOp::from(*op), &r)
         }
         ExprOp::Binary { op, left, right } => {
             let l = eval_ir_expr(exprs, *left, row, ctx)?;
-            if *op == BinaryOp::And && matches!(l, Value::Bool(false)) {
-                return Ok(Value::Bool(false));
-            }
-            if *op == BinaryOp::Or && matches!(l, Value::Bool(true)) {
-                return Ok(Value::Bool(true));
-            }
             let r = eval_ir_expr(exprs, *right, row, ctx)?;
-            if let Some(cmp) = op.comparison() {
-                if l.is_null() || r.is_null() {
-                    return Ok(Value::Null);
-                }
-                let ord = trixdb_core::numeric::compare_values(&l, &r).ok_or_else(|| {
-                    DbError::TypeMismatch(format!("incomparable values {l:?} and {r:?}"))
-                })?;
-                return Ok(Value::Bool(cmp.holds(ord)));
-            }
-            match op {
-                BinaryOp::And => match (l, r) {
-                    (Value::Bool(false), _) | (_, Value::Bool(false)) => Ok(Value::Bool(false)),
-                    (Value::Bool(true), Value::Bool(true)) => Ok(Value::Bool(true)),
-                    _ => Ok(Value::Null),
-                },
-                BinaryOp::Or => match (l, r) {
-                    (Value::Bool(true), _) | (_, Value::Bool(true)) => Ok(Value::Bool(true)),
-                    (Value::Bool(false), Value::Bool(false)) => Ok(Value::Bool(false)),
-                    _ => Ok(Value::Null),
-                },
-                BinaryOp::Plus => match (l, r) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (Value::Int64(a), Value::Int64(b)) => a
-                        .checked_add(b)
-                        .map(Value::Int64)
-                        .ok_or_else(|| DbError::Internal("integer overflow in addition".into())),
-                    (a, b) => Err(DbError::TypeMismatch(format!("cannot add {a:?} and {b:?}"))),
-                },
-                BinaryOp::Minus => match (l, r) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (Value::Int64(a), Value::Int64(b)) => a
-                        .checked_sub(b)
-                        .map(Value::Int64)
-                        .ok_or_else(|| DbError::Internal("integer overflow in subtraction".into())),
-                    (a, b) => Err(DbError::TypeMismatch(format!("cannot sub {a:?} and {b:?}"))),
-                },
-                BinaryOp::Multiply => match (l, r) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (Value::Int64(a), Value::Int64(b)) => a
-                        .checked_mul(b)
-                        .map(Value::Int64)
-                        .ok_or_else(|| {
-                            DbError::Internal("integer overflow in multiplication".into())
-                        }),
-                    (a, b) => Err(DbError::TypeMismatch(format!("cannot mul {a:?} and {b:?}"))),
-                },
-                BinaryOp::Divide => match (l, r) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (_, Value::Int64(0)) => Err(DbError::Rule(trixdb_core::Rule::DivisionByZero)),
-                    (Value::Int64(a), Value::Int64(b)) => Ok(Value::Int64(a / b)),
-                    (a, b) => Err(DbError::TypeMismatch(format!("cannot div {a:?} and {b:?}"))),
-                },
-                BinaryOp::Modulo => match (l, r) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (_, Value::Int64(0)) => Err(DbError::Rule(trixdb_core::Rule::DivisionByZero)),
-                    (Value::Int64(a), Value::Int64(b)) => Ok(Value::Int64(a % b)),
-                    (a, b) => Err(DbError::TypeMismatch(format!("cannot mod {a:?} and {b:?}"))),
-                },
-                BinaryOp::StringConcat => match (l, r) {
-                    (Value::Varchar(a), Value::Varchar(b)) => Ok(Value::Varchar(format!("{a}{b}"))),
-                    (Value::Varchar(a), Value::Null) | (Value::Null, Value::Varchar(a)) => {
-                        Ok(Value::Varchar(a))
-                    }
-                    (Value::Null, Value::Null) => Ok(Value::Null),
-                    (a, b) => Err(DbError::TypeMismatch(format!("cannot concat {a:?} and {b:?}"))),
-                },
-                _ => unreachable!("comparison variants handled above"),
-            }
+            eval_binary(&l, op, &r)
         }
         ExprOp::LazyCase {
             branches,
             else_expr,
         } => {
             for (cond, then_expr) in branches {
-                if matches!(eval_ir_expr(exprs, *cond, row, ctx)?, Value::Bool(true)) {
+                if eval_ir_expr(exprs, *cond, row, ctx)?.truthy() == Some(true) {
                     return eval_ir_expr(exprs, *then_expr, row, ctx);
                 }
             }

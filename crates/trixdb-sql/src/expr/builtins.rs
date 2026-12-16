@@ -2,7 +2,7 @@
 
 use trixdb_core::Dialect;
 use trixdb_ir::expr::{
-    ConcatMode, ExtremumNullMode, JsonFunc, ModZeroMode, MySqlFunc, OracleFunc, ReplaceMode,
+    ConcatMode, ExtremumNullMode, ModZeroMode, MySqlFunc, OracleFunc, ReplaceMode,
     ScalarFunc, SqrtNegativeMode, TrimSide,
 };
 

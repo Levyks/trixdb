@@ -368,7 +368,8 @@ impl BoundExpr {
     }
 }
 
-fn eval_unary(op: UnaryOp, value: &Value) -> Result<Value, DbError> {
+/// The unary operator rules shared by bound expressions and program nodes.
+pub fn eval_unary(op: UnaryOp, value: &Value) -> Result<Value, DbError> {
     match op {
         UnaryOp::Minus => negate_numeric(value),
         UnaryOp::Plus => Ok(value.clone()),
@@ -380,7 +381,9 @@ fn eval_unary(op: UnaryOp, value: &Value) -> Result<Value, DbError> {
     }
 }
 
-pub(super) fn eval_binary(
+/// The binary operator rules shared by bound expressions and program nodes:
+/// comparison, three-valued logic, arithmetic and concatenation.
+pub fn eval_binary(
     left: &Value,
     op: &BinaryOp,
     right: &Value,
