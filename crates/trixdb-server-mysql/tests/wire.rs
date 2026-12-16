@@ -89,3 +89,24 @@ async fn small_batches_stream_every_row_and_an_oversized_row_is_an_error() {
     let report = handle.shutdown(std::time::Duration::from_secs(5)).await;
     assert_eq!(report.outstanding_workers, 0);
 }
+
+/// A prepared handle outlives DDL on the server side (unrun).
+#[tokio::test]
+async fn a_prepared_statement_survives_a_catalog_change() {
+    let handle = serve(provisioned_engine(), "127.0.0.1:0", MysqlOptions::default())
+        .await
+        .unwrap();
+    let mut conn = connect(handle.local_addr().port(), accounts::DEVELOPER_PASSWORD)
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE p (id INT PRIMARY KEY)").await.unwrap();
+    conn.query_drop("INSERT INTO p VALUES (1)").await.unwrap();
+    let statement = conn.prep("SELECT id FROM p WHERE id = ?").await.unwrap();
+    let before: Option<i64> = conn.exec_first(&statement, (1,)).await.unwrap();
+    assert_eq!(before, Some(1));
+    conn.query_drop("CREATE TABLE unrelated (id INT)").await.unwrap();
+    let after: Option<i64> = conn.exec_first(&statement, (1,)).await.unwrap();
+    assert_eq!(after, Some(1));
+    drop(conn);
+    handle.stop().await;
+}

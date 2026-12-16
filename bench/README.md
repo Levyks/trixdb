@@ -475,8 +475,9 @@ python -B bench/g07_overlay.py remove --dir ../trixdb-wt-prega     # from the ma
 ```
 
 For the paired baseline run build both trees, then `g07_compare run --baseline <prega>/bench/target/release/layer_baseline --candidate <new>/bench/target/release/layer_baseline ...`
-with identical flags and seed on the same host. The black-box layers use only `trixdb-storage` / `trixdb-sql` public items that exist
-in both trees (plus `trixdb::Database::{open_with_options,in_memory_with_options,session_with,serve_tns_with_options}` for Wire).
+with identical flags and seed on the same host. The tools are written against the current engine API; for a tree without
+`crates/trixdb-ir` the overlay applies `bench/patches/tools/pre-g08-api.patch` to the copied files, which maps them to that tree's
+entry points without changing the workloads. An edit to the tools near a patched line requires regenerating that patch.
 The pre-G08 same-host measurement itself has not been run by this assignment.
 
 ### Status of the G07 harness at integration

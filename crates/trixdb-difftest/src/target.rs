@@ -467,7 +467,10 @@ fn provision(db: &Database, profile: &Profile) -> Result<(), String> {
 async fn seed_database(db: &Database, seed: &[String], profile: &Profile) -> Result<(), String> {
     provision(db, profile)?;
     let mut conn = Embedded::new(db, &Spec::text(), profile);
-    for sql in seed.iter().map(String::as_str).chain(["COMMIT"]) {
+    // Collected first: the adapter chain held across `.await` can trip the
+    // higher-ranked `Send` check.
+    let statements: Vec<&str> = seed.iter().map(String::as_str).chain(["COMMIT"]).collect();
+    for sql in statements {
         if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } = conn.run(sql, &[]).await {
             return Err(format!("seed `{sql}`: {message}"));
         }

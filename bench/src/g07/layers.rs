@@ -30,7 +30,7 @@ use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_planner::access::{choose_access, partition_bounds};
 use trixdb_sql::rowstore::{decode_projected_into, write_row_and_indexes};
 use trixdb_core::Dialect;
-use trixdb_sql::{Engine, IsolationLevel, Outcome, Session};
+use trixdb_sql::{Engine, IsolationLevel, LanguageState, Outcome, Session};
 use trixdb_core::PartitionMeta;
 use trixdb_storage::{FrozenReadView, KvSnapshot, OrderedKv, PartitionWrites, RedbDurability, RedbKv, Storage, Transaction, WriteOp};
 
@@ -435,7 +435,7 @@ pub fn rowstore_read(env: &Env, plan: &ReadPlan, engine: &Engine, schema: &str, 
 struct PhysicalRead {
     storage: Storage,
     catalog: Arc<CatalogState>,
-    config: SessionConfig,
+    config: LanguageState,
     plan: ReadPlan,
     e2e: bool,
     held: Option<(Transaction, Arc<FrozenReadView>)>,
@@ -446,7 +446,7 @@ struct PhysicalRead {
 #[allow(clippy::too_many_arguments)]
 fn physical_run(
     catalog: &Arc<CatalogState>,
-    config: &SessionConfig,
+    config: &LanguageState,
     buf: &mut RowBuf,
     txn: &Transaction,
     frozen: &Arc<FrozenReadView>,
@@ -512,7 +512,7 @@ pub fn physical_read(env: &Env, plan: &ReadPlan, engine: &Engine, config: Sessio
     let w: Box<dyn Worker> = Box::new(PhysicalRead {
         storage: engine.storage().clone(),
         catalog: engine.catalog().pin(),
-        config,
+        config: LanguageState::from_config(&config),
         plan: plan.clone(),
         e2e,
         held: None,

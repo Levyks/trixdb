@@ -54,7 +54,7 @@ fn family(session: &mut Session) {
 #[test]
 fn referential_actions_fire_child_triggers() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     family(&mut s);
     run(&mut s, "DELETE FROM p WHERE id = 1");
     assert_eq!(column(&mut s, "SELECT COUNT(*) FROM audit_log"), ints(&[2]));
@@ -65,7 +65,7 @@ fn referential_actions_fire_child_triggers() {
 #[test]
 fn replacing_a_parent_key_does_not_run_on_delete_actions() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     family(&mut s);
     assert!(matches!(
         s.execute("UPDATE p SET id = 2 WHERE id = 1", &[]),
@@ -77,7 +77,7 @@ fn replacing_a_parent_key_does_not_run_on_delete_actions() {
 #[test]
 fn a_prepared_update_reuses_its_program_with_new_parameters_and_cuts() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY, v NUMBER)");
     run(&mut s, "INSERT INTO t VALUES (1, 0)");
     run(&mut s, "INSERT INTO t VALUES (2, 0)");
@@ -97,7 +97,7 @@ fn a_prepared_update_reuses_its_program_with_new_parameters_and_cuts() {
 #[test]
 fn returning_into_sees_the_trigger_adjusted_row() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY, v NUMBER)");
     run(&mut s, "CREATE TABLE seen (v NUMBER)");
     run(
@@ -120,7 +120,7 @@ fn returning_into_sees_the_trigger_adjusted_row() {
 #[test]
 fn a_row_trigger_reads_the_currval_of_its_own_row() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE SEQUENCE ids");
     run(&mut s, "CREATE TABLE t (id NUMBER PRIMARY KEY)");
     run(&mut s, "CREATE TABLE seen (v NUMBER)");
@@ -137,7 +137,7 @@ fn a_row_trigger_reads_the_currval_of_its_own_row() {
 #[test]
 fn a_view_is_invalid_only_while_its_table_is_missing() {
     let db = Database::in_memory().unwrap();
-    let mut s = db.session();
+    let mut s = db.session().unwrap();
     run(&mut s, "CREATE TABLE t (id NUMBER)");
     run(&mut s, "CREATE VIEW v AS SELECT id FROM t");
     let status = "SELECT status FROM user_objects WHERE object_name = 'V'";
@@ -151,7 +151,7 @@ fn a_view_is_invalid_only_while_its_table_is_missing() {
 #[test]
 fn a_mysql_session_calls_stored_oracle_units() {
     let db = Database::in_memory().unwrap();
-    let mut oracle = db.session();
+    let mut oracle = db.session().unwrap();
     run(&mut oracle, "CREATE TABLE t (v NUMBER)");
     run(
         &mut oracle,
@@ -161,7 +161,7 @@ fn a_mysql_session_calls_stored_oracle_units() {
         &mut oracle,
         "CREATE PROCEDURE put(n NUMBER) IS BEGIN INSERT INTO t VALUES (n); END;",
     );
-    let mut mysql = db.session_with(SessionConfig::mysql());
+    let mut mysql = db.session_with(SessionConfig::mysql()).unwrap();
     run(&mut mysql, "CALL put(21)");
     assert_eq!(column(&mut mysql, "SELECT twice(v) FROM t"), ints(&[42]));
 }
