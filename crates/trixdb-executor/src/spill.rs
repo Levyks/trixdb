@@ -1307,6 +1307,43 @@ mod tests {
     }
 
     #[test]
+    fn symlink_substitution_never_reads_or_removes_the_target() {
+        let (root, policy) = test_policy();
+        let scope = Arc::new(SpillScope::new(policy));
+        let mut writer = SpillWriter::create(&scope).unwrap();
+        writer
+            .write_row(&Row::new(vec![Value::Varchar("secret".into())]))
+            .unwrap();
+        let file = writer.finish().unwrap();
+        let path = file.path().to_path_buf();
+        let victim = root.join("victim-link-target.txt");
+        std::fs::write(&victim, b"target contents").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&victim, &path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&victim, &path).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            let _ = std::fs::remove_file(&path);
+            drop(file);
+            drop(scope);
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let error = SpillReader::open(file, 1)
+            .err()
+            .expect("symlink substitution must be rejected");
+        assert!(matches!(error, DbError::ResourceExceeded(_)), "{error:?}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"target contents");
+        // Scope cleanup unlinks any planted symlink itself, never the target.
+        drop(scope);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"target contents");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn stale_cleanup_removes_only_dead_owned_directories() {
         let (root, policy) = test_policy();
         std::fs::create_dir_all(&root).unwrap();
@@ -1381,10 +1418,10 @@ mod tests {
         policy.max_total_bytes = 64;
         let scope = Arc::new(SpillScope::new(policy));
         let mut writer = SpillWriter::create(&scope).unwrap();
-        let error = writer
-            .write_row(&Row::new(vec![Value::Varchar("x".repeat(128))]))
-            .err()
-            .expect("quota must reject oversized row");
+        let error = match writer.write_row(&Row::new(vec![Value::Varchar("x".repeat(128))])) {
+            Ok(()) => panic!("quota must reject oversized row"),
+            Err(error) => error,
+        };
         assert!(matches!(error, DbError::ResourceExceeded(_)), "{error:?}");
         // The failed file is still owned and is cleaned on drop.
         let owned = writer.owned.take().unwrap();

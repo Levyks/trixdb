@@ -828,6 +828,38 @@ fn detection_preserves_legacy_stores_and_defaults_only_new_stores() {
 }
 
 #[test]
+fn migration_refuses_a_symlink_source_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    build_file_per_partition_source(&source);
+    let link = dir.path().join("source-link");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&source, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&source, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if !linked {
+        return;
+    }
+    let before = tree(&source);
+    let dest = dir.path().join("dest");
+    let error = migrate_layout(
+        &link,
+        &dest,
+        StorageLayout::FilePerPartition,
+        StorageLayout::SingleFile,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("symbolic link"),
+        "symlink source must be refused: {error}"
+    );
+    assert!(!dest.exists());
+    assert_eq!(tree(&source), before);
+}
+
+#[test]
 fn staged_verification_failure_never_publishes_and_preserves_destination() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");

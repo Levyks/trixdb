@@ -1342,11 +1342,7 @@ fn detect_root_shape(root: &Path, layout: StorageLayout) -> Result<RootShape, Db
                     ))
                 })?;
                 let max_group = layout_divider(layout)?.map_or(u64::MAX, |divider| {
-                    if divider == 0 {
-                        u64::MAX
-                    } else {
-                        u64::MAX / divider
-                    }
+                    u64::MAX.checked_div(divider).unwrap_or(u64::MAX)
                 });
                 if group > max_group {
                     return Err(DbError::Storage(format!(

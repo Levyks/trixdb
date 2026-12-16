@@ -184,15 +184,16 @@ fn acknowledged_immediate_commit_survives_abrupt_child_termination() {
             }
             if line.contains("ACK ") {
                 let _ = child.kill();
-                let _ = child.wait();
                 killed_after_ack = true;
                 break;
             }
         }
+        let mut rest = String::new();
         if !killed_after_ack {
-            let mut rest = String::new();
             let _ = reader.read_to_string(&mut rest);
-            let status = child.wait().unwrap();
+        }
+        let status = child.wait().unwrap();
+        if !killed_after_ack {
             panic!("child did not acknowledge commit for {layout:?}: {status:?} {line} {rest}");
         }
         for _ in 0..2 {

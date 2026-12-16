@@ -580,6 +580,7 @@ struct MigrationCounts {
     batches: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_staged_copy(
     source_snapshot: &dyn KvSnapshot,
     source_live: &[PartitionId],
@@ -1252,8 +1253,6 @@ fn remove_owned_store_tree(dir: &Path) -> Result<(), DbError> {
         }
         if metadata.is_file() && is_layout_store_entry_name(name) {
             fs::remove_file(&path)?;
-        } else if metadata.is_dir() && is_layout_store_entry_name(name) {
-            unknown.push(path);
         } else {
             unknown.push(path);
         }
