@@ -44,7 +44,10 @@ pub(crate) fn lower_query(
     frame: &Frame<'_>,
 ) -> Result<PhysicalQuery, DbError> {
     let body = lower_node(&logical.body, ctx, column_usage, frame, false)?;
-    let mut plan = if let Some(lock_spec) = logical.locks {
+    let mut plan = if let Some(mut lock_spec) = logical.locks {
+        if let Some(secs) = ctx.for_update.as_ref().and_then(|fu| fu.wait_secs) {
+            lock_spec.wait = RowLockWait::Wait(std::time::Duration::from_secs(secs));
+        }
         attach_for_update(body.plan, lock_spec)?
     } else {
         body.plan
@@ -310,7 +313,8 @@ fn lower_node(
                 pending_stat_churn: ctx.pending_stat_churn,
                 for_update: None,
                 cte_rows: &[],
-                rights: ctx.rights.clone(),
+                // As at binding: a view body runs with its owner's rights.
+                rights: ctx.rights.definer(&view.view.schema),
                 slots: None,
             };
             let child_usage = super::QueryColumnUsage::default();

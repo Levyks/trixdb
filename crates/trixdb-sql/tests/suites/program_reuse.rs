@@ -156,3 +156,31 @@ fn compiled_subqueries_match_planning_each_outer_row_from_the_syntax_tree() {
         }
     }
 }
+
+#[test]
+fn view_and_locking_queries_compile_once_and_see_later_rows() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    session
+        .execute("CREATE VIEW av AS SELECT id, grp FROM a WHERE grp = 1", &[])
+        .unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM av WHERE id >= ?",
+        "SELECT grp FROM a WHERE id >= ? AND id <= 1 FOR UPDATE",
+    ] {
+        session.reset_plan_stats();
+        for _ in 0..3 {
+            rows(&mut session, sql, &[Value::Int64(1)]);
+            session.execute("COMMIT", &[]).unwrap();
+        }
+        let stats = session.plan_stats();
+        assert_eq!(stats.program_compiles, 1, "{sql}");
+        assert_eq!(stats.program_opens, 3, "{sql}");
+    }
+    let count = "SELECT COUNT(*) FROM av WHERE id >= ?";
+    let before = rows(&mut session, count, &[Value::Int64(1)]);
+    session
+        .execute("INSERT INTO a VALUES(41, 1, 'late')", &[])
+        .unwrap();
+    assert_ne!(rows(&mut session, count, &[Value::Int64(1)]), before);
+}

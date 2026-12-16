@@ -116,27 +116,16 @@ fn bind_query_impl<'t>(
             "FOR XML/JSON and pipe operators are not supported".into(),
         ));
     }
-    let locks = if !query.locks.is_empty() {
-        if defer_binds {
-            return Ok(None);
-        }
-        let lock = &query.locks[0];
-        let exclusive = matches!(lock.lock_type, sqlparser::ast::LockType::Update);
-        let wait = if let Some(secs) = ctx.for_update.as_ref().and_then(|fu| fu.wait_secs) {
-            RowLockWait::Wait(std::time::Duration::from_secs(secs))
-        } else {
-            match lock.nonblock {
-                Some(sqlparser::ast::NonBlock::Nowait) => RowLockWait::NoWait,
-                Some(sqlparser::ast::NonBlock::SkipLocked) => {
-                    RowLockWait::SkipLocked
-                }
-                None => RowLockWait::Wait(std::time::Duration::from_secs(5)),
-            }
-        };
-        Some(LogicalLockSpec { exclusive, wait })
-    } else {
-        None
-    };
+    // A `WAIT n` clause is not part of the syntax tree; lowering applies it
+    // from the executing statement.
+    let locks = query.locks.first().map(|lock| LogicalLockSpec {
+        exclusive: matches!(lock.lock_type, sqlparser::ast::LockType::Update),
+        wait: match lock.nonblock {
+            Some(sqlparser::ast::NonBlock::Nowait) => RowLockWait::NoWait,
+            Some(sqlparser::ast::NonBlock::SkipLocked) => RowLockWait::SkipLocked,
+            None => RowLockWait::Wait(std::time::Duration::from_secs(5)),
+        },
+    });
     // A parenthesised query block is that block; clauses written outside the
     // parentheses apply to it.
     if let SetExpr::Query(inner) = query.body.as_ref()
@@ -2235,10 +2224,6 @@ fn bind_table_factor<'t>(
     }
 
     if let Some(view) = ctx.catalog.view(&object_schema, &object) {
-        if binder.defer_binds {
-            binder.template_uncacheable = true;
-            return Ok(None);
-        }
         let key = (object_schema.clone(), object.clone());
         if ctx.view_path.contains(&key) {
             return Err(DbError::InvalidObject(format!(
@@ -2282,8 +2267,12 @@ fn bind_table_factor<'t>(
             slots: None,
         };
         let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect);
-        let inner = bind_query(query, &child_ctx, &view_usage)
-            .map_err(|error| invalid_view_error(&view, error))?;
+        let Some(inner) = bind_query_impl(query, &child_ctx, &view_usage, binder.defer_binds)
+            .map_err(|error| invalid_view_error(&view, error))?
+        else {
+            binder.template_uncacheable = true;
+            return Ok(None);
+        };
         if inner.deferred_projection.is_some() {
             return Err(DbError::Unsupported(
                 "sequence references are not supported in view definitions".into(),
