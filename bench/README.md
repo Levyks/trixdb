@@ -122,9 +122,11 @@ Never overwrite a committed result: the tool refuses an existing `--out`.
   sink, which settings were read back), `checksum` (expected from the generator vs observed), and `unavailable`
   (field -> reason). A field that was not measured is `null` with an entry there; nothing is defaulted to 0.
   `retained` is the signed net bytes allocated minus freed inside the timed scope at scope end (pre-scope buffers may
-  be freed inside it). `counters` also carries structured `visited_cells`, `decoded_columns`, `rejected_rows`,
-  `variants`, `fallbacks`, `compile_count`, `conflicts`, `retries`, `waits`, `flushes`, `applied_bytes` and
-  `publication_lock_duration_ns`; each is null with an `unavailable` entry when the build/layer cannot produce it.
+  be freed inside it). `counters` also carries structured `visited_cells`, `decoded_columns`, `decoded_rows`,
+  `rejected_rows`, `variants`, `fallbacks`, `compile_count`, `conflicts`, `retries`, `waits`, `flushes`,
+  `applied_bytes` and `publication_lock_duration_ns`; each is null with an `unavailable` entry when the build/layer
+  cannot produce it. `decoded_rows` is the Session PlanStats sum of projected+full row decodes; `decoded_columns` is
+  null with a hook note when the stage counter did not increment on a path that did decode rows.
   `stage-profile` counters (`decoded_columns`, `rejected_rows`, `flushes`, `waits`, `stages`, `events`) require
   `--features instrument`; Session `PlanStats` (`counters.plan`, compile/fallback/variant fields) also require it.
   `visited_cells`, `applied_bytes` and `publication_lock_duration_ns` have no production counter yet and stay null with

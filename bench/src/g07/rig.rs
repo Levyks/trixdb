@@ -458,7 +458,13 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         unavailable.insert("counters.plan".into(), "layer does not run through a Session (PlanStats are per session)".into());
     }
     let stage_enabled = trixdb_core::stage::ENABLED;
-    let decoded_columns = stage_enabled.then(|| r.events.get("DecodedColumns").copied().unwrap_or(0));
+    let decoded_rows = plan.as_ref().map(|p| p.projected_row_decodes + p.full_row_decodes);
+    let stage_decoded_columns = stage_enabled.then(|| r.events.get("DecodedColumns").copied().unwrap_or(0));
+    let decoded_columns = match (stage_decoded_columns, decoded_rows) {
+        (Some(0), Some(rows)) if rows > 0 => None,
+        (Some(0), None) if r.rows > 0 => None,
+        (value, _) => value,
+    };
     let rejected_rows = stage_enabled.then(|| r.events.get("RawPredicateFailed").copied().unwrap_or(0));
     let flushes = stage_enabled.then(|| {
         r.stages.iter().find(|p| p.phase == "Sync").map(|p| p.calls).unwrap_or(0)
@@ -502,9 +508,17 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         );
     }
     if decoded_columns.is_none() {
+        let reason = if stage_enabled {
+            "stage-profile DecodedColumns recorded 0 while result rows or PlanStats row decodes show decoding happened; the counter is not wired on this decode path (hook request: count decoded columns in the direct decode path)".to_string()
+        } else {
+            "stage-profile feature is off (build bench with --features instrument to enable trixdb-core/stage-profile)".to_string()
+        };
+        unavailable.insert("counters.decoded_columns".into(), reason);
+    }
+    if decoded_rows.is_none() {
         unavailable.insert(
-            "counters.decoded_columns".into(),
-            "stage-profile feature is off (build bench with --features instrument to enable trixdb-core/stage-profile)".into(),
+            "counters.decoded_rows".into(),
+            "layer does not run through a Session (PlanStats projected/full row decodes are per session)".into(),
         );
     }
     if rejected_rows.is_none() {
@@ -653,6 +667,7 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
             events,
             visited_cells,
             decoded_columns,
+            decoded_rows,
             rejected_rows,
             variants,
             fallbacks,

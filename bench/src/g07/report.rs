@@ -155,8 +155,12 @@ pub struct Counters {
     /// Rows/cells visited by storage scans. Null with a reason when no producing
     /// counter exists or the layer does not expose one.
     pub visited_cells: Option<u64>,
-    /// Columns actually decoded (stage-profile `DecodedColumns`).
+    /// Columns actually decoded (stage-profile `DecodedColumns`). Null when
+    /// the stage counter did not increment on a path whose PlanStats still
+    /// recorded row decodes (the counter is not wired on every direct path).
     pub decoded_columns: Option<u64>,
+    /// Rows actually decoded from storage (PlanStats projected + full row decodes).
+    pub decoded_rows: Option<u64>,
     /// Rows rejected by predicate evaluation (stage-profile `RawPredicateFailed`).
     pub rejected_rows: Option<u64>,
     /// Execution-path variant counts (planner/executor path choices), keyed by name.
