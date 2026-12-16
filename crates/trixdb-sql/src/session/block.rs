@@ -100,7 +100,7 @@ impl Session {
         // Whatever the block did, the rights of its stored units end with it.
         self.unwind_frames(frames);
         self.block_cancel = outer;
-        let mut out_binds = match result {
+        let out_binds = match result {
             Ok(out_binds) => {
                 if started_in.is_some() {
                     self.release_block_savepoint();
