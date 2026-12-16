@@ -15,7 +15,8 @@ use crate::catalog::CatalogState;
 use crate::password::{Password, PasswordVerifiers, encode_verifiers, password_key};
 use crate::security::{
     Access, Action, GrantKey, META_GRANT, ObjectClass, ObjectRef, Principal, PrincipalKind,
-    Privilege, SYS_ID, Subject, SYSTEM_PRIVILEGES, decode_grant_key, encode_principal, grant_key,
+    Privilege, SYS_ID, Subject, SYSTEM_PRIVILEGES, decode_grant_key, decode_grant_value,
+    encode_grant_value, encode_principal, grant_key,
     principal_key,
 };
 use trixdb_core::Dialect;
@@ -499,8 +500,11 @@ fn grants_in(txn: &Transaction) -> Result<Vec<(Vec<u8>, GrantKey, bool)>, DbErro
 fn put_grant(txn: &mut Transaction, grant: &GrantKey, option: bool) -> Result<(), DbError> {
     let key = grant_key(grant);
     // Granting again never takes an option away.
-    let option = option || txn.get(0, &key)?.is_some_and(|v| v.first() == Some(&1));
-    txn.put(0, key, vec![u8::from(option)]);
+    let (held, version) = match txn.get(0, &key)? {
+        Some(value) => decode_grant_value(&value)?,
+        None => (false, 0),
+    };
+    txn.put(0, key, encode_grant_value(option || held, version.saturating_add(1)));
     Ok(())
 }
 
@@ -558,6 +562,7 @@ fn stage_user(
         encode_principal(Principal {
             id,
             kind: PrincipalKind::User,
+            definition_version: 1,
         }),
     );
     if let Some(password) = password {
@@ -703,6 +708,14 @@ pub(crate) fn apply(
                 access.id() == principal.id || access.has_system("ALTER USER")
             })?;
             put_password(txn, principal.id, password)?;
+            txn.put(
+                0,
+                principal_key(name),
+                encode_principal(Principal {
+                    definition_version: principal.definition_version.saturating_add(1),
+                    ..principal
+                }),
+            );
         }
         AccountStatement::CreateRole(name) => {
             issuer.require(|access| access.has_system("CREATE ROLE"))?;
@@ -716,6 +729,7 @@ pub(crate) fn apply(
                 encode_principal(Principal {
                     id,
                     kind: PrincipalKind::Role,
+                    definition_version: 1,
                 }),
             );
             // The creator of a role administers it.
@@ -985,5 +999,6 @@ fn drop_owned_objects(
                 .flat_map(|object| object.physical_partitions.iter().copied()),
         );
     }
+    crate::ddl::refresh_dependency_edges(txn)?;
     Ok(partitions)
 }

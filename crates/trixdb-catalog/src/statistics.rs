@@ -42,6 +42,10 @@ impl ColumnStats {
 /// Statistics of one table at the time it was gathered.
 #[derive(Debug, Clone, Default)]
 pub struct TableStats {
+    /// The table definition these were gathered from: the dependency edge of
+    /// the statistics. Column statistics are keyed by slot, so they do not
+    /// describe any other version.
+    pub definition_version: u64,
     pub rows: u64,
     pub columns: HashMap<usize, ColumnStats>,
 }
@@ -90,10 +94,21 @@ impl StatisticsStore {
     }
 
     pub fn get(&self, table_id: u32) -> Option<Arc<TableStats>> {
-        self.get_with_pending_churn(table_id, 0)
+        self.fresh(table_id, 0)
     }
 
-    pub fn get_with_pending_churn(&self, table_id: u32, extra_churn: u64) -> Option<Arc<TableStats>> {
+    /// Statistics usable for the definition `definition_version` of the table.
+    pub fn get_with_pending_churn(
+        &self,
+        table_id: u32,
+        definition_version: u64,
+        extra_churn: u64,
+    ) -> Option<Arc<TableStats>> {
+        self.fresh(table_id, extra_churn)
+            .filter(|stats| stats.definition_version == definition_version)
+    }
+
+    fn fresh(&self, table_id: u32, extra_churn: u64) -> Option<Arc<TableStats>> {
         if !self.any.load(Ordering::Acquire) {
             return None;
         }

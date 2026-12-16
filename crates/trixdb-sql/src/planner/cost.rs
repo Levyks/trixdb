@@ -22,6 +22,7 @@ const HASH_ROW_BYTES: u64 = 256;
 pub(super) struct OuterEstimate {
     pub(super) rows: u64,
     table_id: u32,
+    table_version: u64,
 }
 
 /// Rows a base-table input is expected to produce, using the most selective
@@ -41,13 +42,16 @@ pub(super) fn estimate_outer(
 
 fn table_stats(
     table_id: u32,
+    table_version: u64,
     ctx: &ReadContext<'_, '_>,
 ) -> Option<std::sync::Arc<crate::statistics::TableStats>> {
     let extra = ctx
         .pending_stat_churn
         .and_then(|map| map.get(&table_id).copied())
         .unwrap_or(0);
-    ctx.catalog.statistics().get_with_pending_churn(table_id, extra)
+    ctx.catalog
+        .statistics()
+        .get_with_pending_churn(table_id, table_version, extra)
 }
 
 fn estimate_scan(
@@ -55,7 +59,7 @@ fn estimate_scan(
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
 ) -> Option<OuterEstimate> {
-    let stats = table_stats(scan.table.id, ctx)?;
+    let stats = table_stats(scan.table.id, scan.table.definition_version, ctx)?;
     let mut rows = stats.rows;
     // A value that cannot be filled in fails the scan itself; no estimate here.
     let predicate = frame.option(&scan.predicate).ok()?;
@@ -81,6 +85,7 @@ fn estimate_scan(
     Some(OuterEstimate {
         rows,
         table_id: scan.table.id,
+        table_version: scan.table.definition_version,
     })
 }
 
@@ -94,8 +99,8 @@ pub(super) fn prefer_hash(
     ctx: &ReadContext<'_, '_>,
 ) -> bool {
     let (Some(inner_stats), Some(outer_stats)) = (
-        table_stats(inner.id, ctx),
-        table_stats(outer.table_id, ctx),
+        table_stats(inner.id, inner.definition_version, ctx),
+        table_stats(outer.table_id, outer.table_version, ctx),
     ) else {
         return false;
     };

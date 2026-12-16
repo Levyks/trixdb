@@ -89,15 +89,21 @@ Items that need a live reference run before they can be claimed; until then they
 
 ## [G05 — Fix plan validity and session values](../G05.md)
 
-- [ ] **G05.A** Schema, setting and cross-session cases
-  - Gap: the cross-session regression set has no joins, views, non-unique index predicates, user variables, `LAST_INSERT_ID()`, `ROW_COUNT()`, `UID`, reset, revoke or same-name drop/recreate cases.
+- [x] **G05.A** Schema, setting and cross-session cases
+  - Path Cross-session cases over `Session::prepare` -> `execute_prepared` and the text path in `crates/trixdb/tests/g05_g16_validity.rs`.
+  - Previous No joins, views, non-unique index predicates, user variables, `LAST_INSERT_ID()`, `ROW_COUNT()`, `UID`, reset, revoke or same-name drop/recreate cases.
+  - Witness `joins_views_and_non_unique_index_text_follows_the_current_schema`, `same_name_drop_and_recreate_never_runs_the_old_plan`, `reset_returns_settings_and_variables_to_their_opening_values`, `user_variables_and_previous_statement_counters_belong_to_the_executing_session`, `uid_is_the_principal_id_and_revoke_applies_to_a_shared_handle`; unrun.
+  - Review 6feafa7 SOURCE crates/trixdb/tests/g05_g16_validity.rs
 - [x] **G05.B** One validity key against the pinned cut
   - Path `Session::prepare` (`session/prepared.rs`) records `Validity { engine, BindKey, generation, objects }` -> `execute_prepared_inner` / `run_admitted` (`session/execute.rs`) recheck it on the pinned cut -> `StaleStatement` before effects. Text and simple-plan entries are keyed by generation and `BindKey`.
   - Previous Split `ContextFingerprint`/`DialectFingerprint` checks against the live generation with no dependency list.
   - Witness Disconnected, a schema or NLS change would run an old plan. Catalog generation stays as the conservative guard; `crates/trixdb/tests/g05_g16_validity.rs` unrun.
   - Review 9fe436b SOURCE crates/trixdb-ir/src/lib.rs BindKey
-- [ ] **G05.C** Execution slots, stale handles and bounded caches
-  - Gap: `UID` is derived from a hash of the user name in `capture_runtime_frame`, not the principal id, and the server statement registries (TNS `StatementCache`, MySQL `prepared`) are capped by entries only. Reopens the `89d2d05` claim.
+- [x] **G05.C** Execution slots, stale handles and bounded caches
+  - Path `Session::refresh_user_id` (session open, authentication, reset, `run_admitted`, `register_namespace`) sets `LanguageState::user_id`; `capture_runtime_frame` and the `UID` binder literal read it. TNS `StatementCache` and MySQL `on_prepare` charge `Prepared::retained_bytes` against a 16 MiB ceiling.
+  - Previous `UID` was a hash of the user name and both server registries were capped by entries only.
+  - Witness `uid_is_the_principal_id_and_revoke_applies_to_a_shared_handle`, `statement_cache_is_bounded_by_bytes_as_well_as_entries`; unrun.
+  - Review 6feafa7 SOURCE crates/trixdb-sql/src/session/admission.rs refresh_user_id
 
 ## [G06 — Build the equivalence matrix](../G06.md)
 
@@ -167,23 +173,44 @@ Items that need a live reference run before they can be claimed; until then they
 
 ## [G10 — Model domains and comparison semantics](../G10.md)
 
-- [ ] **G10.A** Checked domain construction
-  - Gap: duplicate `ENUM` members are accepted, `BINARY(n)` is not zero-padded and `TEXT`/`BLOB` family caps are not enforced.
-- [ ] **G10.B** Coercion on every input path
-  - Gap: no cases cover every assignment path below, at and above both bounds, and `normalize_literal` still re-derives the domain from declared spelling per bound literal.
-- [ ] **G10.C** Matching comparison, hash, uniqueness and key semantics
-  - Gap: SQL three-valued comparison and sort order still come from `Value::cmp_sql` and semi-join keys from expression types, not from the column domain.
+- [x] **G10.A** Checked domain construction
+  - Path `Domain::enum_domain` and `from_data_type_and_declared` at DDL and catalog decode; `Domain::normalize_input` zero-fills `BINARY(n)` on every assignment; TEXT and BLOB families are byte-limited.
+  - Previous Duplicate `ENUM` members accepted, `BINARY(n)` stored as supplied, family caps unenforced.
+  - Witness `trixdb-core` `duplicate_enum_members_are_refused_at_definition`, `binary_n_zero_fills_input_but_never_probes`, `text_and_blob_families_cap_bytes`; unrun.
+  - Review 11bfed9 SOURCE crates/trixdb-core/src/domain.rs
+- [x] **G10.B** Coercion on every input path
+  - Path Assignments go `values::coerce_column` -> `CoercionPlan` -> `Domain::normalize_input`; `normalize_literal` only respells UUID, ENUM, YEAR and boolean literals and derives no domain from declarations; `probe_domain_key` never pads or narrows a probe.
+  - Previous Every bound literal re-parsed the declaration and no case covered all assignment paths.
+  - Witness `every_assignment_path_enforces_the_declared_bounds`, `trigger_new_and_referential_actions_enforce_domains` in `crates/trixdb/tests/g10_comparison.rs`; unrun.
+  - Review 11bfed9 SOURCE crates/trixdb-sql/src/expr/bind.rs normalize_literal
+- [x] **G10.C** Matching comparison, hash, uniqueness and key semantics
+  - Path Predicates (`BoundExpr` comparison, `BETWEEN`, `IN`, simple `CASE`) use `compare_in_domain` with the column operand domain; `SortExec`, window, ordered aggregate, sibling and simple-path sorts use `Domain::cmp_sort`; semi-joins key both sides with the inner column domain.
+  - Previous Order and three-valued comparison came from `Value::cmp_sql`/`cmp_sort`, semi-join keys from expression types. Mixed-family operands still follow the conversion rules of `compare_sql_values`; `MIN`/`MAX` and merge-join key order still compare values, which the witness shows equal to domain order.
+  - Witness `every_admitted_domain_agrees_across_comparison_order_hash_and_keys`, `semi_join_and_order_by_use_the_column_domain`; unrun.
+  - Review 11bfed9 SOURCE crates/trixdb-ir/src/expr/coerce.rs compare_in_domain
 
 ## [G11 — Version the catalog and upgrades](../G11.md)
 
-- [ ] **G11.A** Existing format and version inventory
-  - Gap: no byte fixtures for column (tag 7), view, sequence, program-unit or row records, and synonym/principal/grant layouts are not in the tag registry.
-- [ ] **G11.B** Stable encoding and provenance
-  - Gap: no statistics dependency edges, no object versions for comments, grants or principals, edges are not updated after later creation or view replacement, and nothing reads them.
-- [ ] **G11.C** Inspection and copy-based upgrade
-  - Gap: `upgrade_database_catalog` has no production caller; the copy verifies only key and object counts (no referential links, key rebuild or row/index/grant/sequence comparison) and has no fixtures or test. Reopens the `89d2d05` claim.
-- [ ] **G11.D** Catalog ownership, persistence and fork consistency
-  - Gap: forked catalog states share the parent `DefinitionCache`, trigger index and compiled program slots by `Arc`.
+- [x] **G11.A** Existing format and version inventory
+  - Path `tag_registry` (`upgrade.rs`) lists metadata keys, object kinds, TLV fields, view and sequence fields and the non-TLV `RECORD_LAYOUTS`.
+  - Previous No byte fixtures for column tag 7, view, sequence, program-unit or row records; synonym, principal and grant layouts unregistered.
+  - Witness `catalog::record_fixtures` (hand-written bytes) and the legacy table bytes in `trixdb-engine/tests/g11_upgrade.rs`; unrun. The bytes follow the current decoders; no store written by an earlier build was captured.
+  - Review ecdc444 SOURCE crates/trixdb-catalog/src/upgrade.rs RECORD_LAYOUTS
+- [x] **G11.B** Stable encoding and provenance
+  - Path Each DDL statement ends in `ddl::refresh_dependency_edges` (from `run_admitted`, and `DROP USER`); edges are read by `USER_/ALL_/DBA_DEPENDENCIES`. Comment, grant and principal records carry versions; `TableStats::definition_version` is checked by `planner/cost.rs`.
+  - Previous Edges were maintained per call site and missed later creation and replacement, nothing read them, statistics had no edge and three record kinds no version.
+  - Witness `edges_track_replacement_later_creation_and_drop`; unrun. `refresh_dependency_edges` decodes the whole catalog once per DDL statement.
+  - Review 392b147 SOURCE crates/trixdb-sql/src/ddl.rs refresh_dependency_edges
+- [x] **G11.C** Inspection and copy-based upgrade
+  - Path `Database::upgrade_catalog` / `inspect_catalog` -> `trixdb_engine::upgrade_database_directory` -> `upgrade_catalog_copy`: pending marker, verbatim copy, byte comparison, reference checks, row/index/guard rebuild, decoded-content comparison, reopen, then rename into place.
+  - Previous No production caller, counts only, no incomplete-copy detection, no fixtures.
+  - Witness `legacy_store_is_copied_rebuilt_and_left_untouched`, `upgrade_refuses_inconsistent_sources_and_occupied_destinations`, `upgrade_publishes_a_verified_copy_and_keeps_the_source`; unrun. Opening the source performs the ordinary store recovery of any open; the whole copy is one in-memory transaction.
+  - Review ecdc444 SOURCE crates/trixdb-engine/src/upgrade.rs upgrade_database_directory
+- [x] **G11.D** Catalog ownership, persistence and fork consistency
+  - Path `Database::memory_template` / `MemoryTemplate::fork` -> `CatalogState::forked`: definition maps shared, statistics, trigger index, definition cache and program-unit compiled slots private.
+  - Previous Forks shared the `DefinitionCache`, trigger index and compiled program slots by `Arc`.
+  - Witness `forks_compile_their_own_views_triggers_and_routines`; unrun.
+  - Review 529d1f8 SOURCE crates/trixdb-catalog/src/catalog.rs forked
 
 ## [G12 — Split session state and transaction lifecycle](../G12.md)
 

@@ -424,11 +424,7 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
 /// instantiation and nested trigger statements both call this so `USER`,
 /// `LAST_INSERT_ID` and the statement clock do not move mid-statement.
 pub(crate) fn capture_runtime_frame(config: &LanguageState) -> trixdb_ir::RuntimeSlotFrame {
-    let user_id = 100
-        + config
-            .user
-            .bytes()
-            .fold(0_i64, |acc, b| (acc * 31 + i64::from(b)) % 60_000);
+    let user_id = i64::try_from(config.user_id).unwrap_or(i64::MAX);
     let session_time_zone = match &config.time_zone_region {
         Some(region) => region.clone(),
         None => {
@@ -855,6 +851,7 @@ impl Session {
         if !self.restricted() {
             self.register_namespace(permit)?;
         }
+        self.refresh_user_id();
         // A full ROLLBACK and COMMIT reach their own checks (commit() applies
         // the identity rule under the commit's own schema admission).
         if !matches!(
@@ -1310,6 +1307,12 @@ impl Session {
                 Ok((mut result, physical_partitions)) => {
                     if let Err(error) = txn.commit_statement_frame(frame_token) {
                         self.poisoned = true;
+                        return Err(error);
+                    }
+                    // The statement's catalog writes are complete: derive the
+                    // dependency edges they leave before the DDL commits.
+                    if is_ddl && let Err(error) = crate::ddl::refresh_dependency_edges(txn) {
+                        self.discard_ddl_private_txn();
                         return Err(error);
                     }
                     for (table_id, rows) in stmt_churn {

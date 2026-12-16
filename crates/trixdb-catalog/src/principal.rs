@@ -86,6 +86,9 @@ pub enum PrincipalKind {
 pub struct Principal {
     pub id: u64,
     pub kind: PrincipalKind,
+    /// Advances each time the user or role is altered (0 = written before
+    /// versions).
+    pub definition_version: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,6 +154,7 @@ pub fn encode_principal(principal: Principal) -> Vec<u8> {
         PrincipalKind::Role => 2,
     }];
     value.extend_from_slice(&principal.id.to_be_bytes());
+    value.extend_from_slice(&principal.definition_version.to_be_bytes());
     value
 }
 
@@ -162,9 +166,15 @@ pub fn decode_principal(value: &[u8]) -> Result<Principal, DbError> {
         2 => PrincipalKind::Role,
         _ => return Err(corrupt()),
     };
+    let (id, rest) = id.split_first_chunk::<8>().ok_or_else(corrupt)?;
+    let definition_version = match rest.len() {
+        0 => 0,
+        _ => u64::from_be_bytes(rest.try_into().map_err(|_| corrupt())?),
+    };
     Ok(Principal {
-        id: u64::from_be_bytes(id.try_into().map_err(|_| corrupt())?),
+        id: u64::from_be_bytes(*id),
         kind,
+        definition_version,
     })
 }
 
@@ -199,6 +209,24 @@ pub fn grant_key(grant: &GrantKey) -> Vec<u8> {
         }
     }
     key
+}
+
+/// Grant values are `[option u8][version u64 BE]`; a value written before
+/// versions is the option byte alone.
+pub fn encode_grant_value(option: bool, version: u64) -> Vec<u8> {
+    let mut value = vec![u8::from(option)];
+    value.extend_from_slice(&version.to_be_bytes());
+    value
+}
+
+pub fn decode_grant_value(value: &[u8]) -> Result<(bool, u64), DbError> {
+    let corrupt = || DbError::Storage("corrupt grant catalog entry".into());
+    let (&option, rest) = value.split_first().ok_or_else(corrupt)?;
+    let version = match rest.len() {
+        0 => 0,
+        _ => u64::from_be_bytes(rest.try_into().map_err(|_| corrupt())?),
+    };
+    Ok((option == 1, version))
 }
 
 pub fn decode_grant_key(key: &[u8]) -> Result<GrantKey, DbError> {

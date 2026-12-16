@@ -270,7 +270,7 @@ impl IndexDef {
 
 /// Kind of a table-local catalog dependency edge (G11.B). Lists are persisted
 /// with the immutable table record and published only from commit completion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DependencyKind {
     Trigger,
     Check,
@@ -282,6 +282,12 @@ pub enum DependencyKind {
 }
 
 impl DependencyKind {
+    /// Whether the edge is drawn by another catalog object rather than by the
+    /// table record itself.
+    pub fn is_external(self) -> bool {
+        matches!(self, Self::Trigger | Self::View | Self::Routine)
+    }
+
     pub fn tag(self) -> u8 {
         match self {
             Self::Trigger => 1,
@@ -485,8 +491,9 @@ impl TableDef {
 
     /// Replace one dependency edge kind from local definition records and
     /// keep the list sorted for deterministic persistence. Checks, foreign
-    /// keys and the partition spec are derivable locally; callers add
-    /// trigger/view/routine/statistics edges when those owners change.
+    /// keys and the partition spec are derived here; the DDL layer derives the
+    /// external edges once per statement. Statistics are not catalog records:
+    /// they carry the definition version they were gathered from.
     pub fn refresh_local_dependencies(&mut self) {
         self.dependencies
             .retain(|dep| !matches!(dep.kind, DependencyKind::Check | DependencyKind::ForeignKey | DependencyKind::Partition));
@@ -522,20 +529,7 @@ impl TableDef {
         self.dependencies.dedup();
     }
 
-    /// Drop one external dependency edge.
-    pub fn remove_dependency(&mut self, kind: DependencyKind, name: &str) {
-        self.dependencies
-            .retain(|existing| !(existing.kind == kind && existing.name == name));
-    }
 
-    /// Add or refresh one external dependency edge (trigger, view, routine,
-    /// statistics) without disturbing local derivations.
-    pub fn record_dependency(&mut self, dependency: ObjectDependency) {
-        self.dependencies
-            .retain(|existing| !(existing.kind == dependency.kind && existing.name == dependency.name));
-        self.dependencies.push(dependency);
-        self.refresh_local_dependencies();
-    }
 }
 
 /// Persistent definition of a read-only relational view. The defining query is
@@ -777,9 +771,9 @@ pub struct CatalogState {
     namespaces: Arc<BTreeMap<String, u64>>,
     principals: Arc<BTreeMap<String, crate::principal::Principal>>,
     /// Grant records and whether each carries its grant or admin option.
-    grants: Arc<BTreeMap<crate::principal::GrantKey, bool>>,
+    grants: Arc<BTreeMap<crate::principal::GrantKey, (bool, u64)>>,
     /// Table/view/column comments (`COMMENT ON TABLE / COLUMN`).
-    comments: Arc<BTreeMap<CommentTarget, String>>,
+    comments: Arc<BTreeMap<CommentTarget, (String, u64)>>,
     /// Oracle synonyms (`CREATE [OR REPLACE] [PUBLIC] SYNONYM`).
     synonyms: Arc<BTreeMap<(String, String), Arc<SynonymDef>>>,
     /// Stored procedures, functions, packages and triggers.
@@ -807,7 +801,32 @@ impl CatalogState {
         &self.statistics
     }
 
-    pub fn with_forked_statistics(&self) -> Self {
+    /// The first kind of persisted object in which the two cuts differ.
+    /// Generation, statistics and compiled caches are not persisted.
+    pub fn contents_difference(&self, other: &CatalogState) -> Option<&'static str> {
+        [
+            ("tables", self.tables == other.tables),
+            ("views", self.views == other.views),
+            ("sequences", self.sequences == other.sequences),
+            ("partitions", self.partitions == other.partitions),
+            ("namespaces", self.namespaces == other.namespaces),
+            ("principals", self.principals == other.principals),
+            ("grants", self.grants == other.grants),
+            ("comments", self.comments == other.comments),
+            ("synonyms", self.synonyms == other.synonyms),
+            ("program units", self.program_units == other.program_units),
+            ("table extras", self.table_extras == other.table_extras),
+        ]
+        .into_iter()
+        .find_map(|(kind, same)| (!same).then_some(kind))
+    }
+
+    /// This cut for an independent engine (memory template and its forks).
+    /// The immutable definition maps stay shared. Everything that can be
+    /// filled or mutated after publication is private to the result:
+    /// statistics, the trigger index, parsed view and default text, and the
+    /// compiled slot each program unit owns.
+    pub fn forked(&self) -> Self {
         Self {
             tables: self.tables.clone(),
             views: self.views.clone(),
@@ -818,12 +837,18 @@ impl CatalogState {
             grants: self.grants.clone(),
             comments: self.comments.clone(),
             synonyms: self.synonyms.clone(),
-            program_units: self.program_units.clone(),
+            program_units: Arc::new(
+                self.program_units
+                    .iter()
+                    // A cloned unit starts with an empty compiled slot.
+                    .map(|(key, unit)| (key.clone(), Arc::new(unit.as_ref().clone())))
+                    .collect(),
+            ),
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::new(self.statistics.fork_snapshot()),
-            unit_index: Arc::clone(&self.unit_index),
-            definitions: Arc::clone(&self.definitions),
+            unit_index: Arc::default(),
+            definitions: Arc::default(),
         }
     }
 
@@ -941,7 +966,17 @@ impl CatalogState {
 
     /// Every grant with whether it carries its grant or admin option.
     pub fn grants(&self) -> impl Iterator<Item = (&crate::principal::GrantKey, bool)> + '_ {
-        self.grants.iter().map(|(grant, option)| (grant, *option))
+        self.grants.iter().map(|(grant, (option, _))| (grant, *option))
+    }
+
+    /// Definition version of one grant record (0 = written before versions).
+    pub fn grant_version(&self, grant: &crate::principal::GrantKey) -> Option<u64> {
+        self.grants.get(grant).map(|(_, version)| *version)
+    }
+
+    /// Definition version of one comment record (0 = written before versions).
+    pub fn comment_version(&self, target: &CommentTarget) -> Option<u64> {
+        self.comments.get(target).map(|(_, version)| *version)
     }
 
     /// Every registered namespace in stable id-allocation order.
@@ -1011,7 +1046,7 @@ impl CatalogState {
                 schema: schema.to_string(),
                 table: table.to_string(),
             })
-            .map(String::as_str)
+            .map(|(text, _)| text.as_str())
     }
 
     /// Comment recorded via `COMMENT ON COLUMN`, if any.
@@ -1022,12 +1057,12 @@ impl CatalogState {
                 table: table.to_string(),
                 column: column.to_string(),
             })
-            .map(String::as_str)
+            .map(|(text, _)| text.as_str())
     }
 
     /// Every recorded table/view/column comment.
     pub fn comments(&self) -> impl Iterator<Item = (&CommentTarget, &str)> + '_ {
-        self.comments.iter().map(|(k, v)| (k, v.as_str()))
+        self.comments.iter().map(|(k, (text, _))| (k, text.as_str()))
     }
 
     /// Exact synonym entry in `schema`, if present.
@@ -1255,15 +1290,12 @@ impl Catalog {
         for (key, value) in scan_prefix(txn, 0, &[crate::principal::META_GRANT])? {
             grants.insert(
                 crate::principal::decode_grant_key(&key)?,
-                value.first() == Some(&1),
+                crate::principal::decode_grant_value(&value)?,
             );
         }
         let mut comments = BTreeMap::new();
         for (key, value) in scan_prefix(txn, 0, &[META_COMMENT_CATALOG])? {
-            let target = decode_comment_key(&key)?;
-            let text = String::from_utf8(value)
-                .map_err(|_| DbError::Storage("corrupt comment catalog entry".into()))?;
-            comments.insert(target, text);
+            comments.insert(decode_comment_key(&key)?, decode_comment_value(&value)?);
         }
         let mut synonyms = BTreeMap::new();
         for (key, value) in scan_prefix(txn, 0, &[META_SYNONYM_CATALOG])? {
@@ -1315,7 +1347,7 @@ impl Catalog {
     pub fn from_pinned_state(state: Arc<CatalogState>) -> Self {
         let generation = state.generation;
         Self {
-            state: Arc::new(RwLock::new(Arc::new(state.with_forked_statistics()))),
+            state: Arc::new(RwLock::new(Arc::new(state.forked()))),
             next_generation: Arc::new(AtomicU64::new(generation + 1)),
         }
     }
@@ -1470,6 +1502,15 @@ pub fn persist_table(txn: &mut Transaction, table: &TableDef) -> Result<(), DbEr
         record.id.to_be_bytes().to_vec(),
     );
     Ok(())
+}
+
+/// Rewrite a table record for a change to its derived dependency edges only:
+/// the definition, and so its version, is unchanged.
+pub fn persist_table_dependencies(txn: &mut Transaction, table: &TableDef) {
+    let mut record = table.clone();
+    record.refresh_local_dependencies();
+    let payload = crate::catalog_codec::encode_table(&record);
+    txn.put(0, key_codec::meta_table_catalog_key(record.id), payload);
 }
 
 pub fn delete_table_catalog_entry(txn: &mut Transaction, table: &TableDef) {
@@ -1634,21 +1675,56 @@ fn decode_comment_key(key: &[u8]) -> Result<CommentTarget, DbError> {
     }
 }
 
+/// Comment values are `[0xFF][version u64 BE][text]`. 0xFF never starts
+/// UTF-8, so a bare-text record written before versions is still read.
+const COMMENT_VERSIONED: u8 = 0xFF;
+
+fn decode_comment_value(value: &[u8]) -> Result<(String, u64), DbError> {
+    let corrupt = || DbError::Storage("corrupt comment catalog entry".into());
+    let (version, text) = match value.split_first() {
+        Some((&COMMENT_VERSIONED, rest)) => {
+            let (version, text) = rest.split_first_chunk::<8>().ok_or_else(corrupt)?;
+            (u64::from_be_bytes(*version), text)
+        }
+        _ => (0, value),
+    };
+    let text = String::from_utf8(text.to_vec()).map_err(|_| corrupt())?;
+    Ok((text, version))
+}
+
+/// Write `comment` on `target` with the next version; empty text removes it.
+fn persist_comment(
+    txn: &mut Transaction,
+    target: &CommentTarget,
+    comment: &str,
+) -> Result<(), DbError> {
+    let key = comment_catalog_key(target);
+    if comment.is_empty() {
+        txn.delete(0, key);
+        return Ok(());
+    }
+    let previous = match txn.get(0, &key)? {
+        Some(value) => decode_comment_value(&value)?.1,
+        None => 0,
+    };
+    let mut value = vec![COMMENT_VERSIONED];
+    value.extend_from_slice(&next_definition_version(previous).to_be_bytes());
+    value.extend_from_slice(comment.as_bytes());
+    txn.put(0, key, value);
+    Ok(())
+}
+
 pub fn persist_table_comment(
     txn: &mut Transaction,
     schema: &str,
     table: &str,
     comment: &str,
-) {
-    let key = comment_catalog_key(&CommentTarget::Table {
+) -> Result<(), DbError> {
+    let target = CommentTarget::Table {
         schema: schema.to_string(),
         table: table.to_string(),
-    });
-    if comment.is_empty() {
-        txn.delete(0, key);
-    } else {
-        txn.put(0, key, comment.as_bytes().to_vec());
-    }
+    };
+    persist_comment(txn, &target, comment)
 }
 
 pub fn persist_column_comment(
@@ -1657,16 +1733,30 @@ pub fn persist_column_comment(
     table: &str,
     column: &str,
     comment: &str,
-) {
+) -> Result<(), DbError> {
+    let target = CommentTarget::Column {
+        schema: schema.to_string(),
+        table: table.to_string(),
+        column: column.to_string(),
+    };
+    persist_comment(txn, &target, comment)
+}
+
+/// The column comment visible to `txn`, uncommitted writes included.
+pub fn read_column_comment(
+    txn: &Transaction,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Result<Option<String>, DbError> {
     let key = comment_catalog_key(&CommentTarget::Column {
         schema: schema.to_string(),
         table: table.to_string(),
         column: column.to_string(),
     });
-    if comment.is_empty() {
-        txn.delete(0, key);
-    } else {
-        txn.put(0, key, comment.as_bytes().to_vec());
+    match txn.get(0, &key)? {
+        Some(value) => Ok(Some(decode_comment_value(&value)?.0)),
+        None => Ok(None),
     }
 }
 
@@ -2217,7 +2307,7 @@ pub enum CatalogDiffOp {
     DropNamespace(String),
     PutPrincipal(String, crate::principal::Principal),
     DropPrincipal(String),
-    PutGrant(crate::principal::GrantKey, bool),
+    PutGrant(crate::principal::GrantKey, bool, u64),
     DropGrant(crate::principal::GrantKey),
     PutTable(Arc<TableDef>),
     DropTable(u32),
@@ -2227,7 +2317,7 @@ pub enum CatalogDiffOp {
     DropSequence(String, String),
     PutPartition(u32, PartitionMeta),
     DropPartition(u32, u64),
-    PutComment(CommentTarget, String),
+    PutComment(CommentTarget, String, u64),
     DropComment(CommentTarget),
     PutSynonym(Arc<SynonymDef>),
     DropSynonym(String, String),
@@ -2344,7 +2434,8 @@ impl CatalogDiff {
                 let grant = crate::principal::decode_grant_key(key)?;
                 diff.ops.push(match op {
                     trixdb_storage::WriteOp::Put(payload) => {
-                        CatalogDiffOp::PutGrant(grant, payload.first() == Some(&1))
+                        let (option, version) = crate::principal::decode_grant_value(payload)?;
+                        CatalogDiffOp::PutGrant(grant, option, version)
                     }
                     trixdb_storage::WriteOp::Delete => CatalogDiffOp::DropGrant(grant),
                 });
@@ -2370,10 +2461,9 @@ impl CatalogDiff {
                 let target = decode_comment_key(key)?;
                 match op {
                     trixdb_storage::WriteOp::Put(payload) => {
-                        let text = String::from_utf8(payload.clone()).map_err(|_| {
-                            DbError::Storage("staged comment decode: invalid UTF-8".into())
-                        })?;
-                        diff.ops.push(CatalogDiffOp::PutComment(target, text));
+                        let (text, version) = decode_comment_value(payload)?;
+                        diff.ops
+                            .push(CatalogDiffOp::PutComment(target, text, version));
                     }
                     trixdb_storage::WriteOp::Delete => {
                         diff.ops.push(CatalogDiffOp::DropComment(target));
@@ -2517,14 +2607,14 @@ impl CatalogDiff {
                 CatalogDiffOp::DropPrincipal(name) => {
                     Arc::make_mut(&mut principals).remove(name);
                 }
-                CatalogDiffOp::PutGrant(grant, option) => {
-                    Arc::make_mut(&mut grants).insert(grant.clone(), *option);
+                CatalogDiffOp::PutGrant(grant, option, version) => {
+                    Arc::make_mut(&mut grants).insert(grant.clone(), (*option, *version));
                 }
                 CatalogDiffOp::DropGrant(grant) => {
                     Arc::make_mut(&mut grants).remove(grant);
                 }
-                CatalogDiffOp::PutComment(target, text) => {
-                    Arc::make_mut(&mut comments).insert(target.clone(), text.clone());
+                CatalogDiffOp::PutComment(target, text, version) => {
+                    Arc::make_mut(&mut comments).insert(target.clone(), (text.clone(), *version));
                 }
                 CatalogDiffOp::DropComment(target) => {
                     Arc::make_mut(&mut comments).remove(target);
@@ -2706,6 +2796,7 @@ mod shared_maps {
             crate::principal::Principal {
                 id: 1,
                 kind: crate::principal::PrincipalKind::User,
+                definition_version: 1,
             },
         );
         live.generation = 7;
@@ -2719,5 +2810,109 @@ mod shared_maps {
         let copy = live.clone();
         assert!(Arc::ptr_eq(&copy.principals, &live.principals));
         assert!(Arc::ptr_eq(&copy.tables, &live.tables));
+    }
+}
+
+/// Byte fixtures of persisted records, written out by hand so that they do not
+/// follow the encoders (G11.A).
+#[cfg(test)]
+mod record_fixtures {
+    use super::*;
+    use crate::catalog_codec::{
+        decode_column, decode_program_unit, decode_sequence, decode_view,
+    };
+    use trixdb_core::{Domain, DomainProvenance, Value};
+
+    /// A column as the interrupted format wrote it: tag 7 declaration, no
+    /// typed domain.
+    const COLUMN_TAG7: &[u8] = b"\x01\x00\x00\x00\x01N\
+        \x02\x00\x00\x00\x01\x02\
+        \x03\x00\x00\x00\x01\x01\
+        \x04\x00\x00\x00\x01\x00\
+        \x07\x00\x00\x00\x07tinyint";
+
+    const VIEW: &[u8] = b"\x01\x02\
+        \x01\x00\x00\x00\x04\x00\x00\x00\x09\
+        \x02\x00\x00\x00\x01S\
+        \x03\x00\x00\x00\x01V\
+        \x04\x00\x00\x00\x08SELECT 1\
+        \x05\x00\x00\x00\x04\x00\x00\x00\x00\
+        \x06\x00\x00\x00\x12\x01\x00\x00\x00\x01\x01\x02\x00\x00\x00\x01S\x03\x00\x00\x00\x01\x01";
+
+    const SEQUENCE: &[u8] = b"\x01\x03\
+        \x01\x00\x00\x00\x04\x00\x00\x00\x03\
+        \x02\x00\x00\x00\x01S\
+        \x03\x00\x00\x00\x01Q\
+        \x04\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05\
+        \x05\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x02\
+        \x08\x00\x00\x00\x01\x00";
+
+    const PROGRAM_UNIT: &[u8] = b"TXPU\x01\
+        \x01\x00\x00\x00\x12\x01\x00\x00\x00\x01\x01\x02\x00\x00\x00\x01S\x03\x00\x00\x00\x01\x01\
+        \x02\x00\x00\x00\x01\x01\
+        \x03\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x2a\
+        \x04\x00\x00\x00\x03src";
+
+    /// Row `(1, 'a', NULL)` in both row formats.
+    const ROW_V1: &[u8] = b"\x01\x03\x02\x02\x05\x01a\x00";
+    const ROW_V2: &[u8] = b"\x02\x03\x00\
+        \x00\x00\x00\x00\x02\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\
+        \x02\x02\x05\x01a\x00";
+
+    #[test]
+    fn tagged_records_decode_from_fixed_bytes() {
+        let column = decode_column(COLUMN_TAG7).unwrap();
+        assert_eq!(column.domain, Domain::signed(8).unwrap());
+        assert_eq!(column.domain_provenance, DomainProvenance::Declaration);
+
+        let view = decode_view(VIEW).unwrap();
+        assert_eq!((view.id, view.query_sql.as_str()), (9, "SELECT 1"));
+        assert_eq!(view.definition_version, 0);
+
+        let sequence = decode_sequence(SEQUENCE).unwrap();
+        assert_eq!((sequence.id, sequence.start, sequence.increment), (3, 5, 2));
+        assert_eq!(sequence.definition_version, 0);
+
+        let unit =
+            decode_program_unit(PROGRAM_UNIT, "S", ProgramUnitKind::Procedure, "P").unwrap();
+        assert_eq!((unit.owner_id, unit.source.as_str()), (42, "src"));
+        let legacy =
+            decode_program_unit(b"src", "S", ProgramUnitKind::Procedure, "P").unwrap();
+        assert_eq!((legacy.owner_id, legacy.definition_version), (0, 0));
+
+        for row in [ROW_V1, ROW_V2] {
+            assert_eq!(
+                key_codec::decode_row(row).unwrap(),
+                vec![Value::Int64(1), Value::Varchar("a".into()), Value::Null]
+            );
+        }
+    }
+
+    #[test]
+    fn plain_records_decode_with_and_without_a_version() {
+        let synonym = decode_synonym_entry(b"\x20S\x00N", b"T\x00U").unwrap();
+        assert_eq!((synonym.target_name.as_str(), synonym.definition_version), ("U", 0));
+        let synonym =
+            decode_synonym_entry(b"\x20S\x00N", b"T\x00U\x00\x00\x00\x00\x00\x00\x00\x00\x02")
+                .unwrap();
+        assert_eq!((synonym.target_name.as_str(), synonym.definition_version), ("U", 2));
+
+        let principal =
+            crate::principal::decode_principal(b"\x01\x00\x00\x00\x00\x00\x00\x00\x07").unwrap();
+        assert_eq!((principal.id, principal.definition_version), (7, 0));
+        assert!(crate::principal::decode_principal(b"\x01\x00\x00").is_err());
+
+        let grant = crate::principal::decode_grant_key(
+            b"\x1d\x00\x00\x00\x00\x00\x00\x00\x07\xff\xff\xff\xff\xff\xff\xff\xff\x01CREATE TABLE",
+        )
+        .unwrap();
+        assert_eq!(grant.grantee, 7);
+        assert_eq!(crate::principal::decode_grant_value(b"\x01").unwrap(), (true, 0));
+
+        assert_eq!(decode_comment_value(b"hello").unwrap(), ("hello".into(), 0));
+        assert_eq!(
+            decode_comment_value(b"\xff\x00\x00\x00\x00\x00\x00\x00\x03hi").unwrap(),
+            ("hi".into(), 3)
+        );
     }
 }

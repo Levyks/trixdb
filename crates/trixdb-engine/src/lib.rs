@@ -9,6 +9,7 @@
 //! - `trixdb-dialect-oracle` & `trixdb-dialect-mysql` (frontends, through `trixdb-sql`)
 
 pub mod classify;
+mod upgrade;
 
 use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::{Storage, Transaction};
@@ -19,8 +20,11 @@ pub use trixdb_core::{Scope, ScopeId, TxnState};
 // Re-export the engine runtime types owned by the engine layer.
 pub use trixdb_catalog::{
     CatalogHeader, CatalogInspection, CatalogState, CreationContext, FeatureBits, RightsPolicy,
-    inspect_catalog, upgrade_catalog_copy,
+    inspect_catalog,
 };
+pub use upgrade::upgrade_database_catalog;
+#[cfg(feature = "redb")]
+pub use upgrade::{inspect_database_directory, upgrade_database_directory};
 pub use trixdb_ir::controls::{PlanControls, PlanInstrumentation, PlanStats};
 pub use trixdb_ir::{EvalCtx, Plan, Program, RuntimeSlotFrame, Validity};
 pub use trixdb_sql::auth::{
@@ -74,10 +78,3 @@ pub fn inspect_database_catalog(storage: &Storage) -> Result<CatalogInspection, 
     trixdb_catalog::inspect_catalog(storage)
 }
 
-/// Perform a copy-based non-destructive catalog upgrade through `trixdb-catalog` (G11.C).
-pub fn upgrade_database_catalog(
-    source: &Storage,
-    dest: &Storage,
-) -> Result<CatalogInspection, DbError> {
-    trixdb_catalog::upgrade_catalog_copy(source, dest)
-}

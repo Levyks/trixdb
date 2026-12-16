@@ -17,7 +17,8 @@ pub use values::*;
 pub use crate::scan::ScanExec;
 pub use crate::volcano::{
     Executor, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup,
-    UsingCoalesceExec, collect, compare_values_for_sort, estimate_row_bytes, coerce_key_row,
+    UsingCoalesceExec, collect, compare_keys_for_sort, compare_values_for_sort, sort_domain, estimate_row_bytes,
+    coerce_key_row,
     hash_key_position, hash_key_row, key_domains_for_types, key_position_eq, key_rows_equal,
     FxHashMap, FxHasher,
 };

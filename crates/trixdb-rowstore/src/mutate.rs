@@ -403,6 +403,15 @@ fn write_row_and_indexes_impl(
     Ok(())
 }
 
+/// Every partition-zero guard key `row` claims.
+pub fn constraint_guard_keys(table: &TableDef, row: &[Value]) -> Result<Vec<Vec<u8>>, DbError> {
+    let mut keys: Vec<Vec<u8>> = partitioned_user_primary_key_guard(table, row)?
+        .into_iter()
+        .collect();
+    keys.extend(unique_index_guards(table, row)?.into_iter().map(|(key, _)| key));
+    Ok(keys)
+}
+
 fn unique_index_guards<'a>(
     table: &'a TableDef,
     row: &[Value],

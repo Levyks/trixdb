@@ -108,7 +108,11 @@ pub fn gather(
             (column, stats)
         })
         .collect();
-    Ok(TableStats { rows, columns })
+    Ok(TableStats {
+        definition_version: table.definition_version,
+        rows,
+        columns,
+    })
 }
 
 #[cfg(test)]
@@ -133,6 +137,7 @@ mod tests {
         store.publish(
             1,
             TableStats {
+                definition_version: 1,
                 rows: 1000,
                 columns: HashMap::new(),
             },

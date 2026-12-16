@@ -86,6 +86,9 @@ pub(crate) enum VirtualTable {
     UserSynonyms,
     AllSynonyms,
     DbaSynonyms,
+    UserDependencies,
+    AllDependencies,
+    DbaDependencies,
     UserTriggers,
     AllTriggers,
     DbaTriggers,
@@ -122,6 +125,7 @@ impl VirtualTable {
             | Self::UserTabComments
             | Self::UserColComments
             | Self::UserSynonyms
+            | Self::UserDependencies
             | Self::UserTriggers
             | Self::UserSource => ViewScope::User,
             Self::DbaTables
@@ -140,6 +144,7 @@ impl VirtualTable {
             | Self::DbaTabComments
             | Self::DbaColComments
             | Self::DbaSynonyms
+            | Self::DbaDependencies
             | Self::DbaTriggers
             | Self::DbaSource => ViewScope::Dba,
             _ => ViewScope::All,
@@ -209,6 +214,9 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
         "ALL_COL_COMMENTS" => Some(VirtualTable::AllColComments),
         "DBA_COL_COMMENTS" => Some(VirtualTable::DbaColComments),
         "USER_SYNONYMS" => Some(VirtualTable::UserSynonyms),
+        "USER_DEPENDENCIES" => Some(VirtualTable::UserDependencies),
+        "ALL_DEPENDENCIES" => Some(VirtualTable::AllDependencies),
+        "DBA_DEPENDENCIES" => Some(VirtualTable::DbaDependencies),
         "ALL_SYNONYMS" => Some(VirtualTable::AllSynonyms),
         "DBA_SYNONYMS" => Some(VirtualTable::DbaSynonyms),
         "USER_TRIGGERS" => Some(VirtualTable::UserTriggers),
@@ -357,6 +365,19 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
                 &["SYNONYM_NAME", "TABLE_OWNER", "TABLE_NAME", "DB_LINK"],
             )
         }
+        VirtualTable::UserDependencies
+        | VirtualTable::AllDependencies
+        | VirtualTable::DbaDependencies => owned_columns(
+            all,
+            "OWNER",
+            &[
+                "NAME",
+                "TYPE",
+                "REFERENCED_OWNER",
+                "REFERENCED_NAME",
+                "REFERENCED_TYPE",
+            ],
+        ),
         VirtualTable::UserTriggers | VirtualTable::AllTriggers | VirtualTable::DbaTriggers => {
             owned_columns(
                 all,
@@ -795,6 +816,56 @@ fn owned_row(all: bool, owner: &str, values: [Option<&str>; 3]) -> Row {
             .map(|value| value.map_or(Value::Null, |text| Value::Varchar(text.to_string())))
             .collect(),
     )
+}
+
+/// The view, trigger and routine dependencies the tables record. `USER_`
+/// lists the current user's dependent objects, `ALL_` those on visible tables.
+fn dependency_rows(
+    view: VirtualTable,
+    catalog: &CatalogState,
+    user: &str,
+    access: Option<&Access<'_>>,
+) -> Vec<Row> {
+    let scope = view.scope();
+    let tables: Vec<Arc<TableDef>> = match scope {
+        ViewScope::All => visible_tables(catalog, scope, user, access),
+        ViewScope::User | ViewScope::Dba => catalog.tables().cloned().collect(),
+    };
+    let mut rows = Vec::new();
+    for table in tables {
+        for edge in table.dependencies.iter().filter(|edge| edge.kind.is_external()) {
+            let (kind, qualified) = match edge.kind {
+                crate::catalog::DependencyKind::View => ("VIEW", edge.name.as_str()),
+                crate::catalog::DependencyKind::Trigger => ("TRIGGER", edge.name.as_str()),
+                _ => match edge.name.rsplit_once(' ') {
+                    Some(parts) => parts,
+                    None => continue,
+                },
+            };
+            let Some((owner, name)) = qualified.split_once('.') else {
+                continue;
+            };
+            if scope == ViewScope::User && owner != user {
+                continue;
+            }
+            let cells = [
+                name,
+                kind,
+                table.schema.as_str(),
+                table.name.as_str(),
+                "TABLE",
+            ];
+            rows.push(Row::new(
+                view.includes_owner()
+                    .then_some(owner)
+                    .into_iter()
+                    .chain(cells)
+                    .map(|text| Value::Varchar(text.to_string()))
+                    .collect(),
+            ));
+        }
+    }
+    rows
 }
 
 /// The stored program units a dictionary scope shows. Execute privileges on
@@ -1556,6 +1627,11 @@ impl OracleCursor {
                     static_rows.push(row);
                 }
             }
+            VirtualTable::UserDependencies
+            | VirtualTable::AllDependencies
+            | VirtualTable::DbaDependencies => {
+                static_rows.extend(dependency_rows(table, catalog, user, access_ref));
+            }
             VirtualTable::UserTables
             | VirtualTable::AllTables
             | VirtualTable::DbaTables
@@ -1737,6 +1813,9 @@ impl OracleCursor {
             | VirtualTable::UserSynonyms
             | VirtualTable::AllSynonyms
             | VirtualTable::DbaSynonyms
+            | VirtualTable::UserDependencies
+            | VirtualTable::AllDependencies
+            | VirtualTable::DbaDependencies
             | VirtualTable::NlsSessionParameters
             | VirtualTable::GlobalName => self.static_rows.next(),
             VirtualTable::UserTables | VirtualTable::AllTables | VirtualTable::DbaTables => {

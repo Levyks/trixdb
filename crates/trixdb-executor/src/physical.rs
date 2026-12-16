@@ -7,7 +7,7 @@ use std::sync::Arc;
 use trixdb_catalog::{CatalogState, TableDef};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::numeric::NumericDomain;
-use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row};
+use trixdb_core::{ColumnMeta, DataType, DbError, Domain, PartitionMeta, Row};
 use trixdb_ir::access::{AccessPath, ProbeShape};
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, SortKey, map_bound_children};
@@ -115,7 +115,7 @@ pub enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         inner: Box<PhysicalPlan>,
         probes: Vec<BoundExpr>,
-        types: Vec<DataType>,
+        types: Vec<(DataType, Domain)>,
         negated: bool,
         needle: bool,
         fallback: BoundExpr,

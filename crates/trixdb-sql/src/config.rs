@@ -52,6 +52,7 @@ impl CreationContextExt for CreationContext {
     fn caller_binding_config(&self, caller: &LanguageState) -> LanguageState {
         LanguageState {
             user: caller.user.clone(),
+            user_id: caller.user_id,
             date_format: caller.date_format.clone(),
             timestamp_format: caller.timestamp_format.clone(),
             time_zone_minutes: caller.time_zone_minutes,
@@ -143,6 +144,9 @@ pub struct LanguageState {
     pub schema: String,
     /// Authenticated user name (`USER`).
     pub user: String,
+    /// Stable catalog id of `user` (`UID`): the principal id of an
+    /// authenticated session, else the registered namespace id, else 0.
+    pub user_id: u64,
     /// `NLS_DATE_FORMAT` and `NLS_TIMESTAMP_FORMAT`, when altered.
     pub date_format: Option<String>,
     pub timestamp_format: Option<String>,
@@ -179,6 +183,7 @@ impl LanguageState {
             dialect: config.dialect,
             schema: config.schema.clone(),
             user: config.user.clone(),
+            user_id: 0,
             date_format: None,
             timestamp_format: None,
             time_zone_minutes: 0,

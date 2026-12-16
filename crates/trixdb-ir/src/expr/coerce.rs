@@ -1,11 +1,35 @@
 //! SQL value comparison, numeric/string literal parsing, and type inference helpers.
 
-use trixdb_core::{DataType, DbError, Decimal, Value};
+use trixdb_core::{DataType, DbError, Decimal, Domain, Value};
 
 use trixdb_core::datetime::{parse_timestamp, parse_timestamp_tz};
 use trixdb_core::numeric::parse_exact_decimal;
 
 use super::BoundExpr;
+
+/// The domain a column operand is ordered in. ENUM compares by its text, so it
+/// resolves none (and building its domain would copy the member list per row).
+pub(super) fn column_domain(expr: &BoundExpr) -> Option<Domain> {
+    match expr {
+        BoundExpr::Column { data_type, .. } if !matches!(data_type, DataType::Enum { .. }) => {
+            Domain::from_data_type(data_type).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Three-valued comparison in a column's domain when both values belong to it,
+/// else under the SQL conversion rules of [`compare_sql_values`].
+pub(super) fn compare_in_domain(
+    domain: Option<&Domain>,
+    left: &Value,
+    right: &Value,
+) -> Result<Option<std::cmp::Ordering>, DbError> {
+    match domain {
+        Some(domain) if domain.orders(left, right) => domain.compare_sql(left, right),
+        _ => compare_sql_values(left, right),
+    }
+}
 
 pub fn compare_sql_values(
     left: &Value,

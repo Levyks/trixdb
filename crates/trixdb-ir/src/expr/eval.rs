@@ -7,7 +7,7 @@ use trixdb_core::{DataType, DbError, Row, Value};
 
 use crate::value::{NumericOp, coerce_value, negate_numeric, numeric_binary, value_to_display_string};
 
-use super::coerce::compare_sql_values;
+use super::coerce::{column_domain, compare_in_domain};
 use super::functions::{eval_scalar, scalar_data_type};
 use super::{AggregateFunc, AggregateSpec, BoundExpr, SequenceOp};
 
@@ -80,7 +80,12 @@ impl BoundExpr {
             Self::Binary { left, op, right } => {
                 let a = left.eval_ref_ctx(row, ctx)?;
                 let b = right.eval_ref_ctx(row, ctx)?;
-                eval_binary(&a, op, &b)
+                let domain = if op.is_comparison() {
+                    column_domain(left).or_else(|| column_domain(right))
+                } else {
+                    None
+                };
+                eval_binary_in(domain.as_ref(), &a, op, &b)
             }
             Self::IsNull { expr, negated } => {
                 let is_null = expr.eval_ref_ctx(row, ctx)?.is_null();
@@ -104,11 +109,12 @@ impl BoundExpr {
                 low,
                 high,
             } => {
+                let domain = column_domain(expr);
                 let value = expr.eval_ref_ctx(row, ctx)?;
                 let low = low.eval_ref_ctx(row, ctx)?;
                 let high = high.eval_ref_ctx(row, ctx)?;
-                let lower = compare_sql_values(&value, &low)?;
-                let upper = compare_sql_values(&value, &high)?;
+                let lower = compare_in_domain(domain.as_ref(), &value, &low)?;
+                let upper = compare_in_domain(domain.as_ref(), &value, &high)?;
                 let result = match (lower, upper) {
                     (Some(lo), Some(hi)) => {
                         Some(lo != std::cmp::Ordering::Less && hi != std::cmp::Ordering::Greater)
@@ -125,12 +131,13 @@ impl BoundExpr {
                 list,
                 negated,
             } => {
+                let domain = column_domain(expr);
                 let needle = expr.eval_ref_ctx(row, ctx)?;
                 let mut saw_null = needle.is_null();
                 let mut found = false;
                 for item in list {
                     let candidate = item.eval_ref_ctx(row, ctx)?;
-                    match compare_sql_values(&needle, &candidate)? {
+                    match compare_in_domain(domain.as_ref(), &needle, &candidate)? {
                         Some(std::cmp::Ordering::Equal) => found = true,
                         None => saw_null = true,
                         _ => {}
@@ -159,10 +166,11 @@ impl BoundExpr {
                 if candidates.is_empty() {
                     return Ok(Value::Bool(*negated));
                 }
+                let domain = column_domain(expr);
                 let needle = expr.eval_ctx(row, ctx)?;
                 let mut saw_null = needle.is_null();
                 for candidate in candidates.iter() {
-                    match compare_sql_values(&needle, candidate)? {
+                    match compare_in_domain(domain.as_ref(), &needle, candidate)? {
                         Some(std::cmp::Ordering::Equal) => return Ok(Value::Bool(!*negated)),
                         None => saw_null = true,
                         _ => {}
@@ -203,6 +211,7 @@ impl BoundExpr {
                 conditions,
                 else_result,
             } => {
+                let domain = operand.as_deref().and_then(column_domain);
                 let operand_value = operand
                     .as_ref()
                     .map(|expr| expr.eval_ctx(row, ctx))
@@ -210,7 +219,7 @@ impl BoundExpr {
                 for (condition, result) in conditions {
                     let matched = if let Some(operand_value) = &operand_value {
                         let condition = condition.eval_ctx(row, ctx)?;
-                        compare_sql_values(operand_value, &condition)?
+                        compare_in_domain(domain.as_ref(), operand_value, &condition)?
                             == Some(std::cmp::Ordering::Equal)
                     } else {
                         condition.eval_ctx(row, ctx)?.truthy() == Some(true)
@@ -388,20 +397,30 @@ pub fn eval_binary(
     op: &BinaryOp,
     right: &Value,
 ) -> Result<Value, DbError> {
+    eval_binary_in(None, left, op, right)
+}
+
+/// [`eval_binary`] with the comparison domain of a column operand.
+fn eval_binary_in(
+    domain: Option<&trixdb_core::Domain>,
+    left: &Value,
+    op: &BinaryOp,
+    right: &Value,
+) -> Result<Value, DbError> {
     use std::cmp::Ordering;
     match op {
-        BinaryOp::Eq => Ok(match compare_sql_values(left, right)? {
+        BinaryOp::Eq => Ok(match compare_in_domain(domain, left, right)? {
             Some(Ordering::Equal) => Value::Bool(true),
             Some(_) => Value::Bool(false),
             None => Value::Null,
         }),
-        BinaryOp::NotEq => Ok(match compare_sql_values(left, right)? {
+        BinaryOp::NotEq => Ok(match compare_in_domain(domain, left, right)? {
             Some(Ordering::Equal) => Value::Bool(false),
             Some(_) => Value::Bool(true),
             None => Value::Null,
         }),
         BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Lt | BinaryOp::LtEq => {
-            let Some(ordering) = compare_sql_values(left, right)? else {
+            let Some(ordering) = compare_in_domain(domain, left, right)? else {
                 return Ok(Value::Null);
             };
             let result = match op {

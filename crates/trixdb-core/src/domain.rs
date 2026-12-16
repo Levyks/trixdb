@@ -240,6 +240,16 @@ impl Domain {
                 "ENUM domain requires at least one member".into(),
             ));
         }
+        // Input matches members ignoring case and trailing spaces, so two
+        // members equal under that rule would be indistinguishable.
+        let mut seen = std::collections::HashSet::with_capacity(members.len());
+        for member in &members {
+            if !seen.insert(member.trim_end_matches(' ').to_lowercase()) {
+                return Err(DbError::TypeMismatch(format!(
+                    "ENUM member `{member}` is declared more than once"
+                )));
+            }
+        }
         Ok(Self::Enum(members))
     }
 
@@ -424,8 +434,21 @@ impl Domain {
                     Self::from_data_type(data_type)
                 }
             }
-            "char" | "varchar" | "nvarchar" | "nchar" | "text" | "tinytext" | "mediumtext"
-            | "longtext" => match data_type {
+            // The TEXT and BLOB families cap the stored byte length.
+            "tinytext" | "text" | "mediumtext" | "longtext"
+                if matches!(data_type, DataType::Varchar { .. }) =>
+            {
+                Self::text(
+                    lob_family_limit(base),
+                    LengthUnit::Bytes,
+                    Pad::None,
+                    CollationId::Binary,
+                )
+            }
+            "tinyblob" | "blob" | "mediumblob" | "longblob" if *data_type == DataType::Bytes => {
+                Self::binary(lob_family_limit(base), Pad::None)
+            }
+            "char" | "varchar" | "nvarchar" | "nchar" => match data_type {
                 DataType::Varchar { max_len } => Self::text(
                     *max_len,
                     LengthUnit::Characters,
@@ -438,8 +461,8 @@ impl Domain {
                 }
             },
             // `BINARY(n)` / `VARBINARY(n)` limits are byte counts and are
-            // enforced on assignment. `BINARY(n)` records zero-fill as its
-            // padding policy; stored bytes are kept as supplied.
+            // enforced on assignment. A shorter `BINARY(n)` value is stored
+            // zero-filled to `n` bytes.
             "binary" if *data_type == DataType::Bytes => Self::binary(
                 parse_declared_u32(&lower).or(Some(1)),
                 Pad::ZeroRight,
@@ -538,6 +561,18 @@ impl Domain {
                     Some(member) => Value::Varchar(member.clone()),
                     None => Value::Varchar(text),
                 }
+            }
+            (
+                Self::Binary {
+                    limit: Some(limit),
+                    padding: Pad::ZeroRight,
+                },
+                Value::Bytes(mut bytes),
+            ) => {
+                if bytes.len() < *limit as usize {
+                    bytes.resize(*limit as usize, 0);
+                }
+                Value::Bytes(bytes)
             }
             (_, value) => value,
         };
@@ -908,6 +943,38 @@ impl Domain {
         }
     }
 
+    /// Whether `left` and `right` are both values this domain orders itself,
+    /// so [`Self::compare_sql`] applies. Mixed families (a string against a
+    /// NUMBER column, say) follow the SQL conversion rules instead.
+    pub fn orders(&self, left: &Value, right: &Value) -> bool {
+        let member = |value: &Value| match self {
+            Self::Signed { .. }
+            | Self::Unsigned { .. }
+            | Self::Decimal { .. }
+            | Self::BinaryFloat { .. }
+            | Self::Year { .. } => matches!(
+                value,
+                Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
+            ),
+            Self::Text { .. } | Self::Uuid => matches!(value, Value::Varchar(_)),
+            Self::Binary { .. } => matches!(value, Value::Bytes(_)),
+            Self::CalendarDate | Self::DateTime { .. } => {
+                matches!(value, Value::Timestamp(_) | Value::TimestampTz { .. })
+            }
+            Self::Time { .. } => matches!(value, Value::Time(_)),
+            Self::Interval(IntervalSpec::YearToMonth { .. }) => {
+                matches!(value, Value::IntervalYm(_))
+            }
+            Self::Interval(IntervalSpec::DayToSecond { .. }) => {
+                matches!(value, Value::IntervalDs(_))
+            }
+            Self::Bool => matches!(value, Value::Bool(_)),
+            // Declaration order and document text are not value order.
+            Self::Enum(_) | Self::Json => false,
+        };
+        member(left) && member(right)
+    }
+
     /// Transitive numeric comparison domain for grouping, distinct, and joins.
     ///
     /// Declaration domains stay distinct from this operation domain. Mixed
@@ -1002,6 +1069,17 @@ impl Domain {
             return collation_cmp(*collation, a, b) == Ordering::Equal;
         }
         crate::numeric::opaque_key_eq(left, right)
+    }
+}
+
+/// Byte cap of a MySQL TEXT or BLOB family member.
+fn lob_family_limit(base: &str) -> Option<u32> {
+    match base {
+        "tinytext" | "tinyblob" => Some(u8::MAX as u32),
+        "text" | "blob" => Some(u16::MAX as u32),
+        "mediumtext" | "mediumblob" => Some((1 << 24) - 1),
+        "longtext" | "longblob" => Some(u32::MAX),
+        _ => None,
     }
 }
 
@@ -1252,6 +1330,25 @@ pub fn probe_domain_key(data_type: &DataType, domain: &Domain, probe: &Value) ->
         }
         _ => probe.clone(),
     };
+    // A probe compares as written: padding it, or narrowing it to FLOAT32,
+    // would match rows the SQL comparison does not.
+    match (domain, &prepared) {
+        (
+            Domain::Binary {
+                limit: Some(limit),
+                padding: Pad::ZeroRight,
+            },
+            Value::Bytes(bytes),
+        ) if bytes.len() != *limit as usize => return None,
+        (
+            Domain::BinaryFloat {
+                width: FloatWidth::F32,
+                ..
+            },
+            Value::Float64(float),
+        ) if float.is_finite() && f64::from(*float as f32) != *float => return None,
+        _ => {}
+    }
     let prepared = domain.normalize_input("", prepared).ok()?;
     domain
         .canonical_key(&prepared)
@@ -1341,6 +1438,50 @@ mod domain_tests {
         assert!(domain.enforce("b", Value::Bytes(vec![0, 1])).is_ok());
         assert!(domain.enforce("b", Value::Bytes(vec![0, 1, 2])).is_err());
         assert!(Domain::binary(None, Pad::SpaceRight).is_err());
+    }
+
+    #[test]
+    fn duplicate_enum_members_are_refused_at_definition() {
+        assert!(Domain::enum_domain(vec!["a".into(), "b".into()]).is_ok());
+        assert!(Domain::enum_domain(vec!["a".into(), "a".into()]).is_err());
+        assert!(Domain::enum_domain(vec!["a".into(), "A ".into()]).is_err());
+    }
+
+    #[test]
+    fn binary_n_zero_fills_input_but_never_probes() {
+        let domain = Domain::from_data_type_and_declared(&DataType::Bytes, "binary(4)").unwrap();
+        assert_eq!(
+            domain.normalize_input("b", Value::Bytes(vec![7])).unwrap(),
+            Value::Bytes(vec![7, 0, 0, 0])
+        );
+        assert!(domain.normalize_input("b", Value::Bytes(vec![0; 5])).is_err());
+        assert_eq!(
+            probe_domain_key(&DataType::Bytes, &domain, &Value::Bytes(vec![7])),
+            None
+        );
+        assert_eq!(
+            probe_domain_key(&DataType::Bytes, &domain, &Value::Bytes(vec![7, 0, 0, 0])),
+            Some(Value::Bytes(vec![7, 0, 0, 0]))
+        );
+    }
+
+    #[test]
+    fn text_and_blob_families_cap_bytes() {
+        let text = |declared: &str| {
+            Domain::from_data_type_and_declared(&DataType::Varchar { max_len: None }, declared)
+                .unwrap()
+        };
+        let tiny = text("tinytext");
+        assert!(tiny.enforce("t", Value::Varchar("x".repeat(255))).is_ok());
+        assert!(tiny.enforce("t", Value::Varchar("x".repeat(256))).is_err());
+        // Bytes, not characters.
+        assert!(tiny.enforce("t", Value::Varchar("é".repeat(128))).is_err());
+        let plain = text("text");
+        assert!(plain.enforce("t", Value::Varchar("x".repeat(65_535))).is_ok());
+        assert!(plain.enforce("t", Value::Varchar("x".repeat(65_536))).is_err());
+        let blob = Domain::from_data_type_and_declared(&DataType::Bytes, "tinyblob").unwrap();
+        assert!(blob.enforce("b", Value::Bytes(vec![0; 255])).is_ok());
+        assert!(blob.enforce("b", Value::Bytes(vec![0; 256])).is_err());
     }
 
     #[test]
