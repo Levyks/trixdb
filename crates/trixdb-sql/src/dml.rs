@@ -1959,12 +1959,19 @@ fn order_and_limit<T>(
             .collect::<Result<Vec<_>, _>>()?;
         keyed.push((keys, item));
     }
+    let domains: Vec<_> = order
+        .iter()
+        .map(|(expr, _)| trixdb_executor::operators::sort_domain(&expr.data_type()))
+        .collect();
     keyed.sort_by(|a, b| {
         for (at, (_, descending)) in order.iter().enumerate() {
-            let mut ordering = a.0[at].cmp_sort(&b.0[at], true);
-            if *descending {
-                ordering = ordering.reverse();
-            }
+            let ordering = trixdb_executor::operators::compare_keys_for_sort(
+                domains[at].as_ref(),
+                &a.0[at],
+                &b.0[at],
+                *descending,
+                !*descending,
+            );
             if ordering != std::cmp::Ordering::Equal {
                 return ordering;
             }

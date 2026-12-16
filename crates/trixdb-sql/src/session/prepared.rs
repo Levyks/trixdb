@@ -611,7 +611,10 @@ impl Session {
                 )
                 .map(Arc::new);
                 // Also kept beside a direct path, for the values it declines.
-                let program = QueryProgram::compile_body(query, &ctx, &usage)?.map(Arc::new);
+                let program = {
+                    let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Lowering);
+                    QueryProgram::compile_body(query, &ctx, &usage)?.map(Arc::new)
+                };
                 // The probe context carries no instrumentation.
                 let stats = &self.instrumentation.stats;
                 let counter = if program.is_some() {

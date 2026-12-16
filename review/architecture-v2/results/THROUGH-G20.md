@@ -2,19 +2,20 @@
 
 [Current plan](../THROUGH-G20.md) · [Production paths](INTEGRATION.md) · [Opening record](RECOVERY-G04.md) · [Extraction map](EXTRACTION-MAP.md)
 
-**Resume here** — Source pass closed at the revision that adds this line (code at `e115b7c`). 34 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `98d81f4` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
+**Resume here** — Source pass closed at `e115b7c`, then `round2-ir`, `round2-storage` and `round2-wire` were merged and reconciled. 45 of 70 checked; **nothing has been compiled or run**. First stabilization action: regenerate both stale lockfiles, then type-check the workspace with `--all-targets` and `test-support` through the watchdog. Pre-G08 revision `b773fc0`; sibling `../tnswire` on `trixdb-v2` at `c484b19` (required, not pushed). Details in [Final state](#final-state-of-the-source-pass).
 
 ## Final state of the source pass
 
 **Nothing in this campaign was compiled, built, formatted, tested, benchmarked, served or checked by script.** A checked box means implemented, reached from a production caller and read in source. It is not runtime evidence. The per-assignment reports in [reports](reports/) are kept as claims; where they disagree with a box or a gap line, this record decides.
 
-- **Checked.** 34 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 16 of the other 52: G05.B, G12.A-D, G17.A, G17.D, G18.A, G18.B, G19.C, G19.D, G20.A, F1-F4.
-- **Reopened from the `cd6c484` handoff.** G05.C, G11.C, G18.C, G19.B, G20.C.
+- **Checked.** 45 of 70: the 18 earlier approvals (R1, 3A-3D, 4A-4E in [RECOVERY-G04](RECOVERY-G04.md); G06.A-D, G08.A, G09.A-C here) and 27 of the other 52: G05.A-C, G07.D, G10.A-C, G11.A-D, G12.A-D, G17.A, G17.D, G18.A, G18.B, G19.C, G19.D, G20.A, G20.C, F1-F4.
+- **Still open from the `cd6c484` handoff.** G18.C, G19.B. G05.C, G11.C and G20.C were closed by the second round.
+- **Merge review.** G07.B (no span on the TNS socket write) and G20.B (LOB locators for compact thin clients only) are unchecked; see their gap lines.
 - **Earlier approvals.** None reopened. G09.C needed a repair (e115b7c). The 4x and G06 approvals were not re-reviewed line by line.
 - **Pre-G08 revision.** `b773fc0`, with `bench/patches/build-fix-principal-name.patch` and `bench/patches/tools/pre-g08-api.patch`; never built.
-- **Sibling.** `../tnswire`, local branch `trixdb-v2`, commit `98d81f4` required (`ServerConfig::write_timeout`, unarmed `CancelToken`). Clean and not pushed.
-- **Lockfiles.** `Cargo.lock` and `bench/Cargo.lock` do not match the manifests (new crates and dependency edges), so `--locked` commands fail until they are regenerated.
-- **Unresolved risks.** (1) No code since `6e61bfe` has been type-checked, so expect compile errors in several crates, most likely around moved modules, async `Send` bounds and borrows. (2) Behavior changes unconfirmed against vendors: `MERGE`/`INSERT ALL` fire triggers, parent-key `UPDATE` no longer cascades deletes, defaults and views follow the caller's NLS settings, views bind as templates. (3) `Domain::enforce` refuses values the old code passed through; reopen of existing data is unexercised. (4) The catalog copy upgrade is not fit for real data. (5) `graph-exceptions.json` is unverified. (6) Partitioned inserts repeat partition creation per row (known engine defect).
+- **Sibling.** `../tnswire`, local branch `trixdb-v2`, commit `c484b19` required (LOB locators and chunked reads; includes `98d81f4`, `ServerConfig::write_timeout` and unarmed `CancelToken`). Not pushed.
+- **Lockfiles.** `Cargo.lock` and `bench/Cargo.lock` do not match the manifests (new crates, dependency edges and the vendored `vendor/opensrv-mysql` path dependency), so `--locked` commands fail until they are regenerated.
+- **Unresolved risks.** (1) No code since `6e61bfe` has been type-checked, so expect compile errors in several crates, most likely around moved modules, async `Send` bounds and borrows. (2) Behavior changes unconfirmed against vendors: `MERGE`/`INSERT ALL` fire triggers, parent-key `UPDATE` no longer cascades deletes, defaults and views follow the caller's NLS settings, views bind as templates. (3) `Domain::enforce` refuses values the old code passed through; reopen of existing data is unexercised. (4) The catalog copy upgrade builds the whole copy in one in-memory transaction, so a store larger than memory cannot be upgraded; it has never run on a real store. (5) `graph-exceptions.json` is unverified. (6) Partitioned inserts repeat partition creation per row (known engine defect). (7) The round-two merge was reconciled by reading only: the statement registries charge an estimate against a 16 MiB default.
 - **First stabilization action.** Regenerate the lockfiles, then a watchdog-wrapped workspace type-check of all targets with `test-support`, then the `trixdb-sql` integration binaries including `g09_vendor_guard`, then both server crates with the sibling above. Keep the three round lines OPEN until those pass.
 
 ## Checkpoint handoff at `cd6c484` (history, superseded by the final state)
@@ -100,10 +101,10 @@ Items that need a live reference run before they can be claimed; until then they
   - Witness Disconnected, a schema or NLS change would run an old plan. Catalog generation stays as the conservative guard; `crates/trixdb/tests/g05_g16_validity.rs` unrun.
   - Review 9fe436b SOURCE crates/trixdb-ir/src/lib.rs BindKey
 - [x] **G05.C** Execution slots, stale handles and bounded caches
-  - Path `Session::refresh_user_id` (session open, authentication, reset, `run_admitted`, `register_namespace`) sets `LanguageState::user_id`; `capture_runtime_frame` and the `UID` binder literal read it. TNS `StatementCache` and MySQL `on_prepare` charge `Prepared::retained_bytes` against a 16 MiB ceiling.
+  - Path `Session::refresh_user_id` (session open, authentication, reset, `run_admitted`, `register_namespace`) sets `LanguageState::user_id`; `capture_runtime_frame` and the `UID` binder literal read it. TNS `StatementCache` and MySQL `on_prepare` charge `Prepared::retained_bytes` (an estimate) against `max_statement_bytes`, 16 MiB by default.
   - Previous `UID` was a hash of the user name and both server registries were capped by entries only.
-  - Witness `uid_is_the_principal_id_and_revoke_applies_to_a_shared_handle`, `statement_cache_is_bounded_by_bytes_as_well_as_entries`; unrun.
-  - Review 6feafa7 SOURCE crates/trixdb-sql/src/session/admission.rs refresh_user_id
+  - Witness `uid_is_the_principal_id_and_revoke_applies_to_a_shared_handle`, `statement_cache_is_bounded_by_bytes_as_well_as_entries`, `the_statement_cache_is_bounded_by_bytes`; unrun.
+  - Review 6feafa7, 13eb860 SOURCE crates/trixdb-sql/src/session/admission.rs refresh_user_id
 
 ## [G06 — Build the equivalence matrix](../G06.md)
 
@@ -132,11 +133,9 @@ Items that need a live reference run before they can be claimed; until then they
 
 - [ ] **G07.A** Runnable four-way baseline and pre-G08 revision
   - Gap: no baseline was run and the harness plus pre-G08 overlay has never been built against `b773fc0`.
-- [x] **G07.B** Real stage timing and allocation hooks
-  - Path `trixdb-core/src/stage.rs` (`stage-profile`, enabled by bench `instrument`) <- parse, binding, access-template compile, lowering, instantiation, `Storage::{begin_with,read_snapshot_with}` (gate wait, catalog pin, partition snapshot), overlay reads, commit queue/validation/publication/apply/completion/unlock, redb commit (sync), server row encoding and MySQL socket writes; counters for key bytes, guards, comparisons, decoded columns and raw predicates -> `bench/src/g07/rig.rs` -> `Counters::{stages,events}`. Allocation counting stays `g07/alloc.rs`.
-  - Previous Only `join-profile` phases and coarse commit counters; publication and apply timers overlapped and there were no stage spans.
-  - Witness `stage.rs::a_span_is_recorded_only_when_the_feature_is_on`, unrun. Stages nest, so shares are not additive. The TNS socket write lives in `tnswire` and has no sink span. The A/B overhead measurement is execution and was not done.
-  - Review fd2dc1a SOURCE crates/trixdb-core/src/stage.rs enter
+- [ ] **G07.B** Real stage timing and allocation hooks
+  - Gap: the TNS socket write happens inside `tnswire` and has no sink span (MySQL writes have one), so TNS wire profiles miss client delivery. Closing it needs a hook in the sibling. The A/B overhead measurement is execution and was not done.
+  - Landed `trixdb-core/src/stage.rs` (`stage-profile`, enabled by bench `instrument`) covers parse, binding, access-template compile, lowering, instantiation, gate wait, catalog pin, partition snapshot, overlay reads, the commit stages, redb sync, server row encoding and MySQL socket writes, with counters -> `bench/src/g07/rig.rs`. Stages nest, so shares are not additive (fd2dc1a).
 - [ ] **G07.C** Executable workload grid
   - Gap: no grid point has been sampled.
 - [x] **G07.D** Paired comparison and regression reporting
@@ -190,9 +189,9 @@ Items that need a live reference run before they can be claimed; until then they
   - Witness `every_assignment_path_enforces_the_declared_bounds`, `trigger_new_and_referential_actions_enforce_domains` in `crates/trixdb/tests/g10_comparison.rs`; unrun.
   - Review 11bfed9 SOURCE crates/trixdb-sql/src/expr/bind.rs normalize_literal
 - [x] **G10.C** Matching comparison, hash, uniqueness and key semantics
-  - Path Predicates (`BoundExpr` comparison, `BETWEEN`, `IN`, simple `CASE`) use `compare_in_domain` with the column operand domain; `SortExec`, window, ordered aggregate, sibling and simple-path sorts use `Domain::cmp_sort`; semi-joins key both sides with the inner column domain.
-  - Previous Order and three-valued comparison came from `Value::cmp_sql`/`cmp_sort`, semi-join keys from expression types. Mixed-family operands still follow the conversion rules of `compare_sql_values`; `MIN`/`MAX` and merge-join key order still compare values, which the witness shows equal to domain order.
-  - Witness `every_admitted_domain_agrees_across_comparison_order_hash_and_keys`, `semi_join_and_order_by_use_the_column_domain`; unrun.
+  - Path Predicates (`BoundExpr` comparison, `BETWEEN`, `IN`, simple `CASE`) use `compare_in_domain` with the column operand domain; `SortExec`, window, ordered aggregate, sibling, simple-path and DML `ORDER BY` sorts and `MIN`/`MAX` use the column domain; semi-joins key both sides with the inner column domain; merge join is numeric only and compares with `domain_value_cmp`.
+  - Previous Order and three-valued comparison came from `Value::cmp_sql`/`cmp_sort`, semi-join keys from expression types.
+  - Witness `every_admitted_domain_agrees_across_comparison_order_hash_and_keys`, `semi_join_and_order_by_use_the_column_domain`; unrun. Operands of different families have no shared domain and follow the SQL conversion rules of `compare_sql_values`; PL/SQL values compare with `cmp_sql`; case-insensitive columns are refused by the catalog.
   - Review 11bfed9 SOURCE crates/trixdb-ir/src/expr/coerce.rs compare_in_domain
 
 ## [G11 — Version the catalog and upgrades](../G11.md)
@@ -210,7 +209,7 @@ Items that need a live reference run before they can be claimed; until then they
 - [x] **G11.C** Inspection and copy-based upgrade
   - Path `Database::upgrade_catalog` / `inspect_catalog` -> `trixdb_engine::upgrade_database_directory` -> `upgrade_catalog_copy`: pending marker, verbatim copy, byte comparison, reference checks, row/index/guard rebuild, decoded-content comparison, reopen, then rename into place.
   - Previous No production caller, counts only, no incomplete-copy detection, no fixtures.
-  - Witness `legacy_store_is_copied_rebuilt_and_left_untouched`, `upgrade_refuses_inconsistent_sources_and_occupied_destinations`, `upgrade_publishes_a_verified_copy_and_keeps_the_source`; unrun. Opening the source performs the ordinary store recovery of any open; the whole copy is one in-memory transaction.
+  - Witness `legacy_store_is_copied_rebuilt_and_left_untouched`, `upgrade_refuses_inconsistent_sources_and_occupied_destinations`, `upgrade_publishes_a_verified_copy_and_keeps_the_source`; unrun. Opening the source performs the ordinary store recovery of any open. The whole copy is one in-memory transaction: a store too large for memory fails before the destination is published.
   - Review ecdc444 SOURCE crates/trixdb-engine/src/upgrade.rs upgrade_database_directory
 - [x] **G11.D** Catalog ownership, persistence and fork consistency
   - Path `Database::memory_template` / `MemoryTemplate::fork` -> `CatalogState::forked`: definition maps shared, statistics, trigger index, definition cache and program-unit compiled slots private.
@@ -291,7 +290,7 @@ Items that need a live reference run before they can be claimed; until then they
 - [ ] **G17.B** Ordered effects, constraints and triggers
   - Gap: `RETURNING` works only as PL/SQL single-row `INTO` (client SQL, `MERGE`, upsert, view and `INSERT ... SELECT` forms are refused) and uniqueness is checked row by row.
 - [ ] **G17.C** Restart, undo and safe replay
-  - Gap: restart and batch undo are implemented, but no case exercises sequence values or trigger output across a READ COMMITTED restart, and `INSERT`/`MERGE` report no matched/changed.
+  - Gap: restart and batch undo are implemented, but no case exercises sequence values or trigger output across a READ COMMITTED restart, `INSERT` and `MERGE` now report matched/changed (fa89347).
 - [x] **G17.D** All mutation entry points share the pipeline
   - Path text, prepared, `MERGE`, `INSERT ALL`, upsert, view, trigger-body and referential writes go through `TableWriter`; the array `INSERT` drivers call the same `insert_row_effects_parts` and `verify_written` and are used only for trigger-free targets. Referential actions: `TableWriter::finish` -> `apply_referential_actions`.
   - Previous `constraints::release_children` physical cascades, global trigger refusals and duplicate write sequences are removed.
@@ -335,13 +334,11 @@ Items that need a live reference run before they can be claimed; until then they
 - [x] **G20.A** Connection ownership and worker limits
   - Path MySQL `serve_with_listener` -> `TrixdbShim` -> `run_worker`/`stream_outcome`; TNS `TrixdbBackend` -> `Workers::admit` -> `spawn_blocking`. Both bound sessions, statements, bytes, fetch, deadlines and workers; `TnsOptions::write_timeout` -> `tnswire` `ServerConfig`.
   - Previous Unbounded blocking helper and no TNS write deadline.
-  - Witness `a_peer_that_stops_reading_times_the_write_out` in `tnswire`, unrun. Requires sibling `98d81f4`.
+  - Witness `a_peer_that_stops_reading_times_the_write_out` in `tnswire`, unrun. Requires sibling `c484b19`, which includes `98d81f4`.
   - Review de497d9 SOURCE crates/trixdb-server-tns/src/lib.rs write_timeout
-- [x] **G20.B** Byte and row backpressure on both protocols
-  - Path Oracle `CLOB` (`DataType::CLOB`) / `BLOB` (`DataType::Blob`, catalog tag 19) -> `column_meta` types 112/113 when `DescribeCaps::lob_locators` -> `tnswire` `server.rs` (describe-only first reply, `serve_lob_batch`) -> `lob.rs` (`LobStore` bounded by bytes, define re-execute, function 0x60 READ / GET_LENGTH / CHUNK_SIZE). MySQL keeps the credit-gated stream. Requires sibling `c484b19`.
-  - Previous The locator RPCs were refused and LOB content travelled inline in VARCHAR/RAW describes.
-  - Witness `tnswire/src/lob.rs` byte fixtures, `trixdb-server-mysql/src/convert.rs::descriptors_and_encoded_values_agree_byte_for_byte`, `network_oracle_rs.rs::oracle_rs_reads_lobs_through_locators_in_chunks`, all unrun. Limits: locators only for the compact thin dialect (python-oracledb thin, oracle-rs; layout taken from `oracle-rs`, not captured from a server); ojdbc, ODP.NET, OCI and REF CURSOR results receive LOB values inline; LOB write, trim and temporary LOBs are refused; a locator evicted from the store (64 MiB or twice the output budget) reads ORA-22922; CLOB offsets count characters, not UTF-16 units.
-  - Review d12f9a1 SOURCE crates/trixdb-server-tns/src/convert.rs column_meta
+- [ ] **G20.B** Byte and row backpressure on both protocols
+  - Gap: LOB chunking through locators exists only for the compact thin dialect (python-oracledb thin, oracle-rs). ojdbc, ODP.NET, OCI and REF CURSOR results receive LOB values inline; LOB write, trim and temporary LOBs are refused; CLOB offsets count characters, not UTF-16 units; the layout was taken from `oracle-rs`, not captured from a server.
+  - Landed Oracle `CLOB`/`BLOB` (catalog tag 19) -> `column_meta` types 112/113 when `DescribeCaps::lob_locators` -> `tnswire` `lob.rs` (`LobStore` bounded by bytes, function 0x60 READ / GET_LENGTH / CHUNK_SIZE); an evicted locator reads ORA-22922. Row and byte credit on both protocols as before. Witness `tnswire/src/lob.rs` byte fixtures, `descriptors_and_encoded_values_agree_byte_for_byte`, `oracle_rs_reads_lobs_through_locators_in_chunks`, unrun. Requires sibling `c484b19` (d12f9a1).
 - [x] **G20.C** Actual status, cancellation and shutdown settlement
   - Path `insert_tracked` / `merge_tracked` -> `DmlCounts` -> `DoneOutput::Write` -> `TrixdbShim` `ok_response` / `RowWriter::finish_with` -> vendored `opensrv-mysql` (`vendor/opensrv-mysql/PATCHES.md`): warning count, terminator status flags, `CLIENT_FOUND_ROWS`, login/ping/`USE` status. Cancellation and worker settlement as traced under D.
   - Previous `opensrv-mysql` 0.7 wrote zero warnings and empty terminator flags; `INSERT`/`MERGE` reported no matched/changed.

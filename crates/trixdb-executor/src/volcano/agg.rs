@@ -475,6 +475,8 @@ pub struct AggState<E: VolcanoExpr> {
     count: u64,
     sum: Value,
     extreme: Value,
+    /// Domain of a `MIN`/`MAX` argument, the one predicates and sorts use.
+    extreme_domain: Option<Domain>,
     /// Bare-column input position when the aggregate argument is exactly a
     /// column reference (P3.2): values read without round-tripping the
     /// expression evaluator. Outer `None` means the aggregate has no
@@ -655,6 +657,13 @@ impl<E: VolcanoExpr> AggState<E> {
             count: 0,
             sum: Value::Null,
             extreme: Value::Null,
+            extreme_domain: match spec.func {
+                AggregateFunc::Min | AggregateFunc::Max => spec
+                    .arg
+                    .as_ref()
+                    .and_then(|arg| sort_domain(&arg.expr_type())),
+                _ => None,
+            },
             input_column,
             sum_int: None,
             distinct_seen: Vec::new(),
@@ -759,7 +768,14 @@ impl<E: VolcanoExpr> AggState<E> {
                     if self.extreme.is_null() {
                         self.extreme = value;
                     } else {
-                        let ordering = E::compare_sql(&value, &self.extreme)?;
+                        // Values the domain does not order itself (mixed
+                        // families) keep the SQL conversion rules.
+                        let ordering = match &self.extreme_domain {
+                            Some(domain) if domain.orders(&value, &self.extreme) => {
+                                domain.compare_sql(&value, &self.extreme)?
+                            }
+                            _ => E::compare_sql(&value, &self.extreme)?,
+                        };
                         let replace = match (self.func, ordering) {
                             (AggregateFunc::Min, Some(std::cmp::Ordering::Less)) => true,
                             (AggregateFunc::Max, Some(std::cmp::Ordering::Greater)) => true,

@@ -1,18 +1,18 @@
 # Production paths
 
-Traces at code revision `e115b7c`, from source reading only. **Nothing was compiled or run.** The [work record](THROUGH-G20.md) is authoritative for item status; symbols below are the ones to re-follow during stabilization. Paths are under `crates/`.
+Traces at code revision `e115b7c`, updated where the second round (`round2-ir`, `round2-storage`, `round2-wire`) changed a path, from source reading only. **Nothing was compiled or run.** The [work record](THROUGH-G20.md) is authoritative for item status; symbols below are the ones to re-follow during stabilization. Paths are under `crates/`.
 
 ## A. Prepared read and generic query
 
 - **Point and index-range reads.** `Database::session_with` -> `Session::prepare` (`trixdb-sql/src/session/prepared.rs`: parse, `compile_simple_select`, `QueryProgram::compile`, `Validity`) -> `execute_prepared` -> validity rechecked on the pinned cut -> `execute_fast_snapshot` / `execute_fast_txn` -> `simple_plan::try_execute_direct_point` -> `trixdb_executor::execute_program` (`PkGet`/`UniqueGet` under `GuardedChoice`) -> `read_row_bytes_with`. Ranges: `choose_index_range` -> `IndexWalk` -> `SimpleRowDecoder`.
 - **Everything else.** `execute_statement` -> `PreparedQuery::plan` -> `planner/program.rs::QueryProgram` (physical plan compiled once per `PlanKey`) -> `planner/compiled.rs::open_query` -> `trixdb_executor::build_query_executor` -> volcano operators -> `QueryCursor::streaming(..).tracked(..).owned_by(..)`.
 - **Removed.** Per-execution logical-template instantiation, the thread-local evaluation guard, the materializing simple-select path.
-- **Remaining.** `simple_plan.rs`; some shapes planned from the AST each time; lowering still in `trixdb-sql`; `prepare` probes a plan to describe. `program_exec::compile_and_execute_plan` is used by `trixdb-engine` callers only.
+- **Remaining.** `simple_plan.rs`; some shapes planned from the AST each time; lowering still in `trixdb-sql`. `prepare` describes a query from its compiled program and probe-plans only queries that have none. `program_exec::compile_and_execute_plan` is used by `trixdb-engine` callers only.
 
 ## B. Constrained write and settlement
 
 - `execute_statement` -> `dml::insert_tracked` / `update_tracked` / `delete_tracked` / `merge_tracked` -> `TableWriter` (statement-before, row locks, BEFORE ROW, virtual columns, NOT NULL, CHECK) -> `insert_row_effects_parts` -> `trixdb_executor::publish_visible_row`, `remove_visible_row` or `rewrite_visible_payload` -> rowstore -> AFTER ROW -> `TableWriter::finish` (`verify_written`, `apply_referential_actions`) -> statement-after.
-- `UPDATE`/`DELETE` compile once per cut in `mutation_program.rs::ProgramSlot`. Array `INSERT` uses the same row effects for trigger-free targets.
+- `UPDATE`/`DELETE`, including their candidate access, compile once per cut in `mutation_program.rs::ProgramSlot`. Array `INSERT` uses the same row effects for trigger-free targets.
 - Settlement: `Session::commit_outcome` -> `TxnState::apply_event` -> `CommitSettlement.durable`; `TransactionGuard::commit` copies it. Unknown outcome settles the guard and still returns the error.
 - **Remaining.** `RETURNING` only as PL/SQL `INTO`; a guarded scope can be ended by SQL run through `CALL`.
 
@@ -20,8 +20,8 @@ Traces at code revision `e115b7c`, from source reading only. **Nothing was compi
 
 - Create: `ddl.rs` -> `CreationContext::capture` -> `persist_program_unit` / table and view codecs under `[0x22][kind][schema][0][name]` and the catalog keys -> commit -> `CatalogDiff::from_write_buf` publishes.
 - Reopen: `Catalog::load` checks the header, then decodes. MySQL `CALL` -> `plsql::mysql_call_as_block` -> `execute_admitted_block` -> `routine::resolve_callable` -> `RightsContext::enter` -> `with_language(&unit.creation)` -> `parsed_subprogram` compiled once. A function in a MySQL query goes through `routine::call_function`; triggers through `SessionTriggers::run`.
-- Keys and assignment: `values::coerce_column` -> `CoercionPlan` -> `Domain::enforce`; writers and probes -> `Domain::canonical_key`; join and group -> `hash_grouped` / `eq_grouped`. Order and three-valued compare are still `Value::cmp_sql`.
-- **Upgrade.** `upgrade_catalog_copy` copies every live partition verbatim into an empty destination and compares counts. It has no production caller and is not fit for real data.
+- Keys and assignment: `values::coerce_column` -> `CoercionPlan` -> `Domain::enforce`; writers and probes -> `Domain::canonical_key`; join and group -> `hash_grouped` / `eq_grouped`; predicates -> `compare_in_domain`; sorts and `MIN`/`MAX` -> the column domain.
+- **Upgrade.** `Database::upgrade_catalog` -> `trixdb_engine::upgrade_database_directory` -> `upgrade_catalog_copy`: copies every live partition, verifies records and references, rebuilds row, index and guard keys, reopens, then renames into place. One in-memory transaction.
 
 ## D. Embedded API and both wire paths
 
