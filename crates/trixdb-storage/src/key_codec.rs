@@ -1186,11 +1186,14 @@ impl PostcardValueCursor<'_> {
     }
 
     fn take(&mut self, len: usize) -> Result<&[u8], DbError> {
-        if self.pos + len > self.bytes.len() {
+        let Some(end) = self.pos.checked_add(len) else {
+            return Err(DbError::Storage("truncated row value payload".into()));
+        };
+        if end > self.bytes.len() {
             return Err(DbError::Storage("truncated row value payload".into()));
         }
-        let out = &self.bytes[self.pos..self.pos + len];
-        self.pos += len;
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
         Ok(out)
     }
 

@@ -93,7 +93,11 @@ fn find_top_level_partition_by(sql: &str) -> Option<usize> {
 
 pub(crate) fn word_at(text: &str, pos: usize, word: &str) -> bool {
     let end = pos.saturating_add(word.len());
-    if end > text.len() || !text[pos..end].eq_ignore_ascii_case(word) {
+    if end > text.len()
+        || !text.is_char_boundary(pos)
+        || !text.is_char_boundary(end)
+        || !text[pos..end].eq_ignore_ascii_case(word)
+    {
         return false;
     }
     let before_ok = pos == 0 || !is_ident_byte(text.as_bytes()[pos - 1]);

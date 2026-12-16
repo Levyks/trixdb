@@ -116,9 +116,11 @@ impl Number {
         }
         while coefficient.is_multiple_of(10) {
             coefficient /= 10;
-            exp += 1;
+            exp = exp.checked_add(1)?;
         }
-        let adjusted = digit_count(coefficient) as i32 + exp;
+        let adjusted = i32::try_from(digit_count(coefficient))
+            .ok()?
+            .checked_add(exp)?;
         if adjusted > MAX_ADJUSTED {
             return None;
         }
@@ -136,14 +138,14 @@ impl Number {
         let mut last_dropped = 0;
         while wide >= limit {
             last_dropped = wide.div_rem_small(10);
-            exp += 1;
+            exp = exp.checked_add(1)?;
         }
         let mut coefficient = wide.low_u128();
         if last_dropped >= 5 {
             coefficient += 1;
             if coefficient == pow10(MAX_DIGITS) {
                 coefficient /= 10;
-                exp += 1;
+                exp = exp.checked_add(1)?;
             }
         }
         Self::canonical(neg, coefficient, exp)

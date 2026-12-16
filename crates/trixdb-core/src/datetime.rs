@@ -100,7 +100,7 @@ pub fn round_to_precision(micros: i64, precision: u8) -> Result<i64, DbError> {
     let step = 10i64.pow(u32::from(6 - precision));
     micros
         .checked_add(step / 2)
-        .map(|v| v - v.rem_euclid(step))
+        .and_then(|v| v.checked_sub(v.rem_euclid(step)))
         .ok_or_else(|| DbError::TypeMismatch("timestamp out of range".into()))
 }
 
@@ -236,7 +236,11 @@ pub fn shift_months(micros: i64, months: i64) -> Result<i64, DbError> {
     let dt = chrono::DateTime::from_timestamp_micros(micros)
         .ok_or_else(|| out_of_range(format!("{micros}us")))?
         .naive_utc();
-    let total = i64::from(dt.year()) * 12 + i64::from(dt.month0()) + months;
+    let total = i64::from(dt.year())
+        .checked_mul(12)
+        .and_then(|base| base.checked_add(i64::from(dt.month0())))
+        .and_then(|base| base.checked_add(months))
+        .ok_or_else(|| out_of_range(format!("{micros}us")))?;
     let year = i32::try_from(total.div_euclid(12))
         .map_err(|_| out_of_range(format!("year {}", total.div_euclid(12))))?;
     let month = total.rem_euclid(12) as u32 + 1;

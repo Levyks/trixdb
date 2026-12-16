@@ -332,11 +332,21 @@ pub(crate) fn encode_value(value: &Value, oracle_type: u8, oci: bool) -> Result<
                 offset_minutes,
             },
             181,
-        ) => encode::encode_oracle_timestamp_tz(
-            timestamp_naive(*utc_micros)?,
-            ((offset_minutes / 60) as i8, (offset_minutes % 60) as i8),
-            oci,
-        ),
+        ) => {
+            // Oracle offsets range from -12:00 through +14:00; reject values
+            // outside that range before encoding so the biased hour byte can
+            // never overflow.
+            if !(-12 * 60..=14 * 60).contains(offset_minutes) {
+                return Err(Error::DataConversionError(format!(
+                    "time zone offset out of range: {offset_minutes} minutes"
+                )));
+            }
+            encode::encode_oracle_timestamp_tz(
+                timestamp_naive(*utc_micros)?,
+                ((offset_minutes / 60) as i8, (offset_minutes % 60) as i8),
+                oci,
+            )
+        }
         // A client that cannot receive the zone sees the local reading.
         (
             Value::TimestampTz {
@@ -604,5 +614,240 @@ mod tests {
         );
         let numeric = Value::Time(1);
         assert!(decimal_encoder.encode(&numeric).is_err());
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    const SEED: u64 = 0x3c6e_f372_fe94_f82b;
+    const ORACLE_TYPES: [u8; 11] = [1, 2, 12, 23, 100, 101, 180, 181, 182, 183, 112];
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn text(&mut self, alphabet: &[char], max: usize) -> String {
+            let len = (self.next() as usize) % (max + 1);
+            (0..len)
+                .map(|_| alphabet[(self.next() as usize) % alphabet.len()])
+                .collect()
+        }
+
+        fn value(&mut self) -> Value {
+            match self.next() % 13 {
+                0 => Value::Null,
+                1 => Value::Bool(self.next() & 1 == 0),
+                2 => Value::Int64(match self.next() % 4 {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    2 => 0,
+                    _ => self.next() as i64,
+                }),
+                3 => Value::Float64(f64::from_bits(match self.next() % 4 {
+                    0 => f64::NAN.to_bits(),
+                    1 => f64::INFINITY.to_bits(),
+                    2 => (-0.0f64).to_bits(),
+                    _ => self.next(),
+                })),
+                4 => Value::Decimal(
+                    [
+                        "0",
+                        "-1",
+                        "1.5",
+                        "99999999999999999999999999999999999999",
+                        "1E-130",
+                    ][self.next() as usize % 5]
+                        .parse()
+                        .unwrap(),
+                ),
+                5 => Value::Varchar(match self.next() % 4 {
+                    0 => String::new(),
+                    1 => "a\0b".into(),
+                    2 => "é😀".repeat(20),
+                    _ => format!("v{}", self.next()),
+                }),
+                6 => Value::Timestamp(self.next() as i64),
+                7 => Value::Bytes(vec![(self.next() >> 24) as u8; self.next() as usize % 24]),
+                8 => Value::TimestampTz {
+                    utc_micros: self.next() as i64,
+                    offset_minutes: self.next() as i16,
+                },
+                9 => Value::Time(self.next() as i64),
+                10 => Value::IntervalYm(self.next() as i32),
+                11 => Value::IntervalDs(self.next() as i64),
+                _ => Value::Null,
+            }
+        }
+    }
+
+    fn no_panic<T>(what: &str, input: &str, f: impl FnOnce() -> T) {
+        let result = catch_unwind(AssertUnwindSafe(f));
+        assert!(
+            result.is_ok(),
+            "{what} panicked for malformed input {input:?}"
+        );
+    }
+
+    #[test]
+    fn bind_decoders_and_value_encoders_never_panic_on_fuzzed_input() {
+        let alphabet: Vec<char> = "0123456789+-.eE:' TZ_abcNAN,é\0".chars().collect();
+        let mut rng = Rng(SEED);
+        for _ in 0..2000 {
+            let number = rng.text(&alphabet, 48);
+            let temporal = rng.text(&alphabet, 64);
+            let bytes = {
+                let len = (rng.next() as usize) % 17;
+                (0..len)
+                    .map(|_| (rng.next() >> 24) as u8)
+                    .collect::<Vec<_>>()
+            };
+            let binds = [
+                BindValue::Number(number.clone()),
+                BindValue::Temporal(temporal.clone()),
+                BindValue::Temporal(format!("TIMESTAMP '{temporal}'")),
+                BindValue::Temporal(format!("TIMESTAMPTZ '{temporal}'")),
+                BindValue::Bytes(bytes.clone()),
+                BindValue::String(number.clone()),
+                BindValue::Boolean(rng.next() & 1 == 0),
+                BindValue::BinaryDouble(f64::from_bits(rng.next())),
+                BindValue::Null,
+                BindValue::RefCursor,
+            ];
+            for bind in &binds {
+                let label = format!("{bind:?}");
+                no_panic("bind_to_value", &label, || {
+                    let _ = bind_to_value(bind);
+                });
+                no_panic("bind_to_value+encode", &label, || {
+                    if let Ok(value) = bind_to_value(bind) {
+                        for oracle_type in ORACLE_TYPES {
+                            for oci in [false, true] {
+                                let _ = encode_value(&value, oracle_type, oci);
+                            }
+                        }
+                    }
+                });
+            }
+            let value = rng.value();
+            let label = format!("{value:?}");
+            no_panic("encode_value", &label, || {
+                for oracle_type in ORACLE_TYPES {
+                    for oci in [false, true] {
+                        let _ = encode_value(&value, oracle_type, oci);
+                    }
+                }
+            });
+            no_panic("encode_value+from_value", &label, || {
+                for oracle_type in ORACLE_TYPES {
+                    for oci in [false, true] {
+                        let _ = encode_value(&value, oracle_type, oci);
+                    }
+                }
+            });
+        }
+
+        // Fixed minimized malformed bind cases.
+        for bad in [
+            BindValue::Number("1e9999".into()),
+            BindValue::Number("not a number".into()),
+            BindValue::Temporal("garbage".into()),
+            BindValue::Temporal("TIMESTAMP '2024-13-40 99:99:99'".into()),
+            BindValue::Temporal("TIMESTAMPTZ '1970-01-01 00:00:01 +99:99'".into()),
+        ] {
+            assert!(bind_to_value(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            bind_to_value(&BindValue::Temporal(
+                "TIMESTAMP '1970-01-01 00:00:01.000001'".into()
+            ))
+            .unwrap(),
+            Value::Timestamp(1_000_001)
+        );
+        // Minimized overflow regression: an out-of-range TZ hour byte used to
+        // overflow while encoding TIMESTAMP WITH TIME ZONE.
+        for offset_minutes in [i16::MIN, i16::MAX, 14 * 60 + 1, -12 * 60 - 1] {
+            let value = Value::TimestampTz {
+                utc_micros: 0,
+                offset_minutes,
+            };
+            assert!(encode_value(&value, 181, false).is_err());
+            assert!(encode_value(&value, 181, true).is_err());
+        }
+    }
+
+    #[test]
+    fn compiled_encoders_never_panic_on_fuzzed_values() {
+        use trixdb_core::DataType;
+        let types = [
+            DataType::Decimal {
+                precision: None,
+                scale: None,
+            },
+            DataType::Decimal {
+                precision: Some(38),
+                scale: Some(18),
+            },
+            DataType::Int64,
+            DataType::Unsigned { bits: 8 },
+            DataType::Unsigned { bits: 64 },
+            DataType::Float64,
+            DataType::Bool,
+            DataType::Varchar { max_len: None },
+            DataType::Varchar { max_len: Some(4) },
+            DataType::Varchar {
+                max_len: Some(DataType::CLOB_LENGTH),
+            },
+            DataType::Bytes,
+            DataType::Blob,
+            DataType::Date,
+            DataType::DateOnly,
+            DataType::Timestamp { precision: 6 },
+            DataType::TimestampTz { precision: 6 },
+            DataType::TimestampLtz { precision: 6 },
+            DataType::Time { precision: 6 },
+            DataType::IntervalYm { precision: 2 },
+            DataType::IntervalDs {
+                day_precision: 4,
+                fraction_precision: 6,
+            },
+            DataType::Json,
+            DataType::Uuid,
+            DataType::Enum {
+                members: vec!["a".into()],
+            },
+        ];
+        let native = DescribeCaps {
+            native_binary_floats: true,
+            native_timestamps: true,
+            native_intervals: true,
+            lob_locators: true,
+            ..DescribeCaps::LENIENT
+        };
+        let caps = [DescribeCaps::LENIENT, native];
+        let mut rng = Rng(SEED ^ 0xa54f_f53a_5f1d_36f1);
+        for ty in &types {
+            let meta = trixdb_core::ColumnMeta::new("c", ty.clone(), true);
+            for cap in caps {
+                let Ok(encoder) = ColumnEncoder::new(&meta, cap) else {
+                    continue;
+                };
+                for _ in 0..80 {
+                    let value = rng.value();
+                    let label = format!("{value:?}");
+                    no_panic("ColumnEncoder::encode", &label, || {
+                        let _ = encoder.encode(&value);
+                    });
+                }
+            }
+        }
     }
 }

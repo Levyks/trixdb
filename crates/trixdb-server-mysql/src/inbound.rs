@@ -186,4 +186,62 @@ mod tests {
             meter.observe(&command(COM_STMT_EXECUTE, 1, 0)).unwrap();
         }
     }
+
+    /// Fixed-seed malformed frame streams: arbitrary header bytes, lying
+    /// lengths, fragmented delivery and zero-length packets must never panic
+    /// and may only fail as an inbound-budget `InvalidData` error.
+    #[test]
+    fn inbound_meter_never_panics_on_fuzzed_frame_streams() {
+        const SEED: u64 = 0x510e_527f_ade6_82d1;
+        let mut state = SEED;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..2000 {
+            let budget = 1 + (next() as usize % 512);
+            let mut meter = InboundMeter::new(budget);
+            let mut stream = Vec::new();
+            let pieces = 1 + (next() as usize % 8);
+            for _ in 0..pieces {
+                if next() & 1 == 0 {
+                    // A syntactically plausible packet with a random declared
+                    // length and random sequence/payload bytes.
+                    let payload_len = (next() as usize) % 96;
+                    let declared = if next() % 7 == 0 {
+                        (next() as u32) & 0x00ff_ffff
+                    } else {
+                        payload_len as u32
+                    };
+                    stream.extend_from_slice(&declared.to_le_bytes()[..3]);
+                    stream.push((next() >> 24) as u8);
+                    let actual = ((next() as usize) % 128).min(payload_len + 16);
+                    for _ in 0..actual {
+                        stream.push((next() >> 32) as u8);
+                    }
+                } else {
+                    let len = (next() as usize) % 48;
+                    for _ in 0..len {
+                        stream.push((next() >> 40) as u8);
+                    }
+                }
+            }
+            let mut offset = 0;
+            while offset < stream.len() {
+                let chunk = (1 + (next() as usize % 17)).min(stream.len() - offset);
+                let result = meter.observe(&stream[offset..offset + chunk]);
+                if let Err(error) = result {
+                    assert_eq!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData,
+                        "case {case}: budget rejection must be InvalidData"
+                    );
+                    break;
+                }
+                offset += chunk;
+            }
+        }
+    }
 }

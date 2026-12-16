@@ -492,7 +492,8 @@ fn parse_datetime(bytes: &[u8]) -> Result<i64, DbError> {
     if bytes.is_empty() {
         return Err(DbError::TypeMismatch("zero date parameter".into()));
     }
-    if bytes.len() < 4 {
+    // MySQL binary DATE/DATETIME payloads are the fixed 4, 7 or 11 byte forms.
+    if !matches!(bytes.len(), 4 | 7 | 11) {
         return Err(bad());
     }
     let year = i32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
@@ -506,7 +507,7 @@ fn parse_datetime(bytes: &[u8]) -> Result<i64, DbError> {
     } else {
         (0, 0, 0)
     };
-    let micros = if bytes.len() >= 11 {
+    let micros = if bytes.len() == 11 {
         u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]])
     } else {
         0
@@ -521,21 +522,35 @@ fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {
     if bytes.is_empty() {
         return Ok(0);
     }
-    if bytes.len() < 8 {
+    // MySQL binary TIME payloads are the 8 or 12 byte forms only.
+    if !matches!(bytes.len(), 8 | 12) {
         return Err(DbError::TypeMismatch("malformed time parameter".into()));
     }
     let negative = bytes[0] != 0;
     let days = i64::from(u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]));
-    let seconds =
-        days * 86_400 + i64::from(bytes[5]) * 3600 + i64::from(bytes[6]) * 60 + i64::from(bytes[7]);
-    let micros = if bytes.len() >= 12 {
-        i64::from(u32::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11],
-        ]))
+    let (hour, minute, second) = (bytes[5], bytes[6], bytes[7]);
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(DbError::TypeMismatch("malformed time parameter".into()));
+    }
+    let micros = if bytes.len() == 12 {
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
     } else {
         0
     };
-    let total = seconds * 1_000_000 + micros;
+    if micros >= 1_000_000 {
+        return Err(DbError::TypeMismatch("malformed time parameter".into()));
+    }
+    let out_of_range = || DbError::TypeMismatch("time parameter out of range".into());
+    let seconds = days
+        .checked_mul(86_400)
+        .and_then(|value| {
+            value.checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+        })
+        .ok_or_else(out_of_range)?;
+    let total = seconds
+        .checked_mul(1_000_000)
+        .and_then(|value| value.checked_add(i64::from(micros)))
+        .ok_or_else(out_of_range)?;
     Ok(if negative { -total } else { total })
 }
 
@@ -795,5 +810,210 @@ mod tests {
             cell.to_mysql_text(&mut bytes).unwrap();
         }
         assert_eq!(bytes, [0xFB, 0xFB]);
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// Fixed xorshift seed so every malformed input reproduces exactly.
+    const SEED: u64 = 0x6a09_e667_f3bc_c909;
+    /// Minimized regression: all-ones day count used to overflow `seconds * 1e6`.
+    const TIME_DAY_OVERFLOW: [u8; 8] = [0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0];
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn bytes(&mut self, max: usize) -> Vec<u8> {
+            let len = (self.next() as usize) % (max + 1);
+            (0..len).map(|_| (self.next() >> 24) as u8).collect()
+        }
+
+        fn value(&mut self) -> Value {
+            match self.next() % 14 {
+                0 => Value::Null,
+                1 => Value::Bool(self.next() & 1 == 0),
+                2 => Value::Int64(match self.next() % 5 {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    2 => -1,
+                    3 => 0,
+                    _ => self.next() as i64,
+                }),
+                3 => Value::Float64(f64::from_bits(match self.next() % 5 {
+                    0 => f64::NAN.to_bits(),
+                    1 => f64::INFINITY.to_bits(),
+                    2 => (-0.0f64).to_bits(),
+                    3 => f64::MIN.to_bits(),
+                    _ => self.next(),
+                })),
+                4 => Value::Decimal(
+                    ["0", "-1", "1.5", "99999999999999999999999999999999999999"]
+                        [self.next() as usize % 4]
+                        .parse()
+                        .unwrap(),
+                ),
+                5 => Value::Varchar(match self.next() % 4 {
+                    0 => String::new(),
+                    1 => "a\0b".into(),
+                    2 => "é".repeat(40),
+                    _ => format!("value-{}", self.next()),
+                }),
+                6 => Value::Timestamp(self.next() as i64),
+                7 => Value::Bytes(vec![(self.next() >> 24) as u8; self.next() as usize % 32]),
+                8 => Value::TimestampTz {
+                    utc_micros: self.next() as i64,
+                    offset_minutes: self.next() as i16,
+                },
+                9 => Value::Time(self.next() as i64),
+                10 => Value::IntervalYm(self.next() as i32),
+                11 => Value::IntervalDs(self.next() as i64),
+                12 => Value::Varchar(format!("{}", self.next() as i64)),
+                _ => Value::Null,
+            }
+        }
+    }
+
+    fn no_panic<T>(what: &str, input: &[u8], f: impl FnOnce() -> T) {
+        let result = catch_unwind(AssertUnwindSafe(f));
+        assert!(
+            result.is_ok(),
+            "{what} panicked for malformed input {input:02x?}"
+        );
+    }
+
+    #[test]
+    fn binary_temporal_parameters_reject_malformed_input_without_panicking() {
+        let mut rng = Rng(SEED);
+        for _ in 0..3000 {
+            let bytes = rng.bytes(16);
+            no_panic("parse_datetime", &bytes, || {
+                let _ = parse_datetime(&bytes);
+            });
+            no_panic("parse_time", &bytes, || {
+                let _ = parse_time(&bytes);
+            });
+        }
+
+        // Characterized minimized regressions, not just panic-freedom.
+        assert!(parse_time(&TIME_DAY_OVERFLOW).is_err());
+        let mut negative_overflow = TIME_DAY_OVERFLOW;
+        negative_overflow[0] = 1;
+        assert!(parse_time(&negative_overflow).is_err());
+        for len in [1usize, 2, 3, 5, 6, 9, 10, 11, 13, 16, 255] {
+            if !matches!(len, 4 | 7 | 11) {
+                assert!(
+                    parse_datetime(&vec![0u8; len]).is_err(),
+                    "date length {len}"
+                );
+            }
+            if !matches!(len, 8 | 12) {
+                assert!(parse_time(&vec![0u8; len]).is_err(), "time length {len}");
+            }
+        }
+        assert_eq!(
+            parse_datetime(&[0xb2, 0x07, 1, 1]).unwrap(),
+            0,
+            "1970-01-01 binary DATE"
+        );
+        assert!(
+            parse_datetime(&[0xb2, 0x07, 1, 1, 0, 0, 0, 0, 0]).is_err(),
+            "non-canonical DATETIME length"
+        );
+        assert!(parse_datetime(&[0xb2, 0x07, 1, 1, 24, 0, 0]).is_err());
+        let mut bad_time = [0u8; 8];
+        bad_time[5] = 24;
+        assert!(parse_time(&bad_time).is_err());
+        bad_time[5] = 0;
+        bad_time[6] = 60;
+        assert!(parse_time(&bad_time).is_err());
+        bad_time[6] = 0;
+        bad_time[7] = 60;
+        assert!(parse_time(&bad_time).is_err());
+        let mut bad_micros = [0u8; 12];
+        bad_micros[8..].copy_from_slice(&1_000_000u32.to_le_bytes());
+        assert!(parse_time(&bad_micros).is_err());
+        bad_micros[8..].copy_from_slice(&999_999u32.to_le_bytes());
+        assert_eq!(parse_time(&bad_micros).unwrap(), 999_999);
+        assert_eq!(parse_time(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn row_encoder_never_panics_on_fuzzed_values_and_types() {
+        let types = [
+            DataType::Int64,
+            DataType::Unsigned { bits: 0 },
+            DataType::Unsigned { bits: 8 },
+            DataType::Unsigned { bits: 16 },
+            DataType::Unsigned { bits: 32 },
+            DataType::Unsigned { bits: 64 },
+            DataType::Decimal {
+                precision: None,
+                scale: None,
+            },
+            DataType::Decimal {
+                precision: Some(38),
+                scale: Some(18),
+            },
+            DataType::Decimal {
+                precision: Some(5),
+                scale: Some(-3),
+            },
+            DataType::Float64,
+            DataType::Bool,
+            DataType::Bytes,
+            DataType::Blob,
+            DataType::Varchar { max_len: None },
+            DataType::Varchar { max_len: Some(1) },
+            DataType::Varchar {
+                max_len: Some(DataType::CLOB_LENGTH),
+            },
+            DataType::Date,
+            DataType::DateOnly,
+            DataType::Timestamp { precision: 6 },
+            DataType::TimestampTz { precision: 6 },
+            DataType::TimestampLtz { precision: 6 },
+            DataType::Time { precision: 6 },
+            DataType::IntervalYm { precision: 2 },
+            DataType::IntervalDs {
+                day_precision: 4,
+                fraction_precision: 6,
+            },
+            DataType::Json,
+            DataType::Uuid,
+            DataType::Enum {
+                members: vec!["a".into(), "b".into()],
+            },
+        ];
+        let mut rng = Rng(SEED ^ 0xbb67_ae85_84ca_a73b);
+        for ty in &types {
+            let meta = ColumnMeta::new("c", ty.clone(), true);
+            let encoder = RowEncoder::new(std::slice::from_ref(&meta)).unwrap();
+            for _ in 0..120 {
+                let value = rng.value();
+                no_panic("mysql row encoding", &[], || {
+                    if let Ok(cells) = encoder.encode_row(vec![value]) {
+                        let cell = &cells[0];
+                        let _ = encoder.wire_row_bytes(&cells, ResultMode::Text);
+                        let _ = encoder.wire_row_bytes(&cells, ResultMode::Binary);
+                        let mut text = Vec::new();
+                        let _ = cell.to_mysql_text(&mut text);
+                        if !matches!(cell, Cell::Null) {
+                            let mut binary = Vec::new();
+                            let _ = cell.to_mysql_bin(&mut binary, &encoder.columns()[0]);
+                        }
+                    }
+                });
+            }
+        }
     }
 }
