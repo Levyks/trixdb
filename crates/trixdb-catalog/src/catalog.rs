@@ -2449,6 +2449,26 @@ fn parse_prefixed_u32_key(key: &[u8], tag: u8) -> Option<u32> {
 }
 
 impl CatalogDiff {
+    /// Whether this diff changes object definitions or names that compiled
+    /// plans depend on. Security, namespace and comment metadata are read live
+    /// by authorization and dictionary presentation and must not invalidate a
+    /// shared prepared handle when only grants change.
+    pub fn affects_plans(&self) -> bool {
+        self.ops.iter().any(|op| {
+            !matches!(
+                op,
+                CatalogDiffOp::PutNamespace(..)
+                    | CatalogDiffOp::DropNamespace(..)
+                    | CatalogDiffOp::PutPrincipal(..)
+                    | CatalogDiffOp::DropPrincipal(..)
+                    | CatalogDiffOp::PutGrant(..)
+                    | CatalogDiffOp::DropGrant(..)
+                    | CatalogDiffOp::PutComment(..)
+                    | CatalogDiffOp::DropComment(..)
+            )
+        })
+    }
+
     /// Decode the catalog-definition writes out of a transaction write
     /// buffer. Keys outside the definition keyspaces — the redundant name
     /// index, sequence runtime values, two-phase WAL, uniqueness guards,
@@ -2787,8 +2807,12 @@ impl Catalog {
     /// whatever state is current — never a stale prebuild — assigns the next
     /// generation and swaps the cell in one infallible step.
     pub fn publish_diff(&self, diff: CatalogDiff) {
-        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
         let mut cell = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let generation = if diff.affects_plans() {
+            self.next_generation.fetch_add(1, Ordering::AcqRel)
+        } else {
+            cell.generation
+        };
         let next = diff.apply(&cell, generation);
         *cell = Arc::new(next);
     }

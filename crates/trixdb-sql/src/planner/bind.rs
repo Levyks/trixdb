@@ -55,6 +55,9 @@ struct BoundSelect {
     projection: Vec<BoundExpr>,
     distinct: bool,
     deferred_projection: Option<Vec<BoundExpr>>,
+    /// Output columns whose expression is a bare untyped NULL literal. Set
+    /// operations adopt the other branch's type for these columns.
+    untyped_null_columns: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +114,15 @@ fn bind_query_impl<'t>(
     column_usage: &QueryColumnUsage,
     defer_binds: bool,
 ) -> Result<Option<LogicalQuery>, DbError> {
+    Ok(bind_query_typed(query, ctx, column_usage, defer_binds)?.map(|(query, _)| query))
+}
+
+fn bind_query_typed<'t>(
+    query: &Query,
+    ctx: &ReadContext<'_, 't>,
+    column_usage: &QueryColumnUsage,
+    defer_binds: bool,
+) -> Result<Option<(LogicalQuery, Vec<bool>)>, DbError> {
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Binding);
     let query = &*pin_headings(query, ctx);
     let query = &*super::rewrite::lower_query(query, ctx)?;
@@ -141,14 +153,14 @@ fn bind_query_impl<'t>(
             && query.limit_clause.is_none()
             && query.fetch.is_none();
         if outer_bare {
-            return bind_query_impl(inner, ctx, column_usage, defer_binds);
+            return bind_query_typed(inner, ctx, column_usage, defer_binds);
         }
         if inner.order_by.is_none() && inner.limit_clause.is_none() && inner.fetch.is_none() {
             let mut merged = inner.as_ref().clone();
             merged.order_by = query.order_by.clone();
             merged.limit_clause = query.limit_clause.clone();
             merged.fetch = query.fetch.clone();
-            return bind_query_impl(&merged, ctx, column_usage, defer_binds);
+            return bind_query_typed(&merged, ctx, column_usage, defer_binds);
         }
     }
     let (query, sibling_order) = split_sibling_order(query);
@@ -166,13 +178,15 @@ fn bind_query_impl<'t>(
         }
         let mut body = query.clone();
         body.with = None;
-        let bound = bind_query_impl(&body, &ctx.with_cte_rows(&tables), column_usage, defer_binds)?;
-        return Ok(bound.map(|mut bound| {
-            recursion.append(&mut bound.recursion);
-            bound.recursion = recursion;
-            bound.used_outer |= used_outer;
-            bound
-        }));
+        let Some((mut bound, null_columns)) =
+            bind_query_typed(&body, &ctx.with_cte_rows(&tables), column_usage, defer_binds)?
+        else {
+            return Ok(None);
+        };
+        recursion.append(&mut bound.recursion);
+        bound.recursion = recursion;
+        bound.used_outer |= used_outer;
+        return Ok(Some((bound, null_columns)));
     }
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
@@ -308,7 +322,8 @@ fn bind_query_impl<'t>(
     if let Some(used_out) = &ctx.outer_used_out {
         used_outer_store(used_out, binder.used_outer);
     }
-    Ok(Some(LogicalQuery {
+    let untyped_null_columns = bound.untyped_null_columns;
+    Ok(Some((LogicalQuery {
         recursion: Vec::new(),
         body: Box::new(bound.plan),
         order_by,
@@ -321,7 +336,7 @@ fn bind_query_impl<'t>(
         deferred_projection: bound.deferred_projection,
         used_outer: binder.used_outer,
         locks,
-    }))
+    }, untyped_null_columns)))
 }
 
 fn rebase_order_key(
@@ -531,8 +546,19 @@ fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Res
 fn unify_branch_type(
     left: &DataType,
     right: &DataType,
+    left_null: bool,
+    right_null: bool,
 ) -> Result<(DataType, bool, bool), DbError> {
     use trixdb_core::DataType as T;
+    if left_null && right_null {
+        return Ok((left.clone(), false, false));
+    }
+    if left_null {
+        return Ok((right.clone(), true, false));
+    }
+    if right_null {
+        return Ok((left.clone(), false, true));
+    }
     if left == right {
         return Ok((left.clone(), false, false));
     }
@@ -583,7 +609,7 @@ fn bind_set_branch<'t>(
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
     column_usage: &QueryColumnUsage,
-) -> Result<Option<(LogicalPlan, Vec<ColumnMeta>)>, DbError> {
+) -> Result<Option<(LogicalPlan, Vec<ColumnMeta>, Vec<bool>)>, DbError> {
     match body {
         SetExpr::Select(select) => {
             let Some(bound) = bind_select(select, ctx, binder, false, column_usage, true, false)?
@@ -595,12 +621,18 @@ fn bind_set_branch<'t>(
                     "sequence pseudocolumns in set-operation branches are not supported".into(),
                 ));
             }
-            Ok(Some((bound.plan, bound.output_schema)))
+            Ok(Some((
+                bound.plan,
+                bound.output_schema,
+                bound.untyped_null_columns,
+            )))
         }
         SetExpr::Query(query) => {
             let usage = analyze_query_column_usage(query, ctx.config.dialect);
             let _ = column_usage;
-            let Some(bound) = bind_query_impl(query, ctx, &usage, binder.defer_binds)? else {
+            let Some((bound, null_columns)) =
+                bind_query_typed(query, ctx, &usage, binder.defer_binds)?
+            else {
                 binder.template_uncacheable = true;
                 return Ok(None);
             };
@@ -616,13 +648,18 @@ fn bind_set_branch<'t>(
                     output_schema: schema.clone(),
                 },
                 schema,
+                null_columns,
             )))
         }
         SetExpr::SetOperation { .. } => {
             let Some(bound) = bind_set_operation_body(body, ctx, binder, column_usage)? else {
                 return Ok(None);
             };
-            Ok(Some((bound.plan, bound.output_schema)))
+            Ok(Some((
+                bound.plan,
+                bound.output_schema,
+                bound.untyped_null_columns,
+            )))
         }
         other => Err(DbError::Unsupported(format!(
             "set-operation branch shape {other:?} is not supported"
@@ -661,10 +698,13 @@ fn bind_set_operation_body<'t>(
         ));
     }
 
-    let Some((left_plan, left_schema)) = bind_set_branch(left, ctx, binder, column_usage)? else {
+    let Some((left_plan, left_schema, left_nulls)) =
+        bind_set_branch(left, ctx, binder, column_usage)?
+    else {
         return Ok(None);
     };
-    let Some((right_plan, right_schema)) = bind_set_branch(right, ctx, binder, column_usage)?
+    let Some((right_plan, right_schema, right_nulls)) =
+        bind_set_branch(right, ctx, binder, column_usage)?
     else {
         return Ok(None);
     };
@@ -678,11 +718,16 @@ fn bind_set_operation_body<'t>(
     let mut unified_types = Vec::with_capacity(left_schema.len());
     let mut left_targets: Vec<Option<DataType>> = Vec::new();
     let mut right_targets: Vec<Option<DataType>> = Vec::new();
-    for (l, r) in left_schema.iter().zip(&right_schema) {
-        let (unified, lc, rc) = unify_branch_type(&l.data_type, &r.data_type)?;
-        left_targets.push(lc.then_some(unified.clone()));
-        right_targets.push(rc.then_some(unified.clone()));
+    let mut untyped_null_columns = Vec::with_capacity(left_schema.len());
+    for (index, (l, r)) in left_schema.iter().zip(&right_schema).enumerate() {
+        let left_null = left_nulls.get(index).copied().unwrap_or(false);
+        let right_null = right_nulls.get(index).copied().unwrap_or(false);
+        let (unified, lc, rc) =
+            unify_branch_type(&l.data_type, &r.data_type, left_null, right_null)?;
+        left_targets.push((lc && !left_null).then_some(unified.clone()));
+        right_targets.push((rc && !right_null).then_some(unified.clone()));
         unified_types.push(unified);
+        untyped_null_columns.push(left_null && right_null);
     }
     let output_schema: Vec<ColumnMeta> = left_schema
         .iter()
@@ -756,6 +801,7 @@ fn bind_set_operation_body<'t>(
         input_scope: scope_from_meta(&output_schema),
         distinct: false,
         deferred_projection: None,
+        untyped_null_columns,
     }))
 }
 
@@ -941,6 +987,10 @@ fn bind_select<'t>(
         output_exprs.push(expr);
         output_names.push(name);
     }
+    let untyped_null_columns: Vec<bool> = output_exprs
+        .iter()
+        .map(|expr| matches!(expr.node(), ExprKind::Literal(Value::Null)))
+        .collect();
     let projection_has_sequences = output_exprs.iter().any(trixdb_ir::expr::contains_sequence_ref);
 
     let proj_subqueries = if !binder.scalar_subqueries.is_empty() {
@@ -1022,6 +1072,7 @@ fn bind_select<'t>(
             projection: Vec::new(),
             distinct: false,
             deferred_projection: Some(output_exprs),
+            untyped_null_columns,
         }));
     }
 
@@ -1101,6 +1152,7 @@ fn bind_select<'t>(
         projection,
         distinct: matches!(select.distinct, Some(Distinct::Distinct)),
         deferred_projection: None,
+        untyped_null_columns,
     }))
 }
 

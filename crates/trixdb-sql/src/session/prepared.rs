@@ -1034,15 +1034,17 @@ impl Session {
                 | crate::prepared::StatementKind::MutationReturning
         );
         let declared = declared_types(params);
-        // Only a value that would be read as another type than declared needs
-        // to be bound again for it; the rest runs the compiled artifacts.
-        let retyped = projects
-            && declared.iter().zip(&values).any(|(data_type, value)| {
-                data_type.as_ref().is_some_and(|data_type| {
-                    trixdb_ir::expr::BoundExpr::literal(value.clone()).data_type() != *data_type
-                })
-            });
-        if retyped {
+        // The compiled form must have been bound under exactly the caller's
+        // declared bind types: an open projected bind otherwise reports its
+        // placeholder type instead of the declared result type.
+        let compiled_declared = &stmt.inner.parsed.bind_layout.declared;
+        let declaration_changed = declared.iter().any(Option::is_some)
+            && (declared.len() != compiled_declared.len()
+                || declared
+                    .iter()
+                    .zip(compiled_declared)
+                    .any(|(declared, compiled)| declared != compiled));
+        if projects && declaration_changed {
             self.execute_prepared_as(stmt, &values, declared)
         } else {
             self.execute_prepared(stmt, &values)

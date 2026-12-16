@@ -115,7 +115,10 @@ impl VisitorMut for Lowering<'_, '_, '_> {
             }
         }
         let qualified = qualified.replace('\'', "''");
-        let marker = format!("SELECT '{qualified}' AS \"{MARKER}\" FROM DUAL");
+        // A marker query has no FROM clause: the binder's empty-FROM path
+        // yields one row for both dialects, independent of the caller's
+        // implicit-DUAL setting.
+        let marker = format!("SELECT '{qualified}' AS \"{MARKER}\"");
         let Ok(mut query) = Parser::new(&GenericDialect)
             .try_with_sql(&marker)
             .and_then(|mut parser| parser.parse_query())
@@ -173,7 +176,7 @@ pub(crate) fn split_marker(query: &Query) -> Option<(String, Query)> {
         if select.projection.is_empty() {
             // A call with no arguments still needs one row from DUAL.
             let Ok(mut one) = Parser::new(&GenericDialect)
-                .try_with_sql(&format!("SELECT 1 AS \"{NO_ARGS}\" FROM DUAL"))
+                .try_with_sql(&format!("SELECT 1 AS \"{NO_ARGS}\""))
                 .and_then(|mut parser| parser.parse_query())
             else {
                 return None;

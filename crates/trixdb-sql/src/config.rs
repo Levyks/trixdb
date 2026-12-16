@@ -61,6 +61,8 @@ impl CreationContextExt for CreationContext {
             time_zone_minutes: caller.time_zone_minutes,
             time_zone_region: caller.time_zone_region.clone(),
             display_params: caller.display_params.clone(),
+            user_variables: caller.user_variables.clone(),
+            system_variables: caller.system_variables.clone(),
             ..self.binding_config()
         }
     }

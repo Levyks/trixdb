@@ -64,7 +64,7 @@ fn mysql_full_u64_unsigned_preserves_exact_key_and_value() {
         .unwrap();
     let max = "18446744073709551615";
     session
-        .execute("INSERT INTO u VALUES (:1)", &[Value::Varchar(max.into())])
+        .execute("INSERT INTO u VALUES (?)", &[Value::Varchar(max.into())])
         .unwrap();
     let hit = rows(&mut session, &format!("SELECT id FROM u WHERE id = {max}"));
     assert_eq!(hit.len(), 1);
@@ -73,7 +73,7 @@ fn mysql_full_u64_unsigned_preserves_exact_key_and_value() {
         other => panic!("expected exact Decimal for u64::MAX, got {other:?}"),
     }
     let over = session.execute(
-        "INSERT INTO u VALUES (:1)",
+        "INSERT INTO u VALUES (?)",
         &[Value::Varchar("18446744073709551616".into())],
     );
     assert!(over.is_err(), "2^64 must be rejected by the unsigned domain");
