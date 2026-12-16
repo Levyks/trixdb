@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod builtin_tests {
     use crate::config::LanguageState;
+    use crate::dialect::BindConfigExt as _;
     use sqlparser::ast::{SelectItem, SetExpr, Statement};
     use sqlparser::dialect::{MySqlDialect, OracleDialect};
     use sqlparser::parser::Parser;
@@ -29,7 +30,7 @@ mod builtin_tests {
             panic!("expected unnamed expr");
         };
         let layout = BindLayout::default();
-        let mut binder = Binder::new(&[], &config, &layout);
+        let mut binder = Binder::new(&[], &config, config.frontend(), &layout);
         let bound = binder.bind(expr, &Scope::empty_row())?;
         bound.eval(&Row::new(vec![]))
     }

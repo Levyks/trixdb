@@ -26,6 +26,7 @@ pub(crate) mod rewrite;
 mod semijoin;
 pub(crate) mod subquery;
 
+use crate::dialect::BindConfigExt as _;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 

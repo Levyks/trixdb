@@ -1,5 +1,6 @@
 //! DDL execution and persistent catalog maintenance.
 
+use crate::dialect::BindConfigExt as _;
 use crate::config::CreationContextExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -34,7 +35,7 @@ use crate::config::LanguageState;
 use crate::constraints::referencing;
 use crate::dialect::oracle::raise;
 use crate::dialect::{BindConfig, resolve_schema_name};
-use crate::expr::Binder;
+use trixdb_frontend_support::expr_bind::Binder;
 use crate::frontend_compiler::{ReadContext, collect_planned_maybe_deferred, plan_query};
 use crate::keyutil::{
     all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
@@ -191,6 +192,7 @@ fn validate_check(
     let mut binder = Binder::new(
         &[],
         config,
+        config.frontend(),
         trixdb_frontend_support::bind::BindLayout::empty(),
     );
     binder.bind(expr, &table.scope(None))?;
@@ -422,6 +424,7 @@ pub fn create_table(
     create: &CreateTable,
     partition_clause: Option<&PartitionClause>,
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<Option<TableDef>, DbError> {
     create_table_with_hints(
         txn,
@@ -433,6 +436,7 @@ pub fn create_table(
         partition_clause,
         None,
         source,
+        compiler,
     )
 }
 
@@ -532,6 +536,7 @@ pub fn create_table_with_hints(
     partition_clause: Option<&PartitionClause>,
     hints: Option<&OracleCreateHints>,
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<Option<TableDef>, DbError> {
     if create.query.is_some() {
         return create_table_as_select(
@@ -544,6 +549,7 @@ pub fn create_table_with_hints(
             partition_clause,
             hints,
             source,
+            compiler,
         );
     }
     if let Some(like) = &create.like {
@@ -1163,6 +1169,7 @@ fn validate_virtual_expr(
     let mut binder = Binder::new(
         &[],
         config,
+        config.frontend(),
         trixdb_frontend_support::bind::BindLayout::empty(),
     );
     binder.bind(expr, scope)?;
@@ -1181,6 +1188,7 @@ pub fn create_table_as_select(
     partition_clause: Option<&PartitionClause>,
     hints: Option<&OracleCreateHints>,
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<Option<TableDef>, DbError> {
     if create.or_replace
         || create.external
@@ -1582,6 +1590,7 @@ pub fn create_table_as_select(
             catalog,
             &table,
             &crate::rights::FunctionOutput::default(),
+            compiler,
         )?;
         for (row_idx, src_row) in rows.into_iter().enumerate() {
             let mut phys_row = Vec::with_capacity(table.columns.len());
@@ -1661,6 +1670,7 @@ pub fn create_materialized_view(
     rights: &std::sync::Arc<crate::rights::RightsContext>,
     create: &CreateView,
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<(), DbError> {
     if create.or_replace
         || create.if_not_exists
@@ -1684,7 +1694,7 @@ pub fn create_materialized_view(
         ));
     };
     let Some(built) = create_table_as_select(
-        txn, storage, catalog, config, rights, &table, None, None, source,
+        txn, storage, catalog, config, rights, &table, None, None, source, compiler,
     )?
     else {
         return Ok(());
@@ -2112,6 +2122,7 @@ fn function_index_column(
     let mut binder = Binder::new(
         &[],
         config,
+        config.frontend(),
         trixdb_frontend_support::bind::BindLayout::empty(),
     );
     let bound = binder.bind(expr, &scope)?;
@@ -2733,6 +2744,7 @@ fn sequence_i64(expr: &Expr, config: &LanguageState) -> Result<i64, DbError> {
     let mut binder = Binder::new(
         &[],
         config,
+        config.frontend(),
         trixdb_frontend_support::bind::BindLayout::empty(),
     );
     let bound = binder.bind(expr, &Scope::default())?;
@@ -3029,6 +3041,7 @@ pub fn alter_table(
     config: &LanguageState,
     alter: &AlterTable,
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<Vec<u64>, DbError> {
     if alter.operations.is_empty() {
         return Err(DbError::Syntax("ALTER TABLE requires an operation".into()));
@@ -3098,6 +3111,7 @@ pub fn alter_table(
                     &mut extras,
                     &[(column_def.clone(), false)],
                     source,
+                        compiler,
                 )?;
                 modified_table = true;
             }
@@ -3118,6 +3132,7 @@ pub fn alter_table(
                     &mut table,
                     &[config.frontend().lower_constraint(constraint)?],
                     source,
+                        compiler,
                 )?;
                 modified_table = true;
             }
@@ -3264,6 +3279,7 @@ pub fn alter_table_oracle(
     config: &LanguageState,
     alter: &OracleAlterTable,
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<Vec<u64>, DbError> {
     if alter.operations.is_empty() {
         return Err(DbError::Syntax("ALTER TABLE requires an operation".into()));
@@ -3292,6 +3308,7 @@ pub fn alter_table_oracle(
                     &mut extras,
                     &[(column.clone(), *default_on_null)],
                     source,
+                        compiler,
                 )?;
             }
             OracleAlterTableOp::AddConstraint(constraint) => {
@@ -3303,6 +3320,7 @@ pub fn alter_table_oracle(
                     &mut table,
                     &[config.frontend().lower_constraint(constraint)?],
                     source,
+                        compiler,
                 )?;
             }
             OracleAlterTableOp::SetConstraintState { name, state } => {
@@ -3315,6 +3333,7 @@ pub fn alter_table_oracle(
                     &mut table,
                     &cname,
                     state.normalized(),
+                        compiler,
                 )?;
             }
             OracleAlterTableOp::ModifyColumns(cols) => {
@@ -3401,6 +3420,7 @@ fn alter_set_constraint_state(
     table: &mut TableDef,
     name: &str,
     state: ConstraintState,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<(), DbError> {
     if let Some(pos) = table
         .indexes
@@ -3531,6 +3551,7 @@ fn alter_set_constraint_state(
                     catalog,
                     &temp,
                     &crate::rights::FunctionOutput::default(),
+                    compiler,
                 )?;
                 for (_, _, values) in &raw_rows {
                     if let Err(error) = stmt.row_written(values) {
@@ -3631,6 +3652,7 @@ fn eval_default_for_existing_row(
     let mut binder = Binder::new(
         &[],
         &creation_config,
+        creation_config.frontend(),
         trixdb_frontend_support::bind::BindLayout::empty(),
     );
     binder.allow_sequence_refs = true;
@@ -3679,6 +3701,7 @@ fn alter_add_columns(
     extras: &mut TableExtras,
     items: &[(AstColumnDef, bool)],
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<(), DbError> {
     for (ast_col, default_on_null) in items {
         let spec = config.frontend().lower_column(ast_col, None)?;
@@ -3781,6 +3804,7 @@ fn alter_add_columns(
                 let mut binder = Binder::new(
                     &[],
                     config,
+                    config.frontend(),
                     trixdb_frontend_support::bind::BindLayout::empty(),
                 );
                 Some(binder.bind(expr, &table.scope(None))?)
@@ -3821,6 +3845,7 @@ fn alter_add_columns(
             table,
             &spec.constraints,
             source,
+                compiler,
         )?;
     }
     Ok(())
@@ -3949,6 +3974,7 @@ fn alter_add_constraints(
     table: &mut TableDef,
     constraints: &[ConstraintSpec],
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<(), DbError> {
     let _ = storage;
     for constraint in constraints {
@@ -4120,6 +4146,7 @@ fn alter_add_constraints(
                         catalog,
                         &temp,
                         &crate::rights::FunctionOutput::default(),
+                        compiler,
                     )?;
                     for (_, _, values) in &rows {
                         stmt.row_written(values)?;
@@ -4173,6 +4200,7 @@ fn alter_add_constraints(
                         catalog,
                         &temp,
                         &crate::rights::FunctionOutput::default(),
+                        compiler,
                     )?;
                     for (_, _, values) in &rows {
                         stmt.row_written(values)?;
@@ -5097,6 +5125,7 @@ pub fn execute_oracle_ddl_command(
     config: &LanguageState,
     command: &OracleDdlCommand,
     source: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<Vec<u64>, DbError> {
     match command {
         OracleDdlCommand::CommentOnTable { target, comment } => {
@@ -5130,7 +5159,7 @@ pub fn execute_oracle_ddl_command(
             Ok(Vec::new())
         }
         OracleDdlCommand::AlterTable(alter) => {
-            alter_table_oracle(txn, storage, catalog, config, alter, source)
+            alter_table_oracle(txn, storage, catalog, config, alter, source, compiler)
         }
         OracleDdlCommand::LockTable {
             tables,
@@ -5343,6 +5372,7 @@ pub fn try_handle_oracle_ddl(
     catalog: &CatalogState,
     config: &LanguageState,
     sql: &str,
+    compiler: &dyn trixdb_compiler_port::Compiler,
 ) -> Result<Option<Vec<u64>>, DbError> {
     if !config.semantics().oracle_ddl {
         return Ok(None);
@@ -5350,7 +5380,7 @@ pub fn try_handle_oracle_ddl(
     let Some(cmd) = parse_oracle_ddl_statement(sql)? else {
         return Ok(None);
     };
-    let partitions = execute_oracle_ddl_command(txn, storage, catalog, config, &cmd, sql)?;
+    let partitions = execute_oracle_ddl_command(txn, storage, catalog, config, &cmd, sql, compiler)?;
     Ok(Some(partitions))
 }
 
@@ -5373,8 +5403,9 @@ mod tests {
     ) {
         let mut txn = storage.begin().unwrap();
         let state = catalog.pin();
+        let compiler = crate::compiler::SqlCompiler;
         if let Some(cmd) = parse_oracle_ddl_statement(sql).unwrap() {
-            execute_oracle_ddl_command(&mut txn, storage, &state, cfg, &cmd, sql).unwrap();
+            execute_oracle_ddl_command(&mut txn, storage, &state, cfg, &cmd, sql, &compiler).unwrap();
         } else {
             let eff = preprocess_oracle_ddl(sql).unwrap();
             let text = eff.as_ref().map(|p| p.sql.as_str()).unwrap_or(sql);
@@ -5392,11 +5423,12 @@ mod tests {
                         parsed.partition_clause.as_ref(),
                         hints,
                         sql,
+                        &compiler,
                     )
                     .unwrap();
                 }
                 sqlparser::ast::Statement::AlterTable(a) => {
-                    alter_table(&mut txn, storage, &state, cfg, a, sql).unwrap();
+                    alter_table(&mut txn, storage, &state, cfg, a, sql, &compiler).unwrap();
                 }
                 sqlparser::ast::Statement::Comment {
                     object_type,

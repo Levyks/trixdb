@@ -6,7 +6,6 @@ use sqlparser::ast::{
     Value as AstValue, visit_expressions,
 };
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use trixdb_core::{DataType, DbError, Value};
@@ -117,62 +116,8 @@ pub trait FrontendOps: Send + Sync {
     fn view_query_text(&self, source: &str, query: &sqlparser::ast::Query) -> String;
 }
 
-/// The session/config values the shared expression binder reads. Keeping the
-/// binder behind this port lets frontend-support depend on the language
-/// vocabulary without importing engine session state.
-pub trait BindConfig: std::fmt::Debug + Send + Sync {
-    fn frontend(&self) -> &dyn FrontendOps;
-    fn dialect(&self) -> Dialect;
-    fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics;
-    fn offset_at(&self, utc_micros: i64) -> i16;
-    fn time_zone_minutes(&self) -> i16;
-    fn time_zone_region(&self) -> Option<&str>;
-    fn last_insert_id(&self) -> u64;
-    fn row_count(&self) -> i64;
-    fn user(&self) -> &str;
-    fn user_id(&self) -> u64;
-    fn schema(&self) -> &str;
-    fn empty_string_as_null(&self) -> bool;
-    fn operator_budget_bytes(&self) -> u64;
-    fn routine_package(&self) -> Option<&str>;
-    fn spill(&self) -> Option<trixdb_ir::SpillPolicy>;
-    fn system_variable(&self, name: &str) -> Result<Value, DbError>;
-    fn user_variable(&self, name: &str) -> Value;
-    fn user_variables(&self) -> &BTreeMap<String, Value>;
-    fn system_variables(&self) -> &BTreeMap<String, Value>;
-    fn display_params(&self) -> &BTreeMap<String, String>;
-    fn display_parameter(&self, name: &str) -> Option<&str>;
-    fn date_format(&self) -> Option<&str>;
-    fn timestamp_format(&self) -> Option<&str>;
-    fn capture_creation(&self) -> trixdb_catalog::CreationContext;
-    fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame;
-    fn snapshot(&self) -> Arc<dyn BindConfig>;
-    fn view_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig>;
-    fn caller_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig>;
-    fn with_dialect(&self, dialect: Dialect) -> Arc<dyn BindConfig>;
-    fn scoped_config(
-        &self,
-        dialect: Option<Dialect>,
-        empty_string_as_null: Option<bool>,
-        schema: Option<&str>,
-    ) -> Arc<dyn BindConfig>;
-    fn normalize_ident(&self, ident: &Ident) -> String {
-        self.frontend().normalize_ident(ident)
-    }
-    fn object_name_parts(&self, name: &sqlparser::ast::ObjectName) -> Result<Vec<String>, DbError> {
-        self.frontend().object_name_parts(name)
-    }
-    fn resolve_schema_name(&self, parts: &[String]) -> (String, String) {
-        match parts {
-            [name] => (self.schema().to_string(), name.clone()),
-            [schema, name] => (schema.clone(), name.clone()),
-            _ => (
-                self.schema().to_string(),
-                parts.last().cloned().unwrap_or_default(),
-            ),
-        }
-    }
-}
+/// The parser-free session binding contract, re-exported for SQL callers.
+pub use trixdb_compiler_port::BindConfig;
 
 /// What a bound column default was built from: its text and everything of the
 /// caller's binding reads.
@@ -194,7 +139,11 @@ struct DefaultSettings {
 }
 
 /// The current value of every MySQL user or system variable `expr` reads.
-fn variable_values(expr: &Expr, config: &dyn BindConfig) -> Result<Vec<String>, DbError> {
+fn variable_values(
+    expr: &Expr,
+    config: &dyn BindConfig,
+    frontend: &dyn FrontendOps,
+) -> Result<Vec<String>, DbError> {
     let mut values = Vec::new();
     if !config.semantics().variables {
         return Ok(values);
@@ -206,7 +155,7 @@ fn variable_values(expr: &Expr, config: &dyn BindConfig) -> Result<Vec<String>, 
         if ident.quote_style.is_some() {
             return ControlFlow::Continue(());
         }
-        let name = config.frontend().normalize_ident(ident);
+        let name = frontend.normalize_ident(ident);
         let value = if let Some(variable) = name.strip_prefix("@@") {
             match config.system_variable(variable) {
                 Ok(value) => value,
@@ -243,9 +192,10 @@ pub fn bound_default(
     column: usize,
     sql: &str,
     config: &dyn BindConfig,
+    frontend: &dyn FrontendOps,
 ) -> Result<Arc<BoundExpr>, DbError> {
     let version = table.definition_version;
-    let parsed = config.frontend().cached_expression(
+    let parsed = frontend.cached_expression(
         catalog,
         DefinitionKey::Default {
             table: table.id,
@@ -255,7 +205,7 @@ pub fn bound_default(
         sql,
     )?;
     let settings = DefaultSettings {
-        variables: variable_values(&parsed, config)?,
+        variables: variable_values(&parsed, config, frontend)?,
         sql: sql.to_string(),
         dialect: config.dialect(),
         schema: config.schema().to_string(),
@@ -285,7 +235,7 @@ pub fn bound_default(
     if let Some(bound) = stored {
         return Ok(bound);
     }
-    let mut binder = Binder::new(&[], config, crate::bind::BindLayout::empty());
+    let mut binder = Binder::new(&[], config, frontend, crate::bind::BindLayout::empty());
     binder.allow_sequence_refs = true;
     binder.capture_bind_slots = true;
     binder.slot_definition_values = true;
@@ -531,13 +481,14 @@ impl<'a> Binder<'a> {
     pub fn new(
         binds: &'a [Value],
         config: &'a dyn BindConfig,
+        frontend: &'a dyn FrontendOps,
         layout: &'a crate::bind::BindLayout,
     ) -> Self {
         Self {
             allow_sequence_refs: false,
             binds,
             config,
-            frontend: config.frontend(),
+            frontend,
             layout,
             scalar_subqueries: Vec::new(),
             windows: None,

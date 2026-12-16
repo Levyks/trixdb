@@ -1,5 +1,6 @@
 //! SQL statement splitting, sqlparser integration, and Oracle clause extensions.
 
+use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
 
 use sqlparser::ast::Statement;

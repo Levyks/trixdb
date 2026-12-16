@@ -1,6 +1,7 @@
 //! AST-to-`LogicalQuery` binder (name resolution, dialect rules, view expansion,
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
+use crate::dialect::BindConfigExt as _;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use trixdb_core::Decimal;
@@ -18,7 +19,7 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::{TableDef, ViewDef};
-use crate::expr::Binder;
+use trixdb_frontend_support::expr_bind::Binder;
 use trixdb_core::Dialect;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
@@ -200,7 +201,7 @@ fn bind_query_typed<'t>(
             "only SELECT and set-operation query bodies are supported".into(),
         ));
     }
-    let mut binder = Binder::new(ctx.binds, ctx.config, ctx.layout);
+    let mut binder = Binder::new(ctx.binds, ctx.config, crate::dialect::frontend_ops_static(ctx.config.dialect()), ctx.layout);
     binder.defer_binds = defer_binds;
     binder.capture_bind_slots = defer_binds;
     if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {

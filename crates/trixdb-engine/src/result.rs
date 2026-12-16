@@ -31,7 +31,7 @@ pub enum BindKind {
 }
 
 /// Metadata for one parameter placeholder. Positions are zero-based slots in
-/// the argument array; the compiler's lexical [`trixdb_frontend_support::bind::BindLayout`]
+/// the argument array; the compiler's lexical [`trixdb_compiler_port::BindLayout`]
 /// is the single source of truth for the slot and its spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParameterMeta {

@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 pub use trixdb_catalog::CreationContext;
 use trixdb_core::{DbError, Dialect, Value};
-use trixdb_dialect_oracle::parameters::{display_parameter_default, is_display_parameter};
 pub use trixdb_executor::spill::SpillPolicy;
 
 /// Build a [`CreationContext`] from a session's language state or rebuild a
@@ -141,185 +140,6 @@ pub struct LanguageState {
     pub user_variables: BTreeMap<String, Value>,
     /// MySQL system variables explicitly assigned with `SET @@name = value`.
     pub system_variables: BTreeMap<String, Value>,
-}
-
-impl crate::dialect::BindConfig for LanguageState {
-    fn frontend(&self) -> &dyn crate::dialect::FrontendOps {
-        crate::dialect::frontend_ops(self.dialect)
-    }
-
-    fn dialect(&self) -> Dialect {
-        self.dialect
-    }
-
-    fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
-        LanguageState::semantics(self)
-    }
-
-    fn offset_at(&self, utc_micros: i64) -> i16 {
-        LanguageState::offset_at(self, utc_micros)
-    }
-
-    fn time_zone_minutes(&self) -> i16 {
-        self.time_zone_minutes
-    }
-
-    fn time_zone_region(&self) -> Option<&str> {
-        self.time_zone_region.as_deref()
-    }
-
-    fn last_insert_id(&self) -> u64 {
-        self.last_insert_id
-    }
-
-    fn row_count(&self) -> i64 {
-        self.row_count
-    }
-
-    fn user(&self) -> &str {
-        &self.user
-    }
-
-    fn user_id(&self) -> u64 {
-        self.user_id
-    }
-
-    fn schema(&self) -> &str {
-        &self.schema
-    }
-
-    fn empty_string_as_null(&self) -> bool {
-        self.empty_string_as_null
-    }
-
-    fn operator_budget_bytes(&self) -> u64 {
-        self.operator_budget_bytes
-    }
-
-    fn routine_package(&self) -> Option<&str> {
-        self.routine_package.as_deref()
-    }
-
-    fn spill(&self) -> Option<trixdb_ir::SpillPolicy> {
-        self.spill.clone()
-    }
-
-    fn system_variable(&self, name: &str) -> Result<Value, DbError> {
-        LanguageState::system_variable(self, name)
-    }
-
-    fn user_variable(&self, name: &str) -> Value {
-        LanguageState::user_variable(self, name)
-    }
-
-    fn user_variables(&self) -> &BTreeMap<String, Value> {
-        &self.user_variables
-    }
-
-    fn system_variables(&self) -> &BTreeMap<String, Value> {
-        &self.system_variables
-    }
-
-    fn display_params(&self) -> &BTreeMap<String, String> {
-        &self.display_params
-    }
-
-    fn display_parameter(&self, name: &str) -> Option<&str> {
-        LanguageState::display_parameter(self, name)
-    }
-
-    fn date_format(&self) -> Option<&str> {
-        self.date_format.as_deref()
-    }
-
-    fn timestamp_format(&self) -> Option<&str> {
-        self.timestamp_format.as_deref()
-    }
-
-    fn capture_creation(&self) -> trixdb_catalog::CreationContext {
-        CreationContext::capture(self)
-    }
-
-    fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame {
-        LanguageState::capture_runtime_frame(self)
-    }
-
-    fn snapshot(&self) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
-        std::sync::Arc::new(self.clone())
-    }
-
-    fn view_binding(
-        &self,
-        creation: &trixdb_catalog::CreationContext,
-    ) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
-        let mut state = self.clone();
-        state.dialect = creation.dialect;
-        state.schema = creation.schema.clone();
-        state.empty_string_as_null = creation.empty_string_as_null;
-        state.autocommit = false;
-        state.last_insert_id = 0;
-        state.row_count = -1;
-        state.warning_count = 0;
-        state.operator_budget_bytes = 1 << 30;
-        state.spill = None;
-        state.routine_package = None;
-        std::sync::Arc::new(state)
-    }
-
-    fn caller_binding(
-        &self,
-        creation: &trixdb_catalog::CreationContext,
-    ) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
-        let mut state = LanguageState::from_config(&SessionConfig {
-            dialect: creation.dialect,
-            schema: creation.schema.clone(),
-            user: creation.schema.clone(),
-            empty_string_as_null: creation.empty_string_as_null,
-            autocommit: false,
-            read_only: false,
-            operator_budget_bytes: 1 << 30,
-            spill: None,
-        });
-        state.date_format = creation.settings.date_format.clone();
-        state.timestamp_format = creation.settings.timestamp_format.clone();
-        state.time_zone_minutes = creation.settings.time_zone_minutes;
-        state.time_zone_region = creation.settings.time_zone_region.clone();
-        state.user = self.user.clone();
-        state.user_id = self.user_id;
-        state.date_format = self.date_format.clone();
-        state.timestamp_format = self.timestamp_format.clone();
-        state.time_zone_minutes = self.time_zone_minutes;
-        state.time_zone_region = self.time_zone_region.clone();
-        state.display_params = self.display_params.clone();
-        state.user_variables = self.user_variables.clone();
-        state.system_variables = self.system_variables.clone();
-        std::sync::Arc::new(state)
-    }
-
-    fn with_dialect(&self, dialect: Dialect) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
-        let mut state = self.clone();
-        state.dialect = dialect;
-        std::sync::Arc::new(state)
-    }
-
-    fn scoped_config(
-        &self,
-        dialect: Option<Dialect>,
-        empty_string_as_null: Option<bool>,
-        schema: Option<&str>,
-    ) -> std::sync::Arc<dyn crate::dialect::BindConfig> {
-        let mut state = self.clone();
-        if let Some(dialect) = dialect {
-            state.dialect = dialect;
-        }
-        if let Some(empty) = empty_string_as_null {
-            state.empty_string_as_null = empty;
-        }
-        if let Some(schema) = schema {
-            state.schema = schema.to_string();
-        }
-        std::sync::Arc::new(state)
-    }
 }
 
 impl trixdb_compiler_port::BindConfig for LanguageState {
@@ -543,19 +363,14 @@ impl LanguageState {
 
     /// The value of the system variable `name` (upper-case, without `@@`).
     pub fn system_variable(&self, name: &str) -> Result<Value, DbError> {
-        trixdb_dialect_mysql::variables::system_variable(
-            &trixdb_dialect_mysql::variables::SessionValues {
+        trixdb_compiler_port::policy::mysql_system_variable(
+            &trixdb_compiler_port::policy::MysqlSessionValues {
                 assigned: &self.system_variables,
                 autocommit: self.autocommit,
                 last_insert_id: self.last_insert_id,
             },
             name,
         )
-    }
-
-    /// The frontend this state speaks.
-    pub fn frontend(&self) -> &'static dyn crate::dialect::FrontendOps {
-        crate::dialect::frontend_ops(self.dialect)
     }
 
     /// The semantics of the frontend this state speaks.
@@ -606,7 +421,7 @@ impl LanguageState {
 
     /// Record one validated display-only session parameter.
     pub fn set_display_parameter(&mut self, name: &str, value: &str) -> Result<(), DbError> {
-        if !is_display_parameter(name) {
+        if !trixdb_compiler_port::policy::is_display_parameter(name) {
             return Err(DbError::Unsupported(format!(
                 "ALTER SESSION SET {name} is not supported"
             )));
@@ -621,7 +436,7 @@ impl LanguageState {
         self.display_params
             .get(name)
             .map(String::as_str)
-            .or_else(|| display_parameter_default(name))
+            .or_else(|| trixdb_compiler_port::policy::display_parameter_default(name))
     }
 
     /// Store a typed MySQL user variable; `name` may carry its leading `@`.
@@ -657,7 +472,7 @@ impl SessionConfig {
             dialect: Dialect::Oracle,
             schema: "DEFAULT".to_string(),
             user: String::new(),
-            empty_string_as_null: trixdb_dialect_oracle::SEMANTICS.empty_string_as_null,
+            empty_string_as_null: trixdb_ir::dialect::ORACLE_SEMANTICS.empty_string_as_null,
             autocommit: false,
             read_only: false,
             operator_budget_bytes: 1 << 30,
@@ -670,7 +485,7 @@ impl SessionConfig {
             dialect: Dialect::MySql,
             schema: "DEFAULT".to_string(),
             user: String::new(),
-            empty_string_as_null: trixdb_dialect_mysql::SEMANTICS.empty_string_as_null,
+            empty_string_as_null: trixdb_ir::dialect::MYSQL_SEMANTICS.empty_string_as_null,
             autocommit: true,
             read_only: false,
             operator_budget_bytes: 1 << 30,

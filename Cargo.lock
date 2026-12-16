@@ -2372,6 +2372,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-frontend-support",
  "trixdb-ir",
@@ -2426,10 +2427,7 @@ dependencies = [
  "trixdb-catalog",
  "trixdb-compiler-port",
  "trixdb-core",
- "trixdb-dialect-mysql",
- "trixdb-dialect-oracle",
  "trixdb-executor",
- "trixdb-frontend-support",
  "trixdb-ir",
  "trixdb-planner",
  "trixdb-rowstore",

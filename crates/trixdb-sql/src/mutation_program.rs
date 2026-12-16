@@ -22,27 +22,17 @@ use crate::dialect::BindConfig;
 use crate::dml::{
     CandidateAccess, CompiledWriteProgram, DmlWriteProgram, DmlWriteProgramSlot, WriteExprs,
 };
-use crate::frontend_compiler::subquery::PlannedSubqueryCapture;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, child_exprs};
 
 /// The compiled program the session cache stores: executor-owned artifacts
-/// plus the planner captures that were converted from the binder's raw ones.
+/// plus the compiler-owned subquery plan it carries.
 pub(crate) struct WriteProgram {
     compiled: CompiledWriteProgram,
-    captures: Vec<PlannedSubqueryCapture>,
 }
 
 impl WriteProgram {
-    fn new(mut compiled: CompiledWriteProgram) -> Self {
-        let captures = std::mem::take(&mut compiled.captures)
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        Self { compiled, captures }
-    }
-
-    pub(crate) fn captures(&self) -> &[PlannedSubqueryCapture] {
-        &self.captures
+    fn new(compiled: CompiledWriteProgram) -> Self {
+        Self { compiled }
     }
 }
 
@@ -51,12 +41,19 @@ impl DmlWriteProgram for WriteProgram {
         &self.compiled.target
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+    fn has_subqueries(&self) -> bool {
+        self.compiled.captures.is_some()
     }
 
-    fn has_subqueries(&self) -> bool {
-        !self.captures.is_empty()
+    fn open_subquery_eval<'a>(
+        &self,
+        probe_txn: &trixdb_storage::Transaction,
+        request: crate::dml::DmlEvaluatorRequest<'a>,
+    ) -> Result<Option<Box<dyn crate::dml::DmlSubqueryEval + 'a>>, DbError> {
+        match &self.compiled.captures {
+            Some(plan) => Ok(Some(plan.open(probe_txn, request)?)),
+            None => Ok(None),
+        }
     }
 
     fn access(

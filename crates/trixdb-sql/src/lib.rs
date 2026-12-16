@@ -12,7 +12,7 @@ pub use trixdb_rowstore::keyutil;
 
 pub mod account;
 pub use trixdb_engine::{
-    auth, config, constraints, db_upgrade, dml, expr, password, rowstore, trigger, upsert,
+    auth, config, constraints, db_upgrade, dml, password, rowstore, trigger, upsert,
 };
 pub mod classify;
 pub mod compiler;

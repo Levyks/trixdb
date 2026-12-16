@@ -18,7 +18,6 @@ pub mod db_upgrade;
 pub mod dialect;
 pub mod dml;
 pub mod engine;
-pub mod expr;
 pub mod password;
 pub mod result;
 pub mod rowstore;

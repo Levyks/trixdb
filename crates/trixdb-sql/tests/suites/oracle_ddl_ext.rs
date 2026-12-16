@@ -39,8 +39,9 @@ fn run_ddl_via_entrypoints(engine: &Engine, cfg: &LanguageState, sql: &str) {
     let catalog = engine.catalog();
     let mut txn = storage.begin().unwrap();
     let state = catalog.pin();
+    let compiler = trixdb_sql::compiler::SqlCompiler;
     if let Some(cmd) = parse_oracle_ddl_statement(sql).unwrap() {
-        execute_oracle_ddl_command(&mut txn, storage, &state, cfg, &cmd, sql).unwrap();
+        execute_oracle_ddl_command(&mut txn, storage, &state, cfg, &cmd, sql, &compiler).unwrap();
     } else {
         let pre = preprocess_oracle_ddl(sql).unwrap();
         let text = pre.as_ref().map(|p| p.sql.as_str()).unwrap_or(sql);
@@ -58,11 +59,12 @@ fn run_ddl_via_entrypoints(engine: &Engine, cfg: &LanguageState, sql: &str) {
                     parsed.partition_clause.as_ref(),
                     hints,
                     sql,
+                    &compiler,
                 )
                 .unwrap();
             }
             sqlparser::ast::Statement::AlterTable(a) => {
-                alter_table(&mut txn, storage, &state, cfg, a, sql).unwrap();
+                alter_table(&mut txn, storage, &state, cfg, a, sql, &compiler).unwrap();
             }
             sqlparser::ast::Statement::Comment {
                 object_type,

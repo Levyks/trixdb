@@ -28,8 +28,6 @@ pub mod statement;
 pub mod table;
 pub mod types;
 
-use trixdb_core::{Dialect, IsolationLevel, UniqueNulls};
-use trixdb_ir::NullPlacement;
 use trixdb_ir::dialect::DialectSemantics;
 
 pub use diagnostic::{OracleProfile, code, diagnose, render, sqlerrm};
@@ -40,32 +38,5 @@ pub fn grammar_dialect() -> &'static dyn sqlparser::dialect::Dialect {
 }
 
 /// Oracle dialect semantics value.
-pub const SEMANTICS: DialectSemantics = DialectSemantics {
-    dialect: Dialect::Oracle,
-    null_ordering_ascending: NullPlacement::Last,
-    null_ordering_descending: NullPlacement::First,
-    unique_nulls: UniqueNulls::ExemptAllNull,
-    empty_string_as_null: true,
-    default_isolation: IsolationLevel::ReadCommitted,
-    date_values_are_date: true,
-    variables: false,
-    sequences: true,
-    connect_by: true,
-    implicit_dual: true,
-    natural_join_key_unqualified: true,
-    star_keeps_spelling: false,
-    source_text_headings: true,
-    upper_cases_view_columns: true,
-    folds_inferred_names: false,
-    ordered_dml: false,
-    sequential_assignment: false,
-    counts_changed_rows: false,
-    deferred_uniqueness: true,
-    upsert_syntax: false,
-    oracle_ddl: true,
-    session_commands: false,
-    explicit_transactions: false,
-    strict_transaction_modes: true,
-    numbered_binds: true,
-    backslash_escapes: false,
-};
+pub const SEMANTICS: DialectSemantics = trixdb_ir::dialect::ORACLE_SEMANTICS;
+

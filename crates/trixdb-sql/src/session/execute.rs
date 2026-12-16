@@ -1,5 +1,7 @@
 //! Direct and prepared statement execution paths.
 
+use crate::dialect::BindConfig as _;
+use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
 
 use sqlparser::ast::Statement;
@@ -2500,6 +2502,7 @@ impl Session {
                 &self.core.language,
                 &target,
                 self.function_output.as_ref(),
+                self.engine.inner.compiler.as_ref(),
             )
         })()
         .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
@@ -2538,6 +2541,7 @@ impl Session {
                 &pinned,
                 &program.table,
                 self.function_output.as_ref(),
+                self.engine.inner.compiler.as_ref(),
             )
             .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
             let has_partitions = program.table.partition.is_some();
@@ -2651,6 +2655,7 @@ impl Session {
             &pinned,
             &program.table,
             self.function_output.as_ref(),
+            self.engine.inner.compiler.as_ref(),
         )
         .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
         let mut affected = 0u64;
@@ -2753,7 +2758,7 @@ impl Session {
         // the row boundary. Sequence identities resolve once per row here â€”
         // binding rebuilds the tree per row â€” and allocation still happens
         // exactly once per row in first-use order (Q2.2).
-        let mut binder = crate::expr::Binder::new(args, &self.core.language, layout);
+        let mut binder = trixdb_frontend_support::expr_bind::Binder::new(args, &self.core.language, crate::dialect::frontend_ops_static(self.core.language.dialect), layout);
         binder.allow_sequence_refs = true;
         let empty_scope = trixdb_ir::Scope::default();
         let mut cells: Vec<Option<trixdb_ir::expr::BoundExpr>> =
@@ -2882,6 +2887,7 @@ impl Session {
             triggers: Some(&triggers),
             fault_row: (env.trigger_depth.get() == 0).then_some(&env.fault_row),
             services: &dml_host,
+            compiler: engine.inner.compiler.as_ref(),
             engine_id: engine.inner.engine_id,
             slots: env.slots,
             returning: returned.as_ref(),
@@ -2896,6 +2902,7 @@ impl Session {
                     config,
                     command,
                     &parsed.original_sql,
+                    engine.inner.compiler.as_ref(),
                 )?;
                 return Ok((
                     StatementOutput::Done(DoneOutput::Affected(0)),
@@ -3472,6 +3479,7 @@ impl Session {
                     parsed.partition_clause.as_ref(),
                     Some(&parsed.create_hints),
                     &parsed.original_sql,
+                    engine.inner.compiler.as_ref(),
                 )?;
                 // The cache is rebuilt from committed catalog state after the
                 // implicit DDL commit. Installing objects here would expose
@@ -3487,6 +3495,7 @@ impl Session {
                     &authorized.context(),
                     create,
                     &parsed.original_sql,
+                    engine.inner.compiler.as_ref(),
                 )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
@@ -3569,6 +3578,7 @@ impl Session {
                     config,
                     alter,
                     &parsed.original_sql,
+                    engine.inner.compiler.as_ref(),
                 )?;
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(0)),
@@ -3962,7 +3972,7 @@ fn compile_batch_insert_cells(
     }
     let mut compiled = Vec::with_capacity(ast_row.content.len());
     let empty_binds: [Value; 0] = [];
-    let mut binder = crate::expr::Binder::new(&empty_binds, config, layout);
+    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(&empty_binds, config, crate::dialect::frontend_ops_static(config.dialect()), layout);
     let empty_scope = trixdb_ir::Scope::default();
     let empty_row = Row::new(Vec::new());
     for expr in &ast_row.content {
@@ -4258,7 +4268,7 @@ fn instead_of_update(
     };
     let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
     let inputs = trixdb_frontend_support::bind::BindInputs::new(binds, layout);
-    let mut binder = crate::expr::Binder::new(inputs.values, env.config, inputs.layout);
+    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(inputs.values, env.config, crate::dialect::frontend_ops_static(env.config.dialect()), inputs.layout);
     binder.allow_scalar_subqueries = true;
     let predicate = update
         .selection
@@ -4364,7 +4374,7 @@ fn instead_of_delete(
         _ => None,
     };
     let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
-    let mut binder = crate::expr::Binder::new(binds, env.config, layout);
+    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(binds, env.config, crate::dialect::frontend_ops_static(env.config.dialect()), layout);
     binder.allow_scalar_subqueries = true;
     let predicate = delete
         .selection
@@ -4455,7 +4465,7 @@ fn instead_of_insert(
     };
     let source_rows: Vec<Vec<Value>> = match source.body.as_ref() {
         sqlparser::ast::SetExpr::Values(values) => {
-            let mut binder = crate::expr::Binder::new(binds, env.config, layout);
+            let mut binder = trixdb_frontend_support::expr_bind::Binder::new(binds, env.config, crate::dialect::frontend_ops_static(env.config.dialect()), layout);
             let scope = trixdb_ir::Scope::default();
             let empty = Row::new(Vec::new());
             values

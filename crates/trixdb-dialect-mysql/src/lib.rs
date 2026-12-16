@@ -21,8 +21,6 @@ pub mod table;
 pub mod types;
 pub mod variables;
 
-use trixdb_core::{Dialect, IsolationLevel, UniqueNulls};
-use trixdb_ir::NullPlacement;
 use trixdb_ir::dialect::DialectSemantics;
 
 pub use diagnostic::{EMITTED_CODES, MysqlProfile, code, diagnose, render, sqlstate};
@@ -34,32 +32,5 @@ pub fn grammar_dialect() -> &'static dyn sqlparser::dialect::Dialect {
 pub use mysql_type::*;
 
 /// MySQL dialect semantics value.
-pub const SEMANTICS: DialectSemantics = DialectSemantics {
-    dialect: Dialect::MySql,
-    null_ordering_ascending: NullPlacement::First,
-    null_ordering_descending: NullPlacement::Last,
-    unique_nulls: UniqueNulls::ExemptAnyNull,
-    empty_string_as_null: false,
-    default_isolation: IsolationLevel::Snapshot,
-    date_values_are_date: false,
-    variables: true,
-    sequences: false,
-    connect_by: false,
-    implicit_dual: false,
-    natural_join_key_unqualified: false,
-    star_keeps_spelling: true,
-    source_text_headings: false,
-    upper_cases_view_columns: false,
-    folds_inferred_names: true,
-    ordered_dml: true,
-    sequential_assignment: true,
-    counts_changed_rows: true,
-    deferred_uniqueness: false,
-    upsert_syntax: true,
-    oracle_ddl: false,
-    session_commands: true,
-    explicit_transactions: true,
-    strict_transaction_modes: false,
-    numbered_binds: false,
-    backslash_escapes: true,
-};
+pub const SEMANTICS: DialectSemantics = trixdb_ir::dialect::MYSQL_SEMANTICS;
+

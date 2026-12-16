@@ -1,0 +1,420 @@
+//! Parser-free DML plans and execution ports shared by the engine mutation
+//! pipeline and the SQL frontend lowerers. No parser node appears here:
+//! captured source queries and scalar subqueries are compiler-owned plan
+//! objects invoked through the traits below.
+
+use std::sync::Arc;
+
+use trixdb_catalog::{CatalogState, TableDef};
+use trixdb_core::cancel::Cancel;
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
+use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::{PlanRights, RuntimeSlotFrame, Scope};
+use trixdb_storage::{FrozenReadView, Storage, Transaction};
+
+use crate::bind::{BindInputs, BindLayout};
+use crate::bind_config::BindConfig;
+use crate::scope::DefinitionNotes;
+use crate::trigger::{TriggerEvent, TriggerTiming};
+
+/// Resolved target table identity, reusable at execution on the same catalog
+/// cut. `qualifier` is the normalized name column references bound against.
+#[derive(Debug, Clone)]
+pub struct BoundTable {
+    pub schema: String,
+    pub name: String,
+    pub qualifier: String,
+}
+
+impl BoundTable {
+    pub fn resolve(&self, catalog: &CatalogState) -> Result<Arc<TableDef>, DbError> {
+        catalog
+            .table(&self.schema, &self.name)
+            .ok_or_else(|| DbError::TableNotFound(format!("{}.{}", self.schema, self.name)))
+    }
+}
+
+/// One cell of a bound VALUES row: either `DEFAULT` or a bound expression.
+#[derive(Debug, Clone)]
+pub enum ValuesCell {
+    Default,
+    Expr(BoundExpr),
+}
+
+/// The expressions one UPDATE or DELETE execution evaluates.
+#[derive(Debug, Clone)]
+pub struct WriteExprs {
+    pub assignments: Vec<(usize, BoundExpr)>,
+    pub predicate: Option<BoundExpr>,
+    pub order_keys: Vec<(BoundExpr, bool)>,
+    pub limit: Option<BoundExpr>,
+    /// `RETURNING` items over the stored row image.
+    pub returning: Vec<BoundExpr>,
+    /// Precomputed headings of the `RETURNING` items; `Some` iff the statement
+    /// asked for them.
+    pub returning_names: Option<Vec<String>>,
+}
+
+/// A fully bound UPDATE or DELETE statement.
+pub struct BoundWritePlan {
+    pub table: BoundTable,
+    pub captures: Option<Arc<dyn DmlSubqueryPlan>>,
+    pub exprs: WriteExprs,
+}
+
+/// Bound `RETURNING` expressions and their output headings.
+pub struct BoundReturning {
+    pub exprs: Vec<BoundExpr>,
+    pub names: Vec<String>,
+}
+
+/// Target table and bound target column indices of one INSERT.
+pub struct BoundInsertTarget {
+    pub table: BoundTable,
+    pub target_columns: Vec<usize>,
+}
+
+/// Input of one INSERT after frontend lowering.
+pub enum BoundInsertInputs {
+    /// No source query was written; the executor reports/constructs the empty
+    /// row according to the target width.
+    Missing,
+    Values {
+        rows: Vec<Vec<ValuesCell>>,
+        captures: Option<Arc<dyn DmlSubqueryPlan>>,
+    },
+    Query(Box<SourceQuery>),
+}
+
+/// Parser-free MySQL conflict action.
+pub enum BoundUpsert {
+    Ignore,
+    Replace,
+    Update(Vec<(usize, BoundExpr)>),
+}
+
+/// One materialized MERGE source: a SELECT query plus its qualifier.
+pub struct BoundMergeSource {
+    pub query: SourceQuery,
+    pub qualifier: Option<String>,
+}
+
+/// Bound clauses of a MERGE statement.
+pub enum BoundMergeClause {
+    MatchedUpdate {
+        clause_pred: Option<BoundExpr>,
+        update_pred: Option<BoundExpr>,
+        delete_pred: Option<BoundExpr>,
+        assignments: Vec<(usize, BoundExpr)>,
+    },
+    MatchedDelete {
+        clause_pred: Option<BoundExpr>,
+    },
+    NotMatchedInsert {
+        clause_pred: Option<BoundExpr>,
+        insert_pred: Option<BoundExpr>,
+        target: BoundInsertTarget,
+        values_rows: Vec<Vec<ValuesCell>>,
+    },
+}
+
+/// Bound ON condition and clauses of one MERGE.
+pub struct BoundMergeBody {
+    pub on_cond: BoundExpr,
+    pub clauses: Vec<BoundMergeClause>,
+    pub captures: Option<Arc<dyn DmlSubqueryPlan>>,
+}
+
+/// One target of an Oracle multitable INSERT.
+pub struct BoundInsertAllTarget {
+    pub table: BoundTable,
+    pub target_columns: Vec<usize>,
+    pub values: Option<Vec<ValuesCell>>,
+}
+
+/// Bound control flow of an Oracle multitable INSERT.
+pub enum BoundInsertAllPlan {
+    Unconditional(Vec<BoundInsertAllTarget>),
+    Conditional {
+        is_first: bool,
+        whens: Vec<(BoundExpr, Vec<BoundInsertAllTarget>)>,
+        elses: Vec<BoundInsertAllTarget>,
+    },
+}
+
+/// Bound multitable INSERT plus its scalar subquery captures.
+pub struct BoundInsertAllLowered {
+    pub plan: BoundInsertAllPlan,
+    pub captures: Option<Arc<dyn DmlSubqueryPlan>>,
+}
+
+/// Shared arity error for INSERT-shaped statements.
+pub fn insert_arity_error(found: usize, expected: usize) -> DbError {
+    DbError::ColumnCountMismatch { found, expected }
+}
+
+/// Resolve sequence catalog identities in bound DML expressions once, before
+/// caching or row evaluation. Allocation revalidates the captured identity.
+pub fn resolve_dml_sequence_refs(
+    exprs: Vec<BoundExpr>,
+    catalog: &CatalogState,
+) -> Result<Vec<BoundExpr>, DbError> {
+    fn resolve(expr: BoundExpr, catalog: &CatalogState) -> Result<BoundExpr, DbError> {
+        use trixdb_ir::expr::{BoundExpr, ExprKind};
+        match expr.node() {
+            ExprKind::SequenceRef {
+                sequence_id: None,
+                schema,
+                name,
+                op,
+            } => {
+                let (schema, name) = catalog.resolve_object_name(schema, name);
+                let sequence = catalog
+                    .sequence(&schema, &name)
+                    .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
+                Ok(BoundExpr::sequence_ref(
+                    Some(sequence.id),
+                    schema,
+                    name,
+                    *op,
+                ))
+            }
+            _ => trixdb_ir::expr::map_bound_children(&expr, |child| {
+                resolve(child.to_expr(), catalog)
+            }),
+        }
+    }
+    exprs
+        .into_iter()
+        .map(|expr| resolve(expr, catalog))
+        .collect()
+}
+
+/// Request to plan one source query (`INSERT .. SELECT`, `MERGE` source or
+/// multitable INSERT source) under the statement's pinned read view.
+pub struct DmlSourceQuery<'a> {
+    pub txn: &'a Transaction,
+    pub frozen: &'a Arc<FrozenReadView>,
+    pub catalog: &'a CatalogState,
+    pub config: &'a dyn BindConfig,
+    pub binds: &'a [Value],
+    pub layout: &'a BindLayout,
+    pub cancel: Cancel,
+    pub storage: Option<Storage>,
+    pub catalog_pin: Option<Arc<CatalogState>>,
+    pub rights: Arc<dyn PlanRights>,
+}
+
+/// Materialized rows (and optional deferred projection) of a DML source query.
+pub type DmlSourceRows = (
+    Vec<ColumnMeta>,
+    Vec<Row>,
+    Option<trixdb_executor::DeferredProjection>,
+);
+
+/// Compiler-owned source query. The engine carries and invokes it through this
+/// parser-free port; it never inspects or downcasts the frontend plan.
+pub trait DmlSourcePlan: Send + Sync + std::fmt::Debug {
+    fn plan(&self, request: DmlSourceQuery<'_>) -> Result<DmlSourceRows, DbError>;
+}
+
+#[derive(Clone)]
+pub struct SourceQuery {
+    plan: Arc<dyn DmlSourcePlan>,
+}
+
+impl std::fmt::Debug for SourceQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SourceQuery").field(&self.plan).finish()
+    }
+}
+
+impl SourceQuery {
+    pub fn new(plan: Arc<dyn DmlSourcePlan>) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan(&self, request: DmlSourceQuery<'_>) -> Result<DmlSourceRows, DbError> {
+        self.plan.plan(request)
+    }
+}
+
+/// Request to open a subquery evaluator bound to one statement's read view.
+pub struct DmlEvaluatorRequest<'a> {
+    pub frozen: &'a Arc<FrozenReadView>,
+    pub catalog: &'a CatalogState,
+    pub storage: Option<&'a Storage>,
+    pub config: &'a dyn BindConfig,
+    pub binds: &'a [Value],
+    pub layout: &'a BindLayout,
+    pub cancel: &'a Cancel,
+    pub slots: &'a RuntimeSlotFrame,
+    pub rights: Arc<dyn PlanRights>,
+}
+
+/// Bound expression evaluator that resolves captured subqueries per row.
+pub trait DmlSubqueryEval {
+    fn eval(&mut self, txn: &Transaction, expr: &BoundExpr, row: &Row) -> Result<Value, DbError>;
+}
+
+/// Compiler-owned scalar-subquery group. The engine stores it in a bound plan
+/// and asks it to open an evaluator; the frontend plan owns the captures and
+/// their generation-scoped cache.
+pub trait DmlSubqueryPlan: Send + Sync + std::fmt::Debug {
+    fn open<'a>(
+        &self,
+        probe_txn: &Transaction,
+        request: DmlEvaluatorRequest<'a>,
+    ) -> Result<Box<dyn DmlSubqueryEval + 'a>, DbError>;
+}
+
+/// Trigger hooks the engine session supplies to the DML pipeline. The DML
+/// owner runs rows through triggers without importing the engine's trigger
+/// parser or session state.
+pub trait DmlTriggerHost {
+    fn table_triggers<'t>(
+        &'t self,
+        catalog: &CatalogState,
+        table: &TableDef,
+    ) -> Result<Option<Box<dyn DmlTableTriggers + 't>>, DbError>;
+}
+
+/// The triggers defined on one table, already resolved for this catalog cut.
+pub trait DmlTableTriggers {
+    fn observe_sequences(&self, currval: &mut trixdb_executor::seqproj::SequenceCurrval);
+
+    fn statement(
+        &self,
+        txn: &mut Transaction,
+        table: &TableDef,
+        timing: TriggerTiming,
+        event: TriggerEvent,
+        changed: &[usize],
+    ) -> Result<(), DbError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &self,
+        txn: &mut Transaction,
+        table: &TableDef,
+        timing: TriggerTiming,
+        event: TriggerEvent,
+        changed: &[usize],
+        old: Option<&[Value]>,
+        new: Option<&mut Vec<Value>>,
+    ) -> Result<(), DbError>;
+}
+
+/// Engine services the DML pipeline needs without naming frontend modules:
+/// stored-definition notes and the statement's planning rights context.
+pub trait DmlSubqueryHost {
+    fn notes(&self) -> &dyn DefinitionNotes;
+    fn plan_rights(&self) -> Arc<dyn PlanRights>;
+}
+
+/// Frontend lowering port for one parsed UPDATE.
+pub trait UpdatePlanSource {
+    fn validate(&self, config: &dyn BindConfig) -> Result<bool, DbError>;
+
+    fn lower(
+        &self,
+        catalog: &CatalogState,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+        deferred: bool,
+    ) -> Result<(BoundWritePlan, bool), DbError>;
+}
+
+/// Frontend lowering port for one parsed DELETE.
+pub trait DeletePlanSource {
+    fn validate(&self, config: &dyn BindConfig) -> Result<bool, DbError>;
+
+    fn lower(
+        &self,
+        catalog: &CatalogState,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+        deferred: bool,
+    ) -> Result<(BoundWritePlan, bool), DbError>;
+}
+
+/// Frontend lowering port for one parsed INSERT.
+pub trait InsertPlanSource {
+    fn returning_requested(&self) -> bool;
+
+    fn lower_target(
+        &self,
+        catalog: &CatalogState,
+        config: &dyn BindConfig,
+    ) -> Result<BoundInsertTarget, DbError>;
+
+    fn lower_inputs(
+        &self,
+        catalog: &CatalogState,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+        width: usize,
+    ) -> Result<BoundInsertInputs, DbError>;
+
+    fn lower_upsert(
+        &self,
+        catalog: &CatalogState,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+        table: &TableDef,
+    ) -> Result<Option<BoundUpsert>, DbError>;
+
+    fn lower_returning(
+        &self,
+        table: &TableDef,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+    ) -> Result<Option<BoundReturning>, DbError>;
+}
+
+/// Frontend lowering port for one parsed MERGE.
+pub trait MergePlanSource {
+    fn validate(&self) -> Result<bool, DbError>;
+
+    fn lower_target(
+        &self,
+        catalog: &CatalogState,
+        config: &dyn BindConfig,
+    ) -> Result<BoundTable, DbError>;
+
+    fn lower_returning(
+        &self,
+        table: &TableDef,
+        target_scope: &Scope,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+    ) -> Result<Option<BoundReturning>, DbError>;
+
+    fn lower_source(&self, config: &dyn BindConfig) -> Result<BoundMergeSource, DbError>;
+
+    fn lower_body(
+        &self,
+        catalog: &CatalogState,
+        table: &TableDef,
+        target_scope: &Scope,
+        source_scope: &Scope,
+        config: &dyn BindConfig,
+        inputs: BindInputs<'_>,
+    ) -> Result<BoundMergeBody, DbError>;
+}
+
+/// Frontend lowering port for one parsed Oracle multitable INSERT.
+pub trait InsertAllPlanSource {
+    fn effective_layout<'a>(&'a self, fallback: &'a BindLayout) -> &'a BindLayout;
+
+    fn source_query(&self) -> &SourceQuery;
+
+    fn lower_plan(
+        &self,
+        catalog: &CatalogState,
+        config: &dyn BindConfig,
+        binds: &[Value],
+        layout: &BindLayout,
+        source_scope: &Scope,
+    ) -> Result<BoundInsertAllLowered, DbError>;
+}

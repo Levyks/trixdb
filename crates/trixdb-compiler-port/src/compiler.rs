@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use trixdb_catalog::CatalogState;
+use trixdb_catalog::{CatalogState, CheckDef, CreationContext, TableDef};
 use trixdb_core::{ColumnMeta, DataType, Dialect, Fault};
 use trixdb_ir::Validity;
 
 use crate::bind::BindLayout;
+use crate::bind_config::BindConfig;
 use crate::effects::Effects;
 use crate::profile::{AccessPlan, Command};
 
@@ -149,4 +150,37 @@ pub trait Compiler: Send + Sync {
         &self,
         input: CompileInput<'_>,
     ) -> Result<crate::profile::AccessPlan, Fault>;
+
+    /// Bind one stored CHECK constraint expression under its definition's
+    /// creation context. The engine executes the returned bound expression; it
+    /// never parses stored SQL itself.
+    fn compile_check(
+        &self,
+        catalog: &CatalogState,
+        table: &TableDef,
+        check: &CheckDef,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault>;
+
+    /// Bind one generated-column expression under its creation context.
+    fn compile_generated_column(
+        &self,
+        catalog: &CatalogState,
+        table: &TableDef,
+        column: usize,
+        sql: &str,
+        creation: &CreationContext,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault>;
+
+    /// Bind and instantiate one column default for this statement clock and
+    /// caller session configuration.
+    fn compile_column_default(
+        &self,
+        catalog: &CatalogState,
+        table: &TableDef,
+        column: usize,
+        sql: &str,
+        creation: &CreationContext,
+        caller: &dyn BindConfig,
+        clock: i64,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault>;
 }

@@ -1,15 +1,20 @@
 //! Parser-aware closed frontend dispatch for the SQL frontend layer.
-//! Parser-free bind configuration/re-exports live in `trixdb_engine::dialect`;
-//! this module keeps the parser-facing `Frontend` wrapper over the frontend
-//! profiles.
+//! Parser-free bind configuration and policy live in `trixdb-engine::dialect`;
+//! this module keeps the parser-facing `Frontend` wrapper over the profiles.
 
-pub use trixdb_engine::dialect::{
-    BindConfig, CreationBinding, DialectSemantics, FrontendOps, ParamSlot, ProceduralEntry,
-    SEMANTICS_VERSION, creation_binding, fold_unquoted, frontend_ops, mysql, oracle,
-    resolve_schema_name, semantics_for, source_span,
+pub use trixdb_compiler_port::{
+    BindConfig, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
 };
+pub use trixdb_dialect_mysql as mysql;
+pub use trixdb_dialect_oracle as oracle;
+pub use trixdb_engine::dialect::{
+    CreationBinding, DialectSemantics, ParamSlot, SEMANTICS_VERSION, creation_binding,
+    fold_unquoted, resolve_schema_name, semantics_for,
+};
+pub use trixdb_frontend_support::expr_bind::FrontendOps;
+pub use trixdb_frontend_support::script::ProceduralEntry;
 
-use trixdb_core::Dialect;
+use trixdb_core::{DbError, Dialect};
 
 /// Closed dispatch over the supported SQL frontends (G14.B).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +35,6 @@ impl Frontend {
 /// Static parser-aware frontend operations for a dialect.
 pub fn frontend_ops_static(dialect: Dialect) -> &'static dyn FrontendOps {
     use std::sync::OnceLock;
-    use trixdb_core::Dialect;
     static ORACLE: OnceLock<Frontend> = OnceLock::new();
     static MYSQL: OnceLock<Frontend> = OnceLock::new();
     match dialect {
@@ -38,6 +42,49 @@ pub fn frontend_ops_static(dialect: Dialect) -> &'static dyn FrontendOps {
         Dialect::MySql => MYSQL.get_or_init(|| Frontend::for_dialect(Dialect::MySql)),
     }
 }
+
+/// Parser-aware frontend operations for a dialect.
+pub fn frontend_ops(dialect: Dialect) -> &'static dyn FrontendOps {
+    frontend_ops_static(dialect)
+}
+
+/// Byte span of a missing object name in stored SQL under `dialect`.
+pub fn source_span(sql: &str, dialect: Dialect, error: &DbError) -> trixdb_core::Span {
+    frontend_ops_static(dialect).source_span(sql, error)
+}
+
+/// Parser-only conveniences layered over the parser-free [`BindConfig`] port.
+/// The frontend is chosen from the configuration's dialect, so engine-owned
+/// config values need no parser dependency.
+pub trait BindConfigExt: BindConfig {
+    fn frontend(&self) -> &'static dyn FrontendOps {
+        frontend_ops_static(self.dialect())
+    }
+
+    fn normalize_ident(&self, ident: &sqlparser::ast::Ident) -> String {
+        self.frontend().normalize_ident(ident)
+    }
+
+    fn object_name_parts(
+        &self,
+        name: &sqlparser::ast::ObjectName,
+    ) -> Result<Vec<String>, DbError> {
+        self.frontend().object_name_parts(name)
+    }
+
+    fn resolve_schema_name(&self, parts: &[String]) -> (String, String) {
+        match parts {
+            [name] => (self.schema().to_string(), name.clone()),
+            [schema, name] => (schema.clone(), name.clone()),
+            _ => (
+                self.schema().to_string(),
+                parts.last().cloned().unwrap_or_default(),
+            ),
+        }
+    }
+}
+
+impl<T: BindConfig + ?Sized> BindConfigExt for T {}
 
 #[cfg(test)]
 mod stored_text_tests {

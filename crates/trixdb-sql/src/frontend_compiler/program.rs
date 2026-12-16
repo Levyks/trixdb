@@ -247,7 +247,7 @@ impl<'a> Frame<'a> {
     ) -> Result<Option<BoundAccess>, DbError> {
         access.bind(table, |key| {
             let mut value = self.expr(&key.operand)?;
-            crate::expr::normalize_literal(&key.side, &mut value);
+            trixdb_frontend_support::expr_bind::normalize_literal(&key.side, &mut value);
             Ok(match value.node() {
                 ExprKind::Literal(value) => Some(value.clone()),
                 _ => None,
@@ -329,7 +329,7 @@ impl<'a> Frame<'a> {
             // A slot carries a type only when the caller declared one.
             let declared = (*data_type != (trixdb_core::DataType::Varchar { max_len: None }))
                 .then_some(data_type);
-            return Ok(crate::expr::typed_bind(normalized, declared));
+            return Ok(trixdb_frontend_support::expr_bind::typed_bind(normalized, declared));
         }
         if let ExprKind::Outer { index, .. } = expr.node() {
             let value =
@@ -371,8 +371,8 @@ impl<'a> Frame<'a> {
                 ) =>
             {
                 let (mut left, mut right) = (left.to_expr(), right.to_expr());
-                crate::expr::normalize_literal(&left, &mut right);
-                crate::expr::normalize_literal(&right, &mut left);
+                trixdb_frontend_support::expr_bind::normalize_literal(&left, &mut right);
+                trixdb_frontend_support::expr_bind::normalize_literal(&right, &mut left);
                 BoundExpr::binary(left, *op, right)
             }
             ExprKind::InList {
@@ -383,7 +383,7 @@ impl<'a> Frame<'a> {
                 let probe = probe.to_expr();
                 let mut list = list.to_vec();
                 for item in &mut list {
-                    crate::expr::normalize_literal(&probe, item);
+                    trixdb_frontend_support::expr_bind::normalize_literal(&probe, item);
                 }
                 BoundExpr::in_list(probe, list, *negated)
             }

@@ -1,32 +1,17 @@
-//! Dialect semantics and closed frontend dispatch (G14, T13).
+//! Parser-free dialect policy shared across the engine and compiler port.
 //!
-//! Both Oracle and MySQL frontends now live in their own crates:
-//! `trixdb-dialect-oracle` and `trixdb-dialect-mysql`. They implement the
-//! frontend operations this shared port exposes; parser-aware operations are
-//! lowered by the frontend (`crate::parser`) and this module stays parser-free.
+//! Concrete frontends live in `trixdb-dialect-oracle` and
+//! `trixdb-dialect-mysql`; the engine consumes only plain semantics values,
+//! typed binding configuration and policy helpers from `trixdb-ir` and
+//! `trixdb-compiler-port`.
 
-pub use trixdb_dialect_mysql as mysql;
-pub use trixdb_dialect_oracle as oracle;
-pub use trixdb_frontend_support::expr_bind::{BindConfig, FrontendOps};
-pub use trixdb_frontend_support::script::ProceduralEntry;
+pub use trixdb_compiler_port::BindConfig;
 pub use trixdb_ir::dialect::{DialectSemantics, ParamSlot, SEMANTICS_VERSION};
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 use trixdb_core::{DbError, Dialect, Value};
-
-static ORACLE_FRONTEND: OnceLock<trixdb_dialect_oracle::OracleProfile> = OnceLock::new();
-static MYSQL_FRONTEND: OnceLock<trixdb_dialect_mysql::MysqlProfile> = OnceLock::new();
-
-/// The static frontend implementation of `dialect`.
-pub fn frontend_ops(dialect: Dialect) -> &'static dyn FrontendOps {
-    match dialect {
-        Dialect::Oracle => {
-            ORACLE_FRONTEND.get_or_init(trixdb_dialect_oracle::OracleProfile::default)
-        }
-        Dialect::MySql => MYSQL_FRONTEND.get_or_init(trixdb_dialect_mysql::MysqlProfile::default),
-    }
-}
+use trixdb_compiler_port::policy;
 
 /// A binding configuration built from a persisted creation context. The
 /// frontend is selected by the context's dialect and the caller merges its
@@ -53,16 +38,12 @@ static EMPTY_VALUES: LazyLock<BTreeMap<String, Value>> = LazyLock::new(BTreeMap:
 static EMPTY_STRINGS: LazyLock<BTreeMap<String, String>> = LazyLock::new(BTreeMap::new);
 
 impl BindConfig for CreationBinding {
-    fn frontend(&self) -> &dyn FrontendOps {
-        frontend_ops(self.context.dialect)
-    }
-
     fn dialect(&self) -> Dialect {
         self.context.dialect
     }
 
     fn semantics(&self) -> DialectSemantics {
-        frontend_ops(self.context.dialect).semantics()
+        semantics_for(self.context.dialect)
     }
 
     fn offset_at(&self, utc_micros: i64) -> i16 {
@@ -119,10 +100,9 @@ impl BindConfig for CreationBinding {
     }
 
     fn system_variable(&self, name: &str) -> Result<Value, DbError> {
-        let assigned = BTreeMap::new();
-        trixdb_dialect_mysql::variables::system_variable(
-            &trixdb_dialect_mysql::variables::SessionValues {
-                assigned: &assigned,
+        policy::mysql_system_variable(
+            &policy::MysqlSessionValues {
+                assigned: &EMPTY_VALUES,
                 autocommit: false,
                 last_insert_id: 0,
             },
@@ -147,7 +127,7 @@ impl BindConfig for CreationBinding {
     }
 
     fn display_parameter(&self, name: &str) -> Option<&str> {
-        trixdb_dialect_oracle::parameters::display_parameter_default(name)
+        policy::display_parameter_default(name)
     }
 
     fn date_format(&self) -> Option<&str> {
@@ -237,24 +217,24 @@ impl BindConfig for CreationBinding {
     }
 }
 
-/// Byte span of a missing object name in stored SQL under `dialect`.
-pub fn source_span(sql: &str, dialect: Dialect, error: &trixdb_core::DbError) -> trixdb_core::Span {
-    frontend_ops(dialect).source_span(sql, error)
-}
-
 /// Split normalized name parts into `(schema, object)`.
 pub fn resolve_schema_name(parts: &[String], config: &dyn BindConfig) -> (String, String) {
-    config
-        .frontend()
-        .resolve_schema_name(parts, config.schema())
+    match parts {
+        [name] => (config.schema().to_string(), name.clone()),
+        [schema, name] => (schema.clone(), name.clone()),
+        _ => (
+            config.schema().to_string(),
+            parts.last().cloned().unwrap_or_default(),
+        ),
+    }
 }
 
 /// Normalize an already available identifier string to its canonical lookup key.
 pub fn fold_unquoted(name: &str, dialect: Dialect) -> String {
-    frontend_ops(dialect).fold_unquoted(name)
+    trixdb_ir::dialect::fold_unquoted(name, dialect)
 }
 
-/// Convenience helper retaining closed semantics dispatch for callers.
+/// Convenience helper retaining parser-free semantics dispatch for callers.
 pub fn semantics_for(dialect: Dialect) -> DialectSemantics {
-    frontend_ops(dialect).semantics()
+    trixdb_ir::dialect::semantics_for(dialect)
 }

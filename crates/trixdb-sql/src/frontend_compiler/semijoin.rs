@@ -1,5 +1,6 @@
 //! Decorrelation of `EXISTS` / `IN` predicates into hash semi-joins.
 
+use crate::dialect::BindConfigExt as _;
 use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
 use trixdb_core::DataType;
 use trixdb_frontend_support::CatalogScope;
@@ -7,7 +8,7 @@ use trixdb_frontend_support::expr_utils::{
     expr_has_subquery_syntax, lookup_types_exactly_compatible,
 };
 
-use crate::expr::Binder;
+use trixdb_frontend_support::expr_bind::Binder;
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 
@@ -107,7 +108,7 @@ fn derive(
         if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             return None;
         }
-        let bound = Binder::new(ctx.binds, ctx.config, ctx.layout)
+        let bound = Binder::new(ctx.binds, ctx.config, crate::dialect::frontend_ops_static(ctx.config.dialect()), ctx.layout)
             .bind(expr, scope)
             .ok()?;
         match bound.node() {
@@ -133,7 +134,7 @@ fn derive(
         }
         // Names resolve inner first, so a conjunct that binds against the
         // inner table alone does not correlate.
-        if Binder::new(ctx.binds, ctx.config, ctx.layout)
+        if Binder::new(ctx.binds, ctx.config, crate::dialect::frontend_ops_static(ctx.config.dialect()), ctx.layout)
             .bind(conjunct, &inner)
             .is_ok()
         {

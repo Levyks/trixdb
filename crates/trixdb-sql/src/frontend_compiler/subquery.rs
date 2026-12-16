@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use trixdb_core::{DataType, DbError, Domain};
 use trixdb_ir::expr::BoundExpr;
 
-use crate::expr::ScalarSubqueryCapture;
+use trixdb_frontend_support::expr_bind::ScalarSubqueryCapture;
 
 use super::{
     QueryColumnUsage, QueryProgram, ReadContext, ScalarSubquerySpec, analyze_query_column_usage,

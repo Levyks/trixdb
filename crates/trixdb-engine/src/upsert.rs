@@ -9,7 +9,7 @@ use crate::dml::{TableWriter, WriteEnv};
 use crate::rowstore::{ConflictingRow, find_conflicting_row};
 /// MySQL conflict actions are lowered by the SQL frontend into this
 /// parser-free executor-owned decision.
-pub use trixdb_frontend_support::dml::BoundUpsert as Upsert;
+pub use trixdb_compiler_port::dml::BoundUpsert as Upsert;
 use trixdb_ir::expr::BoundExpr;
 use trixdb_rowstore::values::coerce_column;
 

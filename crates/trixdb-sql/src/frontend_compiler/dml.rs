@@ -2,6 +2,7 @@
 //! Oracle multitable INSERT syntax into the parser-free plans executed by the
 //! DML mutation pipeline.
 
+use crate::dialect::BindConfigExt as _;
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,
     MergeInsertKind, ObjectName, OutputClause, SelectItem, SetExpr, TableFactor, TableObject,
@@ -251,7 +252,7 @@ impl UpdatePlanSource for UpdateLowering<'_> {
             _ => None,
         };
         let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
-        let mut binder = Binder::new(inputs.values, config, inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
         binder.defer_binds = deferred;
         binder.capture_bind_slots = deferred;
         binder.allow_sequence_refs = true;
@@ -307,7 +308,7 @@ impl UpdatePlanSource for UpdateLowering<'_> {
             .returning
             .as_ref()
             .map(|items| returning_names(items, &returning));
-        let captures = std::mem::take(&mut binder.scalar_subqueries);
+        let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
         let assignments = assignments
             .into_iter()
             .map(|(column_idx, expr)| {
@@ -391,7 +392,7 @@ impl DeletePlanSource for DeleteLowering<'_> {
             _ => None,
         };
         let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
-        let mut binder = Binder::new(inputs.values, config, inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
         binder.defer_binds = deferred;
         binder.capture_bind_slots = deferred;
         binder.allow_scalar_subqueries = true;
@@ -419,7 +420,7 @@ impl DeletePlanSource for DeleteLowering<'_> {
             .returning
             .as_ref()
             .map(|items| returning_names(items, &returning));
-        let captures = std::mem::take(&mut binder.scalar_subqueries);
+        let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
         let reusable = !binder.template_uncacheable;
         let exprs = WriteExprs {
             assignments: Vec::new(),
@@ -562,7 +563,7 @@ impl InsertPlanSource for InsertLowering<'_> {
                     && source.limit_clause.is_none()
                     && source.fetch.is_none() =>
             {
-                let mut binder = Binder::new(inputs.values, config, inputs.layout);
+                let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
                 binder.allow_sequence_refs = true;
                 binder.allow_scalar_subqueries = true;
                 let empty_scope = Scope::default();
@@ -611,12 +612,12 @@ impl InsertPlanSource for InsertLowering<'_> {
                             .collect::<Result<Vec<_>, DbError>>()
                     })
                     .collect::<Result<Vec<_>, DbError>>()?;
-                let captures = std::mem::take(&mut binder.scalar_subqueries);
+                let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
                 Ok(BoundInsertInputs::Values { rows, captures })
             }
-            _ => Ok(BoundInsertInputs::Query(Box::new(SourceQuery::new(
-                (**source).clone(),
-            )))),
+            _ => Ok(BoundInsertInputs::Query(Box::new(
+                crate::subquery_runner::source_query((**source).clone()),
+            ))),
         }
     }
 
@@ -653,7 +654,7 @@ impl InsertPlanSource for InsertLowering<'_> {
             column.hidden = true;
         }
         let scope = existing.merge(&rejected);
-        let mut binder = Binder::new(inputs.values, config, inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
         let mut bound = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let column = table
@@ -676,7 +677,7 @@ impl InsertPlanSource for InsertLowering<'_> {
             return Ok(None);
         };
         let scope = table.scope(None);
-        let mut binder = Binder::new(inputs.values, config, inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
         let exprs = bind_returning_exprs(&mut binder, &scope, Some(items))?;
         let names = returning_names(items, &exprs);
         Ok(Some(BoundReturning { exprs, names }))
@@ -741,7 +742,7 @@ impl MergePlanSource for MergeLowering<'_> {
         let Some(items) = self.returning_items()? else {
             return Ok(None);
         };
-        let mut binder = Binder::new(inputs.values, config, inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
         let exprs = bind_returning_exprs(&mut binder, target_scope, Some(items))?;
         let names = returning_names(items, &exprs);
         Ok(Some(BoundReturning { exprs, names }))
@@ -778,7 +779,7 @@ impl MergePlanSource for MergeLowering<'_> {
             _ => None,
         };
         Ok(BoundMergeSource {
-            query: SourceQuery::new(dummy_query),
+            query: crate::subquery_runner::source_query(dummy_query),
             qualifier: src_qualifier,
         })
     }
@@ -795,7 +796,7 @@ impl MergePlanSource for MergeLowering<'_> {
         let merge = self.merge;
         let combined_scope = target_scope.merge(source_scope);
         let target_width = target_scope.columns.len();
-        let mut binder = Binder::new(inputs.values, config, inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
         let on_cond = bind_dml_expr(
@@ -962,7 +963,7 @@ impl MergePlanSource for MergeLowering<'_> {
                 }
             }
         }
-        let captures = std::mem::take(&mut binder.scalar_subqueries);
+        let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
         Ok(BoundMergeBody {
             on_cond,
             clauses,
@@ -999,7 +1000,7 @@ pub(crate) fn insert_all_source(
             source,
         } => InsertAllLowering {
             shape: InsertAllShape::Unconditional(into_clauses),
-            source: SourceQuery::new(*source),
+            source: crate::subquery_runner::source_query(*source),
             scanned_layout,
         },
         trixdb_dialect_oracle::insert_all::MultiTableInsertAst::Conditional {
@@ -1013,7 +1014,7 @@ pub(crate) fn insert_all_source(
                 whens: when_clauses,
                 elses: else_clauses,
             },
-            source: SourceQuery::new(*source),
+            source: crate::subquery_runner::source_query(*source),
             scanned_layout,
         },
     };
@@ -1090,7 +1091,7 @@ impl InsertAllPlanSource for InsertAllLowering {
         layout: &BindLayout,
         source_scope: &Scope,
     ) -> Result<BoundInsertAllLowered, DbError> {
-        let mut binder = Binder::new(binds, config, layout);
+        let mut binder = Binder::new(binds, config, crate::dialect::frontend_ops_static(config.dialect()), layout);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
         let plan = match &self.shape {
@@ -1144,7 +1145,7 @@ impl InsertAllPlanSource for InsertAllLowering {
                 }
             }
         };
-        let captures = std::mem::take(&mut binder.scalar_subqueries);
+        let captures = crate::subquery_runner::subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
         Ok(BoundInsertAllLowered { plan, captures })
     }
 }

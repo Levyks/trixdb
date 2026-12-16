@@ -5,6 +5,7 @@
 //! statement's session, rights and snapshot, and turns an opened relation into
 //! an operator.
 
+use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
 
 use sqlparser::ast::{Expr, visit_expressions};

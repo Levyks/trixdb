@@ -13,8 +13,10 @@ pub mod bind;
 pub mod bind_config;
 pub mod compiler;
 pub mod cursor;
+pub mod dml;
 pub mod effects;
 pub mod plsql;
+pub mod policy;
 pub mod profile;
 pub mod query;
 pub mod scope;
@@ -27,6 +29,10 @@ pub use compiler::{
 };
 pub use cursor::HostCursor;
 pub use plsql::{PlsqlOutBind, VarValue};
+pub use policy::{
+    DISPLAY_PARAMETER_DEFAULTS, MysqlSessionValues, display_parameter_default,
+    is_display_parameter, mysql_system_variable,
+};
 pub use effects::Effects;
 pub use profile::{
     AccessAction, AccessPlan, AccessTarget, Command, DialectPolicy, DialectPolicyOp,

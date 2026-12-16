@@ -1,5 +1,6 @@
 //! Statement preparation and LRU text/plan cache.
 
+use crate::dialect::BindConfigExt as _;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;

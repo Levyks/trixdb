@@ -20,7 +20,7 @@ use trixdb_dialect_oracle::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode, Unit
 use trixdb_dialect_oracle::routine::{GET_DDL, resolve_callable};
 
 use crate::dialect::BindConfig;
-use crate::expr::ScalarSubqueryCapture;
+use trixdb_frontend_support::expr_bind::ScalarSubqueryCapture;
 use crate::frontend_compiler::ScalarSubquerySpec;
 use crate::frontend_compiler::subquery::PlannedSubqueryCapture;
 use crate::frontend_compiler::{ReadContext, analyze_query_column_usage};
@@ -484,27 +484,6 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             subquery_runner: build_subquery_runner,
         };
         crate::frontend_compiler::collect_planned_maybe_deferred(query, &ctx)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_fresh(
-        captures: &[ScalarSubqueryCapture],
-        probe_txn: &Transaction,
-        frozen: &'a std::sync::Arc<FrozenReadView>,
-        catalog: &'a crate::catalog::CatalogState,
-        storage: Option<&'a Storage>,
-        config: &'a dyn BindConfig,
-        binds: &'a [Value],
-        layout: &'a trixdb_frontend_support::bind::BindLayout,
-        cancel: &'a trixdb_core::cancel::Cancel,
-        rights: std::sync::Arc<crate::rights::RightsContext>,
-        slots: &trixdb_ir::RuntimeSlotFrame,
-    ) -> Result<Self, DbError> {
-        let wrapped: Vec<_> = captures.iter().cloned().map(Into::into).collect();
-        Self::new(
-            &wrapped, probe_txn, frozen, catalog, storage, config, binds, layout, cancel, rights,
-            slots,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -978,6 +957,87 @@ impl crate::dml::DmlSubqueryEval for DmlSubqueryEvaluator<'_> {
     }
 }
 
+/// SQL implementation of the parser-free source-query plan port. The parsed
+/// statement stays private to this frontend plan; the engine only invokes the
+/// typed port method.
+#[derive(Debug)]
+pub(crate) struct SqlSourceQuery {
+    query: sqlparser::ast::Query,
+}
+
+impl crate::dml::DmlSourcePlan for SqlSourceQuery {
+    fn plan(&self, request: crate::dml::DmlSourceQuery<'_>) -> Result<crate::dml::DmlSourceRows, DbError> {
+        let rights = crate::rights::concrete_plan_rights(&request.rights)?;
+        DmlSubqueryEvaluator::plan_query(
+            request.txn,
+            request.frozen,
+            request.catalog,
+            request.config,
+            request.binds,
+            request.layout,
+            request.cancel,
+            rights,
+            request.storage,
+            request.catalog_pin,
+            &self.query,
+        )
+    }
+}
+
+pub(crate) fn source_query(query: sqlparser::ast::Query) -> crate::dml::SourceQuery {
+    crate::dml::SourceQuery::new(Arc::new(SqlSourceQuery { query }))
+}
+
+/// SQL implementation of the opaque subquery-plan port: holds planner caches
+/// and opens the evaluator with the statement's concrete rights context.
+pub(crate) struct SqlSubqueryPlan {
+    captures: Vec<PlannedSubqueryCapture>,
+}
+
+impl std::fmt::Debug for SqlSubqueryPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlSubqueryPlan")
+            .field("captures", &self.captures.len())
+            .finish()
+    }
+}
+
+impl crate::dml::DmlSubqueryPlan for SqlSubqueryPlan {
+    fn open<'a>(
+        &self,
+        probe_txn: &Transaction,
+        request: crate::dml::DmlEvaluatorRequest<'a>,
+    ) -> Result<Box<dyn crate::dml::DmlSubqueryEval + 'a>, DbError> {
+        let rights = crate::rights::concrete_plan_rights(&request.rights)?;
+        let evaluator = DmlSubqueryEvaluator::new(
+            &self.captures,
+            probe_txn,
+            request.frozen,
+            request.catalog,
+            request.storage,
+            request.config,
+            request.binds,
+            request.layout,
+            request.cancel,
+            rights,
+            request.slots,
+        )?;
+        Ok(Box::new(evaluator))
+    }
+}
+
+pub(crate) fn subquery_plan(
+    captures: Vec<ScalarSubqueryCapture>,
+) -> Option<Arc<dyn crate::dml::DmlSubqueryPlan>> {
+    if captures.is_empty() {
+        None
+    } else {
+        Some(Arc::new(SqlSubqueryPlan {
+            captures: captures.into_iter().map(Into::into).collect(),
+        }))
+    }
+}
+
 /// Engine execution services for the DML pipeline: rights frame for nested
 /// stored code and definition notes, source-query planning, and subquery
 /// evaluators opened against the statement's frozen read view.
@@ -992,74 +1052,11 @@ impl EngineDmlHost {
 }
 
 impl crate::dml::DmlSubqueryHost for EngineDmlHost {
-    fn notes(&self) -> &dyn trixdb_frontend_support::DefinitionNotes {
+    fn notes(&self) -> &dyn trixdb_compiler_port::DefinitionNotes {
         &*self.rights.output
     }
 
-    fn plan_query(
-        &self,
-        request: crate::dml::DmlSourceQuery<'_>,
-    ) -> Result<crate::dml::DmlSourceRows, DbError> {
-        DmlSubqueryEvaluator::plan_query(
-            request.txn,
-            request.frozen,
-            request.catalog,
-            request.config,
-            request.binds,
-            request.layout,
-            request.cancel,
-            self.rights.clone(),
-            request.storage,
-            request.catalog_pin,
-            request.query.ast(),
-        )
-    }
-
-    fn open_fresh<'a>(
-        &self,
-        captures: &[ScalarSubqueryCapture],
-        probe_txn: &Transaction,
-        request: crate::dml::DmlEvaluatorRequest<'a>,
-    ) -> Result<Box<dyn crate::dml::DmlSubqueryEval + 'a>, DbError> {
-        let evaluator = DmlSubqueryEvaluator::new_fresh(
-            captures,
-            probe_txn,
-            request.frozen,
-            request.catalog,
-            request.storage,
-            request.config,
-            request.binds,
-            request.layout,
-            request.cancel,
-            self.rights.clone(),
-            request.slots,
-        )?;
-        Ok(Box::new(evaluator))
-    }
-
-    fn open_cached<'a>(
-        &self,
-        program: &dyn crate::dml::DmlWriteProgram,
-        probe_txn: &Transaction,
-        request: crate::dml::DmlEvaluatorRequest<'a>,
-    ) -> Result<Box<dyn crate::dml::DmlSubqueryEval + 'a>, DbError> {
-        let program = program
-            .as_any()
-            .downcast_ref::<crate::mutation_program::WriteProgram>()
-            .ok_or_else(|| DbError::Internal("write program is not engine-owned".into()))?;
-        let evaluator = DmlSubqueryEvaluator::new(
-            program.captures(),
-            probe_txn,
-            request.frozen,
-            request.catalog,
-            request.storage,
-            request.config,
-            request.binds,
-            request.layout,
-            request.cancel,
-            self.rights.clone(),
-            request.slots,
-        )?;
-        Ok(Box::new(evaluator))
+    fn plan_rights(&self) -> Arc<dyn trixdb_ir::PlanRights> {
+        crate::rights::as_plan_rights(Arc::clone(&self.rights))
     }
 }

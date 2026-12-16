@@ -11,4 +11,5 @@ trixdb-core.workspace = true
 trixdb-frontend-support.workspace = true
 trixdb-ir.workspace = true
 trixdb-catalog.workspace = true
+trixdb-compiler-port.workspace = true
 sqlparser.workspace = true

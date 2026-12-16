@@ -15,6 +15,7 @@ use trixdb_compiler_port::{
     Command, CompileInput, Compiler, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
     Program, QueryContext, QueryProgram as PortQueryProgram, ResolutionContext,
 };
+use trixdb_compiler_port::CatalogScope as _;
 use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Fault, FaultContext, Phase, Value};
 use trixdb_executor::PlannedQuery;
 use trixdb_ir::{BindKey, ObjectKind, ObjectVersion, Validity};
@@ -49,6 +50,95 @@ impl Compiler for SqlCompiler {
             &context,
         ))
     }
+
+    fn compile_check(
+        &self,
+        catalog: &trixdb_catalog::CatalogState,
+        table: &trixdb_catalog::TableDef,
+        check: &trixdb_catalog::CheckDef,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
+        let _ = catalog;
+        let creation = check.creation.as_ref().unwrap_or(&table.creation);
+        let binding = crate::dialect::creation_binding(creation);
+        let frontend = crate::dialect::frontend_ops_static(creation.dialect);
+        let expr = frontend
+            .parse_scalar_expression(&check.expr_sql)
+            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
+        let mut binder = trixdb_frontend_support::expr_bind::Binder::new(
+            &[],
+            &binding,
+            frontend,
+            trixdb_compiler_port::BindLayout::empty(),
+        );
+        binder
+            .bind(&expr, &table.scope(None))
+            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))
+    }
+
+    fn compile_generated_column(
+        &self,
+        catalog: &trixdb_catalog::CatalogState,
+        table: &trixdb_catalog::TableDef,
+        column: usize,
+        sql: &str,
+        creation: &trixdb_catalog::CreationContext,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
+        use trixdb_engine::config::CreationContextExt as _;
+        let binding = creation.binding_config();
+        let frontend = crate::dialect::frontend_ops_static(creation.dialect);
+        let key = trixdb_catalog::DefinitionKey::Generated {
+            table: table.id,
+            version: table.definition_version,
+            column,
+        };
+        let expr = frontend
+            .cached_expression(catalog, key, sql)
+            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
+        let mut binder = trixdb_frontend_support::expr_bind::Binder::new(
+            &[],
+            &binding,
+            frontend,
+            trixdb_compiler_port::BindLayout::empty(),
+        );
+        binder
+            .bind(&expr, &table.scope(None))
+            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))
+    }
+
+    fn compile_column_default(
+        &self,
+        catalog: &trixdb_catalog::CatalogState,
+        table: &trixdb_catalog::TableDef,
+        column: usize,
+        sql: &str,
+        creation: &trixdb_catalog::CreationContext,
+        caller: &dyn trixdb_compiler_port::BindConfig,
+        clock: i64,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
+        let mut creation_config = caller.caller_binding(creation);
+        if catalog.column_identity(table.id, &table.columns[column].name).is_some() {
+            creation_config = creation_config.with_dialect(trixdb_core::Dialect::Oracle);
+        }
+        let frontend = crate::dialect::frontend_ops_static(creation_config.dialect());
+        let template = trixdb_frontend_support::expr_bind::bound_default(
+            catalog,
+            table,
+            column,
+            sql,
+            creation_config.as_ref(),
+            frontend,
+        )
+        .and_then(|template| {
+            trixdb_frontend_support::expr_bind::instantiate_default(
+                &template,
+                creation_config.as_ref(),
+                clock,
+                &|| creation_config.capture_runtime_frame(),
+            )
+        })
+        .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
+        Ok(template)
+    }
 }
 
 /// Binding configuration projected from the immutable compile context.
@@ -76,10 +166,6 @@ impl CompileBindConfig {
 }
 
 impl BindConfig for CompileBindConfig {
-    fn frontend(&self) -> &dyn FrontendOps {
-        self.frontend
-    }
-
     fn dialect(&self) -> Dialect {
         self.context.dialect
     }
@@ -333,9 +419,6 @@ impl std::fmt::Debug for PortBindConfigOwned {
 macro_rules! impl_port_bind_config {
     ($ty:ty) => {
         impl BindConfig for $ty {
-            fn frontend(&self) -> &dyn FrontendOps {
-                crate::dialect::frontend_ops_static(self.inner.dialect())
-            }
             fn dialect(&self) -> Dialect {
                 self.inner.dialect()
             }

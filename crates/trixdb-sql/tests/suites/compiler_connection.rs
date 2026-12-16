@@ -36,6 +36,39 @@ impl Compiler for CountingCompiler {
     ) -> Result<trixdb_compiler_port::AccessPlan, Fault> {
         self.inner.access_plan(input)
     }
+
+    fn compile_check(
+        &self,
+        catalog: &trixdb_catalog::CatalogState,
+        table: &trixdb_catalog::TableDef,
+        check: &trixdb_catalog::CheckDef,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
+        self.inner.compile_check(catalog, table, check)
+    }
+
+    fn compile_generated_column(
+        &self,
+        catalog: &trixdb_catalog::CatalogState,
+        table: &trixdb_catalog::TableDef,
+        column: usize,
+        sql: &str,
+        creation: &trixdb_catalog::CreationContext,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
+        self.inner.compile_generated_column(catalog, table, column, sql, creation)
+    }
+
+    fn compile_column_default(
+        &self,
+        catalog: &trixdb_catalog::CatalogState,
+        table: &trixdb_catalog::TableDef,
+        column: usize,
+        sql: &str,
+        creation: &trixdb_catalog::CreationContext,
+        caller: &dyn trixdb_compiler_port::BindConfig,
+        clock: i64,
+    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
+        self.inner.compile_column_default(catalog, table, column, sql, creation, caller, clock)
+    }
 }
 
 fn rows(outcome: Outcome) -> Vec<Vec<Value>> {

@@ -16,14 +16,12 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use trixdb_frontend_support::{CatalogScope, DefinitionNotes};
+use trixdb_compiler_port::{Compiler, DefinitionNotes};
 
 use trixdb_core::{DbError, ForeignKeyRef, Row, Value};
 use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, key_codec};
 
 use crate::catalog::{CatalogState, ForeignKeyDef, TableDef};
-use crate::dialect::BindConfig;
-use crate::expr::Binder;
 use trixdb_core::cancel::Cancel;
 use trixdb_executor::{LocatedRow, partitions_for_scan, scan_table_rows};
 use trixdb_ir::access::AccessPath;
@@ -156,6 +154,7 @@ fn cached_checks(
     catalog: &CatalogState,
     table: &TableDef,
     output: &dyn DefinitionNotes,
+    compiler: &dyn Compiler,
 ) -> Result<Arc<Vec<BoundCheck>>, DbError> {
     if table.checks.is_empty() {
         return Ok(Arc::default());
@@ -176,40 +175,34 @@ fn cached_checks(
         version: table.definition_version,
     };
     trixdb_catalog::bound_table_expressions(catalog, key, table, text, || {
-        bind_checks(table, output)
+        bind_checks(catalog, table, output, compiler)
     })
 }
 
-fn bind_checks(table: &TableDef, output: &dyn DefinitionNotes) -> Result<Vec<BoundCheck>, DbError> {
+fn bind_checks(
+    catalog: &CatalogState,
+    table: &TableDef,
+    output: &dyn DefinitionNotes,
+    compiler: &dyn Compiler,
+) -> Result<Vec<BoundCheck>, DbError> {
     table
         .checks
         .iter()
         .filter(|check| check.state.enabled)
         .map(|check| {
             let creation = check.creation.as_ref().unwrap_or(&table.creation);
-            let binding = crate::dialect::creation_binding(creation);
-            let config: &dyn BindConfig = &binding;
-            let mut binder = Binder::new(
-                &[],
-                config,
-                trixdb_frontend_support::bind::BindLayout::empty(),
-            );
-            let expr = config
-                .frontend()
-                .parse_scalar_expression(&check.expr_sql)
-                .and_then(|expr| binder.bind(&expr, &table.scope(None)))
-                .map_err(|error| {
-                    output.note_definition(
-                        format_args!(
-                            "check constraint {} on {}",
-                            check.name,
-                            table.qualified_name()
-                        ),
-                        &check.expr_sql,
-                        config.dialect(),
-                        error,
-                    )
-                })?;
+            let expr = compiler.compile_check(catalog, table, check).map_err(|fault| {
+                output.note_definition(
+                    format_args!(
+                        "check constraint {} on {}",
+                        check.name,
+                        table.qualified_name()
+                    ),
+                    &check.expr_sql,
+                    creation.dialect,
+                    fault.condition,
+                )
+            })?;
             Ok(BoundCheck {
                 name: check.name.clone(),
                 expr,
@@ -246,9 +239,10 @@ impl TableConstraints {
         catalog: &CatalogState,
         table: &TableDef,
         output: &dyn DefinitionNotes,
+        compiler: &dyn Compiler,
     ) -> Result<Self, DbError> {
         Ok(Self {
-            checks: cached_checks(catalog, table, output)?,
+            checks: cached_checks(catalog, table, output, compiler)?,
             referenced_by: referencing(catalog, table),
         })
     }
@@ -270,8 +264,9 @@ impl<'a> Statement<'a> {
         catalog: &'a CatalogState,
         table: &TableDef,
         output: &dyn DefinitionNotes,
+        compiler: &dyn Compiler,
     ) -> Result<Self, DbError> {
-        let constraints = Arc::new(TableConstraints::bind(catalog, table, output)?);
+        let constraints = Arc::new(TableConstraints::bind(catalog, table, output, compiler)?);
         Ok(Self::bound(catalog, Arc::new(table.clone()), constraints))
     }
 

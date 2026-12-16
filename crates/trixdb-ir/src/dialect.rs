@@ -76,3 +76,80 @@ impl DialectSemantics {
         placement == NullPlacement::First
     }
 }
+
+/// Oracle compile-time semantics, shared by the parser-free engine and the
+/// Oracle frontend profile.
+pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
+    dialect: Dialect::Oracle,
+    null_ordering_ascending: NullPlacement::Last,
+    null_ordering_descending: NullPlacement::First,
+    unique_nulls: UniqueNulls::ExemptAllNull,
+    empty_string_as_null: true,
+    default_isolation: IsolationLevel::ReadCommitted,
+    date_values_are_date: true,
+    variables: false,
+    sequences: true,
+    connect_by: true,
+    implicit_dual: true,
+    natural_join_key_unqualified: true,
+    star_keeps_spelling: false,
+    source_text_headings: true,
+    upper_cases_view_columns: true,
+    folds_inferred_names: false,
+    ordered_dml: false,
+    sequential_assignment: false,
+    counts_changed_rows: false,
+    deferred_uniqueness: true,
+    upsert_syntax: false,
+    oracle_ddl: true,
+    session_commands: false,
+    explicit_transactions: false,
+    strict_transaction_modes: true,
+    numbered_binds: true,
+    backslash_escapes: false,
+};
+
+/// MySQL compile-time semantics, shared by the parser-free engine and the
+/// MySQL frontend profile.
+pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
+    dialect: Dialect::MySql,
+    null_ordering_ascending: NullPlacement::First,
+    null_ordering_descending: NullPlacement::Last,
+    unique_nulls: UniqueNulls::ExemptAnyNull,
+    empty_string_as_null: false,
+    default_isolation: IsolationLevel::Snapshot,
+    date_values_are_date: false,
+    variables: true,
+    sequences: false,
+    connect_by: false,
+    implicit_dual: false,
+    natural_join_key_unqualified: false,
+    star_keeps_spelling: true,
+    source_text_headings: false,
+    upper_cases_view_columns: false,
+    folds_inferred_names: true,
+    ordered_dml: true,
+    sequential_assignment: true,
+    counts_changed_rows: true,
+    deferred_uniqueness: false,
+    upsert_syntax: true,
+    oracle_ddl: false,
+    session_commands: true,
+    explicit_transactions: true,
+    strict_transaction_modes: false,
+    numbered_binds: false,
+    backslash_escapes: true,
+};
+
+/// Semantics for `dialect`, without parser or frontend dispatch.
+pub fn semantics_for(dialect: Dialect) -> DialectSemantics {
+    match dialect {
+        Dialect::Oracle => ORACLE_SEMANTICS,
+        Dialect::MySql => MYSQL_SEMANTICS,
+    }
+}
+
+/// Fold an already textual, unquoted identifier to its canonical lookup key.
+pub fn fold_unquoted(name: &str, _dialect: Dialect) -> String {
+    name.to_uppercase()
+}
