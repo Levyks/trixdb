@@ -835,9 +835,10 @@ fn show_table_key(name: &sqlparser::ast::ObjectName) -> String {
 pub fn execute_show(
     statement: &sqlparser::ast::Statement,
     catalog: &CatalogState,
-    session_schema: &str,
+    host: &dyn RelationHost,
 ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
     use sqlparser::ast::{ShowCreateObject, Statement};
+    let session_schema = host.current_schema();
     match statement {
         Statement::ShowTables {
             terse,
@@ -858,7 +859,7 @@ pub fn execute_show(
                 columns.push(meta("Table_type", varchar()));
             }
             let mut rows = Vec::new();
-            for table in catalog.tables() {
+            for table in visible_tables(catalog, host) {
                 if table.schema != schema {
                     continue;
                 }
@@ -874,7 +875,7 @@ pub fn execute_show(
                 }
                 rows.push(Row::new(values));
             }
-            for view in catalog.views() {
+            for view in visible_views(catalog, host) {
                 if view.schema != schema {
                     continue;
                 }
@@ -923,7 +924,17 @@ pub fn execute_show(
                 meta("Extra", varchar()),
             ];
             let mut rows = Vec::new();
-            if let Some(table) = catalog.table(session_schema, &table_key) {
+            let visible_table = catalog
+                .table(session_schema, &table_key)
+                .filter(|table| {
+                    can_see(host, ObjectClass::Table, table.id, &table.schema, &table.name)
+                });
+            let visible_view = catalog
+                .view(session_schema, &table_key)
+                .filter(|view| {
+                    can_see(host, ObjectClass::View, view.id, &view.schema, &view.name)
+                });
+            if let Some(table) = visible_table {
                 for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
                     if let Some(pattern) = &filter
                         && !like_matches(pattern, column.display_spelling())
@@ -952,7 +963,7 @@ pub fn execute_show(
                         v(""),
                     ]));
                 }
-            } else if let Some(view) = catalog.view(session_schema, &table_key) {
+            } else if let Some(view) = visible_view {
                 for column in &view.columns {
                     if let Some(pattern) = &filter
                         && !like_matches(pattern, column.display_spelling())
@@ -986,6 +997,9 @@ pub fn execute_show(
             let table_key = show_table_key(obj_name);
             let table = catalog
                 .table(session_schema, &table_key)
+                .filter(|table| {
+                    can_see(host, ObjectClass::Table, table.id, &table.schema, &table.name)
+                })
                 .ok_or_else(|| DbError::TableNotFound(format!("{session_schema}.{table_key}")))?;
             let columns = vec![meta("Table", varchar()), meta("Create Table", varchar())];
             let mut ddl = format!("CREATE TABLE `{}` (\n", table.display_spelling());

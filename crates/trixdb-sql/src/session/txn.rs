@@ -604,10 +604,15 @@ impl Session {
         self.repair_pending_statement()?;
         self.ensure_txn()?;
         self.txn_scope.rollback_to_savepoint(name)?;
-        self.txn
+        let result = self
+            .txn
             .as_mut()
             .expect("transaction ensured")
-            .rollback_to_savepoint(name)?;
+            .rollback_to_savepoint(name);
+        if let Err(error) = result {
+            self.invalidate(format!("savepoint rollback failed: {error}"));
+            return Err(error);
+        }
         self.restore_stat_savepoint(name, true);
         Ok(())
     }
@@ -620,8 +625,14 @@ impl Session {
 
     pub(super) fn release_savepoint_inner(&mut self, name: &str) -> Result<(), DbError> {
         self.txn_scope.release_savepoint(name)?;
-        let txn = self.txn.as_mut().ok_or_else(|| DbError::SavepointMissing(name.to_string()))?;
-        txn.release_savepoint(name)?;
+        let result = match self.txn.as_mut() {
+            Some(txn) => txn.release_savepoint(name),
+            None => Err(DbError::SavepointMissing(name.to_string())),
+        };
+        if let Err(error) = result {
+            self.invalidate(format!("savepoint release failed: {error}"));
+            return Err(error);
+        }
         self.restore_stat_savepoint(name, false);
         Ok(())
     }

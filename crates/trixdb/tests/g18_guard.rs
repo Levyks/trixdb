@@ -55,3 +55,26 @@ fn savepoint_guards_nest_release_and_roll_back() {
     tx.commit().unwrap();
     assert_eq!(count(&mut s), Value::Int64(3));
 }
+
+
+#[test]
+fn implicit_commit_ddl_is_refused_directly_and_from_stored_code() {
+    let (_db, mut session) = database();
+    session
+        .execute(
+            "CREATE PROCEDURE make_side IS BEGIN EXECUTE IMMEDIATE 'CREATE TABLE side (id NUMBER)'; END;",
+            &[],
+        )
+        .unwrap();
+    let mut tx = TransactionGuard::begin(&mut session).unwrap();
+    tx.execute("INSERT INTO t VALUES (1)", params![]).unwrap();
+    assert!(tx.execute("CREATE TABLE direct_side (id NUMBER)", params![]).is_err());
+    assert!(tx.execute("CALL make_side()", params![]).is_err());
+    tx.commit().unwrap();
+
+    let check = session.query("SELECT COUNT(*) FROM t", &[]).unwrap();
+    assert_eq!(check.into_rows().unwrap()[0].values[0], Value::Int64(1));
+    assert!(session.execute("SELECT * FROM side", &[]).is_err());
+    assert!(session.execute("SELECT * FROM direct_side", &[]).is_err());
+}
+

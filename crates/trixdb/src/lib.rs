@@ -517,7 +517,15 @@ impl<'t> SavepointGuard<'t> {
     /// (and any nested inside it).
     pub fn release(mut self) -> Result<(), DbError> {
         self.settled = true;
-        self.session.release_savepoint(&self.name)
+        let result = self.session.release_savepoint(&self.name);
+        if let Err(error) = &result {
+            // The guard's savepoint stack can no longer be trusted to match
+            // the transaction's undo stack; fence the session rather than
+            // letting a later operation act on half-released state.
+            self.session
+                .invalidate(format!("savepoint release failed: {error}"));
+        }
+        result
     }
 
     /// Undo the work done under this savepoint, then discard it.

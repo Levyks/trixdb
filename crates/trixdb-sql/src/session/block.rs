@@ -103,14 +103,19 @@ impl Session {
         let out_binds = match result {
             Ok(out_binds) => {
                 if started_in.is_some() {
-                    self.release_block_savepoint();
+                    self.release_block_savepoint()?;
                 }
                 out_binds
             }
             Err(error) => {
                 match started_in {
                     Some(_) if self.rollback_to_savepoint(BLOCK_SAVEPOINT).is_ok() => {
-                        self.release_block_savepoint();
+                        if let Err(release_error) = self.release_block_savepoint() {
+                            self.invalidate(format!(
+                                "block savepoint release failed: {release_error}"
+                            ));
+                            return Err(release_error);
+                        }
                     }
                     // The block rolled back to an earlier savepoint: the
                     // transaction is the caller's and stays.
@@ -152,8 +157,8 @@ impl Session {
         })
     }
 
-    fn release_block_savepoint(&mut self) {
-        let _ = self.release_savepoint_inner(BLOCK_SAVEPOINT);
+    fn release_block_savepoint(&mut self) -> Result<(), DbError> {
+        self.release_savepoint_inner(BLOCK_SAVEPOINT)
     }
 
     /// `DBMS_STATS.GATHER_TABLE_STATS`: the same collection and the same

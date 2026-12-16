@@ -325,19 +325,23 @@ impl TnsHandle {
     /// settlement. No caller may read this report as full settlement while
     /// `outstanding_workers > 0`.
     pub async fn shutdown(mut self, grace: Duration) -> Result<TnsShutdownReport> {
+        // One absolute deadline covers the wire supervisor and blocking
+        // worker settlement; the worker wait consumes only the remainder.
+        let deadline = std::time::Instant::now() + grace;
         let server = self
             .server
             .take()
             .expect("TnsHandle server present until shutdown");
-        let report = server.shutdown(grace).await?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let report = server.shutdown(remaining).await?;
         // Wire-session abort is not engine-worker settlement. Wait until the
         // blocking workers this listener started have dropped their guards,
         // using the listener runtime so both Tokio and smol settle asynchronously.
-        let settle_until = std::time::Instant::now() + grace;
         while self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0
-            && std::time::Instant::now() < settle_until
+            && std::time::Instant::now() < deadline
         {
-            (self.sleep)(Duration::from_millis(2)).await;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            (self.sleep)(Duration::from_millis(2).min(remaining)).await;
         }
         let outstanding_workers = self.active_workers.load(std::sync::atomic::Ordering::Acquire);
         if outstanding_workers > 0 {

@@ -100,3 +100,64 @@ fn not_between_keeps_unmatched_outer_join_rows() {
         vec![1]
     );
 }
+
+
+#[test]
+fn deferred_cursor_batch_survives_intervening_work_and_reset_refusal() {
+    use std::num::NonZeroUsize;
+    use trixdb::FetchLimits;
+
+    let db = Database::in_memory().unwrap();
+    let mut session = db.session().unwrap();
+    session
+        .execute("CREATE TABLE stream_t (id NUMBER PRIMARY KEY)", &[])
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO stream_t VALUES (1), (2), (3)",
+            &[],
+        )
+        .unwrap();
+    session.commit().unwrap();
+
+    let mut cursor = session
+        .query("SELECT id FROM stream_t ORDER BY id", &[])
+        .unwrap();
+    // One row fits the byte budget; the second row is pulled and retained as
+    // the deferred pending row.
+    let first = cursor
+        .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 8))
+        .unwrap();
+    assert_eq!(first.rows.len(), 1);
+    assert!(!first.eof);
+
+    // A different call on the session (including a commit and a reset
+    // refusal) must not disturb the cursor's frozen cut or pending row.
+    session
+        .execute("INSERT INTO stream_t VALUES (4)", &[])
+        .unwrap();
+    session.commit().unwrap();
+    assert!(session.reset().is_err(), "open streaming cursor refuses reset");
+    let second = cursor
+        .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 8))
+        .unwrap();
+    assert_eq!(second.rows.len(), 1);
+    let third = cursor
+        .fetch_bounded(FetchLimits::new(NonZeroUsize::new(10).unwrap(), 8))
+        .unwrap();
+    assert_eq!(third.rows.len(), 1);
+    assert!(third.eof);
+    let ids: Vec<i64> = first
+        .rows
+        .into_iter()
+        .chain(second.rows)
+        .chain(third.rows)
+        .map(|row| match row.values[0] {
+            Value::Int64(id) => id,
+            ref other => panic!("expected id, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 2, 3], "cursor keeps its original snapshot");
+    drop(cursor);
+    session.reset().unwrap();
+}

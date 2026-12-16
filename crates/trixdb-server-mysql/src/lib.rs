@@ -197,13 +197,16 @@ impl MysqlHandle {
     /// drop their guards. The report's `outstanding_workers` is that observed
     /// remainder, not a snapshot taken at the signal (G20.C).
     pub async fn shutdown(mut self, grace: Duration) -> MysqlShutdownReport {
+        // One absolute deadline covers transport drain, forced abort and
+        // worker settlement; a second full grace must never extend it.
+        let deadline = tokio::time::Instant::now() + grace;
         self.stop.notify_waiters();
         self.stop.notify_one();
         let mut task = self.task.take().expect("mysql listener task present until shutdown");
         let timed_out = tokio::select! {
             biased;
             _ = &mut task => false,
-            _ = tokio::time::sleep(grace) => {
+            _ = tokio::time::sleep_until(deadline) => {
                 self.force.notify_waiters();
                 self.force.notify_one();
                 let _ = task.await;
@@ -211,11 +214,11 @@ impl MysqlHandle {
             }
         };
         let settle_step = Duration::from_millis(2);
-        let settle_until = tokio::time::Instant::now() + grace;
         while self.accounting.active_workers.load(Ordering::Acquire) > 0
-            && tokio::time::Instant::now() < settle_until
+            && tokio::time::Instant::now() < deadline
         {
-            tokio::time::sleep(settle_step).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(settle_step.min(remaining)).await;
         }
         let outstanding_workers = self.accounting.active_workers.load(Ordering::Acquire);
         MysqlShutdownReport {

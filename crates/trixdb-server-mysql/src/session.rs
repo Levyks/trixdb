@@ -314,12 +314,17 @@ struct ActiveWorkerGuard {
 }
 
 impl ActiveWorkerGuard {
-    fn enter(accounting: &Arc<crate::WorkerAccounting>, permit: Option<OwnedSemaphorePermit>) -> Self {
+    /// Count a worker as soon as it is queued, before it waits for a permit.
+    fn pending(accounting: &Arc<crate::WorkerAccounting>) -> Self {
         accounting.active_workers.fetch_add(1, Ordering::AcqRel);
         Self {
             accounting: Arc::clone(accounting),
-            _permit: permit,
+            _permit: None,
         }
+    }
+
+    fn attach(&mut self, permit: Option<OwnedSemaphorePermit>) {
+        self._permit = permit;
     }
 }
 
@@ -550,8 +555,15 @@ async fn run_worker<T: Send + 'static>(
     session: Arc<Mutex<Session>>,
     work: impl FnOnce(&mut Session) -> Result<T, DbError> + Send + 'static,
 ) -> Result<T, Fault> {
+    let mut guard = ActiveWorkerGuard::pending(accounting);
+    if token.is_cancelled() {
+        return Err(unlocated(DbError::Cancelled));
+    }
     let permit = acquire_permit(limiter).await?;
-    let guard = ActiveWorkerGuard::enter(accounting, permit);
+    guard.attach(permit);
+    if token.is_cancelled() {
+        return Err(unlocated(DbError::Cancelled));
+    }
     let token = token.clone();
     tokio::task::spawn_blocking(move || {
         let _active = guard;
@@ -602,6 +614,12 @@ async fn stream_outcome(
                 }
             };
             let columns = encoder.columns().to_vec();
+            let mut guard = ActiveWorkerGuard::pending(&accounting);
+            if token.is_cancelled() {
+                claim.finish();
+                let _ = cursor.close();
+                return Err(unlocated(DbError::Cancelled));
+            }
             let permit = match acquire_permit(&limiter).await {
                 Ok(permit) => permit,
                 Err(fault) => {
@@ -610,7 +628,12 @@ async fn stream_outcome(
                     return Err(fault);
                 }
             };
-            let guard = ActiveWorkerGuard::enter(&accounting, permit);
+            guard.attach(permit);
+            if token.is_cancelled() {
+                claim.finish();
+                let _ = cursor.close();
+                return Err(unlocated(DbError::Cancelled));
+            }
             let credits = CreditGate::new(STREAM_MAX_PENDING_BATCHES);
             let consumer = CreditConsumer(Arc::clone(&credits));
             let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_CHANNEL_CAPACITY);
@@ -725,7 +748,10 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             credits,
             status,
         }) => {
-            let mut writer = match results.start(&columns).await {
+            let mut writer = match results
+                .start_with_status(&columns, status_flags(status), warning_count(status))
+                .await
+            {
                 Ok(writer) => writer,
                 Err(error) => {
                     claim.cancel();

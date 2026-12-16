@@ -165,8 +165,19 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     ///
     /// See [`RowWriter`](struct.RowWriter.html).
     pub async fn start(mut self, columns: &'a [Column]) -> io::Result<RowWriter<'a, W>> {
+        self.start_with_status(columns, StatusFlags::empty(), 0).await
+    }
+
+    /// Start a result set whose legacy column-definition EOF carries the
+    /// session's status flags and warning count.
+    pub async fn start_with_status(
+        mut self,
+        columns: &'a [Column],
+        status: StatusFlags,
+        warnings: u16,
+    ) -> io::Result<RowWriter<'a, W>> {
         self.finalize(true).await?;
-        RowWriter::new(self, columns).await
+        RowWriter::new(self, columns, status, warnings).await
     }
 
     /// Send an empty resultset response to the client indicating that `rows` rows were affected by
@@ -237,6 +248,8 @@ where
     async fn new(
         result: QueryResultWriter<'a, W>,
         columns: &'a [Column],
+        status: StatusFlags,
+        warnings: u16,
     ) -> io::Result<RowWriter<'a, W>> {
         let bitmap_len = (columns.len() + 7 + 2) / 8;
         let client_capabilities = result.client_capabilities;
@@ -251,22 +264,17 @@ where
 
             finished: false,
         };
-        rw.start().await?;
-        Ok(rw)
-    }
-
-    #[inline]
-    async fn start(&mut self) -> io::Result<()> {
-        if !self.columns.is_empty() {
+        if !rw.columns.is_empty() {
             writers::column_definitions(
-                self.columns,
-                self.result.as_mut().unwrap().writer,
-                self.client_capabilities,
+                rw.columns,
+                rw.result.as_mut().unwrap().writer,
+                rw.client_capabilities,
+                status,
+                warnings,
             )
             .await?;
         }
-
-        Ok(())
+        Ok(rw)
     }
 
     /// Write a value to the next column of the current row as a part of this resultset.

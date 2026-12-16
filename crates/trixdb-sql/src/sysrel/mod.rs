@@ -158,6 +158,16 @@ impl RelationHost for Host<'_, '_> {
     }
 }
 
+/// Run `f` with the principal-aware dictionary host for this statement. SHOW
+/// statements use the same visibility decision as virtual dictionary scans.
+pub(crate) fn with_host<T>(
+    ctx: &ScanContext<'_>,
+    f: impl FnOnce(&dyn RelationHost) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let host = Host::new(ctx)?;
+    f(&host)
+}
+
 /// Open `relation` for this statement and wrap it as an operator producing
 /// `schema`. Without a pinned catalog the rows are produced at once, since the
 /// cursor cannot read the borrowed cut after this call.

@@ -831,3 +831,94 @@ fn mysql_information_schema_filters_by_privilege_for_restricted_user() {
         ]]
     );
 }
+
+
+#[test]
+fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
+    let engine = Engine::in_memory().unwrap();
+    let mut owner = engine.session(SessionConfig {
+        schema: "APP".into(),
+        ..SessionConfig::oracle()
+    });
+    for sql in [
+        "CREATE TABLE app.secret_t (id NUMBER PRIMARY KEY)",
+        "CREATE VIEW app.secret_v AS SELECT id FROM app.secret_t",
+        "CREATE TABLE app.shared_t (id NUMBER PRIMARY KEY)",
+        "CREATE VIEW app.shared_v AS SELECT id FROM app.shared_t",
+        "CREATE USER bob IDENTIFIED BY secret",
+        "GRANT CREATE SESSION TO bob",
+        "CREATE ROLE readers",
+    ] {
+        owner.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    owner.commit().unwrap();
+
+    let mut bob = crate::support::login_as(
+        &engine,
+        "BOB",
+        "secret",
+        SessionConfig {
+            schema: "APP".into(),
+            ..SessionConfig::mysql()
+        },
+    )
+    .unwrap();
+    assert!(rows(&mut bob, "SHOW TABLES").is_empty());
+    assert!(rows(&mut bob, "SELECT TABLE_NAME FROM information_schema.TABLES").is_empty());
+    assert!(bob.execute("SHOW COLUMNS FROM secret_t", &[]).is_err());
+    assert!(bob.execute("SHOW CREATE TABLE secret_t", &[]).is_err());
+
+    owner.execute("GRANT SELECT ON app.shared_t TO bob", &[]).unwrap();
+    owner.execute("GRANT SELECT ON app.shared_v TO PUBLIC", &[]).unwrap();
+    let mut names: Vec<String> = rows(&mut bob, "SHOW TABLES")
+        .into_iter()
+        .map(|row| varchar(&row[0]).to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["shared_t", "shared_v"]);
+    let mut dict: Vec<String> = rows(
+        &mut bob,
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'app'",
+    )
+    .into_iter()
+    .map(|row| varchar(&row[0]).to_string())
+    .collect();
+    dict.sort();
+    assert_eq!(dict, names);
+    assert_eq!(rows(&mut bob, "SHOW COLUMNS FROM shared_t").len(), 1);
+    assert_eq!(rows(&mut bob, "SHOW CREATE TABLE shared_t").len(), 1);
+
+    // A role grant makes the secret table visible; revoking hides it again.
+    owner.execute("GRANT SELECT ON app.secret_t TO readers", &[]).unwrap();
+    owner.execute("GRANT readers TO bob", &[]).unwrap();
+    names = rows(&mut bob, "SHOW TABLES")
+        .into_iter()
+        .map(|row| varchar(&row[0]).to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["secret_t", "shared_t", "shared_v"]);
+    owner.execute("REVOKE SELECT ON app.secret_t FROM readers", &[]).unwrap();
+    names = rows(&mut bob, "SHOW TABLES")
+        .into_iter()
+        .map(|row| varchar(&row[0]).to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["shared_t", "shared_v"]);
+
+    // Dropping and recreating a view under the same name purges its grants:
+    // the new object is hidden until granted again.
+    owner.execute("DROP VIEW app.shared_v", &[]).unwrap();
+    owner.execute("CREATE VIEW app.shared_v AS SELECT id FROM app.shared_t", &[]).unwrap();
+    names = rows(&mut bob, "SHOW TABLES")
+        .into_iter()
+        .map(|row| varchar(&row[0]).to_string())
+        .collect();
+    assert_eq!(names, vec!["shared_t"]);
+    assert!(bob.execute("SHOW CREATE TABLE shared_v", &[]).is_err());
+
+    // Pooled reset keeps the principal and schema, so visibility stays exact.
+    bob.reset().unwrap();
+    assert_eq!(rows(&mut bob, "SHOW TABLES").len(), 1);
+    owner.execute("REVOKE SELECT ON app.shared_t FROM bob", &[]).unwrap();
+    assert!(rows(&mut bob, "SHOW TABLES").is_empty());
+}

@@ -647,3 +647,46 @@ fn a_development_session_dies_when_its_name_becomes_an_account_and_reset_keeps_i
     open.reset().unwrap();
     refused(open.execute("SELECT 1 FROM dual", &[]), "dropped after reset");
 }
+
+
+#[test]
+fn uncertain_commit_fences_the_session_and_reopen_recovers_the_durable_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lost-ack");
+    let engine;
+    let mut session;
+    {
+        let kv = Arc::new(RedbKv::open(&path).unwrap());
+        engine = Engine::new(Storage::new(kv.clone()).unwrap()).unwrap();
+        session = engine.session(SessionConfig::oracle());
+        run(&mut session, "CREATE TABLE u (id INTEGER PRIMARY KEY)");
+        run(&mut session, "INSERT INTO u VALUES (1)");
+        kv.arm_fault(FaultPoint::SingleFileCommitAcknowledgement, FaultMode::Error);
+        let outcome = session.commit();
+        assert!(
+            matches!(outcome, Err(DbError::CommitOutcomeUnknown { .. })),
+            "{outcome:?}"
+        );
+        assert!(
+            matches!(session.transaction_status(), trixdb_core::TxnState::InDoubt { .. }),
+            "{:?}",
+            session.transaction_status()
+        );
+        let later = session.execute("SELECT 1 FROM DUAL", &[]);
+        assert!(
+            matches!(later, Err(DbError::SessionInvalidated { .. })),
+            "{later:?}"
+        );
+        assert!(session.reset().is_err(), "an invalidated session cannot be pooled");
+    }
+    drop(session);
+    drop(engine);
+    let engine = Engine::open(&path).unwrap();
+    let mut reopened = engine.session(SessionConfig::oracle());
+    let seen = rows(reopened.execute("SELECT id FROM u", &[]).unwrap());
+    assert_eq!(
+        seen,
+        vec![vec![Value::Int64(1)]],
+        "the durable commit whose acknowledgement was lost is recovered"
+    );
+}

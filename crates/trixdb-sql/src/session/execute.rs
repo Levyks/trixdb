@@ -2596,11 +2596,21 @@ impl Session {
             Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ShowCreate { .. }
                 if config.semantics().session_commands =>
             {
-                let (schema, rows) = trixdb_dialect_mysql::dictionary::execute_show(
-                    &parsed.statement,
-                    catalog_state,
-                    &config.schema,
-                )?;
+                let scan_ctx = crate::sysrel::ScanContext {
+                    catalog: catalog_state,
+                    txn,
+                    session: config,
+                    catalog_pin: Some(env.catalog_pin.clone()),
+                    cancel: env.cancel.clone(),
+                    rights: authorized.context(),
+                };
+                let (schema, rows) = crate::sysrel::with_host(&scan_ctx, |host| {
+                    trixdb_dialect_mysql::dictionary::execute_show(
+                        &parsed.statement,
+                        catalog_state,
+                        host,
+                    )
+                })?;
                 Ok((
                     StatementOutput::Done(DoneOutput::Rows { schema, rows }),
                     Vec::new(),

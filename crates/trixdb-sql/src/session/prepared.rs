@@ -49,7 +49,10 @@ pub(crate) struct TextCacheEntry {
         Option<Arc<QueryProgram>>,
     )>,
     tick: u64,
-    estimated_bytes: usize,
+    /// Entry-owned bytes: cache key, entry header and normalized bind values.
+    /// Shared parse trees, text, usage and plans are accounted separately by
+    /// unique backing pointer.
+    base_bytes: usize,
 }
 
 impl TextCacheEntry {
@@ -64,11 +67,31 @@ impl TextCacheEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BackingKind {
+    Parsed,
+    Text,
+    Usage,
+    Plan,
+    Program,
+}
+
+struct BackingCharge {
+    refs: usize,
+    bytes: usize,
+}
+
+/// Bounded LRU cache of parsed statements, normalized aliases and compiled
+/// plans. One byte and entry budget covers both maps. Shared `Arc` backing is
+/// charged once per unique allocation and released when its last cache entry
+/// leaves, so normalized aliases do not double-count their shared parse tree.
 #[derive(Default)]
 pub(crate) struct TextCache {
     entries: HashMap<String, TextCacheEntry>,
     norm_entries: HashMap<String, TextCacheEntry>,
+    backing: HashMap<(BackingKind, usize), BackingCharge>,
     total_bytes: usize,
+    entry_count: usize,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -81,15 +104,211 @@ impl TextCache {
     const MAX_BYTES: usize = 2 * 1024 * 1024;
     const SIMPLE_PLAN_BYTES: usize = 1024;
     const PROGRAM_BYTES: usize = 2048;
+    const ENTRY_OVERHEAD: usize = 96;
+    const PARSED_BASE: usize = 512;
+    const USAGE_BASE: usize = 192;
 
     pub(super) fn new() -> Self {
         Self::default()
     }
 
     pub(super) fn estimate(sql: &str) -> usize {
-        // Text plus a flat estimate for the parse tree and compiled
-        // artifacts associated with it.
         sql.len() + 512
+    }
+
+    fn arc_ptr<T>(arc: &Arc<T>) -> usize {
+        Arc::as_ptr(arc) as usize
+    }
+
+    fn text_ptr(text: &Arc<str>) -> usize {
+        Arc::as_ptr(text) as *const u8 as usize
+    }
+
+    fn parsed_cost(parsed: &ParsedStatement) -> usize {
+        Self::PARSED_BASE + parsed.original_sql.len().saturating_mul(2)
+    }
+
+    fn usage_cost(usage: &QueryColumnUsage) -> usize {
+        Self::USAGE_BASE
+            + (usage.unqualified.len() + usage.output_unqualified.len())
+                .saturating_mul(16)
+            + (usage.qualified.len() + usage.output_qualified.len())
+                .saturating_mul(48)
+    }
+
+    fn base_bytes(key: &str, norm_binds: Option<&Arc<[Value]>>) -> usize {
+        let bind_bytes = norm_binds.map_or(0, |binds| {
+            32usize
+                .saturating_add(binds.len().saturating_mul(std::mem::size_of::<Value>() + 8))
+                .saturating_add(
+                    binds
+                        .iter()
+                        .map(crate::prepared::value_cost)
+                        .fold(0usize, usize::saturating_add),
+                )
+        });
+        Self::ENTRY_OVERHEAD
+            .saturating_add(key.len())
+            .saturating_add(bind_bytes)
+    }
+
+    fn entry_backings(entry: &TextCacheEntry) -> Vec<(BackingKind, usize, usize)> {
+        let mut out = Vec::with_capacity(5);
+        out.push((
+            BackingKind::Parsed,
+            Self::arc_ptr(&entry.parsed),
+            Self::parsed_cost(&entry.parsed),
+        ));
+        out.push((
+            BackingKind::Text,
+            Self::text_ptr(&entry.text),
+            entry.text.len(),
+        ));
+        if let Some(usage) = &entry.usage {
+            out.push((
+                BackingKind::Usage,
+                Self::arc_ptr(usage),
+                Self::usage_cost(usage),
+            ));
+        }
+        if let Some((_, _, Some(plan))) = &entry.simple_plan {
+            out.push((
+                BackingKind::Plan,
+                Self::arc_ptr(plan),
+                Self::SIMPLE_PLAN_BYTES,
+            ));
+        }
+        if let Some((_, _, Some(program))) = &entry.query_program {
+            out.push((
+                BackingKind::Program,
+                Self::arc_ptr(program),
+                Self::PROGRAM_BYTES,
+            ));
+        }
+        out
+    }
+
+    fn entry_growth_bytes(&self, entry: &TextCacheEntry) -> usize {
+        let mut extra = entry.base_bytes;
+        for (kind, ptr, bytes) in Self::entry_backings(entry) {
+            if !self.backing.contains_key(&(kind, ptr)) {
+                extra = extra.saturating_add(bytes);
+            }
+        }
+        extra
+    }
+
+    fn charge_backing(&mut self, kind: BackingKind, ptr: usize, bytes: usize) {
+        let charge = self.backing.entry((kind, ptr)).or_insert(BackingCharge {
+            refs: 0,
+            bytes,
+        });
+        charge.refs += 1;
+        if charge.refs == 1 {
+            charge.bytes = bytes;
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn release_backing(&mut self, kind: BackingKind, ptr: usize) {
+        let key = (kind, ptr);
+        let remove = match self.backing.get_mut(&key) {
+            Some(charge) => {
+                charge.refs = charge.refs.saturating_sub(1);
+                if charge.refs == 0 {
+                    self.total_bytes = self.total_bytes.saturating_sub(charge.bytes);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if remove {
+            self.backing.remove(&key);
+        }
+    }
+
+    fn release_entry(&mut self, entry: &TextCacheEntry) {
+        self.total_bytes = self.total_bytes.saturating_sub(entry.base_bytes);
+        self.entry_count = self.entry_count.saturating_sub(1);
+        for (kind, ptr, _) in Self::entry_backings(entry) {
+            self.release_backing(kind, ptr);
+        }
+    }
+
+    fn reserve(&mut self, extra_entries: usize, extra_bytes: usize) -> bool {
+        if extra_bytes > Self::MAX_BYTES {
+            return false;
+        }
+        while self.entry_count.saturating_add(extra_entries) > Self::MAX_ENTRIES
+            || self.total_bytes.saturating_add(extra_bytes) > Self::MAX_BYTES
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.entry_count.saturating_add(extra_entries) <= Self::MAX_ENTRIES
+            && self.total_bytes.saturating_add(extra_bytes) <= Self::MAX_BYTES
+    }
+
+    fn evict_one(&mut self) -> bool {
+        let mut victim = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.tick, true, key.clone()))
+            .chain(
+                self.norm_entries
+                    .iter()
+                    .map(|(key, entry)| (entry.tick, false, key.clone())),
+            )
+            .min_by_key(|(tick, _, _)| *tick);
+        let Some((_, exact, key)) = victim.take() else {
+            return false;
+        };
+        let removed = if exact {
+            self.entries.remove(&key)
+        } else {
+            self.norm_entries.remove(&key)
+        };
+        if let Some(entry) = removed {
+            self.release_entry(&entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn store_entry(&mut self, norm: bool, key: &str, entry: TextCacheEntry) -> bool {
+        let extra = self.entry_growth_bytes(&entry);
+        if !self.reserve(1, extra) {
+            return false;
+        }
+        for (kind, ptr, bytes) in Self::entry_backings(&entry) {
+            self.charge_backing(kind, ptr, bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.base_bytes);
+        self.entry_count += 1;
+        if norm {
+            self.norm_entries.insert(key.to_string(), entry);
+        } else {
+            self.entries.insert(key.to_string(), entry);
+        }
+        true
+    }
+
+    fn take_entry(&mut self, norm: bool, key: &str) -> Option<TextCacheEntry> {
+        let entry = if norm {
+            self.norm_entries.remove(key)
+        } else {
+            self.entries.remove(key)
+        }?;
+        self.release_entry(&entry);
+        Some(entry)
+    }
+
+    fn is_norm(&self, key: &str) -> bool {
+        !self.entries.contains_key(key) && self.norm_entries.contains_key(key)
     }
 
     pub(super) fn touch(&mut self, key: &str) {
@@ -100,6 +319,36 @@ impl TextCache {
         } else if let Some(entry) = self.norm_entries.get_mut(key) {
             entry.tick = tick;
         }
+    }
+
+    #[cfg(test)]
+    fn assert_accounted(&self) {
+        let mut expected_entries = 0usize;
+        let mut expected_bytes = 0usize;
+        let mut refs: HashMap<(BackingKind, usize), (usize, usize)> = HashMap::new();
+        for (key, entry) in self.entries.iter().chain(self.norm_entries.iter()) {
+            assert_eq!(entry.base_bytes, Self::base_bytes(key, entry.norm_binds.as_ref()));
+            expected_entries += 1;
+            expected_bytes += entry.base_bytes;
+            for (kind, ptr, bytes) in Self::entry_backings(entry) {
+                let charge = refs.entry((kind, ptr)).or_insert((0, bytes));
+                charge.0 += 1;
+                assert_eq!(charge.1, bytes);
+            }
+        }
+        assert_eq!(self.entry_count, expected_entries);
+        for charge in refs.values() {
+            expected_bytes += charge.1;
+        }
+        assert_eq!(self.total_bytes, expected_bytes);
+        assert_eq!(self.backing.len(), refs.len());
+        for (key, (refs, bytes)) in &refs {
+            let tracked = self.backing.get(key).expect("backing tracked");
+            assert_eq!(tracked.refs, *refs);
+            assert_eq!(tracked.bytes, *bytes);
+        }
+        assert!(self.entry_count <= Self::MAX_ENTRIES);
+        assert!(self.total_bytes <= Self::MAX_BYTES);
     }
 
     pub(super) fn parsed(
@@ -176,40 +425,27 @@ impl TextCache {
         self.compilations += 1;
         self.tick += 1;
         let tick = self.tick;
-        if let Some(existing) = self.norm_entries.get_mut(norm_sql) {
+        if let Some(mut existing) = self.take_entry(true, norm_sql) {
             existing.switch_language(language);
             existing.parsed = Arc::clone(parsed);
             existing.text = Arc::clone(&text);
             existing.tick = tick;
+            existing.base_bytes = Self::base_bytes(norm_sql, existing.norm_binds.as_ref());
+            self.store_entry(true, norm_sql, existing);
             return text;
         }
-        self.total_bytes += estimated;
-        self.norm_entries.insert(
-            norm_sql.to_string(),
-            TextCacheEntry {
-                language,
-                parsed: Arc::clone(parsed),
-                text: Arc::clone(&text),
-                norm_binds: None,
-                usage: None,
-                simple_plan: None,
-                query_program: None,
-                tick,
-                estimated_bytes: estimated,
-            },
-        );
-        while self.norm_entries.len() > Self::MAX_ENTRIES || self.total_bytes > Self::MAX_BYTES {
-            let Some((victim, bytes)) = self
-                .norm_entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(key, entry)| (key.clone(), entry.estimated_bytes))
-            else {
-                break;
-            };
-            self.norm_entries.remove(&victim);
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-        }
+        let entry = TextCacheEntry {
+            language,
+            parsed: Arc::clone(parsed),
+            text: Arc::clone(&text),
+            norm_binds: None,
+            usage: None,
+            simple_plan: None,
+            query_program: None,
+            tick,
+            base_bytes: Self::base_bytes(norm_sql, None),
+        };
+        self.store_entry(true, norm_sql, entry);
         text
     }
 
@@ -227,30 +463,29 @@ impl TextCache {
         }
         self.tick += 1;
         let tick = self.tick;
-        if let Some(existing) = self.entries.get_mut(exact_sql) {
+        if let Some(mut existing) = self.take_entry(false, exact_sql) {
             existing.switch_language(language);
             existing.parsed = Arc::clone(parsed);
             existing.text = norm_text;
             existing.norm_binds = Some(norm_binds);
             existing.tick = tick;
+            existing.base_bytes = Self::base_bytes(exact_sql, existing.norm_binds.as_ref());
+            self.store_entry(false, exact_sql, existing);
             return;
         }
-        self.total_bytes += estimated;
-        self.entries.insert(
-            exact_sql.to_string(),
-            TextCacheEntry {
-                language,
-                parsed: Arc::clone(parsed),
-                text: norm_text,
-                norm_binds: Some(norm_binds),
-                usage: None,
-                simple_plan: None,
-                query_program: None,
-                tick,
-                estimated_bytes: estimated,
-            },
-        );
-        self.evict_within_limits();
+        let base_bytes = Self::base_bytes(exact_sql, Some(&norm_binds));
+        let entry = TextCacheEntry {
+            language,
+            parsed: Arc::clone(parsed),
+            text: norm_text,
+            norm_binds: Some(norm_binds),
+            usage: None,
+            simple_plan: None,
+            query_program: None,
+            tick,
+            base_bytes,
+        };
+        self.store_entry(false, exact_sql, entry);
     }
 
     pub(super) fn insert(
@@ -267,46 +502,28 @@ impl TextCache {
         self.compilations += 1;
         self.tick += 1;
         let tick = self.tick;
-        if let Some(existing) = self.entries.get_mut(sql) {
+        if let Some(mut existing) = self.take_entry(false, sql) {
             existing.switch_language(language);
             existing.parsed = Arc::clone(parsed);
             existing.text = text;
             existing.norm_binds = None;
             existing.tick = tick;
+            existing.base_bytes = Self::base_bytes(sql, None);
+            self.store_entry(false, sql, existing);
             return;
         }
-        self.total_bytes += estimated;
-        self.entries.insert(
-            sql.to_string(),
-            TextCacheEntry {
-                language,
-                parsed: Arc::clone(parsed),
-                text,
-                norm_binds: None,
-                usage: None,
-                simple_plan: None,
-                query_program: None,
-                tick,
-                estimated_bytes: estimated,
-            },
-        );
-        self.evict_within_limits();
-    }
-
-    pub(super) fn evict_within_limits(&mut self) {
-        while self.entries.len() > Self::MAX_ENTRIES || self.total_bytes > Self::MAX_BYTES {
-            // Evict the least recently used entry.
-            let Some((victim, bytes)) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(key, entry)| (key.clone(), entry.estimated_bytes))
-            else {
-                break;
-            };
-            self.entries.remove(&victim);
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-        }
+        let entry = TextCacheEntry {
+            language,
+            parsed: Arc::clone(parsed),
+            text,
+            norm_binds: None,
+            usage: None,
+            simple_plan: None,
+            query_program: None,
+            tick,
+            base_bytes: Self::base_bytes(sql, None),
+        };
+        self.store_entry(false, sql, entry);
     }
 
     pub(super) fn usage(
@@ -326,8 +543,12 @@ impl TextCache {
         }
         let usage = Arc::new(analyze_query_column_usage(query, config.dialect));
         self.compilations += 1;
-        if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-            entry.usage = Some(Arc::clone(&usage));
+        if self.entries.contains_key(sql) || self.norm_entries.contains_key(sql) {
+            let norm = self.is_norm(sql);
+            if let Some(mut entry) = self.take_entry(norm, sql) {
+                entry.usage = Some(Arc::clone(&usage));
+                self.store_entry(norm, sql, entry);
+            }
         }
         usage
     }
@@ -352,8 +573,12 @@ impl TextCache {
                 return plan;
             }
             self.invalidations += 1;
-            if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-                entry.simple_plan = None;
+            if self.entries.contains_key(sql) || self.norm_entries.contains_key(sql) {
+                let norm = self.is_norm(sql);
+                if let Some(mut entry) = self.take_entry(norm, sql) {
+                    entry.simple_plan = None;
+                    self.store_entry(norm, sql, entry);
+                }
             }
         }
         // Compile strictly against the caller's pinned catalog cut so the
@@ -362,12 +587,12 @@ impl TextCache {
         if plan.is_some() {
             self.compilations += 1;
         }
-        if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-            if entry.simple_plan.is_none() {
-                entry.estimated_bytes += Self::SIMPLE_PLAN_BYTES;
-                self.total_bytes += Self::SIMPLE_PLAN_BYTES;
+        if self.entries.contains_key(sql) || self.norm_entries.contains_key(sql) {
+            let norm = self.is_norm(sql);
+            if let Some(mut entry) = self.take_entry(norm, sql) {
+                entry.simple_plan = Some((generation, bind, plan.clone()));
+                self.store_entry(norm, sql, entry);
             }
-            entry.simple_plan = Some((generation, bind, plan.clone()));
         }
         plan
     }
@@ -389,8 +614,12 @@ impl TextCache {
                 return Some(tpl);
             }
             self.invalidations += 1;
-            if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-                entry.query_program = None;
+            if self.entries.contains_key(sql) || self.norm_entries.contains_key(sql) {
+                let norm = self.is_norm(sql);
+                if let Some(mut entry) = self.take_entry(norm, sql) {
+                    entry.query_program = None;
+                    self.store_entry(norm, sql, entry);
+                }
             }
         }
         None
@@ -404,12 +633,12 @@ impl TextCache {
         tpl: Option<Arc<QueryProgram>>,
     ) {
         self.compilations += 1;
-        if let Some(entry) = self.entries.get_mut(sql).or_else(|| self.norm_entries.get_mut(sql)) {
-            if entry.query_program.is_none() && tpl.is_some() {
-                entry.estimated_bytes += Self::PROGRAM_BYTES;
-                self.total_bytes += Self::PROGRAM_BYTES;
+        if self.entries.contains_key(sql) || self.norm_entries.contains_key(sql) {
+            let norm = self.is_norm(sql);
+            if let Some(mut entry) = self.take_entry(norm, sql) {
+                entry.query_program = Some((generation, bind, tpl));
+                self.store_entry(norm, sql, entry);
             }
-            entry.query_program = Some((generation, bind, tpl));
         }
     }
 }
@@ -1643,4 +1872,91 @@ pub(super) fn try_normalize_literals(
         return None;
     }
     Some((out, binds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trixdb_core::Dialect;
+
+    #[test]
+    fn text_cache_accounting_bounds_shared_backing_and_large_entries() {
+        let mut cache = TextCache::new();
+        let language = (Dialect::Oracle, false);
+        let parsed = Arc::new(
+            parse_statement("SELECT id FROM t WHERE id = :1", Dialect::Oracle).unwrap(),
+        );
+        let norm = "SELECT id FROM t WHERE id = :1";
+        let text = cache.insert_norm(norm, language, &parsed);
+        cache.assert_accounted();
+        let binds: Arc<[Value]> = Arc::from(vec![Value::Int64(1)]);
+        cache.insert_normalized_exact(
+            "SELECT id FROM t WHERE id = 1",
+            language,
+            Arc::clone(&text),
+            &parsed,
+            binds,
+        );
+        cache.assert_accounted();
+        let parsed_key = (BackingKind::Parsed, TextCache::arc_ptr(&parsed));
+        let text_key = (BackingKind::Text, TextCache::text_ptr(&text));
+        assert_eq!(cache.backing.get(&parsed_key).unwrap().refs, 2);
+        assert_eq!(cache.backing.get(&text_key).unwrap().refs, 2);
+
+        for index in 0..300 {
+            let sql = format!(
+                "SELECT id FROM t WHERE id = {index} /* {} */",
+                "x".repeat(1024)
+            );
+            let binds: Arc<[Value]> =
+                Arc::from(vec![Value::Varchar(format!("value-{index}-{}", "y".repeat(1024)))]);
+            cache.insert_normalized_exact(&sql, language, Arc::clone(&text), &parsed, binds);
+            cache.assert_accounted();
+            assert!(cache.entry_count <= TextCache::MAX_ENTRIES);
+            assert!(cache.total_bytes <= TextCache::MAX_BYTES);
+        }
+        // Evicting cache entries never invalidates a live parsed handle.
+        assert!(parsed.original_sql.starts_with("SELECT id FROM t"));
+
+        let mut fresh = TextCache::new();
+        let oversized: Arc<[Value]> =
+            Arc::from(vec![Value::Varchar("z".repeat(TextCache::MAX_BYTES))]);
+        fresh.insert_normalized_exact(
+            "SELECT id FROM t WHERE id = 1",
+            language,
+            Arc::from("SELECT id FROM t WHERE id = :1"),
+            &parsed,
+            oversized,
+        );
+        fresh.assert_accounted();
+        assert_eq!(fresh.entry_count, 0, "an entry larger than the byte cap is not retained");
+    }
+
+    #[test]
+    fn session_cache_accounting_survives_invalidation_eviction_and_reset() {
+        let engine = crate::Engine::in_memory().unwrap();
+        let mut session = engine.session(crate::SessionConfig::oracle());
+        session
+            .execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])
+            .unwrap();
+        session
+            .execute("INSERT INTO items VALUES (1, 10)", &[])
+            .unwrap();
+        let sql = "SELECT v FROM items WHERE id = 1";
+        for round in 0..12 {
+            session.execute(sql, &[]).unwrap();
+            session.text_cache.assert_accounted();
+            session
+                .execute(
+                    &format!("CREATE TABLE other_{round} (id NUMBER PRIMARY KEY)"),
+                    &[],
+                )
+                .unwrap();
+            session.text_cache.assert_accounted();
+        }
+        session.reset().unwrap();
+        session.text_cache.assert_accounted();
+        assert_eq!(session.text_cache.entry_count, 0);
+        assert_eq!(session.text_cache.total_bytes, 0);
+    }
 }

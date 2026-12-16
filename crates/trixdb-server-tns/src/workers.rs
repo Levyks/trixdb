@@ -142,27 +142,22 @@ impl Workers {
         Arc::clone(&self.active)
     }
 
-    /// Wait for a worker slot.
+    /// Wait for a worker slot, counting the task as soon as it is queued.
+    /// Dropping the future before a permit is granted releases the queued
+    /// count; after submission the guard lives inside the blocking closure
+    /// and releases only when the worker has actually completed.
     pub(crate) async fn admit(&self) -> ActiveWorker {
-        let permit = match &self.gate {
-            Some(gate) => Some(gate.acquire().await),
-            None => None,
-        };
-        self.enter(permit)
+        let mut worker = ActiveWorker::pending(Arc::clone(&self.active));
+        if let Some(gate) = &self.gate {
+            worker._permit = Some(gate.acquire().await);
+        }
+        worker
     }
 
     /// Commit and rollback release what other workers may be waiting on, so
     /// they are counted but never queued.
     pub(crate) fn admit_settlement(&self) -> ActiveWorker {
-        self.enter(None)
-    }
-
-    fn enter(&self, permit: Option<Permit>) -> ActiveWorker {
-        self.active.fetch_add(1, Ordering::AcqRel);
-        ActiveWorker {
-            active: Arc::clone(&self.active),
-            _permit: permit,
-        }
+        ActiveWorker::pending(Arc::clone(&self.active))
     }
 }
 
@@ -171,6 +166,16 @@ impl Workers {
 pub(crate) struct ActiveWorker {
     active: Arc<AtomicUsize>,
     _permit: Option<Permit>,
+}
+
+impl ActiveWorker {
+    fn pending(active: Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active,
+            _permit: None,
+        }
+    }
 }
 
 impl Drop for ActiveWorker {

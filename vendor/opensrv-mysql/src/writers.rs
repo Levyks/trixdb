@@ -104,10 +104,26 @@ where
     w.end_packet().await?;
 
     if pi.len() > 0 {
-        write_column_definitions_41(pi, w, client_capabilities, false).await?;
+        write_column_definitions_41(
+            pi,
+            w,
+            client_capabilities,
+            false,
+            StatusFlags::empty(),
+            0,
+        )
+        .await?;
     }
     if ci.len() > 0 {
-        write_column_definitions_41(ci, w, client_capabilities, false).await?;
+        write_column_definitions_41(
+            ci,
+            w,
+            client_capabilities,
+            false,
+            StatusFlags::empty(),
+            0,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -119,6 +135,8 @@ pub(crate) async fn write_column_definitions_41<'a, I, W>(
     w: &mut PacketWriter<W>,
     client_capabilities: CapabilityFlags,
     is_com_field_list: bool,
+    status: StatusFlags,
+    warnings: u16,
 ) -> io::Result<()>
 where
     I: IntoIterator<Item = &'a Column>,
@@ -147,7 +165,9 @@ where
     }
 
     if !client_capabilities.contains(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
-        write_eof_packet(w, StatusFlags::empty(), 0).await
+        // The legacy column-definition EOF is the first packet that carries
+        // the query status to a client without CLIENT_DEPRECATE_EOF.
+        write_eof_packet(w, status, warnings).await
     } else {
         Ok(())
     }
@@ -157,6 +177,8 @@ pub(crate) async fn column_definitions<'a, I, W>(
     i: I,
     w: &mut PacketWriter<W>,
     client_capabilities: CapabilityFlags,
+    status: StatusFlags,
+    warnings: u16,
 ) -> io::Result<()>
 where
     I: IntoIterator<Item = &'a Column>,
@@ -166,5 +188,5 @@ where
     let i = i.into_iter();
     w.write_lenenc_int(i.len() as u64)?;
     w.end_packet().await?;
-    write_column_definitions_41(i, w, client_capabilities, false).await
+    write_column_definitions_41(i, w, client_capabilities, false, status, warnings).await
 }
