@@ -6,27 +6,30 @@ use trixdb_ir::expr::BoundExpr;
 
 use crate::logical::{LogicalPlan, PlanPayload};
 
-/// Sets of output positions whose values no two rows of `plan` share.
+/// Types where key equality and SQL equality are the same relation; character
+/// keys compare under a collation that a later operator may not share.
+fn compares_exactly(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int64 | DataType::Decimal { .. } | DataType::Date | DataType::Timestamp { .. }
+    )
+}
+
+/// Sets of output positions whose values no two rows of `plan` share. An empty
+/// set means `plan` yields at most one row.
 ///
-/// Only primary keys are used: they are the row key, so no constraint state
-/// can admit a duplicate. Their types are limited to those where the key's
-/// equality and SQL equality are the same relation; character keys compare
-/// under a collation that a later operator may not share.
+/// Of the catalog's constraints only primary keys are used: they are the row
+/// key, so no constraint state can admit a duplicate. Grouping and `DISTINCT`
+/// make their own keys.
 pub fn unique_keys<P: PlanPayload>(plan: &LogicalPlan<P>) -> Vec<Vec<usize>> {
     match plan {
         LogicalPlan::TableScan(scan) => {
             let table = &scan.table;
             let exact = |position: &usize| {
-                table.columns.get(*position).is_some_and(|column| {
-                    !column.nullable
-                        && matches!(
-                            column.data_type,
-                            DataType::Int64
-                                | DataType::Decimal { .. }
-                                | DataType::Date
-                                | DataType::Timestamp { .. }
-                        )
-                })
+                table
+                    .columns
+                    .get(*position)
+                    .is_some_and(|column| !column.nullable && compares_exactly(&column.data_type))
             };
             // A partitioned table holds its key once per partition.
             if table.partition.is_none()
@@ -58,6 +61,33 @@ pub fn unique_keys<P: PlanPayload>(plan: &LogicalPlan<P>) -> Vec<Vec<usize>> {
                 .into_iter()
                 .filter(|key| key.iter().all(|position| *position < width))
                 .collect()
+        }
+        // One row per group, so the grouping expressions are a key wherever the
+        // output repeats all of them. Without grouping there is one row.
+        LogicalPlan::Aggregate {
+            group_exprs,
+            output_exprs,
+            ..
+        } => group_exprs
+            .iter()
+            .map(|group| {
+                // Only a column is read back: any other expression is computed
+                // again over the group's representative row.
+                (matches!(group, BoundExpr::Column { .. }) && compares_exactly(&group.data_type()))
+                    .then(|| output_exprs.iter().position(|output| output == group))
+                    .flatten()
+            })
+            .collect::<Option<Vec<_>>>()
+            .into_iter()
+            .collect(),
+        LogicalPlan::Distinct {
+            input,
+            width,
+            output_schema,
+        } => {
+            let mut keys = unique_keys(input);
+            keys.push((0..width.unwrap_or(output_schema.len())).collect());
+            keys
         }
         _ => Vec::new(),
     }

@@ -1,8 +1,8 @@
 //! Algebraic `LogicalQuery -> LogicalQuery` rewrites.
 //!
 //! Constant folding over closed literal subexpressions, elimination of
-//! filters that are trivially true, and of `DISTINCT` over rows already proven
-//! unique.
+//! filters that are trivially true, outer joins reduced by null-rejecting
+//! filters, and of `DISTINCT` over rows already proven unique.
 
 use trixdb_core::{Row, Value};
 use trixdb_ir::BinaryOp;
@@ -11,6 +11,7 @@ use trixdb_ir::expr::{
 };
 
 use crate::logical::{LogicalPlan, LogicalQuery, PlanPayload};
+use crate::nulls::reduce_outer_joins;
 use crate::properties::unique_keys;
 
 pub fn optimize_logical<P: PlanPayload>(mut query: LogicalQuery<P>) -> LogicalQuery<P> {
@@ -137,7 +138,7 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             subqueries,
             has_rownum,
         } => {
-            let input = Box::new(optimize_node(*input));
+            let mut input = Box::new(optimize_node(*input));
             let direct_filter = direct_filter
                 .map(fold_constants)
                 .filter(|expr| !matches!(expr, BoundExpr::Literal(Value::Bool(true))));
@@ -145,10 +146,13 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
                 c.expr = fold_constants(c.expr.clone());
             }
             post_conjuncts.retain(|c| !matches!(c.expr, BoundExpr::Literal(Value::Bool(true))));
-            // Push non-subquery, non-ROWNUM selection filter into empty-filter View/SysRel?
-            // TableScan already received direct_filter / scan_predicate during bind; if a pure
-            // local filter wraps a TableScan with no existing bound_filter and no ROWNUM/subquery,
-            // leave ROWNUM ordering exact by keeping Selection intact.
+            // Every filter here applies above the joins of `input`. A row number
+            // is appended after their columns and counts only surviving rows.
+            let filters: Vec<&BoundExpr> = direct_filter
+                .iter()
+                .chain(post_conjuncts.iter().map(|conjunct| &conjunct.expr))
+                .collect();
+            reduce_outer_joins(&mut input, 0, &filters);
             LogicalPlan::Selection {
                 input,
                 scope,

@@ -27,6 +27,8 @@ mod catalog_pinning;
 mod comparison_domain;
 #[path = "suites/concurrency.rs"]
 mod concurrency;
+#[path = "suites/plan_rewrites.rs"]
+mod plan_rewrites;
 #[path = "suites/connect_by.rs"]
 mod connect_by;
 #[path = "suites/constraint_provenance.rs"]

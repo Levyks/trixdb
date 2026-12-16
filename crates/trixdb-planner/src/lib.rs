@@ -6,6 +6,7 @@
 
 pub mod access;
 pub mod logical;
+pub mod nulls;
 pub mod properties;
 mod range;
 pub mod simplify;
