@@ -407,3 +407,76 @@ fn spilled_distinct_deduplicates_null_and_numeric_keys() {
         root_entries(temp.path())
     );
 }
+
+
+#[test]
+fn spilled_hash_aggregate_groups_sorted_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = spill_config(temp.path());
+    config.operator_budget_bytes = 768;
+    let mut session = Engine::in_memory().unwrap().session(config);
+    session
+        .execute(
+            "CREATE TABLE t (id NUMBER PRIMARY KEY, k NUMBER, v NUMBER)",
+            &[],
+        )
+        .unwrap();
+    let insert = session.prepare("INSERT INTO t VALUES (?, ?, ?)").unwrap();
+    let batch: Vec<Vec<Value>> = (0..96)
+        .map(|id| {
+            vec![
+                Value::Int64(id),
+                if id % 20 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int64(id % 7)
+                },
+                Value::Int64(id),
+            ]
+        })
+        .collect();
+    session.execute_many(&insert, &batch).unwrap();
+    session.commit().unwrap();
+    let rows = session
+        .query("SELECT k, COUNT(*), SUM(v), MAX(v) FROM t GROUP BY k", &[])
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    let mut got = std::collections::BTreeMap::new();
+    for row in rows {
+        let key = match row.values[0] {
+            Value::Null => None,
+            Value::Int64(value) => Some(value),
+            ref other => panic!("unexpected key {other:?}"),
+        };
+        let count = match row.values[1] {
+            Value::Int64(value) => value,
+            _ => panic!("count"),
+        };
+        let sum = match row.values[2] {
+            Value::Int64(value) => value,
+            _ => panic!("sum"),
+        };
+        let max = match row.values[3] {
+            Value::Int64(value) => value,
+            _ => panic!("max"),
+        };
+        got.insert(key, (count, sum, max));
+    }
+    let mut expected: std::collections::BTreeMap<Option<i64>, (i64, i64, i64)> =
+        std::collections::BTreeMap::new();
+    for id in 0..96i64 {
+        let key = if id % 20 == 0 { None } else { Some(id % 7) };
+        let entry = expected.entry(key).or_insert((0, 0, i64::MIN));
+        entry.0 += 1;
+        entry.1 += id;
+        entry.2 = entry.2.max(id);
+    }
+    assert_eq!(got, expected);
+    assert!(
+        root_entries(temp.path()).is_empty(),
+        "aggregate spill must clean up: {:?}",
+        root_entries(temp.path())
+    );
+}

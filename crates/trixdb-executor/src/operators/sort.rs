@@ -774,11 +774,11 @@ impl Executor for SortExec {
     }
 }
 
-struct SpillRun {
-    files: Vec<SpillFile>,
+pub(crate) struct SpillRun {
+    pub(crate) files: Vec<SpillFile>,
 }
 
-struct SpillRunWriter {
+pub(crate) struct SpillRunWriter {
     scope: Arc<SpillScope>,
     max_file_bytes: u64,
     current: Option<SpillWriter>,
@@ -786,7 +786,7 @@ struct SpillRunWriter {
 }
 
 impl SpillRunWriter {
-    fn new(scope: Arc<SpillScope>) -> Self {
+    pub(crate) fn new(scope: Arc<SpillScope>) -> Self {
         let max_file_bytes = scope.policy().max_file_bytes;
         Self {
             scope,
@@ -796,7 +796,7 @@ impl SpillRunWriter {
         }
     }
 
-    fn push(&mut self, row: &Row) -> Result<(), DbError> {
+    pub(crate) fn push(&mut self, row: &Row) -> Result<(), DbError> {
         let record_size = encoded_record_size(row)?;
         if record_size > self.max_file_bytes {
             return Err(DbError::ResourceExceeded(format!(
@@ -823,7 +823,7 @@ impl SpillRunWriter {
             .write_row(row)
     }
 
-    fn finish(mut self) -> Result<Vec<SpillFile>, DbError> {
+    pub(crate) fn finish(mut self) -> Result<Vec<SpillFile>, DbError> {
         if let Some(writer) = self.current.take() {
             self.files.push(writer.finish()?);
         }
@@ -867,13 +867,13 @@ impl SpillRunReader {
     }
 }
 
-struct SpillMerge {
+pub(crate) struct SpillMerge {
     readers: Vec<SpillRunReader>,
     current: Vec<Option<Row>>,
 }
 
 impl SpillMerge {
-    fn new(runs: Vec<SpillRun>, width: usize) -> Result<Self, DbError> {
+    pub(crate) fn new(runs: Vec<SpillRun>, width: usize) -> Result<Self, DbError> {
         let mut readers = Vec::with_capacity(runs.len());
         let mut current = Vec::with_capacity(runs.len());
         for run in runs {
@@ -884,7 +884,7 @@ impl SpillMerge {
         Ok(Self { readers, current })
     }
 
-    fn next_row(
+    pub(crate) fn next_row(
         &mut self,
         keys: &[SortKey],
         domains: &[Option<Domain>],
@@ -917,7 +917,7 @@ impl SpillMerge {
     }
 }
 
-fn compact_spill_runs(
+pub(crate) fn compact_spill_runs(
     scope: Arc<SpillScope>,
     mut runs: Vec<SpillRun>,
     width: usize,
@@ -1104,7 +1104,7 @@ fn flush_distinct_rows(
     Ok(())
 }
 
-fn compare_rows_for_sort(
+pub(crate) fn compare_rows_for_sort(
     a: &Row,
     b: &Row,
     keys: &[SortKey],

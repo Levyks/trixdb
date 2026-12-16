@@ -1,11 +1,17 @@
 //! Hash aggregation execution operator.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use trixdb_core::numeric::{NumericDomain, coerce_key_value};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
+use trixdb_ir::expr::{BoundExpr, SortKey};
 use trixdb_ir::spec::{AggregateFunc, AggregateSpec, OrderedAggregate};
+use crate::operators::{
+    SpillMerge, SpillRun, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
+};
+use crate::spill::SpillScope;
 use super::{
     Executor, FxHashMap, FxHasher, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
     compare_keys_for_sort, sort_domain, estimate_row_bytes, hash_key_position, hash_key_row, key_position_eq,
@@ -25,6 +31,19 @@ pub struct HashAggregateExec<E: VolcanoExpr> {
     initialized: bool,
     carry_input_row: bool,
     limits: OperatorLimits,
+    spill_active: bool,
+    spill_merge: Option<SpillMerge>,
+    spill_memory: Vec<Row>,
+    spill_memory_pos: usize,
+    spill_keys: Vec<SortKey>,
+    spill_domains: Vec<Option<Domain>>,
+    spill_group_count: usize,
+    spill_mask: Option<Vec<bool>>,
+    spill_current_key: Option<Vec<Value>>,
+    spill_states: Vec<AggState<E>>,
+    spill_base_row: Row,
+    spill_group_charge: u64,
+    examined: u64,
 }
 
 impl<E: VolcanoExpr> HashAggregateExec::<E> {
@@ -59,6 +78,19 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
             initialized: false,
             carry_input_row: false,
             limits: OperatorLimits::default(),
+            spill_active: false,
+            spill_merge: None,
+            spill_memory: Vec::new(),
+            spill_memory_pos: 0,
+            spill_keys: Vec::new(),
+            spill_domains: Vec::new(),
+            spill_group_count: 0,
+            spill_mask: None,
+            spill_current_key: None,
+            spill_states: Vec::new(),
+            spill_base_row: Row::new(Vec::new()),
+            spill_group_charge: 0,
+            examined: 0,
         }
     }
 
@@ -77,6 +109,9 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
         let Some(mut input) = self.input.take() else {
             return Ok(());
         };
+        if !self.group_exprs.is_empty() && self.limits.spill_scope().is_some() {
+            return self.initialize_spilled(input);
+        }
         // Fast path: aggregation without GROUP BY has exactly one group, so
         // no key construction, coercion, hashing or lookup happens per row.
         if self.group_exprs.is_empty() {
@@ -450,6 +485,313 @@ impl<E: VolcanoExpr> HashAggregateExec::<E> {
     }
 }
 
+impl<E: VolcanoExpr> HashAggregateExec::<E> {
+    fn initialize_spilled(&mut self, mut input: Box<dyn Executor>) -> Result<(), DbError> {
+        let scope = Arc::clone(
+            self.limits
+                .spill_scope()
+                .expect("caller checked spill scope"),
+        );
+        let group_count = self.group_exprs.len();
+        let keys: Vec<SortKey> = self
+            .group_exprs
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| SortKey {
+                expr: BoundExpr::column(index, expr.expr_type(), String::new()),
+                desc: false,
+                nulls_first: true,
+            })
+            .collect();
+        let domains: Vec<Option<Domain>> = keys
+            .iter()
+            .map(|key| sort_domain(&key.expr.expr_type()))
+            .collect();
+        let mask = self.retention_mask();
+        let budget = self.limits.budget_bytes;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut runs: Vec<SpillRun> = Vec::new();
+        let mut spilled = false;
+        let mut buf = RowBuf::with_capacity(self.input_width);
+        while input.next_into(&mut buf)? {
+            self.examined += 1;
+            self.limits.poll_cancel(self.examined)?;
+            let input_row = buf.as_row();
+            let mut key_values = Vec::with_capacity(group_count);
+            for expr in &self.group_exprs {
+                key_values.push(expr.eval_row(input_row)?);
+            }
+            let key = coerce_key_row(&key_values, &self.key_domains)?;
+            let mut tuple_values = Vec::with_capacity(group_count + self.input_width);
+            tuple_values.extend(key);
+            tuple_values.extend_from_slice(&input_row.values);
+            let row = Row::new(tuple_values);
+            let row_bytes = estimate_row_bytes(&row);
+            if !rows.is_empty()
+                && self.limits.charged_bytes().saturating_add(row_bytes) > budget
+            {
+                flush_group_rows(
+                    &scope,
+                    &mut rows,
+                    &mut runs,
+                    &keys,
+                    &domains,
+                    &mut self.limits,
+                )?;
+                spilled = true;
+            }
+            if rows.is_empty() && row_bytes > budget {
+                let mut writer = SpillRunWriter::new(Arc::clone(&scope));
+                self.limits.cancel.check()?;
+                writer.push(&row)?;
+                runs.push(SpillRun {
+                    files: writer.finish()?,
+                });
+                spilled = true;
+                continue;
+            }
+            self.limits.charge_workspace(row_bytes, "hash aggregate")?;
+            rows.push(row);
+        }
+        if !spilled {
+            sort_group_rows(&mut rows, &keys, &domains)?;
+            self.spill_memory = rows;
+            self.spill_memory_pos = 0;
+        } else {
+            flush_group_rows(
+                &scope,
+                &mut rows,
+                &mut runs,
+                &keys,
+                &domains,
+                &mut self.limits,
+            )?;
+            if !runs.is_empty() {
+                let runs = compact_spill_runs(
+                    Arc::clone(&scope),
+                    runs,
+                    group_count + self.input_width,
+                    &keys,
+                    &domains,
+                    &self.limits.cancel,
+                )?;
+                self.spill_merge = Some(SpillMerge::new(runs, group_count + self.input_width)?);
+            }
+        }
+        self.spill_keys = keys;
+        self.spill_domains = domains;
+        self.spill_group_count = group_count;
+        self.spill_mask = mask;
+        self.spill_current_key = None;
+        self.spill_states.clear();
+        self.spill_base_row = Row::new(Vec::new());
+        self.spill_group_charge = 0;
+        self.spill_active = true;
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn retention_mask(&self) -> Option<Vec<bool>> {
+        let mut referenced: Vec<usize> = Vec::new();
+        for expression in &self.output_exprs {
+            expression.collect_columns(&mut referenced);
+        }
+        if let Some(having) = &self.having {
+            having.collect_columns(&mut referenced);
+        }
+        let mut retention_mask = vec![false; self.input_width];
+        let mut mask_applicable = !self.carry_input_row;
+        for index in &referenced {
+            if *index < self.input_width {
+                retention_mask[*index] = true;
+            } else {
+                mask_applicable = false;
+            }
+        }
+        if retention_mask.iter().all(|kept| *kept) {
+            mask_applicable = false;
+        }
+        mask_applicable.then_some(retention_mask)
+    }
+
+    fn next_spill_tuple(&mut self) -> Result<Option<Row>, DbError> {
+        if self.spill_merge.is_some() {
+            let next = {
+                let merge = self.spill_merge.as_mut().expect("checked above");
+                merge.next_row(&self.spill_keys, &self.spill_domains)
+            };
+            return match next {
+                Ok(Some(row)) => Ok(Some(row)),
+                Ok(None) => {
+                    self.spill_merge = None;
+                    Ok(None)
+                }
+                Err(error) => {
+                    self.spill_merge = None;
+                    Err(error)
+                }
+            };
+        }
+        if self.spill_memory_pos < self.spill_memory.len() {
+            let position = self.spill_memory_pos;
+            self.spill_memory_pos += 1;
+            let bytes = estimate_row_bytes(&self.spill_memory[position]);
+            let row = std::mem::replace(&mut self.spill_memory[position], Row::new(Vec::new()));
+            self.limits.release_workspace(bytes);
+            return Ok(Some(row));
+        }
+        Ok(None)
+    }
+
+    fn start_spill_group(&mut self, key: Vec<Value>, input_row: &Row) -> Result<(), DbError> {
+        let base_row = match self.spill_mask.as_deref() {
+            Some(mask) => Row::new(
+                input_row
+                    .values
+                    .iter()
+                    .zip(mask)
+                    .map(|(value, kept)| {
+                        if *kept {
+                            value.clone()
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect(),
+            ),
+            None => input_row.clone(),
+        };
+        let key_bytes: u64 = key
+            .iter()
+            .map(|value| estimate_row_bytes(&Row::new(vec![value.clone()])))
+            .sum();
+        let charge =
+            key_bytes + estimate_row_bytes(&base_row) + (self.aggregates.len() as u64) * 128;
+        self.limits.charge_workspace(charge, "hash aggregate")?;
+        self.spill_group_charge = charge;
+        self.spill_current_key = Some(key);
+        self.spill_base_row = base_row;
+        self.spill_states = self.aggregates.iter().map(AggState::new).collect();
+        for (state, spec) in self.spill_states.iter_mut().zip(&self.aggregates) {
+            state.update(spec, input_row)?;
+        }
+        Ok(())
+    }
+
+    fn finish_spill_group(&mut self) -> Result<Option<Row>, DbError> {
+        let _key = self.spill_current_key.take();
+        let base_row =
+            std::mem::replace(&mut self.spill_base_row, Row::new(Vec::new()));
+        let states = std::mem::take(&mut self.spill_states);
+        let aggregate_values = states
+            .iter()
+            .map(AggState::<E>::finish)
+            .collect::<Result<Vec<_>, _>>()?;
+        let charge = std::mem::take(&mut self.spill_group_charge);
+        self.limits.release_workspace(charge);
+        if let Some(having) = &self.having
+            && having.eval_group(&base_row, &aggregate_values)?.truthy() != Some(true)
+        {
+            return Ok(None);
+        }
+        let mut values = Vec::with_capacity(self.output_exprs.len());
+        for expression in &self.output_exprs {
+            values.push(expression.eval_group(&base_row, &aggregate_values)?);
+        }
+        if self.carry_input_row {
+            values.extend(base_row.values);
+        }
+        Ok(Some(Row::new(values)))
+    }
+
+    fn next_spilled_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
+        loop {
+            let next = self.next_spill_tuple()?;
+            match next {
+                Some(tuple) => {
+                    self.limits.cancel.check()?;
+                    let group_count = self.spill_group_count;
+                    let key = tuple.values[..group_count].to_vec();
+                    let input_row = Row::new(tuple.values[group_count..].to_vec());
+                    let same = self.spill_current_key.as_ref().is_some_and(|current| {
+                        key_rows_equal(current, &key, &self.key_domains)
+                    });
+                    let mut finished = None;
+                    if same {
+                        for (state, spec) in self.spill_states.iter_mut().zip(&self.aggregates) {
+                            state.update(spec, &input_row)?;
+                        }
+                    } else {
+                        if self.spill_current_key.is_some() {
+                            finished = self.finish_spill_group()?;
+                        }
+                        self.start_spill_group(key, &input_row)?;
+                    }
+                    if let Some(row) = finished {
+                        *out.values_mut() = row.values;
+                        return Ok(true);
+                    }
+                }
+                None => {
+                    if self.spill_current_key.is_some()
+                        && let Some(row) = self.finish_spill_group()?
+                    {
+                        *out.values_mut() = row.values;
+                        return Ok(true);
+                    }
+                    self.spill_active = false;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+fn sort_group_rows(
+    rows: &mut [Row],
+    keys: &[SortKey],
+    domains: &[Option<Domain>],
+) -> Result<(), DbError> {
+    let mut error = None;
+    rows.sort_by(|left, right| {
+        if error.is_some() {
+            return std::cmp::Ordering::Equal;
+        }
+        compare_rows_for_sort(left, right, keys, domains).unwrap_or_else(|err| {
+            error = Some(err);
+            std::cmp::Ordering::Equal
+        })
+    });
+    error.map_or(Ok(()), Err)
+}
+
+fn flush_group_rows(
+    scope: &Arc<SpillScope>,
+    rows: &mut Vec<Row>,
+    runs: &mut Vec<SpillRun>,
+    keys: &[SortKey],
+    domains: &[Option<Domain>],
+    limits: &mut OperatorLimits,
+) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    sort_group_rows(rows, keys, domains)?;
+    let mut writer = SpillRunWriter::new(Arc::clone(scope));
+    for row in rows.iter() {
+        limits.cancel.check()?;
+        writer.push(row)?;
+    }
+    runs.push(SpillRun {
+        files: writer.finish()?,
+    });
+    for row in rows.iter() {
+        limits.release_workspace(estimate_row_bytes(row));
+    }
+    rows.clear();
+    Ok(())
+}
+
 impl<E: VolcanoExpr> Executor for HashAggregateExec::<E> {
     fn schema(&self) -> &[ColumnMeta] {
         &self.schema
@@ -458,6 +800,9 @@ impl<E: VolcanoExpr> Executor for HashAggregateExec::<E> {
     fn next_into(&mut self, out: &mut RowBuf) -> Result<bool, DbError> {
         if !self.initialized {
             self.initialize()?;
+        }
+        if self.spill_active {
+            return self.next_spilled_into(out);
         }
         match self.rows.pop_front() {
             Some(row) => {
