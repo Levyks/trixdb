@@ -8,6 +8,7 @@
 
 use sqlparser::ast::Query;
 use trixdb_core::{ColumnMeta, DbError, Value};
+use trixdb_planner::simplify;
 
 use crate::config::LanguageState;
 use trixdb_ir::expr::{
@@ -15,10 +16,9 @@ use trixdb_ir::expr::{
     child_exprs,
 };
 
-use super::logical::LogicalQuery;
 use super::{
-    PlannedQuery, QueryColumnUsage, ReadContext, access_path, bind, map_bound_children,
-    optimize, physical,
+    LogicalQuery, PlannedQuery, QueryColumnUsage, ReadContext, access_path, bind,
+    map_bound_children, physical,
 };
 
 pub(crate) struct QueryProgram {
@@ -46,7 +46,7 @@ impl QueryProgram {
         }
         Ok(logical.map(|logical| Self {
             catalog_generation: ctx.catalog.generation(),
-            logical: optimize::optimize_logical(logical),
+            logical: simplify::optimize_logical(logical),
             usage: usage.clone(),
         }))
     }
@@ -127,7 +127,7 @@ impl<'a> Frame<'a> {
         if !has_slot(expr) {
             return Ok(expr.clone());
         }
-        Ok(optimize::fold_constants(self.fill(expr.clone())?))
+        Ok(simplify::fold_constants(self.fill(expr.clone())?))
     }
 
     pub(crate) fn option(&self, expr: &Option<BoundExpr>) -> Result<Option<BoundExpr>, DbError> {

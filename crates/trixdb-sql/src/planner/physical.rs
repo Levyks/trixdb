@@ -16,7 +16,7 @@ use trixdb_ir::expr::{AggregateSpec, BoundExpr, SortKey};
 use trixdb_core::numeric::NumericDomain;
 use crate::rowstore::{LazyScan, UniqueKey, UniqueProbe};
 
-use super::logical::LogicalSetOpKind;
+use trixdb_planner::logical::LogicalSetOpKind;
 use super::{DeferredProjection, PlannedQuery, ReadContext, map_bound_children};
 
 pub(crate) struct PhysicalQuery {

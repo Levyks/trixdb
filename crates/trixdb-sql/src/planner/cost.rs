@@ -2,9 +2,10 @@
 //! sides the planner keeps the indexed nested loop.
 
 use trixdb_ir::BinaryOp;
+use trixdb_planner::logical::LogicalTableScan;
 
 use super::ReadContext;
-use super::logical::{LogicalPlan, LogicalTableScan};
+use super::LogicalPlan;
 use super::program::Frame;
 use crate::catalog::TableDef;
 use trixdb_ir::expr::BoundExpr;

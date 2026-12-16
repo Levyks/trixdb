@@ -1,18 +1,16 @@
-//! Pure algebraic `LogicalQuery -> LogicalQuery` optimization passes.
+//! Algebraic `LogicalQuery -> LogicalQuery` rewrites.
 //!
-//! Includes constant folding over closed literal subexpressions, trivial
-//! filter elimination (`WHERE TRUE`), and local predicate pushdown where safe.
+//! Constant folding over closed literal subexpressions and elimination of
+//! filters that are trivially true.
 
-use trixdb_ir::BinaryOp;
 use trixdb_core::{Row, Value};
+use trixdb_ir::BinaryOp;
+use trixdb_ir::expr::{BoundExpr, map_bound_children};
 
-use trixdb_ir::expr::BoundExpr;
+use crate::logical::{LogicalPlan, LogicalQuery, PlanPayload};
 
-use super::logical::{LogicalPlan, LogicalQuery};
-use super::map_bound_children;
-
-pub(crate) fn optimize_logical(mut query: LogicalQuery) -> LogicalQuery {
-    query.body = Box::new(optimize_plan(*query.body));
+pub fn optimize_logical<P: PlanPayload>(mut query: LogicalQuery<P>) -> LogicalQuery<P> {
+    query.body = Box::new(optimize_node(*query.body));
     query.deferred_projection = query.deferred_projection.map(|exprs| {
         exprs
             .into_iter()
@@ -22,7 +20,7 @@ pub(crate) fn optimize_logical(mut query: LogicalQuery) -> LogicalQuery {
     query
 }
 
-fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
+fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
     match plan {
         LogicalPlan::TableScan(mut scan) => {
             scan.scan_predicate = scan.scan_predicate.map(fold_constants);
@@ -55,7 +53,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             extras,
             output_schema,
         } => LogicalPlan::ConnectBy {
-            input: Box::new(optimize_plan(*input)),
+            input: Box::new(optimize_node(*input)),
             condition: fold_constants(condition),
             start_with: start_with.map(fold_constants),
             nocycle,
@@ -82,8 +80,8 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
                 cand.constraint_on = cand.constraint_on.take().map(fold_constants);
             }
             LogicalPlan::Join {
-                left: Box::new(optimize_plan(*left)),
-                right: Box::new(optimize_plan(*right)),
+                left: Box::new(optimize_node(*left)),
+                right: Box::new(optimize_node(*right)),
                 join_type,
                 predicate: predicate.map(fold_constants),
                 coalesce_pairs,
@@ -104,7 +102,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             subqueries,
             has_rownum,
         } => {
-            let input = Box::new(optimize_plan(*input));
+            let input = Box::new(optimize_node(*input));
             let direct_filter = direct_filter
                 .map(fold_constants)
                 .filter(|expr| !matches!(expr, BoundExpr::Literal(Value::Bool(true))));
@@ -135,7 +133,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             physical_schema,
             carry_input_for_order,
         } => LogicalPlan::Aggregate {
-            input: Box::new(optimize_plan(*input)),
+            input: Box::new(optimize_node(*input)),
             input_width,
             group_exprs: group_exprs.into_iter().map(fold_constants).collect(),
             specs,
@@ -151,7 +149,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             physical_schema,
             carry_input_for_order,
         } => LogicalPlan::Project {
-            input: Box::new(optimize_plan(*input)),
+            input: Box::new(optimize_node(*input)),
             exprs: exprs.into_iter().map(fold_constants).collect(),
             subqueries,
             physical_schema,
@@ -162,7 +160,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             specs,
             output_schema,
         } => LogicalPlan::Window {
-            input: Box::new(optimize_plan(*input)),
+            input: Box::new(optimize_node(*input)),
             specs,
             output_schema,
         },
@@ -171,7 +169,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             width,
             output_schema,
         } => LogicalPlan::Distinct {
-            input: Box::new(optimize_plan(*input)),
+            input: Box::new(optimize_node(*input)),
             width,
             output_schema,
         },
@@ -183,8 +181,8 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
             right_coercions,
             output_schema,
         } => LogicalPlan::SetOp {
-            left: Box::new(optimize_plan(*left)),
-            right: Box::new(optimize_plan(*right)),
+            left: Box::new(optimize_node(*left)),
+            right: Box::new(optimize_node(*right)),
             op,
             left_coercions,
             right_coercions,
@@ -197,7 +195,7 @@ fn optimize_plan(plan: LogicalPlan) -> LogicalPlan {
 /// Conservative constant folding over deterministic closed literal trees.
 /// Skips CASE (short-circuit error preservation such as `1/0` in dead branches),
 /// columns, sequences, subqueries, aggregates, and non-deterministic scalar calls.
-pub(crate) fn fold_constants(expr: BoundExpr) -> BoundExpr {
+pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
     match &expr {
         BoundExpr::Literal(_)
         | BoundExpr::BindSlot { .. }

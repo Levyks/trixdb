@@ -15,7 +15,9 @@ use trixdb_ir::{
     UnaryOp, Validity, verify_plan,
 };
 
+pub mod logical;
 mod range;
+pub mod simplify;
 
 pub use range::{IndexRangeChoice, RangeConjunct, RangeOrder, choose_index_range};
 

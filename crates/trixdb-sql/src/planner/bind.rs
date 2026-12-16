@@ -27,14 +27,15 @@ use crate::expr::Binder;
 use trixdb_ir::{Scope, ScopeColumn};
 use crate::ident::{fold_unquoted, normalize_ident};
 
-use super::logical::{
-    ConjunctId, LogicalConjunct, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSetOpKind,
-    LogicalSubqueryBatch, LogicalSysRelScan, LogicalTableScan, LogicalViewScan,
+use trixdb_planner::logical::{
+    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate, LogicalSetOpKind,
+    LogicalSysRelScan, LogicalTableScan, RowLockWait,
 };
 use super::map_bound_children;
 use super::subquery::expr_has_subquery_syntax;
 use super::{
-    QueryColumnUsage, ReadContext, analyze_query_column_usage, needed_columns_for_table,
+    LogicalPlan, LogicalQuery, LogicalSubqueryBatch, LogicalViewScan, QueryColumnUsage,
+    ReadContext, analyze_query_column_usage, needed_columns_for_table,
     object_name_parts, object_name_parts_for_dialect, output_reachability_for_table,
     resolve_schema_name,
 };
@@ -120,22 +121,19 @@ fn bind_query_impl<'t>(
             return Ok(None);
         }
         let lock = &query.locks[0];
-        let mode = match lock.lock_type {
-            sqlparser::ast::LockType::Update => trixdb_storage::LockMode::Exclusive,
-            sqlparser::ast::LockType::Share => trixdb_storage::LockMode::Shared,
-        };
+        let exclusive = matches!(lock.lock_type, sqlparser::ast::LockType::Update);
         let wait = if let Some(secs) = ctx.for_update.as_ref().and_then(|fu| fu.wait_secs) {
-            trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(secs))
+            RowLockWait::Wait(std::time::Duration::from_secs(secs))
         } else {
             match lock.nonblock {
-                Some(sqlparser::ast::NonBlock::Nowait) => trixdb_storage::LockWait::NoWait,
+                Some(sqlparser::ast::NonBlock::Nowait) => RowLockWait::NoWait,
                 Some(sqlparser::ast::NonBlock::SkipLocked) => {
-                    trixdb_storage::LockWait::SkipLocked
+                    RowLockWait::SkipLocked
                 }
-                None => trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
+                None => RowLockWait::Wait(std::time::Duration::from_secs(5)),
             }
         };
-        Some(super::logical::LogicalLockSpec { mode, wait })
+        Some(LogicalLockSpec { exclusive, wait })
     } else {
         None
     };
@@ -1808,7 +1806,7 @@ fn bind_lateral_join<'t>(
         all_columns: true,
         ..QueryColumnUsage::default()
     };
-    let optimized = super::optimize::optimize_logical(logical);
+    let optimized = trixdb_planner::simplify::optimize_logical(logical);
     let physical = super::access_path::lower_query(
         &optimized,
         ctx,
@@ -2315,10 +2313,10 @@ fn bind_table_factor<'t>(
         let output_schema = inner.output_schema.clone();
         return Ok(Some(BoundRelation {
             plan: LogicalPlan::View(LogicalViewScan {
-                _view: view,
+                view,
                 query: Box::new(inner),
-                view_config,
-                _scope: scope.clone(),
+                env: view_config,
+                scope: scope.clone(),
                 bound_filter: None,
             }),
             scope,

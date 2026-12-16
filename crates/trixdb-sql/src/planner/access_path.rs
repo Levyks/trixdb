@@ -19,9 +19,11 @@ use trixdb_core::Domain;
 use crate::rowstore::{AccessDecision, LazyScan, ScanOrderKey, UniqueKey};
 
 use super::program::Frame;
-use super::logical::{
-    ConjunctId, LogicalConjunct, LogicalPlan, LogicalQuery, LogicalRightJoinCandidate, LogicalSubqueryBatch, LogicalTableScan,
+use trixdb_planner::logical::{
+    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate, LogicalTableScan,
+    RowLockWait,
 };
+use super::{LogicalPlan, LogicalQuery, LogicalSubqueryBatch};
 use super::physical::{PhysicalPlan, PhysicalQuery, PhysicalScanSpec};
 use super::subquery::build_subquery_evaluator;
 use super::{
@@ -191,7 +193,7 @@ fn is_single_scan_chain(plan: &PhysicalPlan) -> bool {
 
 fn attach_for_update(
     plan: PhysicalPlan,
-    spec: super::logical::LogicalLockSpec,
+    spec: LogicalLockSpec,
 ) -> Result<PhysicalPlan, DbError> {
     match plan {
         PhysicalPlan::Project {
@@ -216,8 +218,16 @@ fn attach_for_update(
             let output_schema = other.output_schema().to_vec();
             Ok(PhysicalPlan::ForUpdate {
                 input: Box::new(other),
-                mode: spec.mode,
-                wait: spec.wait,
+                mode: if spec.exclusive {
+                    trixdb_storage::LockMode::Exclusive
+                } else {
+                    trixdb_storage::LockMode::Shared
+                },
+                wait: match spec.wait {
+                    RowLockWait::Wait(limit) => trixdb_storage::LockWait::Wait(limit),
+                    RowLockWait::NoWait => trixdb_storage::LockWait::NoWait,
+                    RowLockWait::SkipLocked => trixdb_storage::LockWait::SkipLocked,
+                },
                 output_schema,
             })
         }
@@ -285,7 +295,7 @@ fn lower_node(
                 txn: ctx.txn,
                 frozen: ctx.frozen,
                 catalog: ctx.catalog,
-                config: &view.view_config,
+                config: &view.env,
                 binds: ctx.binds,
                 layout: ctx.layout,
                 partition_trace: ctx.partition_trace,
@@ -431,7 +441,7 @@ fn lower_node(
                         )?;
                         let usage = super::analyze_query_column_usage(&plan.query, ctx.config.dialect);
                         let logical = super::bind::bind_query(&plan.query, ctx, &usage)?;
-                        let logical = super::optimize::optimize_logical(logical);
+                        let logical = trixdb_planner::simplify::optimize_logical(logical);
                         let inner = lower_query(&logical, ctx, &usage, frame)?.plan;
                         semi_joins.push((inner, plan, fallback));
                     }
@@ -1575,7 +1585,7 @@ fn combine_and(left: Option<BoundExpr>, right: Option<BoundExpr>) -> Option<Boun
 }
 
 fn drop_bound_enforced_conjuncts(
-    conjuncts: Vec<super::logical::LogicalConjunct>,
+    conjuncts: Vec<LogicalConjunct>,
     enforced: &[ConjunctId],
 ) -> Option<BoundExpr> {
     if enforced.is_empty() {

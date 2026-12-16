@@ -1,20 +1,30 @@
-//! Pure logical relational algebra IR (`AST -> LogicalPlan -> optimize -> PhysicalPlan`).
+//! The bound logical query tree of one statement: parser-free relational
+//! algebra over IR expressions, with no storage or executor types.
 //!
-//! This module contains zero storage (`Transaction`, `LazyScan`, `FrozenReadView`)
-//! and zero physical executor (`Box<dyn Executor>`) coupling.
+//! What only a frontend can plan later (a captured subquery body, the binding
+//! environment of an expanded view) is opaque here and named by
+//! [`PlanPayload`].
 
+use std::fmt::Debug;
 use std::sync::Arc;
+use std::time::Duration;
 
+use trixdb_catalog::{TableDef, ViewDef};
 use trixdb_core::{ColumnMeta, DataType};
-
-use crate::catalog::{TableDef, ViewDef};
-use trixdb_ir::spec::JoinType;
-use trixdb_ir::expr::{AggregateSpec, BoundExpr, WindowSpec};
-use crate::expr::ScalarSubqueryCapture;
 use trixdb_ir::Scope;
+use trixdb_ir::expr::{AggregateSpec, BoundExpr, HierarchyExtras, SortKey, WindowSpec};
+use trixdb_ir::spec::JoinType;
+
+/// The frontend values a logical tree carries without reading them.
+pub trait PlanPayload: Debug + Clone + Copy {
+    /// A subquery body the binder captured and has not compiled.
+    type Subquery: Debug + Clone;
+    /// The binding environment of an expanded view body.
+    type ViewEnv: Debug + Clone;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LogicalSetOpKind {
+pub enum LogicalSetOpKind {
     UnionAll,
     Intersect,
     Except,
@@ -22,110 +32,109 @@ pub(crate) enum LogicalSetOpKind {
 
 /// Row-lock specification from `SELECT ... FOR UPDATE / SHARE`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LogicalLockSpec {
-    pub(crate) mode: trixdb_storage::LockMode,
-    pub(crate) wait: trixdb_storage::LockWait,
+pub struct LogicalLockSpec {
+    pub exclusive: bool,
+    pub wait: RowLockWait,
+}
+
+/// What a locking read does when another transaction holds the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLockWait {
+    Wait(Duration),
+    NoWait,
+    SkipLocked,
 }
 
 /// Complete logical query tree produced by binding and refined by optimization.
 #[derive(Debug, Clone)]
-pub(crate) struct LogicalQuery {
-    pub(crate) body: Box<LogicalPlan>,
-    pub(crate) order_by: Option<Vec<SortKey>>,
-    pub(crate) carry_input_for_order: bool,
-    pub(crate) output_schema: Vec<ColumnMeta>,
-    pub(crate) projection: Vec<BoundExpr>,
-    pub(crate) limit: Option<u64>,
-    pub(crate) offset: u64,
+pub struct LogicalQuery<P: PlanPayload> {
+    pub body: Box<LogicalPlan<P>>,
+    pub order_by: Option<Vec<SortKey>>,
+    pub carry_input_for_order: bool,
+    pub output_schema: Vec<ColumnMeta>,
+    pub projection: Vec<BoundExpr>,
+    pub limit: Option<u64>,
+    pub offset: u64,
     /// Row limit that needs the sorted result (`WITH TIES`, `PERCENT`).
-    pub(crate) window: Option<trixdb_ir::spec::FetchWindow>,
-    pub(crate) deferred_projection: Option<Vec<BoundExpr>>,
-    pub(crate) used_outer: bool,
-    pub(crate) locks: Option<LogicalLockSpec>,
+    pub window: Option<trixdb_ir::spec::FetchWindow>,
+    pub deferred_projection: Option<Vec<BoundExpr>>,
+    pub used_outer: bool,
+    pub locks: Option<LogicalLockSpec>,
 }
-
-use trixdb_ir::expr::SortKey;
 
 /// Identity of one top-level `WHERE` conjunct of a select block: its position
 /// in the flattened `AND` chain. A scan that pushed a conjunct down and the
 /// selection above it refer to the same predicate through this value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ConjunctId(pub(crate) u32);
+pub struct ConjunctId(pub u32);
 
 /// Subquery captures waiting to be lowered into demand-driven runtime evaluators.
 #[derive(Debug, Clone)]
-pub(crate) struct LogicalSubqueryBatch {
-    pub(crate) captures: Vec<ScalarSubqueryCapture>,
+pub struct LogicalSubqueryBatch<P: PlanPayload> {
+    pub captures: Vec<P::Subquery>,
 }
 
 /// Optional base-table descriptor on the right side of a join so physical
 /// lowering can consider MergeJoin or IndexedNestedLoop without re-parsing.
 #[derive(Debug, Clone)]
-pub(crate) struct LogicalRightJoinCandidate {
-    pub(crate) table: Option<Arc<TableDef>>,
-    pub(crate) qualifier: String,
-    pub(crate) constraint_on: Option<BoundExpr>,
-    pub(crate) reject_reason: Option<&'static str>,
-    pub(crate) unsupported_syntax: bool,
+pub struct LogicalRightJoinCandidate {
+    pub table: Option<Arc<TableDef>>,
+    pub qualifier: String,
+    pub constraint_on: Option<BoundExpr>,
+    pub reject_reason: Option<&'static str>,
+    pub unsupported_syntax: bool,
     /// The join feeds a lone `COUNT(*)`, which the indexed loop answers from
     /// index keys alone.
-    pub(crate) count_only: bool,
+    pub count_only: bool,
 }
 
 /// Base table scan description without storage/partition execution state.
 #[derive(Debug, Clone)]
-pub(crate) struct LogicalTableScan {
-    pub(crate) table: Arc<TableDef>,
-    #[allow(dead_code)]
-    pub(crate) qualifier: String,
-    #[allow(dead_code)]
-    pub(crate) scope: Scope,
-    pub(crate) scan_schema: Vec<ColumnMeta>,
-    pub(crate) scan_predicate: Option<BoundExpr>,
-    pub(crate) bound_filter: Option<BoundExpr>,
+pub struct LogicalTableScan {
+    pub table: Arc<TableDef>,
+    pub qualifier: String,
+    pub scope: Scope,
+    pub scan_schema: Vec<ColumnMeta>,
+    pub scan_predicate: Option<BoundExpr>,
+    pub bound_filter: Option<BoundExpr>,
     /// The single `WHERE` conjunct this scan took over for itself, when
     /// exactly one was local to it.
-    pub(crate) pushed_conjunct: Option<ConjunctId>,
-    pub(crate) owns_selection: bool,
-    #[allow(dead_code)]
-    pub(crate) needs_rownum: bool,
-    pub(crate) desc_order_hint: bool,
-    pub(crate) needed_columns: Option<Vec<bool>>,
-    #[allow(dead_code)]
-    pub(crate) output_reachable: Vec<bool>,
+    pub pushed_conjunct: Option<ConjunctId>,
+    pub owns_selection: bool,
+    pub needs_rownum: bool,
+    pub desc_order_hint: bool,
+    pub needed_columns: Option<Vec<bool>>,
+    pub output_reachable: Vec<bool>,
 }
 
 /// Virtual dictionary / `V$` table scan metadata.
 #[derive(Debug, Clone)]
-pub(crate) struct LogicalSysRelScan {
-    pub(crate) parts: Vec<String>,
-    pub(crate) columns: Vec<ColumnMeta>,
-    #[allow(dead_code)]
-    pub(crate) scope: Scope,
-    pub(crate) bound_filter: Option<BoundExpr>,
+pub struct LogicalSysRelScan {
+    pub parts: Vec<String>,
+    pub columns: Vec<ColumnMeta>,
+    pub scope: Scope,
+    pub bound_filter: Option<BoundExpr>,
 }
 
 /// Expanded view metadata.
 #[derive(Debug, Clone)]
-pub(crate) struct LogicalViewScan {
-    pub(crate) _view: Arc<ViewDef>,
-    pub(crate) query: Box<LogicalQuery>,
-    pub(crate) view_config: crate::config::LanguageState,
-    pub(crate) _scope: Scope,
-    pub(crate) bound_filter: Option<BoundExpr>,
+pub struct LogicalViewScan<P: PlanPayload> {
+    pub view: Arc<ViewDef>,
+    pub query: Box<LogicalQuery<P>>,
+    pub env: P::ViewEnv,
+    pub scope: Scope,
+    pub bound_filter: Option<BoundExpr>,
 }
 
 /// Selection conjunct with the identity used to drop it once a scan enforces it.
 #[derive(Debug, Clone)]
-pub(crate) struct LogicalConjunct {
-    pub(crate) id: ConjunctId,
-    pub(crate) expr: BoundExpr,
+pub struct LogicalConjunct {
+    pub id: ConjunctId,
+    pub expr: BoundExpr,
 }
 
-use trixdb_ir::expr::HierarchyExtras;
-
 #[derive(Debug, Clone)]
-pub(crate) enum LogicalPlan {
+pub enum LogicalPlan<P: PlanPayload> {
     Dual {
         output_schema: Vec<ColumnMeta>,
     },
@@ -133,16 +142,16 @@ pub(crate) enum LogicalPlan {
     SysRelScan(LogicalSysRelScan),
     /// Rows computed while planning (recursive `WITH`).
     Materialized {
-        rows: std::sync::Arc<Vec<trixdb_core::Row>>,
+        rows: Arc<Vec<trixdb_core::Row>>,
         output_schema: Vec<ColumnMeta>,
     },
     Derived {
-        query: Box<LogicalQuery>,
+        query: Box<LogicalQuery<P>>,
         output_schema: Vec<ColumnMeta>,
     },
-    View(LogicalViewScan),
+    View(LogicalViewScan<P>),
     ConnectBy {
-        input: Box<LogicalPlan>,
+        input: Box<LogicalPlan<P>>,
         condition: BoundExpr,
         start_with: Option<BoundExpr>,
         nocycle: bool,
@@ -152,8 +161,8 @@ pub(crate) enum LogicalPlan {
         output_schema: Vec<ColumnMeta>,
     },
     Join {
-        left: Box<LogicalPlan>,
-        right: Box<LogicalPlan>,
+        left: Box<LogicalPlan<P>>,
+        right: Box<LogicalPlan<P>>,
         join_type: JoinType,
         predicate: Option<BoundExpr>,
         coalesce_pairs: Vec<(usize, usize)>,
@@ -169,17 +178,17 @@ pub(crate) enum LogicalPlan {
     },
     /// Logical selection above a relation before physical scan enforcement stripping.
     Selection {
-        input: Box<LogicalPlan>,
+        input: Box<LogicalPlan<P>>,
         scope: Scope,
         /// When `Some`, these came from the factor itself (simple table/view/sysrel).
         direct_filter: Option<BoundExpr>,
         /// Top-level WHERE conjuncts above multi-table/complex FROM factors.
         post_conjuncts: Vec<LogicalConjunct>,
-        subqueries: Option<LogicalSubqueryBatch>,
+        subqueries: Option<LogicalSubqueryBatch<P>>,
         has_rownum: bool,
     },
     Aggregate {
-        input: Box<LogicalPlan>,
+        input: Box<LogicalPlan<P>>,
         input_width: usize,
         group_exprs: Vec<BoundExpr>,
         specs: Vec<AggregateSpec>,
@@ -189,26 +198,26 @@ pub(crate) enum LogicalPlan {
         carry_input_for_order: bool,
     },
     Project {
-        input: Box<LogicalPlan>,
+        input: Box<LogicalPlan<P>>,
         exprs: Vec<BoundExpr>,
-        subqueries: Option<LogicalSubqueryBatch>,
+        subqueries: Option<LogicalSubqueryBatch<P>>,
         physical_schema: Vec<ColumnMeta>,
         carry_input_for_order: bool,
     },
     /// Appends one column per analytic call to every input row.
     Window {
-        input: Box<LogicalPlan>,
+        input: Box<LogicalPlan<P>>,
         specs: Vec<WindowSpec>,
         output_schema: Vec<ColumnMeta>,
     },
     Distinct {
-        input: Box<LogicalPlan>,
+        input: Box<LogicalPlan<P>>,
         width: Option<usize>,
         output_schema: Vec<ColumnMeta>,
     },
     SetOp {
-        left: Box<LogicalPlan>,
-        right: Box<LogicalPlan>,
+        left: Box<LogicalPlan<P>>,
+        right: Box<LogicalPlan<P>>,
         op: LogicalSetOpKind,
         left_coercions: Option<Vec<DataType>>,
         right_coercions: Option<Vec<DataType>>,
@@ -216,8 +225,8 @@ pub(crate) enum LogicalPlan {
     },
 }
 
-impl LogicalPlan {
-    pub(crate) fn output_schema(&self) -> &[ColumnMeta] {
+impl<P: PlanPayload> LogicalPlan<P> {
+    pub fn output_schema(&self) -> &[ColumnMeta] {
         match self {
             Self::Dual { output_schema }
             | Self::Derived { output_schema, .. }

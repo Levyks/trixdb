@@ -1,10 +1,11 @@
-//! Query planning pipeline: AST -> [`LogicalQuery`] -> [`optimize::optimize_logical`]
+//! Query planning pipeline: AST -> [`LogicalQuery`] ->
+//! [`trixdb_planner::simplify::optimize_logical`]
 //! -> [`PhysicalQuery`] -> [`physical::build_executor`] (`Box<dyn Executor>`).
 //!
 //! * [`bind`]: Name resolution, dialect rules, view expansion, type checking,
 //!   and AST-to-`LogicalPlan` lowering (zero storage or executor coupling).
-//! * [`optimize`]: Pure algebraic `LogicalPlan -> LogicalPlan` rewrites
-//!   (constant folding, trivial predicate elimination, local scan pushdown).
+//! * `trixdb_planner::logical` / `simplify`: the parser-free logical tree and
+//!   its algebraic rewrites.
 //! * [`access_path`]: Physical decisions (`LogicalPlan -> PhysicalPlan`): access
 //!   paths (`decide_access`, `analyze_covering`), partition pruning, join
 //!   algorithm selection (`MergeJoin`, `IndexedNestedLoop`, `HashJoin`,
@@ -15,8 +16,6 @@
 pub(crate) mod access_path;
 pub(crate) mod bind;
 mod cost;
-pub(crate) mod logical;
-pub(crate) mod optimize;
 pub(crate) mod physical;
 pub(crate) mod program;
 mod recursive;
@@ -39,10 +38,26 @@ use crate::config::LanguageState;
 use crate::executor::{Executor, collect};
 use trixdb_ir::expr::BoundExpr;
 use crate::ident::normalize_ident;
+use trixdb_planner::logical::{self, PlanPayload};
 
 use trixdb_ir::expr::map_bound_children;
 pub(crate) use bind::oracle_heading_of;
 pub(crate) use program::QueryProgram;
+
+/// What this frontend plans after binding: captured subquery syntax and the
+/// language state a view body was bound under.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SqlPayload;
+
+impl PlanPayload for SqlPayload {
+    type Subquery = crate::expr::ScalarSubqueryCapture;
+    type ViewEnv = LanguageState;
+}
+
+pub(crate) type LogicalPlan = logical::LogicalPlan<SqlPayload>;
+pub(crate) type LogicalQuery = logical::LogicalQuery<SqlPayload>;
+pub(crate) type LogicalSubqueryBatch = logical::LogicalSubqueryBatch<SqlPayload>;
+pub(crate) type LogicalViewScan = logical::LogicalViewScan<SqlPayload>;
 
 pub struct ReadContext<'a, 't> {
     pub txn: &'t Transaction,
@@ -225,7 +240,7 @@ pub(crate) fn plan_query_with_column_usage<'t>(
     column_usage: &QueryColumnUsage,
 ) -> Result<PlannedQuery, DbError> {
     let logical = bind::bind_query(query, ctx, column_usage)?;
-    let optimized = optimize::optimize_logical(logical);
+    let optimized = trixdb_planner::simplify::optimize_logical(logical);
     let physical =
         access_path::lower_query(&optimized, ctx, column_usage, &program::Frame::new(ctx))?;
     physical::build_query_executor(physical, ctx)
