@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use sqlparser::ast::{BinaryOperator, Expr, Ident, Query};
 use trixdb_core::Dialect;
 use trixdb_frontend_support::script::ProceduralEntry;
-use trixdb_frontend_support::ddl::{ColumnSpec, ConstraintSpec};
+use trixdb_frontend_support::ddl::{ColumnChange, ColumnSpec, ConstraintSpec};
 use trixdb_frontend_support::lower::{LowerHost, RelationShapes};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, BuiltinDef};
@@ -191,25 +191,27 @@ impl Frontend {
         }
     }
 
-    /// The declared type spelling a column of this frontend keeps.
-    pub fn declared_type(&self, ast: &sqlparser::ast::DataType) -> Option<String> {
-        match self {
-            Self::Oracle(_) => None,
-            Self::MySql(_) => Some(
-                trixdb_dialect_mysql::mysql_type::declared_type(ast).unwrap_or_default(),
-            ),
-        }
-    }
-
-    /// The derived table a `FROM` factor only this frontend reads stands for.
-    pub fn lower_table_factor<S: RelationShapes>(
+    /// What a change to an existing column declares under this frontend.
+    pub fn lower_change<'a>(
         &self,
-        factor: &sqlparser::ast::TableFactor,
-        shapes: &S,
-    ) -> Result<Option<sqlparser::ast::TableFactor>, trixdb_core::DbError> {
+        column: &Ident,
+        data_type: Option<&sqlparser::ast::DataType>,
+        options: impl IntoIterator<Item = &'a sqlparser::ast::ColumnOption>,
+        default_on_null: bool,
+    ) -> Result<ColumnChange, trixdb_core::DbError> {
         match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::pivot::lower(factor, shapes),
-            Self::MySql(_) => Ok(None),
+            Self::Oracle(_) => trixdb_dialect_oracle::table::change(
+                column,
+                data_type,
+                options,
+                default_on_null,
+            ),
+            Self::MySql(_) => trixdb_dialect_mysql::table::change(
+                column,
+                data_type,
+                options,
+                default_on_null,
+            ),
         }
     }
 

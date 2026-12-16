@@ -93,6 +93,61 @@ pub struct ColumnSpec {
     pub constraints: Vec<ConstraintSpec>,
 }
 
+/// A change to an existing column, from `MODIFY` or `ALTER COLUMN`.
+#[derive(Debug, Clone)]
+pub struct ColumnChange {
+    /// The column as written, for text stored about it.
+    pub written: Ident,
+    pub name: String,
+    pub data_type: Option<DataType>,
+    /// The declared spelling a new type keeps, if the frontend keeps one.
+    pub declared_type: Option<String>,
+    /// Applied in written order, after the type.
+    pub edits: Vec<ColumnEdit>,
+    pub default_on_null: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ColumnEdit {
+    NotNull,
+    Null,
+    Default(Expr),
+}
+
+pub fn lower_change<'a>(
+    rules: &impl DdlRules,
+    column: &Ident,
+    data_type: Option<&AstDataType>,
+    options: impl IntoIterator<Item = &'a ColumnOption>,
+    default_on_null: bool,
+) -> Result<ColumnChange, DbError> {
+    let mut edits = Vec::new();
+    for option in options {
+        match option {
+            ColumnOption::NotNull => edits.push(ColumnEdit::NotNull),
+            ColumnOption::Null => edits.push(ColumnEdit::Null),
+            ColumnOption::Default(expr) => {
+                reject_parameters(expr, "stored column defaults")?;
+                edits.push(ColumnEdit::Default(expr.clone()));
+            }
+            ColumnOption::DialectSpecific(_) => {}
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "column option `{other}` is not supported in MODIFY"
+                )));
+            }
+        }
+    }
+    Ok(ColumnChange {
+        written: column.clone(),
+        name: rules.name(column),
+        data_type: data_type.map(|ast| rules.data_type(ast)).transpose()?,
+        declared_type: data_type.and_then(|ast| rules.declared_type(ast)),
+        edits,
+        default_on_null,
+    })
+}
+
 pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnSpec, DbError> {
     let name = rules.name(&column.name);
     let typed = !matches!(column.data_type, AstDataType::Unspecified);

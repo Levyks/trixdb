@@ -1,10 +1,13 @@
 //! Oracle column and constraint lowering.
 
-use sqlparser::ast::{ColumnDef, DataType as AstDataType, Ident, TableConstraint};
+use sqlparser::ast::{
+    ColumnDef, ColumnOption, DataType as AstDataType, Ident, TableConstraint,
+};
 use sqlparser::tokenizer::Token;
 use trixdb_core::{DataType, DbError};
 use trixdb_frontend_support::ddl::{
-    ColumnSpec, ConstraintSpec, DdlRules, lower_column, lower_constraint,
+    ColumnChange, ColumnSpec, ConstraintSpec, DdlRules, lower_change, lower_column,
+    lower_constraint,
 };
 
 use crate::ddl::OracleCreateHints;
@@ -47,6 +50,15 @@ pub fn column(
     hints: Option<&OracleCreateHints>,
 ) -> Result<ColumnSpec, DbError> {
     lower_column(&Rules { hints }, column)
+}
+
+pub fn change<'a>(
+    column: &Ident,
+    data_type: Option<&AstDataType>,
+    options: impl IntoIterator<Item = &'a ColumnOption>,
+    default_on_null: bool,
+) -> Result<ColumnChange, DbError> {
+    lower_change(&Rules { hints: None }, column, data_type, options, default_on_null)
 }
 
 pub fn constraint(constraint: &TableConstraint) -> Result<ConstraintSpec, DbError> {

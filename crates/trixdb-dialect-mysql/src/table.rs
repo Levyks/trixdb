@@ -1,11 +1,14 @@
 //! MySQL column and constraint lowering: declared types are kept and
 //! `AUTO_INCREMENT` makes an identity column.
 
-use sqlparser::ast::{ColumnDef, DataType as AstDataType, Ident, TableConstraint};
+use sqlparser::ast::{
+    ColumnDef, ColumnOption, DataType as AstDataType, Ident, TableConstraint,
+};
 use sqlparser::tokenizer::Token;
 use trixdb_core::{DataType, DbError};
 use trixdb_frontend_support::ddl::{
-    ColumnSpec, ConstraintSpec, DdlRules, lower_column, lower_constraint,
+    ColumnChange, ColumnSpec, ConstraintSpec, DdlRules, lower_change, lower_column,
+    lower_constraint,
 };
 
 pub struct Rules;
@@ -40,6 +43,15 @@ impl DdlRules for Rules {
 
 pub fn column(column: &ColumnDef) -> Result<ColumnSpec, DbError> {
     lower_column(&Rules, column)
+}
+
+pub fn change<'a>(
+    column: &Ident,
+    data_type: Option<&AstDataType>,
+    options: impl IntoIterator<Item = &'a ColumnOption>,
+    default_on_null: bool,
+) -> Result<ColumnChange, DbError> {
+    lower_change(&Rules, column, data_type, options, default_on_null)
 }
 
 pub fn constraint(constraint: &TableConstraint) -> Result<ConstraintSpec, DbError> {

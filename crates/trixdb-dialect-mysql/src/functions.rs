@@ -18,6 +18,22 @@ const SYSTEM_VALUES: [&str; 6] = [
     "USER",
 ];
 
+/// Calls lowered apart from the builtin table that read the statement or the
+/// session, and so may not repeat their result.
+const NONDETERMINISTIC_FORMS: [&str; 11] = [
+    "CURDATE",
+    "UTC_TIMESTAMP",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "SYSTEM_USER",
+    "DATABASE",
+    "SCHEMA",
+    "CONNECTION_ID",
+    "LAST_INSERT_ID",
+    "ROW_COUNT",
+    "VERSION",
+];
+
 /// Resolve an upper-cased function name.
 pub fn lookup(name: &str) -> Option<BuiltinDef> {
     common_builtin(name)
@@ -49,6 +65,7 @@ pub fn is_system_value(name: &str) -> bool {
 /// generated column or expression index cannot accept.
 pub fn is_nondeterministic_call(name: &str) -> bool {
     is_system_value(name)
+        || NONDETERMINISTIC_FORMS.contains(&name)
         || lookup(name).is_some_and(|def| def.kind.determinism() != Determinism::Deterministic)
 }
 
@@ -166,6 +183,7 @@ mod tests {
         assert!(lookup("NVL").is_none());
         assert!(is_nondeterministic_call("UUID"));
         assert!(is_nondeterministic_call("NOW"));
+        assert!(is_nondeterministic_call("LAST_INSERT_ID"));
         assert!(!is_nondeterministic_call("UPPER"));
     }
 }

@@ -51,7 +51,10 @@ pub fn is_system_value(name: &str) -> bool {
 /// Whether a call of `name` may not repeat its result, which a stored check,
 /// generated column or expression index cannot accept.
 pub fn is_nondeterministic_call(name: &str) -> bool {
+    // `SYS_CONTEXT` is lowered apart from the builtin table and reads the
+    // session.
     is_system_value(name)
+        || name == "SYS_CONTEXT"
         || lookup(name).is_some_and(|def| def.kind.determinism() != Determinism::Deterministic)
 }
 

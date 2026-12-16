@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef as AstColumnDef,
-    ColumnOption, ColumnOptionDef, CommentObject, CreateIndex, CreateTable, CreateTableOptions,
+    CommentObject, CreateIndex, CreateTable, CreateTableOptions,
     CreateView, Expr, Ident, IndexColumn, ObjectName,
     ObjectType, OnCommit, RenameTableNameKind, SequenceOptions,
 };
@@ -36,14 +36,14 @@ use crate::constraints::{Declared, referencing};
 use crate::expr::Binder;
 use trixdb_ir::Scope;
 use crate::ident::normalize_ident;
-use trixdb_frontend_support::ddl::{ConstraintSpec, IdentityKind};
+use trixdb_frontend_support::ddl::{ColumnChange, ColumnEdit, ConstraintSpec, IdentityKind};
 use crate::keyutil::{
     all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
     unique_index_guard_range,
 };
 use trixdb_dialect_oracle::ddl::{
     AlterSequenceOption, OracleAlterTable, OracleAlterTableOp, OracleCreateHints, OracleDdlCommand,
-    OracleModifyColumn, parse_oracle_ddl_statement,
+    parse_oracle_ddl_statement,
 };
 use trixdb_dialect_oracle::partition::PartitionClause;
 use crate::planner::{
@@ -2612,23 +2612,19 @@ pub fn alter_table(
                 options,
                 ..
             } => {
-                let m = OracleModifyColumn {
-                    name: col_name.clone(),
-                    data_type: Some(data_type.clone()),
-                    options: options
-                        .iter()
-                        .cloned()
-                        .map(|option| ColumnOptionDef { name: None, option })
-                        .collect(),
-                    default_on_null: false,
-                };
+                let change = config.frontend().lower_change(
+                    col_name,
+                    Some(data_type),
+                    options,
+                    false,
+                )?;
                 alter_modify_columns(
                     txn,
                     catalog,
                     config,
                     &mut table,
                     &mut extras,
-                    &[m],
+                    &[change],
                     source,
                 )?;
                 modified_table = true;
@@ -2728,7 +2724,26 @@ pub fn alter_table_oracle(
                 )?;
             }
             OracleAlterTableOp::ModifyColumns(cols) => {
-                alter_modify_columns(txn, catalog, config, &mut table, &mut extras, cols, source)?;
+                let changes = cols
+                    .iter()
+                    .map(|item| {
+                        config.frontend().lower_change(
+                            &item.name,
+                            item.data_type.as_ref(),
+                            item.options.iter().map(|def| &def.option),
+                            item.default_on_null,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                alter_modify_columns(
+                    txn,
+                    catalog,
+                    config,
+                    &mut table,
+                    &mut extras,
+                    &changes,
+                    source,
+                )?;
             }
             OracleAlterTableOp::DropColumns { columns, cascade } => {
                 let parts = alter_drop_columns(
@@ -3760,19 +3775,18 @@ fn alter_modify_columns(
     config: &LanguageState,
     table: &mut TableDef,
     extras: &mut TableExtras,
-    mods: &[OracleModifyColumn],
+    changes: &[ColumnChange],
     source: &str,
 ) -> Result<(), DbError> {
-    for item in mods {
-        let col_name = normalize_ident(&item.name, config.dialect);
+    for item in changes {
+        let col_name = item.name.clone();
         let col_idx = table
             .column_index(&col_name)
             .filter(|i| !table.columns[*i].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
         let mut raw_rows: Option<Vec<RawRow>> = None;
 
-        if let Some(ast_dt) = &item.data_type {
-            let new_type = crate::dialect::Frontend::for_dialect(config.dialect).data_type(ast_dt)?;
+        if let Some(new_type) = item.data_type.clone() {
             let old_type = table.columns[col_idx].data_type.clone();
             // A MySQL MODIFY can change only the declared width (INT to
             // BIGINT, both i64 canonically): the declaration and what it
@@ -3780,7 +3794,7 @@ fn alter_modify_columns(
             // before anything is written.
             // Outside MySQL a changed type has no declaration: the old text no
             // longer describes the column.
-            let new_declared = if let Some(declared) = config.frontend().declared_type(ast_dt) {
+            let new_declared = if let Some(declared) = item.declared_type.clone() {
                 declared
             } else if new_type == old_type {
                 table.columns[col_idx].declared.clone()
@@ -3833,9 +3847,9 @@ fn alter_modify_columns(
             }
         }
 
-        for option_def in &item.options {
-            match &option_def.option {
-                ColumnOption::NotNull => {
+        for edit in &item.edits {
+            match edit {
+                ColumnEdit::NotNull => {
                     let rows = match raw_rows.take() {
                         Some(r) => r,
                         None => scan_all_table_rows_raw(txn, table)?,
@@ -3849,33 +3863,21 @@ fn alter_modify_columns(
                     raw_rows = Some(rows);
                     table.columns[col_idx].nullable = false;
                 }
-                ColumnOption::Null => {
+                ColumnEdit::Null => {
                     if table.primary_key.contains(&col_idx) {
                         return Err(DbError::Rule(trixdb_core::Rule::PrimaryKeyColumnNull(table.columns[col_idx].name.clone())));
                     }
                     table.columns[col_idx].nullable = true;
                 }
-                ColumnOption::Default(expr) => {
-                    let serialized = expr.to_string();
-                    if serialized.contains('\u{1}') {
-                        return Err(DbError::Unsupported(
-                            "parameters are not supported in stored column defaults".into(),
-                        ));
-                    }
+                ColumnEdit::Default(expr) => {
                     table.columns[col_idx].default_sql = Some(crate::stored_text::expression(
                         source,
-                        Some(&item.name.value),
+                        Some(&item.written.value),
                         expr,
                         config,
                     ));
                     table.columns[col_idx].default_creation =
                         Some(crate::config::CreationContext::capture(config));
-                }
-                ColumnOption::DialectSpecific(_) => {}
-                other => {
-                    return Err(DbError::Unsupported(format!(
-                        "column option `{other}` is not supported in MODIFY"
-                    )));
                 }
             }
         }
@@ -3905,29 +3907,21 @@ fn alter_column_op(
         .column_index(&col_name)
         .filter(|i| !table.columns[*i].hidden)
         .ok_or_else(|| DbError::ColumnNotFound(col_name.clone()))?;
+    let change = |data_type, edits| ColumnChange {
+        written: column_name.clone(),
+        name: col_name.clone(),
+        data_type,
+        declared_type: None,
+        edits,
+        default_on_null: false,
+    };
     match op {
         AlterColumnOperation::SetNotNull => {
-            let m = OracleModifyColumn {
-                name: column_name.clone(),
-                data_type: None,
-                options: vec![ColumnOptionDef {
-                    name: None,
-                    option: ColumnOption::NotNull,
-                }],
-                default_on_null: false,
-            };
+            let m = change(None, vec![ColumnEdit::NotNull]);
             alter_modify_columns(txn, _catalog, config, table, extras, &[m], source)
         }
         AlterColumnOperation::DropNotNull => {
-            let m = OracleModifyColumn {
-                name: column_name.clone(),
-                data_type: None,
-                options: vec![ColumnOptionDef {
-                    name: None,
-                    option: ColumnOption::Null,
-                }],
-                default_on_null: false,
-            };
+            let m = change(None, vec![ColumnEdit::Null]);
             alter_modify_columns(txn, _catalog, config, table, extras, &[m], source)
         }
         AlterColumnOperation::SetDefault { value } => {
@@ -3956,12 +3950,13 @@ fn alter_column_op(
             Ok(())
         }
         AlterColumnOperation::SetDataType { data_type, .. } => {
-            let m = OracleModifyColumn {
-                name: column_name.clone(),
-                data_type: Some(data_type.clone()),
-                options: Vec::new(),
-                default_on_null: false,
-            };
+            let mut m = config.frontend().lower_change(
+                column_name,
+                Some(data_type),
+                std::iter::empty(),
+                false,
+            )?;
+            m.name = col_name.clone();
             alter_modify_columns(txn, _catalog, config, table, extras, &[m], source)
         }
         other => Err(DbError::Unsupported(format!(
