@@ -26,8 +26,8 @@ pub mod insert_all;
 pub mod statement;
 pub mod table;
 
-use trixdb_core::{Dialect, IsolationLevel};
-use trixdb_ir::dialect::{ConcatMode, DialectSemantics, UniqueNulls};
+use trixdb_core::{Dialect, IsolationLevel, UniqueNulls};
+use trixdb_ir::dialect::DialectSemantics;
 use trixdb_ir::NullPlacement;
 
 pub use diagnostic::{OracleProfile, code, diagnose, render, sqlerrm};
@@ -37,7 +37,6 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     dialect: Dialect::Oracle,
     null_ordering_ascending: NullPlacement::Last,
     null_ordering_descending: NullPlacement::First,
-    concat: ConcatMode::EmptyIfOneNull,
     unique_nulls: UniqueNulls::ExemptAllNull,
     empty_string_as_null: true,
     default_isolation: IsolationLevel::ReadCommitted,

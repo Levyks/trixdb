@@ -144,6 +144,8 @@ pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
 pub struct Binder<'a> {
     binds: &'a [Value],
     config: &'a LanguageState,
+    /// The frontend of this compilation, chosen once when it starts.
+    frontend: crate::dialect::Frontend,
     /// Lexical slot assignment fixed at parse time. The binder never
     /// allocates positions: every placeholder already carries an internal
     /// occurrence id, and this map is the only way to resolve it.
@@ -213,6 +215,7 @@ impl<'a> Binder<'a> {
             allow_sequence_refs: false,
             binds,
             config,
+            frontend: config.frontend(),
             layout,
             scalar_subqueries: Vec::new(),
             windows: None,
@@ -293,7 +296,7 @@ impl<'a> Binder<'a> {
 
     pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
         // Vendor forms belong to the frontend; what it leaves is shared.
-        let frontend = self.config.frontend();
+        let frontend = self.frontend.clone();
         if let Some(bound) = frontend.lower_expression(self, expr, scope)? {
             return Ok(bound);
         }
@@ -451,7 +454,7 @@ impl<'a> Binder<'a> {
                         }))
                     }
                     _ => {
-                        let target = crate::dialect::Frontend::for_dialect(self.config.dialect).data_type(&typed.data_type)?;
+                        let target = self.frontend.data_type(&typed.data_type)?;
                         let coerced = coerce_value(self.normalize_string(raw), &target)?;
                         Ok(BoundExpr::Literal(coerced))
                     }
@@ -620,7 +623,7 @@ impl<'a> Binder<'a> {
                 }
                 Ok(BoundExpr::Cast {
                     expr: Box::new(self.bind(inner, scope)?),
-                    data_type: crate::dialect::Frontend::for_dialect(self.config.dialect).data_type(data_type)?,
+                    data_type: self.frontend.data_type(data_type)?,
                 })
             }
             Expr::Case {
@@ -787,7 +790,7 @@ impl<'a> Binder<'a> {
     fn bind_identifier(&mut self, ident: &Ident, scope: &Scope) -> Result<BoundExpr, DbError> {
         let name = normalize_ident(ident, self.config.dialect);
         if ident.quote_style.is_none() {
-            let frontend = self.config.frontend();
+            let frontend = self.frontend.clone();
             if let Some(bound) = frontend.lower_identifier(self, &name, scope)? {
                 return Ok(bound);
             }
@@ -1053,7 +1056,7 @@ impl<'a> Binder<'a> {
     }
 
     fn is_ordered_aggregate(&self, name: &str) -> bool {
-        self.config.frontend().is_ordered_aggregate(name)
+        self.frontend.is_ordered_aggregate(name)
     }
 
     fn bind_ordered_aggregate(
@@ -1062,7 +1065,7 @@ impl<'a> Binder<'a> {
         name: &str,
         scope: &Scope,
     ) -> Result<AggregateSpec, DbError> {
-        let frontend = self.config.frontend();
+        let frontend = self.frontend.clone();
         frontend.lower_ordered_aggregate(self, function, name, scope)
     }
 
@@ -1348,7 +1351,7 @@ impl<'a> Binder<'a> {
         }
 
         let mut args = self.arguments(function, scope)?;
-        let frontend = self.config.frontend();
+        let frontend = self.frontend.clone();
         frontend.default_arguments(self, &name, &mut args);
         let Some(def) = frontend.builtin(&name) else {
             return Err(DbError::Unsupported(format!(

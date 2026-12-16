@@ -18,6 +18,7 @@ use trixdb_core::{
     PartitionMeta, PartitionSpec,
 };
 
+use trixdb_core::UniqueNulls;
 use crate::catalog::{
     CheckDef, ColumnDef, ColumnExtras, DeleteRule, DependencyKind, ForeignKeyDef, IdentityDef,
     IdentityGeneration, IndexColumnDef, IndexDef, ObjectDependency, SequenceDef, TableDef,
@@ -1027,8 +1028,8 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
     w.u8f(
         6,
         match index.nulls {
-            crate::catalog::UniqueNulls::ExemptAllNull => 1,
-            crate::catalog::UniqueNulls::ExemptAnyNull => 2,
+            trixdb_core::UniqueNulls::ExemptAllNull => 1,
+            trixdb_core::UniqueNulls::ExemptAnyNull => 2,
         },
     );
     if !index.spelling.is_empty() {
@@ -1066,10 +1067,10 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let nulls = match r.fields.get(&6) {
         // Absent means pre-policy encoding; the conservative legacy behavior
         // was any-NULL exemption. No deployed stores exist either way.
-        None => crate::catalog::UniqueNulls::ExemptAnyNull,
+        None => trixdb_core::UniqueNulls::ExemptAnyNull,
         Some(_) => match r.u8f(6)? {
-            1 => crate::catalog::UniqueNulls::ExemptAllNull,
-            2 => crate::catalog::UniqueNulls::ExemptAnyNull,
+            1 => trixdb_core::UniqueNulls::ExemptAllNull,
+            2 => trixdb_core::UniqueNulls::ExemptAnyNull,
             other => return Err(corrupt(format!("unknown unique-nulls tag {other}"))),
         },
     };

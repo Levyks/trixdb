@@ -40,7 +40,7 @@ fn fixture_table() -> TableDef {
             }],
             unique: true,
             kind: trixdb_sql::catalog::IndexKind::PrimaryAlias,
-            nulls: trixdb_sql::catalog::UniqueNulls::ExemptAllNull,
+            nulls: trixdb_core::UniqueNulls::ExemptAllNull,
             constraint: Some(trixdb_sql::catalog::ConstraintProvenance::PrimaryKey),
         }],
         partition: None,

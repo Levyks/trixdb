@@ -6,7 +6,7 @@
 pub use trixdb_dialect_mysql as mysql;
 pub use trixdb_dialect_oracle as oracle;
 pub use trixdb_ir::dialect::{
-    ConcatMode, DialectSemantics, ParamSlot, SEMANTICS_VERSION, UniqueNulls,
+    DialectSemantics, ParamSlot, SEMANTICS_VERSION,
 };
 
 use std::borrow::Cow;

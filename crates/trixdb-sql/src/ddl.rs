@@ -139,17 +139,6 @@ pub(crate) fn refresh_dependency_edges(txn: &mut Transaction) -> Result<(), DbEr
     Ok(())
 }
 
-/// Unique-constraint NULL policy for newly created constraints follows the
-/// creation-time dialect (K3.2): Oracle exempts only all-NULL keys while
-/// MySQL exempts any key containing NULL. The policy persists with the
-/// constraint definition; writers never consult the session dialect.
-fn creation_null_policy(config: &LanguageState) -> crate::catalog::UniqueNulls {
-    match config.semantics().unique_nulls {
-        trixdb_ir::dialect::UniqueNulls::ExemptAllNull => crate::catalog::UniqueNulls::ExemptAllNull,
-        trixdb_ir::dialect::UniqueNulls::ExemptAnyNull => crate::catalog::UniqueNulls::ExemptAnyNull,
-    }
-}
-
 /// Pending identity column definition captured while building `TableDef`
 /// prior to `table_id` allocation.
 struct PendingIdentity {
@@ -494,7 +483,7 @@ pub fn create_table_with_hints(
             kind: crate::catalog::IndexKind::PrimaryAlias,
             // PK components are non-null by definition; the policy is
             // recorded for uniformity and never affects enforcement.
-            nulls: creation_null_policy(config),
+            nulls: config.semantics().unique_nulls,
             spelling: String::new(),
             constraint: Some(crate::catalog::ConstraintProvenance::PrimaryKey),
         });
@@ -513,7 +502,7 @@ pub fn create_table_with_hints(
                 .collect(),
             unique: true,
             kind: crate::catalog::IndexKind::Secondary,
-            nulls: creation_null_policy(config),
+            nulls: config.semantics().unique_nulls,
             spelling: String::new(),
             constraint: Some(crate::catalog::ConstraintProvenance::Unique),
         });
@@ -532,7 +521,7 @@ pub fn create_table_with_hints(
                 .collect(),
             unique: false,
             kind: crate::catalog::IndexKind::Secondary,
-            nulls: creation_null_policy(config),
+            nulls: config.semantics().unique_nulls,
             spelling: String::new(),
             constraint: None,
         });
@@ -954,7 +943,7 @@ pub fn create_table_as_select(
                 .collect(),
             unique: true,
             kind: IndexKind::PrimaryAlias,
-            nulls: creation_null_policy(config),
+            nulls: config.semantics().unique_nulls,
             spelling: String::new(),
             constraint: Some(ConstraintProvenance::PrimaryKey),
         });
@@ -973,7 +962,7 @@ pub fn create_table_as_select(
                 .collect(),
             unique: true,
             kind: IndexKind::Secondary,
-            nulls: creation_null_policy(config),
+            nulls: config.semantics().unique_nulls,
             spelling: String::new(),
             constraint: Some(ConstraintProvenance::Unique),
         });
@@ -1441,7 +1430,7 @@ pub fn create_index(
         columns,
         unique: create.unique,
         kind: crate::catalog::IndexKind::Secondary,
-        nulls: creation_null_policy(config),
+        nulls: config.semantics().unique_nulls,
         spelling: crate::ident::raw_object_spelling(name_object).unwrap_or_default(),
         // A standalone CREATE [UNIQUE] INDEX is never a constraint — Oracle
         // and MySQL agree: only in-table declarations produce constraint rows.
@@ -3178,7 +3167,7 @@ fn alter_add_constraints(
                         .collect(),
                     unique: true,
                     kind: IndexKind::PrimaryAlias,
-                    nulls: creation_null_policy(config),
+                    nulls: config.semantics().unique_nulls,
                     spelling: String::new(),
                     constraint: Some(ConstraintProvenance::PrimaryKey),
                 });
@@ -3212,7 +3201,7 @@ fn alter_add_constraints(
                         .collect(),
                     unique: true,
                     kind: IndexKind::Secondary,
-                    nulls: creation_null_policy(config),
+                    nulls: config.semantics().unique_nulls,
                     spelling: String::new(),
                     constraint: Some(ConstraintProvenance::Unique),
                 };

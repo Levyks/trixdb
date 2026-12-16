@@ -20,8 +20,8 @@ pub mod table;
 pub mod session;
 pub mod variables;
 
-use trixdb_core::{Dialect, IsolationLevel};
-use trixdb_ir::dialect::{ConcatMode, DialectSemantics, UniqueNulls};
+use trixdb_core::{Dialect, IsolationLevel, UniqueNulls};
+use trixdb_ir::dialect::DialectSemantics;
 use trixdb_ir::NullPlacement;
 
 pub use diagnostic::{EMITTED_CODES, MysqlProfile, code, diagnose, render, sqlstate};
@@ -32,7 +32,6 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     dialect: Dialect::MySql,
     null_ordering_ascending: NullPlacement::First,
     null_ordering_descending: NullPlacement::Last,
-    concat: ConcatMode::PropagateNull,
     unique_nulls: UniqueNulls::ExemptAnyNull,
     empty_string_as_null: false,
     default_isolation: IsolationLevel::Snapshot,

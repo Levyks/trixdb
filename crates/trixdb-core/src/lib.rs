@@ -14,7 +14,7 @@ pub mod stage;
 pub mod txn_state;
 mod types;
 
-pub use dialect::Dialect;
+pub use dialect::{Dialect, UniqueNulls};
 pub use domain::{
     probe_domain_key,
     CoercionPlan, CollationId, Comparison, ComparisonDomain, Domain, DomainProvenance, OwnedBind,
