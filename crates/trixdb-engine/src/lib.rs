@@ -19,6 +19,7 @@ pub mod dialect;
 pub mod dml;
 pub mod engine;
 pub mod password;
+pub mod prepared;
 pub mod result;
 pub mod rowstore;
 pub mod session;
@@ -41,5 +42,6 @@ pub use db_upgrade::{
     inspect_database_directory, migrate_database_layout, upgrade_database_directory,
 };
 pub use dialect::fold_unquoted;
+pub use prepared::{Prepared, PreparedArtifacts, PreparedInner, StatementRef};
 pub use trixdb_executor::spill::SpillPolicy;
 pub use trixdb_compiler_port as compiler_port;

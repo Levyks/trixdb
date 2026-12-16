@@ -831,7 +831,7 @@ impl Session {
         sql: &str,
     ) -> Result<Option<crate::prepared::Prepared>, DbError> {
         use crate::prepared::{
-            BindKind, ParameterMeta, Prepared, ResultColumn, StatementKind,
+            BindKind, ParameterMeta, ResultColumn, StatementKind,
         };
         let pin = self.engine.inner.catalog.pin();
         let context = self.compile_resolution_context();
@@ -922,7 +922,7 @@ impl Session {
             .collect::<Vec<_>>();
         let validity = program.validity.clone();
         let layout = program.layout.clone();
-        Ok(Some(Prepared::new(crate::prepared::CompiledParts {
+        Ok(Some(crate::prepared::new_prepared(crate::prepared::CompiledParts {
             sql: sql.to_string(),
             parsed: None,
             program: Some(program),
@@ -947,7 +947,7 @@ impl Session {
     ) -> Result<crate::prepared::Prepared, DbError> {
         self.begin_call();
         use crate::prepared::{
-            ContextFingerprint, ParameterMeta, Prepared, ResultColumn, StatementKind,
+            ContextFingerprint, ParameterMeta, ResultColumn, StatementKind,
         };
 
         if matches!(
@@ -1198,7 +1198,7 @@ impl Session {
         };
         let (simple_plan, column_usage, query_program) =
             (prepared_simple, prepared_usage, prepared_program);
-        Ok(Prepared::new(crate::prepared::CompiledParts {
+        Ok(crate::prepared::new_prepared(crate::prepared::CompiledParts {
             sql: statements[0].clone(),
             layout: parsed.bind_layout.clone(),
             parsed: Some(parsed),
@@ -1823,49 +1823,6 @@ pub(super) fn collect_object_versions(
 }
 
 /// Whether one recorded dependency still matches the execution's pinned cut.
-pub(super) fn object_version_matches(
-    object: &ObjectVersion,
-    catalog: &crate::catalog::CatalogState,
-) -> bool {
-    match object.object_id {
-        Some(id) => {
-            let present = match object.kind {
-                ObjectKind::Table => catalog
-                    .table(&object.schema, &object.name)
-                    .is_some_and(|table| table.id == id),
-                ObjectKind::View => catalog
-                    .view(&object.schema, &object.name)
-                    .is_some_and(|view| view.id == id),
-                ObjectKind::Sequence => catalog
-                    .sequence(&object.schema, &object.name)
-                    .is_some_and(|sequence| sequence.id == id),
-                ObjectKind::Synonym => catalog.synonym(&object.schema, &object.name).is_some(),
-                ObjectKind::ProgramUnit => catalog
-                    .program_units()
-                    .any(|unit| unit.schema == object.schema && unit.name == object.name),
-            };
-            present
-                && (object.definition_version == 0
-                    || object.definition_version == catalog.generation())
-        }
-        None => match object.kind {
-            ObjectKind::Table => {
-                // An unresolved relation name must still resolve to nothing:
-                // a later table, view or sequence with that name shadows it.
-                catalog.table(&object.schema, &object.name).is_none()
-                    && catalog.view(&object.schema, &object.name).is_none()
-                    && catalog.sequence(&object.schema, &object.name).is_none()
-            }
-            ObjectKind::View => catalog.view(&object.schema, &object.name).is_none(),
-            ObjectKind::Sequence => catalog.sequence(&object.schema, &object.name).is_none(),
-            ObjectKind::Synonym => catalog.synonym(&object.schema, &object.name).is_none(),
-            ObjectKind::ProgramUnit => !catalog
-                .program_units()
-                .any(|unit| unit.schema == object.schema && unit.name == object.name),
-        },
-    }
-}
-
 /// Conservatively parameterizes literal-only single `SELECT ... WHERE` equality/range
 /// predicates into positional binds (`:1` / `?`) so varying literal predicates
 /// share one parsed statement, column-usage analysis, `DirectPlan`, and

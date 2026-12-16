@@ -1860,22 +1860,12 @@ impl Session {
 
     /// Whose handle it is: this engine, compiled under this session context.
     fn validate_handle_identity(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
-        let compiled = &stmt.inner;
-        if !Arc::ptr_eq(&compiled.engine, &self.engine.inner)
-            || compiled.validity.engine_id != self.engine.inner.engine_id
-        {
-            return Err(DbError::WrongEngine(
-                "prepared statement belongs to a different engine; forked template children and other databases must prepare their own handles".into(),
-            ));
-        }
         let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        if !compiled.validity.bind.same_context(&bind) {
+        if let Err(error) = stmt.validate_identity(&self.engine, &bind) {
             self.core.instrumentation
                 .stats
                 .count(&self.core.instrumentation.stats.program_validation_failures, 1);
-            return Err(DbError::StaleStatement(
-                trixdb_core::StaleReason::ContextChanged,
-            ));
+            return Err(error);
         }
         Ok(())
     }
@@ -1891,7 +1881,7 @@ impl Session {
             self.engine.inner.engine_id,
             &bind,
             cut.generation(),
-            |object| crate::session::prepared::object_version_matches(object, cut),
+            |object| trixdb_engine::prepared::object_version_matches(object, cut),
         )
     }
 
@@ -1923,7 +1913,6 @@ impl Session {
     /// transaction (or the next one after an RC refresh) pins, and every
     /// recorded object dependency still matches that pinned cut (G05.B).
     fn validate_handle_generation(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
-        let compiled = &stmt.inner;
         let cut = if self.txn_manager.txn.is_some()
             && self.effective_isolation() == IsolationLevel::ReadCommitted
             && self.txn_manager.batch_scope.is_none()
@@ -1934,7 +1923,8 @@ impl Session {
                 .clone()
                 .unwrap_or_else(|| self.engine.inner.catalog.pin())
         };
-        if let Some(error) = self.stale_validity_error(&compiled.validity, &cut) {
+        let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        if let Err(error) = stmt.validate_cut(&bind, self.engine.inner.engine_id, &cut) {
             self.core.instrumentation
                 .stats
                 .count(&self.core.instrumentation.stats.program_validation_failures, 1);
