@@ -15,6 +15,7 @@ pub use trixdb_engine::{
     auth, config, constraints, db_upgrade, dml, expr, password, rowstore, trigger, upsert,
 };
 pub mod classify;
+pub mod compiler;
 pub mod ddl;
 mod definitions;
 pub mod dialect;
@@ -31,6 +32,7 @@ pub mod security;
 pub mod session;
 pub mod subquery_runner;
 pub mod sysrel;
+pub(crate) mod trigger_compiler;
 
 use trixdb_core::DbError;
 use trixdb_storage::Storage;

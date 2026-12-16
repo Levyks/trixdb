@@ -219,7 +219,12 @@ impl crate::dml::DmlTriggerHost for SessionTriggers<'_, '_> {
         catalog: &trixdb_catalog::CatalogState,
         table: &trixdb_catalog::TableDef,
     ) -> Result<Option<Box<dyn crate::dml::DmlTableTriggers + 't>>, DbError> {
-        crate::trigger::table_triggers(self, catalog, table)
+        crate::trigger::table_triggers(
+            self,
+            crate::trigger_compiler::compiler(),
+            catalog,
+            table,
+        )
     }
 }
 
@@ -235,8 +240,8 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         &self,
         txn: &mut Transaction,
         unit: &crate::catalog::ProgramUnitDef,
-        header: &trixdb_dialect_oracle::plsql::TriggerHeader,
-        event: trixdb_dialect_oracle::plsql::TriggerEvent,
+        trigger: &trixdb_compiler_port::CompiledTrigger,
+        event: trixdb_compiler_port::TriggerEvent,
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
     ) -> Result<Option<Vec<(String, Value)>>, DbError> {
@@ -271,9 +276,12 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
             output,
             instr: Arc::new(crate::controls::PlanInstrumentation::new()),
         };
+        let header = trigger.header.clone();
+        let dialect_compiled = crate::trigger_compiler::dialect_compiled(trigger)
+            .ok_or_else(|| DbError::Internal("trigger program is not an Oracle trigger".into()))?;
         let definition = format!("{}.{}", unit.schema, unit.name);
         let mutating = (header.for_each_row
-            && header.timing != trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf)
+            && header.timing != trixdb_compiler_port::TriggerTiming::InsteadOf)
             .then(|| {
                 let (schema, table) = match header.table.as_slice() {
                     [table] => (unit.creation.schema.clone(), table.clone()),
@@ -291,10 +299,10 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
                 .mutating_tables
                 .push(pair.clone());
         }
-        let result = trixdb_dialect_oracle::plsql::run_trigger(
+        let result = trixdb_dialect_oracle::plsql::run_compiled_trigger(
             &mut host,
-            header,
-            event,
+            dialect_compiled,
+            crate::trigger_compiler::dialect_event(event),
             old,
             new,
             (&definition, &unit.source),
@@ -1306,7 +1314,10 @@ impl Session {
             let failed_row;
             let statement_slots = self.capture_runtime_slots();
             // Only trigger bodies read the session's `CURRVAL` through here.
-            let nested = std::cell::RefCell::new(if crate::trigger::any_triggers(&pinned) {
+            let nested = std::cell::RefCell::new(if crate::trigger::any_triggers(
+                &pinned,
+                crate::trigger_compiler::compiler(),
+            ) {
                 NestedState::seeded(&self.sequence_currval)
             } else {
                 NestedState::default()
@@ -3098,7 +3109,7 @@ impl Session {
                     catalog_state,
                     config,
                     &statement.table,
-                    trixdb_dialect_oracle::plsql::TriggerEvent::Update,
+                    trixdb_compiler_port::TriggerEvent::Update,
                 )?
                 .is_some() =>
             {
@@ -3106,7 +3117,7 @@ impl Session {
                     catalog_state,
                     config,
                     &statement.table,
-                    trixdb_dialect_oracle::plsql::TriggerEvent::Update,
+                    trixdb_compiler_port::TriggerEvent::Update,
                 )?
                 .expect("checked above");
                 let affected = instead_of_update(
@@ -3807,7 +3818,7 @@ fn insert_target_triggered(
     };
     let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
     let (schema, object) = catalog.resolve_object_name(&schema, &object);
-    crate::trigger::may_fire_on(catalog, &schema, &object)
+    crate::trigger::may_fire_on(catalog, crate::trigger_compiler::compiler(), &schema, &object)
 }
 
 /// The view an `INSERT` targets when an `INSTEAD OF INSERT` trigger handles it.
@@ -3825,16 +3836,22 @@ fn instead_of_targets(
     if catalog.view(&schema, &object).is_none() {
         return Ok(None);
     }
-    let handled = crate::trigger::triggers_on(catalog, &schema, &object)
-        .iter()
-        .filter_map(|unit| crate::trigger::header(unit).ok())
-        .any(|header| {
-            header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
-                && header
-                    .events
-                    .iter()
-                    .any(|(event, _)| *event == trixdb_dialect_oracle::plsql::TriggerEvent::Insert)
-        });
+    let handled = crate::trigger::triggers_on(
+        catalog,
+        crate::trigger_compiler::compiler(),
+        &schema,
+        &object,
+    )
+    .iter()
+    .filter_map(|unit| crate::trigger::header(unit, crate::trigger_compiler::compiler()).ok())
+    .any(|trigger| {
+        trigger.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
+            && trigger
+                .header
+                .events
+                .iter()
+                .any(|(event, _)| *event == trixdb_compiler_port::TriggerEvent::Insert)
+    });
     Ok(handled.then_some((schema, object)))
 }
 
@@ -3842,7 +3859,7 @@ fn instead_of_view_target(
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     table: &sqlparser::ast::TableWithJoins,
-    event: trixdb_dialect_oracle::plsql::TriggerEvent,
+    event: trixdb_compiler_port::TriggerEvent,
 ) -> Result<Option<(String, String)>, DbError> {
     if !table.joins.is_empty() {
         return Ok(None);
@@ -3856,13 +3873,18 @@ fn instead_of_view_target(
     if catalog.view(&schema, &object).is_none() {
         return Ok(None);
     }
-    let handled = crate::trigger::triggers_on(catalog, &schema, &object)
-        .iter()
-        .filter_map(|unit| crate::trigger::header(unit).ok())
-        .any(|header| {
-            header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
-                && header.events.iter().any(|(wanted, _)| *wanted == event)
-        });
+    let handled = crate::trigger::triggers_on(
+        catalog,
+        crate::trigger_compiler::compiler(),
+        &schema,
+        &object,
+    )
+    .iter()
+    .filter_map(|unit| crate::trigger::header(unit, crate::trigger_compiler::compiler()).ok())
+    .any(|trigger| {
+        trigger.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
+            && trigger.header.events.iter().any(|(wanted, _)| *wanted == event)
+    });
     Ok(handled.then_some((schema, object)))
 }
 
@@ -3882,7 +3904,7 @@ fn instead_of_delete_view_target(
         catalog,
         config,
         table,
-        trixdb_dialect_oracle::plsql::TriggerEvent::Delete,
+        trixdb_compiler_port::TriggerEvent::Delete,
     )
 }
 
@@ -3937,23 +3959,28 @@ fn instead_of_event_headers(
     env: &StatementEnv<'_>,
     schema: &str,
     name: &str,
-    event: trixdb_dialect_oracle::plsql::TriggerEvent,
+    event: trixdb_compiler_port::TriggerEvent,
 ) -> Vec<(
-    std::sync::Arc<trixdb_dialect_oracle::plsql::TriggerHeader>,
+    std::sync::Arc<trixdb_compiler_port::CompiledTrigger>,
     std::sync::Arc<crate::catalog::ProgramUnitDef>,
 )> {
-    crate::trigger::triggers_on(env.catalog, schema, name)
-        .iter()
-        .filter_map(|unit| {
-            crate::trigger::header(unit)
-                .ok()
-                .map(|header| (header, std::sync::Arc::clone(unit)))
-        })
-        .filter(|(header, _)| {
-            header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
-                && header.events.iter().any(|(wanted, _)| *wanted == event)
-        })
-        .collect()
+    crate::trigger::triggers_on(
+        env.catalog,
+        crate::trigger_compiler::compiler(),
+        schema,
+        name,
+    )
+    .iter()
+    .filter_map(|unit| {
+        crate::trigger::header(unit, crate::trigger_compiler::compiler())
+            .ok()
+            .map(|trigger| (trigger, std::sync::Arc::clone(unit)))
+    })
+    .filter(|(trigger, _)| {
+        trigger.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
+            && trigger.header.events.iter().any(|(wanted, _)| *wanted == event)
+    })
+    .collect()
 }
 
 /// `UPDATE` on a view with `INSTEAD OF UPDATE` triggers: each matching view row
@@ -4013,7 +4040,7 @@ fn instead_of_update(
         env,
         schema,
         name,
-        trixdb_dialect_oracle::plsql::TriggerEvent::Update,
+        trixdb_compiler_port::TriggerEvent::Update,
     );
     let rows = view_rows(env, triggers, txn, schema, name, layout, binds)?;
     let mut affected = 0u64;
@@ -4046,7 +4073,7 @@ fn instead_of_update(
                 txn,
                 unit,
                 header,
-                trixdb_dialect_oracle::plsql::TriggerEvent::Update,
+                trixdb_compiler_port::TriggerEvent::Update,
                 Some(old_image.clone()),
                 Some(new_image.clone()),
             )?;
@@ -4102,7 +4129,7 @@ fn instead_of_delete(
         env,
         schema,
         name,
-        trixdb_dialect_oracle::plsql::TriggerEvent::Delete,
+        trixdb_compiler_port::TriggerEvent::Delete,
     );
     let rows = view_rows(env, triggers, txn, schema, name, layout, binds)?;
     let mut affected = 0u64;
@@ -4127,7 +4154,7 @@ fn instead_of_delete(
                 txn,
                 unit,
                 header,
-                trixdb_dialect_oracle::plsql::TriggerEvent::Delete,
+                trixdb_compiler_port::TriggerEvent::Delete,
                 Some(old_image.clone()),
                 None,
             )?;
@@ -4225,21 +4252,27 @@ fn instead_of_insert(
             rows.into_iter().map(|row| row.values).collect()
         }
     };
-    let headers: Vec<_> = crate::trigger::triggers_on(env.catalog, schema, name)
-        .iter()
-        .filter_map(|unit| {
-            crate::trigger::header(unit)
-                .ok()
-                .map(|header| (header, std::sync::Arc::clone(unit)))
-        })
-        .filter(|(header, _)| {
-            header.timing == trixdb_dialect_oracle::plsql::TriggerTiming::InsteadOf
-                && header
-                    .events
-                    .iter()
-                    .any(|(event, _)| *event == trixdb_dialect_oracle::plsql::TriggerEvent::Insert)
-        })
-        .collect();
+    let headers: Vec<_> = crate::trigger::triggers_on(
+        env.catalog,
+        crate::trigger_compiler::compiler(),
+        schema,
+        name,
+    )
+    .iter()
+    .filter_map(|unit| {
+        crate::trigger::header(unit, crate::trigger_compiler::compiler())
+            .ok()
+            .map(|trigger| (trigger, std::sync::Arc::clone(unit)))
+    })
+    .filter(|(trigger, _)| {
+        trigger.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
+            && trigger
+                .header
+                .events
+                .iter()
+                .any(|(event, _)| *event == trixdb_compiler_port::TriggerEvent::Insert)
+    })
+    .collect();
     let mut affected = 0u64;
     for values in source_rows {
         if values.len() != targets.len() {
@@ -4261,7 +4294,7 @@ fn instead_of_insert(
                 txn,
                 unit,
                 header,
-                trixdb_dialect_oracle::plsql::TriggerEvent::Insert,
+                trixdb_compiler_port::TriggerEvent::Insert,
                 None,
                 Some(image.clone()),
             )?;

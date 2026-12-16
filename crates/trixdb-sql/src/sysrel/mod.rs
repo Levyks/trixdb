@@ -103,24 +103,21 @@ impl RelationHost for Host<'_, '_> {
     }
 
     fn trigger_summary(&self, unit: &ProgramUnitDef) -> Option<TriggerSummary> {
-        use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
-        let header = crate::trigger::header(unit).ok()?;
+        let compiled = crate::trigger::header(unit, crate::trigger_compiler::compiler()).ok()?;
+        let header = crate::trigger_compiler::dialect_header(&compiled)?;
         Some(TriggerSummary {
-            timing: match header.timing {
-                TriggerTiming::Before => "BEFORE",
-                TriggerTiming::After => "AFTER",
-                TriggerTiming::InsteadOf => "INSTEAD OF",
+            timing: match compiled.header.timing {
+                trixdb_compiler_port::TriggerTiming::Before => "BEFORE",
+                trixdb_compiler_port::TriggerTiming::After => "AFTER",
+                trixdb_compiler_port::TriggerTiming::InsteadOf => "INSTEAD OF",
             },
-            instead_of: header.timing == TriggerTiming::InsteadOf,
-            for_each_row: header.for_each_row,
-            events: header
+            instead_of: compiled.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf,
+            for_each_row: compiled.header.for_each_row,
+            events: compiled
+                .header
                 .events
                 .iter()
-                .map(|(event, _)| match event {
-                    TriggerEvent::Insert => "INSERT",
-                    TriggerEvent::Update => "UPDATE",
-                    TriggerEvent::Delete => "DELETE",
-                })
+                .map(|(event, _)| event.as_str())
                 .collect(),
             table: header.table.clone(),
             new_alias: header.new_alias.clone(),

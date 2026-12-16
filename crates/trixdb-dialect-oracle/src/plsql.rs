@@ -67,7 +67,8 @@ fn utf8_len(first: u8) -> usize {
 
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
 pub use staged::{
-    call_function_with_host, compile_package_body, compile_subprogram, parse_trigger, run_trigger,
+    CompiledTrigger, call_function_with_host, compile_package_body, compile_subprogram,
+    compile_trigger, parse_trigger, run_compiled_trigger, run_trigger,
     stored_return_type, unit_invoker_rights, validate_package_body, with_definition_cause,
 };
 
@@ -3909,19 +3910,31 @@ mod staged {
         out
     }
 
-    /// Run a trigger body. `old` and `new` are the row images as
-    /// `(COLUMN, value)` pairs; the possibly modified `new` image comes back.
-    pub fn run_trigger(
-        host: &mut dyn PlsqlHost,
-        header: &TriggerHeader,
-        event: TriggerEvent,
-        old: Option<Vec<(String, Value)>>,
-        new: Option<Vec<(String, Value)>>,
-        (definition, source): (&str, &str),
-    ) -> Result<Option<Vec<(String, Value)>>, DbError> {
+    /// A trigger body compiled once at definition time. The parsed block and
+    /// cursor analysis travel with the header; execution never re-parses.
+    pub struct CompiledTrigger {
+        header: TriggerHeader,
+        block: StagedBlock,
+        wco_cursors: HashSet<String>,
+        prefix_len: usize,
+        source_body: String,
+    }
+
+    impl CompiledTrigger {
+        pub fn header(&self) -> &TriggerHeader {
+            &self.header
+        }
+    }
+
+    /// Compile a trigger body at creation time.
+    pub fn compile_trigger(header: &TriggerHeader) -> Result<CompiledTrigger, DbError> {
         let aliases = [header.old_alias.as_str(), header.new_alias.as_str()];
         let body = strip_row_colons(&header.body, &aliases);
         let body = body.trim_end().trim_end_matches(';');
+        let prefix_len = header
+            .when
+            .as_ref()
+            .map_or(0, |when| format!("BEGIN IF ({when}) THEN ").len());
         let text = match &header.when {
             Some(when) => format!("BEGIN IF ({when}) THEN {body}; END IF; END;"),
             None => format!("{body};"),
@@ -3930,6 +3943,28 @@ mod staged {
         let block = parser.parse_top_block()?;
         let mut wco_cursors = HashSet::new();
         collect_wco_cursors(&block.statements, &mut wco_cursors);
+        Ok(CompiledTrigger {
+            header: header.clone(),
+            block,
+            wco_cursors,
+            prefix_len,
+            source_body: header.body.clone(),
+        })
+    }
+
+    /// Run a trigger body compiled at creation time. `old` and `new` are the
+    /// row images as `(COLUMN, value)` pairs; the possibly modified `new`
+    /// image comes back.
+    pub fn run_compiled_trigger(
+        host: &mut dyn PlsqlHost,
+        compiled: &CompiledTrigger,
+        event: TriggerEvent,
+        old: Option<Vec<(String, Value)>>,
+        new: Option<Vec<(String, Value)>>,
+        (definition, source): (&str, &str),
+    ) -> Result<Option<Vec<(String, Value)>>, DbError> {
+        let header = &compiled.header;
+        let block = &compiled.block;
         let mut frame = ScopeFrame::default();
         let mut record = |alias: &str, image: Option<Vec<(String, Value)>>| {
             if let Some(image) = image {
@@ -3972,7 +4007,7 @@ mod staged {
             active_exception: None,
             last_sql_rowcount: None,
             next_user_exc_id: 1,
-            wco_cursors,
+            wco_cursors: compiled.wco_cursors.clone(),
             return_value: None,
             call_depth: 0,
             subprograms: HashMap::new(),
@@ -3981,7 +4016,7 @@ mod staged {
             causes: Vec::new(),
             fault_span: None,
         };
-        let failed = match rt.exec_block(&block) {
+        let failed = match rt.exec_block(block) {
             Ok(_) => None,
             Err(ExecSignal::CompileErr(e)) => Some(e),
             Err(ExecSignal::RuntimeErr(active)) => Some(with_causes(active.error, &rt.causes)),
@@ -3990,12 +4025,9 @@ mod staged {
             rt.report_origin();
             // The body runs inside an optional `WHEN` wrapper; take its
             // length off and place the range back in the stored text.
-            let prefix = header
-                .when
-                .as_ref()
-                .map_or(0, |when| format!("BEGIN IF ({when}) THEN ").len());
+            let prefix = compiled.prefix_len;
             let span = source
-                .find(header.body.as_str())
+                .find(compiled.source_body.as_str())
                 .zip(rt.fault_span)
                 .and_then(|(base, span)| {
                     let shift = |at: u32| -> Option<u32> {
@@ -4026,6 +4058,20 @@ mod staged {
                 _ => None,
             });
         Ok(new_image)
+    }
+
+    /// Run a trigger body. `old` and `new` are the row images as
+    /// `(COLUMN, value)` pairs; the possibly modified `new` image comes back.
+    pub fn run_trigger(
+        host: &mut dyn PlsqlHost,
+        header: &TriggerHeader,
+        event: TriggerEvent,
+        old: Option<Vec<(String, Value)>>,
+        new: Option<Vec<(String, Value)>>,
+        definition: (&str, &str),
+    ) -> Result<Option<Vec<(String, Value)>>, DbError> {
+        let compiled = compile_trigger(header)?;
+        run_compiled_trigger(host, &compiled, event, old, new, definition)
     }
 
     /// A stored procedure or function, parsed once per definition.
