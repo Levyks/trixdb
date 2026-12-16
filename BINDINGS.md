@@ -8,7 +8,14 @@ The Rust [memory template and fork API](crates/trixdb/src/lib.rs) already exists
 
 ## Current position
 
-**Start B1 now.** Branch `bindings` starts from `2a3d813`. No Java or FFI implementation is claimed. First prove a real prepared lookup through generated Java bindings to an in-memory database. Read [AGENTS.md](AGENTS.md#bindings-campaign) and check Git state first. Preserve this section as the only bindings handoff. Replace it with the next action, tested revisions, evidence and outstanding requests as work progresses.
+**B1 complete; starting B2.** Branch `bindings` based on `c9bea31` (with `../tnswire` at `b17cff6c54f06025a0bb4ace2e47c4018aeb5d34`).
+
+- **B1 (Done):** `crates/trixdb-ffi` (standalone workspace pinning `boltffi = "=0.32.1"` + CLI `0.32.1`, depending exclusively on public `trixdb`) and `bindings/java/trixdb-native` (Maven, JDK 21). `cargo test --manifest-path crates/trixdb-ffi/Cargo.toml` (1/1) and `mvn test` (`B1NativeBridgeTest`, 5/5) pass on real in-memory and file-backed databases across both Oracle and MySQL profiles (prepared multi-key bind, typed NULL, structured error mapping, commit/rollback, file reopen, idempotent close, ABI version check). Dependency closure verified free of internal `trixdb-*` imports and all wire listeners/async runtimes (`tokio`, `smol`, `tnswire`, `opensrv-mysql`).
+- **MSVC note:** `boltffi pack java --deny-skipped` on Windows MSVC currently requires `LINK=/FORCE:MULTIPLE` because `/WHOLEARCHIVE:trixdb_ffi.lib` encounters duplicate `api-ms-win-core-synch-l1-2-0.dll` import descriptors from `windows-sys`.
+- **Outstanding engine facade requests:**
+  1. **Diagnostic renderer:** `trixdb` re-exports `Diagnostic`, `Fault`, and `DbError`, but does not export a `DbError`/`Fault -> Diagnostic` rendering function (`trixdb::diagnose(Dialect, &Fault) -> Diagnostic` or `Session::diagnose(&self, &DbError) -> Diagnostic`). Currently `trixdb-ffi` maps `DbError` variants to standard SQLSTATEs and Oracle/MySQL vendor codes directly; a facade renderer would eliminate duplicate vendor-code tables.
+  2. **Portable image API (for B7):** `Database` / `MemoryTemplate` do not yet expose logical image export/import (`to_image` / `from_image`).
+- **Next action:** Implement B2 (`bindings/java/trixdb-jdbc` driver, `DataSource`, JDBC contract, transaction semantics, savepoints, batches, generated keys, cancellation, and external-JAR discovery).
 
 ## Independent campaign
 

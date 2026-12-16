@@ -1,0 +1,1024 @@
+//! BoltFFI native bridge over the public [`trixdb`] embedded facade.
+//!
+//! This crate depends exclusively on the public `trixdb` crate (no internal
+//! engine, SQL, storage, catalog, or wire-listener imports).
+
+pub mod error;
+pub mod types;
+
+use std::num::NonZeroUsize;
+use std::sync::{Mutex, RwLock};
+
+use boltffi::export;
+use trixdb::{
+    BatchMode, BoundParam, CancelHandle, Database, Dialect, Durability, FetchLimits,
+    MemoryTemplate, Outcome, Prepared, QueryCursor, Session, StatementRef,
+};
+
+pub use error::{ErrorCode, ErrorPhase, RetryKind, TrixError};
+pub use types::{
+    BatchOutcome, BindKindTag, ColumnDescriptor, ExecutionSummary, FfiParam, FfiRow, FfiValue,
+    MutationOutcome, OutcomeKind, ParamMeta, ParamRow, RowBatch, SessionOptions,
+    SessionStateSnapshot, SessionStatusSnapshot, SqlDialect, SqlTypeTag, StatementDescription,
+    StatementKindTag, TxnStateKind,
+};
+
+boltffi::scaffolding!();
+
+/// Monotonic ABI version checked by the Java loader to detect mismatched native binaries.
+pub const TRIXDB_FFI_ABI_VERSION: u32 = 1;
+
+#[export]
+pub fn trixdb_abi_version() -> u32 {
+    TRIXDB_FFI_ABI_VERSION
+}
+
+#[export]
+pub fn trixdb_engine_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[export]
+pub fn open_in_memory() -> Result<TrixDatabase, TrixError> {
+    TrixDatabase::in_memory()
+}
+
+#[export]
+pub fn open_file(path: String) -> Result<TrixDatabase, TrixError> {
+    TrixDatabase::open(path)
+}
+
+#[export]
+pub fn open_file_with_durability(
+    path: String,
+    immediate_durability: bool,
+) -> Result<TrixDatabase, TrixError> {
+    TrixDatabase::open_with_durability(path, immediate_durability)
+}
+
+/// An embedded TrixDB database instance (in-memory or persistent file-backed).
+#[export]
+pub struct TrixDatabase {
+    inner: RwLock<Option<Database>>,
+}
+
+#[export]
+impl TrixDatabase {
+    pub fn in_memory() -> Result<TrixDatabase, TrixError> {
+        let db = Database::builder()
+            .retention_janitor_interval(None)
+            .in_memory()
+            .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
+        Ok(Self {
+            inner: RwLock::new(Some(db)),
+        })
+    }
+
+    pub fn open(path: String) -> Result<TrixDatabase, TrixError> {
+        let db = Database::builder()
+            .retention_janitor_interval(None)
+            .open(&path)
+            .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
+        Ok(Self {
+            inner: RwLock::new(Some(db)),
+        })
+    }
+
+    pub fn open_with_durability(path: String, immediate_durability: bool) -> Result<TrixDatabase, TrixError> {
+        let durability = if immediate_durability {
+            Durability::Immediate
+        } else {
+            Durability::None
+        };
+        let db = Database::builder()
+            .durability(durability)
+            .retention_janitor_interval(None)
+            .open(&path)
+            .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
+        Ok(Self {
+            inner: RwLock::new(Some(db)),
+        })
+    }
+
+    pub fn connect(&self, options: SessionOptions) -> Result<TrixSession, TrixError> {
+        let dialect = Dialect::from(options.dialect);
+        let config = options.to_session_config();
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("database lock poisoned"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("database"))?;
+        let session = db
+            .session_with(config)
+            .map_err(|e| TrixError::from_db_error(e, dialect, None, ErrorPhase::Connect))?;
+        Ok(TrixSession::from_session(session))
+    }
+
+    pub fn login(&self, options: SessionOptions) -> Result<TrixSession, TrixError> {
+        let dialect = Dialect::from(options.dialect);
+        let config = options.to_session_config();
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("database lock poisoned"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("database"))?;
+        let session = db
+            .login(config)
+            .map_err(|e| TrixError::from_db_error(e, dialect, None, ErrorPhase::Connect))?;
+        Ok(TrixSession::from_session(session))
+    }
+
+    pub fn authenticate_and_connect(
+        &self,
+        user: String,
+        password: String,
+        options: SessionOptions,
+    ) -> Result<TrixSession, TrixError> {
+        let dialect = Dialect::from(options.dialect);
+        let config = options.to_session_config();
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("database lock poisoned"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("database"))?;
+        let lease = db
+            .authenticate(&user, &password)
+            .map_err(|e| TrixError::from_db_error(e, dialect, None, ErrorPhase::Connect))?;
+        let session = db
+            .session_authenticated(lease, config)
+            .map_err(|e| TrixError::from_db_error(e, dialect, None, ErrorPhase::Connect))?;
+        Ok(TrixSession::from_session(session))
+    }
+
+    pub fn ensure_bootstrap_admin(&self, user: String, password: String) -> Result<(), TrixError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("database lock poisoned"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("database"))?;
+        db.ensure_bootstrap_admin(&user, &password)
+            .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))
+    }
+
+    pub fn memory_template(&self) -> Result<TrixTemplate, TrixError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("database lock poisoned"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("database"))?;
+        let template = db
+            .memory_template()
+            .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Execute))?;
+        Ok(TrixTemplate {
+            inner: RwLock::new(Some(template)),
+        })
+    }
+
+    pub fn sync(&self) -> Result<(), TrixError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("database lock poisoned"))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("database"))?;
+        db.sync()
+            .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit))
+    }
+
+    pub fn active_sessions(&self) -> u64 {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|db| db.active_sessions() as u64))
+            .unwrap_or(0)
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Database::is_shutdown))
+            .unwrap_or(true)
+    }
+
+    pub fn close_checked(&self) -> Result<(), TrixError> {
+        let taken = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| TrixError::internal("database lock poisoned"))?;
+            guard.take()
+        };
+        if let Some(db) = taken {
+            db.close()
+                .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit))?;
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&self) -> Result<(), TrixError> {
+        let taken = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| TrixError::internal("database lock poisoned"))?;
+            guard.take()
+        };
+        if let Some(db) = taken {
+            db.shutdown()
+                .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit))?;
+        }
+        Ok(())
+    }
+}
+
+/// Frozen committed cut of an in-memory database that forks independent child databases.
+#[export]
+pub struct TrixTemplate {
+    inner: RwLock<Option<MemoryTemplate>>,
+}
+
+#[export]
+impl TrixTemplate {
+    pub fn fork(&self) -> Result<TrixDatabase, TrixError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("template lock poisoned"))?;
+        let tpl = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("template"))?;
+        let child = tpl
+            .fork()
+            .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Connect))?;
+        Ok(TrixDatabase {
+            inner: RwLock::new(Some(child)),
+        })
+    }
+
+    pub fn release(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.take();
+        }
+    }
+}
+
+/// Lock-free cancellation handle for an in-flight statement on a session.
+#[export]
+pub struct TrixCancelHandle {
+    handle: CancelHandle,
+}
+
+#[export]
+impl TrixCancelHandle {
+    pub fn cancel(&self) {
+        self.handle.cancel();
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.handle.generation()
+    }
+}
+
+/// Compiled prepared statement handle.
+#[export]
+pub struct TrixPrepared {
+    inner: RwLock<Option<Prepared>>,
+    description: StatementDescription,
+}
+
+#[export]
+impl TrixPrepared {
+    pub fn describe(&self) -> Result<StatementDescription, TrixError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("prepared lock poisoned"))?;
+        if guard.is_none() {
+            return Err(TrixError::handle_closed("prepared statement"));
+        }
+        Ok(self.description.clone())
+    }
+
+    pub fn retained_bytes(&self) -> Result<u64, TrixError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("prepared lock poisoned"))?;
+        let stmt = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("prepared statement"))?;
+        Ok(stmt.retained_bytes() as u64)
+    }
+
+    pub fn release(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.take();
+        }
+    }
+}
+
+/// Streaming bounded-fetch query cursor.
+#[export]
+pub struct TrixCursor {
+    inner: Mutex<Option<QueryCursor>>,
+    columns: Vec<ColumnDescriptor>,
+    dialect: Dialect,
+}
+
+impl TrixCursor {
+    fn from_cursor(cursor: QueryCursor, dialect: Dialect) -> Self {
+        let columns = cursor.columns().iter().map(ColumnDescriptor::from).collect();
+        Self {
+            inner: Mutex::new(Some(cursor)),
+            columns,
+            dialect,
+        }
+    }
+}
+
+#[export]
+impl TrixCursor {
+    pub fn columns(&self) -> Vec<ColumnDescriptor> {
+        self.columns.clone()
+    }
+
+    pub fn fetch(&self, max_rows: u32, max_bytes: u64) -> Result<RowBatch, TrixError> {
+        let Some(non_zero_rows) = NonZeroUsize::new(max_rows as usize) else {
+            return Err(TrixError::invalid_argument("max_rows must be greater than zero"));
+        };
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("cursor lock poisoned"))?;
+        let cursor = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("cursor"))?;
+        let limits = FetchLimits::new(non_zero_rows, max_bytes as usize);
+        let batch = cursor
+            .fetch_bounded(limits)
+            .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
+        Ok(RowBatch {
+            rows: batch.rows.into_iter().map(FfiRow::from).collect(),
+            bytes: batch.bytes as u64,
+            eof: batch.eof,
+        })
+    }
+
+    pub fn close_checked(&self) -> Result<(), TrixError> {
+        let taken = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| TrixError::internal("cursor lock poisoned"))?;
+            guard.take()
+        };
+        if let Some(cursor) = taken {
+            cursor
+                .close()
+                .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
+        }
+        Ok(())
+    }
+}
+
+/// Result of executing a statement (rows cursor, mutation counts, or command completion).
+#[export]
+pub struct TrixExecution {
+    kind: OutcomeKind,
+    mutation: Option<MutationOutcome>,
+    cursor: Mutex<Option<TrixCursor>>,
+    status: SessionStatusSnapshot,
+}
+
+#[export]
+impl TrixExecution {
+    pub fn summary(&self) -> ExecutionSummary {
+        ExecutionSummary {
+            kind: self.kind,
+            mutation: self.mutation.clone(),
+            status: self.status,
+        }
+    }
+
+    pub fn take_cursor(&self) -> Result<Option<TrixCursor>, TrixError> {
+        let mut guard = self
+            .cursor
+            .lock()
+            .map_err(|_| TrixError::internal("execution cursor lock poisoned"))?;
+        Ok(guard.take())
+    }
+
+    pub fn close_checked(&self) -> Result<(), TrixError> {
+        let taken = {
+            let mut guard = self
+                .cursor
+                .lock()
+                .map_err(|_| TrixError::internal("execution cursor lock poisoned"))?;
+            guard.take()
+        };
+        if let Some(cursor) = taken {
+            cursor.close_checked()?;
+        }
+        Ok(())
+    }
+}
+
+/// Exclusive database session (one physical JDBC connection).
+#[export]
+pub struct TrixSession {
+    inner: Mutex<Option<Session>>,
+    cancel_handle: CancelHandle,
+}
+
+impl TrixSession {
+    fn from_session(session: Session) -> Self {
+        let cancel_handle = session.cancellation();
+        Self {
+            inner: Mutex::new(Some(session)),
+            cancel_handle,
+        }
+    }
+
+    fn convert_params(params: Vec<FfiParam>, dialect: Dialect) -> Result<Vec<BoundParam>, TrixError> {
+        params
+            .into_iter()
+            .map(|p| p.into_bound_param(dialect))
+            .collect()
+    }
+
+    fn build_execution(
+        execution: trixdb::Execution,
+        dialect: Dialect,
+    ) -> Result<TrixExecution, TrixError> {
+        let status = SessionStatusSnapshot::from(execution.status);
+        match execution.outcome {
+            Outcome::Rows(cursor) => Ok(TrixExecution {
+                kind: OutcomeKind::Rows,
+                mutation: None,
+                cursor: Mutex::new(Some(TrixCursor::from_cursor(cursor, dialect))),
+                status,
+            }),
+            Outcome::Mutation(m) => Ok(TrixExecution {
+                kind: OutcomeKind::Mutation,
+                mutation: Some(MutationOutcome::from(m)),
+                cursor: Mutex::new(None),
+                status,
+            }),
+            Outcome::Command => Ok(TrixExecution {
+                kind: OutcomeKind::Command,
+                mutation: None,
+                cursor: Mutex::new(None),
+                status,
+            }),
+            Outcome::Plsql(_) => Ok(TrixExecution {
+                kind: OutcomeKind::Command,
+                mutation: None,
+                cursor: Mutex::new(None),
+                status,
+            }),
+        }
+    }
+}
+
+#[export]
+impl TrixSession {
+    /// Cancel any in-flight statement without waiting behind the session lock.
+    pub fn cancel(&self) {
+        self.cancel_handle.cancel();
+    }
+
+    /// Return a detached cancellation handle usable from another thread.
+    pub fn cancel_handle(&self) -> TrixCancelHandle {
+        TrixCancelHandle {
+            handle: self.cancel_handle.clone(),
+        }
+    }
+
+    pub fn prepare(&self, sql: String) -> Result<TrixPrepared, TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        let stmt = session.prepare(&sql).map_err(|e| {
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Prepare)
+        })?;
+        let description = StatementDescription::from(stmt.describe());
+        Ok(TrixPrepared {
+            inner: RwLock::new(Some(stmt)),
+            description,
+        })
+    }
+
+    pub fn execute(&self, sql: String, params: Vec<FfiParam>) -> Result<TrixExecution, TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        let bound = Self::convert_params(params, dialect)?;
+        let execution = session
+            .execute_statement_ref(StatementRef::Sql(&sql), &bound)
+            .map_err(|e| {
+                let ctx = session.last_fault_context();
+                TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+            })?;
+        Self::build_execution(execution, dialect)
+    }
+
+    pub fn query(&self, sql: String, params: Vec<FfiParam>) -> Result<TrixCursor, TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        let bound = Self::convert_params(params, dialect)?;
+        let cursor = session
+            .query_statement_ref(StatementRef::Sql(&sql), &bound)
+            .map_err(|e| {
+                let ctx = session.last_fault_context();
+                TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+            })?;
+        Ok(TrixCursor::from_cursor(cursor, dialect))
+    }
+
+    pub fn execute_prepared(
+        &self,
+        stmt: &TrixPrepared,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixExecution, TrixError> {
+        let stmt_guard = stmt
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("prepared lock poisoned"))?;
+        let prepared = stmt_guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("prepared statement"))?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        let bound = Self::convert_params(params, dialect)?;
+        let execution = session
+            .execute_prepared_bound(prepared, &bound)
+            .map_err(|e| {
+                let ctx = session.last_fault_context();
+                TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+            })?;
+        Self::build_execution(execution, dialect)
+    }
+
+    pub fn query_prepared(
+        &self,
+        stmt: &TrixPrepared,
+        params: Vec<FfiParam>,
+    ) -> Result<TrixCursor, TrixError> {
+        let stmt_guard = stmt
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("prepared lock poisoned"))?;
+        let prepared = stmt_guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("prepared statement"))?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        let bound = Self::convert_params(params, dialect)?;
+        let cursor = session
+            .query_prepared_bound(prepared, &bound)
+            .map_err(|e| {
+                let ctx = session.last_fault_context();
+                TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+            })?;
+        Ok(TrixCursor::from_cursor(cursor, dialect))
+    }
+
+    pub fn execute_batch_prepared(
+        &self,
+        stmt: &TrixPrepared,
+        rows: Vec<ParamRow>,
+        atomic: bool,
+        chunk_size: u32,
+    ) -> Result<BatchOutcome, TrixError> {
+        let stmt_guard = stmt
+            .inner
+            .read()
+            .map_err(|_| TrixError::internal("prepared lock poisoned"))?;
+        let prepared = stmt_guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("prepared statement"))?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+
+        let mut converted = Vec::with_capacity(rows.len());
+        for row in rows {
+            converted.push(Ok(Self::convert_params(row.params, dialect)?));
+        }
+
+        let mode = if atomic {
+            BatchMode::atomic()
+        } else {
+            let chunk = NonZeroUsize::new(chunk_size.max(1) as usize).unwrap();
+            BatchMode::ChunkCommit { max_rows: chunk }
+        };
+
+        let result = session
+            .execute_many_bound_stream(prepared, converted, mode)
+            .map_err(|failure| {
+                let ctx = session.last_fault_context();
+                TrixError::from_batch_failure(failure, dialect, Some(ctx))
+            })?;
+        Ok(BatchOutcome {
+            affected: result.affected,
+            generated_id: result.generated_id,
+        })
+    }
+
+    pub fn commit(&self) -> Result<(), TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        session.commit().map_err(|e| {
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Commit)
+        })
+    }
+
+    pub fn rollback(&self) -> Result<(), TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        session.rollback().map_err(|e| {
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Rollback)
+        })
+    }
+
+    pub fn savepoint(&self, name: String) -> Result<(), TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        session.savepoint(&name).map_err(|e| {
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+        })
+    }
+
+    pub fn rollback_to_savepoint(&self, name: String) -> Result<(), TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        session.rollback_to_savepoint(&name).map_err(|e| {
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Rollback)
+        })
+    }
+
+    pub fn release_savepoint(&self, name: String) -> Result<(), TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        session.release_savepoint(&name).map_err(|e| {
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+        })
+    }
+
+    pub fn autocommit(&self) -> Result<bool, TrixError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        Ok(session.autocommit())
+    }
+
+    pub fn set_autocommit(&self, enabled: bool) -> Result<(), TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        session.set_autocommit(enabled);
+        Ok(())
+    }
+
+    pub fn set_read_only(&self, read_only: bool) -> Result<(), TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        session.set_read_only(read_only);
+        Ok(())
+    }
+
+    pub fn in_transaction(&self) -> Result<bool, TrixError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        Ok(session.in_transaction())
+    }
+
+    pub fn state(&self) -> Result<SessionStateSnapshot, TrixError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let cfg = session.config();
+        Ok(SessionStateSnapshot {
+            dialect: SqlDialect::from(cfg.dialect),
+            user: session.user().to_string(),
+            schema: session.current_schema().to_string(),
+            autocommit: session.autocommit(),
+            in_transaction: session.in_transaction(),
+            txn_state: TxnStateKind::from(session.transaction_state()),
+            warning_count: cfg.warning_count,
+            last_insert_id: cfg.last_insert_id,
+            row_count: cfg.row_count,
+        })
+    }
+
+    pub fn reset(&self) -> Result<(), TrixError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("session lock poisoned"))?;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("session"))?;
+        let dialect = session.config().dialect;
+        session.reset().map_err(|e| {
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+        })
+    }
+
+    pub fn release(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.take();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(dialect: SqlDialect) -> SessionOptions {
+        SessionOptions {
+            dialect,
+            schema: None,
+            user: None,
+            autocommit: Some(false),
+            read_only: false,
+            empty_string_as_null: None,
+            operator_budget_bytes: None,
+        }
+    }
+
+    #[test]
+    fn b1_bridge_vertical_slice_both_profiles_and_file_reopen() {
+        for (dialect, ddl, ins, sel) in [
+            (
+                SqlDialect::Oracle,
+                "CREATE TABLE people (id NUMBER PRIMARY KEY, name VARCHAR2(64))",
+                "INSERT INTO people (id, name) VALUES (:1, :2)",
+                "SELECT id, name FROM people WHERE id = :1",
+            ),
+            (
+                SqlDialect::MySql,
+                "CREATE TABLE people (id BIGINT PRIMARY KEY, name VARCHAR(64))",
+                "INSERT INTO people (id, name) VALUES (?, ?)",
+                "SELECT id, name FROM people WHERE id = ?",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("store").to_string_lossy().into_owned();
+
+            {
+                let db = TrixDatabase::open(db_path.clone()).unwrap();
+                let s = db.connect(opts(dialect)).unwrap();
+                s.execute(ddl.to_string(), vec![]).unwrap();
+
+                let insert_stmt = s.prepare(ins.to_string()).unwrap();
+                let select_stmt = s.prepare(sel.to_string()).unwrap();
+
+                // Insert row 1 with non-null name and row 2 with typed NULL
+                let r1 = s
+                    .execute_prepared(
+                        &insert_stmt,
+                        vec![
+                            FfiParam {
+                                value: FfiValue::Int64 { value: 1 },
+                                null_type: None,
+                            },
+                            FfiParam {
+                                value: FfiValue::Varchar {
+                                    value: "Alice".to_string(),
+                                },
+                                null_type: None,
+                            },
+                        ],
+                    )
+                    .unwrap();
+                let summary = r1.summary();
+                assert_eq!(summary.kind, OutcomeKind::Mutation);
+                assert_eq!(summary.mutation.unwrap().affected, 1);
+
+                s.execute_prepared(
+                    &insert_stmt,
+                    vec![
+                        FfiParam {
+                            value: FfiValue::Int64 { value: 2 },
+                            null_type: None,
+                        },
+                        FfiParam {
+                            value: FfiValue::Null,
+                            null_type: Some(SqlTypeTag::Varchar),
+                        },
+                    ],
+                )
+                .unwrap();
+
+                // Commit rows 1 and 2
+                s.commit().unwrap();
+
+                // Insert row 3 then roll back
+                s.execute_prepared(
+                    &insert_stmt,
+                    vec![
+                        FfiParam {
+                            value: FfiValue::Int64 { value: 3 },
+                            null_type: None,
+                        },
+                        FfiParam {
+                            value: FfiValue::Varchar {
+                                value: "Transient".to_string(),
+                            },
+                            null_type: None,
+                        },
+                    ],
+                )
+                .unwrap();
+                s.rollback().unwrap();
+
+                // Bind two different keys on one prepared handle
+                let c1 = s
+                    .query_prepared(
+                        &select_stmt,
+                        vec![FfiParam {
+                            value: FfiValue::Int64 { value: 1 },
+                            null_type: None,
+                        }],
+                    )
+                    .unwrap();
+                let b1 = c1.fetch(16, 65536).unwrap();
+                assert_eq!(b1.rows.len(), 1);
+                assert_eq!(
+                    b1.rows[0].values[1],
+                    FfiValue::Varchar {
+                        value: "Alice".to_string()
+                    }
+                );
+                c1.close_checked().unwrap();
+
+                let c2 = s
+                    .query_prepared(
+                        &select_stmt,
+                        vec![FfiParam {
+                            value: FfiValue::Int64 { value: 2 },
+                            null_type: None,
+                        }],
+                    )
+                    .unwrap();
+                let b2 = c2.fetch(16, 65536).unwrap();
+                assert_eq!(b2.rows.len(), 1);
+                assert_eq!(b2.rows[0].values[1], FfiValue::Null);
+                c2.close_checked().unwrap();
+
+                // Observe a structured error (duplicate PK)
+                let err = s
+                    .execute_prepared(
+                        &insert_stmt,
+                        vec![
+                            FfiParam {
+                                value: FfiValue::Int64 { value: 1 },
+                                null_type: None,
+                            },
+                            FfiParam {
+                                value: FfiValue::Varchar {
+                                    value: "Dup".to_string(),
+                                },
+                                null_type: None,
+                            },
+                        ],
+                    )
+                    .err()
+                    .expect("duplicate PK must fail");
+                assert_eq!(err.code, ErrorCode::UniqueViolation);
+                assert_eq!(err.sql_state, "23000");
+
+                insert_stmt.release();
+                select_stmt.release();
+                s.release();
+                db.close_checked().unwrap();
+            }
+
+            // Reopen file database and verify committed rows survived and rolled-back row did not
+            {
+                let db = TrixDatabase::open(db_path).unwrap();
+                let s = db.connect(opts(dialect)).unwrap();
+                let c = s
+                    .query("SELECT id, name FROM people ORDER BY id".to_string(), vec![])
+                    .unwrap();
+                let batch = c.fetch(16, 65536).unwrap();
+                assert_eq!(batch.rows.len(), 2);
+                assert_eq!(batch.rows[0].values[0], FfiValue::Int64 { value: 1 });
+                assert_eq!(batch.rows[1].values[0], FfiValue::Int64 { value: 2 });
+                assert_eq!(batch.rows[1].values[1], FfiValue::Null);
+                c.close_checked().unwrap();
+                s.release();
+                db.close_checked().unwrap();
+            }
+        }
+    }
+}

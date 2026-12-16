@@ -1,0 +1,13 @@
+[package]
+name = "trixdb_ffi"
+version = "0.1.0"
+description = "TrixDB embedded native bindings"
+license = "Apache-2.0"
+
+[targets.java]
+package = "io.trixdb.nativeffi"
+min_version = 17
+
+[targets.java.jvm]
+enabled = true
+output = "../../bindings/java/trixdb-native/generated"
