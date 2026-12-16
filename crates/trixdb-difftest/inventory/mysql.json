@@ -6126,7 +6126,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/temp.rs:1",
+          "ref": "crates/trixdb-engine/src/session.rs:284",
           "note": "source trace: map_temporary_scope maps create.temporary to TempTableScope; session temp_rows preserved across commit; DDL path still precommits generic DDL"
         }
       ],
@@ -6314,14 +6314,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-20-create-table-statement-15-2-5-temporary-table-problems",
-      "source_ref": "crates/trixdb-sql/src/session/temp.rs:1",
+      "source_ref": "crates/trixdb-engine/src/session.rs:284",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/temp.rs:1",
+          "ref": "crates/trixdb-engine/src/session.rs:284",
           "note": "source trace: Session temp_rows are preserved across commit and restored on ensure_txn; no reconnect protocol test in corpus"
         }
       ],
@@ -8413,7 +8413,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/transaction-management-set-autocommit-statement",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs:249",
+      "source_ref": "crates/trixdb-sql/src/session/txn.rs:69",
       "case_ids": [
         "dml::rollback_discards",
         "dml::commit_keeps",
@@ -8429,7 +8429,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/txn.rs:249",
+          "ref": "crates/trixdb-sql/src/session/txn.rs:69",
           "note": "source trace: apply_autocommit_values commits on enable then flips flag; effective_autocommit suspends in explicit scope; scoped @@session assignment bypasses apply branch"
         },
         {
@@ -8455,7 +8455,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/start-transaction-statement-set-transaction-statement-17-7-2-1-transaction-isolation-levels",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs:217",
+      "source_ref": "crates/trixdb-sql/src/session/txn.rs:40",
       "case_ids": [
         "transactions_visibility::start_transaction_read_only_rejects_write",
         "transactions_visibility::start_transaction_read_only_allows_read",
@@ -8470,7 +8470,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/txn.rs:217",
+          "ref": "crates/trixdb-sql/src/session/txn.rs:40",
           "note": "source trace: start_transaction accepts only ReadWrite; SET TRANSACTION supports ReadCommitted and (Oracle) Serializable/ReadOnly via strict_transaction_modes flag false for MySQL"
         },
         {
@@ -8670,14 +8670,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/commit-statement-rollback-statement-start-transaction-statement",
-      "source_ref": "crates/trixdb-sql/src/session/txn.rs:299",
+      "source_ref": "crates/trixdb-engine/src/session.rs:510",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/txn.rs:299",
+          "ref": "crates/trixdb-engine/src/session.rs:510",
           "note": "source trace: Parser may reject AND CHAIN modes; txn_state model handles basic commit/rollback/rollback-to-savepoint"
         },
         {
@@ -11316,7 +11316,7 @@
     {
       "id": "source-0123-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/temp.rs:1",
+      "ref": "crates/trixdb-engine/src/session.rs:284",
       "entry_ids": [
         "MY16.temporary_cleanup_and_reopen"
       ],
@@ -11866,7 +11866,7 @@
     {
       "id": "source-0178-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/txn.rs:249",
+      "ref": "crates/trixdb-sql/src/session/txn.rs:69",
       "entry_ids": [
         "MY26.autocommit_transitions"
       ],
@@ -11876,7 +11876,7 @@
     {
       "id": "source-0179-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/txn.rs:217",
+      "ref": "crates/trixdb-sql/src/session/txn.rs:40",
       "entry_ids": [
         "MY26.start_transaction_options"
       ],
@@ -11936,7 +11936,7 @@
     {
       "id": "source-0185-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/txn.rs:299",
+      "ref": "crates/trixdb-engine/src/session.rs:510",
       "entry_ids": [
         "MY26.completion_chained_and_failure_state"
       ],

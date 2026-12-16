@@ -21,6 +21,13 @@ fn invalidated_session_error(batch_id: Option<u64>) -> DbError {
     }
 }
 
+/// What a successful commit established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitSettlement {
+    /// False for in-memory storage and for relaxed redb durability.
+    pub durable: bool,
+}
+
 /// Session-owned state of one connection's transaction lifecycle.
 pub struct TransactionManager {
     pub txn_scope: TxnState,

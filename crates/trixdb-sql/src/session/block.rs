@@ -81,7 +81,7 @@ impl Session {
             self.function_output.clear_origin();
         }
         let (cancel, slot_guard) = match &outer {
-            Some(cancel) => (cancel.clone(), CancelSlotGuard(None)),
+            Some(cancel) => (cancel.clone(), CancelSlotGuard::none()),
             None => self.open_statement_cancel()?,
         };
         // A guarded scope must survive a failing block, so the block savepoint

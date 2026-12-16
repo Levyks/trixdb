@@ -7,7 +7,6 @@ mod block;
 pub mod execute;
 mod mysql_stmt;
 pub mod prepared;
-mod temp;
 pub mod txn;
 
 #[cfg(feature = "test-support")]
@@ -16,7 +15,7 @@ pub use admission::{AdmissionEvent, BatchPath};
 use admission::{Authorized, Permit};
 pub(crate) use execute::statement_kind_name;
 pub(crate) use prepared::TextCache;
-use txn::CommitSettlement;
+use trixdb_engine::transaction::CommitSettlement;
 
 use std::sync::Arc;
 
@@ -322,22 +321,7 @@ pub struct Session {
 
 
 
-pub(super) struct CancelSlotGuard(Option<trixdb_core::cancel::CancelHandle>);
-impl CancelSlotGuard {
-    /// Transfer cancellation ownership out of the statement boundary: used
-    /// when a streaming cursor escapes execute â€” the cursor's own guard
-    /// clears the slot (generation-matched) when IT drops instead.
-    pub(super) fn disarm(mut self) {
-        self.0 = None;
-    }
-}
-impl Drop for CancelSlotGuard {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.clear();
-        }
-    }
-}
+pub(super) use trixdb_engine::session::CancelSlotGuard;
 
 impl Session {
     /// Where the most recent statement failed, as far as its own multi-row
@@ -347,7 +331,7 @@ impl Session {
     /// Entry of every public statement-running call: whatever the call
     /// returns, it must not carry the previous failure's row.
     pub(super) fn begin_call(&mut self) {
-        self.core.last_fault_row = None;
+        self.core.begin_call();
     }
 
     pub fn last_fault_context(&self) -> trixdb_core::FaultContext {
@@ -359,7 +343,7 @@ impl Session {
 
     /// Current mutable session language/state (single owner, G12.A).
     pub fn config(&self) -> &LanguageState {
-        &self.core.language
+        self.core.config()
     }
 
     /// Invalidate every per-session compiled artifact after a binding-affecting
@@ -373,7 +357,7 @@ impl Session {
     /// Refuse statements that change data or definitions, including those
     /// reached from inside PL/SQL blocks.
     pub fn set_read_only(&mut self, read_only: bool) {
-        self.core.read_only = read_only;
+        self.core.set_read_only(read_only);
     }
 
     /// Run one client request under the caller's own token. Every statement
@@ -409,26 +393,14 @@ impl Session {
     pub(super) fn open_statement_cancel(
         &mut self,
     ) -> Result<(trixdb_core::cancel::Cancel, CancelSlotGuard), DbError> {
-        let request = self
-            .core.request_cancel
-            .as_ref()
-            .and_then(|cancel| Some((cancel.clone(), cancel.signal()?)));
-        let (cancel, signal) = match request {
-            Some(pair) => {
-                pair.0.check()?;
-                pair
-            }
-            None => trixdb_core::cancel::Cancel::new(),
-        };
-        self.core.cancel_handle.install(signal);
-        Ok((cancel, CancelSlotGuard(Some(self.core.cancel_handle.clone()))))
+        self.core.open_statement_cancel()
     }
 
     /// Cancellation handle for the in-flight statement. Cloning shares the
     /// same generation slot; cancelling between statements is a no-op, and a
     /// signal never reaches into a future statement.
     pub fn cancellation(&self) -> trixdb_core::cancel::CancelHandle {
-        self.core.cancel_handle.clone()
+        self.core.cancellation()
     }
 
     /// Replace this session's execution-path controls. Test-support only:
@@ -436,34 +408,29 @@ impl Session {
     /// identical; they are diagnostics, not tuning knobs.
     #[cfg(feature = "test-support")]
     pub fn set_plan_controls(&mut self, controls: crate::controls::PlanControls) {
-        let Some(instr) = std::sync::Arc::get_mut(&mut self.core.instrumentation) else {
-            panic!(
-                "cannot replace plan controls while a streaming cursor shares the instrumentation; drop the cursor first"
-            );
-        };
-        instr.controls = controls;
+        self.core.set_plan_controls(controls);
     }
 
     /// Current execution-path controls.
     #[cfg(feature = "test-support")]
     pub fn plan_controls(&self) -> crate::controls::PlanControls {
-        self.core.instrumentation.controls
+        self.core.plan_controls()
     }
 
     /// Counters of execution paths actually taken since the last reset.
     #[cfg(feature = "test-support")]
     pub fn plan_stats(&self) -> crate::controls::PlanStatsSnapshot {
-        self.core.instrumentation.stats.snapshot()
+        self.core.plan_stats()
     }
 
     /// Zero this session's execution counters.
     #[cfg(feature = "test-support")]
     pub fn reset_plan_stats(&mut self) {
-        self.core.instrumentation.stats.reset();
+        self.core.reset_plan_stats();
     }
 
     pub(super) fn effective_isolation(&self) -> IsolationLevel {
-        self.txn_manager.txn_isolation.unwrap_or(self.txn_manager.session_isolation)
+        self.core.effective_isolation(&self.txn_manager)
     }
 
     /// The isolation level the current (or next) transaction runs under.
@@ -487,107 +454,60 @@ impl Session {
         &self.txn_manager.txn_scope
     }
 
-    /// The active scope identity, if any. One session has at most one active
-    /// transaction scope; guards and SQL settlement refer to this same state.
+    /// The active scope identity, if any.
     pub fn active_scope_id(&self) -> Option<trixdb_core::ScopeId> {
-        match self.txn_manager.txn_scope {
-            trixdb_core::TxnState::Active { scope_id, .. } => Some(scope_id),
-            _ => None,
-        }
+        self.core.active_scope_id(&self.txn_manager)
     }
 
     /// Begin one explicit transaction scope for an owning guard (G18.B/C).
-    /// Returns the session's authoritative scope id. Refuses to begin while
-    /// any transaction scope is already active, in doubt or invalidated; the
-    /// caller's guard must commit or roll back this same scope.
     pub fn begin_explicit_transaction(&mut self) -> Result<trixdb_core::ScopeId, DbError> {
-        self.begin_call();
-        self.repair_pending_statement()?;
-        if !self.txn_manager.txn_scope.is_idle() || self.txn_manager.txn.is_some() {
-            return Err(DbError::Unsupported(
-                "cannot begin a Transaction guard while a transaction is already active".into(),
-            ));
-        }
-        self.enter_explicit_scope()?;
-        self.active_scope_id()
-            .ok_or_else(|| DbError::Internal("explicit scope did not become active".into()))
+        self.core
+            .begin_explicit_transaction(&mut self.txn_manager)
     }
 
-    /// Begin the explicit scope a transaction guard owns (G18.C). Until
-    /// [`Session::commit_guarded`] or [`Session::rollback_guarded`] settles
-    /// it, every other way of ending it is refused.
+    /// Begin the explicit scope a transaction guard owns (G18.C).
     pub fn begin_guarded_transaction(&mut self) -> Result<trixdb_core::ScopeId, DbError> {
-        let scope = self.begin_explicit_transaction()?;
-        self.txn_manager.guard_scope = Some(scope);
-        Ok(scope)
+        self.core
+            .begin_guarded_transaction(&mut self.txn_manager)
     }
 
-    /// Commit the guarded scope `scope`. An error that left the transaction
-    /// open keeps the scope guarded, so the guard can still roll it back.
+    /// Commit the guarded scope `scope`.
     pub fn commit_guarded(
         &mut self,
         scope: trixdb_core::ScopeId,
     ) -> Result<CommitSettlement, DbError> {
-        self.repair_pending_statement()?;
-        if self.active_scope_id() != Some(scope) {
-            return Err(DbError::Internal(
-                "the guarded transaction scope is no longer active".into(),
-            ));
-        }
-        self.txn_manager.guard_scope = None;
-        let outcome = self.commit_outcome();
-        if outcome.is_err() && self.in_transaction() {
-            self.txn_manager.guard_scope = Some(scope);
-        }
-        outcome
+        self.core
+            .commit_guarded(&self.engine, &mut self.txn_manager, scope)
     }
 
-    /// Roll back the guarded scope `scope`. A rollback that cannot complete
-    /// invalidates the session instead of leaving a half-undone transaction
-    /// usable. A scope that already ended is left alone.
+    /// Roll back the guarded scope `scope`.
     pub fn rollback_guarded(&mut self, scope: trixdb_core::ScopeId) -> Result<(), DbError> {
-        if self.txn_manager.guard_scope == Some(scope) {
-            self.txn_manager.guard_scope = None;
-        }
-        if self.active_scope_id().is_some_and(|active| active != scope) {
-            return Ok(());
-        }
-        let result = self.rollback();
-        if let Err(error) = &result {
-            self.invalidate(format!("guarded rollback failed: {error}"));
-        }
-        result
+        self.core
+            .rollback_guarded(&self.engine, &mut self.txn_manager, scope)
     }
 
     /// Fence the session after a cleanup that could not complete (G18.C).
     pub fn invalidate(&mut self, reason: impl Into<String>) {
-        self.txn_manager.txn_scope.mark_invalidated(reason);
+        self.core.invalidate(&mut self.txn_manager, reason);
     }
 
     /// Whether the active scope belongs to a transaction guard.
     pub(super) fn guarded(&self) -> bool {
-        self.txn_manager.guard_scope.is_some() && self.active_scope_id() == self.txn_manager.guard_scope
+        self.core.guarded(&self.txn_manager)
     }
 
     /// Refuse an attempt to end a guarded scope other than through its guard.
     pub(super) fn refuse_if_guarded(&self) -> Result<(), DbError> {
-        if self.guarded() {
-            return Err(DbError::Unsupported(
-                "the transaction is owned by a Transaction guard; COMMIT, ROLLBACK and \
-                 implicit-commit statements are refused until the guard settles it"
-                    .into(),
-            ));
-        }
-        Ok(())
+        self.core.refuse_if_guarded(&self.txn_manager)
     }
 
     /// Configured autocommit setting, without transaction or batch scope (D3.6).
     pub fn autocommit(&self) -> bool {
-        self.core.language.autocommit
+        self.core.business_autocommit()
     }
 
     /// Set whether statements commit implicitly when no explicit transaction guard is active (G18).
     pub fn set_autocommit(&mut self, enabled: bool) {
-        self.core.language.autocommit = enabled;
+        self.core.set_autocommit(enabled);
     }
 }

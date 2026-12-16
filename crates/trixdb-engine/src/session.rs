@@ -3,11 +3,19 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use std::sync::atomic::Ordering;
+
 use trixdb_core::cancel::{Cancel, CancelHandle};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_storage::ConflictKey;
+use trixdb_catalog::{
+    BUILTIN_ROLES, CatalogDiff, PrincipalKind, TempTableScope, ensure_namespace_registered,
+};
+use trixdb_core::{DbError, IdentityFault, IsolationLevel, ScopeId, TxnEvent, TxnState};
+use trixdb_storage::{ConflictKey, StatementFrameToken, Transaction, WriteOp};
 
 use crate::config::LanguageState;
+use crate::engine::{Engine, WriteAdmissionGuard};
+use crate::transaction::{CommitSettlement, TransactionManager};
 use crate::cursor::CursorRegistry;
 
 /// The identity a session was opened for.
@@ -63,5 +71,737 @@ impl SessionCore {
             request_cancel: None,
             read_only,
         }
+    }
+}
+
+
+/// Rows a session preserves in `ON COMMIT PRESERVE ROWS` temporary tables.
+pub type TempRows = BTreeMap<ConflictKey, Vec<u8>>;
+
+/// Clears the session cancellation slot on statement exit, matched by
+/// generation. Disarmed when a streaming cursor takes ownership instead.
+pub struct CancelSlotGuard(Option<CancelHandle>);
+
+impl CancelSlotGuard {
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelSlotGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.clear();
+        }
+    }
+}
+
+impl SessionCore {
+    /// Start a new public operation: the previous statement's fault row must
+    /// never survive into the next call.
+    pub fn begin_call(&mut self) {
+        self.last_fault_row = None;
+    }
+
+    pub fn config(&self) -> &LanguageState {
+        &self.language
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    pub fn cancellation(&self) -> CancelHandle {
+        self.cancel_handle.clone()
+    }
+
+    /// Open the cancellation generation of one statement and publish its
+    /// signal in the session slot. A caller-owned request token wins over a
+    /// fresh statement token so a break signalled before entry is preserved.
+    pub fn open_statement_cancel(
+        &mut self,
+    ) -> Result<(Cancel, CancelSlotGuard), DbError> {
+        let request = self.request_cancel.as_ref().and_then(|cancel| {
+            Some((cancel.clone(), cancel.signal()?))
+        });
+        let (cancel, signal) = match request {
+            Some((cancel, signal)) => {
+                cancel.check()?;
+                (cancel, signal)
+            }
+            None => Cancel::new(),
+        };
+        self.cancel_handle.install(signal);
+        Ok((cancel, CancelSlotGuard(Some(self.cancel_handle.clone()))))
+    }
+
+    pub fn business_autocommit(&self) -> bool {
+        self.language.autocommit
+    }
+
+    pub fn set_autocommit(&mut self, enabled: bool) {
+        self.language.autocommit = enabled;
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_plan_controls(&mut self, controls: trixdb_ir::controls::PlanControls) {
+        let Some(instr) = std::sync::Arc::get_mut(&mut self.instrumentation) else {
+            panic!(
+                "cannot replace plan controls while a streaming cursor shares the instrumentation; drop the cursor first"
+            );
+        };
+        instr.controls = controls;
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn plan_controls(&self) -> trixdb_ir::controls::PlanControls {
+        self.instrumentation.controls
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn plan_stats(&self) -> trixdb_ir::controls::PlanStatsSnapshot {
+        self.instrumentation.stats.snapshot()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn reset_plan_stats(&mut self) {
+        self.instrumentation.stats.reset();
+    }
+
+    pub fn refresh_user_id(&mut self, engine: &Engine) {
+        self.language.user_id = match self.identity {
+            SessionIdentity::Principal(id) => id,
+            _ => engine
+                .inner
+                .catalog
+                .pin()
+                .namespace_user_id(&self.language.user)
+                .unwrap_or(0),
+        };
+    }
+
+    /// Whether the session is a created user checked against its grants.
+    #[inline]
+    pub fn restricted(&self) -> bool {
+        matches!(self.identity, SessionIdentity::Principal(_))
+    }
+
+    /// The stable principal id of a principal session.
+    #[inline]
+    pub fn principal_id(&self) -> Option<u64> {
+        match self.identity {
+            SessionIdentity::Principal(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether the session's identity still is what it was opened for on the
+    /// committed catalog: a principal session needs that very principal (a
+    /// same-name recreate is another one), a development session needs its
+    /// name to still be unregistered. The embedded owner is always live.
+    pub fn identity_is_live(&self, engine: &Engine) -> bool {
+        match self.identity {
+            SessionIdentity::Owner => true,
+            SessionIdentity::Development => {
+                let catalog = engine.inner.catalog.pin();
+                let name = self.language.user.as_str();
+                name != "PUBLIC"
+                    && !BUILTIN_ROLES.iter().any(|(role, _)| *role == name)
+                    && catalog.principal(name).is_none()
+            }
+            SessionIdentity::Principal(id) => engine
+                .inner
+                .catalog
+                .pin()
+                .principal(&self.language.user)
+                .is_some_and(|principal| {
+                    principal.kind == PrincipalKind::User && principal.id == id
+                }),
+        }
+    }
+
+    /// The refusal of every statement and commit of a dead identity.
+    pub fn dead_identity_error(&self) -> DbError {
+        DbError::Identity(IdentityFault::PrincipalGone {
+            user: self.language.user.clone(),
+        })
+    }
+
+    /// [`Self::identity_is_live`] while holding shared schema admission.
+    /// Unrestricted owners skip the lock.
+    pub fn identity_is_live_under_admission(&self, engine: &Engine) -> bool {
+        if self.identity == SessionIdentity::Owner {
+            return true;
+        }
+        let _admission = engine.inner.schema_admission.read_owned();
+        self.identity_is_live(engine)
+    }
+
+    /// The one rule for a session whose identity is no longer live: a full
+    /// `ROLLBACK` is the only thing it can do; a commit, and any other
+    /// statement of any kind, rolls the open transaction back and is refused.
+    pub fn require_live_identity(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<(), DbError> {
+        if self.identity_is_live(engine) {
+            return Ok(());
+        }
+        let _ = txn_manager.rollback_state();
+        Err(self.dead_identity_error())
+    }
+
+    /// Make the rows this session preserved visible to a new transaction.
+    pub fn restore_temp_rows(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) {
+        if self.temp_rows.is_empty() {
+            return;
+        }
+        let catalog = engine.inner.catalog.pin();
+        let tables: BTreeMap<u32, TempTableScope> = catalog.temporary_tables().collect();
+        let table_set: std::collections::BTreeSet<u32> = tables.keys().copied().collect();
+        self.temp_rows.retain(|(_, key), _| {
+            key.first_chunk::<4>()
+                .is_some_and(|id| table_set.contains(&u32::from_be_bytes(*id)))
+        });
+        if let Some(txn) = txn_manager.txn.as_mut() {
+            for ((partition, key), value) in &self.temp_rows {
+                txn.put(*partition, key.clone(), value.clone());
+            }
+        }
+    }
+
+    /// Remove every temporary table write from `txn` before it commits and
+    /// return the rows the session preserves if the commit succeeds.
+    pub fn take_temp_writes(
+        &self,
+        engine: &Engine,
+        txn_manager: &TransactionManager,
+        txn: &mut Transaction,
+    ) -> TempRows {
+        let mut preserved = self.temp_rows.clone();
+        let mut tables: BTreeMap<u32, TempTableScope> =
+            engine.inner.catalog.pin().temporary_tables().collect();
+        if let Some(pinned) = &txn_manager.pinned_catalog {
+            tables.extend(pinned.temporary_tables());
+        }
+        for (table_id, scope) in tables {
+            let start_key = table_id.to_be_bytes().to_vec();
+            let end_key = (table_id + 1).to_be_bytes().to_vec();
+            let start: ConflictKey = (0, start_key.clone());
+            let end: ConflictKey = (0, end_key.clone());
+            let context = txn.context_mut();
+            let keys: Vec<Vec<u8>> = context
+                .write_buf
+                .get(&0)
+                .map(|part| part.range(start_key..end_key).map(|(key, _)| key.clone()).collect())
+                .unwrap_or_default();
+            if !keys.is_empty() {
+                let overlay = std::sync::Arc::make_mut(&mut context.write_buf);
+                for key in keys {
+                    let Some(write) = overlay.get_mut(&0).and_then(|part| part.remove(&key)) else {
+                        continue;
+                    };
+                    match write {
+                        WriteOp::Put(value) if scope == TempTableScope::PreserveRows => {
+                            preserved.insert((0, key), value);
+                        }
+                        _ => {
+                            preserved.remove(&(0, key));
+                        }
+                    }
+                }
+                if overlay.get(&0).is_some_and(|part| part.is_empty()) {
+                    overlay.remove(&0);
+                }
+            }
+            context
+                .conflict_keys
+                .retain(|key| *key < start || *key >= end);
+        }
+        preserved
+    }
+
+    pub fn merge_additive_partitions(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) {
+        let Some(pinned) = txn_manager.pinned_catalog.clone() else {
+            return;
+        };
+        let live = engine.inner.catalog.pin();
+        if let Some(merged) = pinned.merge_additive_partitions(&live) {
+            txn_manager.pinned_catalog = Some(Arc::new(merged));
+        }
+    }
+
+    pub fn ensure_txn(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<(), DbError> {
+        let began = txn_manager.begin_transaction(
+            &engine.inner.storage,
+            &engine.inner.catalog,
+            &engine.inner.schema_generation,
+        )?;
+        if began {
+            self.restore_temp_rows(engine, txn_manager);
+        }
+        Ok(())
+    }
+
+    pub fn mark_invalidated(&mut self, txn_manager: &mut TransactionManager, error: &DbError) {
+        txn_manager.mark_invalidated(error);
+    }
+
+    pub fn end_txn_scope(&mut self, txn_manager: &mut TransactionManager) {
+        txn_manager.end_txn_scope();
+    }
+
+    pub fn enter_implicit_scope(&mut self, txn_manager: &mut TransactionManager) {
+        txn_manager.enter_implicit_scope();
+    }
+
+    pub fn enter_explicit_scope(
+        &mut self,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<(), DbError> {
+        txn_manager.enter_explicit_scope()
+    }
+
+    pub fn repair_pending_statement(
+        &mut self,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<(), DbError> {
+        txn_manager.repair_pending_statement()
+    }
+
+    /// Effective autocommit: the configured flag suspended by an explicit
+    /// scope, a running batch or an anonymous block.
+    pub fn effective_autocommit(
+        &self,
+        txn_manager: &TransactionManager,
+    ) -> bool {
+        self.language.autocommit
+            && !txn_manager.txn_scope.is_explicit()
+            && txn_manager.batch_scope.is_none()
+            && self.block_cancel.is_none()
+    }
+
+    pub fn effective_isolation(&self, txn_manager: &TransactionManager) -> IsolationLevel {
+        txn_manager.txn_isolation.unwrap_or(txn_manager.session_isolation)
+    }
+
+    /// Whether the active scope belongs to a transaction guard.
+    pub fn guarded(&self, txn_manager: &TransactionManager) -> bool {
+        txn_manager.guard_scope.is_some()
+            && self.active_scope_id(txn_manager) == txn_manager.guard_scope
+    }
+
+    /// Refuse an attempt to end a guarded scope other than through its guard.
+    pub fn refuse_if_guarded(&self, txn_manager: &TransactionManager) -> Result<(), DbError> {
+        if self.guarded(txn_manager) {
+            return Err(DbError::Unsupported(
+                "the transaction is owned by a Transaction guard; COMMIT, ROLLBACK and \
+                 implicit-commit statements are refused until the guard settles it"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn active_scope_id(&self, txn_manager: &TransactionManager) -> Option<ScopeId> {
+        match txn_manager.txn_scope {
+            TxnState::Active { scope_id, .. } => Some(scope_id),
+            _ => None,
+        }
+    }
+
+    pub fn begin_explicit_transaction(
+        &mut self,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<ScopeId, DbError> {
+        self.begin_call();
+        txn_manager.repair_pending_statement()?;
+        if !txn_manager.txn_scope.is_idle() || txn_manager.txn.is_some() {
+            return Err(DbError::Unsupported(
+                "cannot begin a Transaction guard while a transaction is already active".into(),
+            ));
+        }
+        self.enter_explicit_scope(txn_manager)?;
+        self.active_scope_id(txn_manager)
+            .ok_or_else(|| DbError::Internal("explicit scope did not become active".into()))
+    }
+
+    pub fn begin_guarded_transaction(
+        &mut self,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<ScopeId, DbError> {
+        let scope = self.begin_explicit_transaction(txn_manager)?;
+        txn_manager.guard_scope = Some(scope);
+        Ok(scope)
+    }
+
+    pub fn commit_guarded(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        scope: ScopeId,
+    ) -> Result<CommitSettlement, DbError> {
+        txn_manager.repair_pending_statement()?;
+        if self.active_scope_id(txn_manager) != Some(scope) {
+            return Err(DbError::Internal(
+                "the guarded transaction scope is no longer active".into(),
+            ));
+        }
+        txn_manager.guard_scope = None;
+        let outcome = self.commit_outcome(engine, txn_manager);
+        if outcome.is_err() && txn_manager.txn.is_some() {
+            txn_manager.guard_scope = Some(scope);
+        }
+        outcome
+    }
+
+    pub fn rollback_guarded(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        scope: ScopeId,
+    ) -> Result<(), DbError> {
+        if txn_manager.guard_scope == Some(scope) {
+            txn_manager.guard_scope = None;
+        }
+        if self
+            .active_scope_id(txn_manager)
+            .is_some_and(|active| active != scope)
+        {
+            return Ok(());
+        }
+        let result = self.rollback(engine, txn_manager);
+        if let Err(error) = &result {
+            self.invalidate(txn_manager, format!("guarded rollback failed: {error}"));
+        }
+        result
+    }
+
+    pub fn invalidate(&mut self, txn_manager: &mut TransactionManager, reason: impl Into<String>) {
+        txn_manager.txn_scope.mark_invalidated(reason);
+    }
+
+    pub fn commit(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<(), DbError> {
+        self.commit_outcome(engine, txn_manager).map(|_| ())
+    }
+
+    /// Commit and report whether the successful commit is crash-durable.
+    pub fn commit_outcome(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<CommitSettlement, DbError> {
+        self.begin_call();
+        txn_manager.repair_pending_statement()?;
+        self.refuse_if_guarded(txn_manager)?;
+        txn_manager.txn_isolation = None;
+        txn_manager.txn_read_only = false;
+        let Some(mut txn) = txn_manager.txn.take() else {
+            let _ = txn_manager
+                .txn_scope
+                .apply_event(TxnEvent::CommitSettled);
+            txn_manager.pinned_catalog = None;
+            if !self.identity_is_live(engine) {
+                return Err(self.dead_identity_error());
+            }
+            return Ok(CommitSettlement {
+                durable: engine.inner.storage.ordinary_commits_durable(),
+            });
+        };
+        let preserved = self.take_temp_writes(engine, txn_manager, &mut txn);
+        txn_manager.pinned_catalog = None;
+        txn_manager.txn_scope.apply_event(TxnEvent::CommitStart {
+            commit_token: txn_manager.scope_seq,
+        })?;
+        let commit_result = self.commit_txn_inner(engine, txn_manager, txn);
+        match &commit_result {
+            Ok(()) => {
+                let _ = txn_manager
+                    .txn_scope
+                    .apply_event(TxnEvent::CommitSettled);
+                self.temp_rows = preserved;
+            }
+            Err(error)
+                if matches!(
+                    error,
+                    DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                ) =>
+            {
+                txn_manager.mark_invalidated(error);
+            }
+            Err(_) => {
+                let _ = txn_manager
+                    .txn_scope
+                    .apply_event(TxnEvent::CommitRolledBack);
+            }
+        }
+        commit_result?;
+        Ok(CommitSettlement {
+            durable: engine.inner.storage.ordinary_commits_durable(),
+        })
+    }
+
+    fn commit_txn_inner(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        txn: Transaction,
+    ) -> Result<(), DbError> {
+        let pending_churn = std::mem::take(&mut txn_manager.pending_stat_churn);
+        txn_manager.saved_stat_churn = None;
+        txn_manager.stat_savepoints.clear();
+        let has_work =
+            !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty();
+        if !has_work {
+            if !self.identity_is_live_under_admission(engine) {
+                txn.rollback();
+                return Err(self.dead_identity_error());
+            }
+            txn.commit()?;
+            return Ok(());
+        }
+        let read_admission = engine.inner.schema_admission.read_owned();
+        if !self.identity_is_live(engine) {
+            txn.rollback();
+            return Err(self.dead_identity_error());
+        }
+        let current = engine.inner.schema_generation.load(Ordering::Acquire);
+        if current != txn_manager.txn_generation {
+            txn.rollback();
+            return Err(DbError::SerializationConflict);
+        }
+        let diff = CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+        if diff.is_some() {
+            txn.rollback();
+            return Err(DbError::Internal(
+                "catalog writes reached the ordinary commit path; transaction discarded".into(),
+            ));
+        }
+        let stats_catalog = if pending_churn.is_empty() {
+            None
+        } else {
+            Some(engine.inner.catalog.pin())
+        };
+        let completion: trixdb_storage::CommitCompletion = Box::new(move || {
+            if let Some(catalog) = stats_catalog {
+                for (table_id, rows) in pending_churn {
+                    catalog.statistics().note_churn(table_id, rows);
+                }
+            }
+            drop(read_admission);
+        });
+        let waiter = txn.submit_commit(Some(completion))?;
+        txn_manager.pending_commit = Some(waiter);
+        let result = txn_manager
+            .pending_commit
+            .as_mut()
+            .expect("waiter installed")
+            .wait();
+        txn_manager.pending_commit = None;
+        result?;
+        Ok(())
+    }
+
+    /// Commit a private DDL transaction with its owned exclusive schema
+    /// admission. The guard moves into the publication hook so exclusion
+    /// covers validation through publication exactly.
+    pub fn commit_ddl_private(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        mut txn: Transaction,
+        admission: WriteAdmissionGuard,
+        destructive: bool,
+    ) -> Result<(), DbError> {
+        let preserved = self.take_temp_writes(engine, txn_manager, &mut txn);
+        let diff = CatalogDiff::from_write_buf(&txn.context().write_buf)?;
+        let catalog = engine.inner.catalog.as_ref().clone();
+        let schema_generation = engine.inner.schema_generation.clone();
+        let completion: trixdb_storage::CommitCompletion = Box::new(move || {
+            if let Some(diff) = diff {
+                catalog.publish_diff(diff);
+            }
+            if destructive {
+                schema_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            drop(admission);
+        });
+        let waiter = txn.submit_commit(Some(completion))?;
+        txn_manager.pending_commit = Some(waiter);
+        let result = txn_manager
+            .pending_commit
+            .as_mut()
+            .expect("waiter installed")
+            .wait();
+        txn_manager.pending_commit = None;
+        match &result {
+            Ok(_) => {
+                let _ = txn_manager
+                    .txn_scope
+                    .apply_event(TxnEvent::DdlPostcommit);
+                self.temp_rows = preserved;
+            }
+            Err(error)
+                if matches!(
+                    error,
+                    DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
+                ) =>
+            {
+                txn_manager.mark_invalidated(error);
+            }
+            Err(_) => {
+                let _ = txn_manager
+                    .txn_scope
+                    .apply_event(TxnEvent::CommitRolledBack);
+            }
+        }
+        result?;
+        Ok(())
+    }
+
+    pub fn rollback(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<(), DbError> {
+        let _ = engine;
+        self.begin_call();
+        self.refuse_if_guarded(txn_manager)?;
+        self.rollback_scope(txn_manager)
+    }
+
+    pub fn rollback_scope(&mut self, txn_manager: &mut TransactionManager) -> Result<(), DbError> {
+        txn_manager.rollback_state()
+    }
+
+    pub fn savepoint(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        name: &str,
+    ) -> Result<(), DbError> {
+        self.begin_call();
+        txn_manager.repair_pending_statement()?;
+        self.ensure_txn(engine, txn_manager)?;
+        txn_manager.savepoint(name)
+    }
+
+    pub fn rollback_to_savepoint(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        name: &str,
+    ) -> Result<(), DbError> {
+        self.begin_call();
+        txn_manager.repair_pending_statement()?;
+        self.ensure_txn(engine, txn_manager)?;
+        let result = txn_manager.rollback_to_savepoint(name);
+        if let Err(error) = result {
+            self.invalidate(txn_manager, format!("savepoint rollback failed: {error}"));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn release_savepoint(
+        &mut self,
+        txn_manager: &mut TransactionManager,
+        name: &str,
+    ) -> Result<(), DbError> {
+        self.begin_call();
+        txn_manager.repair_pending_statement()?;
+        self.release_savepoint_inner(txn_manager, name)
+    }
+
+    pub fn release_savepoint_inner(
+        &mut self,
+        txn_manager: &mut TransactionManager,
+        name: &str,
+    ) -> Result<(), DbError> {
+        let result = txn_manager.release_savepoint(name);
+        if let Err(error) = result {
+            self.invalidate(txn_manager, format!("savepoint release failed: {error}"));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// A statement was refused after it had opened the transaction it would
+    /// have run in. Remove that transaction again without touching settings
+    /// chosen before the statement or a transaction that was already open.
+    pub fn discard_opened_transaction(
+        &mut self,
+        txn_manager: &mut TransactionManager,
+        was_idle: bool,
+    ) {
+        if !was_idle {
+            return;
+        }
+        txn_manager.pending_statement_frame = None;
+        txn_manager.pinned_catalog = None;
+        txn_manager.pending_stat_churn.clear();
+        txn_manager.saved_stat_churn = None;
+        txn_manager.stat_savepoints.clear();
+        if !self.guarded(txn_manager) {
+            txn_manager.end_txn_scope();
+        }
+        if let Some(txn) = txn_manager.txn.take() {
+            txn.rollback();
+        }
+    }
+
+    /// Register the session's namespace in storage, once. Never in a
+    /// read-only session.
+    pub fn register_namespace(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<(), DbError> {
+        let _ = txn_manager;
+        if self.read_only
+            || self.namespace_ensured.as_deref() == Some(self.language.schema.as_str())
+        {
+            return Ok(());
+        }
+        ensure_namespace_registered(
+            &engine.inner.storage,
+            &engine.inner.catalog,
+            &self.language.schema,
+        )?;
+        self.namespace_ensured = Some(self.language.schema.clone());
+        self.refresh_user_id(engine);
+        Ok(())
+    }
+
+    /// Statement frame token helper for engine-owned prepared execution.
+    pub fn start_statement_frame(
+        &self,
+        txn_manager: &mut TransactionManager,
+    ) -> Option<StatementFrameToken> {
+        txn_manager
+            .txn
+            .as_mut()
+            .map(|txn| txn.push_statement_frame())
     }
 }

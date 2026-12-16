@@ -43,5 +43,7 @@ pub use db_upgrade::{
 };
 pub use dialect::fold_unquoted;
 pub use prepared::{Prepared, PreparedArtifacts, PreparedInner, StatementRef};
+pub use session::{CancelSlotGuard, SessionCore, SessionIdentity, TempRows};
+pub use transaction::{CommitSettlement, TransactionManager};
 pub use trixdb_executor::spill::SpillPolicy;
 pub use trixdb_compiler_port as compiler_port;

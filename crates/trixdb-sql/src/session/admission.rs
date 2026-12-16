@@ -253,24 +253,7 @@ impl super::Session {
     /// name to still be unregistered. The embedded owner is always live and
     /// costs one comparison.
     pub(super) fn identity_is_live(&self) -> bool {
-        match self.core.identity {
-            SessionIdentity::Owner => true,
-            SessionIdentity::Development => self
-                .engine
-                .inner
-                .catalog
-                .pin()
-                .grantee_id(&self.core.language.user)
-                .is_none(),
-            SessionIdentity::Principal(_) => self
-                .subject()
-                .is_some_and(|who| who.principal(&self.engine.inner.catalog.pin()).is_some()),
-        }
-    }
-
-    /// The refusal of every statement and commit of a dead identity.
-    pub(super) fn dead_identity_error(&self) -> DbError {
-        crate::rights::no_longer_exists(&self.core.language.user)
+        self.core.identity_is_live(&self.engine)
     }
 
     /// The one rule for a session whose identity is no longer live: a full
@@ -280,11 +263,8 @@ impl super::Session {
     /// its locks - and is refused with [`Session::dead_identity_error`].
     /// Open cursors keep the snapshot they froze and can still be fetched.
     pub(super) fn require_live_identity(&mut self) -> Result<(), DbError> {
-        if self.identity_is_live() {
-            return Ok(());
-        }
-        let _ = self.rollback_scope();
-        Err(self.dead_identity_error())
+        self.core
+            .require_live_identity(&self.engine, &mut self.txn_manager)
     }
 
     /// Whose privileges the next statement of this session is checked
@@ -611,21 +591,8 @@ impl super::Session {
     /// isolation) are kept. A transaction that was open before the statement
     /// is not touched.
     pub(super) fn discard_opened_transaction(&mut self, was_idle: bool) {
-        if !was_idle {
-            return;
-        }
-        self.txn_manager.pending_statement_frame = None;
-        self.txn_manager.pinned_catalog = None;
-        self.txn_manager.pending_stat_churn.clear();
-        self.txn_manager.saved_stat_churn = None;
-        self.txn_manager.stat_savepoints.clear();
-        // A guarded scope was opened by the guard, not by this statement.
-        if !self.guarded() {
-            self.end_txn_scope();
-        }
-        if let Some(txn) = self.txn_manager.txn.take() {
-            txn.rollback();
-        }
+        self.core
+            .discard_opened_transaction(&mut self.txn_manager, was_idle);
     }
 
     /// Register the session's namespace in storage, once. Never in a read-only
@@ -637,22 +604,17 @@ impl super::Session {
         {
             return Ok(());
         }
-        if self
+        let needs_note = self
             .engine
             .catalog()
             .pin()
             .namespace_user_id(&self.core.language.schema)
-            .is_none()
-        {
+            .is_none();
+        self.core
+            .register_namespace(&self.engine, &mut self.txn_manager)?;
+        if needs_note {
             self.note(AdmissionEvent::NamespaceWrite);
         }
-        crate::catalog::ensure_namespace_registered(
-            self.engine.storage(),
-            self.engine.catalog(),
-            &self.core.language.schema,
-        )?;
-        self.core.namespace_ensured = Some(self.core.language.schema.clone());
-        self.refresh_user_id();
         Ok(())
     }
 
@@ -660,16 +622,7 @@ impl super::Session {
     /// the id it was opened for; other sessions read the id the catalog
     /// registered for their user name, which never changes while it exists.
     pub(crate) fn refresh_user_id(&mut self) {
-        self.core.language.user_id = match self.principal_id() {
-            Some(id) => id,
-            None => self
-                .engine
-                .inner
-                .catalog
-                .pin()
-                .namespace_user_id(&self.core.language.user)
-                .unwrap_or(0),
-        };
+        self.core.refresh_user_id(&self.engine);
     }
 }
 

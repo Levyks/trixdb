@@ -935,7 +935,7 @@ impl Session {
             self.function_output.clear_origin();
         }
         let (cancel, slot_guard) = match self.core.block_cancel.clone() {
-            Some(cancel) => (cancel, CancelSlotGuard(None)),
+            Some(cancel) => (cancel, CancelSlotGuard::none()),
             None => self.open_statement_cancel()?,
         };
         // Stable namespace identity: the session schema is registered once
