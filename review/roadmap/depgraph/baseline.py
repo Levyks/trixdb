@@ -20,10 +20,12 @@ from . import enforce
 
 # Highest baseline epoch this code accepts. Raising it is a reviewed code change:
 # a file that carries a higher epoch fails, whatever reason it gives.
-# Epoch 5 was the hand-edited G08.C closure reset; epoch 6 reconciles the
+# Epoch 5 was the hand-edited G08.C closure reset; epoch 6 reconciled the
 # rules and exception set with the post-refactor workspace after that reset was
-# deliberately reopened in 6adc06f.
-PERMITTED_EPOCH = 6
+# deliberately reopened in 6adc06f. Epoch 7 records the consolidation of the
+# legacy trixdb-sql package into trixdb-engine and the resulting exception path
+# updates.
+PERMITTED_EPOCH = 7
 
 # Historical commits that deliberately lowered the epoch to reopen a ratchet.
 # They are named explicitly so an ordinary epoch regression still fails.

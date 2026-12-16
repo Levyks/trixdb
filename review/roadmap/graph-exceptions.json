@@ -3,8 +3,8 @@
  "purpose": "Legacy dependency-rule exceptions (ROADMAP.md#architecture). Exact edges only. The count may only shrink; every entry must be deleted before release.",
  "g42_requirement": "G42 runs the graph check with no exceptions: this file must be empty then.",
  "max": {
-  "package-edge": 4,
-  "external-dependency": 0,
+  "package-edge": 0,
+  "external-dependency": 1,
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
@@ -16,13 +16,22 @@
  },
  "exceptions": [
   {
+   "id": "external-dependency:trixdb-engine->sqlparser",
+   "category": "external-dependency",
+   "from": "trixdb-engine",
+   "to": "sqlparser",
+   "owner_goal": "G17",
+   "removal_milestone": "G17 complete: remaining cross-component references removed",
+   "reason": "parser crate below the compiler (component engine)"
+  },
+  {
    "id": "module-edge:account->config",
    "category": "module-edge",
    "from": "account",
    "to": "config",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/account.rs"
+    "crates/trixdb-engine/src/account.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -35,7 +44,7 @@
    "to": "ddl",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/account.rs"
+    "crates/trixdb-engine/src/account.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -48,7 +57,7 @@
    "to": "password",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/account.rs"
+    "crates/trixdb-engine/src/account.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -61,7 +70,7 @@
    "to": "security",
    "sites": 4,
    "files": [
-    "crates/trixdb-sql/src/account.rs"
+    "crates/trixdb-engine/src/account.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -74,7 +83,7 @@
    "to": "catalog_scope",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/constraints.rs"
+    "crates/trixdb-engine/src/constraints.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -87,7 +96,7 @@
    "to": "config",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/constraints.rs"
+    "crates/trixdb-engine/src/constraints.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -100,7 +109,7 @@
    "to": "definitions",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/constraints.rs"
+    "crates/trixdb-engine/src/constraints.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -113,7 +122,7 @@
    "to": "dml",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/constraints.rs"
+    "crates/trixdb-engine/src/constraints.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: plans compile to reusable programs and no plan type names executor objects",
@@ -126,7 +135,7 @@
    "to": "planner",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/constraints.rs"
+    "crates/trixdb-engine/src/constraints.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
@@ -139,7 +148,7 @@
    "to": "rights",
    "sites": 4,
    "files": [
-    "crates/trixdb-sql/src/constraints.rs"
+    "crates/trixdb-engine/src/constraints.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -152,7 +161,7 @@
    "to": "stored_text",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/constraints.rs"
+    "crates/trixdb-engine/src/constraints.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -165,7 +174,7 @@
    "to": "catalog_scope",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -178,7 +187,7 @@
    "to": "config",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -191,7 +200,7 @@
    "to": "definitions",
    "sites": 6,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -204,7 +213,7 @@
    "to": "mutation_program",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -217,7 +226,7 @@
    "to": "parser",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
@@ -230,7 +239,7 @@
    "to": "planner",
    "sites": 9,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
@@ -243,7 +252,7 @@
    "to": "planner::bind",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
@@ -256,7 +265,7 @@
    "to": "rights",
    "sites": 12,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -269,7 +278,7 @@
    "to": "routine",
    "sites": 5,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -282,7 +291,7 @@
    "to": "subquery_runner",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -295,7 +304,7 @@
    "to": "trigger",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -308,7 +317,7 @@
    "to": "expr::bind",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
+    "crates/trixdb-engine/src/expr/mod.rs"
    ],
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
@@ -321,7 +330,7 @@
    "to": "planner",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
+    "crates/trixdb-engine/src/expr/mod.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
@@ -334,7 +343,7 @@
    "to": "config",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/expr/bind.rs"
+    "crates/trixdb-engine/src/expr/bind.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -347,7 +356,7 @@
    "to": "dialect",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/ident.rs"
+    "crates/trixdb-engine/src/ident.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: parser-independent typed relational IR",
@@ -360,7 +369,7 @@
    "to": "mutation_program",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/parser.rs"
+    "crates/trixdb-engine/src/parser.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -373,8 +382,8 @@
    "to": "catalog_scope",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/planner/access_path.rs",
-    "crates/trixdb-sql/src/planner/mod.rs"
+    "crates/trixdb-engine/src/planner/access_path.rs",
+    "crates/trixdb-engine/src/planner/mod.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -387,10 +396,10 @@
    "to": "config",
    "sites": 4,
    "files": [
-    "crates/trixdb-sql/src/planner/compiled.rs",
-    "crates/trixdb-sql/src/planner/direct.rs",
-    "crates/trixdb-sql/src/planner/mod.rs",
-    "crates/trixdb-sql/src/planner/program.rs"
+    "crates/trixdb-engine/src/planner/compiled.rs",
+    "crates/trixdb-engine/src/planner/direct.rs",
+    "crates/trixdb-engine/src/planner/mod.rs",
+    "crates/trixdb-engine/src/planner/program.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -403,7 +412,7 @@
    "to": "ddl",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/planner/mod.rs"
+    "crates/trixdb-engine/src/planner/mod.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -416,10 +425,10 @@
    "to": "planner::bind",
    "sites": 4,
    "files": [
-    "crates/trixdb-sql/src/planner/compiled.rs",
-    "crates/trixdb-sql/src/planner/direct.rs",
-    "crates/trixdb-sql/src/planner/program.rs",
-    "crates/trixdb-sql/src/planner/subquery.rs"
+    "crates/trixdb-engine/src/planner/compiled.rs",
+    "crates/trixdb-engine/src/planner/direct.rs",
+    "crates/trixdb-engine/src/planner/program.rs",
+    "crates/trixdb-engine/src/planner/subquery.rs"
    ],
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
@@ -432,7 +441,7 @@
    "to": "planner::recursive",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/planner/compiled.rs"
+    "crates/trixdb-engine/src/planner/compiled.rs"
    ],
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
@@ -445,9 +454,9 @@
    "to": "planner::semijoin",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/planner/access_path.rs",
-    "crates/trixdb-sql/src/planner/compiled.rs",
-    "crates/trixdb-sql/src/planner/subquery.rs"
+    "crates/trixdb-engine/src/planner/access_path.rs",
+    "crates/trixdb-engine/src/planner/compiled.rs",
+    "crates/trixdb-engine/src/planner/subquery.rs"
    ],
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
@@ -460,7 +469,7 @@
    "to": "rights",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/planner/mod.rs"
+    "crates/trixdb-engine/src/planner/mod.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -473,7 +482,7 @@
    "to": "routine",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/planner/subquery.rs"
+    "crates/trixdb-engine/src/planner/subquery.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -486,7 +495,7 @@
    "to": "rowstore",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/planner/direct.rs"
+    "crates/trixdb-engine/src/planner/direct.rs"
    ],
    "owner_goal": "G17",
    "removal_milestone": "G17 complete: one mutation pipeline owns row, index and constraint enforcement",
@@ -499,8 +508,8 @@
    "to": "session",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/planner/program.rs",
-    "crates/trixdb-sql/src/planner/subquery.rs"
+    "crates/trixdb-engine/src/planner/program.rs",
+    "crates/trixdb-engine/src/planner/subquery.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -513,7 +522,7 @@
    "to": "subquery_runner",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/planner/subquery.rs"
+    "crates/trixdb-engine/src/planner/subquery.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -526,7 +535,7 @@
    "to": "sysrel",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/planner/compiled.rs"
+    "crates/trixdb-engine/src/planner/compiled.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -539,7 +548,7 @@
    "to": "catalog_scope",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/planner/bind.rs"
+    "crates/trixdb-engine/src/planner/bind.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -552,7 +561,7 @@
    "to": "config",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/planner/bind.rs"
+    "crates/trixdb-engine/src/planner/bind.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -565,7 +574,7 @@
    "to": "definitions",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/planner/bind.rs"
+    "crates/trixdb-engine/src/planner/bind.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -578,7 +587,7 @@
    "to": "planner",
    "sites": 14,
    "files": [
-    "crates/trixdb-sql/src/planner/bind.rs"
+    "crates/trixdb-engine/src/planner/bind.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
@@ -591,7 +600,7 @@
    "to": "routine",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/planner/bind.rs"
+    "crates/trixdb-engine/src/planner/bind.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -604,7 +613,7 @@
    "to": "planner",
    "sites": 6,
    "files": [
-    "crates/trixdb-sql/src/planner/recursive.rs"
+    "crates/trixdb-engine/src/planner/recursive.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
@@ -617,7 +626,7 @@
    "to": "planner",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/planner/rewrite.rs"
+    "crates/trixdb-engine/src/planner/rewrite.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
@@ -630,7 +639,7 @@
    "to": "catalog_scope",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/planner/semijoin.rs"
+    "crates/trixdb-engine/src/planner/semijoin.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -643,7 +652,7 @@
    "to": "planner",
    "sites": 8,
    "files": [
-    "crates/trixdb-sql/src/planner/semijoin.rs"
+    "crates/trixdb-engine/src/planner/semijoin.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
@@ -656,7 +665,7 @@
    "to": "prepared",
    "sites": 4,
    "files": [
-    "crates/trixdb-sql/src/session/mysql_stmt.rs"
+    "crates/trixdb-engine/src/session/mysql_stmt.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -669,7 +678,7 @@
    "to": "session",
    "sites": 2,
    "files": [
-    "crates/trixdb-sql/src/session/mysql_stmt.rs"
+    "crates/trixdb-engine/src/session/mysql_stmt.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -682,7 +691,7 @@
    "to": "catalog_scope",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/upsert.rs"
+    "crates/trixdb-engine/src/upsert.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -695,7 +704,7 @@
    "to": "config",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/upsert.rs"
+    "crates/trixdb-engine/src/upsert.rs"
    ],
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
@@ -708,7 +717,7 @@
    "to": "planner",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/upsert.rs"
+    "crates/trixdb-engine/src/upsert.rs"
    ],
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
@@ -721,7 +730,7 @@
    "to": "sqlparser",
    "sites": 5,
    "files": [
-    "crates/trixdb-sql/src/constraints.rs"
+    "crates/trixdb-engine/src/constraints.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
@@ -734,7 +743,7 @@
    "to": "sqlparser",
    "sites": 14,
    "files": [
-    "crates/trixdb-sql/src/dialect/mod.rs"
+    "crates/trixdb-engine/src/dialect/mod.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
@@ -747,7 +756,7 @@
    "to": "sqlparser",
    "sites": 22,
    "files": [
-    "crates/trixdb-sql/src/dml.rs"
+    "crates/trixdb-engine/src/dml.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
@@ -760,7 +769,7 @@
    "to": "sqlparser",
    "sites": 1,
    "files": [
-    "crates/trixdb-sql/src/expr/mod.rs"
+    "crates/trixdb-engine/src/expr/mod.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
@@ -773,7 +782,7 @@
    "to": "sqlparser",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/ident.rs"
+    "crates/trixdb-engine/src/ident.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
@@ -786,7 +795,7 @@
    "to": "sqlparser",
    "sites": 6,
    "files": [
-    "crates/trixdb-sql/src/partition.rs"
+    "crates/trixdb-engine/src/partition.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
@@ -799,10 +808,10 @@
    "to": "sqlparser",
    "sites": 27,
    "files": [
-    "crates/trixdb-sql/src/planner/direct.rs",
-    "crates/trixdb-sql/src/planner/mod.rs",
-    "crates/trixdb-sql/src/planner/program.rs",
-    "crates/trixdb-sql/src/planner/subquery.rs"
+    "crates/trixdb-engine/src/planner/direct.rs",
+    "crates/trixdb-engine/src/planner/mod.rs",
+    "crates/trixdb-engine/src/planner/program.rs",
+    "crates/trixdb-engine/src/planner/subquery.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
@@ -815,54 +824,18 @@
    "to": "sqlparser",
    "sites": 3,
    "files": [
-    "crates/trixdb-sql/src/upsert.rs"
+    "crates/trixdb-engine/src/upsert.rs"
    ],
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
    "reason": "executor -> external"
-  },
-  {
-   "id": "package-edge:trixdb->trixdb-sql",
-   "category": "package-edge",
-   "from": "trixdb",
-   "to": "trixdb-sql",
-   "owner_goal": "G17",
-   "removal_milestone": "G17 complete: trixdb-sql forwarding is reduced to trixdb-engine and every caller is migrated",
-   "reason": "transitive: trixdb -> trixdb-engine -> trixdb-sql"
-  },
-  {
-   "id": "package-edge:trixdb-engine->trixdb-sql",
-   "category": "package-edge",
-   "from": "trixdb-engine",
-   "to": "trixdb-sql",
-   "owner_goal": "G17",
-   "removal_milestone": "G17 complete: trixdb-sql forwarding is reduced to trixdb-engine and every caller is migrated",
-   "reason": "engine -> sql-monolith is not an allowed edge"
-  },
-  {
-   "id": "package-edge:trixdb-server-mysql->trixdb-sql",
-   "category": "package-edge",
-   "from": "trixdb-server-mysql",
-   "to": "trixdb-sql",
-   "owner_goal": "G17",
-   "removal_milestone": "G17 complete: trixdb-sql forwarding is reduced to trixdb-engine and every caller is migrated",
-   "reason": "transitive: trixdb-server-mysql -> trixdb-engine -> trixdb-sql"
-  },
-  {
-   "id": "package-edge:trixdb-server-tns->trixdb-sql",
-   "category": "package-edge",
-   "from": "trixdb-server-tns",
-   "to": "trixdb-sql",
-   "owner_goal": "G17",
-   "removal_milestone": "G17 complete: trixdb-sql forwarding is reduced to trixdb-engine and every caller is migrated",
-   "reason": "transitive: trixdb-server-tns -> trixdb-engine -> trixdb-sql"
   }
  ],
- "epoch": 6,
+ "epoch": 7,
  "resets": [
   {
-   "epoch": 6,
-   "reason": "Reconcile the legacy exception baseline with the post-refactor workspace after the epoch-4/5 history was reopened in 6adc06f. Rules enumerate the reviewed facade public surface and vendored path crates; chrono's system-zone/wasm clock feature and the lower-layer random/getrandom path are removed from the production closure. Remaining entries are exact live legacy violations (engine->sql monolith and unresolved module ownership mappings/cross-component module imports) and continue to shrink."
+   "epoch": 7,
+   "reason": "Consolidate the legacy trixdb-sql runtime implementation into trixdb-engine and leave trixdb-sql as a compatibility re-export for existing tests/bench tools. Removes all package-edge exceptions; updates module exception file paths to crates/trixdb-engine/src and adds one external-dependency exception for the parser modules still physically inside engine pending frontend extraction."
   }
  ]
 }

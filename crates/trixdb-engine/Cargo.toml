@@ -4,13 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Production database engine: sessions, access control, transaction lifecycle, definition contexts, and unified execution for TrixDB"
+description = "Production database engine: sessions, access control, transaction lifecycle, definition contexts, parsing, planning and unified execution for TrixDB"
 
 [features]
 default = []
-redb = ["trixdb-storage/redb", "trixdb-sql/redb"]
-test-support = ["trixdb-sql/test-support"]
-join-profile = ["trixdb-sql/join-profile"]
+redb = ["trixdb-storage/redb"]
+test-support = [
+    "trixdb-core/test-support",
+    "trixdb-executor/test-support",
+    "trixdb-rowstore/test-support",
+]
+join-profile = ["trixdb-storage/join-profile"]
 
 [dependencies]
 trixdb-core.workspace = true
@@ -23,4 +27,23 @@ trixdb-planner.workspace = true
 trixdb-executor.workspace = true
 trixdb-dialect-oracle.workspace = true
 trixdb-dialect-mysql.workspace = true
-trixdb-sql.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+pbkdf2.workspace = true
+rand.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+regex = "1"
+postcard.workspace = true
+serde.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+# Per-instance commit fault injection for the bootstrap atomicity test.
+trixdb-storage = { workspace = true, features = ["fault-injection"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

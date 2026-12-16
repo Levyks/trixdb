@@ -23,12 +23,12 @@ use std::path::{Path, PathBuf};
 /// only goes down, so a new vendor-numbered constructor cannot be used from
 /// these modules unnoticed.
 const RAISE_USERS: &[(&str, usize)] = &[
-    ("trixdb-sql/src/ddl.rs", 3),
-    ("trixdb-sql/src/account.rs", 1),
-    ("trixdb-sql/src/session/admission.rs", 1),
-    ("trixdb-sql/src/session/block.rs", 1),
-    ("trixdb-sql/src/session/execute.rs", 2),
-    ("trixdb-sql/src/session/mysql_stmt.rs", 3),
+    ("trixdb-engine/src/ddl.rs", 3),
+    ("trixdb-engine/src/account.rs", 1),
+    ("trixdb-engine/src/session/admission.rs", 1),
+    ("trixdb-engine/src/session/block.rs", 1),
+    ("trixdb-engine/src/session/execute.rs", 2),
+    ("trixdb-engine/src/session/mysql_stmt.rs", 3),
 ];
 
 fn crates_dir() -> PathBuf {

@@ -1,47 +1,5 @@
-//! SQL parser, binder, planner, executor, catalog, and partitioning.
+//! Compatibility surface for tests and the benchmark workspace. The engine
+//! implementation lives in `trixdb-engine`; new callers use the engine or the
+//! `trixdb` facade directly.
 
-pub use trixdb_catalog::catalog;
-pub use trixdb_catalog::catalog_codec;
-pub use trixdb_catalog::upgrade;
-pub use trixdb_ir as ir;
-pub use trixdb_ir::controls;
-pub use trixdb_rowstore::keyutil;
-
-pub mod auth;
-pub mod account;
-pub mod catalog_scope;
-pub use catalog_scope::CatalogScope;
-pub mod password;
-pub mod config;
-#[cfg(feature = "test-support")]
-pub mod consistency;
-pub mod constraints;
-pub mod ddl;
-pub mod dialect;
-pub mod dml;
-pub mod expr;
-pub mod ident;
-mod mutation_program;
-mod definitions;
-pub mod parser;
-pub mod partition;
-pub mod planner;
-pub mod prepared;
-pub mod rowstore;
-pub mod seqproj;
-pub mod session;
-pub mod statistics;
-mod stored_text;
-pub mod subquery_runner;
-pub mod rights;
-pub(crate) mod routine;
-pub(crate) mod trigger;
-mod upsert;
-pub mod values;
-pub mod security;
-pub mod sysrel;
-
-pub use prepared::{Execution, MutationResult, Outcome, QueryCursor, StatementKind};
-pub use config::{EngineOptions, LanguageState, SessionConfig};
-pub use controls::{PlanControls, PlanStats, PlanStatsSnapshot};
-pub use session::{Engine, IsolationLevel, Session};
+pub use trixdb_engine::*;

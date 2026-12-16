@@ -5,48 +5,24 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-trixdb-core.workspace = true
-trixdb-frontend-support.workspace = true
-trixdb-ir.workspace = true
-trixdb-storage.workspace = true
-trixdb-catalog.workspace = true
-trixdb-rowstore.workspace = true
-trixdb-planner.workspace = true
-trixdb-executor.workspace = true
-trixdb-dialect-oracle.workspace = true
-trixdb-dialect-mysql.workspace = true
-bytes.workspace = true
-chrono.workspace = true
-pbkdf2.workspace = true
-rand.workspace = true
-sha1.workspace = true
-sha2.workspace = true
-regex = "1"
-postcard.workspace = true
-serde.workspace = true
-sqlparser.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
+trixdb-engine.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+chrono.workspace = true
+sqlparser.workspace = true
+trixdb-core.workspace = true
+trixdb-dialect-oracle.workspace = true
+trixdb-executor.workspace = true
+trixdb-ir.workspace = true
 # Per-instance commit fault injection for the bootstrap atomicity test.
 trixdb-storage = { workspace = true, features = ["fault-injection"] }
+tempfile = "3"
 
 [features]
 default = ["redb"]
-redb = ["trixdb-storage/redb"]
-# Enables per-session planner controls and execution counters used by the
-# differential correctness suite. Off by default; production API unchanged.
-test-support = [
-    "trixdb-core/test-support",
-    "trixdb-executor/test-support",
-    "trixdb-rowstore/test-support",
-]
-join-profile = ["trixdb-storage/join-profile"]
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+redb = ["trixdb-engine/redb"]
+test-support = ["trixdb-engine/test-support"]
+join-profile = ["trixdb-engine/join-profile"]
 
 [[example]]
 name = "join_lab"
