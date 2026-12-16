@@ -125,8 +125,9 @@ Never overwrite a committed result: the tool refuses an existing `--out`.
   be freed inside it). `counters` also carries structured `visited_cells`, `decoded_columns`, `decoded_rows`,
   `rejected_rows`, `variants`, `fallbacks`, `compile_count`, `conflicts`, `retries`, `waits`, `flushes`,
   `applied_bytes` and `publication_lock_duration_ns`; each is null with an `unavailable` entry when the build/layer
-  cannot produce it. `decoded_rows` is the Session PlanStats sum of projected+full row decodes; `decoded_columns` is
-  null with a hook note when the stage counter did not increment on a path that did decode rows.
+  cannot produce it. `decoded_rows` is the Session PlanStats sum of projected+full row decodes; `decoded_columns`,
+  `rejected_rows` and `flushes` are null with a hook note when a stage counter recorded 0 on a path whose
+  PlanStats/returned rows/commit publications show the action happened (partial stage wiring).
   `stage-profile` counters (`decoded_columns`, `rejected_rows`, `flushes`, `waits`, `stages`, `events`) require
   `--features instrument`; Session `PlanStats` (`counters.plan`, compile/fallback/variant fields) also require it.
   `publication_lock_duration_ns` is the `Stage::Publication` span (time holding the publication lock after

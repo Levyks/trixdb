@@ -458,6 +458,12 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         unavailable.insert("counters.plan".into(), "layer does not run through a Session (PlanStats are per session)".into());
     }
     let stage_enabled = trixdb_core::stage::ENABLED;
+    let file_backend = d.params.get("backend").map(|v| v == "file").unwrap_or(true);
+    let survivor_filter = d
+        .params
+        .get("survivor_pct")
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|pct| pct < 100);
     let decoded_rows = plan.as_ref().map(|p| p.projected_row_decodes + p.full_row_decodes);
     let stage_decoded_columns = stage_enabled.then(|| r.events.get("DecodedColumns").copied().unwrap_or(0));
     let decoded_columns = match (stage_decoded_columns, decoded_rows) {
@@ -465,10 +471,18 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         (Some(0), None) if r.rows > 0 => None,
         (value, _) => value,
     };
-    let rejected_rows = stage_enabled.then(|| r.events.get("RawPredicateFailed").copied().unwrap_or(0));
-    let flushes = stage_enabled.then(|| {
-        r.stages.iter().find(|p| p.phase == "Sync").map(|p| p.calls).unwrap_or(0)
-    });
+    let rejected_rows_gap = stage_enabled
+        && r.events.get("RawPredicateFailed").copied().unwrap_or(0) == 0
+        && r.rows > 0
+        && (decoded_rows.is_some_and(|rows| rows > r.rows) || survivor_filter);
+    let rejected_rows = if stage_enabled && !rejected_rows_gap {
+        Some(r.events.get("RawPredicateFailed").copied().unwrap_or(0))
+    } else {
+        None
+    };
+    let sync_calls = r.stages.iter().find(|p| p.phase == "Sync").map(|p| p.calls).unwrap_or(0);
+    let flushes_gap = stage_enabled && file_backend && r.commit.publications > 0 && sync_calls == 0;
+    let flushes = if stage_enabled && !flushes_gap { Some(sync_calls) } else { None };
     // Stage::Publication is entered after acquiring the publication write
     // lock and dropped while that lock is still held, so its span is the
     // lock-held duration (not the lock acquisition wait).
@@ -527,10 +541,12 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         );
     }
     if rejected_rows.is_none() {
-        unavailable.insert(
-            "counters.rejected_rows".into(),
-            "stage-profile feature is off (build bench with --features instrument) or layer has no predicate evaluation counter".into(),
-        );
+        let reason = if stage_enabled {
+            "stage-profile RawPredicateFailed recorded 0 although decoded rows exceed returned rows or a selective predicate ran; the rejection counter is not wired on this scan path (hook request: count rejected rows in every predicate evaluation path)".to_string()
+        } else {
+            "stage-profile feature is off (build bench with --features instrument) or layer has no predicate evaluation counter".to_string()
+        };
+        unavailable.insert("counters.rejected_rows".into(), reason);
     }
     if variants.is_none() {
         unavailable.insert(
@@ -539,10 +555,12 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         );
     }
     if flushes.is_none() {
-        unavailable.insert(
-            "counters.flushes".into(),
-            "stage-profile feature is off (Stage::Sync calls require --features instrument)".into(),
-        );
+        let reason = if stage_enabled {
+            "stage-profile Sync recorded 0 calls on a file-backend commit path with publications; Stage::Sync is not wired on that path (hook request: count flushes/commits in trixdb-storage commit metrics)".to_string()
+        } else {
+            "stage-profile feature is off (Stage::Sync calls require --features instrument)".to_string()
+        };
+        unavailable.insert("counters.flushes".into(), reason);
     }
     if waits.is_none() {
         unavailable.insert(
