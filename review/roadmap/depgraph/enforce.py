@@ -20,6 +20,12 @@ CATEGORIES = [
 CARGO_CATEGORIES = {"unmapped-package", "package-edge", "external-dependency", "closure-forbidden", "config-closure", "c-backed-engine"}
 MODULE_CATEGORIES = {"module-edge", "module-external", "scan-gap"}
 FACADE_CATEGORIES = {"facade-reexport"}
+# Target architecture boundaries are hard gates: the legacy exception file can
+# never waive them (including the memory-only runtime-ownership closure).
+TARGET_BOUNDARY = "target-boundary"
+RUNTIME_OWNERSHIP = "runtime-ownership"
+STRICT_CATEGORIES = {TARGET_BOUNDARY, RUNTIME_OWNERSHIP}
+NON_WAIVABLE_CATEGORIES = STRICT_CATEGORIES
 
 
 UNMAPPED = "<unmapped>"
@@ -288,6 +294,8 @@ def assign_owner(v: dict, rules: Rules) -> tuple[str, str] | None:
 def new_exceptions_doc(violations: list[dict], rules: Rules) -> dict:
     entries = []
     for v in violations:
+        if v["category"] in NON_WAIVABLE_CATEGORIES:
+            raise ValueError(f"non-waivable target boundary violation {v['id']}")
         owner = assign_owner(v, rules)
         if owner is None:
             raise ValueError(f"no legacy owner rule for {v['id']}")
@@ -344,7 +352,9 @@ def evaluate(violations: list[dict], exceptions: dict | None, categories: set[st
     live = {v["id"]: v for v in violations if v["category"] in categories}
 
     for e in entries:
-        if e["category"] not in CATEGORIES:
+        if e["category"] in NON_WAIVABLE_CATEGORIES:
+            errors.append(f"NON-WAIVABLE exception {e['id']}: target boundaries cannot be waived")
+        elif e["category"] not in CATEGORIES:
             errors.append(f"UNKNOWN category in exception {e['id']}")
         if not e.get("owner_goal") or not e.get("removal_milestone"):
             errors.append(f"EXCEPTION without owner_goal/removal_milestone: {e['id']}")
@@ -352,8 +362,16 @@ def evaluate(violations: list[dict], exceptions: dict | None, categories: set[st
             errors.append(f"EXCEPTION milestone must start with its owner goal: {e['id']}")
         if e["id"] != f"{e['category']}:{e['from']}->{e['to']}":
             errors.append(f"EXCEPTION id does not match category/from/to: {e['id']}")
+    max_doc = exceptions.get("max", {})
+    for cat, mx in sorted(max_doc.items()):
+        if cat not in CATEGORIES:
+            errors.append(f"UNKNOWN category in max: {cat}")
+        elif not isinstance(mx, int) or isinstance(mx, bool) or mx < 0:
+            errors.append(f"INVALID max for {cat}: {mx!r}")
     for i, v in sorted(live.items()):
-        if i not in by_id:
+        if v["category"] in NON_WAIVABLE_CATEGORIES:
+            errors.append(f"VIOLATION {i}: {v.get('detail', '')}")
+        elif i not in by_id:
             errors.append(f"VIOLATION {i}: {v.get('detail', '')}")
     for e in entries:
         v = live.get(e["id"])
@@ -369,14 +387,16 @@ def evaluate(violations: list[dict], exceptions: dict | None, categories: set[st
         if cat not in categories:
             continue
         n = sum(1 for e in entries if e["category"] == cat)
-        mx = exceptions.get("max", {}).get(cat, 0)
+        mx = max_doc.get(cat, 0)
         if n > mx:
             errors.append(f"EXCEPTION COUNT INCREASE in {cat}: {n} entries > recorded max {mx}")
         elif n < mx:
             errors.append(f"EXCEPTION CEILING SLACK in {cat}: max {mx} > {n} entries; lower max (shrink-exceptions)")
     if baseline is not None:
         errors += ratchet_errors(exceptions, baseline, categories)
-    return {"errors": errors, "violations": len(live), "covered": len([i for i in live if i in by_id])}
+    covered = len([i for i, v in live.items()
+                   if v["category"] not in NON_WAIVABLE_CATEGORIES and i in by_id])
+    return {"errors": errors, "violations": len(live), "covered": covered}
 
 
 def ratchet_errors(new: dict, old: dict, categories: set[str]) -> list[str]:

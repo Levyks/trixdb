@@ -8,7 +8,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from . import baseline as bl, cargo_graph, enforce, modules, rustscan
+from . import baseline as bl, boundaries, cargo_graph, enforce, modules, rustscan
 
 REPO = cargo_graph.REPO
 HERE = Path(__file__).resolve().parent
@@ -58,13 +58,28 @@ def git_show(repo: Path, ref: str, rel: str) -> dict | None:
     return json.loads(proc.stdout)
 
 
-def gather(args, repo: Path, rules: enforce.Rules, graph: dict | None) -> tuple[list[dict], set[str], dict]:
+def gather(args, repo: Path, rules: enforce.Rules, graph: dict | None,
+           workspace_root: Path | None = None) -> tuple[list[dict], set[str], dict]:
+    workspace_root = workspace_root or repo
     violations: list[dict] = []
     cats: set[str] = set()
     extra: dict = {}
     if graph is not None:
         violations += enforce.package_violations(graph, rules)
         cats |= enforce.CARGO_CATEGORIES
+        runtime = boundaries.runtime_ownership_violations(graph, rules)
+        violations += runtime
+        cats |= {enforce.RUNTIME_OWNERSHIP}
+        extra["runtime_ownership"] = runtime
+        target = boundaries.target_violations(workspace_root, rules, graph)
+        enforce_target = bool(args.enforce_target_boundaries or
+                              rules.doc.get("target_boundaries", {}).get("enforce", False))
+        if enforce_target:
+            violations += target
+            cats |= {enforce.TARGET_BOUNDARY}
+            extra["target_boundaries"] = {"enforced": True, "violations": target}
+        else:
+            extra["target_boundaries"] = {"enforced": False, "pending": target}
     if not args.no_modules:
         mcfg = rules.doc["module_check"]
         report = modules.analyze(repo / mcfg["src"], mcfg, rules.doc, rel_to=repo)
@@ -114,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-cargo", action="store_true", help="skip cargo metadata/tree (module and facade checks only)")
     ap.add_argument("--no-modules", action="store_true")
     ap.add_argument("--no-facade", action="store_true")
+    ap.add_argument("--enforce-target-boundaries", action="store_true",
+                    help="enforce the target ARCHITECTURE.md parser/dialect/listener boundaries now")
     ap.add_argument("--baseline-ref", help="git ref whose graph-exceptions.json is the ratchet baseline (e.g. origin/master)")
     ap.add_argument("--baseline-file", type=Path)
     ap.add_argument("--manifest-path", type=Path, help="collect from another workspace (fixtures); default is the repo root")
@@ -167,17 +184,22 @@ def main(argv: list[str] | None = None) -> int:
     except cargo_graph.CargoError as err:
         print(f"CARGO ERROR: {err}", file=sys.stderr)
         return 2
-    violations, cats, extra = gather(args, repo, rules, graph)
+    workspace_root = args.manifest_path.parent.resolve() if args.manifest_path else repo
+    violations, cats, extra = gather(args, repo, rules, graph, workspace_root)
     exceptions = enforce.load_json(args.exceptions) if args.exceptions.exists() else None
 
     if args.command == "init-exceptions":
         if exceptions is not None:
             print(f"refusing: {args.exceptions} exists; exceptions may only shrink (use shrink-exceptions)", file=sys.stderr)
             return 2
-        if cats != set(enforce.CATEGORIES):
+        if not set(enforce.CATEGORIES) <= cats:
             print("init-exceptions needs every check enabled", file=sys.stderr)
             return 2
-        doc = enforce.new_exceptions_doc(violations, rules)
+        try:
+            doc = enforce.new_exceptions_doc(violations, rules)
+        except ValueError as err:
+            print(f"refusing: {err}", file=sys.stderr)
+            return 2
         doc["epoch"] = args.epoch
         if args.epoch > 1:
             doc["resets"] = [{"epoch": args.epoch, "reason": args.reset_reason or ""}]
@@ -230,6 +252,10 @@ def main(argv: list[str] | None = None) -> int:
         args.out.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     counts = {c: sum(1 for v in violations if v["category"] == c) for c in enforce.CATEGORIES if c in cats}
     print(f"graph check: {result['violations']} legacy violation(s) seen, {result['covered']} covered by exceptions; {counts}")
+    tb = extra.get("target_boundaries")
+    if tb and not tb.get("enforced") and tb.get("pending"):
+        print(f"TARGET BOUNDARY (pending owner A): {len(tb['pending'])} violation(s) reported; "
+              "run with --enforce-target-boundaries to gate them")
     if "modules" in extra:
         print(extra["modules"]["label"])
     for err in result["errors"]:

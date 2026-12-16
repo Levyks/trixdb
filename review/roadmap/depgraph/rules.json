@@ -82,7 +82,19 @@
       "allow": [
         "core",
         "ir",
-        "catalog"
+        "catalog",
+        "compiler-port"
+      ]
+    },
+    "compiler-port": {
+      "packages": [
+        "trixdb-compiler-port"
+      ],
+      "allow": [
+        "core",
+        "storage",
+        "catalog",
+        "ir"
       ]
     },
     "dialect-oracle": {
@@ -120,6 +132,7 @@
         "planner",
         "executor",
         "frontend-support",
+        "compiler-port",
         "dialect-oracle",
         "dialect-mysql"
       ]
@@ -138,6 +151,7 @@
         "planner",
         "executor",
         "frontend-support",
+        "compiler-port",
         "dialect-oracle",
         "dialect-mysql"
       ]
@@ -312,6 +326,7 @@
       "facade",
       "observer",
       "engine",
+      "compiler-port",
       "sql-monolith",
       "dialect-oracle",
       "dialect-mysql",
@@ -638,6 +653,145 @@
         "milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler"
       }
     ]
+  },
+  "target_boundaries": {
+    "comment": "Target ARCHITECTURE.md#dependency-direction boundaries. runtime-ownership is enforced unconditionally and is never waivable by graph-exceptions.json. The parser/dialect/listener boundaries are staged behind enforce=false until owner A lands the compiler port and removes engine dialect imports, public parser re-exports and listener SQL classification; flip enforce or pass --enforce-target-boundaries once integrated.",
+    "enforce": false,
+    "parser_crates": [
+      "sqlparser"
+    ],
+    "engine": {
+      "components": [
+        "engine"
+      ],
+      "source_package": "trixdb-engine",
+      "src": "crates/trixdb-engine/src",
+      "forbidden_components": [
+        "dialect-oracle",
+        "dialect-mysql",
+        "frontend-support",
+        "sql-frontend",
+        "sql-monolith",
+        "server",
+        "facade",
+        "observer"
+      ],
+      "forbidden_externals": [
+        "sqlparser",
+        "trixdb-dialect-oracle",
+        "trixdb-dialect-mysql",
+        "trixdb-frontend-support",
+        "trixdb-sql",
+        "trixdb-server-tns",
+        "trixdb-server-mysql",
+        "trixdb",
+        "tnswire",
+        "opensrv-mysql",
+        "mysql_async",
+        "mysql_common",
+        "oracle-rs"
+      ]
+    },
+    "public_exports": {
+      "comment": "Parser types may not appear through any public re-export, including a private module laundering a parser import through a local pub use. The target components also may not publicly re-export dialect or SQL-frontend parser surfaces.",
+      "forbid_parser_module_in": [
+        "engine",
+        "frontend-support",
+        "sql-frontend",
+        "server",
+        "facade"
+      ],
+      "forbidden_targets": {
+        "engine": [
+          "dialect-oracle",
+          "dialect-mysql",
+          "frontend-support",
+          "sql-frontend",
+          "sql-monolith",
+          "server",
+          "facade"
+        ],
+        "frontend-support": [
+          "dialect-oracle",
+          "dialect-mysql",
+          "sql-frontend",
+          "engine"
+        ],
+        "compiler-port": [
+          "frontend-support",
+          "dialect-oracle",
+          "dialect-mysql",
+          "sql-frontend",
+          "engine"
+        ],
+        "sql-frontend": [
+          "dialect-oracle",
+          "dialect-mysql"
+        ],
+        "server": [
+          "dialect-oracle",
+          "dialect-mysql",
+          "sql-frontend"
+        ],
+        "facade": [
+          "dialect-oracle",
+          "dialect-mysql"
+        ],
+        "dialect-oracle": [
+          "dialect-mysql"
+        ],
+        "dialect-mysql": [
+          "dialect-oracle"
+        ]
+      }
+    },
+    "listener": {
+      "comment": "Transport adapters do not parse, split or classify SQL into execution state; they decode, call engine/facade APIs and encode.",
+      "components": [
+        "server"
+      ],
+      "forbidden_crates": [
+        "sqlparser",
+        "trixdb-dialect-oracle",
+        "trixdb-dialect-mysql",
+        "trixdb-frontend-support"
+      ],
+      "forbidden_paths": [
+        "trixdb_sql::parse_statement",
+        "trixdb_sql::split_statements",
+        "trixdb_sql::is_plsql_block",
+        "trixdb_sql::is_program_unit_ddl",
+        "trixdb_sql::parser",
+        "trixdb_sql::classify",
+        "trixdb_sql::classify_for_guard",
+        "trixdb_sql::enforce_guard_sql",
+        "trixdb_sql::GuardSqlClass",
+        "trixdb_sql::StatementKind",
+        "trixdb_sql::StatementRef"
+      ]
+    },
+    "memory_only": {
+      "comment": "Non-server components may not ship a normal/build dependency on an async runtime, even optional: a feature toggle must not be able to pull a runtime into the memory-only embedded closure.",
+      "configs": [
+        "default",
+        "minimal",
+        "redb",
+        "wasm32"
+      ],
+      "forbidden_components": [
+        "server",
+        "observer"
+      ],
+      "forbidden_crates": [
+        "tokio",
+        "smol",
+        "async-std",
+        "async-executor",
+        "async-io",
+        "async-global-executor",
+        "mio"
+      ]
+    }
   },
   "no_peer_edges": [
     "server"

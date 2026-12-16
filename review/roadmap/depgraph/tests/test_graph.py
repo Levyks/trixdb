@@ -46,11 +46,14 @@ class Tmp(unittest.TestCase):
         shutil.copytree(FIX / "stubs", self.tmp / "stubs")  # registry stand-ins live outside the workspace
         return dst
 
-    def cargo_check(self, ws: Path, configs="default,minimal,tns,tns-smol,wasm32,workspace", exc=None):
+    def cargo_check(self, ws: Path, configs="default,minimal,tns,tns-smol,wasm32,workspace", exc=None,
+                    target_boundaries=False):
         exc = exc or self.tmp / "none.json"
         rules = json.loads(json.dumps(REAL_RULES))
         rules["external_path_packages"] += ["tokio", "smol", "sqlparser"]  # offline stand-ins for registry crates
         rules["components"]["core"]["packages"].append("trixdb-glue")  # helper crate of the fixture workspace
+        if target_boundaries:
+            rules["target_boundaries"]["enforce"] = True
         (self.tmp / "rules.json").write_text(json.dumps(rules), encoding="utf-8")
         if not exc.exists():
             exc.write_text(json.dumps({"exceptions": [], "max": {}}), encoding="utf-8")
@@ -208,6 +211,33 @@ class RatchetTests(unittest.TestCase):
                        self.doc(["a->b"], 1))
         self.assertTrue(any(e.startswith("VIOLATION module-edge:x->y") for e in errs))
 
+    def test_runtime_ownership_is_non_waivable_even_with_empty_exceptions(self):
+        v = [{"category": "runtime-ownership", "from": "default", "to": "tokio",
+              "id": "runtime-ownership:default->tokio", "detail": "runtime in memory closure"}]
+        empty = {"exceptions": [], "max": {}}
+        res = enforce.evaluate(v, empty, {"runtime-ownership"})
+        self.assertEqual(res["covered"], 0)
+        self.assertTrue(any(e.startswith("VIOLATION runtime-ownership:default->tokio")
+                            for e in res["errors"]), res["errors"])
+        waived = {
+            "exceptions": [{
+                "id": "runtime-ownership:default->tokio",
+                "category": "runtime-ownership",
+                "from": "default",
+                "to": "tokio",
+                "owner_goal": "A",
+                "removal_milestone": "A complete",
+            }],
+            "max": {"runtime-ownership": 1},
+        }
+        res = enforce.evaluate(v, waived, {"runtime-ownership"})
+        self.assertTrue(any("NON-WAIVABLE exception" in e for e in res["errors"]), res["errors"])
+        self.assertTrue(any(e.startswith("VIOLATION runtime-ownership:default->tokio")
+                            for e in res["errors"]), res["errors"])
+        self.assertEqual(res["covered"], 0)
+        with self.assertRaises(ValueError):
+            enforce.new_exceptions_doc(v, enforce.Rules(REAL_RULES))
+
 
 class ConfigRuleTests(unittest.TestCase):
     def graph(self, cfg, nodes):
@@ -269,6 +299,93 @@ class CargoFixtureTests(Tmp):
         self.assertEqual(code, 1, out)
         self.assertIn("VIOLATION config-closure:tns-smol->tokio", out)
 
+    def test_target_boundary_engine_forbidden_dialect_dependency(self):
+        ws = self.copy_ws()
+        dialect = ws / "crates" / "trixdb-dialect-oracle"
+        (dialect / "src").mkdir(parents=True)
+        (dialect / "src" / "lib.rs").write_text("pub fn thing() {}\n", encoding="utf-8")
+        (dialect / "Cargo.toml").write_text(
+            '[package]\nname = "trixdb-dialect-oracle"\nversion.workspace = true\n'
+            'edition.workspace = true\n', encoding="utf-8")
+        m = ws / "crates" / "trixdb-engine" / "Cargo.toml"
+        m.write_text(m.read_text().replace(
+            "[features]",
+            'trixdb-dialect-oracle = { path = "../trixdb-dialect-oracle" }\n\n[features]',
+        ))
+        (ws / "crates" / "trixdb-engine" / "src" / "lib.rs").write_text(
+            "pub fn check() { let _ = trixdb_dialect_oracle::thing; }\n", encoding="utf-8")
+        code, out = self.cargo_check(ws, target_boundaries=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn("VIOLATION target-boundary:trixdb-engine->trixdb-dialect-oracle", out)
+        self.assertIn("VIOLATION target-boundary:module:trixdb-engine->trixdb_dialect_oracle", out)
+
+    def test_target_boundary_parser_hidden_behind_public_reexport(self):
+        ws = self.copy_ws()
+        (ws / "crates" / "trixdb-engine" / "src" / "lib.rs").write_text(
+            "mod hidden { pub use sqlparser::ast::Statement; }\n"
+            "pub use crate::hidden::Statement;\n", encoding="utf-8")
+        code, out = self.cargo_check(ws, target_boundaries=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn("VIOLATION target-boundary:public-export:trixdb-engine->sqlparser", out)
+        self.assertIn("through hidden", out)
+
+    def test_target_boundary_engine_forbidden_frontend_support_dependency(self):
+        ws = self.copy_ws()
+        support = ws / "crates" / "trixdb-frontend-support"
+        (support / "src").mkdir(parents=True)
+        (support / "src" / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+        (support / "Cargo.toml").write_text(
+            '[package]\nname = "trixdb-frontend-support"\nversion.workspace = true\n'
+            'edition.workspace = true\n[dependencies]\ntrixdb-core = { path = "../trixdb-core" }\n',
+            encoding="utf-8")
+        m = ws / "crates" / "trixdb-engine" / "Cargo.toml"
+        m.write_text(m.read_text().replace(
+            "[features]",
+            'trixdb-frontend-support = { path = "../trixdb-frontend-support" }\n\n[features]',
+        ))
+        code, out = self.cargo_check(ws, target_boundaries=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn("VIOLATION target-boundary:trixdb-engine->trixdb-frontend-support", out)
+
+    def test_target_boundary_compiler_port_is_allowed_from_engine(self):
+        ws = self.copy_ws()
+        port = ws / "crates" / "trixdb-compiler-port"
+        (port / "src").mkdir(parents=True)
+        (port / "src" / "lib.rs").write_text("pub fn port() {}\n", encoding="utf-8")
+        (port / "Cargo.toml").write_text(
+            '[package]\nname = "trixdb-compiler-port"\nversion.workspace = true\n'
+            'edition.workspace = true\n[dependencies]\ntrixdb-core = { path = "../trixdb-core" }\n',
+            encoding="utf-8")
+        m = ws / "crates" / "trixdb-engine" / "Cargo.toml"
+        m.write_text(m.read_text().replace(
+            "[features]",
+            'trixdb-compiler-port = { path = "../trixdb-compiler-port" }\n\n[features]',
+        ))
+        code, out = self.cargo_check(ws, target_boundaries=True)
+        self.assertEqual(code, 0, out)
+
+    def test_target_boundary_listener_cannot_parse_sql_state(self):
+        ws = self.copy_ws()
+        (ws / "crates" / "trixdb-server-tns" / "src" / "lib.rs").write_text(
+            "pub fn classify(sql: &str) -> bool { trixdb_sql::is_plsql_block(sql) }\n",
+            encoding="utf-8")
+        code, out = self.cargo_check(ws, target_boundaries=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            "VIOLATION target-boundary:listener:trixdb-server-tns->trixdb_sql::is_plsql_block",
+            out,
+        )
+
+    def test_runtime_entering_memory_only_closure_fails_with_empty_exceptions(self):
+        ws = self.copy_ws()
+        m = ws / "crates" / "trixdb-core" / "Cargo.toml"
+        m.write_text(m.read_text() + 'tokio = { path = "../../../stubs/tokio" }\n')
+        code, out = self.cargo_check(ws)  # default empty exception file
+        self.assertEqual(code, 1, out)
+        self.assertIn("VIOLATION runtime-ownership:default->tokio", out)
+        self.assertIn("VIOLATION runtime-ownership:trixdb-core->tokio", out)
+        self.assertIn("0 covered by exceptions", out)
+
     def test_graph_json_is_deterministic_and_separates_kinds(self):
         ws = self.copy_ws()
         a, b = self.tmp / "a.json", self.tmp / "b.json"
@@ -295,9 +412,11 @@ class SpecTests(unittest.TestCase):
         "sql-frontend": ["engine", "core", "storage", "catalog", "ir", "rowstore", "planner", "executor", "frontend-support", "dialect-oracle", "dialect-mysql"],
         "server": ["engine", "core", "sql-frontend"], "facade": ["engine", "core", "server", "sql-frontend"],
     }
-    EXTRA_COMPONENTS = {"frontend-support", "sql-monolith", "observer"}
+    EXTRA_COMPONENTS = {"frontend-support", "compiler-port", "sql-monolith", "observer"}
     EXTRA_EDGES = {("dialect-oracle", "frontend-support"), ("dialect-mysql", "frontend-support"),
-                   ("engine", "frontend-support")}
+                   ("frontend-support", "compiler-port"),
+                   ("engine", "frontend-support"), ("engine", "compiler-port"),
+                   ("sql-frontend", "compiler-port")}
 
     def test_rules_equal_g08_table(self):
         comps = REAL_RULES["components"]
@@ -305,7 +424,8 @@ class SpecTests(unittest.TestCase):
         for name, want in self.G08.items():
             got = set(comps[name]["allow"]) - {b for a, b in self.EXTRA_EDGES if a == name}
             self.assertEqual(got, set(want), name)
-        self.assertEqual(comps["frontend-support"]["allow"], ["core", "ir", "catalog"])
+        self.assertEqual(comps["frontend-support"]["allow"], ["core", "ir", "catalog", "compiler-port"])
+        self.assertEqual(comps["compiler-port"]["allow"], ["core", "storage", "catalog", "ir"])
         self.assertEqual(comps["observer"]["allow"], ["*"])
         self.assertNotIn("sql-monolith", [c for v in comps.values() for c in v["allow"]])
         self.assertIn("server", REAL_RULES["no_peer_edges"])
