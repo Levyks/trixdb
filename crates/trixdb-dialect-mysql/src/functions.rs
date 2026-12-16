@@ -1,19 +1,81 @@
-//! MySQL-only builtin function names, lookup and arity (G14.B).
-//!
-//! The frontend owns which spellings exist and their arity. The closed operation
-//! set and its evaluator are IR, so evaluation stays dialect-free.
+//! MySQL builtin spellings and arity. Another frontend's names are not
+//! reachable here, so a foreign function fails at bind time.
 
-use trixdb_ir::expr::MySqlBasic as Basic;
+use trixdb_ir::expr::{
+    Builtin, BuiltinDef, ConcatMode, Determinism, ModZeroMode, MySqlBasic as Basic, MySqlFunc,
+    ReplaceMode, ScalarFunc, SqrtNegativeMode, common_builtin,
+};
 
-/// Accepted argument counts of a frontend builtin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Arity {
-    pub min_args: usize,
-    pub max_args: usize,
+/// Names read without parentheses whose value belongs to the statement or the
+/// session.
+const SYSTEM_VALUES: [&str; 6] = [
+    "SYSDATE",
+    "SYSTIMESTAMP",
+    "CURRENT_DATE",
+    "CURRENT_TIMESTAMP",
+    "LOCALTIMESTAMP",
+    "USER",
+];
+
+/// Resolve an upper-cased function name.
+pub fn lookup(name: &str) -> Option<BuiltinDef> {
+    common_builtin(name)
+        .or_else(|| mysql_only(name))
+        .or_else(|| basic(name))
 }
 
-/// Resolve a MySQL builtin spelling to its closed operation and arity.
-pub fn lookup_basic(name: &str) -> Option<(Basic, Arity)> {
+pub fn is_system_value(name: &str) -> bool {
+    SYSTEM_VALUES.contains(&name)
+}
+
+/// Whether a call of `name` may not repeat its result, which a stored check,
+/// generated column or expression index cannot accept.
+pub fn is_nondeterministic_call(name: &str) -> bool {
+    is_system_value(name)
+        || lookup(name).is_some_and(|def| def.kind.determinism() != Determinism::Deterministic)
+}
+
+fn mysql_only(name: &str) -> Option<BuiltinDef> {
+    let scalar = BuiltinDef::scalar;
+    let clock = BuiltinDef::clock;
+    match name {
+        // IFNULL is the MySQL spelling of the same two-argument null
+        // coalescing primitive; the name maps to one primitive once.
+        "IFNULL" => Some(scalar(ScalarFunc::Nvl, 2, 2)),
+        "IF" => Some(BuiltinDef::new(Builtin::If, 3, 3)),
+        // NOW() is one stable UTC statement instant. Precision arguments
+        // are outside the current timestamp domain and rejected through
+        // the arity contract below.
+        "NOW" => Some(clock()),
+        "CONCAT" => Some(scalar(
+            ScalarFunc::Concat(ConcatMode::MysqlPropagateNull),
+            1,
+            usize::MAX,
+        )),
+        "REPLACE" => Some(scalar(
+            ScalarFunc::Replace(ReplaceMode::MysqlPropagateNull),
+            3,
+            3,
+        )),
+        "CHAR" => Some(scalar(ScalarFunc::Char, 1, usize::MAX)),
+        "INSTR" => Some(scalar(ScalarFunc::Instr, 2, 2)),
+        "DATEDIFF" => Some(scalar(ScalarFunc::MySql(MySqlFunc::DateDiff), 2, 2)),
+        "DATE_FORMAT" => Some(scalar(ScalarFunc::MySql(MySqlFunc::DateFormat), 2, 2)),
+        "STR_TO_DATE" => Some(scalar(ScalarFunc::MySql(MySqlFunc::StrToDate), 2, 2)),
+        "FROM_UNIXTIME" => Some(scalar(ScalarFunc::MySql(MySqlFunc::FromUnixtime), 1, 1)),
+        "UUID" => Some(scalar(ScalarFunc::MySql(MySqlFunc::Uuid), 0, 0)),
+        "UUID_TO_BIN" => Some(scalar(ScalarFunc::MySql(MySqlFunc::UuidToBin), 1, 2)),
+        "BIN_TO_UUID" => Some(scalar(ScalarFunc::MySql(MySqlFunc::BinToUuid), 1, 2)),
+        "MOD" => Some(scalar(ScalarFunc::Mod(ModZeroMode::ReturnNull), 2, 2)),
+        "SQRT" => Some(scalar(ScalarFunc::Sqrt(SqrtNegativeMode::ReturnNull), 1, 1)),
+        "UCASE" => Some(scalar(ScalarFunc::Upper, 1, 1)),
+        "LCASE" => Some(scalar(ScalarFunc::Lower, 1, 1)),
+        "LAST_DAY" => Some(scalar(ScalarFunc::LastDay { strip_time: true }, 1, 1)),
+        _ => None,
+    }
+}
+
+fn basic(name: &str) -> Option<BuiltinDef> {
     use Basic::*;
     let (func, min, max) = match name {
         "CHAR_LENGTH" | "CHARACTER_LENGTH" => (CharLength, 1, 1),
@@ -64,12 +126,10 @@ pub fn lookup_basic(name: &str) -> Option<(Basic, Arity)> {
         "MAKEDATE" => (MakeDate, 2, 2),
         _ => return None,
     };
-    Some((
-        func,
-        Arity {
-            min_args: min,
-            max_args: max,
-        },
+    Some(BuiltinDef::scalar(
+        ScalarFunc::MySql(MySqlFunc::Basic(func)),
+        min,
+        max,
     ))
 }
 
@@ -78,12 +138,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mysql_frontend_owns_spelling_and_arity() {
-        let (func, sig) = lookup_basic("CHARACTER_LENGTH").unwrap();
-        assert_eq!(func, Basic::CharLength);
-        assert_eq!((sig.min_args, sig.max_args), (1, 1));
-        assert!(lookup_basic("NVL").is_none());
-        let (_, sig) = lookup_basic("ELT").unwrap();
-        assert_eq!(sig.max_args, usize::MAX);
+    fn frontend_owns_spellings_and_determinism() {
+        let def = lookup("CHARACTER_LENGTH").unwrap();
+        assert_eq!(
+            def.kind,
+            Builtin::Scalar(ScalarFunc::MySql(MySqlFunc::Basic(Basic::CharLength)))
+        );
+        assert_eq!((def.min_args, def.max_args), (1, 1));
+        assert_eq!(lookup("ELT").unwrap().max_args, usize::MAX);
+        assert!(lookup("NVL").is_none());
+        assert!(is_nondeterministic_call("UUID"));
+        assert!(is_nondeterministic_call("NOW"));
+        assert!(!is_nondeterministic_call("UPPER"));
     }
 }

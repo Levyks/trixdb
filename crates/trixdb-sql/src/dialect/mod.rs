@@ -11,6 +11,7 @@ pub use trixdb_ir::dialect::{
 
 use sqlparser::ast::Ident;
 use trixdb_core::Dialect;
+use trixdb_ir::expr::BuiltinDef;
 
 /// Closed dispatch over the supported SQL frontends (G14.B).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +55,31 @@ impl Frontend {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::naming::fold_unquoted(name),
             Self::MySql(_) => trixdb_dialect_mysql::naming::fold_unquoted(name),
+        }
+    }
+
+    /// Resolve an upper-cased builtin function name of this frontend.
+    pub fn builtin(&self, name: &str) -> Option<BuiltinDef> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::functions::lookup(name),
+            Self::MySql(_) => trixdb_dialect_mysql::functions::lookup(name),
+        }
+    }
+
+    /// Whether `name`, read without parentheses, is a statement or session
+    /// value.
+    pub fn is_system_value(&self, name: &str) -> bool {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::functions::is_system_value(name),
+            Self::MySql(_) => trixdb_dialect_mysql::functions::is_system_value(name),
+        }
+    }
+
+    /// Whether a call of `name` may not repeat its result.
+    pub fn is_nondeterministic_call(&self, name: &str) -> bool {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::functions::is_nondeterministic_call(name),
+            Self::MySql(_) => trixdb_dialect_mysql::functions::is_nondeterministic_call(name),
         }
     }
 

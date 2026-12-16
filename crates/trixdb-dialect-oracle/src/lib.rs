@@ -3,6 +3,7 @@
 
 pub mod ddl;
 pub mod diagnostic;
+pub mod functions;
 pub mod grammar;
 pub mod json_clause;
 pub mod partition;

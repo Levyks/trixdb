@@ -18,10 +18,9 @@ use trixdb_ir::value::{coerce_value, hex_decode};
 use crate::values::convert_data_type;
 
 use super::ScalarSubqueryCapture;
-use super::builtins::{BuiltinKind, builtin_def};
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 use trixdb_ir::expr::{
-    AggregateFunc, AggregateSpec, BoundExpr, ExtractField, FrameBound, JsonFunc, MySqlFunc,
+    AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExtractField, FrameBound, JsonFunc, MySqlFunc,
     OrderedAggregate, ScalarFunc, SequenceOp, TimeUnit, TrimSide, WindowFrame, WindowFunc,
     WindowOrderKey, WindowSpec, shift_bound_columns, value_to_i64,
 };
@@ -1919,7 +1918,8 @@ impl<'a> Binder<'a> {
                 args.push(BoundExpr::Literal(Value::Varchar(format.clone())));
             }
         }
-        let Some(def) = builtin_def(self.config.dialect, &name) else {
+        let Some(def) = crate::dialect::Frontend::for_dialect(self.config.dialect).builtin(&name)
+        else {
             return Err(DbError::Unsupported(format!(
                 "unsupported scalar function `{name}`"
             )));
@@ -1930,12 +1930,12 @@ impl<'a> Binder<'a> {
             )));
         }
         match def.kind {
-            BuiltinKind::StatementTimestamp => {
+            Builtin::StatementTimestamp => {
                 let now = self.statement_timestamp();
                 Ok(self.oracle_date(now, name == "CURRENT_DATE"))
             }
-            BuiltinKind::Scalar(func) => Ok(BoundExpr::Scalar { func, args }),
-            BuiltinKind::Nvl2 => {
+            Builtin::Scalar(func) => Ok(BoundExpr::Scalar { func, args }),
+            Builtin::Nvl2 => {
                 let mut iter = args.into_iter();
                 let target = iter.next().expect("arity checked");
                 let if_not_null = iter.next().expect("arity checked");
@@ -1952,7 +1952,7 @@ impl<'a> Binder<'a> {
                     else_result: Some(Box::new(if_null)),
                 })
             }
-            BuiltinKind::If => {
+            Builtin::If => {
                 let mut iter = args.into_iter();
                 let cond = iter.next().expect("arity checked");
                 let then_expr = iter.next().expect("arity checked");
