@@ -2,12 +2,14 @@
 
 use crate::config::CreationContextExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 use trixdb_frontend_support::CatalogScope;
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef as AstColumnDef,
-    CommentObject, CreateIndex, CreateTable, CreateTableOptions, CreateView, Expr, Ident,
-    IndexColumn, ObjectName, ObjectType, OnCommit, RenameTableNameKind, SequenceOptions,
+    AlterColumnOperation, AlterTable, AlterTableOperation, CheckConstraint,
+    ColumnDef as AstColumnDef, CommentObject, CreateIndex, CreateTable, CreateTableOptions,
+    CreateView, Expr, ForeignKeyConstraint, Ident, IndexColumn, ObjectName, ObjectType, OnCommit,
+    ReferentialAction, RenameTableNameKind, SequenceOptions, visit_expressions,
 };
 use trixdb_core::{
     ConstraintAction, ConstraintState, DataType, DbError, ObjectKind, PartitionMeta, PartitionSpec,
@@ -17,10 +19,10 @@ use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
 use crate::catalog::{
-    CatalogState, ColumnDef, ConstraintProvenance, DependencyKind, FUNCTION_INDEX_PREFIX,
-    IdentityDef, IdentityGeneration, IndexColumnDef, IndexDef, IndexKind, ObjectDependency,
-    SequenceDef, SynonymDef, TableDef, TableExtras, TempTableScope, ViewDef,
-    allocate_counter_range, allocate_table_rowids, delete_column_comment,
+    CatalogState, CheckDef, ColumnDef, ConstraintProvenance, DeleteRule, DependencyKind,
+    FUNCTION_INDEX_PREFIX, ForeignKeyDef, IdentityDef, IdentityGeneration, IndexColumnDef,
+    IndexDef, IndexKind, ObjectDependency, SequenceDef, SynonymDef, TableDef, TableExtras,
+    TempTableScope, ViewDef, allocate_counter_range, allocate_table_rowids, delete_column_comment,
     delete_comments_for_table, delete_partition_bucket_guard, delete_partition_metadata,
     delete_sequence_catalog_entry, delete_synonym_catalog_entry, delete_table_catalog_entry,
     delete_table_comment, delete_table_extras, delete_view_catalog_entry, ensure_namespace_in_txn,
@@ -29,10 +31,10 @@ use crate::catalog::{
     read_sequence_state, scan_partitions, write_partition_bucket_guard,
 };
 use crate::config::LanguageState;
-use crate::constraints::{Declared, referencing};
+use crate::constraints::referencing;
 use crate::dialect::normalize_ident;
 use crate::dialect::oracle::raise;
-use crate::dialect::{object_name_parts, resolve_schema_name};
+use crate::dialect::{BindConfig, object_name_parts, resolve_schema_name};
 use crate::expr::Binder;
 use crate::keyutil::{
     all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
@@ -53,6 +55,260 @@ use trixdb_executor::{
 use trixdb_frontend_support::ddl::{ColumnChange, ColumnEdit, ConstraintSpec, IdentityKind};
 use trixdb_ir::Scope;
 use trixdb_ir::access::AccessPath;
+
+/// A constraint as written in CREATE TABLE, before the table definition exists.
+pub(crate) enum Declared<'a> {
+    Check {
+        name: Option<String>,
+        /// Set for a column-level constraint, which may only name its column.
+        column: Option<usize>,
+        check: &'a CheckConstraint,
+        state: ConstraintState,
+    },
+    ForeignKey {
+        name: Option<String>,
+        columns: Vec<usize>,
+        key: &'a ForeignKeyConstraint,
+        state: ConstraintState,
+    },
+}
+
+/// Validate the declared constraints and add them to `table`.
+pub(crate) fn define(
+    table: &mut TableDef,
+    declared: Vec<Declared<'_>>,
+    catalog: &CatalogState,
+    config: &dyn BindConfig,
+    source: &str,
+) -> Result<(), DbError> {
+    let mut names: HashSet<String> = table.indexes.iter().map(|i| i.name.clone()).collect();
+    for other in catalog.tables().filter(|t| t.schema == table.schema) {
+        names.extend(other.checks.iter().map(|c| c.name.clone()));
+        names.extend(other.foreign_keys.iter().map(|k| k.name.clone()));
+        names.extend(other.indexes.iter().map(|i| i.name.clone()));
+    }
+    let mut claim = |name: Option<String>, generated: String| {
+        let name = name.unwrap_or(generated);
+        if names.insert(name.clone())
+            || table
+                .indexes
+                .iter()
+                .any(|index| index.name == name && index.constraint.is_none())
+        {
+            Ok(name)
+        } else {
+            Err(DbError::ConstraintNameInUse(name.clone()))
+        }
+    };
+    let mut checks = Vec::new();
+    let mut foreign_keys = Vec::new();
+    for item in declared {
+        match item {
+            Declared::Check {
+                name,
+                column,
+                check,
+                state,
+            } => {
+                // The text is looked for under the constraint's name, or the
+                // column that declares it.
+                let written_name = name.clone().or_else(|| {
+                    column.map(|slot| table.columns[slot].display_spelling().to_string())
+                });
+                let name = claim(name, format!("SYS_C{}_C{}", table.id, checks.len()))?;
+                validate_check(table, column, &check.expr, config)?;
+                checks.push(CheckDef {
+                    name,
+                    expr_sql: config.frontend().expression_text(
+                        source,
+                        written_name.as_deref(),
+                        &check.expr,
+                    ),
+                    creation: Some(config.capture_creation()),
+                    state: state.normalized(),
+                });
+            }
+            Declared::ForeignKey {
+                name,
+                columns,
+                key,
+                state,
+            } => {
+                let name = claim(name, format!("SYS_C{}_F{}", table.id, foreign_keys.len()))?;
+                let mut def = foreign_key(table, name, columns, key, catalog, config)?;
+                def.state = state.normalized();
+                foreign_keys.push(def);
+            }
+        }
+    }
+    table.checks = checks;
+    table.foreign_keys = foreign_keys;
+    Ok(())
+}
+
+fn validate_check(
+    table: &TableDef,
+    column: Option<usize>,
+    expr: &Expr,
+    config: &dyn BindConfig,
+) -> Result<(), DbError> {
+    let frontend = config.frontend();
+    let mut failure = None;
+    let _ = visit_expressions(expr, |node| {
+        match node {
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckSubquery));
+            }
+            Expr::Function(call) => {
+                let name = call.name.to_string().to_ascii_uppercase();
+                if frontend.is_nondeterministic_call(&name) {
+                    failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
+                }
+            }
+            Expr::Identifier(ident)
+                if ident.quote_style.is_none()
+                    && frontend.is_system_value(&ident.value.to_ascii_uppercase()) =>
+            {
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckSystemVariable));
+            }
+            _ => {}
+        }
+        if let (Some(column), Expr::Identifier(ident)) = (column, node) {
+            let referenced = normalize_ident(ident, config.dialect());
+            if table
+                .column_index(&referenced)
+                .is_some_and(|slot| slot != column)
+            {
+                failure = Some(DbError::Rule(trixdb_core::Rule::CheckOtherColumn));
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let mut binder = Binder::new(
+        &[],
+        config,
+        trixdb_frontend_support::bind::BindLayout::empty(),
+    );
+    binder.bind(expr, &table.scope(None))?;
+    Ok(())
+}
+
+fn family(data_type: &DataType) -> u8 {
+    match data_type {
+        DataType::Decimal { .. } | DataType::Int64 => 0,
+        DataType::Float64 => 1,
+        DataType::Varchar { .. } => 2,
+        DataType::Timestamp { .. }
+        | DataType::TimestampTz { .. }
+        | DataType::Date
+        | DataType::DateOnly => 3,
+        DataType::Bytes | DataType::Blob => 4,
+        DataType::Bool => 5,
+        DataType::Json => 9,
+        DataType::Uuid => 10,
+        DataType::Unsigned { .. } => 0,
+        DataType::Enum { .. } => 2,
+        DataType::TimestampLtz { .. } => 3,
+        DataType::Time { .. } => 6,
+        DataType::IntervalYm { .. } => 7,
+        DataType::IntervalDs { .. } => 8,
+    }
+}
+
+fn foreign_key(
+    table: &TableDef,
+    name: String,
+    columns: Vec<usize>,
+    key: &ForeignKeyConstraint,
+    catalog: &CatalogState,
+    config: &dyn BindConfig,
+) -> Result<ForeignKeyDef, DbError> {
+    if key.on_update.is_some() || key.match_kind.is_some() || key.characteristics.is_some() {
+        return Err(DbError::Unsupported(
+            "ON UPDATE, MATCH and deferrable foreign keys are not supported".into(),
+        ));
+    }
+    let on_delete = match key.on_delete {
+        None | Some(ReferentialAction::NoAction) => DeleteRule::NoAction,
+        Some(ReferentialAction::Cascade) => DeleteRule::Cascade,
+        Some(ReferentialAction::SetNull) => DeleteRule::SetNull,
+        Some(_) => return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyAction)),
+    };
+    let parts = object_name_parts(&key.foreign_table, config)?;
+    let (schema, parent_name) = resolve_schema_name(&parts, config);
+    let existing: Option<Arc<TableDef>> = catalog.table(&schema, &parent_name);
+    let parent: &TableDef = if schema == table.schema && parent_name == table.name {
+        table
+    } else {
+        existing
+            .as_deref()
+            .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{parent_name}")))?
+    };
+    if parent.partition.is_some() {
+        return Err(DbError::Unsupported(
+            "foreign keys that reference partitioned tables are not supported".into(),
+        ));
+    }
+    let referenced = if key.referred_columns.is_empty() {
+        if parent
+            .primary_key
+            .iter()
+            .any(|slot| parent.columns[*slot].hidden)
+            || parent.primary_key.is_empty()
+        {
+            return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyParentWithoutKey));
+        }
+        parent.primary_key.clone()
+    } else {
+        key.referred_columns
+            .iter()
+            .map(|ident| {
+                let column = normalize_ident(ident, config.dialect());
+                parent
+                    .column_index(&column)
+                    .ok_or(DbError::ColumnNotFound(column))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if referenced.len() != columns.len() {
+        return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyColumnCount));
+    }
+    // Store both column lists in the order of the referenced key.
+    let key_order = std::iter::once(parent.primary_key.clone())
+        .chain(
+            parent
+                .physical_indexes()
+                .filter(|index| index.unique && index.constraint.is_some() && index.state.enabled)
+                .map(|index| index.columns.iter().map(|c| c.column_idx).collect()),
+        )
+        .find(|slots: &Vec<usize>| {
+            slots.len() == referenced.len() && slots.iter().all(|slot| referenced.contains(slot))
+        })
+        .ok_or(DbError::Rule(trixdb_core::Rule::ForeignKeyNoMatchingKey))?;
+    let columns: Vec<usize> = key_order
+        .iter()
+        .map(|slot| columns[referenced.iter().position(|r| r == slot).expect("checked")])
+        .collect();
+    for (child, parent_slot) in columns.iter().zip(&key_order) {
+        if family(&table.columns[*child].data_type)
+            != family(&parent.columns[*parent_slot].data_type)
+        {
+            return Err(DbError::Rule(trixdb_core::Rule::ForeignKeyTypeMismatch));
+        }
+    }
+    Ok(ForeignKeyDef {
+        name,
+        columns,
+        parent_schema: schema,
+        parent_table: parent_name,
+        parent_columns: key_order,
+        on_delete,
+        state: ConstraintState::ENABLED_VALIDATED,
+    })
+}
 
 /// The edges other objects draw to tables: views through their queries,
 /// triggers through their target and routines through the names in their text.
@@ -686,7 +942,7 @@ pub fn create_table_with_hints(
         definition_version: 0,
         dependencies: Vec::new(),
     };
-    crate::constraints::define(&mut table, declared, catalog, config, source)?;
+    define(&mut table, declared, catalog, config, source)?;
     crate::catalog::ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
     persist_table_extras(txn, &table.schema, table.id, &table_extras)?;
@@ -1274,7 +1530,7 @@ pub fn create_table_as_select(
         definition_version: 0,
         dependencies: Vec::new(),
     };
-    crate::constraints::define(&mut table, declared, catalog, config, source)?;
+    define(&mut table, declared, catalog, config, source)?;
     ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
     let extras = TableExtras {
@@ -3824,7 +4080,7 @@ fn alter_add_constraints(
                 let mut temp = table.clone();
                 temp.checks.clear();
                 temp.foreign_keys.clear();
-                crate::constraints::define(
+                define(
                     &mut temp,
                     vec![Declared::Check {
                         name: cname,
@@ -3880,7 +4136,7 @@ fn alter_add_constraints(
                 let mut temp = table.clone();
                 temp.checks.clear();
                 temp.foreign_keys.clear();
-                crate::constraints::define(
+                define(
                     &mut temp,
                     vec![Declared::ForeignKey {
                         name: cname,

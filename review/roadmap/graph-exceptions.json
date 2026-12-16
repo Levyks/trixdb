@@ -9,7 +9,7 @@
   "config-closure": 0,
   "c-backed-engine": 0,
   "module-edge": 17,
-  "module-external": 5,
+  "module-external": 4,
   "scan-gap": 0,
   "unmapped-package": 0,
   "facade-reexport": 0
@@ -250,19 +250,6 @@
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
    "reason": "frontend-support -> planner"
-  },
-  {
-   "id": "module-external:constraints->sqlparser",
-   "category": "module-external",
-   "from": "constraints",
-   "to": "sqlparser",
-   "sites": 5,
-   "files": [
-    "crates/trixdb-engine/src/constraints.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "rowstore -> external"
   },
   {
    "id": "module-external:dialect->sqlparser",
