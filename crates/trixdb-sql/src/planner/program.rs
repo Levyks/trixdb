@@ -129,6 +129,21 @@ impl QueryProgram {
         Ok(plan)
     }
 
+    /// The result columns of an execution in `ctx`, taken from its physical
+    /// plan. No operator is built. A scalar subquery column is typed by the
+    /// plan, not by the logical tree.
+    pub(crate) fn describe(
+        &self,
+        ctx: &ReadContext<'_, '_>,
+    ) -> Result<Vec<ColumnMeta>, DbError> {
+        let physical = self.lower(ctx, &Frame::new(ctx))?;
+        Ok(if physical.deferred_projection.is_some() {
+            physical.output_schema
+        } else {
+            physical.plan.output_schema().to_vec()
+        })
+    }
+
     /// Result columns of every execution of this program.
     pub(crate) fn output_schema(&self) -> &[ColumnMeta] {
         &self.logical.output_schema

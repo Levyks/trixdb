@@ -355,3 +355,16 @@ fn compiled_write_access_holds_and_fails_its_guards() {
         vec![vec![Value::Int64(36)]],
     );
 }
+
+/// `prepare` describes from the compiled plan, which the first execution opens.
+#[test]
+fn preparing_compiles_the_plan_the_executions_open() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    let statement = session.prepare(QUERIES[0]).unwrap();
+    session.reset_plan_stats();
+    for value in binds() {
+        session.execute_prepared(&statement, &[value]).unwrap();
+    }
+    assert_eq!(session.plan_stats().plan_lowerings, 0);
+}
