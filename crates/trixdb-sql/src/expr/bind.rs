@@ -1288,7 +1288,7 @@ impl LowerHost for Binder<'_> {
         };
         let bound = Binder::bind(self, inner, &prior_scope);
         self.prior_scope = Some((prior_scope, shift));
-        shift_bound_columns(bound?, shift)
+        shift_bound_columns(&bound?, shift)
     }
 
     fn hierarchy_column(&self, written: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
