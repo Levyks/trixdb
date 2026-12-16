@@ -6,7 +6,9 @@
 
 use trixdb_core::{Row, Value};
 use trixdb_ir::BinaryOp;
-use trixdb_ir::expr::{BoundExpr, map_bound_children};
+use trixdb_ir::expr::{
+    BoundExpr, Evaluation, NullBehavior, ScalarFunc, is_discardable, map_bound_children,
+};
 
 use crate::logical::{LogicalPlan, LogicalQuery, PlanPayload};
 use crate::properties::unique_keys;
@@ -244,7 +246,8 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
 
 /// Conservative constant folding over deterministic closed literal trees.
 /// Skips CASE (short-circuit error preservation such as `1/0` in dead branches),
-/// columns, sequences, subqueries, aggregates, and non-deterministic scalar calls.
+/// columns, sequences, subqueries and aggregates; builtin calls fold by their
+/// declared effects (see [`fold_call`]).
 pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
     match &expr {
         BoundExpr::Literal(_)
@@ -266,6 +269,10 @@ pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
     let Ok(folded) = folded else {
         return expr;
     };
+    let folded = match folded {
+        BoundExpr::Scalar { func, args } => fold_call(func, args),
+        other => other,
+    };
 
     if is_pure_constant(&folded)
         && let Ok(value) = folded.eval(&Row::new(Vec::new()))
@@ -284,6 +291,63 @@ pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
     folded
 }
 
+/// Fold a builtin call by its declared properties: its effects, NULL behavior,
+/// evaluation order and parameter classes.
+fn fold_call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
+    let call = BoundExpr::Scalar { func, args };
+    let BoundExpr::Scalar { func, args } = &call else {
+        unreachable!("built above");
+    };
+    let effects = func.effects();
+    if effects.draws_entropy || effects.reads_clock {
+        return call;
+    }
+    let data_type = call.data_type();
+    // Later arguments of a short-circuit call are never reached once the
+    // first one decides.
+    if func.evaluation() == Evaluation::ShortCircuit
+        && matches!(func, ScalarFunc::Nvl | ScalarFunc::Coalesce)
+        && let Some(first @ BoundExpr::Literal(value)) = args.first()
+        && !value.is_null()
+        && first.data_type() == data_type
+    {
+        return first.clone();
+    }
+    let params = func.parameters();
+    let admitted = args.iter().enumerate().all(|(at, arg)| {
+        params
+            .get(at)
+            .or(params.last())
+            .is_some_and(|class| class.admits(&arg.data_type()) || is_null_literal(arg))
+    });
+    if func.null_behavior() == NullBehavior::Strict
+        && admitted
+        && args.iter().any(is_null_literal)
+        && args.iter().all(is_discardable)
+    {
+        return BoundExpr::Cast {
+            expr: Box::new(BoundExpr::Literal(Value::Null)),
+            data_type,
+        };
+    }
+    if admitted
+        && args.iter().all(|arg| matches!(arg, BoundExpr::Literal(_)))
+        && let Ok(value @ (Value::Int64(_) | Value::Varchar(_))) =
+            call.eval(&Row::new(Vec::new()))
+    {
+        let literal = BoundExpr::Literal(value);
+        // The description of the call is the description of the result.
+        if literal.data_type() == data_type {
+            return literal;
+        }
+    }
+    call
+}
+
+fn is_null_literal(expr: &BoundExpr) -> bool {
+    matches!(expr, BoundExpr::Literal(Value::Null))
+}
+
 fn is_pure_constant(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::Literal(_) => true,
@@ -295,5 +359,44 @@ fn is_pure_constant(expr: &BoundExpr) -> bool {
         }
         BoundExpr::IsNull { expr, .. } | BoundExpr::IsBool { expr, .. } => is_pure_constant(expr),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trixdb_core::DataType;
+
+    fn call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
+        BoundExpr::Scalar { func, args }
+    }
+
+    fn text(value: &str) -> BoundExpr {
+        BoundExpr::Literal(Value::Varchar(value.into()))
+    }
+
+    #[test]
+    fn builtin_calls_fold_by_their_declared_properties() {
+        assert_eq!(
+            fold_constants(call(ScalarFunc::Upper, vec![text("a")])),
+            text("A")
+        );
+        // Strict: a NULL argument decides, and the description is kept.
+        let column = BoundExpr::Column {
+            index: 0,
+            data_type: DataType::Int64,
+            declared: String::new(),
+        };
+        let folded = fold_constants(call(
+            ScalarFunc::Substr,
+            vec![BoundExpr::Literal(Value::Null), column],
+        ));
+        assert!(matches!(folded, BoundExpr::Cast { .. }), "{folded:?}");
+        // Entropy is never folded.
+        let guid = call(
+            ScalarFunc::Oracle(trixdb_ir::expr::OracleFunc::SysGuid),
+            Vec::new(),
+        );
+        assert_eq!(fold_constants(guid.clone()), guid);
     }
 }

@@ -1985,7 +1985,7 @@ impl<'a> Binder<'a> {
                 "unsupported scalar function `{name}`"
             )));
         };
-        if args.len() < def.min_args || args.len() > def.max_args {
+        if !def.signature().accepts_count(args.len()) {
             return Err(DbError::TypeMismatch(format!(
                 "wrong number of arguments to `{name}`"
             )));

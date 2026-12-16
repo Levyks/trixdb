@@ -1,10 +1,178 @@
-//! The closed model of builtin scalar calls: what a spelling resolves to, how
-//! many arguments it takes and whether it may be re-evaluated to the same
-//! value. Each frontend owns its spellings; only the shared ones live here.
+//! The closed model of builtin scalar calls: what a spelling resolves to and,
+//! for each operation, its parameter types, NULL behavior, evaluation order and
+//! effects. Result types are inferred by [`super::scalar_data_type`]. Each
+//! frontend owns its spellings and arity; only the shared ones live here.
+
+use trixdb_core::DataType;
 
 use super::{
-    ExtremumNullMode, MySqlFunc, OracleFunc, ScalarFunc, TrimSide,
+    BoundExpr, ConcatMode, ExtremumNullMode, MySqlFunc, OracleFunc, ScalarFunc, TrimSide,
 };
+
+/// The values a parameter takes without a conversion that can fail. NULL is
+/// admitted everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamClass {
+    Any,
+    Text,
+    Numeric,
+    Temporal,
+    Binary,
+}
+
+impl ParamClass {
+    pub fn admits(self, data_type: &DataType) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Text => matches!(data_type, DataType::Varchar { .. }),
+            Self::Numeric => matches!(
+                data_type,
+                DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
+            ),
+            Self::Temporal => data_type.is_temporal(),
+            Self::Binary => matches!(data_type, DataType::Bytes),
+        }
+    }
+}
+
+/// The typed parameter list of one spelling. Arguments past the last listed
+/// class repeat it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signature {
+    pub params: &'static [ParamClass],
+    pub min_args: usize,
+    pub max_args: usize,
+}
+
+impl Signature {
+    pub fn accepts_count(&self, count: usize) -> bool {
+        (self.min_args..=self.max_args).contains(&count)
+    }
+}
+
+/// Whether a NULL argument alone decides the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullBehavior {
+    /// A NULL in any argument gives NULL.
+    Strict,
+    /// The operation reads NULL arguments itself.
+    CalledOnNull,
+}
+
+/// When arguments are evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evaluation {
+    /// Every argument, left to right, before the operation.
+    Eager,
+    /// Left to right, only as far as the result needs.
+    ShortCircuit,
+}
+
+/// What evaluating a call does besides computing from its arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Effects {
+    /// Reads the statement clock.
+    pub reads_clock: bool,
+    /// Draws fresh entropy.
+    pub draws_entropy: bool,
+    /// May raise for arguments its signature admits.
+    pub can_fail: bool,
+}
+
+impl ScalarFunc {
+    /// The parameter classes of the operation.
+    pub fn parameters(self) -> &'static [ParamClass] {
+        use ParamClass::{Any, Binary, Numeric, Temporal, Text};
+        match self {
+            Self::Upper | Self::Lower | Self::Initcap | Self::Ascii | Self::Reverse => &[Text],
+            Self::Substr => &[Text, Numeric, Numeric],
+            Self::Lpad | Self::Rpad => &[Text, Numeric, Text],
+            Self::Left | Self::Right => &[Text, Numeric],
+            Self::Chr | Self::Char | Self::Sqrt(_) | Self::Power | Self::Mod(_) => &[Numeric],
+            Self::Trim(_) | Self::Replace(_) | Self::Instr => &[Any],
+            Self::ToDate | Self::ToTimestamp => &[Text, Text],
+            Self::ToChar => &[Any, Text],
+            Self::AddMonths => &[Temporal, Numeric],
+            Self::TimestampDiff | Self::DateDiffDays => &[Temporal],
+            Self::DateAddDays | Self::DateSubDays => &[Temporal, Numeric],
+            Self::Oracle(OracleFunc::HexToRaw) => &[Text],
+            Self::Oracle(OracleFunc::RawToHex) => &[Binary],
+            _ => &[Any],
+        }
+    }
+
+    pub fn null_behavior(self) -> NullBehavior {
+        match self {
+            Self::Upper
+            | Self::Lower
+            | Self::Length
+            | Self::Initcap
+            | Self::Ascii
+            | Self::Reverse
+            | Self::Chr
+            | Self::Substr
+            | Self::Trunc
+            | Self::ToChar
+            | Self::Power
+            | Self::Sqrt(_)
+            | Self::TimestampDiff
+            | Self::Concat(ConcatMode::MysqlPropagateNull) => NullBehavior::Strict,
+            _ => NullBehavior::CalledOnNull,
+        }
+    }
+
+    pub fn evaluation(self) -> Evaluation {
+        match self {
+            Self::Nvl | Self::Coalesce | Self::Decode => Evaluation::ShortCircuit,
+            _ => Evaluation::Eager,
+        }
+    }
+
+    pub fn effects(self) -> Effects {
+        let draws_entropy = matches!(
+            self,
+            Self::Oracle(OracleFunc::SysGuid) | Self::MySql(MySqlFunc::Uuid)
+        );
+        let can_fail = !matches!(
+            self,
+            Self::Nvl
+                | Self::Coalesce
+                | Self::Upper
+                | Self::Lower
+                | Self::Initcap
+                | Self::Ascii
+                | Self::Reverse
+                | Self::Concat(_)
+        );
+        Effects {
+            reads_clock: false,
+            draws_entropy,
+            can_fail,
+        }
+    }
+}
+
+/// Whether evaluating `expr` can be skipped without changing what the statement
+/// does: it neither raises nor draws entropy.
+pub fn is_discardable(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Literal(_) | BoundExpr::Column { .. } => true,
+        BoundExpr::Scalar { func, args } => {
+            let effects = func.effects();
+            let params = func.parameters();
+            !effects.can_fail
+                && !effects.draws_entropy
+                && args.iter().enumerate().all(|(at, arg)| {
+                    is_discardable(arg)
+                        && params
+                            .get(at)
+                            .or(params.last())
+                            .is_some_and(|class| class.admits(&arg.data_type()))
+                })
+        }
+        _ => false,
+    }
+}
 
 /// What a builtin spelling lowers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,13 +199,30 @@ pub enum Determinism {
 }
 
 impl Builtin {
-    pub fn determinism(self) -> Determinism {
+    pub fn effects(self) -> Effects {
+        let pure = Effects {
+            reads_clock: false,
+            draws_entropy: false,
+            can_fail: false,
+        };
         match self {
-            Self::StatementTimestamp => Determinism::StatementStable,
-            Self::Scalar(
-                ScalarFunc::Oracle(OracleFunc::SysGuid) | ScalarFunc::MySql(MySqlFunc::Uuid),
-            ) => Determinism::Volatile,
-            Self::Scalar(_) | Self::Nvl2 | Self::If => Determinism::Deterministic,
+            Self::Scalar(func) => func.effects(),
+            Self::StatementTimestamp => Effects {
+                reads_clock: true,
+                ..pure
+            },
+            Self::Nvl2 | Self::If => pure,
+        }
+    }
+
+    pub fn determinism(self) -> Determinism {
+        let effects = self.effects();
+        if effects.draws_entropy {
+            Determinism::Volatile
+        } else if effects.reads_clock {
+            Determinism::StatementStable
+        } else {
+            Determinism::Deterministic
         }
     }
 }
@@ -65,6 +250,18 @@ impl BuiltinDef {
 
     pub const fn clock() -> Self {
         Self::new(Builtin::StatementTimestamp, 0, 0)
+    }
+
+    pub fn signature(&self) -> Signature {
+        Signature {
+            params: match self.kind {
+                Builtin::Scalar(func) => func.parameters(),
+                Builtin::StatementTimestamp => &[],
+                Builtin::Nvl2 | Builtin::If => &[ParamClass::Any],
+            },
+            min_args: self.min_args,
+            max_args: self.max_args,
+        }
     }
 }
 
