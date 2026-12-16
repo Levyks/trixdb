@@ -94,6 +94,100 @@ fn single_file_single_transaction_faults() {
     reopened.close().unwrap();
 }
 
+#[cfg(feature = "fault-injection")]
+fn spawn_single_file_crash_child(dir: &std::path::Path, point: &str) -> std::process::ExitStatus {
+    use std::process::Command;
+    let exe = std::env::current_exe().unwrap();
+    Command::new(exe)
+        .args([
+            "single_file_crash_child_entrypoint",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("TRIXDB_SINGLE_CRASH_CHILD", point)
+        .env("TRIXDB_SINGLE_CRASH_DIR", dir)
+        .output()
+        .unwrap()
+        .status
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn single_file_crash_child_entrypoint() {
+    let Ok(point) = std::env::var("TRIXDB_SINGLE_CRASH_CHILD") else {
+        return;
+    };
+    let dir = std::env::var("TRIXDB_SINGLE_CRASH_DIR").unwrap();
+    let dir = std::path::PathBuf::from(dir);
+    let kv = SingleFileRedbKv::open(&dir).unwrap();
+    prepare(&kv);
+    let fault = match point.as_str() {
+        "before_commit" => FaultPoint::BeforeSingleFileCommit,
+        "after_commit" => FaultPoint::SingleFileCommitAcknowledgement,
+        other => panic!("unknown single-file crash child scenario {other}"),
+    };
+    kv.arm_fault(fault, FaultMode::ExitProcess);
+    let _ = kv.apply_batch(&multi_group_batch());
+    panic!("single-file crash fault {point} did not fire");
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn single_file_abrupt_crash_before_commit_leaves_no_mixed_state() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let kv = SingleFileRedbKv::open(dir.path()).unwrap();
+        prepare(&kv);
+        kv.close().unwrap();
+    }
+    let status = spawn_single_file_crash_child(dir.path(), "before_commit");
+    assert!(
+        !status.success(),
+        "crash child must die before acknowledgement: {status:?}"
+    );
+    {
+        let kv = SingleFileRedbKv::open(dir.path()).unwrap();
+        assert_all_old(&kv);
+        // A refused/killed pre-commit leaves the store usable.
+        kv.apply_batch(&multi_group_batch()).unwrap();
+        assert_all_new(&kv);
+        kv.close().unwrap();
+    }
+    for _ in 0..2 {
+        let kv = SingleFileRedbKv::open(dir.path()).unwrap();
+        assert_all_new(&kv);
+        kv.close().unwrap();
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn single_file_abrupt_crash_after_commit_recovers_the_whole_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let kv = SingleFileRedbKv::open(dir.path()).unwrap();
+        prepare(&kv);
+        kv.close().unwrap();
+    }
+    let status = spawn_single_file_crash_child(dir.path(), "after_commit");
+    assert!(
+        !status.success(),
+        "crash child must die after durable commit before reply: {status:?}"
+    );
+    for _ in 0..2 {
+        let kv = SingleFileRedbKv::open(dir.path()).unwrap();
+        assert_all_new(&kv);
+        assert_eq!(kv.live_partition_ids().unwrap(), vec![0, 1, 4]);
+        let snapshot = kv.snapshot().unwrap();
+        assert_eq!(snapshot.get(0, b"meta-m").unwrap(), Some(b"M".to_vec()));
+        assert_eq!(snapshot.get(1, b"data-a").unwrap(), Some(b"A".to_vec()));
+        assert_eq!(snapshot.get(4, b"data-b").unwrap(), Some(b"B".to_vec()));
+        drop(snapshot);
+        kv.close().unwrap();
+    }
+}
+
 #[cfg(feature = "grouped-layouts")]
 fn grouped_unknown_outcome_case(point: FaultPoint) {
     let dir = tempfile::tempdir().unwrap();
