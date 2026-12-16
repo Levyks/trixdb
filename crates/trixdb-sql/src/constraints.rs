@@ -22,7 +22,7 @@ use std::sync::Arc;
 use sqlparser::ast::{
     CheckConstraint, Expr, ForeignKeyConstraint, ReferentialAction, visit_expressions,
 };
-use trixdb_core::{DataType, DbError, ForeignKeyRef, Row, Value};
+use trixdb_core::{ConstraintState, DataType, DbError, ForeignKeyRef, Row, Value};
 use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, key_codec};
 
 use trixdb_core::cancel::Cancel;
@@ -68,11 +68,13 @@ pub(crate) enum Declared<'a> {
         /// Set for a column-level constraint, which may only name its column.
         column: Option<usize>,
         check: &'a CheckConstraint,
+        state: ConstraintState,
     },
     ForeignKey {
         name: Option<String>,
         columns: Vec<usize>,
         key: &'a ForeignKeyConstraint,
+        state: ConstraintState,
     },
 }
 
@@ -111,12 +113,8 @@ pub(crate) fn define(
                 name,
                 column,
                 check,
+                state,
             } => {
-                if check.enforced == Some(false) {
-                    return Err(DbError::Unsupported(
-                        "disabled constraints are not supported".into(),
-                    ));
-                }
                 // The text is looked for under the constraint's name, or the
                 // column that declares it.
                 let written_name = name
@@ -133,11 +131,19 @@ pub(crate) fn define(
                         config,
                     ),
                     creation: Some(crate::config::CreationContext::capture(config)),
+                    state: state.normalized(),
                 });
             }
-            Declared::ForeignKey { name, columns, key } => {
+            Declared::ForeignKey {
+                name,
+                columns,
+                key,
+                state,
+            } => {
                 let name = claim(name, format!("SYS_C{}_F{}", table.id, foreign_keys.len()))?;
-                foreign_keys.push(foreign_key(table, name, columns, key, catalog, config)?);
+                let mut def = foreign_key(table, name, columns, key, catalog, config)?;
+                def.state = state.normalized();
+                foreign_keys.push(def);
             }
         }
     }
@@ -276,7 +282,7 @@ fn foreign_key(
         .chain(
             parent
                 .physical_indexes()
-                .filter(|index| index.unique && index.constraint.is_some())
+                .filter(|index| index.unique && index.constraint.is_some() && index.state.enabled)
                 .map(|index| index.columns.iter().map(|c| c.column_idx).collect()),
         )
         .find(|slots: &Vec<usize>| {
@@ -300,6 +306,7 @@ fn foreign_key(
         parent_table: parent_name,
         parent_columns: key_order,
         on_delete,
+        state: ConstraintState::ENABLED_VALIDATED,
     })
 }
 
@@ -328,7 +335,10 @@ pub(crate) fn referencing(
     let mut out = Vec::new();
     for table in catalog.tables() {
         for key in &table.foreign_keys {
-            if key.parent_schema == parent.schema && key.parent_table == parent.name {
+            if key.state.enabled
+                && key.parent_schema == parent.schema
+                && key.parent_table == parent.name
+            {
                 out.push((Arc::clone(table), key.clone()));
             }
         }
@@ -436,6 +446,7 @@ fn bind_checks(
     table
         .checks
         .iter()
+        .filter(|check| check.state.enabled)
         .map(|check| {
             let config = check
                 .creation
@@ -541,7 +552,7 @@ impl<'a> Statement<'a> {
     /// An inserted row or the new image of an updated row.
     pub(crate) fn row_written(&mut self, row: &[Value]) -> Result<(), DbError> {
         evaluate_checks(&self.table, &self.constraints.checks, row)?;
-        if !self.table.foreign_keys.is_empty() {
+        if self.table.foreign_keys.iter().any(|key| key.state.enabled) {
             self.written.push(row.to_vec());
         }
         Ok(())
@@ -573,6 +584,35 @@ impl<'a> Statement<'a> {
     }
 }
 
+/// Validate already stored rows against one foreign key without creating
+/// commit-time conflict signals. Used by `ALTER TABLE ... ENABLE VALIDATE`.
+pub(crate) fn validate_foreign_key_rows(
+    txn: &Transaction,
+    catalog: &CatalogState,
+    table: &TableDef,
+    key: &ForeignKeyDef,
+    rows: &[Vec<Value>],
+) -> Result<(), DbError> {
+    let parent = catalog
+        .table(&key.parent_schema, &key.parent_table)
+        .ok_or_else(|| DbError::Internal("foreign key lost its referenced table".into()))?;
+    let mut seen = HashSet::new();
+    for row in rows {
+        let Some((values, bytes)) =
+            key_bytes(&parent, &key.parent_columns, row, &key.columns)?
+        else {
+            continue;
+        };
+        if !seen.insert(bytes) {
+            continue;
+        }
+        if !parent_exists(txn, &parent, &key.parent_columns, &values)? {
+            return Err(DbError::ForeignKeyParentMissing(fk_ref(table, &parent, key)));
+        }
+    }
+    Ok(())
+}
+
 /// Every written child row must reference an existing parent key.
 fn verify_parents(
     txn: &mut Transaction,
@@ -583,7 +623,7 @@ fn verify_parents(
     if rows.is_empty() {
         return Ok(());
     }
-    for key in &table.foreign_keys {
+    for key in table.foreign_keys.iter().filter(|key| key.state.enabled) {
         let parent = catalog
             .table(&key.parent_schema, &key.parent_table)
             .ok_or_else(|| DbError::Internal("foreign key lost its referenced table".into()))?;

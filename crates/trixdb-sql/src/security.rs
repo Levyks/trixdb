@@ -719,6 +719,12 @@ pub(crate) fn authorize_extension(
                 own_or(name, program_unit_privileges(*kind).2)
             }
             OracleDdlCommand::AlterTable(alter) => own_or(&alter.table_name, "ALTER ANY TABLE"),
+            OracleDdlCommand::LockTable { tables, .. } => {
+                for table in tables {
+                    own_or(table, "LOCK ANY TABLE")?;
+                }
+                Ok(())
+            }
         },
         StatementExtension::InsertAll => {
             let (targets, sources) = trixdb_dialect_oracle::insert_all::objects(sql)?;

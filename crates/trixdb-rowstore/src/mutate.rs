@@ -418,7 +418,7 @@ fn unique_index_guards<'a>(
 ) -> Result<Vec<(Vec<u8>, &'a IndexDef)>, DbError> {
     table
         .physical_indexes()
-        .filter(|index| index.unique)
+        .filter(|index| index.unique && index.state.enabled)
         .filter_map(|index| {
             let values = table.index_values(index, row);
             // The persisted constraint policy decides when NULL keys need a
@@ -484,7 +484,7 @@ fn enforce_unique_indexes_impl(
     row: &[Value],
     ignore_row_key: Option<&[u8]>,
 ) -> Result<(), DbError> {
-    if !table.physical_indexes().any(|index| index.unique) {
+    if !table.physical_indexes().any(|index| index.unique && index.state.enabled) {
         return Ok(());
     }
     let mut partition_ids = BTreeSet::new();
@@ -497,7 +497,7 @@ fn enforce_unique_indexes_impl(
         partition_ids.extend(metadata_partitions.into_iter().map(|part| part.id));
     }
     let partitions: Vec<_> = partition_ids.into_iter().collect();
-    for index in table.physical_indexes().filter(|index| index.unique) {
+    for index in table.physical_indexes().filter(|index| index.unique && index.state.enabled) {
         let index_values = table.index_values(index, row);
         // The persisted NULL policy decides when a key participates in
         // uniqueness validation at all.

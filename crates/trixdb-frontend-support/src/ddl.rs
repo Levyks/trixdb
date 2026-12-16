@@ -8,7 +8,7 @@ use sqlparser::ast::{
     IndexColumn, SequenceOptions, TableConstraint,
 };
 use sqlparser::tokenizer::Token;
-use trixdb_core::{DataType, DbError, Rule};
+use trixdb_core::{ConstraintState, DataType, DbError, Rule};
 
 /// How a frontend reads a column definition.
 pub trait DdlRules {
@@ -54,10 +54,12 @@ pub enum ConstraintSpec {
     PrimaryKey {
         name: Option<String>,
         columns: Vec<String>,
+        state: ConstraintState,
     },
     Unique {
         name: Option<String>,
         columns: Vec<String>,
+        state: ConstraintState,
     },
     /// A non-unique index declared inside the table.
     Index {
@@ -69,11 +71,13 @@ pub enum ConstraintSpec {
         /// Set for a column-level constraint, which may only name its column.
         column: Option<String>,
         check: CheckConstraint,
+        state: ConstraintState,
     },
     ForeignKey {
         name: Option<String>,
         columns: Vec<String>,
         key: ForeignKeyConstraint,
+        state: ConstraintState,
     },
 }
 
@@ -242,28 +246,34 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
                 });
             }
             ColumnOption::PrimaryKey(pk) => {
-                check_characteristics(pk.characteristics.as_ref())?;
-                spec.nullable = false;
+                let state = check_characteristics(pk.characteristics.as_ref())?;
+                if state.enabled {
+                    spec.nullable = false;
+                }
                 spec.constraints.push(ConstraintSpec::PrimaryKey {
                     name: named(None),
                     columns: vec![spec.name.clone()],
+                    state,
                 });
             }
             ColumnOption::Unique(unique) => {
-                check_characteristics(unique.characteristics.as_ref())?;
+                let state = check_characteristics(unique.characteristics.as_ref())?;
                 spec.constraints.push(ConstraintSpec::Unique {
                     name: named(unique.name.as_ref().or(unique.index_name.as_ref())),
                     columns: vec![spec.name.clone()],
+                    state,
                 });
             }
             ColumnOption::Check(check) => spec.constraints.push(ConstraintSpec::Check {
                 name: named(check.name.as_ref()),
                 column: Some(spec.name.clone()),
+                state: check_state(check),
                 check: check.clone(),
             }),
             ColumnOption::ForeignKey(key) => spec.constraints.push(ConstraintSpec::ForeignKey {
                 name: named(key.name.as_ref()),
                 columns: vec![spec.name.clone()],
+                state: check_characteristics(key.characteristics.as_ref())?,
                 key: key.clone(),
             }),
             ColumnOption::Comment(_) | ColumnOption::DialectSpecific(_) => {}
@@ -284,17 +294,19 @@ pub fn lower_constraint(
     let name = |ident: Option<&Ident>| ident.map(|ident| rules.name(ident));
     Ok(match constraint {
         TableConstraint::PrimaryKey(pk) => {
-            check_characteristics(pk.characteristics.as_ref())?;
+            let state = check_characteristics(pk.characteristics.as_ref())?;
             ConstraintSpec::PrimaryKey {
                 name: name(pk.name.as_ref()),
                 columns: index_column_names(rules, &pk.columns)?,
+                state,
             }
         }
         TableConstraint::Unique(unique) => {
-            check_characteristics(unique.characteristics.as_ref())?;
+            let state = check_characteristics(unique.characteristics.as_ref())?;
             ConstraintSpec::Unique {
                 name: name(unique.name.as_ref().or(unique.index_name.as_ref())),
                 columns: index_column_names(rules, &unique.columns)?,
+                state,
             }
         }
         TableConstraint::Index(index) => ConstraintSpec::Index {
@@ -304,11 +316,13 @@ pub fn lower_constraint(
         TableConstraint::Check(check) => ConstraintSpec::Check {
             name: name(check.name.as_ref()),
             column: None,
+            state: check_state(check),
             check: check.clone(),
         },
         TableConstraint::ForeignKey(key) => ConstraintSpec::ForeignKey {
             name: name(key.name.as_ref()),
             columns: key.columns.iter().map(|ident| rules.name(ident)).collect(),
+            state: check_characteristics(key.characteristics.as_ref())?,
             key: key.clone(),
         },
         other => {
@@ -350,21 +364,28 @@ fn reject_parameters(expr: &Expr, place: &str) -> Result<(), DbError> {
     Ok(())
 }
 
+fn check_state(check: &CheckConstraint) -> ConstraintState {
+    if check.enforced == Some(false) {
+        ConstraintState::DISABLED
+    } else {
+        ConstraintState::ENABLED_VALIDATED
+    }
+}
+
 fn check_characteristics(
     characteristics: Option<&ConstraintCharacteristics>,
-) -> Result<(), DbError> {
+) -> Result<ConstraintState, DbError> {
     let Some(c) = characteristics else {
-        return Ok(());
+        return Ok(ConstraintState::ENABLED_VALIDATED);
     };
-    if c.enforced == Some(false) {
-        return Err(DbError::Unsupported(
-            "disabled constraints are not supported".into(),
-        ));
-    }
     if c.deferrable == Some(true) {
         return Err(DbError::Unsupported(
             "deferrable constraints are not supported".into(),
         ));
     }
-    Ok(())
+    Ok(if c.enforced == Some(false) {
+        ConstraintState::DISABLED
+    } else {
+        ConstraintState::ENABLED_VALIDATED
+    })
 }

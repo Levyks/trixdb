@@ -153,6 +153,9 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::StatisticsUnavailable { .. } => 20000,
             Rule::IndexEnforcesKey(_) => 2429,
             Rule::MutatingTable(_) => 4091,
+            Rule::EnableCheckViolation => 2293,
+            Rule::EnableUniqueViolation => 2437,
+            Rule::EnableForeignKeyViolation => 2298,
             // Numbers below need reference evidence.
             Rule::DefaultWithGenerated => 900,
             Rule::PrimaryKeyColumnNull(_) => 1451,

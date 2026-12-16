@@ -464,6 +464,12 @@ pub enum Rule {
     ImpureExpression,
     /// A row trigger body read or wrote the table that fired it.
     MutatingTable(String),
+    /// `ENABLE VALIDATE` found an existing row violating a check constraint.
+    EnableCheckViolation,
+    /// `ENABLE VALIDATE` found existing rows violating a unique/PK constraint.
+    EnableUniqueViolation,
+    /// `ENABLE VALIDATE` found existing rows violating a foreign key.
+    EnableForeignKeyViolation,
 }
 
 impl std::fmt::Display for Rule {
@@ -586,6 +592,15 @@ impl std::fmt::Display for Rule {
                 f,
                 "table {name} is mutating, trigger/function may not see it"
             ),
+            Self::EnableCheckViolation => {
+                f.write_str("cannot validate constraint - check constraint violated")
+            }
+            Self::EnableUniqueViolation => {
+                f.write_str("cannot validate constraint - duplicate keys found")
+            }
+            Self::EnableForeignKeyViolation => {
+                f.write_str("cannot validate constraint - parent key not found")
+            }
         }
     }
 }

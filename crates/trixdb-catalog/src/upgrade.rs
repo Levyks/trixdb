@@ -309,6 +309,8 @@ pub mod tag_registry {
         TagDoc { tag: 1, name: "name", note: "string" },
         TagDoc { tag: 2, name: "expr_sql", note: "stored predicate text" },
         TagDoc { tag: 3, name: "creation", note: "CreationContext; absent = table creation" },
+        TagDoc { tag: 4, name: "enabled", note: "bool; absent = enabled" },
+        TagDoc { tag: 5, name: "validated", note: "bool; absent = validated" },
     ];
 
     pub const COLUMN_EXTRAS_FIELDS: &[TagDoc] = &[
@@ -359,6 +361,8 @@ pub mod tag_registry {
         TagDoc { tag: 6, name: "nulls", note: "1 ExemptAllNull, 2 ExemptAnyNull" },
         TagDoc { tag: 7, name: "spelling", note: "declared index spelling" },
         TagDoc { tag: 8, name: "constraint", note: "1 PrimaryKey, 2 Unique, absent bare index" },
+        TagDoc { tag: 9, name: "enabled", note: "bool; absent = enabled" },
+        TagDoc { tag: 10, name: "validated", note: "bool; absent = validated" },
     ];
 
     pub const DATATYPE_TAGS: &[TagDoc] = &[

@@ -42,6 +42,7 @@ fn fixture_table() -> TableDef {
             kind: trixdb_sql::catalog::IndexKind::PrimaryAlias,
             nulls: trixdb_core::UniqueNulls::ExemptAllNull,
             constraint: Some(trixdb_sql::catalog::ConstraintProvenance::PrimaryKey),
+            state: trixdb_core::ConstraintState::ENABLED_VALIDATED,
         }],
         partition: None,
         creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::LanguageState::oracle()),

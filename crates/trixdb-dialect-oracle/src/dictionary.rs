@@ -17,7 +17,7 @@ use trixdb_catalog::{
     VirtualRelation, builtin_role_id,
 };
 use trixdb_core::datetime::timestamp_to_string;
-use trixdb_core::{ColumnMeta, DataType, DbError, PartitionMeta, Row, Value};
+use trixdb_core::{ColumnMeta, ConstraintState, DataType, DbError, PartitionMeta, Row, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VirtualTable {
@@ -1059,6 +1059,7 @@ fn build_constraint_row(
     r_constraint_name: Value,
     delete_rule: Value,
     index_name: Value,
+    state: ConstraintState,
 ) -> Row {
     let generated = if name.starts_with("SYS_C") {
         "GENERATED NAME"
@@ -1077,10 +1078,14 @@ fn build_constraint_row(
         r_owner,
         r_constraint_name,
         delete_rule,
-        Value::Varchar("ENABLED".into()),
+        Value::Varchar(if state.enabled { "ENABLED" } else { "DISABLED" }.into()),
         Value::Varchar("NOT DEFERRABLE".into()),
         Value::Varchar("IMMEDIATE".into()),
-        Value::Varchar("VALIDATED".into()),
+        Value::Varchar(if state.enabled && state.validated {
+            "VALIDATED"
+        } else {
+            "NOT VALIDATED"
+        }.into()),
         Value::Varchar(generated.into()),
         index_name,
     ]);
@@ -2155,6 +2160,7 @@ impl OracleCursor {
                             Value::Null,
                             Value::Null,
                             Value::Varchar(index.name.clone()),
+                            index.state,
                         ));
                     }
                     self.phase = 1;
@@ -2174,6 +2180,7 @@ impl OracleCursor {
                             Value::Null,
                             Value::Null,
                             Value::Null,
+                            check.state,
                         ));
                     }
                     self.phase = 2;
@@ -2195,6 +2202,7 @@ impl OracleCursor {
                             Value::Null,
                             Value::Null,
                             Value::Null,
+                            ConstraintState::ENABLED_VALIDATED,
                         ));
                     }
                     self.phase = 3;
@@ -2222,6 +2230,7 @@ impl OracleCursor {
                             r_constraint_name,
                             Value::Varchar(delete_rule.into()),
                             Value::Null,
+                            fk.state,
                         ));
                     }
                     self.advance_constraint_table();

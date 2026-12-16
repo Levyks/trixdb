@@ -107,13 +107,23 @@ pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
     let plain = grammar::is_plain_statement(sql);
     if !plain {
         if let Some(command) = crate::ddl::parse_oracle_ddl_statement(sql)? {
-            return Ok(OracleStatement::extended(
-                Default::default(),
-                StatementExtension::Ddl(command),
-                Classification {
+            let class = match &command {
+                OracleDdlCommand::LockTable { .. } => Classification {
+                    effects: Effects {
+                        locks_rows: true,
+                        ..Effects::NONE
+                    },
+                    ..Classification::default()
+                },
+                _ => Classification {
                     ddl: true,
                     ..schema_change()
                 },
+            };
+            return Ok(OracleStatement::extended(
+                Default::default(),
+                StatementExtension::Ddl(command),
+                class,
             ));
         }
         if let Some((_, layout)) = crate::insert_all::parse(sql)? {

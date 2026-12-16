@@ -349,17 +349,11 @@ fn lex_ddl_words(sql: &str) -> Vec<DdlWord> {
 /// Oracle constraint-state keywords that spell exactly this engine's only
 /// behavior — constraints are always enforced and always validated — so they
 /// can be blanked without semantic change.
-const CONSTRAINT_STATE_NOOP: &[&str] = &["ENABLE", "VALIDATE"];
+const CONSTRAINT_STATE_NOOP: &[&str] = &["ENABLE", "VALIDATE", "DISABLE", "NOVALIDATE"];
 
-/// Constraint states that change enforcement or validation timing. These
-/// must fail honestly rather than be silently accepted.
-const CONSTRAINT_STATE_UNSUPPORTED: &[&str] = &[
-    "DISABLE",
-    "NOVALIDATE",
-    "DEFERRABLE",
-    "NORELY",
-    "RELY",
-];
+/// Constraint modes sqlparser cannot represent and this engine does not
+/// implement; they fail honestly rather than being silently accepted.
+const CONSTRAINT_STATE_UNSUPPORTED: &[&str] = &["DEFERRABLE", "NORELY", "RELY"];
 
 /// Does this comma-separated DDL item contain a constraint the state suffix
 /// can attach to?
@@ -465,7 +459,7 @@ fn neutralize_constraint_states(sql: &str) -> Result<Option<String>, DbError> {
                 blanked = true;
             } else if CONSTRAINT_STATE_UNSUPPORTED.contains(&w.upper.as_str()) {
                 return Err(DbError::Unsupported(format!(
-                    "Oracle constraint state `{}` changes enforcement or validation and is not implemented: constraints are always enforced (ENABLE VALIDATE)",
+                    "Oracle constraint mode `{}` is not implemented",
                     w.upper
                 )));
             }

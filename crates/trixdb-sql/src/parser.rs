@@ -236,17 +236,29 @@ mod tests {
     }
 
     #[test]
-    fn oracle_enforcement_changing_states_fail_honestly() {
-        for (sql, state) in [
-            ("CREATE TABLE t (id NUMBER PRIMARY KEY DISABLE VALIDATE)", "DISABLE"),
-            ("CREATE TABLE t (id NUMBER, CONSTRAINT ck CHECK (id > 0) NOVALIDATE)", "NOVALIDATE"),
+    fn oracle_enforcement_changing_states_parse_and_record_hints() {
+        for (sql, name, kind, state) in [
+            (
+                "CREATE TABLE t (id NUMBER PRIMARY KEY DISABLE VALIDATE)",
+                None,
+                trixdb_dialect_oracle::ddl::OracleConstraintKind::PrimaryKey,
+                trixdb_core::ConstraintState::DISABLED,
+            ),
+            (
+                "CREATE TABLE t (id NUMBER, CONSTRAINT ck CHECK (id > 0) NOVALIDATE)",
+                Some("CK"),
+                trixdb_dialect_oracle::ddl::OracleConstraintKind::Check,
+                trixdb_core::ConstraintState::ENABLED_NOT_VALIDATED,
+            ),
         ] {
-            let err = parse_statement(sql, Dialect::Oracle).unwrap_err();
-            let text = err.to_string();
-            assert!(
-                text.contains(state),
-                "{sql}: expected `{state}` in error, got {text}"
-            );
+            let parsed = parse_statement(sql, Dialect::Oracle).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let hint = parsed
+                .create_hints
+                .constraint_states
+                .iter()
+                .find(|h| h.kind == kind && h.name.as_deref() == name)
+                .unwrap_or_else(|| panic!("{sql}: missing hint"));
+            assert_eq!(hint.state, state, "{sql}");
         }
     }
 

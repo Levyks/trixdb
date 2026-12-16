@@ -9,7 +9,7 @@ use sqlparser::dialect::OracleDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
-use trixdb_core::{DbError, SequenceFault};
+use trixdb_core::{ConstraintState, DbError, SequenceFault};
 
 /// Hints extracted by [`preprocess_oracle_ddl`] for clauses that sqlparser
 /// cannot preserve directly in its AST (`DEFAULT ON NULL`,
@@ -18,6 +18,32 @@ use trixdb_core::{DbError, SequenceFault};
 pub struct OracleCreateHints {
     pub default_on_null_columns: Vec<String>,
     pub identity_on_null_columns: Vec<String>,
+    /// Constraint-state suffixes (`DISABLE`, `ENABLE NOVALIDATE`, ...) attached
+    /// to constraints in the original CREATE TABLE text.
+    pub constraint_states: Vec<OracleConstraintStateHint>,
+}
+
+/// Kind of constraint an [`OracleConstraintStateHint`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OracleConstraintKind {
+    PrimaryKey,
+    Unique,
+    Check,
+    ForeignKey,
+    NotNull,
+}
+
+/// State declared for one constraint in CREATE TABLE text. The neutralizer
+/// blanks the state keywords so sqlparser can parse the statement; this hint
+/// restores the enforcement and validation bits for execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OracleConstraintStateHint {
+    pub kind: OracleConstraintKind,
+    /// Explicit `CONSTRAINT <name>`, normalized to the catalog key.
+    pub name: Option<String>,
+    /// Column name for a column-level item; `None` for a table constraint.
+    pub column: Option<String>,
+    pub state: ConstraintState,
 }
 
 /// Output of [`preprocess_oracle_ddl`]: rewritten SQL parseable by sqlparser
@@ -59,6 +85,12 @@ pub enum OracleAlterTableOp {
         default_on_null: bool,
     },
     AddConstraint(TableConstraint),
+    /// `ENABLE [VALIDATE|NOVALIDATE] CONSTRAINT name` /
+    /// `DISABLE [VALIDATE|NOVALIDATE] CONSTRAINT name`.
+    SetConstraintState {
+        name: Ident,
+        state: ConstraintState,
+    },
     ModifyColumns(Vec<OracleModifyColumn>),
     DropColumns {
         columns: Vec<Ident>,
@@ -106,6 +138,13 @@ pub enum OracleDdlCommand {
         options: Vec<AlterSequenceOption>,
     },
     AlterTable(OracleAlterTable),
+    /// `LOCK TABLE t [, ...] IN <mode> MODE [NOWAIT | WAIT n]`.
+    LockTable {
+        tables: Vec<ObjectName>,
+        exclusive: bool,
+        wait_seconds: Option<u64>,
+        nowait: bool,
+    },
     /// `CREATE [OR REPLACE] PROCEDURE | FUNCTION | PACKAGE [BODY] | TRIGGER`.
     /// The full statement text is the stored definition; it is parsed when the
     /// unit runs.
@@ -210,6 +249,9 @@ pub fn parse_oracle_ddl_statement(sql: &str) -> Result<Option<OracleDdlCommand>,
             return Ok(Some(OracleDdlCommand::DropProgramUnit { kind, name }));
         }
         return Ok(None);
+    }
+    if tok_is_kw(tokens.first(), Keyword::LOCK) && tok_is_kw(tokens.get(1), Keyword::TABLE) {
+        return parse_lock_table(&tokens).map(Some);
     }
     if tok_is_kw(tokens.first(), Keyword::ALTER) {
         if tok_is_kw(tokens.get(1), Keyword::SEQUENCE) {
@@ -571,6 +613,82 @@ fn extract_parenthesized_slice(
     Err(DbError::Syntax("unclosed `(` in ALTER TABLE".into()))
 }
 
+fn parse_lock_table(tokens: &[TokenWithSpan]) -> Result<OracleDdlCommand, DbError> {
+    let mut parser = new_oracle_parser(tokens.to_vec());
+    parser
+        .expect_keyword(Keyword::LOCK)
+        .map_err(|e| DbError::Syntax(e.to_string()))?;
+    parser
+        .expect_keyword(Keyword::TABLE)
+        .map_err(|e| DbError::Syntax(e.to_string()))?;
+    let mut tables = vec![parser
+        .parse_object_name(false)
+        .map_err(|e| DbError::Syntax(e.to_string()))?];
+    while parser.consume_token(&Token::Comma) {
+        tables.push(
+            parser
+                .parse_object_name(false)
+                .map_err(|e| DbError::Syntax(e.to_string()))?,
+        );
+    }
+    parser
+        .expect_keyword(Keyword::IN)
+        .map_err(|e| DbError::Syntax(e.to_string()))?;
+    let exclusive = if parser.parse_keyword(Keyword::EXCLUSIVE) {
+        true
+    } else if parser.parse_keyword(Keyword::SHARE) {
+        if parser.parse_keyword(Keyword::ROW) {
+            parser
+                .expect_keyword(Keyword::EXCLUSIVE)
+                .map_err(|e| DbError::Syntax(e.to_string()))?;
+            true
+        } else {
+            let _ = parser.parse_keyword(Keyword::UPDATE);
+            false
+        }
+    } else if parser.parse_keyword(Keyword::ROW) {
+        if parser.parse_keyword(Keyword::SHARE) {
+            false
+        } else {
+            parser
+                .expect_keyword(Keyword::EXCLUSIVE)
+                .map_err(|e| DbError::Syntax(e.to_string()))?;
+            true
+        }
+    } else {
+        return Err(DbError::Syntax("expected lock mode in LOCK TABLE".into()));
+    };
+    parser
+        .expect_keyword(Keyword::MODE)
+        .map_err(|e| DbError::Syntax(e.to_string()))?;
+    let mut nowait = false;
+    let mut wait_seconds = None;
+    if parser.parse_keyword(Keyword::NOWAIT) {
+        nowait = true;
+    } else if matches!(
+        &parser.peek_token().token,
+        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("WAIT")
+    ) {
+        let _ = parser.next_token();
+        let tok = parser.next_token();
+        let Token::Number(value, _) = tok.token else {
+            return Err(DbError::Syntax("expected seconds after WAIT".into()));
+        };
+        wait_seconds = Some(
+            value
+                .parse()
+                .map_err(|_| DbError::Syntax("invalid WAIT seconds".into()))?,
+        );
+    }
+    ensure_eof(&mut parser)?;
+    Ok(OracleDdlCommand::LockTable {
+        tables,
+        exclusive,
+        wait_seconds,
+        nowait,
+    })
+}
+
 fn parse_oracle_alter_table(tokens: &[TokenWithSpan]) -> Result<Option<OracleDdlCommand>, DbError> {
     let mut parser = new_oracle_parser(tokens.to_vec());
     parser
@@ -735,6 +853,49 @@ fn parse_oracle_alter_table(tokens: &[TokenWithSpan]) -> Result<Option<OracleDdl
         })));
     }
 
+    if tok_is_kw(rest.first(), Keyword::ENABLE) || tok_is_word(rest.first(), "DISABLE") {
+        let enabled = tok_is_kw(rest.first(), Keyword::ENABLE);
+        let mut idx = 1usize;
+        let mut validated = None;
+        if tok_is_kw(rest.get(idx), Keyword::VALIDATE) {
+            validated = Some(true);
+            idx += 1;
+        } else if tok_is_word(rest.get(idx), "NOVALIDATE") {
+            validated = Some(false);
+            idx += 1;
+        }
+        if !tok_is_kw(rest.get(idx), Keyword::CONSTRAINT) {
+            return Ok(None);
+        }
+        idx += 1;
+        let Some(name_tok) = rest.get(idx) else {
+            return Err(DbError::Syntax("expected constraint name after CONSTRAINT".into()));
+        };
+        let mut name_parser = new_oracle_parser(vec![name_tok.clone()]);
+        let name = name_parser
+            .parse_identifier()
+            .map_err(|e| DbError::Syntax(e.to_string()))?;
+        idx += 1;
+        // Optional CASCADE after DISABLE CONSTRAINT name.
+        if tok_is_kw(rest.get(idx), Keyword::CASCADE) {
+            idx += 1;
+        }
+        if idx != rest.len() {
+            return Err(DbError::Syntax(
+                "unexpected trailing tokens in constraint state statement".into(),
+            ));
+        }
+        let state = ConstraintState {
+            enabled,
+            validated: validated.unwrap_or(enabled),
+        }
+        .normalized();
+        return Ok(Some(OracleDdlCommand::AlterTable(OracleAlterTable {
+            table_name,
+            operations: vec![OracleAlterTableOp::SetConstraintState { name, state }],
+        })));
+    }
+
     if tok_is_kw(rest.first(), Keyword::SET) && tok_is_word(rest.get(1), "UNUSED") {
         let (columns, after) = if matches!(rest.get(2).map(|t| &t.token), Some(Token::LParen)) {
             let (inner, after) = extract_parenthesized_slice(rest, 2)?;
@@ -885,6 +1046,214 @@ fn lex_span_words(sql: &str) -> Vec<SpanWord> {
     out
 }
 
+/// Collect constraint-state suffixes from the depth-1 column/constraint list
+/// of a CREATE TABLE statement.
+fn collect_constraint_state_hints(
+    words: &[SpanWord],
+) -> Result<Vec<OracleConstraintStateHint>, DbError> {
+    let Some(open) = words.iter().position(|w| w.lparen) else {
+        return Ok(Vec::new());
+    };
+    let mut items: Vec<Vec<SpanWord>> = Vec::new();
+    let mut current: Vec<SpanWord> = Vec::new();
+    let mut depth = 0usize;
+    for w in &words[open..] {
+        if w.lparen {
+            depth += 1;
+            if depth >= 2 {
+                current.push(w.clone());
+            }
+            continue;
+        }
+        if w.rparen {
+            if depth == 1 {
+                if !current.is_empty() {
+                    items.push(std::mem::take(&mut current));
+                }
+                break;
+            }
+            depth = depth.saturating_sub(1);
+            current.push(w.clone());
+            continue;
+        }
+        if w.comma && depth == 1 {
+            if !current.is_empty() {
+                items.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if depth >= 1 {
+            current.push(w.clone());
+        }
+    }
+
+    let anchor_keyword = |w: &SpanWord, next: Option<&SpanWord>| -> bool {
+        if w.quoted {
+            return false;
+        }
+        matches!(
+            w.upper.as_str(),
+            "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN" | "REFERENCES"
+        ) || (w.upper == "NOT" && next.is_some_and(|n| !n.quoted && n.upper == "NULL"))
+            || w.upper == "NULL"
+    };
+
+    struct Anchor {
+        kind: OracleConstraintKind,
+        name: Option<String>,
+        column: Option<String>,
+        default_enabled: bool,
+        enabled: Option<bool>,
+        validated: Option<bool>,
+        saw_state: bool,
+    }
+
+    let mut out = Vec::new();
+    for item in items {
+        if item.is_empty() {
+            continue;
+        }
+        let first_is_anchor = anchor_keyword(&item[0], item.get(1));
+        let (column, start) = if first_is_anchor {
+            (None, 0usize)
+        } else {
+            (Some(item[0].upper.clone()), 1usize)
+        };
+        let mut pending_name: Option<String> = None;
+        let mut anchors: Vec<Anchor> = Vec::new();
+        let mut local_depth = 0usize;
+        let mut i = start;
+        while i < item.len() {
+            let w = &item[i];
+            if w.lparen {
+                local_depth += 1;
+                i += 1;
+                continue;
+            }
+            if w.rparen {
+                local_depth = local_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if local_depth > 0 {
+                i += 1;
+                continue;
+            }
+            let next = item.get(i + 1);
+            if !w.quoted && w.upper == "CONSTRAINT" {
+                if let Some(name) = next {
+                    pending_name = Some(name.upper.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            let mut started = None;
+            if !w.quoted {
+                if w.upper == "PRIMARY" && next.is_some_and(|n| !n.quoted && n.upper == "KEY") {
+                    started = Some((OracleConstraintKind::PrimaryKey, 2usize, true));
+                } else if w.upper == "UNIQUE" {
+                    started = Some((OracleConstraintKind::Unique, 1usize, true));
+                } else if w.upper == "CHECK" {
+                    started = Some((OracleConstraintKind::Check, 1usize, true));
+                } else if w.upper == "FOREIGN" && next.is_some_and(|n| !n.quoted && n.upper == "KEY") {
+                    started = Some((OracleConstraintKind::ForeignKey, 2usize, true));
+                } else if w.upper == "REFERENCES" {
+                    started = Some((OracleConstraintKind::ForeignKey, 1usize, true));
+                } else if w.upper == "NOT" && next.is_some_and(|n| !n.quoted && n.upper == "NULL") {
+                    started = Some((OracleConstraintKind::NotNull, 2usize, false));
+                } else if w.upper == "NULL" {
+                    started = Some((OracleConstraintKind::NotNull, 1usize, false));
+                }
+            }
+            if let Some((kind, width, default_enabled)) = started {
+                // A column-level REFERENCES after a FOREIGN KEY belongs to the
+                // same anchor rather than starting another one.
+                if !(kind == OracleConstraintKind::ForeignKey
+                    && anchors
+                        .last()
+                        .is_some_and(|a| a.kind == OracleConstraintKind::ForeignKey))
+                {
+                    anchors.push(Anchor {
+                        kind,
+                        name: pending_name.take(),
+                        column: column.clone(),
+                        default_enabled,
+                        enabled: None,
+                        validated: None,
+                        saw_state: false,
+                    });
+                }
+                i += width;
+                continue;
+            }
+            if !w.quoted {
+                match w.upper.as_str() {
+                    "ENABLE" => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.enabled = Some(true);
+                            anchor.saw_state = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    "DISABLE" => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.enabled = Some(false);
+                            anchor.saw_state = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    "VALIDATE" => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.validated = Some(true);
+                            anchor.saw_state = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    "NOVALIDATE" => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.validated = Some(false);
+                            anchor.saw_state = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        for anchor in anchors {
+            if !anchor.saw_state {
+                continue;
+            }
+            if anchor.kind == OracleConstraintKind::NotNull {
+                if anchor.enabled == Some(false) && anchor.name.is_some() {
+                    return Err(DbError::Unsupported(
+                        "named NOT NULL constraint state `DISABLE` is not supported".into(),
+                    ));
+                }
+                continue;
+            }
+            let enabled = anchor.enabled.unwrap_or(anchor.default_enabled);
+            let validated = if !enabled {
+                false
+            } else {
+                anchor.validated.unwrap_or(true)
+            };
+            out.push(OracleConstraintStateHint {
+                kind: anchor.kind,
+                name: anchor.name,
+                column: anchor.column,
+                state: ConstraintState { enabled, validated },
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Preprocess Oracle `CREATE [GLOBAL TEMPORARY] TABLE` clauses that
 /// `sqlparser` 0.62 cannot parse natively:
 /// - `DEFAULT ON NULL <expr>` (blanking `ON NULL` and recording column names)
@@ -914,7 +1283,8 @@ pub fn preprocess_oracle_ddl(sql: &str) -> Result<Option<PreprocessedOracleDdl>,
 
     let mut bytes = sql.as_bytes().to_vec();
     let mut hints = OracleCreateHints::default();
-    let mut changed = false;
+    hints.constraint_states = collect_constraint_state_hints(&words)?;
+    let mut changed = !hints.constraint_states.is_empty();
 
     // Track column name at start of each depth-1 item for DEFAULT ON NULL /
     // GENERATED BY DEFAULT ON NULL AS IDENTITY.

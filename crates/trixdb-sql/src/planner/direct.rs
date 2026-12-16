@@ -192,6 +192,7 @@ fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[Conjunct]) -> boo
     }
     table.indexes.iter().any(|index| {
         index.unique
+            && index.state.enabled
             && covers(
                 &index
                     .columns
@@ -582,7 +583,7 @@ fn build_point_spec(
         }
     }
 
-    for index in table.physical_indexes().filter(|idx| idx.unique) {
+    for index in table.physical_indexes().filter(|idx| idx.unique && idx.state.enabled) {
         let mut keys = Vec::with_capacity(index.columns.len());
         let mut covered = Vec::with_capacity(index.columns.len());
         let mut ok = true;

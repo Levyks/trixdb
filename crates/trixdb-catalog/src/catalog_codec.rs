@@ -1044,12 +1044,13 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
             },
         );
     }
+    encode_constraint_state(&mut w, 9, 10, index.state);
     w.out
 }
 
 fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
     let columns = decode_nested_list(r.required(3)?)?
         .iter()
         .map(|item| decode_index_column(item))
@@ -1091,7 +1092,38 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
         nulls,
         spelling: r.opt_strf(7)?.unwrap_or_default(),
         constraint,
+        state: decode_constraint_state(&r, 9, 10)?,
     })
+}
+
+fn encode_constraint_state(
+    w: &mut TlvWriter,
+    enabled_tag: u8,
+    validated_tag: u8,
+    state: trixdb_core::ConstraintState,
+) {
+    let state = state.normalized();
+    if !state.enabled {
+        w.boolf(enabled_tag, false);
+    }
+    if !state.validated {
+        w.boolf(validated_tag, false);
+    }
+}
+
+fn decode_constraint_state(
+    r: &TlvReader<'_>,
+    enabled_tag: u8,
+    validated_tag: u8,
+) -> Result<trixdb_core::ConstraintState, DbError> {
+    let state = trixdb_core::ConstraintState {
+        enabled: r.opt_boolf(enabled_tag)?.unwrap_or(true),
+        validated: r.opt_boolf(validated_tag)?.unwrap_or(true),
+    };
+    if !state.enabled && state.validated {
+        return Err(corrupt("disabled constraint carries a validation claim"));
+    }
+    Ok(state)
 }
 
 const UNIT_HOUR: u8 = 1;
@@ -1277,12 +1309,13 @@ fn encode_check(check: &CheckDef) -> Vec<u8> {
     if let Some(creation) = &check.creation {
         w.raw(3, &encode_creation(creation));
     }
+    encode_constraint_state(&mut w, 4, 5, check.state);
     w.out
 }
 
 fn decode_check(data: &[u8]) -> Result<CheckDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5])?;
     let creation = r
         .fields
         .get(&3)
@@ -1292,6 +1325,7 @@ fn decode_check(data: &[u8]) -> Result<CheckDef, DbError> {
         name: r.strf(1)?,
         expr_sql: r.strf(2)?,
         creation,
+        state: decode_constraint_state(&r, 4, 5)?,
     })
 }
 
@@ -1328,12 +1362,13 @@ fn encode_foreign_key(key: &ForeignKeyDef) -> Vec<u8> {
             DeleteRule::SetNull => 3,
         },
     );
+    encode_constraint_state(&mut w, 7, 8, key.state);
     w.out
 }
 
 fn decode_foreign_key(data: &[u8]) -> Result<ForeignKeyDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
     Ok(ForeignKeyDef {
         name: r.strf(1)?,
         columns: decode_slots(r.required(2)?)?,
@@ -1346,6 +1381,7 @@ fn decode_foreign_key(data: &[u8]) -> Result<ForeignKeyDef, DbError> {
             3 => DeleteRule::SetNull,
             other => return Err(corrupt(format!("unknown delete rule {other}"))),
         },
+        state: decode_constraint_state(&r, 7, 8)?,
     })
 }
 

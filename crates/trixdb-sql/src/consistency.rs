@@ -112,7 +112,7 @@ pub fn check_table_consistency(
         // Expected unique guards with owner values.
         let pk_suffix = row_key[key_codec::row_prefix(table.id).len()..].to_vec();
         let owner = encode_guard_owner(*partition, 0, &pk_suffix);
-        for index in table.physical_indexes().filter(|index| index.unique) {
+        for index in table.physical_indexes().filter(|index| index.unique && index.state.enabled) {
             let values = table.index_values(index, &row);
             if !index.nulls.guard_required(&values) {
                 continue;

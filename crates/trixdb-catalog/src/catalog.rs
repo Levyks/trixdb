@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::{
-    UniqueNulls,
+    ConstraintState, UniqueNulls,
     CollationId, DataType, DbError, Domain, DomainProvenance, PartitionMeta, PartitionSpec,
 };
 use trixdb_storage::key_codec;
@@ -225,6 +225,9 @@ pub struct IndexDef {
     /// PRIMARY KEY/UNIQUE constraint, `None` for bare indexes. Drives
     /// constraint-visibility in the dictionary; enforcement never reads it.
     pub constraint: Option<ConstraintProvenance>,
+    /// Enforcement and validation state of the backing constraint.
+    #[serde(default)]
+    pub state: ConstraintState,
 }
 
 impl IndexDef {
@@ -344,6 +347,9 @@ pub struct CheckDef {
     /// Context of the DDL that added this CHECK (G13.A); `None` on legacy
     /// objects means the owning table's creation context.
     pub creation: Option<crate::creation::CreationContext>,
+    /// Enforcement and validation state of the constraint.
+    #[serde(default)]
+    pub state: ConstraintState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +369,9 @@ pub struct ForeignKeyDef {
     pub parent_table: String,
     pub parent_columns: Vec<usize>,
     pub on_delete: DeleteRule,
+    /// Enforcement and validation state of the constraint.
+    #[serde(default)]
+    pub state: ConstraintState,
 }
 
 impl TableDef {

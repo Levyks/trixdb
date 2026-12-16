@@ -677,7 +677,7 @@ fn check_unique_lookup(
         Some(pairs) => (UniqueKey::Primary, pairs),
         None => table
             .physical_indexes()
-            .filter(|index| index.unique)
+            .filter(|index| index.unique && index.state.enabled)
             .find_map(|index| {
                 let columns = index.columns.iter().map(|c| c.column_idx).collect();
                 Some((UniqueKey::Index(index.clone()), pairs_for(columns)?))

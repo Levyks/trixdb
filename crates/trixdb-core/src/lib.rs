@@ -1,6 +1,7 @@
 //! Shared types and structured errors for TrixDB.
 
 pub mod cancel;
+mod constraint;
 pub mod datetime;
 mod dialect;
 pub mod domain;
@@ -14,6 +15,7 @@ pub mod stage;
 pub mod txn_state;
 mod types;
 
+pub use constraint::ConstraintState;
 pub use dialect::{Dialect, UniqueNulls};
 pub use domain::{
     probe_domain_key,
