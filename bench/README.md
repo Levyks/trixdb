@@ -155,6 +155,21 @@ The Wave 1 baseline runner (`bench/wave1_baseline.py run` / `verify`) produces a
 under `review/evidence/wave1/performance/`, including the two matching quick invocations and the instrumentation pair.
 It manages the shared timing marker before every timed child process.
 
+Baseline provenance is checked from Git tree objects, not from a base label or artifact hash alone:
+
+* `run` embeds the checked identities in every binary's report manifest (engine paths `crates/`, `Cargo.toml`,
+  `Cargo.lock`; harness `bench/`; sibling `tnswire` revision/dirty/patch hash), then writes `provenance.json`,
+  `verification.json` and `rejection-tests.json` beside `baseline-manifest.json`.
+* Engine paths at the measured source revision are compared to the frozen base (`19fc6c9`) tree with
+  `git ls-tree`/`git diff`; unexpected deltas or overlay use reject promotion. The current clean measured tree must still
+  match the measured engine and harness trees, and the sibling must be clean at the recorded wire pin.
+* `verify` rejects missing artifacts/reports, failed commands/checksums, workload/settings/seed/ops/row differences,
+  dirty engine/harness/sibling trees, wrong clean wire pins and revision mismatch. `run` refuses to promote unless
+  verification and all rejection-path tests pass.
+* `publication_lock_duration_ns` is the publication lock-held span (`Stage::Publication`). The publication-lock
+  acquisition wait is a separate, currently unavailable counter (null with hook request) and is recorded distinctly in
+  `provenance.json`.
+
 ### Layers
 
 PK read (`SELECT grp, v ... WHERE id = :1`, seeded ids, identical projection and sink at every layer) and the write chain
