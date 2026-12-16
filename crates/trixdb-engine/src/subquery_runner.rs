@@ -511,7 +511,10 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         let mut specs = Vec::with_capacity(captures.len());
         let generation = catalog.generation();
         for capture in captures {
-            if let Some(spec) = capture.compiled.spec(generation) {
+            if let Some(spec) = capture
+                .compiled_spec
+                .get::<std::sync::Arc<ScalarSubquerySpec>>(generation)
+            {
                 specs.push(spec);
                 continue;
             }
@@ -588,7 +591,11 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 program,
                 simple_plan,
             });
-            capture.compiled.keep_spec(generation, &spec);
+            if spec.program.is_some() {
+                capture
+                    .compiled_spec
+                    .set(generation, std::sync::Arc::clone(&spec));
+            }
             specs.push(spec);
         }
         let n = specs.len();

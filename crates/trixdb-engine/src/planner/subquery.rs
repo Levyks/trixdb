@@ -1,6 +1,6 @@
 //! Subquery AST detection and runtime evaluator construction.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use sqlparser::ast::Expr;
 use trixdb_core::{DataType, DbError};
@@ -10,59 +10,7 @@ use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSub
 use trixdb_executor::operators::ScalarSubqueryEvaluator;
 use trixdb_ir::expr::SubqueryHandle;
 
-use super::semijoin::SemiJoinPlan;
 use super::{QueryProgram, ReadContext, analyze_query_column_usage, bind};
-
-/// Planning results of one captured subquery, each tied to the catalog
-/// generation it was derived under. Clones share it.
-#[derive(Clone, Default)]
-pub(crate) struct CompiledCapture {
-    spec: Arc<OnceLock<(u64, Arc<ScalarSubquerySpec>)>>,
-    semi_join: Arc<OnceLock<(u64, Option<Arc<SemiJoinPlan>>)>>,
-}
-
-impl CompiledCapture {
-    pub(crate) fn spec(&self, generation: u64) -> Option<Arc<ScalarSubquerySpec>> {
-        self.spec
-            .get()
-            .filter(|(compiled, _)| *compiled == generation)
-            .map(|(_, spec)| Arc::clone(spec))
-    }
-
-    /// Keep a spec whose body compiled to a program; any other shape depends
-    /// on the execution that planned it.
-    pub(crate) fn keep_spec(&self, generation: u64, spec: &Arc<ScalarSubquerySpec>) {
-        if spec.program.is_some() {
-            let _ = self.spec.set((generation, Arc::clone(spec)));
-        }
-    }
-
-    /// The semi-join form of this capture, `None` once it is known to have
-    /// none, derived by `derive` when nothing is kept for `generation`.
-    pub(super) fn semi_join(
-        &self,
-        generation: u64,
-        derive: impl FnOnce() -> Option<SemiJoinPlan>,
-    ) -> Option<Arc<SemiJoinPlan>> {
-        if let Some((compiled, plan)) = self.semi_join.get()
-            && *compiled == generation
-        {
-            return plan.clone();
-        }
-        let plan = derive().map(Arc::new);
-        let _ = self.semi_join.set((generation, plan.clone()));
-        plan
-    }
-}
-
-impl std::fmt::Debug for CompiledCapture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompiledCapture")
-            .field("spec", &self.spec.get().is_some())
-            .field("semi_join", &self.semi_join.get().is_some())
-            .finish()
-    }
-}
 
 /// Whether an AST expression contains a subquery anywhere.
 pub(crate) fn expr_has_subquery_syntax(expr: &Expr) -> bool {
@@ -138,12 +86,16 @@ pub(crate) fn build_subquery_specs(
         .as_ref()
         .is_some_and(|i| i.controls.disable_cache || i.controls.force_base_scan);
     for capture in captures {
-        if reusable && let Some(spec) = capture.compiled.spec(generation) {
+        if reusable
+            && let Some(spec) = capture
+                .compiled_spec
+                .get::<Arc<ScalarSubquerySpec>>(generation)
+        {
             slot_types.push(spec.data_type.clone());
             specs.push(spec);
             continue;
         }
-        let kept = capture.compiled.clone();
+        let kept = capture.compiled_spec.clone();
         let routine = trixdb_dialect_oracle::routine::split_marker(&capture.query);
         let capture = &match routine.as_ref() {
             Some((_, args)) => ScalarSubqueryCapture {
@@ -151,7 +103,8 @@ pub(crate) fn build_subquery_specs(
                 outer_scope: capture.outer_scope.clone(),
                 first_row_only: false,
                 list: false,
-                compiled: Default::default(),
+                compiled_spec: Default::default(),
+                compiled_semi_join: Default::default(),
             },
             None => capture.clone(),
         };
@@ -245,8 +198,8 @@ pub(crate) fn build_subquery_specs(
             simple_plan,
             routine: routine.map(|(name, _)| name),
         });
-        if reusable {
-            kept.keep_spec(generation, &spec);
+        if reusable && spec.program.is_some() {
+            kept.set(generation, Arc::clone(&spec));
         }
         specs.push(spec);
     }

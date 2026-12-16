@@ -8,8 +8,8 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 18,
-  "module-external": 6,
+  "module-edge": 17,
+  "module-external": 5,
   "scan-gap": 0,
   "unmapped-package": 0,
   "facade-reexport": 0
@@ -116,19 +116,6 @@
    "reason": "ir -> frontend-support"
   },
   {
-   "id": "module-edge:expr->planner",
-   "category": "module-edge",
-   "from": "expr",
-   "to": "planner",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/expr/mod.rs"
-   ],
-   "owner_goal": "G16",
-   "removal_milestone": "G16 complete: planner/executor split along the IR",
-   "reason": "ir -> planner"
-  },
-  {
    "id": "module-edge:planner->config",
    "category": "module-edge",
    "from": "planner",
@@ -178,11 +165,10 @@
    "category": "module-edge",
    "from": "planner",
    "to": "planner::semijoin",
-   "sites": 3,
+   "sites": 2,
    "files": [
     "crates/trixdb-engine/src/planner/access_path.rs",
-    "crates/trixdb-engine/src/planner/compiled.rs",
-    "crates/trixdb-engine/src/planner/subquery.rs"
+    "crates/trixdb-engine/src/planner/compiled.rs"
    ],
    "owner_goal": "G14",
    "removal_milestone": "G14 complete: frontends and shared AST utilities are extracted",
@@ -304,19 +290,6 @@
    "owner_goal": "G15",
    "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
    "reason": "executor -> external"
-  },
-  {
-   "id": "module-external:expr->sqlparser",
-   "category": "module-external",
-   "from": "expr",
-   "to": "sqlparser",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/expr/mod.rs"
-   ],
-   "owner_goal": "G15",
-   "removal_milestone": "G15 complete: bound/typed IR carries no parser nodes below the compiler",
-   "reason": "ir -> external"
   },
   {
    "id": "module-external:planner->sqlparser",

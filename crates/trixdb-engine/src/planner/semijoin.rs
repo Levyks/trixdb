@@ -1,6 +1,7 @@
 //! Decorrelation of `EXISTS` / `IN` predicates into hash semi-joins.
 
 use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, Query, SelectItem, SetExpr, TableFactor};
+use std::sync::Arc;
 use trixdb_core::{DataType, Domain};
 use trixdb_frontend_support::CatalogScope;
 
@@ -70,9 +71,11 @@ pub(super) fn decorrelate(
         }
         _ => return None,
     };
-    capture.compiled.semi_join(ctx.catalog.generation(), || {
-        derive(capture, needle, negated, ctx)
-    })
+    capture
+        .compiled_semi_join
+        .cached(ctx.catalog.generation(), || {
+            derive(capture, needle, negated, ctx).map(Arc::new)
+        })
 }
 
 fn derive(

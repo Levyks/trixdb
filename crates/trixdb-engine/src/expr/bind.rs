@@ -16,7 +16,6 @@ use trixdb_core::datetime::{
 };
 use trixdb_ir::value::{coerce_value, hex_decode};
 
-use super::ScalarSubqueryCapture;
 use trixdb_frontend_support::lower::{LowerHost, SessionValue};
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExprKind, ExtractField, FrameBound,
@@ -24,6 +23,27 @@ use trixdb_ir::expr::{
     shift_bound_columns, value_to_i64,
 };
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
+
+/// A scalar subquery captured during binding: the raw query AST plus the
+/// column scope visible at the capture position. Correlated references
+/// inside the subquery resolve against this scope when the subquery is
+/// planned; per-row evaluation substitutes the row's own values.
+#[derive(Debug, Clone)]
+pub struct ScalarSubqueryCapture {
+    pub query: Box<sqlparser::ast::Query>,
+    pub outer_scope: Scope,
+    /// EXISTS evaluation: row presence is the whole semantics, so per-row
+    /// evaluation stops at the first row instead of raising the multi-row
+    /// single-row-subquery error. Set when the capture comes from an
+    /// `EXISTS` predicate whose projection was rewritten to a constant.
+    pub first_row_only: bool,
+    /// `IN` evaluation: every row of the single output column is wanted.
+    pub list: bool,
+    /// What the planner derived from `query`, kept with the program that
+    /// captured it so later executions reuse it.
+    pub(crate) compiled_spec: trixdb_frontend_support::SharedProgramCache,
+    pub(crate) compiled_semi_join: trixdb_frontend_support::SharedProgramCache,
+}
 
 /// A bind value under the type its caller declared, when the value alone would
 /// be read as another type.
@@ -310,7 +330,8 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: false,
                     list: false,
-                    compiled: Default::default(),
+                    compiled_spec: Default::default(),
+                    compiled_semi_join: Default::default(),
                 });
                 // Type is refined by the planner's probe-plan rewrite before
                 // any consumer can observe it.
@@ -341,7 +362,8 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: false,
                     list: true,
-                    compiled: Default::default(),
+                    compiled_spec: Default::default(),
+                    compiled_semi_join: Default::default(),
                 });
                 Ok(BoundExpr::in_subquery(
                     needle,
@@ -401,7 +423,8 @@ impl<'a> Binder<'a> {
                     outer_scope: scope.clone(),
                     first_row_only: true,
                     list: false,
-                    compiled: Default::default(),
+                    compiled_spec: Default::default(),
+                    compiled_semi_join: Default::default(),
                 });
                 // EXISTS == the rewritten scalar IS NOT NULL; NOT EXISTS
                 // inverts. Both ride the ordinary IsNull machinery.
