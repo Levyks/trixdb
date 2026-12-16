@@ -23,6 +23,7 @@ pub mod script;
 pub mod types;
 pub mod insert_all;
 pub mod statement;
+pub mod table;
 
 use trixdb_core::{Dialect, IsolationLevel};
 use trixdb_ir::dialect::{ConcatMode, DialectSemantics, UniqueNulls};
@@ -47,10 +48,8 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     natural_join_key_unqualified: true,
     star_keeps_spelling: false,
     source_text_headings: true,
-    keeps_declared_types: false,
     upper_cases_view_columns: true,
     folds_inferred_names: false,
-    auto_increment: false,
     ordered_dml: false,
     sequential_assignment: false,
     counts_changed_rows: false,

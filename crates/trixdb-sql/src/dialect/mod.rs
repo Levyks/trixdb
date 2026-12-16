@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use sqlparser::ast::{BinaryOperator, Expr, Ident, Query};
 use trixdb_core::Dialect;
 use trixdb_frontend_support::script::ProceduralEntry;
+use trixdb_frontend_support::ddl::{ColumnSpec, ConstraintSpec};
 use trixdb_frontend_support::lower::{LowerHost, RelationShapes};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, BuiltinDef};
@@ -164,6 +165,39 @@ impl Frontend {
                 }
             }
             Self::MySql(_) => Ok(Cow::Borrowed(query)),
+        }
+    }
+
+    /// What a column definition declares under this frontend.
+    pub fn lower_column(
+        &self,
+        column: &sqlparser::ast::ColumnDef,
+        hints: Option<&trixdb_dialect_oracle::ddl::OracleCreateHints>,
+    ) -> Result<ColumnSpec, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::table::column(column, hints),
+            Self::MySql(_) => trixdb_dialect_mysql::table::column(column),
+        }
+    }
+
+    /// What a table constraint declares under this frontend.
+    pub fn lower_constraint(
+        &self,
+        constraint: &sqlparser::ast::TableConstraint,
+    ) -> Result<ConstraintSpec, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::table::constraint(constraint),
+            Self::MySql(_) => trixdb_dialect_mysql::table::constraint(constraint),
+        }
+    }
+
+    /// The declared type spelling a column of this frontend keeps.
+    pub fn declared_type(&self, ast: &sqlparser::ast::DataType) -> Option<String> {
+        match self {
+            Self::Oracle(_) => None,
+            Self::MySql(_) => Some(
+                trixdb_dialect_mysql::mysql_type::declared_type(ast).unwrap_or_default(),
+            ),
         }
     }
 

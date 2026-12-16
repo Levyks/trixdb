@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef as AstColumnDef,
     ColumnOption, ColumnOptionDef, CommentObject, CreateIndex, CreateTable, CreateTableOptions,
-    CreateView, Expr, GeneratedAs, GeneratedExpressionMode, Ident, IndexColumn, ObjectName,
-    ObjectType, OnCommit, RenameTableNameKind, SequenceOptions, TableConstraint,
+    CreateView, Expr, Ident, IndexColumn, ObjectName,
+    ObjectType, OnCommit, RenameTableNameKind, SequenceOptions,
 };
 use trixdb_core::{
     ConstraintAction, DataType, DbError, ObjectKind, PartitionMeta, PartitionSpec, ReferencedTarget,
@@ -36,6 +36,7 @@ use crate::constraints::{Declared, referencing};
 use crate::expr::Binder;
 use trixdb_ir::Scope;
 use crate::ident::normalize_ident;
+use trixdb_frontend_support::ddl::{ConstraintSpec, IdentityKind};
 use crate::keyutil::{
     all_unique_index_guard_range, primary_key_guard_range, unique_index_guard_key,
     unique_index_guard_range,
@@ -240,6 +241,7 @@ pub fn create_table_with_hints(
     let mut unique_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
     // Non-unique bare indexes declared inline (MySQL KEY/INDEX members).
     let mut plain_index_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+    let mut constraints: Vec<ConstraintSpec> = Vec::new();
     let mut declared: Vec<Declared<'_>> = Vec::new();
     let mut pending_identities: Vec<PendingIdentity> = Vec::new();
     let mut pending_virtuals: Vec<PendingVirtualCol> = Vec::new();
@@ -249,183 +251,50 @@ pub fn create_table_with_hints(
         materialized_query: None,
     };
 
+    let frontend = config.frontend();
     for ast_column in &create.columns {
-        let column_name = normalize_ident(&ast_column.name, config.dialect);
+        let spec = frontend.lower_column(ast_column, hints)?;
         if columns
             .iter()
-            .any(|column: &ColumnDef| column.name == column_name)
+            .any(|column: &ColumnDef| column.name == spec.name)
         {
-            return Err(DbError::ColumnAlreadyExists(column_name.to_string()));
+            return Err(DbError::ColumnAlreadyExists(spec.name));
         }
-        let data_type = crate::dialect::Frontend::for_dialect(config.dialect).data_type(&ast_column.data_type)?;
-        let mut nullable = true;
-        let mut default_sql = None;
-        let mut has_identity = false;
-        let mut has_virtual = false;
         let column_idx = columns.len();
-        for option_def in &ast_column.options {
-            match &option_def.option {
-                ColumnOption::Null => nullable = true,
-                ColumnOption::NotNull => nullable = false,
-                ColumnOption::Default(expr) => {
-                    if has_identity || has_virtual {
-                        return Err(DbError::Rule(trixdb_core::Rule::DefaultWithGenerated));
-                    }
-                    // Parameters are rejected in stored defaults for the same
-                    // reason as in stored views: the serialized text is
-                    // re-parsed standalone for every inserted row.
-                    let serialized = expr.to_string();
-                    if serialized.contains('\u{1}') {
-                        return Err(DbError::Unsupported(
-                            "parameters are not supported in stored column defaults".into(),
-                        ));
-                    }
-                    default_sql = Some(crate::stored_text::expression(
-                        source,
-                        Some(&ast_column.name.value),
-                        expr,
-                        config,
-                    ));
-                }
-                ColumnOption::Generated {
-                    generated_as,
-                    sequence_options,
-                    generation_expr,
-                    generation_expr_mode,
-                    ..
-                } => {
-                    if default_sql.is_some() {
-                        return Err(DbError::Rule(trixdb_core::Rule::DefaultWithGenerated));
-                    }
-                    if let Some(expr) = generation_expr {
-                        if matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored)) {
-                            return Err(DbError::Unsupported(
-                                "STORED generated columns are not supported; use VIRTUAL".into(),
-                            ));
-                        }
-                        if expr.to_string().contains('\u{1}') {
-                            return Err(DbError::Unsupported(
-                                "parameters are not supported in virtual column expressions".into(),
-                            ));
-                        }
-                        has_virtual = true;
-                        pending_virtuals.push(PendingVirtualCol {
-                            col_idx: column_idx,
-                            col_name: column_name.clone(),
-                            expr: expr.clone(),
-                        });
-                    } else {
-                        if !matches!(data_type, DataType::Decimal { .. } | DataType::Int64) {
-                            return Err(DbError::TypeMismatch(
-                                "identity column must have a numeric data type".into(),
-                            ));
-                        }
-                        let mut generation = match generated_as {
-                            GeneratedAs::Always => IdentityGeneration::Always,
-                            GeneratedAs::ByDefault => IdentityGeneration::ByDefault,
-                            GeneratedAs::ExpStored => {
-                                return Err(DbError::Unsupported(
-                                    "unsupported GENERATED identity mode".into(),
-                                ));
-                            }
-                        };
-                        if generation == IdentityGeneration::ByDefault
-                            && hints.is_some_and(|h| {
-                                h.identity_on_null_columns
-                                    .iter()
-                                    .any(|c| c == &column_name)
-                            })
-                        {
-                            generation = IdentityGeneration::ByDefaultOnNull;
-                        }
-                        nullable = false;
-                        has_identity = true;
-                        pending_identities.push(PendingIdentity {
-                            col_idx: column_idx,
-                            col_name: column_name.clone(),
-                            generation,
-                            sequence_options: sequence_options.clone().unwrap_or_default(),
-                        });
-                    }
-                }
-                ColumnOption::PrimaryKey(pk) => {
-                    check_characteristics(pk.characteristics.as_ref())?;
-                    nullable = false;
-                    pk_sets.push(vec![column_idx]);
-                    if let Some(name) = &option_def.name {
-                        pk_constraint_name = Some(normalize_ident(name, config.dialect));
-                    }
-                }
-                ColumnOption::Unique(unique) => {
-                    check_characteristics(unique.characteristics.as_ref())?;
-                    let constraint_name = option_def
-                        .name
-                        .as_ref()
-                        .or(unique.name.as_ref())
-                        .or(unique.index_name.as_ref())
-                        .map(|ident| normalize_ident(ident, config.dialect));
-                    unique_sets.push((constraint_name, vec![column_idx]));
-                }
-                ColumnOption::Check(check) => declared.push(Declared::Check {
-                    name: option_def
-                        .name
-                        .as_ref()
-                        .or(check.name.as_ref())
-                        .map(|ident| normalize_ident(ident, config.dialect)),
-                    column: Some(column_idx),
-                    check,
-                }),
-                ColumnOption::ForeignKey(key) => declared.push(Declared::ForeignKey {
-                    name: option_def
-                        .name
-                        .as_ref()
-                        .or(key.name.as_ref())
-                        .map(|ident| normalize_ident(ident, config.dialect)),
-                    columns: vec![column_idx],
-                    key,
-                }),
-                ColumnOption::DialectSpecific(tokens)
-                    if config.semantics().auto_increment
-                        && tokens
-                            .iter()
-                            .any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")) =>
-                {
-                    if !matches!(data_type, DataType::Decimal { .. } | DataType::Int64) {
-                        return Err(DbError::TypeMismatch(
-                            "AUTO_INCREMENT column must have a numeric data type".into(),
-                        ));
-                    }
-                    has_identity = true;
-                    pending_identities.push(PendingIdentity {
-                        col_idx: column_idx,
-                        col_name: column_name.clone(),
-                        generation: IdentityGeneration::AutoIncrement,
-                        sequence_options: Vec::new(),
-                    });
-                }
-                ColumnOption::Comment(_) | ColumnOption::DialectSpecific(_) => {}
-                other => {
-                    return Err(DbError::Unsupported(format!(
-                        "column option `{other}` is not supported"
-                    )));
-                }
-            }
-        }
-        if hints.is_some_and(|h| h.default_on_null_columns.iter().any(|c| c == &column_name)) {
+        let data_type = spec.data_type.ok_or_else(|| {
+            DbError::Unsupported(format!("column `{}` needs a data type", spec.name))
+        })?;
+        if spec.default_on_null {
             table_extras
                 .columns
-                .entry(column_name.clone())
+                .entry(spec.name.clone())
                 .or_default()
                 .default_on_null = true;
         }
-        let mut column = ColumnDef::visible(column_name, data_type, nullable)?;
-        column.spelling = crate::ident::raw_spelling(&ast_column.name);
-        if config.semantics().keeps_declared_types {
-            column.set_declared(
-                crate::mysql_type::declared_type(&ast_column.data_type).unwrap_or_default(),
-            )?;
+        if let Some(expr) = spec.generated {
+            pending_virtuals.push(PendingVirtualCol {
+                col_idx: column_idx,
+                col_name: spec.name.clone(),
+                expr,
+            });
         }
-        column.default_sql = default_sql;
+        if let Some(identity) = spec.identity {
+            pending_identities.push(PendingIdentity {
+                col_idx: column_idx,
+                col_name: spec.name.clone(),
+                generation: identity_generation(identity.kind),
+                sequence_options: identity.options,
+            });
+        }
+        constraints.extend(spec.constraints);
+        let mut column = ColumnDef::visible(spec.name, data_type, spec.nullable)?;
+        column.spelling = crate::ident::raw_spelling(&ast_column.name);
+        if let Some(declared_type) = spec.declared_type {
+            column.set_declared(declared_type)?;
+        }
+        column.default_sql = spec.default.as_ref().map(|expr| {
+            crate::stored_text::expression(source, Some(&ast_column.name.value), expr, config)
+        });
         if column.default_sql.is_some() {
             column.default_creation = Some(crate::config::CreationContext::capture(config));
         }
@@ -433,70 +302,53 @@ pub fn create_table_with_hints(
     }
 
     for constraint in &create.constraints {
+        constraints.push(frontend.lower_constraint(constraint)?);
+    }
+    for constraint in &constraints {
         match constraint {
-            TableConstraint::PrimaryKey(pk) => {
-                check_characteristics(pk.characteristics.as_ref())?;
-                pk_sets.push(resolve_index_columns(&columns, &pk.columns, config)?);
-                if let Some(name) = &pk.name {
-                    pk_constraint_name = Some(normalize_ident(name, config.dialect));
+            ConstraintSpec::PrimaryKey {
+                name,
+                columns: names,
+            } => {
+                pk_sets.push(column_positions(&columns, names)?);
+                if name.is_some() {
+                    pk_constraint_name.clone_from(name);
                 }
             }
-            TableConstraint::Unique(unique) => {
-                check_characteristics(unique.characteristics.as_ref())?;
-                let constraint_name = unique
-                    .name
+            ConstraintSpec::Unique {
+                name,
+                columns: names,
+            } => unique_sets.push((name.clone(), column_positions(&columns, names)?)),
+            // MySQL KEY/INDEX members are non-unique bare indexes, exactly
+            // like a standalone CREATE INDEX.
+            ConstraintSpec::Index {
+                name,
+                columns: names,
+            } => plain_index_sets.push((name.clone(), column_positions(&columns, names)?)),
+            ConstraintSpec::Check {
+                name,
+                column,
+                check,
+            } => declared.push(Declared::Check {
+                name: name.clone(),
+                column: column
                     .as_ref()
-                    .or(unique.index_name.as_ref())
-                    .map(|ident| normalize_ident(ident, config.dialect));
-                unique_sets.push((
-                    constraint_name,
-                    resolve_index_columns(&columns, &unique.columns, config)?,
-                ));
-            }
-            TableConstraint::Index(index) => {
-                // MySQL KEY/INDEX table members are NON-unique bare indexes:
-                // no uniqueness enforcement and no constraint row, exactly
-                // like a standalone CREATE INDEX.
-                let index_name = index
-                    .name
-                    .as_ref()
-                    .map(|ident| normalize_ident(ident, config.dialect));
-                plain_index_sets.push((
-                    index_name,
-                    resolve_index_columns(&columns, &index.columns, config)?,
-                ));
-            }
-            TableConstraint::Check(check) => declared.push(Declared::Check {
-                name: check
-                    .name
-                    .as_ref()
-                    .map(|ident| normalize_ident(ident, config.dialect)),
-                column: None,
+                    .map(|column| column_position(&columns, column))
+                    .transpose()?,
                 check,
             }),
-            TableConstraint::ForeignKey(key) => declared.push(Declared::ForeignKey {
-                name: key
-                    .name
-                    .as_ref()
-                    .map(|ident| normalize_ident(ident, config.dialect)),
-                columns: key
-                    .columns
+            ConstraintSpec::ForeignKey {
+                name,
+                columns: names,
+                key,
+            } => declared.push(Declared::ForeignKey {
+                name: name.clone(),
+                columns: names
                     .iter()
-                    .map(|ident| {
-                        let column = normalize_ident(ident, config.dialect);
-                        columns
-                            .iter()
-                            .position(|c| c.name == column)
-                            .ok_or(DbError::ColumnNotFound(column))
-                    })
+                    .map(|column| column_position(&columns, column))
                     .collect::<Result<_, _>>()?,
                 key,
             }),
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "table constraint `{other}` is not supported"
-                )));
-            }
         }
     }
 
@@ -734,6 +586,29 @@ pub fn create_table_with_hints(
     Ok(Some(table))
 }
 
+fn identity_generation(kind: IdentityKind) -> IdentityGeneration {
+    match kind {
+        IdentityKind::Always => IdentityGeneration::Always,
+        IdentityKind::ByDefault => IdentityGeneration::ByDefault,
+        IdentityKind::ByDefaultOnNull => IdentityGeneration::ByDefaultOnNull,
+        IdentityKind::AutoIncrement => IdentityGeneration::AutoIncrement,
+    }
+}
+
+fn column_position(columns: &[ColumnDef], name: &str) -> Result<usize, DbError> {
+    columns
+        .iter()
+        .position(|column| column.name == name)
+        .ok_or_else(|| DbError::ColumnNotFound(name.to_string()))
+}
+
+fn column_positions(columns: &[ColumnDef], names: &[String]) -> Result<Vec<usize>, DbError> {
+    names
+        .iter()
+        .map(|name| column_position(columns, name))
+        .collect()
+}
+
 fn map_temporary_scope(create: &CreateTable) -> Result<Option<TempTableScope>, DbError> {
     if !create.temporary {
         if create.on_commit.is_some() {
@@ -750,25 +625,6 @@ fn map_temporary_scope(create: &CreateTable) -> Result<Option<TempTableScope>, D
             "ON COMMIT DROP is not supported for temporary tables".into(),
         )),
     }
-}
-
-fn check_characteristics(
-    characteristics: Option<&sqlparser::ast::ConstraintCharacteristics>,
-) -> Result<(), DbError> {
-    let Some(c) = characteristics else {
-        return Ok(());
-    };
-    if c.enforced == Some(false) {
-        return Err(DbError::Unsupported(
-            "disabled constraints are not supported".into(),
-        ));
-    }
-    if c.deferrable == Some(true) {
-        return Err(DbError::Unsupported(
-            "deferrable constraints are not supported".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn validate_virtual_expr(
@@ -909,87 +765,35 @@ pub fn create_table_as_select(
     let mut pk_sets: Vec<Vec<usize>> = Vec::new();
     let mut pk_constraint_name: Option<String> = None;
     let mut unique_sets: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+    let mut constraints: Vec<ConstraintSpec> = Vec::new();
     let mut declared: Vec<Declared<'_>> = Vec::new();
 
+    let frontend = config.frontend();
     for (idx, meta) in schema_meta.iter().enumerate() {
-        let (col_name, spelling, data_type, nullable, default_sql) =
+        let (col_name, spelling, data_type, nullable, default_sql, declared_type) =
             if let Some(ast_col) = create.columns.get(idx) {
-                let col_name = normalize_ident(&ast_col.name, config.dialect);
-                let dt = if matches!(ast_col.data_type, sqlparser::ast::DataType::Unspecified) {
-                    meta.data_type.clone()
-                } else {
-                    crate::dialect::Frontend::for_dialect(config.dialect).data_type(&ast_col.data_type)?
-                };
-                let mut col_nullable = true;
-                let mut col_default = None;
-                for option_def in &ast_col.options {
-                    match &option_def.option {
-                        ColumnOption::Null => col_nullable = true,
-                        ColumnOption::NotNull => col_nullable = false,
-                        ColumnOption::Default(expr) => {
-                            let serialized = expr.to_string();
-                            if serialized.contains('\u{1}') {
-                                return Err(DbError::Unsupported(
-                                    "parameters are not supported in stored column defaults".into(),
-                                ));
-                            }
-                            col_default = Some(crate::stored_text::expression(
-                                source,
-                                Some(&ast_col.name.value),
-                                expr,
-                                config,
-                            ));
-                        }
-                        ColumnOption::PrimaryKey(pk) => {
-                            check_characteristics(pk.characteristics.as_ref())?;
-                            col_nullable = false;
-                            pk_sets.push(vec![idx]);
-                            if let Some(cname) = &option_def.name {
-                                pk_constraint_name = Some(normalize_ident(cname, config.dialect));
-                            }
-                        }
-                        ColumnOption::Unique(uq) => {
-                            check_characteristics(uq.characteristics.as_ref())?;
-                            let cname = option_def
-                                .name
-                                .as_ref()
-                                .or(uq.name.as_ref())
-                                .or(uq.index_name.as_ref())
-                                .map(|ident| normalize_ident(ident, config.dialect));
-                            unique_sets.push((cname, vec![idx]));
-                        }
-                        ColumnOption::Check(check) => declared.push(Declared::Check {
-                            name: option_def
-                                .name
-                                .as_ref()
-                                .or(check.name.as_ref())
-                                .map(|ident| normalize_ident(ident, config.dialect)),
-                            column: Some(idx),
-                            check,
-                        }),
-                        ColumnOption::ForeignKey(key) => declared.push(Declared::ForeignKey {
-                            name: option_def
-                                .name
-                                .as_ref()
-                                .or(key.name.as_ref())
-                                .map(|ident| normalize_ident(ident, config.dialect)),
-                            columns: vec![idx],
-                            key,
-                        }),
-                        ColumnOption::Comment(_) | ColumnOption::DialectSpecific(_) => {}
-                        other => {
-                            return Err(DbError::Unsupported(format!(
-                                "column option `{other}` is not supported"
-                            )));
-                        }
-                    }
+                let spec = frontend.lower_column(ast_col, None)?;
+                if spec.generated.is_some() || spec.identity.is_some() {
+                    return Err(DbError::Unsupported(
+                        "generated columns are not supported in CREATE TABLE ... AS".into(),
+                    ));
                 }
+                constraints.extend(spec.constraints);
+                let default_sql = spec.default.as_ref().map(|expr| {
+                    crate::stored_text::expression(
+                        source,
+                        Some(&ast_col.name.value),
+                        expr,
+                        config,
+                    )
+                });
                 (
-                    col_name,
+                    spec.name,
                     crate::ident::raw_spelling(&ast_col.name),
-                    dt,
-                    col_nullable,
-                    col_default,
+                    spec.data_type.unwrap_or_else(|| meta.data_type.clone()),
+                    spec.nullable,
+                    default_sql,
+                    spec.declared_type,
                 )
             } else {
                 let col_name = if config.semantics().upper_cases_view_columns {
@@ -1006,6 +810,7 @@ pub fn create_table_as_select(
                     meta.data_type.clone(),
                     meta.nullable,
                     None,
+                    None,
                 )
             };
         if columns.iter().any(|c: &ColumnDef| c.name == col_name) {
@@ -1013,68 +818,59 @@ pub fn create_table_as_select(
         }
         let mut col = ColumnDef::visible(col_name, data_type, nullable)?;
         col.spelling = spelling;
-        if config.semantics().keeps_declared_types
-            && let Some(ast_col) = create.columns.get(idx)
-        {
-            col.set_declared(
-                crate::mysql_type::declared_type(&ast_col.data_type).unwrap_or_default(),
-            )?;
+        if let Some(declared_type) = declared_type {
+            col.set_declared(declared_type)?;
         }
         col.default_sql = default_sql;
         columns.push(col);
     }
 
     for constraint in &create.constraints {
+        constraints.push(frontend.lower_constraint(constraint)?);
+    }
+    for constraint in &constraints {
         match constraint {
-            TableConstraint::PrimaryKey(pk) => {
-                check_characteristics(pk.characteristics.as_ref())?;
-                pk_sets.push(resolve_index_columns(&columns, &pk.columns, config)?);
-                if let Some(cname) = &pk.name {
-                    pk_constraint_name = Some(normalize_ident(cname, config.dialect));
+            ConstraintSpec::PrimaryKey {
+                name,
+                columns: names,
+            } => {
+                pk_sets.push(column_positions(&columns, names)?);
+                if name.is_some() {
+                    pk_constraint_name.clone_from(name);
                 }
             }
-            TableConstraint::Unique(unique) => {
-                check_characteristics(unique.characteristics.as_ref())?;
-                let cname = unique
-                    .name
+            ConstraintSpec::Unique {
+                name,
+                columns: names,
+            } => unique_sets.push((name.clone(), column_positions(&columns, names)?)),
+            ConstraintSpec::Check {
+                name,
+                column,
+                check,
+            } => declared.push(Declared::Check {
+                name: name.clone(),
+                column: column
                     .as_ref()
-                    .or(unique.index_name.as_ref())
-                    .map(|ident| normalize_ident(ident, config.dialect));
-                unique_sets.push((
-                    cname,
-                    resolve_index_columns(&columns, &unique.columns, config)?,
-                ));
-            }
-            TableConstraint::Check(check) => declared.push(Declared::Check {
-                name: check
-                    .name
-                    .as_ref()
-                    .map(|ident| normalize_ident(ident, config.dialect)),
-                column: None,
+                    .map(|column| column_position(&columns, column))
+                    .transpose()?,
                 check,
             }),
-            TableConstraint::ForeignKey(key) => declared.push(Declared::ForeignKey {
-                name: key
-                    .name
-                    .as_ref()
-                    .map(|ident| normalize_ident(ident, config.dialect)),
-                columns: key
-                    .columns
+            ConstraintSpec::ForeignKey {
+                name,
+                columns: names,
+                key,
+            } => declared.push(Declared::ForeignKey {
+                name: name.clone(),
+                columns: names
                     .iter()
-                    .map(|ident| {
-                        let column = normalize_ident(ident, config.dialect);
-                        columns
-                            .iter()
-                            .position(|c| c.name == column)
-                            .ok_or(DbError::ColumnNotFound(column))
-                    })
+                    .map(|column| column_position(&columns, column))
                     .collect::<Result<_, _>>()?,
                 key,
             }),
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "table constraint `{other}` is not supported"
-                )));
+            ConstraintSpec::Index { .. } => {
+                return Err(DbError::Unsupported(
+                    "indexes are not supported in CREATE TABLE ... AS".into(),
+                ));
             }
         }
     }
@@ -1553,36 +1349,6 @@ fn validate_initial_partition_bounds(clause: &PartitionClause) -> Result<(), DbE
         ));
     }
     Ok(())
-}
-
-fn resolve_index_columns(
-    columns: &[ColumnDef],
-    index_columns: &[IndexColumn],
-    config: &LanguageState,
-) -> Result<Vec<usize>, DbError> {
-    let mut out = Vec::new();
-    for index_column in index_columns {
-        let name = match &index_column.column.expr {
-            Expr::Identifier(ident) => normalize_ident(ident, config.dialect),
-            Expr::CompoundIdentifier(parts) if parts.len() == 1 => {
-                normalize_ident(&parts[0], config.dialect)
-            }
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "index expression `{other}` is not supported"
-                )));
-            }
-        };
-        let index = columns
-            .iter()
-            .position(|column| column.name == name)
-            .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
-        out.push(index);
-    }
-    if out.is_empty() {
-        return Err(DbError::Syntax("index requires columns".into()));
-    }
-    Ok(out)
 }
 
 /// Oracle forbids zone-aware timestamps in unique and primary keys (ORA-02329):
@@ -3115,120 +2881,25 @@ fn alter_add_columns(
     source: &str,
 ) -> Result<(), DbError> {
     for (ast_col, default_on_null) in items {
-        let col_name = normalize_ident(&ast_col.name, config.dialect);
+        let spec = config.frontend().lower_column(ast_col, None)?;
+        let col_name = spec.name;
         if table
             .column_index(&col_name)
             .is_some_and(|idx| !table.columns[idx].hidden)
         {
-            return Err(DbError::ColumnAlreadyExists(col_name.to_string()));
+            return Err(DbError::ColumnAlreadyExists(col_name));
         }
-        let data_type = crate::dialect::Frontend::for_dialect(config.dialect).data_type(&ast_col.data_type)?;
-        let mut nullable = true;
-        let mut default_sql = None;
-        let mut pk_name: Option<Option<String>> = None;
-        let mut unique_name: Option<Option<String>> = None;
-        let mut inline_checks: Vec<(Option<String>, sqlparser::ast::CheckConstraint)> = Vec::new();
-        let mut inline_fks: Vec<(Option<String>, sqlparser::ast::ForeignKeyConstraint)> =
-            Vec::new();
-        let mut identity_spec: Option<(IdentityGeneration, Vec<SequenceOptions>)> = None;
-        let mut virtual_expr: Option<Expr> = None;
-
-        for option_def in &ast_col.options {
-            match &option_def.option {
-                ColumnOption::Null => nullable = true,
-                ColumnOption::NotNull => nullable = false,
-                ColumnOption::Default(expr) => {
-                    let serialized = expr.to_string();
-                    if serialized.contains('\u{1}') {
-                        return Err(DbError::Unsupported(
-                            "parameters are not supported in stored column defaults".into(),
-                        ));
-                    }
-                    default_sql = Some(crate::stored_text::expression(
-                        source,
-                        Some(&ast_col.name.value),
-                        expr,
-                        config,
-                    ));
-                }
-                ColumnOption::PrimaryKey(pk) => {
-                    check_characteristics(pk.characteristics.as_ref())?;
-                    nullable = false;
-                    pk_name = Some(
-                        option_def
-                            .name
-                            .as_ref()
-                            .map(|n| normalize_ident(n, config.dialect)),
-                    );
-                }
-                ColumnOption::Unique(uq) => {
-                    check_characteristics(uq.characteristics.as_ref())?;
-                    let cname = option_def
-                        .name
-                        .as_ref()
-                        .or(uq.name.as_ref())
-                        .or(uq.index_name.as_ref())
-                        .map(|n| normalize_ident(n, config.dialect));
-                    unique_name = Some(cname);
-                }
-                ColumnOption::Check(chk) => {
-                    let cname = option_def
-                        .name
-                        .as_ref()
-                        .or(chk.name.as_ref())
-                        .map(|n| normalize_ident(n, config.dialect));
-                    inline_checks.push((cname, chk.clone()));
-                }
-                ColumnOption::ForeignKey(fk) => {
-                    let cname = option_def
-                        .name
-                        .as_ref()
-                        .or(fk.name.as_ref())
-                        .map(|n| normalize_ident(n, config.dialect));
-                    inline_fks.push((cname, fk.clone()));
-                }
-                ColumnOption::Generated {
-                    generated_as,
-                    sequence_options,
-                    generation_expr,
-                    generation_expr_mode,
-                    ..
-                } => {
-                    if let Some(expr) = generation_expr {
-                        if matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored)) {
-                            return Err(DbError::Unsupported(
-                                "STORED generated columns are not supported; use VIRTUAL".into(),
-                            ));
-                        }
-                        virtual_expr = Some(expr.clone());
-                    } else {
-                        if !matches!(data_type, DataType::Decimal { .. } | DataType::Int64) {
-                            return Err(DbError::TypeMismatch(
-                                "identity column must have a numeric data type".into(),
-                            ));
-                        }
-                        let generation = match generated_as {
-                            GeneratedAs::Always => IdentityGeneration::Always,
-                            GeneratedAs::ByDefault => IdentityGeneration::ByDefault,
-                            GeneratedAs::ExpStored => {
-                                return Err(DbError::Unsupported(
-                                    "unsupported GENERATED identity mode".into(),
-                                ));
-                            }
-                        };
-                        nullable = false;
-                        identity_spec =
-                            Some((generation, sequence_options.clone().unwrap_or_default()));
-                    }
-                }
-                ColumnOption::Comment(_) | ColumnOption::DialectSpecific(_) => {}
-                other => {
-                    return Err(DbError::Unsupported(format!(
-                        "column option `{other}` is not supported"
-                    )));
-                }
-            }
-        }
+        let data_type = spec.data_type.ok_or_else(|| {
+            DbError::Unsupported(format!("column `{col_name}` needs a data type"))
+        })?;
+        let nullable = spec.nullable;
+        let mut default_sql = spec.default.as_ref().map(|expr| {
+            crate::stored_text::expression(source, Some(&ast_col.name.value), expr, config)
+        });
+        let identity_spec = spec
+            .identity
+            .map(|identity| (identity_generation(identity.kind), identity.options));
+        let virtual_expr = spec.generated;
 
         let has_rows = table_has_any_rows(txn, table)?;
         if !nullable && default_sql.is_none() && identity_spec.is_none() && virtual_expr.is_none()
@@ -3292,10 +2963,8 @@ fn alter_add_columns(
         shift_slots_for_insert(table, insert_pos);
         let mut new_col = ColumnDef::visible(col_name.clone(), data_type, nullable)?;
         new_col.spelling = crate::ident::raw_spelling(&ast_col.name);
-        if config.semantics().keeps_declared_types {
-            new_col.set_declared(
-                crate::mysql_type::declared_type(&ast_col.data_type).unwrap_or_default(),
-            )?;
+        if let Some(declared_type) = spec.declared_type {
+            new_col.set_declared(declared_type)?;
         }
         new_col.default_sql = default_sql;
         if new_col.default_sql.is_some() {
@@ -3340,75 +3009,15 @@ fn alter_add_columns(
         }
 
         // Apply any inline constraints declared on the new column.
-        if let Some(cname) = pk_name {
-            let constraint = TableConstraint::PrimaryKey(sqlparser::ast::PrimaryKeyConstraint {
-                name: cname.map(Ident::new),
-                index_name: None,
-                index_type: None,
-                columns: vec![IndexColumn {
-                    column: sqlparser::ast::OrderByExpr {
-                        expr: Expr::Identifier(ast_col.name.clone()),
-                        options: sqlparser::ast::OrderByOptions {
-                            asc: None,
-                            nulls_first: None,
-                        },
-                        with_fill: None,
-                    },
-                    operator_class: None,
-                }],
-                index_options: vec![],
-                characteristics: None,
-            });
-            alter_add_constraints(txn, storage, catalog, config, table, &[constraint], source)?;
-        }
-        if let Some(cname) = unique_name {
-            let constraint = TableConstraint::Unique(sqlparser::ast::UniqueConstraint {
-                name: cname.map(Ident::new),
-                index_name: None,
-                index_type_display: sqlparser::ast::KeyOrIndexDisplay::None,
-                index_type: None,
-                columns: vec![IndexColumn {
-                    column: sqlparser::ast::OrderByExpr {
-                        expr: Expr::Identifier(ast_col.name.clone()),
-                        options: sqlparser::ast::OrderByOptions {
-                            asc: None,
-                            nulls_first: None,
-                        },
-                        with_fill: None,
-                    },
-                    operator_class: None,
-                }],
-                index_options: vec![],
-                characteristics: None,
-                nulls_distinct: sqlparser::ast::NullsDistinctOption::None,
-            });
-            alter_add_constraints(txn, storage, catalog, config, table, &[constraint], source)?;
-        }
-        for (cname, mut chk) in inline_checks {
-            chk.name = cname.map(Ident::new);
-            alter_add_constraints(
-                txn,
-                storage,
-                catalog,
-                config,
-                table,
-                &[TableConstraint::Check(chk)],
-                source,
-            )?;
-        }
-        for (cname, mut fk) in inline_fks {
-            fk.name = cname.map(Ident::new);
-            fk.columns = vec![ast_col.name.clone()];
-            alter_add_constraints(
-                txn,
-                storage,
-                catalog,
-                config,
-                table,
-                &[TableConstraint::ForeignKey(fk)],
-                source,
-            )?;
-        }
+        alter_add_constraints(
+            txn,
+            storage,
+            catalog,
+            config,
+            table,
+            &spec.constraints,
+            source,
+        )?;
     }
     Ok(())
 }
@@ -3517,14 +3126,13 @@ fn alter_add_constraints(
     catalog: &CatalogState,
     config: &LanguageState,
     table: &mut TableDef,
-    constraints: &[TableConstraint],
+    constraints: &[ConstraintSpec],
     source: &str,
 ) -> Result<(), DbError> {
     let _ = storage;
     for constraint in constraints {
         match constraint {
-            TableConstraint::PrimaryKey(pk) => {
-                check_characteristics(pk.characteristics.as_ref())?;
+            ConstraintSpec::PrimaryKey { name, columns } => {
                 if table
                     .indexes
                     .iter()
@@ -3532,13 +3140,12 @@ fn alter_add_constraints(
                 {
                     return Err(DbError::PrimaryKeyExists);
                 }
-                let pk_cols = resolve_index_columns(&table.columns, &pk.columns, config)?;
+                let pk_cols = column_positions(&table.columns, columns)?;
                 reject_zoned_key(&table.columns, pk_cols.iter().copied())?;
-                let cname = match &pk.name {
-                    Some(n) => {
-                        let norm = normalize_ident(n, config.dialect);
-                        ensure_constraint_name_available(table, catalog, &norm)?;
-                        norm
+                let cname = match name {
+                    Some(name) => {
+                        ensure_constraint_name_available(table, catalog, name)?;
+                        name.clone()
                     }
                     None => format!("SYS_C{}_PK", table.id),
                 };
@@ -3579,15 +3186,13 @@ fn alter_add_constraints(
                     rebuild_rows_and_indexes_for_new_pk(txn, catalog, &old_table, table)?;
                 }
             }
-            TableConstraint::Unique(uq) => {
-                check_characteristics(uq.characteristics.as_ref())?;
-                let uq_cols = resolve_index_columns(&table.columns, &uq.columns, config)?;
+            ConstraintSpec::Unique { name, columns } => {
+                let uq_cols = column_positions(&table.columns, columns)?;
                 reject_zoned_key(&table.columns, uq_cols.iter().copied())?;
-                let cname = match uq.name.as_ref().or(uq.index_name.as_ref()) {
-                    Some(n) => {
-                        let norm = normalize_ident(n, config.dialect);
-                        ensure_constraint_name_available(table, catalog, &norm)?;
-                        norm
+                let cname = match name {
+                    Some(name) => {
+                        ensure_constraint_name_available(table, catalog, name)?;
+                        name.clone()
                     }
                     None => {
                         let ordinal = table.indexes.len();
@@ -3614,11 +3219,16 @@ fn alter_add_constraints(
                 backfill_unique_index(txn, catalog, table, &index)?;
                 table.indexes.push(index);
             }
-            TableConstraint::Check(chk) => {
-                let cname = chk
-                    .name
+            ConstraintSpec::Check {
+                name,
+                column,
+                check,
+            } => {
+                let cname = name.clone();
+                let column = column
                     .as_ref()
-                    .map(|n| normalize_ident(n, config.dialect));
+                    .map(|column| column_position(&table.columns, column))
+                    .transpose()?;
                 if let Some(norm) = &cname {
                     ensure_constraint_name_available(table, catalog, norm)?;
                 }
@@ -3629,15 +3239,15 @@ fn alter_add_constraints(
                     &mut temp,
                     vec![Declared::Check {
                         name: cname,
-                        column: None,
-                        check: chk,
+                        column,
+                        check,
                     }],
                     catalog,
                     config,
                     source,
                 )?;
                 let mut new_check = temp.checks.remove(0);
-                if chk.name.is_none() {
+                if name.is_none() {
                     new_check.name = format!("SYS_C{}_C{}", table.id, table.checks.len());
                     temp.checks.push(new_check.clone());
                 } else {
@@ -3657,23 +3267,18 @@ fn alter_add_constraints(
                 }
                 table.checks.push(new_check);
             }
-            TableConstraint::ForeignKey(fk) => {
-                let cname = fk
-                    .name
-                    .as_ref()
-                    .map(|n| normalize_ident(n, config.dialect));
+            ConstraintSpec::ForeignKey { name, columns, key } => {
+                let cname = name.clone();
                 if let Some(norm) = &cname {
                     ensure_constraint_name_available(table, catalog, norm)?;
                 }
-                let cols = fk
-                    .columns
+                let cols = columns
                     .iter()
-                    .map(|ident| {
-                        let col = normalize_ident(ident, config.dialect);
+                    .map(|col| {
                         table
-                            .column_index(&col)
+                            .column_index(col)
                             .filter(|idx| !table.columns[*idx].hidden)
-                            .ok_or(DbError::ColumnNotFound(col))
+                            .ok_or_else(|| DbError::ColumnNotFound(col.clone()))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut temp = table.clone();
@@ -3684,14 +3289,14 @@ fn alter_add_constraints(
                     vec![Declared::ForeignKey {
                         name: cname,
                         columns: cols,
-                        key: fk,
+                        key,
                     }],
                     catalog,
                     config,
                     source,
                 )?;
                 let mut new_fk = temp.foreign_keys.remove(0);
-                if fk.name.is_none() {
+                if name.is_none() {
                     new_fk.name = format!("SYS_C{}_F{}", table.id, table.foreign_keys.len());
                 }
                 temp.foreign_keys.push(new_fk.clone());
@@ -3709,10 +3314,10 @@ fn alter_add_constraints(
                 }
                 table.foreign_keys.push(new_fk);
             }
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "table constraint `{other}` is not supported in ALTER TABLE"
-                )));
+            ConstraintSpec::Index { .. } => {
+                return Err(DbError::Unsupported(
+                    "index constraints are not supported in ALTER TABLE".into(),
+                ));
             }
         }
     }
@@ -4186,8 +3791,8 @@ fn alter_modify_columns(
             // before anything is written.
             // Outside MySQL a changed type has no declaration: the old text no
             // longer describes the column.
-            let new_declared = if config.semantics().keeps_declared_types {
-                crate::mysql_type::declared_type(ast_dt).unwrap_or_default()
+            let new_declared = if let Some(declared) = config.frontend().declared_type(ast_dt) {
+                declared
             } else if new_type == old_type {
                 table.columns[col_idx].declared.clone()
             } else {

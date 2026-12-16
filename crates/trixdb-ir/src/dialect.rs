@@ -52,14 +52,10 @@ pub struct DialectSemantics {
     pub star_keeps_spelling: bool,
     /// An unaliased expression is headed by its squeezed upper-case text.
     pub source_text_headings: bool,
-    /// Columns keep the declared type spelling.
-    pub keeps_declared_types: bool,
     /// Inferred view column names are upper-cased.
     pub upper_cases_view_columns: bool,
     /// Inferred names keep their spelling and resolve by the shared fold.
     pub folds_inferred_names: bool,
-    /// `AUTO_INCREMENT` column option.
-    pub auto_increment: bool,
     /// `UPDATE` and `DELETE` take `ORDER BY` and `LIMIT`.
     pub ordered_dml: bool,
     /// `SET` assignments see the ones to their left.

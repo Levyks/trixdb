@@ -16,6 +16,7 @@ pub mod relations;
 pub mod script;
 pub mod types;
 pub mod statement;
+pub mod table;
 pub mod session;
 pub mod variables;
 
@@ -43,10 +44,8 @@ pub const SEMANTICS: DialectSemantics = DialectSemantics {
     natural_join_key_unqualified: false,
     star_keeps_spelling: true,
     source_text_headings: false,
-    keeps_declared_types: true,
     upper_cases_view_columns: false,
     folds_inferred_names: true,
-    auto_increment: true,
     ordered_dml: true,
     sequential_assignment: true,
     counts_changed_rows: true,

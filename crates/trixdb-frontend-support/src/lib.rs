@@ -3,6 +3,7 @@
 
 pub mod bind;
 pub mod classify;
+pub mod ddl;
 pub mod lower;
 pub mod origin;
 pub mod script;
