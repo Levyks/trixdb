@@ -39,9 +39,13 @@ pub struct TriggerHeader {
     pub events: Vec<(TriggerEvent, Vec<String>)>,
     pub timing: TriggerTiming,
     pub for_each_row: bool,
+    pub old_alias: String,
+    pub new_alias: String,
+    pub when: Option<String>,
+    pub body: String,
 }
 
-/// A trigger compiled once from its stored definition. The opaque program is
+/// A trigger body compiled from its stored definition. The opaque program is
 /// executed by the profile driver that created it; engine trigger dispatch
 /// reads only the parser-independent header metadata.
 #[derive(Clone)]
@@ -58,9 +62,15 @@ impl std::fmt::Debug for CompiledTrigger {
     }
 }
 
-/// Creation-time trigger compiler supplied by the frontend/profile service.
-/// Implementations may cache on the catalog definition; compilation never
+/// Profile compiler service for stored triggers. Headers are compiled while
+/// building the catalog-cut trigger index; bodies are compiled lazily per
+/// definition the first time that trigger fires (or at CREATE). Neither step
 /// re-parses a stored body during trigger execution.
 pub trait TriggerCompiler: Send + Sync {
-    fn compile_trigger(&self, unit: &ProgramUnitDef) -> Result<CompiledTrigger, Fault>;
+    fn compile_header(&self, unit: &ProgramUnitDef) -> Result<TriggerHeader, Fault>;
+    fn compile_body(
+        &self,
+        unit: &ProgramUnitDef,
+        header: &TriggerHeader,
+    ) -> Result<CompiledTrigger, Fault>;
 }

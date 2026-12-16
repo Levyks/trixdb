@@ -251,7 +251,13 @@ impl ContextFingerprint {
 
 pub(crate) struct Compiled {
     pub(crate) sql: String,
-    pub(crate) parsed: Arc<ParsedStatement>,
+    /// Parser statement retained for the transitional non-query execution
+    /// path. Programs compiled through the compiler port leave this empty.
+    pub(crate) parsed: Option<Arc<ParsedStatement>>,
+    /// Compiler-port owned executable program, when this handle was compiled
+    /// through the injected compiler.
+    pub(crate) program: Option<Arc<trixdb_compiler_port::Program>>,
+    pub(crate) layout: trixdb_frontend_support::bind::BindLayout,
     /// Pre-compiled simple-select artifact for queries that qualify, valid
     /// exactly while the handle's validity matches (the handle validation
     /// implies the plan's). Skips text-keyed cache lookups entirely on
@@ -277,7 +283,9 @@ pub(crate) struct Compiled {
 /// stays within argument-count limits.
 pub(crate) struct CompiledParts {
     pub(crate) sql: String,
-    pub(crate) parsed: Arc<ParsedStatement>,
+    pub(crate) parsed: Option<Arc<ParsedStatement>>,
+    pub(crate) program: Option<Arc<trixdb_compiler_port::Program>>,
+    pub(crate) layout: trixdb_frontend_support::bind::BindLayout,
     pub(crate) simple_plan: Option<Arc<crate::frontend_compiler::direct::DirectPlan>>,
     pub(crate) column_usage: Option<Arc<crate::frontend_compiler::QueryColumnUsage>>,
     pub(crate) query_program: Option<Arc<crate::frontend_compiler::QueryProgram>>,
@@ -308,7 +316,8 @@ impl Prepared {
         const PER_TEXT_BYTE: usize = 16;
         let fixed = 1024
             + usize::from(compiled.simple_plan.is_some()) * 1024
-            + usize::from(compiled.query_program.is_some()) * 2048;
+            + usize::from(compiled.query_program.is_some()) * 2048
+            + compiled.program.as_ref().map_or(0, |program| program.retained_bytes);
         let columns: usize = compiled
             .description
             .columns
@@ -328,7 +337,7 @@ impl Prepared {
     /// occurrence slots and repeated-name rules) this handle was compiled
     /// against. Validation and metadata both derive from this one layout.
     pub fn bind_layout(&self) -> &trixdb_frontend_support::bind::BindLayout {
-        &self.inner.parsed.bind_layout
+        &self.inner.layout
     }
 
     /// Validate an argument count against the handle's compiler bind layout.
@@ -341,6 +350,8 @@ impl Prepared {
             inner: Arc::new(Compiled {
                 sql: parts.sql,
                 parsed: parts.parsed,
+                program: parts.program,
+                layout: parts.layout,
                 simple_plan: parts.simple_plan,
                 column_usage: parts.column_usage,
                 query_program: parts.query_program,

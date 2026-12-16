@@ -28,3 +28,5 @@ mod plan_equivalence;
 mod program_reuse;
 #[path = "suites/scan_budget.rs"]
 mod scan_budget;
+#[path = "suites/trigger_cache.rs"]
+mod trigger_cache;

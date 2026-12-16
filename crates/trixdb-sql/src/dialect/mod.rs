@@ -27,6 +27,18 @@ impl Frontend {
     }
 }
 
+/// Static parser-aware frontend operations for a dialect.
+pub fn frontend_ops_static(dialect: Dialect) -> &'static dyn FrontendOps {
+    use std::sync::OnceLock;
+    use trixdb_core::Dialect;
+    static ORACLE: OnceLock<Frontend> = OnceLock::new();
+    static MYSQL: OnceLock<Frontend> = OnceLock::new();
+    match dialect {
+        Dialect::Oracle => ORACLE.get_or_init(|| Frontend::for_dialect(Dialect::Oracle)),
+        Dialect::MySql => MYSQL.get_or_init(|| Frontend::for_dialect(Dialect::MySql)),
+    }
+}
+
 #[cfg(test)]
 mod stored_text_tests {
     use super::*;

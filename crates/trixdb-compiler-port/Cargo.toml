@@ -11,3 +11,4 @@ trixdb-core.workspace = true
 trixdb-catalog.workspace = true
 trixdb-ir.workspace = true
 trixdb-storage.workspace = true
+trixdb-executor.workspace = true

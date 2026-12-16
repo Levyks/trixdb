@@ -2350,6 +2350,7 @@ version = "0.1.0"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
+ "trixdb-executor",
  "trixdb-ir",
  "trixdb-storage",
 ]

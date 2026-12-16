@@ -296,7 +296,7 @@ impl<'a> Access<'a> {
         Action::ALL.iter().any(|action| self.may(object, *action))
     }
 
-    fn require(&self, object: &ObjectRef, action: Action) -> Result<(), DbError> {
+    pub(crate) fn require(&self, object: &ObjectRef, action: Action) -> Result<(), DbError> {
         if !self.may(object, action) {
             // An object the user cannot see at all does not exist to them.
             return Err(if self.sees(object) {
@@ -660,6 +660,71 @@ pub(crate) fn authorize(
             crate::session::statement_kind_name(other).to_string(),
         )),
     }
+}
+
+/// Resolve the relation, sequence and routine access targets a statement
+/// names on `catalog` under `context`. This is the parser-aware half of
+/// authorization; the engine checks these resolved targets against current
+/// grants on the pinned catalog cut.
+pub(crate) fn access_plan(
+    catalog: &CatalogState,
+    statement: &Statement,
+    context: &CreationContext,
+) -> trixdb_compiler_port::AccessPlan {
+    let mut plan = trixdb_compiler_port::AccessPlan::default();
+    for (schema, name) in relations(statement, context) {
+        if let Some(target) =
+            resolved_relation_target(catalog, &schema, &name, trixdb_compiler_port::AccessAction::Select)
+        {
+            if !plan
+                .relations
+                .iter()
+                .any(|seen| seen.schema == target.schema && seen.name == target.name)
+            {
+                plan.relations.push(target);
+            }
+        }
+    }
+    for (schema, name) in sequences(statement, context) {
+        let (schema, name) = catalog.resolve_object_name(&schema, &name);
+        if catalog.sequence(&schema, &name).is_some() {
+            plan.sequences.push(trixdb_compiler_port::AccessTarget {
+                schema,
+                name,
+                action: trixdb_compiler_port::AccessAction::Select,
+            });
+        }
+    }
+    for (owner, unit) in trixdb_dialect_oracle::routine::called_units(
+        statement,
+        catalog,
+        context.dialect,
+        &context.schema,
+        None,
+    ) {
+        plan.units.push(trixdb_compiler_port::AccessTarget {
+            schema: owner,
+            name: unit,
+            action: trixdb_compiler_port::AccessAction::Execute,
+        });
+    }
+    plan
+}
+
+fn resolved_relation_target(
+    catalog: &CatalogState,
+    schema: &str,
+    name: &str,
+    action: trixdb_compiler_port::AccessAction,
+) -> Option<trixdb_compiler_port::AccessTarget> {
+    let (schema, name) = catalog.resolve_object_name(schema, name);
+    (catalog.relation_ref(&schema, &name).is_some()).then_some(
+        trixdb_compiler_port::AccessTarget {
+            schema,
+            name,
+            action,
+        },
+    )
 }
 
 /// [`authorize`] for the statements sqlparser cannot represent.

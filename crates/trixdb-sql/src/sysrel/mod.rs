@@ -103,18 +103,16 @@ impl RelationHost for Host<'_, '_> {
     }
 
     fn trigger_summary(&self, unit: &ProgramUnitDef) -> Option<TriggerSummary> {
-        let compiled = crate::trigger::header(unit, crate::trigger_compiler::compiler()).ok()?;
-        let header = crate::trigger_compiler::dialect_header(&compiled)?;
+        let header = crate::trigger::header(unit, crate::trigger_compiler::compiler()).ok()?;
         Some(TriggerSummary {
-            timing: match compiled.header.timing {
+            timing: match header.timing {
                 trixdb_compiler_port::TriggerTiming::Before => "BEFORE",
                 trixdb_compiler_port::TriggerTiming::After => "AFTER",
                 trixdb_compiler_port::TriggerTiming::InsteadOf => "INSTEAD OF",
             },
-            instead_of: compiled.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf,
-            for_each_row: compiled.header.for_each_row,
-            events: compiled
-                .header
+            instead_of: header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf,
+            for_each_row: header.for_each_row,
+            events: header
                 .events
                 .iter()
                 .map(|(event, _)| event.as_str())

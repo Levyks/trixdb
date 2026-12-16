@@ -23,6 +23,8 @@ mod catalog_codec;
 mod catalog_pinning;
 #[path = "suites/comparison_domain.rs"]
 mod comparison_domain;
+#[path = "suites/compiler_connection.rs"]
+mod compiler_connection;
 #[path = "suites/concurrency.rs"]
 mod concurrency;
 #[path = "suites/connect_by.rs"]

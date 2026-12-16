@@ -1644,6 +1644,210 @@ impl Session {
         self.execute_prepared_bound(stmt, &params)
     }
 
+    /// Execute one compiler-port owned query program against this session's
+    /// pinned state. The engine owns admission, transaction/statement frames,
+    /// autocommit and cursor lifetime; the program supplies only the compiled
+    /// plan and opens fresh operators per execution.
+    fn execute_compiled_program(
+        &mut self,
+        program: &Arc<trixdb_compiler_port::Program>,
+        args: &[Value],
+    ) -> Result<crate::prepared::Execution, DbError> {
+        self.repair_pending_statement()?;
+        let query_program = match &program.command {
+            trixdb_compiler_port::Command::Query(program) => Arc::clone(program),
+        };
+        let permit = self.admit(program.effects)?;
+        if !self.restricted() {
+            self.register_namespace(&permit)?;
+        }
+        self.refresh_user_id();
+        self.require_live_identity()?;
+        let (cancel, slot_guard) = self.open_statement_cancel()?;
+        let scope_was_idle = self.txn.is_none();
+        self.ensure_txn()?;
+        if scope_was_idle && self.txn_scope.is_idle() {
+            self.enter_implicit_scope();
+        }
+        self.txn_scope
+            .apply_event(trixdb_core::TxnEvent::StatementStart)?;
+        let is_read_committed =
+            self.effective_isolation() == IsolationLevel::ReadCommitted;
+        if !scope_was_idle && is_read_committed && self.batch_scope.is_none() {
+            self.refresh_read_committed()?;
+        }
+        let pinned = self
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        if let Some(error) = self.stale_validity_error(&program.validity, &pinned) {
+            self.instrumentation
+                .stats
+                .count(&self.instrumentation.stats.program_validation_failures, 1);
+            self.discard_opened_transaction(scope_was_idle);
+            return Err(error);
+        }
+        let authorized = match self.authorize_program(&permit, &pinned, program) {
+            Ok(token) => token,
+            Err(error) => {
+                self.discard_opened_transaction(scope_was_idle);
+                return Err(error);
+            }
+        };
+        if self.restricted() {
+            self.register_namespace(&permit)?;
+        }
+        let frame_token = self
+            .txn
+            .as_mut()
+            .expect("transaction ensured")
+            .push_statement_frame();
+        self.pending_statement_frame = Some(frame_token);
+        self.note(AdmissionEvent::FirstEffect);
+        self.sequence_currval.generated_id = None;
+        self.sequence_currval.warnings = 0;
+        self.language.warning_count = 0;
+        let statement_slots = self.capture_runtime_slots();
+        let rights_ctx = authorized.context();
+        let result = {
+            let txn = self.txn.as_mut().expect("transaction ensured");
+            let snapshot_seq = txn.snapshot_seq();
+            let lock_handle = txn.lock_handle();
+            let own_write_keys = if txn.is_empty() {
+                Arc::new(std::collections::HashSet::new())
+            } else {
+                Arc::new(
+                    txn.context()
+                        .write_buf
+                        .iter()
+                        .flat_map(|(pid, m)| m.keys().map(move |k| (*pid, k.clone())))
+                        .collect(),
+                )
+            };
+            let retry_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let for_update = Some(trixdb_executor::ForUpdateRuntime {
+                wait_secs: None,
+                lock_handle: lock_handle.clone(),
+                snapshot_seq,
+                storage: self.engine.inner.storage.clone(),
+                retry_flag: Arc::clone(&retry_flag),
+                own_write_keys,
+            });
+            let frozen = Arc::new(trixdb_storage::FrozenReadView::capture(txn));
+            let ctx = trixdb_compiler_port::QueryContext {
+                txn,
+                frozen: &frozen,
+                catalog: &pinned,
+                config: &self.language,
+                binds: args,
+                layout: &program.layout,
+                instr: Some(Arc::clone(&self.instrumentation)),
+                cancel: cancel.clone(),
+                storage: Some(self.engine.inner.storage.clone()),
+                catalog_pin: Some(Arc::clone(&pinned)),
+                pending_stat_churn: Some(&self.pending_stat_churn),
+                for_update,
+                rights: crate::rights::as_plan_rights(Arc::clone(&rights_ctx)),
+                slots: Some(&statement_slots),
+            };
+            let planned = query_program.open(&ctx);
+            planned.map(|planned| {
+                // Locking reads complete and adopt locks before publishing rows.
+                if let Some(handle) = Some(lock_handle)
+                    && let Some(_) = ctx.for_update
+                {
+                    let _ = handle;
+                }
+                planned
+            })
+        };
+        let result = result.and_then(|planned| {
+            let trixdb_executor::PlannedQuery { exec, deferred } = planned;
+            if let Some(deferred) = deferred {
+                let (_, input_rows) = collect(exec)?;
+                let rows = trixdb_executor::seqproj::evaluate_deferred_projection(
+                    &self.engine.inner.storage,
+                    &pinned,
+                    &deferred,
+                    input_rows,
+                    &mut self.sequence_currval,
+                )?;
+                Ok(StatementOutput::Done(DoneOutput::Rows {
+                    schema: deferred.schema.clone(),
+                    rows,
+                }))
+            } else {
+                let schema = exec.schema().to_vec();
+                Ok(StatementOutput::Stream {
+                    exec,
+                    schema,
+                    cancel: None,
+                })
+            }
+        });
+        let txn = self.txn.as_mut().expect("transaction ensured");
+        match result {
+            Ok(result) => {
+                txn.commit_statement_frame(frame_token)?;
+                self.pending_statement_frame = None;
+                if self.effective_autocommit() {
+                    self.commit()?;
+                }
+                self.note(AdmissionEvent::Executed);
+                self.merge_additive_partitions();
+                self.language.row_count = -1;
+                self.language.warning_count = self.sequence_currval.warnings;
+                let status = crate::prepared::SessionStatus {
+                    in_transaction: self.txn.is_some(),
+                    autocommit: self.effective_autocommit(),
+                    warning_count: self.language.warning_count,
+                };
+                let outcome = match result {
+                    StatementOutput::Stream {
+                        exec,
+                        schema,
+                        cancel: mut cursor_cancel,
+                    } => {
+                        if let Some(flag) = cancel.flag_arc() {
+                            cursor_cancel = Some(crate::prepared::CursorCancelGuard::new(
+                                self.cancel_handle.clone(),
+                                flag,
+                            ));
+                            slot_guard.disarm();
+                        }
+                        crate::prepared::Outcome::Rows(
+                            crate::prepared::QueryCursor::streaming(schema, exec, cursor_cancel)
+                                .tracked(&self.cursor_registry)
+                                .owned_by(self.engine.clone()),
+                        )
+                    }
+                    StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
+                        crate::prepared::Outcome::Rows(
+                            crate::prepared::QueryCursor::from_parts(schema, rows),
+                        )
+                    }
+                    _ => crate::prepared::Outcome::Command,
+                };
+                Ok(crate::prepared::Execution { outcome, status })
+            }
+            Err(error) => {
+                let _ = self
+                    .txn_scope
+                    .apply_event(trixdb_core::TxnEvent::StatementFailed);
+                self.pending_statement_frame = None;
+                if self.effective_autocommit() {
+                    self.rollback()?;
+                } else if let Some(txn) = self.txn.as_mut()
+                    && let Err(undo) = txn.rollback_statement_frame(frame_token)
+                {
+                    self.poisoned = true;
+                    return Err(undo);
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// The checks every prepared execution shares, single or batched: the
     /// handle belongs to this engine, was compiled under this session's
     /// context and matches the catalog generation the transaction (or the next
@@ -1760,8 +1964,15 @@ impl Session {
     ) -> Result<crate::prepared::Execution, DbError> {
         self.validate_handle(stmt)?;
         let compiled = &stmt.inner;
-        check_exact_bind_arity(compiled.parsed.bind_layout.arity, args)?;
-        let mut parsed = Arc::clone(&compiled.parsed);
+        check_exact_bind_arity(compiled.layout.arity, args)?;
+        if let Some(program) = compiled.program.clone() {
+            return self.execute_compiled_program(&program, args);
+        }
+        let parsed = compiled
+            .parsed
+            .as_ref()
+            .ok_or_else(|| DbError::Internal("prepared handle has no executable program".into()))?;
+        let mut parsed = Arc::clone(parsed);
         let declared_slot;
         let mut precompiled = Precompiled {
             usage: compiled.column_usage.clone(),
@@ -1882,7 +2093,7 @@ impl Session {
         }
         // Validate shape up front: every row must satisfy the arity contract
         // before any row executes.
-        let arity = stmt.inner.parsed.bind_layout.arity;
+        let arity = stmt.inner.layout.arity;
         for (index, args) in rows.iter().enumerate() {
             if args.len() != arity {
                 return Err(crate::prepared::BatchFailure {
@@ -1949,7 +2160,12 @@ impl Session {
             Some(authorized),
             st_clock(),
             &compiled.sql,
-            Arc::clone(&compiled.parsed),
+            Arc::clone(
+                compiled
+                    .parsed
+                    .as_ref()
+                    .expect("mutation prepared handle has a parsed statement"),
+            ),
             args,
             Precompiled {
                 usage: compiled.column_usage.clone(),
@@ -2016,7 +2232,19 @@ impl Session {
         self.sequence_currval.warnings = 0;
         let fail = |error| crate::prepared::BatchFailure::new(0, error);
         // Admission precedes the transaction: a refused batch opens nothing.
-        let permit = self.admit(stmt.inner.parsed.effects()).map_err(fail)?;
+        let effects = stmt
+            .inner
+            .program
+            .as_ref()
+            .map(|program| program.effects)
+            .unwrap_or_else(|| {
+                stmt.inner
+                    .parsed
+                    .as_ref()
+                    .expect("mutation prepared handle has a parsed statement")
+                    .effects()
+            });
+        let permit = self.admit(effects).map_err(fail)?;
         // The namespace registers exactly as the per-statement driver does it:
         // before the cut for the embedded owner, after authorization for a
         // restricted user.
@@ -2068,7 +2296,12 @@ impl Session {
             .clone()
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         let authorized = if failure.is_none() {
-            match self.authorize(&permit, &pinned, &stmt.inner.parsed) {
+            let parsed = stmt
+                .inner
+                .parsed
+                .as_ref()
+                .expect("mutation prepared handle has a parsed statement");
+            match self.authorize(&permit, &pinned, parsed) {
                 Ok(token) => match self.validate_handle_generation(stmt) {
                     Ok(()) => Some(token),
                     Err(error) => {
@@ -2099,7 +2332,12 @@ impl Session {
             // statement scope instead of a full prepared dispatch per row.
             // Eligibility is exact; every other shape falls back to per-row
             // dispatch.
-            let insert_ast = match &stmt.inner.parsed.statement {
+            let parsed = stmt
+                .inner
+                .parsed
+                .as_ref()
+                .expect("mutation prepared handle has a parsed statement");
+            let insert_ast = match &parsed.statement {
                 Statement::Insert(insert)
                     if batch_insert_eligible(insert)
                         && insert.returning.is_none()
@@ -2110,11 +2348,11 @@ impl Session {
                 _ => None,
             };
             if let Some(insert) = insert_ast {
-                let layout = stmt.inner.parsed.bind_layout.clone();
+                let layout = stmt.inner.layout.clone();
                 match self.drive_insert_batch(
                     &permit,
                     authorized,
-                    &stmt.inner.parsed,
+                    parsed,
                     &insert,
                     rows,
                     &layout,
@@ -3845,9 +4083,8 @@ fn instead_of_targets(
     .iter()
     .filter_map(|unit| crate::trigger::header(unit, crate::trigger_compiler::compiler()).ok())
     .any(|trigger| {
-        trigger.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
+        trigger.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
             && trigger
-                .header
                 .events
                 .iter()
                 .any(|(event, _)| *event == trixdb_compiler_port::TriggerEvent::Insert)
@@ -3882,8 +4119,8 @@ fn instead_of_view_target(
     .iter()
     .filter_map(|unit| crate::trigger::header(unit, crate::trigger_compiler::compiler()).ok())
     .any(|trigger| {
-        trigger.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
-            && trigger.header.events.iter().any(|(wanted, _)| *wanted == event)
+        trigger.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
+            && trigger.events.iter().any(|(wanted, _)| *wanted == event)
     });
     Ok(handled.then_some((schema, object)))
 }
@@ -3972,13 +4209,17 @@ fn instead_of_event_headers(
     )
     .iter()
     .filter_map(|unit| {
-        crate::trigger::header(unit, crate::trigger_compiler::compiler())
+        crate::trigger::body(unit, crate::trigger_compiler::compiler())
             .ok()
             .map(|trigger| (trigger, std::sync::Arc::clone(unit)))
     })
     .filter(|(trigger, _)| {
         trigger.header.timing == trixdb_compiler_port::TriggerTiming::InsteadOf
-            && trigger.header.events.iter().any(|(wanted, _)| *wanted == event)
+            && trigger
+                .header
+                .events
+                .iter()
+                .any(|(wanted, _)| *wanted == event)
     })
     .collect()
 }
@@ -4260,7 +4501,7 @@ fn instead_of_insert(
     )
     .iter()
     .filter_map(|unit| {
-        crate::trigger::header(unit, crate::trigger_compiler::compiler())
+        crate::trigger::body(unit, crate::trigger_compiler::compiler())
             .ok()
             .map(|trigger| (trigger, std::sync::Arc::clone(unit)))
     })

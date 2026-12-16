@@ -786,6 +786,152 @@ impl Session {
         self.prepare_declared(sql, declared_types(params))
     }
 
+    fn compile_resolution_context(&self) -> trixdb_compiler_port::ResolutionContext {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.language.user.hash(&mut hasher);
+        self.language.user_id.hash(&mut hasher);
+        self.language.schema.hash(&mut hasher);
+        self.language.dialect.hash(&mut hasher);
+        self.read_only.hash(&mut hasher);
+        self.txn_read_only.hash(&mut hasher);
+        self.identity_is_live().hash(&mut hasher);
+        trixdb_compiler_port::ResolutionContext {
+            engine_id: self.engine.inner.engine_id,
+            dialect: self.language.dialect,
+            schema: self.language.schema.clone(),
+            empty_string_as_null: self.language.empty_string_as_null,
+            date_format: self.language.date_format.clone(),
+            timestamp_format: self.language.timestamp_format.clone(),
+            time_zone_minutes: self.language.time_zone_minutes,
+            time_zone_region: self.language.time_zone_region.clone(),
+            routine_package: self.language.routine_package.clone(),
+            semantics_version: crate::dialect::SEMANTICS_VERSION,
+            collation_version: 0,
+            modes: 0,
+            user: self.language.user.clone(),
+            user_id: self.language.user_id,
+            operator_budget_bytes: self.language.operator_budget_bytes,
+            rights_fingerprint: hasher.finish(),
+            last_insert_id: self.language.last_insert_id,
+            row_count: self.language.row_count,
+            autocommit: self.language.autocommit,
+            user_variables: self.language.user_variables.clone(),
+            system_variables: self.language.system_variables.clone(),
+            display_params: self.language.display_params.clone(),
+        }
+    }
+
+    /// Compile one query through the injected compiler port. Returns `None`
+    /// when the compiler does not model the statement shape yet, allowing the
+    /// caller to use the transitional path for non-query statements.
+    fn try_prepare_with_compiler(
+        &mut self,
+        sql: &str,
+    ) -> Result<Option<crate::prepared::Prepared>, DbError> {
+        use crate::prepared::{
+            BindKind, ParameterMeta, Prepared, ResultColumn, StatementKind,
+        };
+        let pin = self.engine.inner.catalog.pin();
+        let context = self.compile_resolution_context();
+        let source = trixdb_compiler_port::Source {
+            text: sql,
+            dialect: self.language.dialect,
+        };
+        let compiler = Arc::clone(&self.engine.inner.compiler);
+        if self.restricted() {
+            let input = trixdb_compiler_port::CompileInput {
+                source: &source,
+                catalog: &pin,
+                context: &context,
+                parameters: &[],
+                storage: Some(&self.engine.inner.storage),
+                rights: crate::rights::as_plan_rights(self.rights_context(&pin)),
+            };
+            match compiler.access_plan(input) {
+                Ok(plan) => self.check_program_access_plan(&pin, &plan)?,
+                Err(fault) => {
+                    return match fault.condition {
+                        DbError::Unsupported(_) => Ok(None),
+                        error => Err(error),
+                    };
+                }
+            }
+        }
+        let rights = crate::rights::as_plan_rights(self.rights_context(&pin));
+        let input = trixdb_compiler_port::CompileInput {
+            source: &source,
+            catalog: &pin,
+            context: &context,
+            parameters: &[],
+            storage: Some(&self.engine.inner.storage),
+            rights,
+        };
+        let program = match compiler.compile(input) {
+            Ok(program) => program,
+            Err(fault) => {
+                return match fault.condition {
+                    DbError::Unsupported(_) => Ok(None),
+                    error => Err(error),
+                };
+            }
+        };
+        let mut parameters: Vec<ParameterMeta> = (0..program.layout.arity)
+            .map(|position| ParameterMeta {
+                position,
+                data_type: program.layout.declared_type(position).cloned(),
+                kind: BindKind::Positional,
+                occurrences: 0,
+            })
+            .collect();
+        for occurrence in &program.layout.occurrences {
+            let Some(meta) = parameters.get_mut(occurrence.slot as usize) else {
+                continue;
+            };
+            meta.occurrences += 1;
+            if meta.occurrences == 1 {
+                meta.kind = match &occurrence.label {
+                    trixdb_frontend_support::bind::BindLabel::Numbered(position) => {
+                        BindKind::Numbered {
+                            position: *position,
+                        }
+                    }
+                    trixdb_frontend_support::bind::BindLabel::Named { spelling, quoted } => {
+                        BindKind::Named {
+                            name: spelling.clone(),
+                            quoted: *quoted,
+                        }
+                    }
+                    trixdb_frontend_support::bind::BindLabel::Anonymous => BindKind::Positional,
+                };
+            }
+        }
+        let columns = program
+            .output
+            .iter()
+            .cloned()
+            .map(|meta| ResultColumn { meta })
+            .collect::<Vec<_>>();
+        let validity = program.validity.clone();
+        let layout = program.layout.clone();
+        Ok(Some(Prepared::new(crate::prepared::CompiledParts {
+            sql: sql.to_string(),
+            parsed: None,
+            program: Some(program),
+            layout,
+            simple_plan: None,
+            column_usage: None,
+            query_program: None,
+            engine: Arc::clone(&self.engine.inner),
+            validity,
+            description: crate::prepared::Description {
+                parameters,
+                columns,
+                kind: StatementKind::Query,
+            },
+        })))
+    }
+
     fn prepare_declared(
         &mut self,
         sql: &str,
@@ -810,6 +956,11 @@ impl Session {
                 "expected one SQL statement, got {}",
                 statements.len()
             )));
+        }
+        if !declared.iter().any(Option::is_some)
+            && let Some(prepared) = self.try_prepare_with_compiler(&statements[0])?
+        {
+            return Ok(prepared);
         }
         let (mut parsed, _) = self.parse_statement_cached(&statements[0], &statements[0])?;
         let typed = declared.iter().any(Option::is_some);
@@ -1041,7 +1192,9 @@ impl Session {
             (prepared_simple, prepared_usage, prepared_program);
         Ok(Prepared::new(crate::prepared::CompiledParts {
             sql: statements[0].clone(),
-            parsed,
+            layout: parsed.bind_layout.clone(),
+            parsed: Some(parsed),
+            program: None,
             simple_plan,
             column_usage,
             query_program,
@@ -1074,7 +1227,7 @@ impl Session {
         // The compiled form must have been bound under exactly the caller's
         // declared bind types: an open projected bind otherwise reports its
         // placeholder type instead of the declared result type.
-        let compiled_declared = &stmt.inner.parsed.bind_layout.declared;
+        let compiled_declared = &stmt.inner.layout.declared;
         let declaration_changed = declared.iter().any(Option::is_some)
             && (declared.len() != compiled_declared.len()
                 || declared

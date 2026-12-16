@@ -1,8 +1,9 @@
 //! Frontend-owned trigger compilation service.
 //!
-//! Creation-time header and body compilation lives here, not in engine
-//! trigger execution: the engine caches the parser-independent header and
-//! invokes the opaque compiled profile program through this service's driver.
+//! Headers and bodies are compiled separately: the generation-scoped catalog
+//! index compiles headers only; a matching trigger compiles its body once,
+//! cached on the definition. Driver execution uses the already compiled body
+//! and never parses the stored text again.
 
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_dialect_oracle::plsql as oracle;
 
 /// Opaque profile artifact embedded in a [`CompiledTrigger`]: the header plus
-/// the body block compiled once at creation time.
+/// the body block compiled once at creation/lazy load time.
 pub(crate) struct OracleTriggerProgram {
     pub(crate) compiled: oracle::CompiledTrigger,
 }
@@ -25,30 +26,48 @@ pub(crate) struct SqlTriggerCompiler;
 pub(crate) static SQL_TRIGGER_COMPILER: SqlTriggerCompiler = SqlTriggerCompiler;
 
 impl TriggerCompiler for SqlTriggerCompiler {
-    fn compile_trigger(&self, unit: &ProgramUnitDef) -> Result<CompiledTrigger, Fault> {
+    fn compile_header(&self, unit: &ProgramUnitDef) -> Result<TriggerHeader, Fault> {
         let header = oracle::parse_trigger(&unit.source)
             .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
-        let port_header = TriggerHeader {
-            table: header.table.clone(),
-            events: header
-                .events
-                .iter()
-                .map(|(event, columns)| {
-                    (
-                        port_event(*event),
-                        columns.iter().map(|c| c.to_uppercase()).collect(),
-                    )
-                })
-                .collect(),
-            timing: port_timing(header.timing),
-            for_each_row: header.for_each_row,
-        };
+        Ok(port_header(&header))
+    }
+
+    fn compile_body(
+        &self,
+        unit: &ProgramUnitDef,
+        _header: &TriggerHeader,
+    ) -> Result<CompiledTrigger, Fault> {
+        let header = oracle::parse_trigger(&unit.source)
+            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
+        let port = port_header(&header);
         let compiled = oracle::compile_trigger(&header)
             .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
         Ok(CompiledTrigger {
-            header: port_header,
+            header: port,
             program: Arc::new(OracleTriggerProgram { compiled }),
         })
+    }
+}
+
+fn port_header(header: &oracle::TriggerHeader) -> TriggerHeader {
+    TriggerHeader {
+        table: header.table.clone(),
+        events: header
+            .events
+            .iter()
+            .map(|(event, columns)| {
+                (
+                    port_event(*event),
+                    columns.iter().map(|c| c.to_uppercase()).collect(),
+                )
+            })
+            .collect(),
+        timing: port_timing(header.timing),
+        for_each_row: header.for_each_row,
+        old_alias: header.old_alias.clone(),
+        new_alias: header.new_alias.clone(),
+        when: header.when.clone(),
+        body: header.body.clone(),
     }
 }
 
@@ -56,17 +75,11 @@ pub(crate) fn compiler() -> &'static dyn TriggerCompiler {
     &SQL_TRIGGER_COMPILER
 }
 
-pub(crate) fn dialect_compiled(
-    trigger: &CompiledTrigger,
-) -> Option<&oracle::CompiledTrigger> {
+pub(crate) fn dialect_compiled(trigger: &CompiledTrigger) -> Option<&oracle::CompiledTrigger> {
     trigger
         .program
         .downcast_ref::<OracleTriggerProgram>()
         .map(|program| &program.compiled)
-}
-
-pub(crate) fn dialect_header(trigger: &CompiledTrigger) -> Option<&oracle::TriggerHeader> {
-    dialect_compiled(trigger).map(oracle::CompiledTrigger::header)
 }
 
 pub(crate) fn port_event(event: oracle::TriggerEvent) -> TriggerEvent {
@@ -96,7 +109,6 @@ pub(crate) fn port_timing(timing: oracle::TriggerTiming) -> TriggerTiming {
 #[allow(dead_code)]
 pub(crate) fn compile_trigger_header(unit: &ProgramUnitDef) -> Result<TriggerHeader, DbError> {
     SQL_TRIGGER_COMPILER
-        .compile_trigger(unit)
-        .map(|trigger| trigger.header)
+        .compile_header(unit)
         .map_err(|fault| fault.condition)
 }

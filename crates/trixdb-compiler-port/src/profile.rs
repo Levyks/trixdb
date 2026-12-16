@@ -1,98 +1,52 @@
-//! Typed commands and profile policy operations.
+//! Typed commands, resolved access requirements and profile policy operations.
 
 use std::sync::Arc;
 
-use trixdb_catalog::CreationContext;
-use trixdb_core::{DataType, IsolationLevel, Value};
-use trixdb_ir::Scope;
+use trixdb_core::IsolationLevel;
+use trixdb_core::Value;
 
-use crate::effects::Effects;
+use crate::query::QueryProgram;
 
-/// The owned command an engine dispatches after compilation.
-#[derive(Debug, Clone, PartialEq)]
+/// The owned executable command an engine dispatches after compilation.
 pub enum Command {
-    Query(QueryPlan),
-    Mutation(MutationPlan),
-    Schema(CatalogDelta),
-    Access(GrantChange),
-    Session(SessionChange),
-    Transaction(TxnAction),
-    Invoke(Invocation),
+    Query(Arc<dyn QueryProgram>),
 }
 
-/// Shape and output of a compiled query.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryPlan {
-    pub output: Vec<String>,
-    pub effects: Effects,
-    pub read_committed_retryable: bool,
-}
-
-/// One compiled mutation branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MutationPlan {
-    pub kind: MutationKind,
-    pub returning: bool,
-    pub effects: Effects,
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Query(program) => f
+                .debug_struct("Query")
+                .field("output", &program.output_schema())
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MutationKind {
+pub enum AccessAction {
+    Select,
     Insert,
     Update,
     Delete,
-    Merge,
-    InsertAll,
-    Replace,
-    Upsert,
+    Execute,
 }
 
-/// A catalog/definition change produced by lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CatalogDelta {
-    pub change: SchemaChange,
-    pub objects: Vec<String>,
+pub struct AccessTarget {
+    pub schema: String,
+    pub name: String,
+    pub action: AccessAction,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchemaChange {
-    CreateTable,
-    CreateView,
-    CreateMaterializedView,
-    CreateIndex,
-    CreateSequence,
-    CreateProgramUnit,
-    CreateSynonym,
-    AlterTable,
-    AlterSequence,
-    Drop,
-    Truncate,
-    Rename,
-    Comment,
-    Analyze,
+/// Resolved privileges the engine must check and recheck on the pinned cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccessPlan {
+    pub relations: Vec<AccessTarget>,
+    pub sequences: Vec<AccessTarget>,
+    pub units: Vec<AccessTarget>,
 }
 
-/// An account or grant change.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantChange {
-    pub change: AccessChange,
-    pub subject: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccessChange {
-    CreateUser,
-    AlterUser,
-    DropUser,
-    CreateRole,
-    DropRole,
-    Grant,
-    Revoke,
-    AlterSession,
-    BootstrapAdmin,
-}
-
-/// A session-state change with no data effect. The shared engine applies it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionChange {
     SetCurrentSchema(String),
@@ -119,7 +73,6 @@ pub enum SessionChange {
     },
 }
 
-/// Transaction control lowered to a typed action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxnAction {
     Commit,
@@ -138,17 +91,7 @@ pub enum TxnAction {
     SetAutocommit(bool),
 }
 
-/// Stored or procedural invocation under its definition profile.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Invocation {
-    pub source: Arc<str>,
-    pub creation: CreationContext,
-    pub callee: Option<String>,
-    pub out_binds: Vec<(String, DataType)>,
-    pub scope: Scope,
-}
-
-/// Parser-independent dialect policy operation returned by compilation.
+/// Parser-independent dialect policy operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialectPolicyOp {
     FoldUnquoted(String),
@@ -157,18 +100,14 @@ pub enum DialectPolicyOp {
     SourceSpanForMissingName(String),
 }
 
-/// Result of one typed dialect policy operation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DialectPolicyResult {
     Name(String),
     Text(Option<String>),
-    /// A typed session value, never rendered to text.
-    Value(trixdb_core::Value),
+    Value(Value),
     Span(Option<trixdb_core::Span>),
 }
 
-/// Explicit profile service for dialect policy; implemented by the composed
-/// frontend and called only through typed operations.
 pub trait DialectPolicy: Send + Sync {
     fn apply(&self, op: DialectPolicyOp) -> Result<DialectPolicyResult, trixdb_core::Fault>;
 }

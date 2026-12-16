@@ -33,6 +33,9 @@ pub(crate) struct EngineInner {
     pub(super) engine_id: u64,
     pub(super) storage: Storage,
     pub(super) catalog: Arc<Catalog>,
+    /// Frontend compiler injected by the composition root. The engine never
+    /// owns parser or dialect semantics; it compiles source through this port.
+    pub(super) compiler: Arc<dyn trixdb_compiler_port::Compiler>,
     pub(super) retention_lock: Arc<StdMutex<()>>,
     /// Schema admission gate. Destructive DDL takes it exclusive for the
     /// whole statement â€” pre-snapshot, backfill and commit â€” so no row write
@@ -179,13 +182,30 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+fn default_compiler() -> Arc<dyn trixdb_compiler_port::Compiler> {
+    Arc::new(crate::compiler::SqlCompiler)
+}
+
 impl Engine {
     pub fn in_memory() -> Result<Self, DbError> {
-        Self::new(Storage::in_memory()?)
+        Self::in_memory_with_compiler(default_compiler())
+    }
+
+    pub fn in_memory_with_compiler(
+        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
+    ) -> Result<Self, DbError> {
+        Self::new_with_options_and_compiler(Storage::in_memory()?, EngineOptions::default(), compiler)
     }
 
     pub fn in_memory_with_options(options: EngineOptions) -> Result<Self, DbError> {
-        Self::new_with_options(Storage::in_memory()?, options)
+        Self::in_memory_with_options_and_compiler(options, default_compiler())
+    }
+
+    pub fn in_memory_with_options_and_compiler(
+        options: EngineOptions,
+        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
+    ) -> Result<Self, DbError> {
+        Self::new_with_options_and_compiler(Storage::in_memory()?, options, compiler)
     }
 
     #[cfg(feature = "redb")]
@@ -199,9 +219,18 @@ impl Engine {
         path: impl AsRef<std::path::Path>,
         options: EngineOptions,
     ) -> Result<Self, DbError> {
+        Self::open_with_options_and_compiler(path, options, default_compiler())
+    }
+
+    #[cfg(feature = "redb")]
+    pub fn open_with_options_and_compiler(
+        path: impl AsRef<std::path::Path>,
+        options: EngineOptions,
+        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
+    ) -> Result<Self, DbError> {
         let (storage, _) =
             Storage::open_persistent(path, options.storage_layout, options.redb_durability)?;
-        Self::new_with_options(storage, options)
+        Self::new_with_options_and_compiler(storage, options, compiler)
     }
 
     /// Persistent storage layout selected for this engine, or `None` for
@@ -211,15 +240,23 @@ impl Engine {
     }
 
     pub fn new(storage: Storage) -> Result<Self, DbError> {
-        Self::new_with_options(storage, EngineOptions::default())
+        Self::new_with_options_and_compiler(storage, EngineOptions::default(), default_compiler())
     }
 
     pub fn new_with_options(storage: Storage, options: EngineOptions) -> Result<Self, DbError> {
+        Self::new_with_options_and_compiler(storage, options, default_compiler())
+    }
+
+    pub fn new_with_options_and_compiler(
+        storage: Storage,
+        options: EngineOptions,
+        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
+    ) -> Result<Self, DbError> {
         let mut catalog = Catalog::load(&storage)?;
         if crate::catalog::assign_missing_owners(&storage, &catalog.pin())? != 0 {
             catalog = Catalog::load(&storage)?;
         }
-        Ok(Self::with_catalog(storage, options, catalog))
+        Ok(Self::with_catalog(storage, options, catalog, compiler))
     }
 
     /// Capture the committed catalog pin and the storage memory image as one
@@ -258,15 +295,35 @@ impl Engine {
         options: EngineOptions,
         catalog_state: Arc<crate::catalog::CatalogState>,
     ) -> Result<Self, DbError> {
-        let catalog = Catalog::from_pinned_state(catalog_state);
-        Ok(Self::with_catalog(storage, options, catalog))
+        Self::from_template_child_with_compiler(
+            storage,
+            options,
+            catalog_state,
+            default_compiler(),
+        )
     }
 
-    fn with_catalog(storage: Storage, options: EngineOptions, catalog: Catalog) -> Self {
+    pub fn from_template_child_with_compiler(
+        storage: Storage,
+        options: EngineOptions,
+        catalog_state: Arc<crate::catalog::CatalogState>,
+        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
+    ) -> Result<Self, DbError> {
+        let catalog = Catalog::from_pinned_state(catalog_state);
+        Ok(Self::with_catalog(storage, options, catalog, compiler))
+    }
+
+    fn with_catalog(
+        storage: Storage,
+        options: EngineOptions,
+        catalog: Catalog,
+        compiler: Arc<dyn trixdb_compiler_port::Compiler>,
+    ) -> Self {
         let inner = Arc::new(EngineInner {
             engine_id: crate::auth::next_engine_id(),
             storage,
             catalog: Arc::new(catalog),
+            compiler,
             retention_lock: Arc::new(StdMutex::new(())),
             schema_admission: Arc::new(SchemaAdmissionGate::new()),
             schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),

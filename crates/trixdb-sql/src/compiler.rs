@@ -1,459 +1,760 @@
 //! SQL implementation of the parser-independent compiler port.
 //!
-//! Compilation preserves the original source text, parses it with the
-//! requested frontend, classifies its effects and returns an owned [`Program`]
-//! carrying a typed [`Command`]. The engine consumes only the port types; the
-//! parser-aware artifact is opaque to it.
+//! Compilation preserves the original source text, parses it once with the
+//! requested frontend, reuses the existing binder and query program builder,
+//! and returns an owned executable [`Program`]. The engine receives typed
+//! operations and opens them against its own pinned state; no parsed tree is
+//! hidden in the result or recovered at execution time.
 
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sqlparser::ast::{Set, Statement};
+use sqlparser::ast::{Expr, Statement, visit_expressions, visit_relations, visit_statements};
 use trixdb_compiler_port::{
-    AccessChange, CatalogDelta, ColumnDesc, Command, CompileInput, Compiler, DialectPolicy,
-    DialectPolicyOp, DialectPolicyResult, Effects, GrantChange, Invocation, MutationKind,
-    MutationPlan, Program, QueryPlan, SchemaChange, SessionChange, StatementDescription,
-    StatementKind, TxnAction,
+    Command, CompileInput, Compiler, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
+    Program, QueryContext, QueryProgram as PortQueryProgram, ResolutionContext,
 };
-use trixdb_core::{DbError, Dialect, Fault, FaultContext, Phase};
-use trixdb_ir::Validity;
+use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Fault, FaultContext, Phase, Value};
+use trixdb_executor::PlannedQuery;
+use trixdb_ir::{BindKey, ObjectKind, ObjectVersion, Validity};
+use trixdb_storage::FrozenReadView;
 
-use crate::dialect::SEMANTICS_VERSION;
-use crate::parser::{ParsedStatement, parse_statement};
-
-/// Opaque frontend artifact carried by a compiled [`Program`].
-#[derive(Debug)]
-pub struct SqlArtifact {
-    pub parsed: Arc<ParsedStatement>,
-    pub effects: Effects,
-}
+use crate::dialect::{BindConfig, FrontendOps};
+use crate::frontend_compiler::{ReadContext, analyze_query_column_usage};
+use crate::parser::parse_statement;
 
 /// The SQL frontend compiler implementation. It owns only parsing, binding and
 /// lowering; runtime state remains with the engine.
 #[derive(Debug, Default)]
 pub struct SqlCompiler;
 
-/// Shared stateless instance for composition roots.
-pub static SQL_COMPILER: SqlCompiler = SqlCompiler;
-
 impl Compiler for SqlCompiler {
     fn compile(&self, input: CompileInput<'_>) -> Result<Arc<Program>, Fault> {
-        compile_with(input, self).map_err(|error| {
+        compile_query(input).map_err(|error| {
             Fault::new(error, FaultContext::in_phase(Phase::Prepare))
         })
     }
-}
 
-fn compile_with(input: CompileInput<'_>, compiler: &SqlCompiler) -> Result<Arc<Program>, DbError> {
-    let source = input.source;
-    let frontend = crate::dialect::Frontend::for_dialect(source.dialect);
-    if let Some(entry) = frontend.procedural_entry(source.text) {
-        let (sql, callee) = match entry {
-            trixdb_frontend_support::script::ProceduralEntry::Block { block, callee } => {
-                (block.into_owned(), callee)
-            }
-            trixdb_frontend_support::script::ProceduralEntry::StoredCall { block, callee } => {
-                (block, Some(callee))
-            }
-        };
-        let command = Command::Invoke(Invocation {
-            source: Arc::from(sql.as_str()),
-            creation: trixdb_catalog::CreationContext::new(
-                source.dialect,
-                input.context.schema.clone(),
-                input.context.empty_string_as_null,
-            ),
-            callee,
-            out_binds: Vec::new(),
-            scope: trixdb_ir::Scope::default(),
-        });
-        return Ok(Arc::new(program_for(
-            input,
-            command,
-            StatementKind::Invoke,
-            Vec::new(),
-            Effects::code(),
-            None,
-        )));
+    fn access_plan(
+        &self,
+        input: CompileInput<'_>,
+    ) -> Result<trixdb_compiler_port::AccessPlan, Fault> {
+        let parsed = parse_statement(input.source.text, input.source.dialect)
+            .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Prepare)))?;
+        let context = creation_context(input.context);
+        Ok(crate::security::access_plan(
+            input.catalog.catalog(),
+            &parsed.statement,
+            &context,
+        ))
     }
-    let parsed = Arc::new(parse_statement(source.text, source.dialect)?);
-    let effects = parsed.effects();
-    let (command, kind, output) = classify(&parsed, input.context)?;
-    let artifact = Arc::new(SqlArtifact {
-        parsed: Arc::clone(&parsed),
-        effects,
-    });
-    let _ = compiler;
-    Ok(Arc::new(program_for(
-        input,
-        command,
-        kind,
-        output,
-        effects,
-        Some(artifact),
-    )))
 }
 
-fn program_for(
-    input: CompileInput<'_>,
-    command: Command,
-    kind: StatementKind,
-    output: Vec<ColumnDesc>,
-    _effects: Effects,
-    artifact: Option<Arc<dyn std::any::Any + Send + Sync>>,
-) -> Program {
-    let context = input.context;
-    let bind = trixdb_ir::BindKey {
+/// Binding configuration projected from the immutable compile context.
+#[derive(Clone)]
+struct CompileBindConfig {
+    context: ResolutionContext,
+    frontend: &'static dyn FrontendOps,
+}
+
+impl std::fmt::Debug for CompileBindConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompileBindConfig")
+            .field("dialect", &self.context.dialect)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompileBindConfig {
+    fn new(context: &ResolutionContext) -> Self {
+        Self {
+            context: context.clone(),
+            frontend: crate::dialect::frontend_ops_static(context.dialect),
+        }
+    }
+}
+
+impl BindConfig for CompileBindConfig {
+    fn frontend(&self) -> &dyn FrontendOps {
+        self.frontend
+    }
+
+    fn dialect(&self) -> Dialect {
+        self.context.dialect
+    }
+
+    fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
+        self.frontend.semantics()
+    }
+
+    fn offset_at(&self, utc_micros: i64) -> i16 {
+        self.context
+            .time_zone_region
+            .as_deref()
+            .and_then(|region| trixdb_ir::zone::region_offset_minutes(region, utc_micros))
+            .unwrap_or(self.context.time_zone_minutes)
+    }
+
+    fn time_zone_minutes(&self) -> i16 {
+        self.context.time_zone_minutes
+    }
+
+    fn time_zone_region(&self) -> Option<&str> {
+        self.context.time_zone_region.as_deref()
+    }
+
+    fn last_insert_id(&self) -> u64 {
+        self.context.last_insert_id
+    }
+
+    fn row_count(&self) -> i64 {
+        self.context.row_count
+    }
+
+    fn user(&self) -> &str {
+        &self.context.user
+    }
+
+    fn user_id(&self) -> u64 {
+        self.context.user_id
+    }
+
+    fn schema(&self) -> &str {
+        &self.context.schema
+    }
+
+    fn empty_string_as_null(&self) -> bool {
+        self.context.empty_string_as_null
+    }
+
+    fn operator_budget_bytes(&self) -> u64 {
+        self.context.operator_budget_bytes
+    }
+
+    fn routine_package(&self) -> Option<&str> {
+        self.context.routine_package.as_deref()
+    }
+
+    fn spill(&self) -> Option<trixdb_ir::SpillPolicy> {
+        None
+    }
+
+    fn system_variable(&self, name: &str) -> Result<Value, DbError> {
+        trixdb_dialect_mysql::variables::system_variable(
+            &trixdb_dialect_mysql::variables::SessionValues {
+                assigned: &self.context.system_variables,
+                autocommit: self.context.autocommit,
+                last_insert_id: self.context.last_insert_id,
+            },
+            name,
+        )
+    }
+
+    fn user_variable(&self, name: &str) -> Value {
+        let key = format!("@{}", name.trim_start_matches('@').to_uppercase());
+        self.context
+            .user_variables
+            .get(&key)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn user_variables(&self) -> &BTreeMap<String, Value> {
+        &self.context.user_variables
+    }
+
+    fn system_variables(&self) -> &BTreeMap<String, Value> {
+        &self.context.system_variables
+    }
+
+    fn display_params(&self) -> &BTreeMap<String, String> {
+        &self.context.display_params
+    }
+
+    fn display_parameter(&self, name: &str) -> Option<&str> {
+        self.context
+            .display_params
+            .get(name)
+            .map(String::as_str)
+            .or_else(|| trixdb_dialect_oracle::parameters::display_parameter_default(name))
+    }
+
+    fn date_format(&self) -> Option<&str> {
+        self.context.date_format.as_deref()
+    }
+
+    fn timestamp_format(&self) -> Option<&str> {
+        self.context.timestamp_format.as_deref()
+    }
+
+    fn capture_creation(&self) -> trixdb_catalog::CreationContext {
+        creation_context(&self.context)
+    }
+
+    fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame {
+        let minutes = self.context.time_zone_minutes;
+        let sign = if minutes < 0 { '-' } else { '+' };
+        let abs = minutes.unsigned_abs();
+        let session_time_zone = match &self.context.time_zone_region {
+            Some(region) => region.clone(),
+            None => format!("{sign}{:02}:{:02}", abs / 60, abs % 60),
+        };
+        let clock_micros = trixdb_core::datetime::now_micros();
+        trixdb_ir::RuntimeSlotFrame {
+            user: self.context.user.clone(),
+            user_id: i64::try_from(self.context.user_id).unwrap_or(i64::MAX),
+            current_schema: self.context.schema.clone(),
+            clock_micros,
+            session_time_zone,
+            time_zone_minutes: minutes,
+            clock_offset_minutes: self.offset_at(clock_micros),
+            last_insert_id: i64::try_from(self.context.last_insert_id).unwrap_or(i64::MAX),
+            previous_row_count: self.context.row_count,
+            user_variables: self
+                .context
+                .user_variables
+                .iter()
+                .filter_map(|(name, value)| {
+                    name.strip_prefix('@')
+                        .map(|key| (key.to_string(), value.clone()))
+                })
+                .collect(),
+            system_variables: self
+                .context
+                .system_variables
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        }
+    }
+
+    fn snapshot(&self) -> Arc<dyn BindConfig> {
+        Arc::new(self.clone())
+    }
+
+    fn view_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig> {
+        let mut state = self.clone();
+        state.context.dialect = creation.dialect;
+        state.context.schema = creation.schema.clone();
+        state.context.empty_string_as_null = creation.empty_string_as_null;
+        state.context.autocommit = false;
+        state.context.last_insert_id = 0;
+        state.context.row_count = -1;
+        state.context.operator_budget_bytes = 1 << 30;
+        state.context.routine_package = None;
+        state.frontend = crate::dialect::frontend_ops_static(creation.dialect);
+        Arc::new(state)
+    }
+
+    fn caller_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig> {
+        let mut state = self.clone();
+        state.context.dialect = creation.dialect;
+        state.context.schema = creation.schema.clone();
+        state.context.empty_string_as_null = creation.empty_string_as_null;
+        state.context.date_format = creation.settings.date_format.clone();
+        state.context.timestamp_format = creation.settings.timestamp_format.clone();
+        state.context.time_zone_minutes = creation.settings.time_zone_minutes;
+        state.context.time_zone_region = creation.settings.time_zone_region.clone();
+        state.context.autocommit = false;
+        state.context.last_insert_id = 0;
+        state.context.row_count = -1;
+        state.context.operator_budget_bytes = 1 << 30;
+        state.context.routine_package = None;
+        state.frontend = crate::dialect::frontend_ops_static(creation.dialect);
+        Arc::new(state)
+    }
+
+    fn with_dialect(&self, dialect: Dialect) -> Arc<dyn BindConfig> {
+        let mut state = self.clone();
+        state.context.dialect = dialect;
+        state.frontend = crate::dialect::frontend_ops_static(dialect);
+        Arc::new(state)
+    }
+
+    fn scoped_config(
+        &self,
+        dialect: Option<Dialect>,
+        empty_string_as_null: Option<bool>,
+        schema: Option<&str>,
+    ) -> Arc<dyn BindConfig> {
+        let mut state = self.clone();
+        if let Some(dialect) = dialect {
+            state.context.dialect = dialect;
+            state.frontend = crate::dialect::frontend_ops_static(dialect);
+        }
+        if let Some(empty) = empty_string_as_null {
+            state.context.empty_string_as_null = empty;
+        }
+        if let Some(schema) = schema {
+            state.context.schema = schema.to_string();
+        }
+        Arc::new(state)
+    }
+}
+
+fn creation_context(context: &ResolutionContext) -> trixdb_catalog::CreationContext {
+    trixdb_catalog::CreationContext {
         dialect: context.dialect,
         schema: context.schema.clone(),
-        search_path: vec![context.schema.clone()],
         empty_string_as_null: context.empty_string_as_null,
-        date_format: context.date_format.clone(),
-        timestamp_format: context.timestamp_format.clone(),
-        time_zone_minutes: context.time_zone_minutes,
-        time_zone_region: context.time_zone_region.clone(),
-        routine_package: context.routine_package.clone(),
-        semantics_version: context.semantics_version,
-        language_epoch: 1,
-        modes: trixdb_ir::ModeBits(0),
-        collation: 0,
-        bind_types: input.parameters.to_vec(),
-    };
-    Program {
-        validity: Validity {
-            engine_id: context.engine_id,
-            bind,
-            catalog_generation: input.catalog.catalog().generation(),
-            objects: Arc::from([]),
+        settings: trixdb_catalog::BindSettings {
+            date_format: context.date_format.clone(),
+            timestamp_format: context.timestamp_format.clone(),
+            time_zone_minutes: context.time_zone_minutes,
+            time_zone_region: context.time_zone_region.clone(),
         },
-        command,
-        description: StatementDescription {
-            output: output.clone(),
-            kind: Some(kind),
-        },
-        artifact,
+        owner_id: 0,
     }
 }
 
-fn classify(
-    parsed: &ParsedStatement,
-    context: &trixdb_compiler_port::ResolutionContext,
-) -> Result<(Command, StatementKind, Vec<ColumnDesc>), DbError> {
-    let _ = context;
-    if let Some(account) = &parsed.account {
-        use trixdb_dialect_oracle::account::AccountStatement;
-        let change = match account.as_ref() {
-            AccountStatement::CreateUser { .. } => AccessChange::CreateUser,
-            AccountStatement::AlterUser { .. } => AccessChange::AlterUser,
-            AccountStatement::DropUser { .. } => AccessChange::DropUser,
-            AccountStatement::CreateRole(_) => AccessChange::CreateRole,
-            AccountStatement::DropRole(_) => AccessChange::DropRole,
-            AccountStatement::Grant { .. }
-            | AccountStatement::GrantObject { .. }
-            | AccountStatement::GrantExecute { .. } => AccessChange::Grant,
-            AccountStatement::Revoke { .. }
-            | AccountStatement::RevokeObject { .. }
-            | AccountStatement::RevokeExecute { .. } => AccessChange::Revoke,
-            AccountStatement::AlterSession(_) => AccessChange::AlterSession,
-            AccountStatement::BootstrapAdmin { .. } => AccessChange::BootstrapAdmin,
-        };
-        let subject = match account.as_ref() {
-            AccountStatement::CreateUser { name, .. }
-            | AccountStatement::AlterUser { name, .. }
-            | AccountStatement::DropUser { name, .. } => Some(name.clone()),
-            AccountStatement::CreateRole(name) | AccountStatement::DropRole(name) => {
-                Some(name.clone())
+/// Bridge from the parser-free session binding contract to the parser-aware
+/// SQL binder contract. The engine supplies only parser-free values.
+struct PortBindConfigRef<'a> {
+    inner: &'a dyn trixdb_compiler_port::BindConfig,
+}
+
+impl std::fmt::Debug for PortBindConfigRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortBindConfigRef").finish_non_exhaustive()
+    }
+}
+
+struct PortBindConfigOwned {
+    inner: Arc<dyn trixdb_compiler_port::BindConfig>,
+}
+
+impl std::fmt::Debug for PortBindConfigOwned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortBindConfigOwned").finish_non_exhaustive()
+    }
+}
+
+macro_rules! impl_port_bind_config {
+    ($ty:ty) => {
+        impl BindConfig for $ty {
+            fn frontend(&self) -> &dyn FrontendOps {
+                crate::dialect::frontend_ops_static(self.inner.dialect())
             }
-            _ => None,
-        };
-        return Ok((
-            Command::Access(GrantChange { change, subject }),
-            StatementKind::Command,
-            Vec::new(),
+            fn dialect(&self) -> Dialect {
+                self.inner.dialect()
+            }
+            fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
+                self.inner.semantics()
+            }
+            fn offset_at(&self, utc_micros: i64) -> i16 {
+                self.inner.offset_at(utc_micros)
+            }
+            fn time_zone_minutes(&self) -> i16 {
+                self.inner.time_zone_minutes()
+            }
+            fn time_zone_region(&self) -> Option<&str> {
+                self.inner.time_zone_region()
+            }
+            fn last_insert_id(&self) -> u64 {
+                self.inner.last_insert_id()
+            }
+            fn row_count(&self) -> i64 {
+                self.inner.row_count()
+            }
+            fn user(&self) -> &str {
+                self.inner.user()
+            }
+            fn user_id(&self) -> u64 {
+                self.inner.user_id()
+            }
+            fn schema(&self) -> &str {
+                self.inner.schema()
+            }
+            fn empty_string_as_null(&self) -> bool {
+                self.inner.empty_string_as_null()
+            }
+            fn operator_budget_bytes(&self) -> u64 {
+                self.inner.operator_budget_bytes()
+            }
+            fn routine_package(&self) -> Option<&str> {
+                self.inner.routine_package()
+            }
+            fn spill(&self) -> Option<trixdb_ir::SpillPolicy> {
+                self.inner.spill()
+            }
+            fn system_variable(&self, name: &str) -> Result<Value, DbError> {
+                self.inner.system_variable(name)
+            }
+            fn user_variable(&self, name: &str) -> Value {
+                self.inner.user_variable(name)
+            }
+            fn user_variables(&self) -> &BTreeMap<String, Value> {
+                self.inner.user_variables()
+            }
+            fn system_variables(&self) -> &BTreeMap<String, Value> {
+                self.inner.system_variables()
+            }
+            fn display_params(&self) -> &BTreeMap<String, String> {
+                self.inner.display_params()
+            }
+            fn display_parameter(&self, name: &str) -> Option<&str> {
+                self.inner.display_parameter(name)
+            }
+            fn date_format(&self) -> Option<&str> {
+                self.inner.date_format()
+            }
+            fn timestamp_format(&self) -> Option<&str> {
+                self.inner.timestamp_format()
+            }
+            fn capture_creation(&self) -> trixdb_catalog::CreationContext {
+                self.inner.capture_creation()
+            }
+            fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame {
+                self.inner.capture_runtime_frame()
+            }
+            fn snapshot(&self) -> Arc<dyn BindConfig> {
+                Arc::new(PortBindConfigOwned {
+                    inner: self.inner.snapshot(),
+                })
+            }
+            fn view_binding(
+                &self,
+                creation: &trixdb_catalog::CreationContext,
+            ) -> Arc<dyn BindConfig> {
+                Arc::new(PortBindConfigOwned {
+                    inner: self.inner.view_binding(creation),
+                })
+            }
+            fn caller_binding(
+                &self,
+                creation: &trixdb_catalog::CreationContext,
+            ) -> Arc<dyn BindConfig> {
+                Arc::new(PortBindConfigOwned {
+                    inner: self.inner.caller_binding(creation),
+                })
+            }
+            fn with_dialect(&self, dialect: Dialect) -> Arc<dyn BindConfig> {
+                Arc::new(PortBindConfigOwned {
+                    inner: self.inner.with_dialect(dialect),
+                })
+            }
+            fn scoped_config(
+                &self,
+                dialect: Option<Dialect>,
+                empty_string_as_null: Option<bool>,
+                schema: Option<&str>,
+            ) -> Arc<dyn BindConfig> {
+                Arc::new(PortBindConfigOwned {
+                    inner: self.inner.scoped_config(dialect, empty_string_as_null, schema),
+                })
+            }
+        }
+    };
+}
+
+impl_port_bind_config!(PortBindConfigRef<'_>);
+impl_port_bind_config!(PortBindConfigOwned);
+
+/// Owned executable query program that reuses the existing bound query
+/// program, access-path compiler and operator builder.
+pub struct SqlQueryProgram {
+    program: crate::frontend_compiler::QueryProgram,
+    output: Vec<ColumnMeta>,
+    retained_bytes: usize,
+}
+
+impl PortQueryProgram for SqlQueryProgram {
+    fn output_schema(&self) -> &[ColumnMeta] {
+        &self.output
+    }
+
+    fn describe(&self, ctx: &QueryContext<'_>) -> Result<Vec<ColumnMeta>, DbError> {
+        let adapter = PortBindConfigRef { inner: ctx.config };
+        let read = read_context(ctx, &adapter)?;
+        self.program.describe(&read)
+    }
+
+    fn open(&self, ctx: &QueryContext<'_>) -> Result<PlannedQuery, DbError> {
+        let adapter = PortBindConfigRef { inner: ctx.config };
+        let read = read_context(ctx, &adapter)?;
+        self.program.open(&read)
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+}
+
+fn read_context<'a, 't>(
+    ctx: &'a QueryContext<'t>,
+    adapter: &'a dyn BindConfig,
+) -> Result<ReadContext<'a, 't>, DbError> {
+    Ok(ReadContext {
+        txn: ctx.txn,
+        frozen: ctx.frozen,
+        catalog: ctx.catalog,
+        config: adapter,
+        binds: ctx.binds,
+        layout: ctx.layout,
+        partition_trace: None,
+        explain_only: false,
+        view_path: &[],
+        instr: ctx.instr.clone(),
+        cancel: ctx.cancel.clone(),
+        subquery_outer: None,
+        outer_used_out: None,
+        storage: ctx.storage.clone(),
+        catalog_pin: ctx.catalog_pin.clone(),
+        pending_stat_churn: ctx.pending_stat_churn,
+        for_update: ctx.for_update.clone(),
+        cte_rows: &[],
+        rights: ctx.rights.clone(),
+        virtual_relation: crate::sysrel::open_relation,
+        subquery_runner: crate::subquery_runner::build_subquery_runner,
+        slots: ctx.slots,
+    })
+}
+
+fn compile_query(input: CompileInput<'_>) -> Result<Arc<Program>, DbError> {
+    let source = input.source;
+    if source.dialect != input.context.dialect {
+        return Err(DbError::TypeMismatch(
+            "compile source dialect differs from the session profile".into(),
         ));
     }
-    if let Some(extension) = parsed.extension.as_deref() {
-        use trixdb_dialect_oracle::statement::StatementExtension;
-        return match extension {
-            StatementExtension::InsertAll => Ok((
-                Command::Mutation(MutationPlan {
-                    kind: MutationKind::InsertAll,
-                    returning: false,
-                    effects: parsed.effects(),
-                }),
-                StatementKind::Mutation,
-                Vec::new(),
-            )),
-            StatementExtension::Ddl(command) => {
-                use trixdb_dialect_oracle::ddl::OracleDdlCommand;
-                let change = match command {
-                    OracleDdlCommand::CommentOnTable { .. }
-                    | OracleDdlCommand::CommentOnColumn { .. } => SchemaChange::Comment,
-                    OracleDdlCommand::CreateSynonym { .. } => SchemaChange::CreateSynonym,
-                    OracleDdlCommand::DropSynonym { .. } => SchemaChange::Drop,
-                    OracleDdlCommand::AlterSequence { .. } => SchemaChange::AlterSequence,
-                    OracleDdlCommand::AlterTable(_) => SchemaChange::AlterTable,
-                    OracleDdlCommand::LockTable { .. } => SchemaChange::AlterTable,
-                    OracleDdlCommand::CreateProgramUnit { .. } => {
-                        SchemaChange::CreateProgramUnit
-                    }
-                    OracleDdlCommand::DropProgramUnit { .. } => SchemaChange::Drop,
-                };
-                Ok((
-                    Command::Schema(CatalogDelta {
-                        change,
-                        objects: Vec::new(),
-                    }),
-                    StatementKind::Command,
-                    Vec::new(),
-                ))
-            }
-        };
+    let mut parsed = parse_statement(source.text, source.dialect)?;
+    if !input.parameters.is_empty() {
+        if input.parameters.len() != parsed.bind_layout.arity {
+            return Err(DbError::TypeMismatch(format!(
+                "statement has {} parameters, but {} types were declared",
+                parsed.bind_layout.arity,
+                input.parameters.len()
+            )));
+        }
+        parsed.bind_layout.declared = input.parameters.to_vec();
     }
-    match &parsed.statement {
-        Statement::Query(_) => Ok((
-            Command::Query(QueryPlan {
-                output: Vec::new(),
-                effects: parsed.effects(),
-                read_committed_retryable: false,
-            }),
-            StatementKind::Query,
-            Vec::new(),
-        )),
-        Statement::Insert(insert) => Ok((
-            Command::Mutation(MutationPlan {
-                kind: MutationKind::Insert,
-                returning: insert.returning.is_some(),
-                effects: parsed.effects(),
-            }),
-            if insert.returning.is_some() {
-                StatementKind::MutationReturning
-            } else {
-                StatementKind::Mutation
-            },
-            Vec::new(),
-        )),
-        Statement::Update(update) => Ok((
-            Command::Mutation(MutationPlan {
-                kind: MutationKind::Update,
-                returning: update.returning.is_some(),
-                effects: parsed.effects(),
-            }),
-            if update.returning.is_some() {
-                StatementKind::MutationReturning
-            } else {
-                StatementKind::Mutation
-            },
-            Vec::new(),
-        )),
-        Statement::Delete(delete) => Ok((
-            Command::Mutation(MutationPlan {
-                kind: MutationKind::Delete,
-                returning: delete.returning.is_some(),
-                effects: parsed.effects(),
-            }),
-            if delete.returning.is_some() {
-                StatementKind::MutationReturning
-            } else {
-                StatementKind::Mutation
-            },
-            Vec::new(),
-        )),
-        Statement::Merge(merge) => Ok((
-            Command::Mutation(MutationPlan {
-                kind: MutationKind::Merge,
-                returning: merge.output.is_some(),
-                effects: parsed.effects(),
-            }),
-            if merge.output.is_some() {
-                StatementKind::MutationReturning
-            } else {
-                StatementKind::Mutation
-            },
-            Vec::new(),
-        )),
-        Statement::Commit { .. } => Ok((
-            Command::Transaction(TxnAction::Commit),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::Rollback { savepoint, .. } => Ok((
-            Command::Transaction(match savepoint {
-                Some(name) => TxnAction::RollbackToSavepoint(name.value.clone()),
-                None => TxnAction::Rollback,
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::Savepoint { name } => Ok((
-            Command::Transaction(TxnAction::Savepoint(name.value.clone())),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::ReleaseSavepoint { name } => Ok((
-            Command::Transaction(TxnAction::ReleaseSavepoint(name.value.clone())),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::StartTransaction { modes, .. } => {
-            let read_only = modes.iter().any(|mode| {
-                matches!(
-                    mode,
-                    sqlparser::ast::TransactionMode::AccessMode(
-                        sqlparser::ast::TransactionAccessMode::ReadOnly
-                    )
-                )
-            });
-            Ok((
-                Command::Transaction(TxnAction::Begin {
-                    read_only,
-                    isolation: None,
-                }),
-                StatementKind::Command,
-                Vec::new(),
-            ))
-        }
-        Statement::Set(Set::SetTransaction { modes, .. }) => {
-            let read_only = modes.iter().any(|mode| {
-                matches!(
-                    mode,
-                    sqlparser::ast::TransactionMode::AccessMode(
-                        sqlparser::ast::TransactionAccessMode::ReadOnly
-                    )
-                )
-            });
-            let isolation = modes.iter().find_map(|mode| match mode {
-                sqlparser::ast::TransactionMode::IsolationLevel(
-                    sqlparser::ast::TransactionIsolationLevel::ReadCommitted,
-                ) => Some(trixdb_core::IsolationLevel::ReadCommitted),
-                sqlparser::ast::TransactionMode::IsolationLevel(
-                    sqlparser::ast::TransactionIsolationLevel::Serializable,
-                ) => Some(trixdb_core::IsolationLevel::Snapshot),
-                _ => None,
-            });
-            Ok((
-                Command::Transaction(TxnAction::SetTransaction {
-                    read_only,
-                    isolation,
-                }),
-                StatementKind::Command,
-                Vec::new(),
-            ))
-        }
-        Statement::Set(Set::SingleAssignment { variable, values, .. })
-            if variable
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
+    let Statement::Query(query) = &parsed.statement else {
+        return Err(DbError::Unsupported(
+            "compiler query port currently accepts query statements".into(),
+        ));
+    };
+    let storage = input
+        .storage
+        .ok_or_else(|| DbError::Unsupported("query compilation requires storage".into()))?;
+    let catalog_arc = input.catalog.catalog_arc();
+    let catalog = catalog_arc.as_ref();
+    let bind_config = CompileBindConfig::new(input.context);
+    let probe = storage.begin()?;
+    let frozen = Arc::new(FrozenReadView::capture(&probe));
+    let nulls: Vec<Value> = vec![Value::Null; parsed.bind_layout.arity];
+    let read = ReadContext {
+        txn: &probe,
+        frozen: &frozen,
+        catalog,
+        config: &bind_config,
+        binds: &nulls,
+        layout: &parsed.bind_layout,
+        partition_trace: None,
+        explain_only: false,
+        view_path: &[],
+        instr: None,
+        cancel: trixdb_core::cancel::Cancel::never(),
+        subquery_outer: None,
+        outer_used_out: None,
+        storage: Some(storage.clone()),
+        catalog_pin: Some(Arc::clone(&catalog_arc)),
+        pending_stat_churn: None,
+        for_update: None,
+        cte_rows: &[],
+        rights: input.rights.clone(),
+        virtual_relation: crate::sysrel::open_relation,
+        subquery_runner: crate::subquery_runner::build_subquery_runner,
+        slots: None,
+    };
+    let usage = analyze_query_column_usage(query, source.dialect);
+    let program = crate::frontend_compiler::QueryProgram::compile_body(query, &read, &usage)?
+        .ok_or_else(|| {
+            DbError::Unsupported(
+                "query shape depends on execution values and cannot be a prepared program".into(),
+            )
+        })?;
+    let output = program.describe(&read)?;
+    let generation = catalog.generation();
+    let bind = BindKey {
+        dialect: input.context.dialect,
+        schema: input.context.schema.clone(),
+        search_path: vec![input.context.schema.clone()],
+        empty_string_as_null: input.context.empty_string_as_null,
+        date_format: input.context.date_format.clone(),
+        timestamp_format: input.context.timestamp_format.clone(),
+        time_zone_minutes: input.context.time_zone_minutes,
+        time_zone_region: input.context.time_zone_region.clone(),
+        routine_package: input.context.routine_package.clone(),
+        semantics_version: input.context.semantics_version,
+        language_epoch: 1,
+        modes: trixdb_ir::ModeBits(input.context.modes.into()),
+        collation: input.context.collation_version,
+        bind_types: input
+            .parameters
+            .iter()
+            .cloned()
+            .collect::<Vec<Option<DataType>>>(),
+    };
+    let objects = collect_objects(&parsed.statement, &bind_config, catalog);
+    let validity = Validity {
+        engine_id: input.context.engine_id,
+        bind,
+        catalog_generation: generation,
+        objects: Arc::from(objects),
+    };
+    let creation = creation_context(input.context);
+    let access = crate::security::access_plan(catalog, &parsed.statement, &creation);
+    let retained_bytes = parsed
+        .original_sql
+        .len()
+        .saturating_mul(16)
+        .saturating_add(4096)
+        .saturating_add(output.iter().map(|c| c.name.len() + 64).sum::<usize>());
+    let effects = parsed.effects();
+    let source: Arc<str> = Arc::from(parsed.original_sql.as_ref());
+    let layout = parsed.bind_layout.clone();
+    drop(probe);
+    Ok(Arc::new(Program {
+        validity,
+        command: Command::Query(Arc::new(SqlQueryProgram {
+            program,
+            output: output.clone(),
+            retained_bytes,
+        })),
+        output: output.into(),
+        layout,
+        effects,
+        access,
+        source,
+        retained_bytes,
+    }))
+}
+
+fn collect_objects(
+    statement: &Statement,
+    config: &dyn BindConfig,
+    catalog: &trixdb_catalog::CatalogState,
+) -> Vec<ObjectVersion> {
+    let mut local_ctes = std::collections::BTreeSet::new();
+    let _ = visit_statements(statement, |inner| {
+        if let Statement::Query(query) = inner
+            && let Some(with) = &query.with
         {
-            let enabled = match values.as_slice() {
-                [sqlparser::ast::Expr::Value(value)] => match &value.value {
-                    sqlparser::ast::Value::Number(number, _) if number == "1" => true,
-                    sqlparser::ast::Value::Number(number, _) if number == "0" => false,
-                    sqlparser::ast::Value::Boolean(flag) => *flag,
-                    _ => {
-                        return Err(DbError::Unsupported(
-                            "autocommit accepts only 0/1".into(),
-                        ));
-                    }
-                },
-                _ => {
-                    return Err(DbError::Unsupported(
-                        "autocommit accepts a single 0/1 value".into(),
-                    ));
-                }
-            };
-            Ok((
-                Command::Transaction(TxnAction::SetAutocommit(enabled)),
-                StatementKind::Command,
-                Vec::new(),
-            ))
+            for cte in &with.cte_tables {
+                local_ctes.insert(crate::parser::normalize_ident(
+                    &cte.alias.name,
+                    config.dialect(),
+                ));
+            }
         }
-        Statement::Use(name) => Ok((
-            Command::Session(SessionChange::UseSchema(name.to_string())),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::CreateTable(_) => Ok((
-            Command::Schema(CatalogDelta {
-                change: SchemaChange::CreateTable,
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::CreateView(view) => Ok((
-            Command::Schema(CatalogDelta {
-                change: if view.materialized {
-                    SchemaChange::CreateMaterializedView
-                } else {
-                    SchemaChange::CreateView
-                },
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::CreateIndex(_) => Ok((
-            Command::Schema(CatalogDelta {
-                change: SchemaChange::CreateIndex,
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::CreateSequence { .. } => Ok((
-            Command::Schema(CatalogDelta {
-                change: SchemaChange::CreateSequence,
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::Drop { .. } => Ok((
-            Command::Schema(CatalogDelta {
-                change: SchemaChange::Drop,
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::AlterTable(_) => Ok((
-            Command::Schema(CatalogDelta {
-                change: SchemaChange::AlterTable,
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::RenameTable(_) => Ok((
-            Command::Schema(CatalogDelta {
-                change: SchemaChange::Rename,
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::Truncate(_) => Ok((
-            Command::Schema(CatalogDelta {
-                change: SchemaChange::Truncate,
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        Statement::Analyze(_) => Ok((
-            Command::Schema(CatalogDelta {
-                change: SchemaChange::Analyze,
-                objects: Vec::new(),
-            }),
-            StatementKind::Command,
-            Vec::new(),
-        )),
-        other => Err(DbError::Unsupported(format!(
-            "unsupported statement in compiler port: `{other}`"
-        ))),
+        ControlFlow::<()>::Continue(())
+    });
+    let mut relations = Vec::new();
+    let _ = visit_relations(statement, |name| {
+        let mut parts = Vec::new();
+        for part in &name.0 {
+            if let Some(ident) = part.as_ident() {
+                parts.push(crate::parser::normalize_ident(ident, config.dialect()));
+            }
+        }
+        let (schema, object) = crate::dialect::resolve_schema_name(&parts, config);
+        if !(name.0.len() == 1 && local_ctes.contains(&object)) {
+            relations.push((schema, object));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut sequences = Vec::new();
+    let _ = visit_expressions(statement, |expr| {
+        if let Expr::CompoundIdentifier(parts) = expr
+            && let [prefix @ .., last] = parts.as_slice()
+            && (last.value.eq_ignore_ascii_case("nextval")
+                || last.value.eq_ignore_ascii_case("currval"))
+        {
+            let mut names = Vec::new();
+            for part in prefix {
+                names.push(crate::parser::normalize_ident(part, config.dialect()));
+            }
+            match names.as_slice() {
+                [name] => sequences.push((config.schema().to_string(), name.clone())),
+                [schema, name] => sequences.push((schema.clone(), name.clone())),
+                _ => {}
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut versions: Vec<ObjectVersion> = Vec::new();
+    let mut record = |kind: ObjectKind,
+                      schema: String,
+                      name: String,
+                      object_id: Option<u32>,
+                      definition_version: u64| {
+        if !versions.iter().any(|existing| {
+            existing.kind == kind && existing.schema == schema && existing.name == name
+        }) {
+            versions.push(ObjectVersion {
+                kind,
+                schema,
+                name,
+                object_id,
+                definition_version,
+            });
+        }
+    };
+    let generation = catalog.generation();
+    for (schema, object) in relations {
+        if catalog.resolve_synonym(&schema, &object).is_some() {
+            record(
+                ObjectKind::Synonym,
+                schema.clone(),
+                object.clone(),
+                Some(0),
+                generation,
+            );
+        }
+        let (resolved_schema, resolved_name) = catalog.resolve_object_name(&schema, &object);
+        if let Some(table) = catalog.table(&resolved_schema, &resolved_name) {
+            record(
+                ObjectKind::Table,
+                resolved_schema,
+                resolved_name,
+                Some(table.id),
+                generation,
+            );
+        } else if let Some(view) = catalog.view(&resolved_schema, &resolved_name) {
+            record(
+                ObjectKind::View,
+                resolved_schema,
+                resolved_name,
+                Some(view.id),
+                generation,
+            );
+        } else if let Some(sequence) = catalog.sequence(&resolved_schema, &resolved_name) {
+            record(
+                ObjectKind::Sequence,
+                resolved_schema,
+                resolved_name,
+                Some(sequence.id),
+                generation,
+            );
+        } else {
+            record(ObjectKind::Table, schema, object, None, 0);
+        }
     }
+    for (schema, name) in sequences {
+        let (resolved_schema, resolved_name) = catalog.resolve_object_name(&schema, &name);
+        let object_id = catalog
+            .sequence(&resolved_schema, &resolved_name)
+            .map(|sequence| sequence.id);
+        record(
+            ObjectKind::Sequence,
+            resolved_schema,
+            resolved_name,
+            object_id,
+            if object_id.is_some() { generation } else { 0 },
+        );
+    }
+    versions
 }
 
 /// Typed dialect policy service implemented with the real frontends.
@@ -463,7 +764,6 @@ pub struct SqlDialectPolicy;
 impl DialectPolicy for SqlDialectPolicy {
     fn apply(&self, op: DialectPolicyOp) -> Result<DialectPolicyResult, Fault> {
         let normal = |error: DbError| Fault::new(error, FaultContext::in_phase(Phase::Prepare));
-        let _ = normal;
         Ok(match op {
             DialectPolicyOp::FoldUnquoted(name) => {
                 DialectPolicyResult::Name(crate::dialect::fold_unquoted(&name, Dialect::Oracle))
@@ -490,88 +790,31 @@ impl DialectPolicy for SqlDialectPolicy {
     }
 }
 
-/// The compiler's binding context version for port-side validity keys.
-pub fn semantics_version() -> u32 {
-    SEMANTICS_VERSION
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trixdb_compiler_port::{CatalogRead, ResolutionContext, Source};
+    use trixdb_compiler_port::CatalogRead;
 
     #[test]
-    fn compile_returns_typed_commands_and_owned_artifact() {
+    fn compile_query_program_reuses_binder_and_carries_typed_output() {
         let storage = trixdb_storage::Storage::in_memory().unwrap();
-        let catalog = trixdb_catalog::Catalog::load(&storage)
-            .unwrap()
-            .pin();
+        let catalog = trixdb_catalog::Catalog::load(&storage).unwrap().pin();
         let source = Source {
             text: "SELECT 1 FROM dual",
             dialect: Dialect::Oracle,
         };
-        let context = ResolutionContext::oracle();
+        let context = ResolutionContext::new(Dialect::Oracle, "DEFAULT");
+        let rights = crate::rights::RightsContext::trusted(Arc::clone(&catalog));
         let input = CompileInput {
             source: &source,
             catalog: &catalog as &dyn CatalogRead,
             context: &context,
             parameters: &[],
+            storage: Some(&storage),
+            rights,
         };
-        let program = SQL_COMPILER.compile(input).unwrap();
-        assert!(matches!(program.command, Command::Query(_)));
-        assert_eq!(program.description.kind, Some(StatementKind::Query));
-        assert!(program.artifact.is_some());
-        assert_eq!(program.validity.bind.dialect, Dialect::Oracle);
-    }
-
-    #[test]
-    fn compile_selects_tagged_variants_for_each_command_family() {
-        let storage = trixdb_storage::Storage::in_memory().unwrap();
-        let catalog = trixdb_catalog::Catalog::load(&storage)
-            .unwrap()
-            .pin();
-        for (sql, dialect, check) in [
-            (
-                "INSERT INTO t VALUES (1)",
-                Dialect::Oracle,
-                "mutation" as &str,
-            ),
-            (
-                "CREATE TABLE t (id NUMBER)",
-                Dialect::Oracle,
-                "schema",
-            ),
-            ("COMMIT", Dialect::Oracle, "transaction"),
-            (
-                "CREATE USER u IDENTIFIED BY p",
-                Dialect::Oracle,
-                "access",
-            ),
-            ("SELECT ?", Dialect::MySql, "query"),
-        ] {
-            let source = Source {
-                text: sql,
-                dialect,
-            };
-            let mut context = ResolutionContext::new(dialect, "DEFAULT");
-            context.empty_string_as_null = dialect == Dialect::Oracle;
-            let input = CompileInput {
-                source: &source,
-                catalog: &catalog as &dyn CatalogRead,
-                context: &context,
-                parameters: &[],
-            };
-            let program = SQL_COMPILER.compile(input).unwrap();
-            let actual = match program.command {
-                Command::Query(_) => "query",
-                Command::Mutation(_) => "mutation",
-                Command::Schema(_) => "schema",
-                Command::Access(_) => "access",
-                Command::Session(_) => "session",
-                Command::Transaction(_) => "transaction",
-                Command::Invoke(_) => "invoke",
-            };
-            assert_eq!(actual, check, "{sql}");
-        }
+        let program = SqlCompiler.compile(input).unwrap();
+        assert_eq!(program.output.len(), 1);
+        assert!(program.retained_bytes > 0);
     }
 }

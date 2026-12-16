@@ -18,93 +18,7 @@ use sqlparser::dialect::Dialect as SqlpDialect;
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 use trixdb_core::DbError;
 
-/// Maximum number of bind slots in one statement.
-pub const MAX_BIND_SLOTS: u32 = 65_535;
-
-/// Prefix of internal occurrence placeholder tokens. User input cannot
-/// produce a placeholder token with this spelling through `?` or `$` forms,
-/// and Oracle colon syntax is never tokenized as a placeholder at all.
-const OCCURRENCE_PREFIX: char = '\u{1}';
-
-/// What the user typed for one occurrence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BindLabel {
-    /// Explicit numeric Oracle bind `:N` (one-based as written).
-    Numbered(u32),
-    /// Named bind. Quoted names keep their exact spelling; unquoted names
-    /// are folded to uppercase at scan time, so the stored spelling is the
-    /// comparison key already.
-    Named { spelling: String, quoted: bool },
-    /// Anonymous `?`.
-    Anonymous,
-}
-
-/// One lexical occurrence of a placeholder in the statement text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Occurrence {
-    /// Internal occurrence id, independent of SQL spelling.
-    pub id: u32,
-    /// Zero-based bind slot this occurrence reads.
-    pub slot: u32,
-    pub label: BindLabel,
-    /// Byte range in the tokenized statement text.
-    pub byte_start: usize,
-    pub byte_end: usize,
-}
-
-/// Slot assignment for one statement. Immutable once parsed.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct BindLayout {
-    pub occurrences: Vec<Occurrence>,
-    /// Number of values a caller must supply: one past the largest slot.
-    pub arity: usize,
-    /// Types the caller declared, by slot, for one typed preparation or
-    /// execution (G19.A); empty otherwise. The binder reads placeholders under
-    /// them, so every expression over a bind is typed from them.
-    pub declared: Vec<Option<trixdb_core::DataType>>,
-}
-
-impl BindLayout {
-    /// The shared empty layout for contexts where binds are forbidden, e.g.
-    /// evaluating stored view or default definitions. Any placeholder
-    /// occurrence lookup against it fails, which is the correct rejection.
-    pub fn empty() -> &'static BindLayout {
-        static EMPTY: BindLayout = BindLayout {
-            occurrences: Vec::new(),
-            arity: 0,
-            declared: Vec::new(),
-        };
-        &EMPTY
-    }
-
-    /// The type the caller declared for `slot`.
-    pub fn declared_type(&self, slot: usize) -> Option<&trixdb_core::DataType> {
-        self.declared.get(slot).and_then(Option::as_ref)
-    }
-
-    /// Look up an occurrence by its internal id.
-    pub fn occurrence(&self, id: u32) -> Option<&Occurrence> {
-        // Ids are assigned in lexical order, so the id is normally the
-        // position; a linear search per placeholder is quadratic in the
-        // statement's bind count.
-        self.occurrences
-            .get(id as usize)
-            .filter(|occ| occ.id == id)
-            .or_else(|| self.occurrences.iter().find(|occ| occ.id == id))
-    }
-
-    /// Decode the internal occurrence id from a placeholder string produced by
-    /// the rewritten token stream. Returns `None` for any other spelling,
-    /// which cannot occur in a correctly rewritten stream.
-    pub fn decode_internal(text: &str) -> Option<u32> {
-        let rest = text.strip_prefix(OCCURRENCE_PREFIX)?;
-        rest.parse::<u32>().ok()
-    }
-
-    fn internal_spelling(id: u32) -> String {
-        format!("{OCCURRENCE_PREFIX}{id}")
-    }
-}
+pub use trixdb_compiler_port::bind::{BindInputs, BindLabel, BindLayout, MAX_BIND_SLOTS, Occurrence};
 
 /// Maps 1-based line/character-column locations to byte offsets. Columns are
 /// Unicode scalar values as counted by the sqlparser tokenizer; CRLF is a
@@ -225,21 +139,6 @@ pub enum RawLabel {
     Numbered(u32),
     Named { key: String, quoted: bool },
     Anonymous,
-}
-
-/// Bind values paired with the lexical layout they resolve against. The two
-/// travel together through execution so no path can resolve values against
-/// the wrong statement's slots.
-#[derive(Debug, Clone, Copy)]
-pub struct BindInputs<'a> {
-    pub values: &'a [trixdb_core::Value],
-    pub layout: &'a BindLayout,
-}
-
-impl<'a> BindInputs<'a> {
-    pub fn new(values: &'a [trixdb_core::Value], layout: &'a BindLayout) -> Self {
-        Self { values, layout }
-    }
 }
 
 /// Outcome of scanning and rewriting one statement's token stream.

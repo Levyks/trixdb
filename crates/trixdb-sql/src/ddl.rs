@@ -339,7 +339,7 @@ fn external_edges(
             ) else {
                 continue;
             };
-            let target = match compiled.header.table.as_slice() {
+            let target = match compiled.table.as_slice() {
                 [name] => (unit.creation.schema.clone(), name.clone()),
                 [schema, name] => (schema.clone(), name.clone()),
                 _ => continue,

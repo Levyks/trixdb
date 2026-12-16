@@ -6,46 +6,123 @@
 //! A failing trigger fails the triggering statement, whose own changes the
 //! engine then undoes.
 //!
-//! Trigger discovery reads the statement's catalog cut (G17.D). Headers are
-//! compiled once per definition object by the [`TriggerCompiler`] profile
-//! service supplied by the frontend composition root, so ordinary DML never
-//! re-parses stored trigger definitions and a replaced trigger is seen at
-//! once. The engine knows only the parser-independent trigger metadata.
+//! Trigger discovery reads the statement's catalog cut through the catalog's
+//! generation-scoped unit index. Headers are compiled once per definition when
+//! that index is built; bodies are compiled lazily per definition the first
+//! time the matching trigger fires (or at CREATE), never on unrelated writes
+//! and never during body execution.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use trixdb_compiler_port::{
     CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming,
 };
-use trixdb_core::{DbError, Fault, FaultContext, Phase, Value};
+use trixdb_core::{DbError, Fault, Value};
 use trixdb_storage::Transaction;
 
 use crate::catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind, TableDef};
 use crate::dml::{DmlTableTriggers, DmlTriggerHost};
 use trixdb_rowstore::values::coerce_column;
 
-/// Compile and cache a stored trigger definition once per catalog object.
-pub fn compiled(
+#[cfg(feature = "test-support")]
+pub mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static INDEX_BUILDS: AtomicU64 = AtomicU64::new(0);
+    static HEADER_COMPILES: AtomicU64 = AtomicU64::new(0);
+    static BODY_COMPILES: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct TriggerStats {
+        pub index_builds: u64,
+        pub header_compiles: u64,
+        pub body_compiles: u64,
+    }
+
+    pub fn reset() {
+        INDEX_BUILDS.store(0, Ordering::Release);
+        HEADER_COMPILES.store(0, Ordering::Release);
+        BODY_COMPILES.store(0, Ordering::Release);
+    }
+
+    pub fn snapshot() -> TriggerStats {
+        TriggerStats {
+            index_builds: INDEX_BUILDS.load(Ordering::Acquire),
+            header_compiles: HEADER_COMPILES.load(Ordering::Acquire),
+            body_compiles: BODY_COMPILES.load(Ordering::Acquire),
+        }
+    }
+
+    pub(super) fn index_built() {
+        INDEX_BUILDS.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn header_compiled() {
+        HEADER_COMPILES.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn body_compiled() {
+        BODY_COMPILES.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Cached header and lazy body compilation for one trigger definition.
+pub struct TriggerRuntime {
+    header: Arc<TriggerHeader>,
+    body: OnceLock<Result<Arc<CompiledTrigger>, Fault>>,
+}
+
+impl TriggerRuntime {
+    fn new(header: TriggerHeader) -> Self {
+        Self {
+            header: Arc::new(header),
+            body: OnceLock::new(),
+        }
+    }
+}
+
+fn runtime(
     unit: &ProgramUnitDef,
     compiler: &dyn TriggerCompiler,
-) -> Result<Arc<CompiledTrigger>, DbError> {
+) -> Result<Arc<TriggerRuntime>, DbError> {
     unit.compiled
-        .get_or_try_init::<CompiledTrigger, _>(|| {
+        .get_or_try_init::<TriggerRuntime, _>(|| {
+            #[cfg(feature = "test-support")]
+            stats::header_compiled();
             compiler
-                .compile_trigger(unit)
+                .compile_header(unit)
+                .map(TriggerRuntime::new)
                 .map_err(|fault| fault.condition)
         })
 }
 
-/// The parser-independent header of a stored trigger, compiled once per
-/// catalog definition (G13.B). Replacing or dropping the trigger discards it
-/// with the definition.
+/// Compile and cache the parser-independent header of a stored trigger.
 pub fn header(
     unit: &ProgramUnitDef,
     compiler: &dyn TriggerCompiler,
+) -> Result<Arc<TriggerHeader>, DbError> {
+    Ok(Arc::clone(&runtime(unit, compiler)?.header))
+}
+
+/// Compile and cache the body of a stored trigger on first use.
+pub fn body(
+    unit: &ProgramUnitDef,
+    compiler: &dyn TriggerCompiler,
 ) -> Result<Arc<CompiledTrigger>, DbError> {
-    compiled(unit, compiler)
+    let runtime = runtime(unit, compiler)?;
+    let cached = runtime.header.clone();
+    let compiled = runtime.body.get_or_init(|| {
+        #[cfg(feature = "test-support")]
+        stats::body_compiled();
+        compiler
+            .compile_body(unit, &cached)
+            .map(Arc::new)
+    });
+    match compiled {
+        Ok(trigger) => Ok(Arc::clone(trigger)),
+        Err(fault) => Err(fault.condition.clone()),
+    }
 }
 
 /// Runs one compiled trigger body against row images given as
@@ -68,7 +145,7 @@ pub trait TriggerDriver {
     fn observe_sequences(&self, allocated: HashMap<u32, i64>);
 }
 
-type Triggers = Vec<(Arc<CompiledTrigger>, Arc<ProgramUnitDef>)>;
+type Triggers = Vec<(Arc<TriggerHeader>, Arc<ProgramUnitDef>)>;
 
 /// The triggers of one catalog cut by the table they are declared on, so a
 /// write looks up its own table instead of walking every stored unit.
@@ -81,17 +158,18 @@ struct TriggerIndex {
 
 impl TriggerIndex {
     fn build(catalog: &CatalogState, compiler: &dyn TriggerCompiler) -> Self {
+        #[cfg(feature = "test-support")]
+        stats::index_built();
         let mut by_table: HashMap<String, HashMap<String, Triggers>> = HashMap::new();
         let mut unparsed = Vec::new();
         for unit in catalog
             .program_units()
             .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
         {
-            let Ok(compiled) = compiled(unit, compiler) else {
+            let Ok(header) = header(unit, compiler) else {
                 unparsed.push(Arc::clone(unit));
                 continue;
             };
-            let header = &compiled.header;
             let (schema, name) = match header.table.as_slice() {
                 [name] => (unit.creation.schema.clone(), name.clone()),
                 [schema, name] => (schema.clone(), name.clone()),
@@ -102,7 +180,7 @@ impl TriggerIndex {
                 .or_default()
                 .entry(name)
                 .or_default()
-                .push((compiled, Arc::clone(unit)));
+                .push((header, Arc::clone(unit)));
         }
         Self {
             by_table: by_table
@@ -120,10 +198,9 @@ impl TriggerIndex {
     }
 
     fn of(catalog: &CatalogState, compiler: &dyn TriggerCompiler) -> Arc<Self> {
-        // The compiled header/body cache is keyed by the catalog definition
-        // object, so rebuilding this index never recompiles stored triggers and
-        // never returns a stale index after replacement.
-        Arc::new(Self::build(catalog, compiler))
+        // Generation scoped: the catalog cut caches the index in its unit_index
+        // slot; a replacement or schema change publishes a new cut.
+        catalog.unit_index(|catalog| Self::build(catalog, compiler))
     }
 
     fn get(&self, schema: &str, table: &str) -> Option<&Arc<Triggers>> {
@@ -134,6 +211,7 @@ impl TriggerIndex {
 /// The triggers defined on one table and the driver that runs them.
 pub struct TableTriggers<'a> {
     driver: &'a dyn TriggerDriver,
+    compiler: &'a dyn TriggerCompiler,
     /// Each trigger with the persisted definition that owns it.
     list: Arc<Triggers>,
 }
@@ -143,7 +221,7 @@ impl<'a> TableTriggers<'a> {
     /// no driver to run them.
     pub fn for_table(
         driver: Option<&'a dyn TriggerDriver>,
-        compiler: &dyn TriggerCompiler,
+        compiler: &'a dyn TriggerCompiler,
         catalog: &CatalogState,
         table: &TableDef,
     ) -> Result<Option<Self>, DbError> {
@@ -152,11 +230,12 @@ impl<'a> TableTriggers<'a> {
         };
         let index = TriggerIndex::of(catalog, compiler);
         if let Some(unit) = index.unparsed.first() {
-            compiled(unit, compiler)?;
+            header(unit, compiler)?;
         }
         Ok(index.get(&table.schema, &table.name).map(|list| Self {
             driver,
             list: Arc::clone(list),
+            compiler,
         }))
     }
 
@@ -192,13 +271,13 @@ impl<'a> TableTriggers<'a> {
         event: TriggerEvent,
         changed: &[usize],
     ) -> Result<(), DbError> {
-        for (trigger, unit) in self.list.iter() {
-            let header = &trigger.header;
+        for (header, unit) in self.list.iter() {
             if !header.for_each_row
                 && header.timing == timing
                 && Self::matches(header, table, event, changed)
             {
-                self.driver.run(txn, unit, trigger, event, None, None)?;
+                let trigger = body(unit, self.compiler)?;
+                self.driver.run(txn, unit, &trigger, event, None, None)?;
             }
         }
         Ok(())
@@ -217,8 +296,7 @@ impl<'a> TableTriggers<'a> {
         old: Option<&[Value]>,
         mut new: Option<&mut Vec<Value>>,
     ) -> Result<(), DbError> {
-        for (trigger, unit) in self.list.iter() {
-            let header = &trigger.header;
+        for (header, unit) in self.list.iter() {
             if !header.for_each_row
                 || header.timing != timing
                 || !Self::matches(header, table, event, changed)
@@ -236,9 +314,10 @@ impl<'a> TableTriggers<'a> {
             };
             let old_image = old.map(image);
             let new_image = new.as_deref().map(|values| image(values));
+            let trigger = body(unit, self.compiler)?;
             let result = self
                 .driver
-                .run(txn, unit, trigger, event, old_image, new_image)?;
+                .run(txn, unit, &trigger, event, old_image, new_image)?;
             // Only a BEFORE trigger's edits to NEW reach the row.
             if timing == TriggerTiming::Before
                 && let (Some(result), Some(values)) = (result, new.as_deref_mut())
@@ -292,7 +371,7 @@ pub fn any_triggers(catalog: &CatalogState, compiler: &dyn TriggerCompiler) -> b
 /// Wrap one table's triggers as the DML-owned trigger port.
 pub fn table_triggers<'a>(
     driver: &'a dyn TriggerDriver,
-    compiler: &dyn TriggerCompiler,
+    compiler: &'a dyn TriggerCompiler,
     catalog: &CatalogState,
     table: &TableDef,
 ) -> Result<Option<Box<dyn DmlTableTriggers + 'a>>, DbError> {
@@ -338,20 +417,26 @@ impl DmlTriggerHost for dyn TriggerDriver + '_ {
         catalog: &CatalogState,
         table: &TableDef,
     ) -> Result<Option<Box<dyn DmlTableTriggers + 't>>, DbError> {
-        // Direct driver hosts without an explicit compiler service use the
-        // compiler-free metadata-only service, which reports an unsupported
-        // trigger definition rather than re-parsing inside execution.
         struct NoCompiler;
         impl TriggerCompiler for NoCompiler {
-            fn compile_trigger(
+            fn compile_header(&self, _unit: &ProgramUnitDef) -> Result<TriggerHeader, Fault> {
+                Err(Fault::new(
+                    DbError::Unsupported(
+                        "trigger compilation requires a frontend profile service".into(),
+                    ),
+                    trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Prepare),
+                ))
+            }
+            fn compile_body(
                 &self,
                 _unit: &ProgramUnitDef,
+                _header: &TriggerHeader,
             ) -> Result<CompiledTrigger, Fault> {
                 Err(Fault::new(
                     DbError::Unsupported(
                         "trigger compilation requires a frontend profile service".into(),
                     ),
-                    FaultContext::in_phase(Phase::Prepare),
+                    trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Prepare),
                 ))
             }
         }
