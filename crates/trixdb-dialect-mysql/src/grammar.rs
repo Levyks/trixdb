@@ -106,3 +106,22 @@ fn is_operator(expr: &Expr) -> bool {
             | Expr::IsNotNull(_)
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::dialect::MySqlDialect;
+    use sqlparser::parser::Parser;
+
+    fn parse(sql: &str) -> Result<(Vec<Statement>, ()), DbError> {
+        Parser::parse_sql(&MySqlDialect {}, sql)
+            .map(|statements| (statements, ()))
+            .map_err(|error| DbError::Syntax(error.to_string()))
+    }
+
+    #[test]
+    fn mod_keyword_is_respelled_on_retry() {
+        let (statements, ()) = parse_statements("SELECT 7 MOD 3", parse).unwrap();
+        assert!(statements[0].to_string().contains('%'), "{}", statements[0]);
+    }
+}

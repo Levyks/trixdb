@@ -1292,3 +1292,29 @@ mod tests {
         assert!(!out.contains(" _rowid,"));
     }
 }
+
+#[cfg(test)]
+mod ladder_tests {
+    use super::*;
+    use sqlparser::dialect::OracleDialect;
+    use sqlparser::parser::Parser;
+
+    fn parse(sql: &str) -> Result<(Vec<Statement>, ()), DbError> {
+        Parser::parse_sql(&OracleDialect {}, sql)
+            .map(|statements| (statements, ()))
+            .map_err(|error| DbError::Syntax(error.to_string()))
+    }
+
+    #[test]
+    fn oracle_clauses_leave_typed_side_results() {
+        let parsed = parse_statements(
+            "SELECT id FROM t FOR UPDATE WAIT 5",
+            false,
+            parse,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(parsed.for_update_wait, Some(5));
+        assert!(parsed.partition_clause.is_none());
+    }
+}
