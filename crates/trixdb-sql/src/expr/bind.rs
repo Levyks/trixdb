@@ -1211,8 +1211,8 @@ impl LowerHost for Binder<'_> {
     fn session_value(&mut self, value: SessionValue) -> BoundExpr {
         use trixdb_ir::RuntimeSlot;
         let text = DataType::Varchar { max_len: None };
-        let slot = |slot, data_type| ExprKind::RuntimeSlot { slot, data_type };
-        let literal = |text: String| ExprKind::Literal(Value::Varchar(text));
+        let slot = |slot, data_type| BoundExpr::runtime_slot(slot, data_type);
+        let literal = |text: String| BoundExpr::literal(Value::Varchar(text));
         match value {
             SessionValue::Clock => self.statement_timestamp(),
             SessionValue::UtcZonedClock => self.zoned_timestamp(false),

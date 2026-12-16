@@ -281,7 +281,8 @@ impl DirectPlan {
                         && spec.arg.is_none()
                         && !spec.distinct
                         && spec.ordered.is_none())
-                && matches!(output_exprs.as_slice(), [ExprKind::AggregateRef(0)]) =>
+                && matches!(output_exprs.as_slice(), [output]
+                    if matches!(output.node(), ExprKind::AggregateRef(0))) =>
             {
                 (input, None)
             }

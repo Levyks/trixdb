@@ -133,8 +133,11 @@ fn derive(
         if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             return None;
         }
-        match Binder::new(ctx.binds, ctx.config, ctx.layout).bind(expr, scope) {
-            Ok(ExprKind::Column { index, data_type, .. }) => Some((index, data_type)),
+        let bound = Binder::new(ctx.binds, ctx.config, ctx.layout)
+            .bind(expr, scope)
+            .ok()?;
+        match bound.node() {
+            ExprKind::Column { index, data_type, .. } => Some((*index, data_type.clone())),
             _ => None,
         }
     };

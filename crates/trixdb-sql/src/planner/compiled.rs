@@ -342,10 +342,8 @@ fn open_clauses(
         let strip_exprs = output_schema
             .iter()
             .enumerate()
-            .map(|(index, column)| ExprKind::Column {
-                index,
-                data_type: column.data_type.clone(),
-                declared: String::new(),
+            .map(|(index, column)| {
+                BoundExpr::column(index, column.data_type.clone(), String::new())
             })
             .collect();
         plan = PhysicalPlan::Project {

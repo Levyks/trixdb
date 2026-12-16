@@ -111,7 +111,7 @@ fn json<H: LowerHost>(
     };
     reject_json_clauses(function, name)?;
     let mut args = host.arguments(function, scope)?;
-    if let Some(ExprKind::Literal(Value::Varchar(text))) = args.get(2)
+    if let Some(ExprKind::Literal(Value::Varchar(text))) = args.get(2).map(BoundExpr::node)
         && let Some(clauses) = crate::json_clause::lower(text)
     {
         let clauses = clauses?;
@@ -233,7 +233,7 @@ pub fn temporal_arithmetic(
             )
     };
     let temporal = |expr: &BoundExpr| expr.data_type().is_temporal();
-    let scalar = |func, args| ExprKind::Scalar { func, args };
+    let scalar = |func, args| BoundExpr::scalar(func, args);
     match op {
         BinaryOperator::Plus if temporal(&left) && days(&right) => {
             Ok(scalar(ScalarFunc::DateAddDays, vec![left, right]))
@@ -313,7 +313,7 @@ pub fn ordered_aggregate<H: LowerHost>(
             if args.is_empty() || args.len() > 2 {
                 return Err(wrong_arguments());
             }
-            let separator = match args.get(1) {
+            let separator = match args.get(1).map(BoundExpr::node) {
                 None | Some(ExprKind::Literal(Value::Null)) => String::new(),
                 Some(ExprKind::Literal(Value::Varchar(text))) => text.clone(),
                 Some(_) => {

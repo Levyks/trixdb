@@ -121,9 +121,8 @@ fn special_arguments<H: LowerHost>(
         _ => Vec::new(),
     };
     let wrong_arguments = || DbError::TypeMismatch(format!("wrong arguments to function {name}"));
-    let call = |func: MySqlFunc, args: Vec<BoundExpr>| ExprKind::Scalar {
-        func: ScalarFunc::MySql(func),
-        args,
+    let call = |func: MySqlFunc, args: Vec<BoundExpr>| {
+        BoundExpr::scalar(ScalarFunc::MySql(func), args)
     };
     Ok(Some(match (name, args.len()) {
         ("CURDATE", 0) if host.defining() => {
