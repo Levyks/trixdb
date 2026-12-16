@@ -444,6 +444,10 @@ impl PlsqlHost for ReadOnlyHost<'_> {
         Err(DbError::DmlInQuery)
     }
 
+    fn execute_returning(&mut self, _sql: &str, _binds: &[Value]) -> Result<Vec<Row>, DbError> {
+        Err(DbError::DmlInQuery)
+    }
+
     fn dbms_output(&mut self) -> &mut DbmsOutputBuffer {
         &mut self.output
     }

@@ -293,7 +293,7 @@ fn foreign_key(
     })
 }
 
-type ReferencingKeys = Vec<(Arc<TableDef>, ForeignKeyDef)>;
+pub(crate) type ReferencingKeys = Vec<(Arc<TableDef>, ForeignKeyDef)>;
 
 /// Old images of the rows whose referenced keys a write may have taken away.
 /// A deleted key runs the foreign key's `ON DELETE` rule; a key an update
@@ -386,7 +386,7 @@ fn parent_exists(
     Ok(!txn.scan(0, &start, &end)?.is_empty())
 }
 
-struct BoundCheck {
+pub(crate) struct BoundCheck {
     name: String,
     expr: BoundExpr,
 }
@@ -431,33 +431,56 @@ fn evaluate_checks(table: &TableDef, checks: &[BoundCheck], row: &[Value]) -> Re
     Ok(())
 }
 
+/// The constraints of one table bound against one catalog cut.
+pub(crate) struct TableConstraints {
+    checks: Vec<BoundCheck>,
+    referenced_by: ReferencingKeys,
+}
+
+impl TableConstraints {
+    pub(crate) fn bind(catalog: &CatalogState, table: &TableDef) -> Result<Self, DbError> {
+        Ok(Self {
+            checks: bind_checks(table)?,
+            referenced_by: referencing(catalog, table),
+        })
+    }
+}
+
 /// Constraint work of one DML statement against one table. CHECK constraints
 /// apply as each row is written; referential constraints apply when the
 /// statement's writer finishes.
 pub(crate) struct Statement<'a> {
     catalog: &'a CatalogState,
-    table: TableDef,
-    checks: Vec<BoundCheck>,
-    referenced_by: Vec<(Arc<TableDef>, ForeignKeyDef)>,
+    table: Arc<TableDef>,
+    constraints: Arc<TableConstraints>,
     written: Vec<Vec<Value>>,
     removed: Removed,
 }
 
 impl<'a> Statement<'a> {
     pub(crate) fn new(catalog: &'a CatalogState, table: &TableDef) -> Result<Self, DbError> {
-        Ok(Self {
+        let constraints = Arc::new(TableConstraints::bind(catalog, table)?);
+        Ok(Self::bound(catalog, Arc::new(table.clone()), constraints))
+    }
+
+    /// A statement over constraints already bound for `catalog`.
+    pub(crate) fn bound(
+        catalog: &'a CatalogState,
+        table: Arc<TableDef>,
+        constraints: Arc<TableConstraints>,
+    ) -> Self {
+        Self {
             catalog,
-            checks: bind_checks(table)?,
-            referenced_by: referencing(catalog, table),
-            table: table.clone(),
+            table,
+            constraints,
             written: Vec::new(),
             removed: Removed::default(),
-        })
+        }
     }
 
     /// An inserted row or the new image of an updated row.
     pub(crate) fn row_written(&mut self, row: &[Value]) -> Result<(), DbError> {
-        evaluate_checks(&self.table, &self.checks, row)?;
+        evaluate_checks(&self.table, &self.constraints.checks, row)?;
         if !self.table.foreign_keys.is_empty() {
             self.written.push(row.to_vec());
         }
@@ -466,14 +489,14 @@ impl<'a> Statement<'a> {
 
     /// A deleted row.
     pub(crate) fn row_removed(&mut self, row: &[Value]) {
-        if !self.referenced_by.is_empty() {
+        if !self.constraints.referenced_by.is_empty() {
             self.removed.deleted.push(row.to_vec());
         }
     }
 
     /// The old image of an updated row.
     pub(crate) fn row_replaced(&mut self, row: &[Value]) {
-        if !self.referenced_by.is_empty() {
+        if !self.constraints.referenced_by.is_empty() {
             self.removed.replaced.push(row.to_vec());
         }
     }

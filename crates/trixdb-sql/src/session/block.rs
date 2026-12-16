@@ -210,6 +210,14 @@ impl PlsqlHost for SessionHost<'_> {
         })
     }
 
+    fn execute_returning(&mut self, sql: &str, binds: &[Value]) -> Result<Vec<Row>, DbError> {
+        let outer = self.session.returning.replace(Vec::new());
+        let executed = self.execute_sql(sql, binds);
+        let rows = std::mem::replace(&mut self.session.returning, outer);
+        executed?;
+        Ok(rows.unwrap_or_default())
+    }
+
     fn open_cursor(&mut self, sql: &str, binds: &[Value]) -> Result<QueryCursor, DbError> {
         self.cursor(sql, binds)
     }

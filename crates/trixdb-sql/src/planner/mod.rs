@@ -573,7 +573,7 @@ fn instantiate_window_spec(
     Ok(spec)
 }
 
-fn instantiate_expr(
+pub(crate) fn instantiate_expr(
     expr: BoundExpr,
     binds: &[Value],
     config: &LanguageState,

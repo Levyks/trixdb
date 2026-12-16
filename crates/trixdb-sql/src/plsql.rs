@@ -373,6 +373,16 @@ mod staged {
 
         fn execute_sql(&mut self, sql: &str, binds: &[Value]) -> Result<u64, DbError>;
 
+        /// Run DML that has a `RETURNING` clause and return one row per row
+        /// written, as stored after triggers.
+        fn execute_returning(
+            &mut self,
+            _sql: &str,
+            _binds: &[Value],
+        ) -> Result<Vec<Row>, DbError> {
+            Err(DbError::Unsupported("RETURNING ... INTO".into()))
+        }
+
         fn dbms_output(&mut self) -> &mut DbmsOutputBuffer;
 
         /// Called before every statement so a client break stops the block.
@@ -1179,6 +1189,11 @@ mod staged {
         },
         Close {
             cursor: String,
+        },
+        /// DML with `RETURNING ... INTO`; `sql` keeps the `RETURNING` items.
+        SqlDmlReturning {
+            sql: String,
+            targets: Vec<StagedTarget>,
         },
         SqlDml {
             sql: String,
@@ -2629,11 +2644,50 @@ mod staged {
                 }
             }
 
+            if let Some((returning, into)) = self.returning_into(start, end)? {
+                let write = self.slice_sql(start, returning);
+                let items = self.slice_sql(returning + 1, into);
+                return Ok(StagedStmt::SqlDmlReturning {
+                    sql: format!("{write} RETURNING {items}"),
+                    targets: parse_target_slice(&self.tokens[into + 1..end])?,
+                });
+            }
+
             let sql = self.slice_sql(start, end);
             Ok(StagedStmt::SqlDml {
                 sql,
                 where_current_of: None,
             })
+        }
+
+        /// The `RETURNING` (or `RETURN`) and `INTO` tokens of a DML statement.
+        fn returning_into(
+            &self,
+            start: usize,
+            end: usize,
+        ) -> Result<Option<(usize, usize)>, DbError> {
+            let mut depth = 0i32;
+            let mut returning = None;
+            for i in start..end {
+                match &self.tokens[i].kind {
+                    STokKind::LParen => depth += 1,
+                    STokKind::RParen => depth -= 1,
+                    STokKind::Word { upper, .. } if depth == 0 => match upper.as_str() {
+                        "RETURNING" | "RETURN" => returning = Some(i),
+                        "BULK" if returning.is_some() => {
+                            return Err(DbError::Unsupported(
+                                "RETURNING ... BULK COLLECT INTO".into(),
+                            ));
+                        }
+                        "INTO" if returning.is_some() => {
+                            return Ok(returning.map(|at| (at, i)));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            Ok(None)
         }
 
         fn parse_exception_section(&mut self) -> Result<Vec<ExceptionHandler>, DbError> {
@@ -4533,6 +4587,10 @@ mod staged {
                     self.exec_close(cursor)?;
                     Ok(ExecFlow::Normal)
                 }
+                StagedStmt::SqlDmlReturning { sql, targets } => {
+                    self.exec_dml_returning(sql, targets)?;
+                    Ok(ExecFlow::Normal)
+                }
                 StagedStmt::SqlDml {
                     sql,
                     where_current_of,
@@ -5314,6 +5372,28 @@ mod staged {
                 }
             }
             Ok(ExecFlow::Normal)
+        }
+
+        fn exec_dml_returning(
+            &mut self,
+            sql: &str,
+            targets: &[StagedTarget],
+        ) -> Result<(), ExecSignal> {
+            self.validate_targets_declared(targets)?;
+            let (rendered, sql_binds) = self.prepare_sql_with_vars(sql)?;
+            let rows = self
+                .host
+                .execute_returning(&rendered, &sql_binds)
+                .map_err(sql_runtime_err)?;
+            self.last_sql_rowcount = Some(rows.len() as u64);
+            match rows.as_slice() {
+                [] => Ok(()),
+                [row] => self.assign_row_to_targets(targets, &[], row),
+                _ => Err(ExecSignal::RuntimeErr(ActiveException {
+                    error: crate::dialect::oracle::raise::too_many_rows(),
+                    user_exc_id: None,
+                })),
+            }
         }
 
         fn exec_dml(

@@ -570,7 +570,11 @@ impl<'a> Binder<'a> {
                         || matches!(bound_right, BoundExpr::BindSlot { .. }))
                     && matches!(op, BinaryOperator::Plus | BinaryOperator::Minus)
                     && (bound_left.data_type().is_temporal()
-                        || bound_right.data_type().is_temporal())
+                        || bound_right.data_type().is_temporal()
+                        // Two parameters may both be dates, which only their
+                        // values tell.
+                        || (matches!(bound_left, BoundExpr::BindSlot { .. })
+                            && matches!(bound_right, BoundExpr::BindSlot { .. })))
                 {
                     self.template_uncacheable = true;
                 }
@@ -1269,9 +1273,12 @@ impl<'a> Binder<'a> {
             args,
         };
         Ok(Some(match (name, args.len()) {
-            ("CURDATE", 0) => BoundExpr::Literal(Value::Timestamp(
-                self.statement_instant - self.statement_instant.rem_euclid(86_400_000_000),
-            )),
+            ("CURDATE", 0) => {
+                self.template_uncacheable = true;
+                BoundExpr::Literal(Value::Timestamp(
+                    self.statement_instant - self.statement_instant.rem_euclid(86_400_000_000),
+                ))
+            }
             ("UTC_TIMESTAMP", 0) => self.statement_timestamp(),
             ("DATABASE" | "SCHEMA", 0) => BoundExpr::Literal(if self.config.schema == "DEFAULT" {
                 // No database selected: tables still live in the default
@@ -1282,6 +1289,7 @@ impl<'a> Binder<'a> {
             }),
             ("VERSION", 0) => BoundExpr::Literal(Value::Varchar(crate::mysql_vars::SERVER_VERSION.into())),
             ("USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER", 0) => {
+                self.template_uncacheable = true;
                 BoundExpr::Literal(Value::Varchar(format!("{}@%", self.config.user)))
             }
             ("CONNECTION_ID", 0) => BoundExpr::Literal(Value::Int64(1)),

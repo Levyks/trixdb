@@ -18,6 +18,7 @@ use trixdb_storage::{Storage, Transaction};
 
 use crate::catalog::{ColumnDef, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids};
 use crate::config::LanguageState;
+use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
 use crate::expr::{Binder, BoundExpr, ScalarSubqueryCapture, Scope, ScopeColumn};
 use crate::ident::normalize_ident;
 use crate::parser::parse_statement;
@@ -69,9 +70,30 @@ pub struct WriteEnv<'a> {
     /// The rights the statement runs with: what stored functions called from
     /// its expressions, subqueries and source queries run under.
     pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
+    pub(crate) engine_id: u64,
+    /// Session values captured for this statement.
+    pub(crate) slots: &'a trixdb_ir::RuntimeSlotFrame,
+    /// Collects `RETURNING` rows; `None` when the caller has nowhere to
+    /// receive them.
+    pub(crate) returning: Option<&'a std::cell::RefCell<Vec<Row>>>,
 }
 
-impl WriteEnv<'_> {
+impl<'a> WriteEnv<'a> {
+    /// Where the rows of a statement with `RETURNING` go. Refused before any
+    /// effect when nothing can receive them.
+    fn collector(
+        &self,
+        requested: bool,
+    ) -> Result<Option<&'a std::cell::RefCell<Vec<Row>>>, DbError> {
+        match (requested, self.returning) {
+            (false, _) => Ok(None),
+            (true, Some(rows)) => Ok(Some(rows)),
+            (true, None) => Err(DbError::Unsupported(
+                "RETURNING is only supported as RETURNING ... INTO inside PL/SQL".into(),
+            )),
+        }
+    }
+
     /// Record the zero-based row the loop is processing.
     pub(crate) fn note_row(&self, row: usize) {
         if let Some(slot) = self.fault_row {
@@ -232,9 +254,34 @@ pub(crate) struct TableWriter<'a> {
     table: std::sync::Arc<TableDef>,
     constraints: crate::constraints::Statement<'a>,
     triggers: Option<crate::trigger::TableTriggers<'a>>,
-    virtuals: VirtualColumns,
+    target: CompiledTarget,
+}
+
+/// What writing one table takes that binding produces, reusable while the
+/// catalog cut it was bound against stands.
+#[derive(Clone)]
+pub(crate) struct CompiledTarget {
+    pub(crate) table: std::sync::Arc<TableDef>,
+    constraints: std::sync::Arc<crate::constraints::TableConstraints>,
+    virtuals: std::sync::Arc<VirtualColumns>,
     /// Columns whose assignment rules out an in-place payload rewrite.
-    dependencies: std::collections::HashSet<usize>,
+    dependencies: std::sync::Arc<std::collections::HashSet<usize>>,
+}
+
+impl CompiledTarget {
+    fn compile(
+        catalog: &crate::catalog::CatalogState,
+        table: std::sync::Arc<TableDef>,
+    ) -> Result<Self, DbError> {
+        Ok(Self {
+            constraints: std::sync::Arc::new(crate::constraints::TableConstraints::bind(
+                catalog, &table,
+            )?),
+            virtuals: std::sync::Arc::new(VirtualColumns::compile(catalog, &table)?),
+            dependencies: std::sync::Arc::new(update_dependency_columns(&table)),
+            table,
+        })
+    }
 }
 
 impl<'a> TableWriter<'a> {
@@ -242,16 +289,23 @@ impl<'a> TableWriter<'a> {
         env: &WriteEnv<'a>,
         table: std::sync::Arc<TableDef>,
     ) -> Result<Self, DbError> {
+        Self::compiled(env, CompiledTarget::compile(env.catalog, table)?)
+    }
+
+    fn compiled(env: &WriteEnv<'a>, target: CompiledTarget) -> Result<Self, DbError> {
         Ok(Self {
-            constraints: crate::constraints::Statement::new(env.catalog, &table)?,
+            constraints: crate::constraints::Statement::bound(
+                env.catalog,
+                std::sync::Arc::clone(&target.table),
+                std::sync::Arc::clone(&target.constraints),
+            ),
             triggers: crate::trigger::TableTriggers::for_table(
                 env.triggers,
                 env.catalog,
-                &table,
+                &target.table,
             )?,
-            virtuals: VirtualColumns::compile(env.catalog, &table)?,
-            dependencies: update_dependency_columns(&table),
-            table,
+            table: std::sync::Arc::clone(&target.table),
+            target,
         })
     }
 
@@ -304,7 +358,7 @@ impl<'a> TableWriter<'a> {
                 None,
                 Some(&mut *row),
             )?;
-            self.virtuals.apply(&self.table, row)?;
+            self.target.virtuals.apply(&self.table, row)?;
             validate_not_null(&self.table, row)?;
         }
         Ok(())
@@ -411,18 +465,19 @@ impl<'a> TableWriter<'a> {
                 Some(&mut new),
             )?;
         }
-        self.virtuals.apply(&self.table, &mut new)?;
+        self.target.virtuals.apply(&self.table, &mut new)?;
         // A BEFORE trigger may rewrite any column, so a triggered table never
         // takes the in-place path.
         let in_place = self.triggers.is_none()
             && assigned
                 .iter()
-                .all(|column| !self.dependencies.contains(column))
+                .all(|column| !self.target.dependencies.contains(column))
             && !self
+                .target
                 .virtuals
                 .0
                 .iter()
-                .any(|(column, _)| self.dependencies.contains(column));
+                .any(|(column, _)| self.target.dependencies.contains(column));
         update_row_effects(
             txn,
             env,
@@ -672,6 +727,7 @@ pub(crate) fn insert_tracked(
     let live_catalog = env.live_catalog;
     let binds = inputs.values;
     let layout = inputs.layout;
+    let returned = env.collector(insert.returning.is_some())?;
     let program = InsertProgram::compile(catalog, config, insert)?;
     let table = std::sync::Arc::clone(&program.table);
     let target_columns = &program.target_columns;
@@ -744,6 +800,23 @@ pub(crate) fn insert_tracked(
     };
 
     let upsert = crate::upsert::compile(insert, &table, config, inputs)?;
+    // `RETURNING` belongs to the single-row `VALUES` form.
+    let returning = match &insert.returning {
+        None => Vec::new(),
+        Some(items) => {
+            let values = insert
+                .source
+                .as_ref()
+                .is_some_and(|source| matches!(source.body.as_ref(), SetExpr::Values(_)));
+            if !values || upsert.is_some() {
+                return Err(DbError::Unsupported(
+                    "RETURNING requires a plain INSERT ... VALUES".into(),
+                ));
+            }
+            let mut binder = Binder::new(binds, config, layout);
+            bind_returning(&mut binder, &table.scope(None), Some(items))?
+        }
+    };
     let mut writer = TableWriter::new(env, std::sync::Arc::clone(&table))?;
     writer.before_statement(txn, TriggerEvent::Insert, &[])?;
     let mut affected = 0u64;
@@ -791,6 +864,9 @@ pub(crate) fn insert_tracked(
             }
         }
         writer.insert(txn, env, &row)?;
+        if let Some(out) = returned {
+            return_row(out, &returning, &row)?;
+        }
         affected += 1;
     }
     // Deferred checks and statement triggers are not row failures.
@@ -914,7 +990,6 @@ impl InsertProgram {
         if insert.overwrite
             || insert.partitioned.is_some()
             || !insert.after_columns.is_empty()
-            || insert.returning.is_some()
             || insert.output.is_some()
             || !insert.assignments.is_empty()
             || insert.multi_table_insert_type.is_some()
@@ -1269,33 +1344,52 @@ pub(crate) fn validate_not_null(table: &TableDef, row: &[Value]) -> Result<(), D
     Ok(())
 }
 
-pub(crate) fn update_tracked(
-    txn: &mut Transaction,
-    env: &WriteEnv<'_>,
+/// Bind the items of `RETURNING` over the written table.
+fn bind_returning(
+    binder: &mut Binder<'_>,
+    scope: &crate::expr::Scope,
+    items: Option<&[SelectItem]>,
+) -> Result<Vec<BoundExpr>, DbError> {
+    items
+        .unwrap_or_default()
+        .iter()
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                binder.bind(expr, scope)
+            }
+            _ => Err(DbError::Unsupported("RETURNING takes expressions".into())),
+        })
+        .collect()
+}
+
+/// Project one stored image into the `RETURNING` collector.
+fn return_row(
+    out: &std::cell::RefCell<Vec<Row>>,
+    items: &[BoundExpr],
+    image: &[Value],
+) -> Result<(), DbError> {
+    let row = Row::new(image.to_vec());
+    let values = items
+        .iter()
+        .map(|expr| expr.eval(&row, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    out.borrow_mut().push(Row::new(values));
+    Ok(())
+}
+
+fn compile_update(
+    catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     inputs: crate::params::BindInputs<'_>,
     update: &Update,
-    sequence_currval: &mut crate::seqproj::SequenceCurrval,
-) -> Result<(u32, DmlCounts), DbError> {
-    let storage = env.storage;
-    let catalog = env.catalog;
-    let binds = inputs.values;
-    let layout = inputs.layout;
-    if update.from.is_some()
-        || update.returning.is_some()
-        || update.output.is_some()
-        || update.or.is_some()
-        || (config.dialect != trixdb_core::Dialect::MySql
-            && (!update.order_by.is_empty() || update.limit.is_some()))
-    {
-        return Err(DbError::Unsupported(
-            "unsupported UPDATE form for embedded Oracle v1".into(),
-        ));
-    }
+    deferred: bool,
+) -> Result<(WriteProgram, bool), DbError> {
     let (table, scope) = single_write_table(&update.table, catalog, config)?;
-    let table = std::sync::Arc::new(table);
-    let mut writer = TableWriter::new(env, std::sync::Arc::clone(&table))?;
-    let mut binder = Binder::new(binds, config, layout);
+    let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table))?;
+    let table = std::sync::Arc::clone(&target.table);
+    let mut binder = Binder::new(inputs.values, config, inputs.layout);
+    binder.defer_binds = deferred;
+    binder.capture_bind_slots = deferred;
     binder.allow_sequence_refs = true;
     binder.allow_scalar_subqueries = true;
     let mut assignments = Vec::with_capacity(update.assignments.len());
@@ -1311,7 +1405,7 @@ pub(crate) fn update_tracked(
             .column_index(&name)
             .filter(|index| !table.columns[*index].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
-        check_assignable(catalog, &table, &writer.virtuals, column_idx)?;
+        check_assignable(catalog, &table, &target.virtuals, column_idx)?;
         let expr = binder.bind(&assignment.value, &scope)?;
         assignments.push((column_idx, expr));
     }
@@ -1321,10 +1415,12 @@ pub(crate) fn update_tracked(
         .as_ref()
         .map(|expr| binder.bind(expr, &scope))
         .transpose()?;
-    let (order_keys, row_limit) = bind_order_limit(&mut binder, &scope, &update.order_by, update.limit.as_ref())?;
+    let (order_keys, limit) =
+        bind_order_limit(&mut binder, &scope, &update.order_by, update.limit.as_ref())?;
     binder.allow_scalar_subqueries = false;
+    let returning = bind_returning(&mut binder, &scope, update.returning.as_deref())?;
     let captures = std::mem::take(&mut binder.scalar_subqueries);
-    // Resolve sequence identities in assignment values once per statement.
+    // Resolve sequence identities in assignment values once.
     let assignments = assignments
         .into_iter()
         .map(|(column_idx, expr)| {
@@ -1337,6 +1433,112 @@ pub(crate) fn update_tracked(
             ))
         })
         .collect::<Result<Vec<_>, DbError>>()?;
+    let reusable = !binder.template_uncacheable;
+    let exprs = WriteExprs {
+        assignments,
+        predicate,
+        order_keys,
+        limit,
+        returning,
+    };
+    Ok((
+        WriteProgram {
+            target,
+            captures,
+            exprs,
+        },
+        reusable,
+    ))
+}
+
+fn compile_delete(
+    catalog: &crate::catalog::CatalogState,
+    config: &LanguageState,
+    inputs: crate::params::BindInputs<'_>,
+    delete: &Delete,
+    deferred: bool,
+) -> Result<(WriteProgram, bool), DbError> {
+    let tables = match &delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    if tables.len() != 1 {
+        return Err(DbError::Unsupported(
+            "multi-table DELETE is not supported".into(),
+        ));
+    }
+    let (table, scope) = single_write_table(&tables[0], catalog, config)?;
+    let target = CompiledTarget::compile(catalog, std::sync::Arc::new(table))?;
+    let mut binder = Binder::new(inputs.values, config, inputs.layout);
+    binder.defer_binds = deferred;
+    binder.capture_bind_slots = deferred;
+    binder.allow_scalar_subqueries = true;
+    let predicate = delete
+        .selection
+        .as_ref()
+        .map(|expr| binder.bind(expr, &scope))
+        .transpose()?;
+    let (order_keys, limit) =
+        bind_order_limit(&mut binder, &scope, &delete.order_by, delete.limit.as_ref())?;
+    binder.allow_scalar_subqueries = false;
+    let returning = bind_returning(&mut binder, &scope, delete.returning.as_deref())?;
+    let captures = std::mem::take(&mut binder.scalar_subqueries);
+    let reusable = !binder.template_uncacheable;
+    let exprs = WriteExprs {
+        assignments: Vec::new(),
+        predicate,
+        order_keys,
+        limit,
+        returning,
+    };
+    Ok((
+        WriteProgram {
+            target,
+            captures,
+            exprs,
+        },
+        reusable,
+    ))
+}
+
+pub(crate) fn update_tracked(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    config: &LanguageState,
+    inputs: crate::params::BindInputs<'_>,
+    update: &Update,
+    slot: &ProgramSlot,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+) -> Result<(u32, DmlCounts), DbError> {
+    let storage = env.storage;
+    let catalog = env.catalog;
+    let binds = inputs.values;
+    let layout = inputs.layout;
+    if update.from.is_some()
+        || update.output.is_some()
+        || update.or.is_some()
+        || (config.dialect != trixdb_core::Dialect::MySql
+            && (!update.order_by.is_empty() || update.limit.is_some()))
+    {
+        return Err(DbError::Unsupported(
+            "unsupported UPDATE form for embedded Oracle v1".into(),
+        ));
+    }
+    let returned = env.collector(update.returning.is_some())?;
+    let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
+        compile_update(catalog, config, inputs, update, deferred)
+    })?;
+    let exprs = program.instantiate(binds, config, env.slots)?;
+    let WriteExprs {
+        assignments,
+        predicate,
+        order_keys,
+        returning,
+        ..
+    } = &*exprs;
+    let captures = &program.captures;
+    let row_limit = evaluate_limit(exprs.limit.as_ref())?;
+    let table = std::sync::Arc::clone(&program.target.table);
+    let mut writer = TableWriter::compiled(env, program.target.clone())?;
 
     let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
 
@@ -1351,7 +1553,7 @@ pub(crate) fn update_tracked(
     let mut subq_eval = match &frozen {
         None => None,
         Some(frozen) => Some(DmlSubqueryEval::new(
-            &captures,
+            captures,
             txn,
             frozen,
             catalog,
@@ -1388,7 +1590,7 @@ pub(crate) fn update_tracked(
             if !seen_identities.insert((located.partition, located.key.clone())) {
                 continue;
             }
-            if let Some(predicate) = &predicate {
+            if let Some(predicate) = predicate {
                 let original = Row::new(located.values.clone());
                 let passed = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, predicate, &original)?,
@@ -1412,7 +1614,7 @@ pub(crate) fn update_tracked(
                 None => expr.eval(row, None),
             },
             None,
-            &order_keys,
+            order_keys,
             row_limit,
         )?
     };
@@ -1471,6 +1673,9 @@ pub(crate) fn update_tracked(
             new_values,
             &changed,
         )?;
+        if let Some(out) = returned {
+            return_row(out, returning, &stored)?;
+        }
         matched += 1;
         if stored != old_values {
             changed_rows += 1;
@@ -1501,13 +1706,13 @@ pub(crate) fn delete_tracked(
     config: &LanguageState,
     inputs: crate::params::BindInputs<'_>,
     delete: &Delete,
+    slot: &ProgramSlot,
 ) -> Result<(u32, DmlCounts), DbError> {
     let catalog = env.catalog;
     let cancel = &env.cancel;
     let binds = inputs.values;
     let layout = inputs.layout;
-    if delete.returning.is_some()
-        || delete.output.is_some()
+    if delete.output.is_some()
         || delete.using.is_some()
         || (config.dialect != trixdb_core::Dialect::MySql
             && (!delete.order_by.is_empty() || delete.limit.is_some()))
@@ -1517,25 +1722,20 @@ pub(crate) fn delete_tracked(
             "unsupported DELETE form for embedded Oracle v1".into(),
         ));
     }
-    let tables = match &delete.from {
-        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
-    };
-    if tables.len() != 1 {
-        return Err(DbError::Unsupported(
-            "multi-table DELETE is not supported".into(),
-        ));
-    }
-    let (table, scope) = single_write_table(&tables[0], catalog, config)?;
-    let mut binder = Binder::new(binds, config, layout);
-    binder.allow_scalar_subqueries = true;
-    let predicate = delete
-        .selection
-        .as_ref()
-        .map(|expr| binder.bind(expr, &scope))
-        .transpose()?;
-    let (order_keys, row_limit) = bind_order_limit(&mut binder, &scope, &delete.order_by, delete.limit.as_ref())?;
-    binder.allow_scalar_subqueries = false;
-    let captures = std::mem::take(&mut binder.scalar_subqueries);
+    let returned = env.collector(delete.returning.is_some())?;
+    let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
+        compile_delete(catalog, config, inputs, delete, deferred)
+    })?;
+    let exprs = program.instantiate(binds, config, env.slots)?;
+    let WriteExprs {
+        predicate,
+        order_keys,
+        returning,
+        ..
+    } = &*exprs;
+    let captures = &program.captures;
+    let row_limit = evaluate_limit(exprs.limit.as_ref())?;
+    let table = std::sync::Arc::clone(&program.target.table);
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
     let scan_predicate = predicate.as_ref().and_then(strip_subquery_conjuncts);
@@ -1547,7 +1747,7 @@ pub(crate) fn delete_tracked(
     let mut subq_eval = match &frozen {
         None => None,
         Some(frozen) => Some(DmlSubqueryEval::new(
-            &captures,
+            captures,
             txn,
             frozen,
             catalog,
@@ -1584,7 +1784,7 @@ pub(crate) fn delete_tracked(
             if !seen_identities.insert((located.partition, located.key.clone())) {
                 continue;
             }
-            if let Some(predicate) = &predicate {
+            if let Some(predicate) = predicate {
                 let row = Row::new(located.values.clone());
                 let passed = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, predicate, &row)?,
@@ -1608,11 +1808,11 @@ pub(crate) fn delete_tracked(
                 None => expr.eval(row, None),
             },
             None,
-            &order_keys,
+            order_keys,
             row_limit,
         )?
     };
-    let mut writer = TableWriter::new(env, std::sync::Arc::new(table))?;
+    let mut writer = TableWriter::compiled(env, program.target.clone())?;
     writer.before_statement(txn, TriggerEvent::Delete, &[])?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
@@ -1630,6 +1830,9 @@ pub(crate) fn delete_tracked(
             continue;
         };
         writer.delete(txn, located.partition, located.key, &old_values)?;
+        if let Some(out) = returned {
+            return_row(out, returning, &old_values)?;
+        }
         affected += 1;
     }
     env.clear_row();
@@ -1652,19 +1855,24 @@ fn bind_order_limit(
     scope: &crate::expr::Scope,
     order_by: &[sqlparser::ast::OrderByExpr],
     limit: Option<&sqlparser::ast::Expr>,
-) -> Result<(Vec<(crate::expr::BoundExpr, bool)>, Option<u64>), DbError> {
+) -> Result<(Vec<(crate::expr::BoundExpr, bool)>, Option<BoundExpr>), DbError> {
     let mut keys = Vec::new();
     for order in order_by {
         keys.push((binder.bind(&order.expr, scope)?, order.options.asc == Some(false)));
     }
-    let limit = match limit {
-        None => None,
-        Some(expr) => match binder.bind(expr, scope)?.eval(&Row::new(Vec::new()), None)? {
-            Value::Int64(n) if n >= 0 => Some(n as u64),
-            _ => return Err(DbError::Syntax("LIMIT must be a non-negative integer".into())),
-        },
-    };
+    let limit = limit.map(|expr| binder.bind(expr, scope)).transpose()?;
     Ok((keys, limit))
+}
+
+/// The row count of a bound `LIMIT`.
+fn evaluate_limit(limit: Option<&BoundExpr>) -> Result<Option<u64>, DbError> {
+    let Some(expr) = limit else {
+        return Ok(None);
+    };
+    match expr.eval(&Row::new(Vec::new()), None)? {
+        Value::Int64(n) if n >= 0 => Ok(Some(n as u64)),
+        _ => Err(DbError::Syntax("LIMIT must be a non-negative integer".into())),
+    }
 }
 
 /// Keep the rows that pass `predicate`, ordered by `order` (MySQL sorts NULL
@@ -2642,7 +2850,7 @@ pub(crate) fn merge_tracked(
                     if on_columns.contains(&col_idx) {
                         return Err(DbError::Rule(trixdb_core::Rule::MergeUpdatesJoinColumn(col_name.to_string())));
                     }
-                    check_assignable(env.catalog, &table, &writer.virtuals, col_idx)?;
+                    check_assignable(env.catalog, &table, &writer.target.virtuals, col_idx)?;
                     let expr = binder.bind(&assignment.value, &combined_scope)?;
                     let expr =
                         crate::seqproj::resolve_dml_sequence_refs(vec![expr], env.catalog)?
@@ -2887,7 +3095,7 @@ pub(crate) fn merge_tracked(
                         new_values[*col_idx] = coerce_column(val, &table.columns[*col_idx])?;
                     }
 
-                    writer.virtuals.apply(&table, &mut new_values)?;
+                    writer.target.virtuals.apply(&table, &mut new_values)?;
 
                     // Check Oracle's UPDATE ... DELETE WHERE <pred> against updated target values.
                     let should_delete = if let Some(dp) = delete_pred {

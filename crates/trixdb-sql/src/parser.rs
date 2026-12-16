@@ -53,6 +53,8 @@ pub struct ParsedStatement {
     pub create_hints: crate::ddl::OracleCreateHints,
     /// What the statement can do, classified once when it is built.
     effects: crate::effects::Effects,
+    /// The compiled form of an `UPDATE` or `DELETE`, built on first execution.
+    pub(crate) write_program: crate::mutation_program::ProgramSlot,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +194,7 @@ impl ParsedStatement {
             account: None,
             for_update_wait: None,
             extension: extension.map(Box::new),
+            write_program: Default::default(),
             create_hints: Default::default(),
             effects: crate::effects::Effects::NONE,
         }
@@ -1293,6 +1296,7 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
         extension: None,
         create_hints,
         effects: crate::effects::Effects::NONE,
+        write_program: Default::default(),
     }
     .finish())
 }

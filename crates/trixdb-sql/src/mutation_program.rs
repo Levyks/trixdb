@@ -1,0 +1,156 @@
+//! The compiled form of an `UPDATE` or `DELETE`, kept with the parsed
+//! statement so re-execution does not bind it again.
+//!
+//! Parameters and dynamic session values stay as slots and are filled per
+//! execution. A statement whose binding reads something that moves between
+//! executions (the statement clock, a user variable) is remembered as such and
+//! bound on every execution.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use trixdb_core::{DbError, Value};
+
+use crate::catalog::CatalogState;
+use crate::config::LanguageState;
+use crate::dml::CompiledTarget;
+use crate::expr::{BoundExpr, ScalarSubqueryCapture, child_exprs};
+
+/// The expressions one execution evaluates.
+#[derive(Clone)]
+pub(crate) struct WriteExprs {
+    pub(crate) assignments: Vec<(usize, BoundExpr)>,
+    pub(crate) predicate: Option<BoundExpr>,
+    pub(crate) order_keys: Vec<(BoundExpr, bool)>,
+    pub(crate) limit: Option<BoundExpr>,
+    /// `RETURNING` items over the stored row image.
+    pub(crate) returning: Vec<BoundExpr>,
+}
+
+pub(crate) struct WriteProgram {
+    pub(crate) target: CompiledTarget,
+    pub(crate) captures: Vec<ScalarSubqueryCapture>,
+    pub(crate) exprs: WriteExprs,
+}
+
+impl WriteProgram {
+    /// The expressions with this execution's parameters and session values in
+    /// place of their slots.
+    pub(crate) fn instantiate<'a>(
+        &'a self,
+        binds: &[Value],
+        config: &LanguageState,
+        slots: &trixdb_ir::RuntimeSlotFrame,
+    ) -> Result<Cow<'a, WriteExprs>, DbError> {
+        let exprs = &self.exprs;
+        let slotted = exprs
+            .assignments
+            .iter()
+            .map(|(_, expr)| expr)
+            .chain(&exprs.predicate)
+            .chain(exprs.order_keys.iter().map(|(expr, _)| expr))
+            .chain(&exprs.limit)
+            .chain(&exprs.returning)
+            .any(has_slot);
+        if !slotted {
+            return Ok(Cow::Borrowed(exprs));
+        }
+        let fill = |expr: &BoundExpr| {
+            crate::planner::instantiate_expr(expr.clone(), binds, config, slots)
+        };
+        Ok(Cow::Owned(WriteExprs {
+            assignments: exprs
+                .assignments
+                .iter()
+                .map(|(column, expr)| Ok((*column, fill(expr)?)))
+                .collect::<Result<_, DbError>>()?,
+            predicate: exprs.predicate.as_ref().map(&fill).transpose()?,
+            order_keys: exprs
+                .order_keys
+                .iter()
+                .map(|(expr, descending)| Ok((fill(expr)?, *descending)))
+                .collect::<Result<_, DbError>>()?,
+            limit: exprs.limit.as_ref().map(&fill).transpose()?,
+            returning: exprs.returning.iter().map(&fill).collect::<Result<_, _>>()?,
+        }))
+    }
+}
+
+fn has_slot(expr: &BoundExpr) -> bool {
+    matches!(expr, BoundExpr::BindSlot { .. } | BoundExpr::RuntimeSlot { .. })
+        || child_exprs(expr).into_iter().any(has_slot)
+}
+
+/// What a program was compiled against.
+struct ProgramKey {
+    engine_id: u64,
+    generation: u64,
+    bind: trixdb_ir::BindKey,
+}
+
+/// `None`: the statement binds on every execution.
+type Cached = (ProgramKey, Option<Arc<WriteProgram>>);
+
+/// One compiled program per parsed statement. A clone of the statement starts
+/// empty.
+#[derive(Default)]
+pub(crate) struct ProgramSlot(Mutex<Option<Cached>>);
+
+impl ProgramSlot {
+    /// The program for this cut and these settings. `compile(true)` binds with
+    /// deferred slots and reports whether the result may be kept;
+    /// `compile(false)` binds this execution's values.
+    pub(crate) fn resolve(
+        &self,
+        engine_id: u64,
+        catalog: &CatalogState,
+        config: &LanguageState,
+        compile: impl Fn(bool) -> Result<(WriteProgram, bool), DbError>,
+    ) -> Result<Arc<WriteProgram>, DbError> {
+        let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();
+        let generation = catalog.generation();
+        let known = {
+            let cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            cached.as_ref().and_then(|(key, program)| {
+                (key.engine_id == engine_id
+                    && key.generation == generation
+                    && key.bind.same_context(&bind))
+                .then(|| program.clone())
+            })
+        };
+        match known {
+            Some(Some(program)) => return Ok(program),
+            Some(None) => return Ok(Arc::new(compile(false)?.0)),
+            None => {}
+        }
+        // A deferred bind that fails is retried with values, which reports the
+        // error the statement really has.
+        let reusable = match compile(true) {
+            Ok((program, true)) => Some(Arc::new(program)),
+            _ => None,
+        };
+        let key = ProgramKey {
+            engine_id,
+            generation,
+            bind,
+        };
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, reusable.clone()));
+        match reusable {
+            Some(program) => Ok(program),
+            None => Ok(Arc::new(compile(false)?.0)),
+        }
+    }
+}
+
+impl Clone for ProgramSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for ProgramSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProgramSlot")
+    }
+}

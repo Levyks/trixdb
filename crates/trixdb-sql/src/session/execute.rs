@@ -111,6 +111,9 @@ pub(crate) struct NestedState {
     sequence_currval: crate::seqproj::SequenceCurrval,
     /// `CURRVAL` as the session had it when the statement started.
     seeded: std::collections::HashMap<u32, i64>,
+    /// Present when the caller of the running statement wants its `RETURNING`
+    /// rows, which it then holds.
+    returning: Option<Vec<Row>>,
 }
 
 impl NestedState {
@@ -340,6 +343,14 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
                 Ok(n)
             }
         }
+    }
+
+    fn execute_returning(&mut self, sql: &str, binds: &[Value]) -> Result<Vec<Row>, DbError> {
+        let outer = self.env.nested.borrow_mut().returning.replace(Vec::new());
+        let executed = self.execute_sql(sql, binds);
+        let rows = std::mem::replace(&mut self.env.nested.borrow_mut().returning, outer);
+        executed?;
+        Ok(rows.unwrap_or_default())
     }
 
     fn dbms_output(&mut self) -> &mut crate::plsql::DbmsOutputBuffer {
@@ -1162,6 +1173,7 @@ impl Session {
             } else {
                 NestedState::default()
             });
+            nested.borrow_mut().returning = self.returning.is_some().then(Vec::new);
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
@@ -1203,9 +1215,11 @@ impl Session {
                 outcome
             };
             // Output and allocated values stay even when the statement failed.
-            nested
-                .into_inner()
-                .merge_into(&mut self.dbms_output, &mut self.sequence_currval);
+            let mut nested = nested.into_inner();
+            if self.returning.is_some() {
+                self.returning = Some(nested.returning.take().unwrap_or_default());
+            }
+            nested.merge_into(&mut self.dbms_output, &mut self.sequence_currval);
             let result = result.and_then(|value| {
                 if is_read_committed {
                     let txn = self.txn.as_mut().expect("transaction ensured");
@@ -1864,6 +1878,7 @@ impl Session {
             let insert_ast = match &stmt.inner.parsed.statement {
                 Statement::Insert(insert)
                     if batch_insert_eligible(insert)
+                        && insert.returning.is_none()
                         && !insert_target_triggered(
                             &pinned,
                             &self.language,
@@ -2361,6 +2376,13 @@ impl Session {
         // pay for it. Writes the statement itself performs never feed back
         // into its scans.
         let triggers = SessionTriggers { env, authorized };
+        // Taken, so that statements triggers run do not add to it.
+        let returned = env
+            .nested
+            .borrow_mut()
+            .returning
+            .take()
+            .map(std::cell::RefCell::new);
         let write_env = crate::dml::WriteEnv {
             storage: &engine.inner.storage,
             catalog: catalog_state,
@@ -2372,6 +2394,9 @@ impl Session {
             triggers: Some(&triggers),
             fault_row: (env.trigger_depth.get() == 0).then_some(&env.fault_row),
             rights: authorized.context(),
+            engine_id: engine.inner.engine_id,
+            slots: env.slots,
+            returning: returned.as_ref(),
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -2752,6 +2777,7 @@ impl Session {
                     statement,
                     sequence_currval,
                 )?;
+                give_back(env, returned);
                 stat_churn_out.push((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
@@ -2765,8 +2791,10 @@ impl Session {
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
+                    &parsed.write_program,
                     sequence_currval,
                 )?;
+                give_back(env, returned);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -2784,7 +2812,9 @@ impl Session {
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
+                    &parsed.write_program,
                 )?;
+                give_back(env, returned);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -3276,6 +3306,13 @@ fn lock_new_writes(
         }
     }
     Ok(stale)
+}
+
+/// Hand the collected `RETURNING` rows back to the caller that asked.
+fn give_back(env: &StatementEnv<'_>, returned: Option<std::cell::RefCell<Vec<Row>>>) {
+    if let Some(rows) = returned {
+        env.nested.borrow_mut().returning = Some(rows.into_inner());
+    }
 }
 
 /// Whether the compiled batch driver must step aside because the insert target
