@@ -4567,6 +4567,7 @@ pub fn execute_oracle_ddl_command(
                     &crate::definitions::unit_tables(catalog, source, &creation),
                 )?;
             }
+            let references = crate::definitions::unit_references(catalog, source, &creation);
             // Only a user principal can be a definer; the embedded owner's
             // schemas have none.
             let owner_id = catalog
@@ -4584,6 +4585,7 @@ pub fn execute_oracle_ddl_command(
                     rights,
                     owner_id,
                     definition_version: 0,
+                    references,
                     compiled: Default::default(),
                 },
             )?;

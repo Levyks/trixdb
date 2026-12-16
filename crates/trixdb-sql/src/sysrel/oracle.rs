@@ -1592,7 +1592,7 @@ impl OracleCursor {
                 invalid_views.extend(
                     views
                         .iter()
-                        .filter(|view| !crate::definitions::view_is_valid(catalog, view))
+                        .filter(|view| !crate::definitions::view_is_valid(ctx, view))
                         .map(|view| view.id),
                 );
                 // Emitted after the other object kinds.

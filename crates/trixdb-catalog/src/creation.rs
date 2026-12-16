@@ -59,6 +59,12 @@ pub struct CreationContext {
     /// without the field decode to defaults.
     #[serde(default)]
     pub settings: BindSettings,
+    /// Principal id of the user owning the object's schema when the text was
+    /// stored, so a user dropped and created again under that name is not the
+    /// definer. Zero when the schema had no user principal (the embedded
+    /// owner) and on legacy records. Stamped when the record is persisted.
+    #[serde(default)]
+    pub owner_id: u64,
 }
 
 impl Default for CreationContext {
@@ -74,6 +80,7 @@ impl CreationContext {
             schema: schema.into(),
             empty_string_as_null,
             settings: BindSettings::default(),
+            owner_id: 0,
         }
     }
 }
@@ -111,6 +118,10 @@ pub enum DefinitionKey {
     View { id: u32, version: u64 },
     Default { table: u32, version: u64, column: usize },
     Generated { table: u32, version: u64, column: usize },
+    /// The bound CHECK predicates of one table version.
+    BoundChecks { table: u32, version: u64 },
+    /// The bound generated columns of one table version.
+    BoundGenerated { table: u32, version: u64 },
 }
 
 /// Compiled forms of the stored text of one set of table and view

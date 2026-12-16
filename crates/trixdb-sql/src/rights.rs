@@ -355,6 +355,24 @@ impl RightsContext {
         })
     }
 
+    /// The context a view's body runs in: its owner's rights. The owner
+    /// stored with the view must still be that user.
+    pub(crate) fn view_frame(
+        &self,
+        view: &crate::catalog::ViewDef,
+    ) -> Result<Arc<Self>, DbError> {
+        let pinned = view.creation.owner_id;
+        if pinned != 0
+            && self
+                .security
+                .principal(&view.schema)
+                .is_none_or(|owner| owner.id != pinned)
+        {
+            return Err(no_longer_exists(&view.schema));
+        }
+        Ok(self.definer(&view.schema))
+    }
+
     /// The context of a trigger owned by `owner`: definer rights, in the
     /// language it was created in.
     pub(crate) fn trigger_frame(&self, owner: &str, creation: &CreationContext) -> Arc<Self> {
