@@ -4,39 +4,73 @@ Build one embedded OLTP engine that an application can use primarily through MyS
 
 ## Current position
 
-**HOLD at the build baseline.** Source reviewed at `ca4e989`. Start by reconstructing the pinned wire dependency in a disposable checkout and fixing all three CI patch paths. Then establish the coverage inventory and close the data-safety risks below. Preserve any local sibling changes.
+**HOLD at [Wave 1](#wave-1-foundations).** Source reviewed at `ca4e989`. Freeze an integration base. Dispatch the wire dependency, ownership split, storage safety, both inventories and measurement baseline together. Establish the clean sibling pin before integrated builds. Preserve existing sibling work.
 
 The tree contains substantial implementations, including prepared execution, sampled statistics, spill paths, a single-file redb default and two listeners. The previous integration reported workspace, lint and graph passes at `d2e6b00`. Those results predate the current candidate. Native MySQL behavior, the actual ownership split, storage selection, live comparisons and release qualification remain open. Both endurance runs are pending.
 
 Maintain just these paragraphs at handoff. Record the next executable action, last **verified** revision, evidence path and blockers. Keep results with the affected capability or experiment. Never append a session history.
 
-## How to execute
+## Parallel execution
 
-Use [AGENTS.md](AGENTS.md) for commands and cadence. One agent, one checkout, one build job. The entire plan is in scope, including experiments, client workflows and cleanup. Use this order. Each row depends on the preceding contracts it consumes. If a prerequisite is unavailable, record the exact missing evidence and continue independent work. Never declare a dependent exit complete on that basis.
+Follow the [supervisor and worker rules](AGENTS.md#coordinated-parallel-work). The four waves cover the entire plan. Use the requested wave as the stopping point. Independent work within a wave starts together. Integrate small reviewed changes as their dependencies land. Keep one host build queue and reserve exclusive timing windows.
 
-| Order | Work | Evidence required to leave the step |
+### Wave 1. Foundations
+
+These six assignments can start immediately from the same recorded TrixDB base. Where slots are limited, start F, A and B first. Prepare baseline inputs early and schedule C, D and E as capacity opens. The supervisor owns integration and reviews contracts. The letters identify assignments, never production names.
+
+| Owner | Exclusive work | Required integrated result |
 |---|---|---|
-| 1 | [Build](#build) and [inventory](QUALIFICATION.md#inventory-and-evidence) | Rebuilt checkout, reference profiles pinned, all capability families decomposed, reproducible baseline and known skips |
-| 2 | [Correctness](#correctness) | Regression per risk, safe inspection and publication, explicit commit outcomes, independent model and interruption results |
-| 3 | [Architecture](#architecture) | One production owner per operation, complete parser-free execution path, lifetime and reuse proofs, enforced graph |
-| 4 | [Compatibility](#compatibility) | Implement and compare both profiles by family, shared-database scenarios and application journeys. Close all in-scope leaves through reference verification |
-| 5 | [Performance](#performance) and [storage selection](#storage-and-recovery) | Comparable measurements, candidate decisions, qualified migration path, losing code removed |
-| 6 | [Qualification](#qualification) | Frozen integrated revision, all required evidence, both final runs in order, explicit ship or hold decision |
+| F. Dependencies and CI | [Build](#build), [wire dependency](#wire-dependency), workflow, graph tooling, workspace manifests and locks | Reviewed fixes committed directly in tnswire, immutable accessible pin, clean reconstruction without patching, working CI commands, strict graph rules and failing boundary fixtures |
+| A. Engine and API | [Architecture](ARCHITECTURE.md), engine and SQL ownership, compiler ports, facade, adapters, shared IR and session correctness, excluding B's files | Engine owns actual state, dispatch, transactions, preparation and cursors. SQL compiles owned commands. Migrate every caller, remove obsolete exports, prove reuse, invalidation, rights, failure and shutdown behavior |
+| B. Persistence | [Storage](STORAGE.md#inspection-and-migration), storage crate, engine `db_upgrade.rs`, spill files, migration and recovery fixtures | Safe existing-file open, private staging and spill, verified publication, truthful commit outcomes, independent histories, deterministic faults and child-process interruption on current layouts |
+| C. MySQL evidence | [MY01 through MY34](MYSQL.md), MySQL corpus, MySQL inventory records and reference probes | Map vendor features and implementation gaps, including absent behavior, to individual versioned contracts. Add discriminating cases for modes, charset, collation, transaction visibility and native routines |
+| D. Oracle evidence | [OR01 through OR30](ORACLE.md), Oracle corpus and records, shared [inventory schema and validator](QUALIFICATION.md#inventory-and-evidence) | Separate 11g and 23 Free evidence, preserve ledger provenance, add probes for typed DATE, headings, intervals and triggers. Validate both inventories with failing fixtures |
+| E. Performance baseline | [Harness](bench/README.md), workload generator, measurements and evidence, excluding manifests and locks | Freeze datasets, controls and environment. Capture a reproducible pre-refactor [baseline](PERFORMANCE.md#measurement-contract), identify missing counters and measure overhead. Preserve the earlier comparison point separately |
 
-Begin measuring at step 1. Design persisted identities and domains before changing stored values. Feed cases discovered in later steps back into the owning specification and rerun affected checks. A milestone is an integration boundary, never an instruction to stop there.
+**First agreements.** A defines the compiler port, validity and engine ownership with F before graph rules change. B defines the offline cut, verification callback and commit receipts with A. D publishes the shared inventory schema and owns shared runner files. C contributes MySQL observations through that interface. E specifies instrumentation with A and B, who wire their own code. F alone edits shared manifests, locks, graph rules and the sibling. Assign other overlapping files explicitly before editing.
+
+**Integration order.** F produces the clean dependency and baseline build first. E measures the frozen baseline before any refactor is included in that measured tree. Other branches can advance meanwhile. Merge the inventory schema before the profile records. Integrate A's ports before dependent runtime changes. Integrate B's verification and recovery changes against those ports. Land enforcement alongside the ownership moves, then migrate remaining consumers and delete obsolete paths. Use [correctness](#correctness) as a checklist throughout.
+
+**Exit.** Review all six deliverables against the integrated code. Require a clean paired checkout, both locks, [integration checks](AGENTS.md#verification-cadence), active feature and graph gates, storage fault results, API smoke and the 10,000-execution reuse proof. Verify actual inventory coverage and uncovered behavior for both dialects. Require real workload measurements and a reproducible baseline manifest. Record unavailable profiles or missing evidence as blockers. Continue independent work while blocked. Native feature completion and the full vendor matrix belong to later waves. Stop here under a Wave 1 goal.
+
+### Wave 2. Native dialects and interoperability
+
+Requires stable Wave 1 ports, identities, publication contracts and inventories. Complete [compatibility](#compatibility). Assign the following responsibilities independently, queuing excess work behind available slots.
+
+| Shared dependency or owner | Parallel work after the relevant interface is agreed |
+|---|---|
+| Domain owner defines versioned conversion, collation, hash and key rules | MySQL language and builtin owner, Oracle language and builtin owner |
+| Catalog and mutation owners define identity, DDL, authorization, lock, undo and invocation contracts | MySQL schema and stored-program owner, Oracle PL/SQL and trigger owner |
+| Engine owner defines descriptors, warnings, statement receipts, fetch and cancellation | MySQL protocol owner and Oracle TNS owner. The latter owns direct `tnswire` fixes |
+| Evidence owners maintain independent observations and fixtures | Native application journeys and the [mixed-dialect matrix](ARCHITECTURE.md#shared-database-contract) |
+
+**Exit.** Every in-scope native leaf reaches reference verification on each applicable release. Reconcile missing features, client paths and cross-dialect effects. Unavailable environments stay open.
+
+### Wave 3. Performance and storage selection
+
+Use the [performance experiments](PERFORMANCE.md#experiments) and [storage selection](#storage-and-recovery). Assign indexed writes (P01), prepared execution (P02), numeric and batch work (P03/P04), statistics and search (P05), physical operators and spill (P06/P07), commit and layout experiments (P08), and wire encoding (P08) to independent owners. Agree on shared counters, plan properties, operator interfaces and memory reservations first. Reuse the same baseline, correctness oracles and exclusive measurement queue.
+
+**Exit.** Measure every candidate, explain rejected alternatives and regressions, prove recovery and migration for the selected design and remove losing production paths. Repeat affected compatibility checks.
+
+### Wave 4. Qualification
+
+Run independent [qualification](#qualification) assignments for client and vendor matrices, platform exchange, crash histories, fuzzing, distribution and design review on isolated resources. Integrate fixes and repeat affected checks on one frozen revision. Serialize final benchmark timing. The one-hour stress pass and then the 24-hour soak run alone, last, under the [endurance rules](QUALIFICATION.md#final-endurance-checks).
 
 ## Build
 
-1. Inspect both repositories with `git status -sb` and `git rev-parse HEAD`. Cargo resolves `../tnswire` even for an embedded build. The [workflow](.github/workflows/architecture.yml) pins `b80b4617d590c49cea44458c291b5d900126369d` plus the [local patch](patches/tnswire.patch). In a **fresh, owned** sibling at that revision, from the TrixDB root, use the following POSIX commands. An existing development sibling may already be modified.
+1. Reconstruct the [wire dependency](#wire-dependency) first. Prove clean source and lock resolution for the integration checkout, CI and any worker that builds.
+2. Check the manifests, vendored MySQL changes and both lockfiles. Keep locked builds unless reconciliation is needed. Preserve unrelated pins. Exercise active targets, dependency graph and a clean external consumer. Require a real smoke through prepare with two keys, rollback, commit and file reopen.
+3. Record the first passing revision, fixture hashes and environment. Capture the [benchmark baseline](bench/README.md) against those inputs. Retain the separately disclosed `b773fc0` comparison. Log missing environments independently.
 
-   ```sh
-   patch_path="$PWD/patches/tnswire.patch"
-   git -C ../tnswire apply --check "$patch_path" && git -C ../tnswire apply "$patch_path"
-   ```
+### Wire dependency
 
-   `git -C` resolves a relative patch inside the sibling. Correct every CI job and verify reconstruction on clean runners. Record both revisions, patch digest and resulting tree. Check cancellation, deadlines, LOBs and write observation. Never reset or publish somebody else's sibling.
-2. Check the manifests, vendored MySQL patch and both lockfiles. Keep locked builds unless reconciliation is needed. Preserve unrelated pins. Exercise active targets, dependency graph and a clean external consumer. Require a real smoke through prepare with two keys, rollback, commit and file reopen.
-3. Record the first passing revision, fixture hashes and environment. Capture the current [benchmark baseline](bench/README.md) before refactoring. Retain the separately disclosed `b773fc0` comparison. Log missing environments independently.
+**Fix TNS library defects in [Levyks/tnswire](https://github.com/Levyks/tnswire) itself.** TrixDB owns the adapter and database behavior. The wire library owns negotiated capabilities, codecs, framing, count validation, protocol state and generic transport behavior. Keep it usable by other consumers. Never add consumer-specific branches, duplicate codecs or maintain a downstream wire patch.
+
+1. Inspect both repositories and their remotes. The current [workflow](.github/workflows/architecture.yml) uses `b80b4617d590c49cea44458c291b5d900126369d` from `trixdb-v2` plus `patches/tnswire.patch`. Treat the patch as migration input only. Start a dedicated library branch from the verified pin in an isolated checkout. Preserve existing sibling files, including uncommitted changes. Never switch, reset or patch a user's development checkout.
+2. Review each historical hunk against the library and both consumer contracts. Cover chrono features, binary float and interval negotiation, long chunk termination, LOB define replies, prefetch and end-of-call framing. Implement correct behavior at its owner, including bounded execute-count validation before allocation. Add positive and malformed packet tests in the library, plus adapter regressions. Explain rejected hunks. Blindly committing the patch is insufficient.
+3. Commit library fixes in that repository. Verify the library via the `wire` watchdog and exercise TrixDB consumers against the exact clean commit. Record the SHA and confirm a fresh clone can fetch it before changing the shared pin. Use only an explicitly authorized library push destination. Without that permission retain local commits, continue independent work and leave the remote-pin gate open.
+4. Update every CI checkout to the same immutable library SHA, remove all patch application steps and delete `patches/tnswire.patch` in the same TrixDB change. Update these instructions to name the final pin. Keep one reproducible source of the pin across runners. Preserve unrelated patches, including historical benchmark inputs.
+5. Cargo resolves `../tnswire` even for embedded targets. Give each building checkout an adjacent clean sibling at the exact SHA, for example `<owned-root>/integration/trixdb` and `<owned-root>/integration/tnswire`. Use a clean detached checkout after the library owner commits. Check HEAD and a clean status before and after. Reproduce from scratch, including graph, default, minimal, TNS runtimes and benchmark builds. No mutable branch tip, uncommitted overlay, machine-specific override or build-time patch may be required.
 
 ## Correctness
 

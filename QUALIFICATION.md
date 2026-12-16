@@ -78,7 +78,7 @@ Run narrow checks during development using [AGENTS.md](AGENTS.md). Before the fi
 
 | Gate | Required evidence |
 |---|---|
-| Build and ownership | Clean reproducible checkout, both locks, pinned sibling and patch, graph self-test, strict package/module/feature/export checks, formatting, workspace tests, Clippy with all targets/features and warnings denied, rustdoc links, minimum supported compiler |
+| Build and ownership | Clean reproducible checkout, both locks, [pinned clean wire library](ROADMAP.md#wire-dependency) with no consumer patch, graph self-test, strict package/module/feature/export checks, formatting, workspace tests, Clippy with all targets/features and warnings denied, rustdoc links, minimum supported compiler |
 | Platforms | Native Windows and Linux exchanging verified fixtures, Unicode and long paths, time zones, read-only folders, low disk, interrupted sync, failed cleanup. Exercise default, minimal, redb, Tokio TNS, smol TNS, standalone MySQL and all features. Build wasm32 without defaults and run memory create/insert/commit/select in a supported runner |
 | Public API | Compile README and examples from an external consumer. Check authentication, typed binds, errors, rollback, commit uncertainty, cancellation, lifetime, shutdown, persistent reopen, template isolation and resource bounds |
 | Faults and models | [Storage matrix](STORAGE.md#fault-matrix), generated transaction histories, lock schedules, failure injection and independent invariants. Verify migration from each prior fixture, backup restore, interrupted cutover and rollback |

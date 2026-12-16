@@ -2,7 +2,7 @@
 
 TrixDB is a pre-release embedded OLTP database written in Rust. Oracle and MySQL frontends share a catalog and transaction engine. Applications use the synchronous `trixdb` crate, with an in-memory tree for disposable fixtures and redb for persistent files. Optional adapters expose TNS and MySQL listeners.
 
-The workspace currently resolves `../tnswire` by path. Check the [build prerequisites](ROADMAP.md#build) before building on a fresh machine. The integrated branch is awaiting qualification. See the [production roadmap](ROADMAP.md), [compatibility matrix](COMPATIBILITY.md) and [contributor guide](AGENTS.md).
+The workspace currently resolves `../tnswire` by path. The current CI configuration still expects a downstream patch. [Wave 1](ROADMAP.md#wave-1-foundations) moves those fixes into the wire library and pins a clean revision. Check the [wire dependency instructions](ROADMAP.md#wire-dependency) before building on a fresh machine. The integrated branch is awaiting qualification. See the [production roadmap](ROADMAP.md), [compatibility matrix](COMPATIBILITY.md) and [contributor guide](AGENTS.md).
 
 ## Embedded quickstart
 

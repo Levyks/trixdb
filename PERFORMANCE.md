@@ -6,6 +6,8 @@ The question is how much time each layer adds for the **same work**. A fast raw 
 
 ## Measurement contract
 
+Reserve a quiet host for each timing window through the [supervisor](AGENTS.md#coordinated-parallel-work). Pause builds, other benchmarks and competing workloads there. In Wave 1, preserve a frozen pre-refactor checkout with a clean [wire pin](ROADMAP.md#wire-dependency). Record any dependency-only changes separately so later engine comparisons use identical wire inputs. Keep the historical overlay distinct.
+
 Before optimizing, declare the service targets, maximum memory, fixture size, offered rates and workload weights for embedded fixtures, simulator reads, immediate commits, 1,000-row transactions, hot/disjoint writers and long cursors. Freeze these before inspecting results. If product targets are unknown, report a tradeoff table and keep the final choice open.
 
 - Retain the 22-workload historical comparison, four-way memory and durability-matched file comparison, independent-model multi-engine suite and [paired layer harness](bench/README.md#layer-harness-and-paired-comparison). Label the `b773fc0` build fix and overlay. Include a clean contemporary baseline and the post-architecture revision.

@@ -75,6 +75,8 @@ Index trigger programs by table, event, timing and update column mask. Pin appli
 
 ## TNS, clients and qualification
 
+Implement protocol fixes and packet regressions directly in [tnswire](ROADMAP.md#wire-dependency). Keep engine value conversion, session policy and adapter integration tests in TrixDB. When an observation crosses both repositories, record both revisions and reproduce it with the clean pinned dependency. Use one designated wire owner per wave.
+
 | ID | State | Build and verify |
 |---|---|---|
 | OR28 | Partial | Connect, negotiation, auth, parse, describe, bind, execute, array iteration, fetch, error, close, break and reconnect. Probe NUMBER, DATE, timezone, intervals, national text, RAW, LONG, LOB, OUT binds and reference cursors. Compare thin and OCI behavior |
