@@ -3,7 +3,6 @@
 //! is returned borrowed.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
