@@ -8,7 +8,7 @@ use trixdb_core::{DataType, DbError, PartitionId, PartitionMeta, Value};
 use trixdb_ir::CompareOp;
 use trixdb_ir::access::{AccessPath, KeyBound};
 use trixdb_ir::controls::PlanInstrumentation;
-use trixdb_ir::expr::{BoundExpr, Node};
+use trixdb_ir::expr::{BoundExpr, ExprRef, Node};
 use trixdb_rowstore::encode::{decode_scanned_row, decode_scanned_row_into};
 use trixdb_rowstore::keyutil::{index_key_pk_suffix, row_key_for_pk_suffix};
 use trixdb_rowstore::partition_runtime::{
@@ -689,7 +689,7 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
             _ => false,
         }
     }
-    fn collect(e: &BoundExpr, out: &mut Vec<RawSlicePred>) -> bool {
+    fn collect(e: ExprRef<'_>, out: &mut Vec<RawSlicePred>) -> bool {
         match e.node() {
             Node::Binary {
                 left,
@@ -708,7 +708,7 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                 }
             }
             Node::Binary { left, op, right } => {
-                match (left.as_ref(), right.as_ref()) {
+                match (left.node(), right.node()) {
                     (Node::Column { index, data_type, .. }, Node::Literal(val)) => {
                         let Some(raw_op) = norm_op(op) else {
                             return false;
@@ -734,7 +734,7 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                     Node::Column { index, data_type, .. },
                     Node::Literal(lo),
                     Node::Literal(hi),
-                ) = (expr.as_ref(), low.as_ref(), high.as_ref())
+                ) = (expr.node(), low.node(), high.node())
                 {
                     push_cmp(*index, data_type, CompareOp::GtEq, lo, out)
                         && push_cmp(*index, data_type, CompareOp::LtEq, hi, out)
@@ -746,7 +746,7 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
         }
     }
     let mut out = Vec::new();
-    if collect(expr, &mut out) && !out.is_empty() {
+    if collect(expr.as_ref(), &mut out) && !out.is_empty() {
         Some(out)
     } else {
         None

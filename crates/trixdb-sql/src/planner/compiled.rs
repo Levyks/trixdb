@@ -1269,10 +1269,14 @@ fn unshift_columns(expr: BoundExpr, width: usize) -> Option<BoundExpr> {
         declared,
     } = expr.node()
     {
-        return Some(BoundExpr::column(index.checked_sub(width)?, data_type, declared));
+        return Some(BoundExpr::column(
+            index.checked_sub(width)?,
+            data_type.clone(),
+            declared.clone(),
+        ));
     }
-    trixdb_ir::expr::map_bound_children(expr, |child| {
-        unshift_columns(child, width)
+    trixdb_ir::expr::map_bound_children(&expr, |child| {
+        unshift_columns(child.to_expr(), width)
             .ok_or_else(|| DbError::Internal("predicate crosses join inputs".into()))
     })
     .ok()

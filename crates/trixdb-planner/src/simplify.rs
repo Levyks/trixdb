@@ -8,7 +8,7 @@ use trixdb_core::{Row, Value};
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{
     Node,
-    BoundExpr, Evaluation, NullBehavior, ScalarFunc, is_discardable, map_bound_children,
+    BoundExpr, Evaluation, ExprRef, NullBehavior, ScalarFunc, is_discardable, map_bound_children,
 };
 
 use crate::logical::{LogicalPlan, LogicalQuery, PlanPayload};
@@ -270,16 +270,16 @@ pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
         _ => {}
     }
 
-    let folded = map_bound_children(expr.clone(), |child| Ok(fold_constants(child)));
+    let folded = map_bound_children(&expr, |child| Ok(fold_constants(child.to_expr())));
     let Ok(folded) = folded else {
         return expr;
     };
     let folded = match folded.node() {
-        Node::Scalar { func, args } => fold_call(func, args),
-        other => other,
+        Node::Scalar { func, args } => fold_call(*func, args.to_vec()),
+        _ => folded,
     };
 
-    if is_pure_constant(&folded)
+    if is_pure_constant(folded.as_ref())
         && let Ok(value) = folded.eval(&Row::new(Vec::new()))
     {
         match &value {
@@ -312,11 +312,12 @@ fn fold_call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
     // first one decides.
     if func.evaluation() == Evaluation::ShortCircuit
         && matches!(func, ScalarFunc::Nvl | ScalarFunc::Coalesce)
-        && let Some(first @ Node::Literal(value)) = args.first()
+        && let Some(first) = args.first()
+        && let Node::Literal(value) = first.node()
         && !value.is_null()
         && first.data_type() == data_type
     {
-        return first.clone();
+        return first.to_expr();
     }
     let params = func.parameters();
     let admitted = args.iter().enumerate().all(|(at, arg)| {
@@ -346,11 +347,11 @@ fn fold_call(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
     call
 }
 
-fn is_null_literal(expr: &BoundExpr) -> bool {
+fn is_null_literal(expr: ExprRef<'_>) -> bool {
     matches!(expr.node(), Node::Literal(Value::Null))
 }
 
-fn is_pure_constant(expr: &BoundExpr) -> bool {
+fn is_pure_constant(expr: ExprRef<'_>) -> bool {
     match expr.node() {
         Node::Literal(_) => true,
         Node::Unary { expr, .. } => is_pure_constant(expr),

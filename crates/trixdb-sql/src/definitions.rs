@@ -282,8 +282,8 @@ pub(crate) fn instantiate_default(
                 });
                 Ok(BoundExpr::literal(frame.resolve(&slot)))
             }
-            other => trixdb_ir::expr::map_bound_children(other, |child| {
-                fill(child, frame, config, clock)
+            _ => trixdb_ir::expr::map_bound_children(&expr, |child| {
+                fill(child.to_expr(), frame, config, clock)
             }),
         }
     }

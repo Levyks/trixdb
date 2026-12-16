@@ -330,9 +330,9 @@ fn rebase_order_key(
     output_width: usize,
 ) -> Result<BoundExpr, DbError> {
     match expr.node() {
-        Node::Column { index, .. } if index < output_width => {
+        Node::Column { index, .. } if *index < output_width => {
             let target = projection
-                .get(index)
+                .get(*index)
                 .ok_or_else(|| DbError::Internal("ORDER BY output index out of range".into()))?;
             if trixdb_ir::expr::contains_sequence_ref(target) {
                 return Err(DbError::Unsupported(
@@ -345,9 +345,13 @@ fn rebase_order_key(
             index,
             data_type,
             declared,
-        } if index >= output_width => Ok(BoundExpr::column(index - output_width, data_type, declared)),
-        other => map_bound_children(other, |child| {
-            rebase_order_key(child, projection, output_width)
+        } if *index >= output_width => Ok(BoundExpr::column(
+            *index - output_width,
+            data_type.clone(),
+            declared.clone(),
+        )),
+        _ => map_bound_children(&expr, |child| {
+            rebase_order_key(child.to_expr(), projection, output_width)
         }),
     }
 }

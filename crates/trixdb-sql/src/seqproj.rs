@@ -165,9 +165,11 @@ pub fn resolve_dml_sequence_refs(
                 let sequence = catalog
                     .sequence(&schema, &name)
                     .ok_or_else(|| DbError::TableNotFound(format!("sequence {schema}.{name}")))?;
-                Ok(BoundExpr::sequence_ref(Some(sequence.id), schema, name, op))
+                Ok(BoundExpr::sequence_ref(Some(sequence.id), schema, name, *op))
             }
-            other => trixdb_ir::expr::map_bound_children(other, |child| resolve(child, catalog)),
+            _ => trixdb_ir::expr::map_bound_children(&expr, |child| {
+                resolve(child.to_expr(), catalog)
+            }),
         }
     }
     exprs

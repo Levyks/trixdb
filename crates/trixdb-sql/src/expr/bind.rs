@@ -47,15 +47,13 @@ fn untype_compared_bind(ast: &Expr, bound: &mut BoundExpr) {
     if !matches!(ast, Expr::Value(value) if matches!(value.value, AstValue::Placeholder(_))) {
         return;
     }
-    match bound.node() {
-        Node::Cast { expr, .. } if matches!(*expr.node(), Node::Literal(_)) => {
-            let value = std::mem::replace(&mut **expr, BoundExpr::literal(Value::Null));
-            *bound = value;
-        }
-        Node::BindSlot { data_type, .. } => {
-            *data_type = DataType::Varchar { max_len: None };
-        }
-        _ => {}
+    if let Node::Cast { expr, .. } = bound.node()
+        && matches!(expr.node(), Node::Literal(_))
+    {
+        let value = expr.to_expr();
+        *bound = value;
+    } else if let Some(data_type) = bound.bind_slot_type_mut() {
+        *data_type = DataType::Varchar { max_len: None };
     }
 }
 
@@ -116,7 +114,7 @@ pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
     let data_type = side.data_type();
     if let Node::Column { declared, .. } = side.node()
         && !declared.is_empty()
-        && let Node::Literal(value) = literal.node()
+        && let Some(value) = literal.literal_mut()
     {
         if let Value::Bool(flag) = *value
             && matches!(data_type, DataType::Int64 | DataType::Unsigned { .. })
@@ -131,7 +129,7 @@ pub(crate) fn normalize_literal(side: &BoundExpr, literal: &mut BoundExpr) {
         }
     }
     if matches!(data_type, DataType::Uuid | DataType::Enum { .. })
-        && let Node::Literal(value @ Value::Varchar(_)) = literal.node()
+        && let Some(value @ Value::Varchar(_)) = literal.literal_mut()
         && let Ok(stored) = trixdb_ir::value::coerce_value(value.clone(), &data_type)
     {
         *value = stored;

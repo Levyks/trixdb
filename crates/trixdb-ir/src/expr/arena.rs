@@ -700,6 +700,22 @@ impl BoundExpr {
         self.as_ref().node()
     }
 
+    /// The value of a literal expression, for rewriting it in place.
+    pub fn literal_mut(&mut self) -> Option<&mut Value> {
+        match self.0.last_mut().map(|node| &mut node.op) {
+            Some(Op::Literal(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The declared type of a bind placeholder, for retyping it in place.
+    pub fn bind_slot_type_mut(&mut self) -> Option<&mut DataType> {
+        match self.0.last_mut().map(|node| &mut node.op) {
+            Some(Op::BindSlot { data_type, .. }) => Some(data_type),
+            _ => None,
+        }
+    }
+
     pub fn literal(value: Value) -> Self {
         Self::leaf(Op::Literal(value))
     }

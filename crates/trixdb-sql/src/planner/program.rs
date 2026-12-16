@@ -339,7 +339,7 @@ impl<'a> Frame<'a> {
             return Ok(crate::expr::typed_bind(normalized, declared));
         }
         if let Node::Outer { index, .. } = expr.node() {
-            let value = self.outer.get(index).cloned().ok_or_else(|| {
+            let value = self.outer.get(*index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("outer column {index} has no value"))
             })?;
             return Ok(BoundExpr::literal(value));
@@ -363,13 +363,9 @@ impl<'a> Frame<'a> {
             };
             return Ok(BoundExpr::literal(value));
         }
-        let mapped = map_bound_children(expr, |child| self.fill(child))?;
+        let mapped = map_bound_children(&expr, |child| self.fill(child.to_expr()))?;
         Ok(match mapped.node() {
-            Node::Binary {
-                mut left,
-                op,
-                mut right,
-            } => {
+            Node::Binary { left, op, right }
                 if matches!(
                     op,
                     trixdb_ir::BinaryOp::Eq
@@ -378,23 +374,26 @@ impl<'a> Frame<'a> {
                         | trixdb_ir::BinaryOp::LtEq
                         | trixdb_ir::BinaryOp::Gt
                         | trixdb_ir::BinaryOp::GtEq
-                ) {
-                    crate::expr::normalize_literal(&left, &mut right);
-                    crate::expr::normalize_literal(&right, &mut left);
-                }
-                BoundExpr::binary(left, op, right)
+                ) =>
+            {
+                let (mut left, mut right) = (left.to_expr(), right.to_expr());
+                crate::expr::normalize_literal(&left, &mut right);
+                crate::expr::normalize_literal(&right, &mut left);
+                BoundExpr::binary(left, *op, right)
             }
             Node::InList {
                 expr: probe,
-                mut list,
+                list,
                 negated,
             } => {
+                let probe = probe.to_expr();
+                let mut list = list.to_vec();
                 for item in &mut list {
                     crate::expr::normalize_literal(&probe, item);
                 }
-                BoundExpr::in_list(probe, list, negated)
+                BoundExpr::in_list(probe, list, *negated)
             }
-            other => other,
+            _ => mapped,
         })
     }
 }
