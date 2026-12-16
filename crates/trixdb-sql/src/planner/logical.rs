@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::Expr;
 use trixdb_core::{ColumnMeta, DataType};
 
 use crate::catalog::{TableDef, ViewDef};
@@ -46,6 +45,12 @@ pub(crate) struct LogicalQuery {
 
 use crate::expr::SortKey;
 
+/// Identity of one top-level `WHERE` conjunct of a select block: its position
+/// in the flattened `AND` chain. A scan that pushed a conjunct down and the
+/// selection above it refer to the same predicate through this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConjunctId(pub(crate) u32);
+
 /// Subquery captures waiting to be lowered into demand-driven runtime evaluators.
 #[derive(Debug, Clone)]
 pub(crate) struct LogicalSubqueryBatch {
@@ -77,7 +82,9 @@ pub(crate) struct LogicalTableScan {
     pub(crate) scan_schema: Vec<ColumnMeta>,
     pub(crate) scan_predicate: Option<BoundExpr>,
     pub(crate) bound_filter: Option<BoundExpr>,
-    pub(crate) extracted_selection: Option<Expr>,
+    /// The single `WHERE` conjunct this scan took over for itself, when
+    /// exactly one was local to it.
+    pub(crate) pushed_conjunct: Option<ConjunctId>,
     pub(crate) owns_selection: bool,
     #[allow(dead_code)]
     pub(crate) needs_rownum: bool,
@@ -107,10 +114,10 @@ pub(crate) struct LogicalViewScan {
     pub(crate) bound_filter: Option<BoundExpr>,
 }
 
-/// Selection conjunct paired with its optional source AST piece for J4 enforcement elimination.
+/// Selection conjunct with the identity used to drop it once a scan enforces it.
 #[derive(Debug, Clone)]
 pub(crate) struct LogicalConjunct {
-    pub(crate) ast: Option<Expr>,
+    pub(crate) id: ConjunctId,
     pub(crate) expr: BoundExpr,
 }
 

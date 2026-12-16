@@ -24,5 +24,7 @@ mod merge_join;
 mod parameter_order;
 #[path = "suites/plan_equivalence.rs"]
 mod plan_equivalence;
+#[path = "suites/program_reuse.rs"]
+mod program_reuse;
 #[path = "suites/scan_budget.rs"]
 mod scan_budget;
