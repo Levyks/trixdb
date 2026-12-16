@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::CatalogScope;
+use trixdb_frontend_support::CatalogScope;
 use trixdb_core::numeric::NumericDomain;
 use trixdb_core::{DataType, DbError, Domain};
 use trixdb_executor::UniqueKey;

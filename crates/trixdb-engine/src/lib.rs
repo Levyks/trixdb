@@ -12,8 +12,6 @@ pub mod classify;
 mod db_upgrade;
 pub mod auth;
 pub mod account;
-pub mod catalog_scope;
-pub use catalog_scope::CatalogScope;
 pub mod password;
 pub mod config;
 pub mod constraints;

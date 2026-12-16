@@ -3858,7 +3858,7 @@ fn instead_of_update(
             .map(|alias| crate::ident::normalize_ident(&alias.name, env.config.dialect)),
         _ => None,
     };
-    let scope = crate::catalog_scope::CatalogScope::scope(&*view, qualifier);
+    let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
     let inputs = trixdb_frontend_support::bind::BindInputs::new(binds, layout);
     let mut binder = crate::expr::Binder::new(inputs.values, env.config, inputs.layout);
     binder.allow_scalar_subqueries = true;
@@ -3958,7 +3958,7 @@ fn instead_of_delete(
         ),
         _ => None,
     };
-    let scope = crate::catalog_scope::CatalogScope::scope(&*view, qualifier);
+    let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
     let mut binder = crate::expr::Binder::new(binds, env.config, layout);
     binder.allow_scalar_subqueries = true;
     let predicate = delete

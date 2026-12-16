@@ -1,7 +1,7 @@
 //! AST-to-`LogicalQuery` binder (name resolution, dialect rules, view expansion,
 //! type checking, and subquery capture) with zero storage or executor coupling.
 
-use crate::CatalogScope;
+use trixdb_frontend_support::CatalogScope;
 use crate::config::CreationContextExt as _;
 use trixdb_ir::expr::{ExprRef, ExprKind, ScalarFunc, HierarchyPath, WindowOrderKey};
 use trixdb_ir::expr::HierarchyExtras;

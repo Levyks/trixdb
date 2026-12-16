@@ -1,6 +1,6 @@
 //! DDL execution and persistent catalog maintenance.
 
-use crate::CatalogScope;
+use trixdb_frontend_support::CatalogScope;
 use crate::config::CreationContextExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 

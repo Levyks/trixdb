@@ -2,8 +2,10 @@
 //! (G14.B). It holds no vendor rule: a frontend passes its own grammar in.
 
 pub mod bind;
+pub mod catalog_scope;
 pub mod classify;
 pub mod ddl;
 pub mod lower;
 pub mod origin;
 pub mod script;
+pub use catalog_scope::CatalogScope;

@@ -1,6 +1,6 @@
 //! INSERT, UPDATE, and DELETE execution.
 
-use crate::CatalogScope;
+use trixdb_frontend_support::CatalogScope;
 use crate::config::CreationContextExt as _;
 use sqlparser::ast::{
     AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,

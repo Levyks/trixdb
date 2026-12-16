@@ -8,7 +8,7 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 35,
+  "module-edge": 29,
   "module-external": 7,
   "scan-gap": 0,
   "unmapped-package": 0,
@@ -23,19 +23,6 @@
    "owner_goal": "G17",
    "removal_milestone": "G17 complete: remaining cross-component references removed",
    "reason": "parser crate below the compiler (component engine)"
-  },
-  {
-   "id": "module-edge:constraints->catalog_scope",
-   "category": "module-edge",
-   "from": "constraints",
-   "to": "catalog_scope",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/constraints.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "rowstore -> engine"
   },
   {
    "id": "module-edge:constraints->definitions",
@@ -75,19 +62,6 @@
    "owner_goal": "G12",
    "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
    "reason": "rowstore -> engine"
-  },
-  {
-   "id": "module-edge:dml->catalog_scope",
-   "category": "module-edge",
-   "from": "dml",
-   "to": "catalog_scope",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/dml.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
   },
   {
    "id": "module-edge:dml->config",
@@ -259,20 +233,6 @@
    "reason": "frontend-support -> engine"
   },
   {
-   "id": "module-edge:planner->catalog_scope",
-   "category": "module-edge",
-   "from": "planner",
-   "to": "catalog_scope",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/planner/access_path.rs",
-    "crates/trixdb-engine/src/planner/mod.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "planner -> engine"
-  },
-  {
    "id": "module-edge:planner->config",
    "category": "module-edge",
    "from": "planner",
@@ -385,19 +345,6 @@
    "reason": "planner -> engine"
   },
   {
-   "id": "module-edge:planner::bind->catalog_scope",
-   "category": "module-edge",
-   "from": "planner::bind",
-   "to": "catalog_scope",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/planner/bind.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "frontend-support -> engine"
-  },
-  {
    "id": "module-edge:planner::bind->config",
    "category": "module-edge",
    "from": "planner::bind",
@@ -450,19 +397,6 @@
    "reason": "frontend-support -> planner"
   },
   {
-   "id": "module-edge:planner::semijoin->catalog_scope",
-   "category": "module-edge",
-   "from": "planner::semijoin",
-   "to": "catalog_scope",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/planner/semijoin.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "frontend-support -> engine"
-  },
-  {
    "id": "module-edge:planner::semijoin->planner",
    "category": "module-edge",
    "from": "planner::semijoin",
@@ -474,19 +408,6 @@
    "owner_goal": "G16",
    "removal_milestone": "G16 complete: planner/executor split along the IR",
    "reason": "frontend-support -> planner"
-  },
-  {
-   "id": "module-edge:upsert->catalog_scope",
-   "category": "module-edge",
-   "from": "upsert",
-   "to": "catalog_scope",
-   "sites": 1,
-   "files": [
-    "crates/trixdb-engine/src/upsert.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
   },
   {
    "id": "module-external:constraints->sqlparser",

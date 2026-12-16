@@ -1,6 +1,6 @@
 //! Decorrelation of `EXISTS` / `IN` predicates into hash semi-joins.
 
-use crate::CatalogScope;
+use trixdb_frontend_support::CatalogScope;
 use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, Query, SelectItem, SetExpr, TableFactor,
 };

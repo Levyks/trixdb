@@ -8,5 +8,6 @@ description = "Private AST utilities the TrixDB SQL frontends share: bind layout
 
 [dependencies]
 trixdb-core.workspace = true
+trixdb-catalog.workspace = true
 trixdb-ir.workspace = true
 sqlparser.workspace = true

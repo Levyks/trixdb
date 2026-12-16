@@ -34,7 +34,7 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_storage::Transaction;
 
-use crate::CatalogScope;
+use trixdb_frontend_support::CatalogScope;
 use crate::config::LanguageState;
 use crate::dialect::{object_name_parts, resolve_schema_name};
 use crate::ident::normalize_ident;

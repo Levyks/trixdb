@@ -2,7 +2,7 @@
 //! `REPLACE INTO` and `INSERT IGNORE`. A conflict is any row already holding
 //! the new row's primary key or one of its unique keys.
 
-use crate::CatalogScope;
+use trixdb_frontend_support::CatalogScope;
 
 use sqlparser::ast::{AssignmentTarget, Insert, OnInsert};
 use trixdb_core::{DbError, Row, Value};

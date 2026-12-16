@@ -14,7 +14,7 @@
 //! race is carried by commit-time signal keys (see
 //! [`trixdb_storage::SIGNAL_CHECK`]).
 
-use crate::CatalogScope;
+use trixdb_frontend_support::CatalogScope;
 use std::collections::HashSet;
 use std::sync::Arc;
 
