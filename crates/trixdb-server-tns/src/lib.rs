@@ -7,6 +7,7 @@
 
 mod backend;
 mod convert;
+mod guard;
 mod session;
 mod workers;
 
@@ -402,6 +403,10 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     let local_addr = listener.local_addr()?;
     trixdb_engine::validate_listener_bind(local_addr, &options.auth)
         .map_err(crate::convert::db_error)?;
+    // Guard the external wire decoder's preallocation counts at the transport
+    // boundary before the peer bytes reach tnswire's request parsers.
+    let listener = crate::guard::GuardedListener::new(listener);
+    let runtime = crate::guard::GuardedRuntime::new(runtime);
     if let Some((admin_user, admin_password)) = &options.bootstrap_admin {
         ensure_bootstrap_admin(&engine, admin_user, admin_password)
             .map_err(crate::convert::db_error)?;

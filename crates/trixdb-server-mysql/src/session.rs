@@ -589,6 +589,40 @@ fn unlocated(error: DbError) -> Fault {
     Fault::new(error, FaultContext::in_phase(Phase::Execute))
 }
 
+/// Decode client-prepared parameters inside a panic boundary. The vendored
+/// `opensrv-mysql` parameter iterator uses unchecked slicing and `unwrap` for
+/// malformed EXECUTE bodies; a hostile payload must become a protocol error,
+/// not unwind the connection task or poison the listener accounting.
+fn collect_params(
+    params: ParamParser<'_>,
+    max_packet_bytes: usize,
+) -> Result<Vec<trixdb_core::Value>, DbError> {
+    let parsed = catch_unwind(AssertUnwindSafe(|| {
+        params
+            .into_iter()
+            .map(param_value)
+            .collect::<Result<Vec<_>, _>>()
+    }));
+    let binds = match parsed {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(DbError::TypeMismatch(
+                "malformed prepared statement parameter payload".into(),
+            ));
+        }
+    };
+    if let Some(oversize) = binds
+        .iter()
+        .find(|value| trixdb_engine::value_cost(value) > max_packet_bytes)
+    {
+        return Err(DbError::ResourceExceeded(format!(
+            "parameter value exceeds MySQL packet limit {max_packet_bytes}: {}",
+            trixdb_engine::value_cost(oversize)
+        )));
+    }
+    Ok(binds)
+}
+
 /// Convert an execution outcome into an OK reply or a credit-bounded stream.
 /// Rows are encoded by the compiled [`RowEncoder`]; the blocking worker holds
 /// the only cursor and sends owned batches, never borrowed storage pages.
@@ -983,23 +1017,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 .await;
         };
         let max_packet_bytes = self.options.max_packet_bytes;
-        let binds: Result<Vec<trixdb_core::Value>, DbError> = params
-            .into_iter()
-            .map(param_value)
-            .collect::<Result<Vec<_>, _>>()
-            .and_then(|binds| {
-                if let Some(oversize) = binds
-                    .iter()
-                    .find(|value| trixdb_engine::value_cost(value) > max_packet_bytes)
-                {
-                    Err(DbError::ResourceExceeded(format!(
-                        "parameter value exceeds MySQL packet limit {max_packet_bytes}: {}",
-                        trixdb_engine::value_cost(oversize)
-                    )))
-                } else {
-                    Ok(binds)
-                }
-            });
+        let binds = collect_params(params, max_packet_bytes);
         let session = match self.session() {
             Ok(session) => session,
             Err(error) => return send(results, Err(unlocated(error))).await,

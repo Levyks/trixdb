@@ -8,6 +8,7 @@ license.workspace = true
 trixdb-core.workspace = true
 trixdb-engine.workspace = true
 tnswire = { workspace = true, features = ["tcps"] }
+futures-io = "0.3"
 async-trait.workspace = true
 chrono.workspace = true
 tokio = { workspace = true, optional = true }
