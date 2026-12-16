@@ -132,6 +132,21 @@ pub enum NullPlacement {
     Last,
 }
 
+/// Security frame operations a parser-free plan host needs while binding and
+/// opening a plan. Implemented by the engine's rights context; the planner
+/// names only this parser-free port so it never depends on the security module.
+pub trait PlanRights: Send + Sync + std::fmt::Debug {
+    /// The context of code owned by `owner` run from this one.
+    fn definer(&self, owner: &str, owner_id: u64) -> std::sync::Arc<dyn PlanRights>;
+    /// Verify a view's persisted owner still exists before running its body
+    /// with [`Self::definer`].
+    fn check_view_owner(&self, schema: &str, owner_id: u64) -> Result<(), trixdb_core::DbError>;
+    /// Record the stored-definition frame a failure came from.
+    fn note_origin(&self, frame: trixdb_core::DefinitionFrame);
+    /// Recover the concrete engine context for runtime operations that need it.
+    fn as_any_arc(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn std::any::Any + Send + Sync>;
+}
+
 /// One resolved ORDER BY key: the sort key `K` (a bound expression in the
 /// planner and executor), its direction, and the NULL placement resolved once
 /// at plan time: explicit NULLS FIRST/LAST wins, otherwise the session dialect

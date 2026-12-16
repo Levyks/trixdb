@@ -2612,6 +2612,7 @@ impl Session {
             .take()
             .map(std::cell::RefCell::new);
         let returned_schema = std::cell::RefCell::new(Vec::new());
+        let dml_host = crate::subquery_runner::EngineDmlHost::new(authorized.context());
         let write_env = crate::dml::WriteEnv {
             storage: &engine.inner.storage,
             catalog: catalog_state,
@@ -2622,7 +2623,7 @@ impl Session {
             retry_flag: Some(env.rc_retry.as_ref()),
             triggers: Some(&triggers),
             fault_row: (env.trigger_depth.get() == 0).then_some(&env.fault_row),
-            rights: authorized.context(),
+            services: &dml_host,
             engine_id: engine.inner.engine_id,
             slots: env.slots,
             returning: returned.as_ref(),
@@ -2779,6 +2780,7 @@ impl Session {
                     rights: authorized.context(),
                     slots: Some(env.slots),
                     virtual_relation: crate::sysrel::open_relation,
+                    subquery_runner: crate::subquery_runner::build_subquery_runner,
                 };
                 if let Some(handle) = lock_handle {
                     let drain_res: Result<StatementOutput, DbError> = (|| {
@@ -2927,6 +2929,7 @@ impl Session {
                         rights: authorized.context(),
                         slots: Some(env.slots),
                         virtual_relation: crate::sysrel::open_relation,
+                        subquery_runner: crate::subquery_runner::build_subquery_runner,
                     };
                     if *analyze {
                         if !query.locks.is_empty() {
@@ -3914,6 +3917,7 @@ fn view_rows(
         rights: triggers.authorized.context(),
         slots: Some(env.slots),
         virtual_relation: crate::sysrel::open_relation,
+        subquery_runner: crate::subquery_runner::build_subquery_runner,
     };
     let (_, rows) = crate::planner::collect_planned(query, &ctx)?;
     Ok(rows.into_iter().map(|row| row.values).collect())
@@ -4205,6 +4209,7 @@ fn instead_of_insert(
                 rights: triggers.authorized.context(),
                 slots: Some(env.slots),
                 virtual_relation: crate::sysrel::open_relation,
+                subquery_runner: crate::subquery_runner::build_subquery_runner,
             };
             let (_, rows) = crate::planner::collect_planned(source, &ctx)?;
             rows.into_iter().map(|row| row.values).collect()

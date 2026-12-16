@@ -64,6 +64,43 @@ pub(crate) type LogicalQuery = logical::LogicalQuery<SqlPayload>;
 pub(crate) type LogicalSubqueryBatch = logical::LogicalSubqueryBatch<SqlPayload>;
 pub(crate) type LogicalViewScan = logical::LogicalViewScan<SqlPayload>;
 
+/// One captured scalar/EXISTS/stored-function subquery compiled for execution.
+/// The planner owns this spec (query AST, probe-bound scope, cached program and
+/// direct plan); the engine supplies the runtime evaluator through
+/// [`SubqueryRunnerBuilder`].
+pub struct ScalarSubquerySpec {
+    pub query: sqlparser::ast::Query,
+    pub outer_scope: trixdb_ir::Scope,
+    pub data_type: trixdb_core::DataType,
+    pub correlated: bool,
+    /// EXISTS evaluation: stop at the first row instead of raising the
+    /// multi-row error - row presence is the whole semantics.
+    pub first_row_only: bool,
+    /// `IN` evaluation: collect every row instead of requiring at most one.
+    pub list: bool,
+    /// Precomputed AST column-usage analysis so fallback re-planning never
+    /// re-walks the subquery AST per outer row.
+    pub(crate) column_usage: QueryColumnUsage,
+    /// The query compiled once for every outer row; `None` when its shape
+    /// depends on the row or the execution.
+    pub(crate) program: Option<std::sync::Arc<QueryProgram>>,
+    /// Precompiled value-independent plan for simple single-table correlated
+    /// or uncorrelated subqueries (zero AST re-analysis or re-planning per row).
+    pub(crate) simple_plan: Option<std::sync::Arc<direct::DirectPlan>>,
+    /// A stored function call: the qualified routine name. `query` then
+    /// selects the call's arguments, and `data_type` is the return type.
+    pub routine: Option<String>,
+}
+
+/// Builds the executor-facing subquery evaluator for a set of planner specs.
+/// The engine's `subquery_runner` module supplies the implementation; naming a
+/// function pointer here keeps the planner parser-free of the engine module.
+pub type SubqueryRunnerBuilder =
+    for<'a, 'b, 'c> fn(
+        Vec<std::sync::Arc<ScalarSubquerySpec>>,
+        &'c ReadContext<'a, 'b>,
+    ) -> Result<trixdb_ir::expr::SubqueryHandle, DbError>;
+
 pub type VirtualRelationOpener =
     fn(
         &[String],
@@ -140,10 +177,13 @@ pub struct ReadContext<'a, 't> {
     pub cte_rows: &'a [CteRows],
     /// The rights stored code called from this statement runs under, with the
     /// security view they were checked on. Always present: a context without a
-    /// session behind it says so with [`crate::rights::RightsContext::trusted`].
-    pub rights: std::sync::Arc<crate::rights::RightsContext>,
+    /// session behind it says so with `RightsContext::trusted`; the planner
+    /// names only the parser-free port.
+    pub rights: std::sync::Arc<dyn trixdb_ir::PlanRights>,
     /// Engine-provided opener for dictionary virtual relations.
     pub virtual_relation: VirtualRelationOpener,
+    /// Engine-provided builder for the subquery evaluator port.
+    pub subquery_runner: SubqueryRunnerBuilder,
     /// Dynamic session values captured once at the statement boundary.
     /// `None` captures from `config` at instantiation.
     pub slots: Option<&'a trixdb_ir::RuntimeSlotFrame>,
@@ -197,6 +237,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             cte_rows,
             rights: self.rights.clone(),
             virtual_relation: self.virtual_relation,
+            subquery_runner: self.subquery_runner,
             slots: self.slots,
         }
     }

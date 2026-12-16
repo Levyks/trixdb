@@ -187,7 +187,7 @@ pub fn open_relation(
         session: ctx.config,
         catalog_pin: ctx.catalog_pin.clone(),
         cancel: ctx.cancel.clone(),
-        rights: Arc::clone(&ctx.rights),
+        rights: crate::rights::concrete_plan_rights(&ctx.rights)?,
     };
     Ok(Box::new(open(
         relation.as_ref(),

@@ -15,12 +15,13 @@
 
 use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_dialect_oracle::plsql::{DbmsOutputBuffer, PlsqlHost, StoredCode, UnitIdentity};
 use trixdb_dialect_oracle::routine::{GET_DDL, resolve_callable};
 
 use crate::dialect::BindConfig;
 use crate::expr::ScalarSubqueryCapture;
+use crate::planner::ScalarSubquerySpec;
 use crate::planner::subquery::PlannedSubqueryCapture;
 use crate::planner::{ReadContext, analyze_query_column_usage};
 use trixdb_ir::SubqueryRunner;
@@ -48,55 +49,42 @@ pub struct ScalarSubqueryRuntime {
     pub(crate) slots: trixdb_ir::RuntimeSlotFrame,
 }
 
-/// One scalar subquery captured in a projection: the original query AST, its
-/// compiled program, the input-row scope it correlates against, the probed output
-/// type, and whether probe binding observed any outer reference — the
-/// uncorrelated case evaluates once and caches.
-pub struct ScalarSubquerySpec {
-    pub query: sqlparser::ast::Query,
-    pub outer_scope: trixdb_ir::Scope,
-    pub data_type: DataType,
-    pub correlated: bool,
-    /// EXISTS evaluation: stop at the first row instead of raising the
-    /// multi-row error — row presence is the whole semantics.
-    pub first_row_only: bool,
-    /// `IN` evaluation: collect every row instead of requiring at most one.
-    pub list: bool,
-    /// Precomputed AST column-usage analysis so fallback re-planning never
-    /// re-walks the subquery AST per outer row.
-    pub(crate) column_usage: crate::planner::QueryColumnUsage,
-    /// The query compiled once for every outer row; `None` when its shape
-    /// depends on the row or the execution.
-    pub(crate) program: Option<std::sync::Arc<crate::planner::QueryProgram>>,
-    /// Precompiled value-independent plan for simple single-table correlated
-    /// or uncorrelated subqueries (zero AST re-analysis or re-planning per row).
-    pub(crate) simple_plan: Option<std::sync::Arc<crate::planner::direct::DirectPlan>>,
-    /// A stored function call: the qualified routine name. `query` then
-    /// selects the call's arguments, and `data_type` is the return type.
-    pub routine: Option<String>,
-}
-
-impl ScalarSubquerySpec {
-    /// Operators over this subquery for the outer row carried by `ctx`.
-    pub(crate) fn open(
-        &self,
-        ctx: &crate::planner::ReadContext<'_, '_>,
-    ) -> Result<trixdb_executor::PlannedQuery, DbError> {
-        match &self.program {
-            Some(program) if program.is_current(ctx.catalog.generation()) => program.open(ctx),
-            _ => crate::planner::plan_query_with_column_usage(&self.query, ctx, &self.column_usage),
-        }
-    }
-
-    /// The executor-visible shape of this slot.
-    pub(crate) fn shape(&self) -> trixdb_executor::operators::SubqueryShape {
-        trixdb_executor::operators::SubqueryShape {
-            data_type: self.data_type.clone(),
-            correlated: self.correlated,
-            first_row_only: self.first_row_only,
-            list: self.list,
-        }
-    }
+/// Build the executor-facing subquery evaluator for the planner's specs. This
+/// is installed on [`ReadContext`] as the engine half of the subquery port.
+pub fn build_subquery_runner(
+    specs: Vec<std::sync::Arc<ScalarSubquerySpec>>,
+    ctx: &crate::planner::ReadContext<'_, '_>,
+) -> Result<trixdb_ir::expr::SubqueryHandle, DbError> {
+    let storage = ctx.storage.clone().ok_or_else(|| {
+        DbError::Unsupported("subqueries are not supported in this execution context".into())
+    })?;
+    let catalog_pin = ctx.catalog_pin.clone().ok_or_else(|| {
+        DbError::Unsupported("subqueries are not supported in this execution context".into())
+    })?;
+    let rights = crate::rights::concrete_plan_rights(&ctx.rights)?;
+    let runtime = ScalarSubqueryRuntime {
+        storage,
+        catalog: catalog_pin,
+        frozen: std::sync::Arc::clone(ctx.frozen),
+        config: ctx.config.snapshot(),
+        binds: ctx.binds.to_vec(),
+        layout: ctx.layout.clone(),
+        cancel: ctx.cancel.clone(),
+        rights,
+        slots: match ctx.slots {
+            Some(slots) => slots.clone(),
+            None => ctx.config.capture_runtime_frame(),
+        },
+    };
+    let shapes = specs.iter().map(|spec| spec.shape()).collect();
+    let (cancel, budget) = (
+        runtime.cancel.clone(),
+        runtime.config.operator_budget_bytes(),
+    );
+    let runner = std::sync::Arc::new(AstSubqueryRunner::new(specs, runtime));
+    Ok(trixdb_ir::expr::SubqueryHandle(std::sync::Arc::new(
+        trixdb_executor::operators::ScalarSubqueryEvaluator::new(shapes, runner, cancel, budget),
+    )))
 }
 
 /// The engine implementation of the subquery port.
@@ -158,7 +146,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             layout: &self.runtime.layout,
             partition_trace: None,
             explain_only: false,
-            rights: std::sync::Arc::clone(&self.runtime.rights),
+            rights: crate::rights::as_plan_rights(std::sync::Arc::clone(&self.runtime.rights)),
             view_path: &[],
             instr: None,
             cancel: self.runtime.cancel.clone(),
@@ -171,6 +159,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             cte_rows: &[],
             slots: Some(&self.runtime.slots),
             virtual_relation: crate::sysrel::open_relation,
+            subquery_runner: build_subquery_runner,
         };
         let planned = spec.open(&ctx)?;
         let mut exec = planned.exec;
@@ -233,7 +222,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             layout: &self.runtime.layout,
             partition_trace: None,
             explain_only: false,
-            rights: std::sync::Arc::clone(&self.runtime.rights),
+            rights: crate::rights::as_plan_rights(std::sync::Arc::clone(&self.runtime.rights)),
             view_path: &[],
             instr: None,
             cancel: self.runtime.cancel.clone(),
@@ -246,6 +235,7 @@ impl SubqueryRunner for AstSubqueryRunner {
             cte_rows: &[],
             slots: Some(&self.runtime.slots),
             virtual_relation: crate::sysrel::open_relation,
+            subquery_runner: build_subquery_runner,
         };
         let planned = spec.open(&ctx)?;
         let mut exec = planned.exec;
@@ -385,6 +375,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
             rights: frame,
             slots: None,
             virtual_relation: crate::sysrel::open_relation,
+            subquery_runner: build_subquery_runner,
         };
         crate::planner::collect_planned(query, &ctx)
     }
@@ -438,7 +429,7 @@ impl PlsqlHost for ReadOnlyHost<'_> {
 /// Reuses the statement transaction and a pre-mutation frozen read view so
 /// subqueries observe statement-start consistency without needing a side txn.
 pub(crate) struct DmlSubqueryEvaluator<'a> {
-    specs: Vec<std::sync::Arc<crate::subquery_runner::ScalarSubquerySpec>>,
+    specs: Vec<std::sync::Arc<ScalarSubquerySpec>>,
     frozen: &'a std::sync::Arc<FrozenReadView>,
     catalog_pin: std::sync::Arc<crate::catalog::CatalogState>,
     storage: Option<&'a Storage>,
@@ -490,6 +481,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             rights,
             slots: None,
             virtual_relation: crate::sysrel::open_relation,
+            subquery_runner: build_subquery_runner,
         };
         crate::planner::collect_planned_maybe_deferred(query, &ctx)
     }
@@ -566,6 +558,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 rights: rights.clone(),
                 slots: None,
                 virtual_relation: crate::sysrel::open_relation,
+                subquery_runner: build_subquery_runner,
             };
             let usage = analyze_query_column_usage(effective_query, config.dialect());
             let probe_logical =
@@ -598,7 +591,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                     .and_then(|program| program.direct_subquery())
                     .map(std::sync::Arc::new)
             };
-            let spec = std::sync::Arc::new(crate::subquery_runner::ScalarSubquerySpec {
+            let spec = std::sync::Arc::new(ScalarSubquerySpec {
                 routine: routine_name.clone(),
                 query: effective_query.clone(),
                 outer_scope: capture.outer_scope.clone(),
@@ -662,6 +655,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 rights: self.rights.clone(),
                 slots: Some(&self.slots),
                 virtual_relation: crate::sysrel::open_relation,
+                subquery_runner: build_subquery_runner,
             };
             let planned = spec.open(&ctx)?;
             let mut exec = planned.exec;
@@ -741,6 +735,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 rights: self.rights.clone(),
                 slots: None,
                 virtual_relation: crate::sysrel::open_relation,
+                subquery_runner: build_subquery_runner,
             };
             let planned = spec.open(&ctx)?;
             let mut exec = planned.exec;
@@ -799,6 +794,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             rights: self.rights.clone(),
             slots: None,
             virtual_relation: crate::sysrel::open_relation,
+            subquery_runner: build_subquery_runner,
         };
         let planned = spec.open(&ctx)?;
         let mut limits = trixdb_executor::operators::OperatorLimits::new(
@@ -965,5 +961,102 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 .as_ref()
                 .try_rebuild(|child| self.substitute_subqueries(txn, child.to_expr(), row)),
         }
+    }
+}
+
+impl crate::dml::DmlSubqueryEval for DmlSubqueryEvaluator<'_> {
+    fn eval(
+        &mut self,
+        txn: &Transaction,
+        expr: &trixdb_ir::expr::BoundExpr,
+        row: &Row,
+    ) -> Result<Value, DbError> {
+        DmlSubqueryEvaluator::eval(self, txn, expr, row)
+    }
+}
+
+/// Engine execution services for the DML pipeline: rights frame for nested
+/// stored code and definition notes, source-query planning, and subquery
+/// evaluators opened against the statement's frozen read view.
+pub(crate) struct EngineDmlHost {
+    rights: Arc<crate::rights::RightsContext>,
+}
+
+impl EngineDmlHost {
+    pub(crate) fn new(rights: Arc<crate::rights::RightsContext>) -> Self {
+        Self { rights }
+    }
+}
+
+impl crate::dml::DmlSubqueryHost for EngineDmlHost {
+    fn notes(&self) -> &dyn trixdb_frontend_support::DefinitionNotes {
+        &*self.rights.output
+    }
+
+    fn plan_query(
+        &self,
+        request: crate::dml::DmlSourceQuery<'_>,
+    ) -> Result<crate::dml::DmlSourceRows, DbError> {
+        DmlSubqueryEvaluator::plan_query(
+            request.txn,
+            request.frozen,
+            request.catalog,
+            request.config,
+            request.binds,
+            request.layout,
+            request.cancel,
+            self.rights.clone(),
+            request.storage,
+            request.catalog_pin,
+            request.query,
+        )
+    }
+
+    fn open_fresh<'a>(
+        &self,
+        captures: &[ScalarSubqueryCapture],
+        probe_txn: &Transaction,
+        request: crate::dml::DmlEvaluatorRequest<'a>,
+    ) -> Result<Box<dyn crate::dml::DmlSubqueryEval + 'a>, DbError> {
+        let evaluator = DmlSubqueryEvaluator::new_fresh(
+            captures,
+            probe_txn,
+            request.frozen,
+            request.catalog,
+            request.storage,
+            request.config,
+            request.binds,
+            request.layout,
+            request.cancel,
+            self.rights.clone(),
+            request.slots,
+        )?;
+        Ok(Box::new(evaluator))
+    }
+
+    fn open_cached<'a>(
+        &self,
+        program: &dyn crate::dml::DmlWriteProgram,
+        probe_txn: &Transaction,
+        request: crate::dml::DmlEvaluatorRequest<'a>,
+    ) -> Result<Box<dyn crate::dml::DmlSubqueryEval + 'a>, DbError> {
+        let program = program
+            .as_any()
+            .downcast_ref::<crate::mutation_program::WriteProgram>()
+            .ok_or_else(|| DbError::Internal("write program is not engine-owned".into()))?;
+        let evaluator = DmlSubqueryEvaluator::new(
+            program.captures(),
+            probe_txn,
+            request.frozen,
+            request.catalog,
+            request.storage,
+            request.config,
+            request.binds,
+            request.layout,
+            request.cancel,
+            self.rights.clone(),
+            request.slots,
+        )?;
+        Ok(Box::new(evaluator))
     }
 }

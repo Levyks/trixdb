@@ -406,19 +406,17 @@ impl RightsContext {
         })
     }
 
-    /// The context a view's body runs in: its owner's rights. The owner
-    /// stored with the view must still be that user.
-    pub(crate) fn view_frame(&self, view: &crate::catalog::ViewDef) -> Result<Arc<Self>, DbError> {
-        let pinned = view.creation.owner_id;
-        if pinned != 0
+    /// Verify the owner a view was pinned to is still that principal.
+    pub(crate) fn check_view_owner(&self, schema: &str, owner_id: u64) -> Result<(), DbError> {
+        if owner_id != 0
             && self
                 .security
-                .principal(&view.schema)
-                .is_none_or(|owner| owner.id != pinned)
+                .principal(schema)
+                .is_none_or(|owner| owner.id != owner_id)
         {
-            return Err(no_longer_exists(&view.schema));
+            return Err(no_longer_exists(schema));
         }
-        Ok(self.definer(&view.schema, pinned))
+        Ok(())
     }
 
     /// The context of a trigger owned by `owner`: definer rights, in the
@@ -490,6 +488,40 @@ impl RightsContext {
             output: Arc::clone(&self.output),
         }))
     }
+}
+
+impl trixdb_ir::PlanRights for RightsContext {
+    fn definer(&self, owner: &str, owner_id: u64) -> Arc<dyn trixdb_ir::PlanRights> {
+        RightsContext::definer(self, owner, owner_id)
+    }
+
+    fn check_view_owner(&self, schema: &str, owner_id: u64) -> Result<(), DbError> {
+        RightsContext::check_view_owner(self, schema, owner_id)
+    }
+
+    fn note_origin(&self, frame: trixdb_core::DefinitionFrame) {
+        self.output.note_origin(frame);
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+
+/// Present an engine rights context as the planner port without cloning state.
+pub(crate) fn as_plan_rights(rights: Arc<RightsContext>) -> Arc<dyn trixdb_ir::PlanRights> {
+    rights
+}
+
+/// The concrete rights context behind a planner port value.
+pub(crate) fn concrete_plan_rights(
+    rights: &Arc<dyn trixdb_ir::PlanRights>,
+) -> Result<Arc<RightsContext>, DbError> {
+    rights
+        .clone()
+        .as_any_arc()
+        .downcast::<RightsContext>()
+        .map_err(|_| DbError::Internal("planner rights port is not an engine context".into()))
 }
 
 /// The rights of the units running now, innermost last: the statement's own

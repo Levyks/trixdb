@@ -646,6 +646,7 @@ pub(super) fn view_context<'b, 't>(
         rights: ctx.rights.definer(&view.schema, view.creation.owner_id),
         slots: None,
         virtual_relation: ctx.virtual_relation,
+        subquery_runner: ctx.subquery_runner,
     }
 }
 

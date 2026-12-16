@@ -2,7 +2,7 @@
 
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType as AstDataType, DateTimeField,
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, TrimWhereField,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, OrderByExpr, TrimWhereField,
     Value as AstValue, visit_expressions,
 };
 use std::cell::OnceCell;
@@ -1822,4 +1822,23 @@ fn ir_binary_op(op: &BinaryOperator) -> Result<BinaryOp, DbError> {
             )));
         }
     })
+}
+
+/// Bind the `ORDER BY` keys and `LIMIT` of a MySQL `UPDATE`/`DELETE`.
+#[allow(clippy::type_complexity)]
+pub fn bind_order_limit(
+    binder: &mut Binder<'_>,
+    scope: &Scope,
+    order_by: &[OrderByExpr],
+    limit: Option<&Expr>,
+) -> Result<(Vec<(BoundExpr, bool)>, Option<BoundExpr>), DbError> {
+    let mut keys = Vec::new();
+    for order in order_by {
+        keys.push((
+            binder.bind(&order.expr, scope)?,
+            order.options.asc == Some(false),
+        ));
+    }
+    let limit = limit.map(|expr| binder.bind(expr, scope)).transpose()?;
+    Ok((keys, limit))
 }

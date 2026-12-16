@@ -379,6 +379,52 @@ fn compiled_write_access_holds_and_fails_its_guards() {
     );
 }
 
+/// Prepared UPDATE/DELETE keep their compiled subquery evaluator across
+/// executions: the captures are built once by the engine program cache and
+/// re-evaluated with each execution's bind values and frozen read view.
+#[test]
+fn prepared_write_subqueries_reevaluate_each_execution() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = seed(&engine);
+    let update = session
+        .prepare("UPDATE a SET grp = (SELECT ? FROM dual) WHERE id = ?")
+        .unwrap();
+    for (grp, id) in [(90, 1), (91, 2), (92, 3)] {
+        session
+            .execute_prepared(&update, &[Value::Int64(grp), Value::Int64(id)])
+            .unwrap();
+    }
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, grp FROM a WHERE id <= 3 ORDER BY id",
+            &[]
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(90)],
+            vec![Value::Int64(2), Value::Int64(91)],
+            vec![Value::Int64(3), Value::Int64(92)],
+        ]
+    );
+    let delete = session
+        .prepare("DELETE FROM a WHERE id = (SELECT MIN(id) FROM b WHERE aid = ?)")
+        .unwrap();
+    session
+        .execute_prepared(&delete, &[Value::Int64(3)])
+        .unwrap();
+    session
+        .execute_prepared(&delete, &[Value::Int64(4)])
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT COUNT(*) FROM a WHERE id IN (2, 3)",
+            &[]
+        ),
+        vec![vec![Value::Int64(0)]]
+    );
+}
+
 /// `prepare` describes from the compiled plan, which the first execution opens.
 #[test]
 fn preparing_compiles_the_plan_the_executions_open() {

@@ -12,7 +12,7 @@ use super::*;
 use crate::config::LanguageState;
 use crate::mutation_program::WriteProgramSlot;
 use crate::parser::{ParsedStatement, parse_statement};
-use crate::planner::direct::{self, DirectPlan};
+use crate::planner::direct::DirectPlan;
 use crate::planner::{
     QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, plan_query,
 };
@@ -761,8 +761,9 @@ impl Session {
                     rights: cut_rights,
                     slots: None,
                     virtual_relation: crate::sysrel::open_relation,
+                    subquery_runner: crate::subquery_runner::build_subquery_runner,
                 };
-                direct::compile(query, &ctx)
+                compile_direct_plan(query, &ctx)
             })
             .inspect(|_| {
                 instr.stats.count(&instr.stats.simple_plan_cache_hits, 1);
@@ -926,6 +927,7 @@ impl Session {
                     rights: self.rights_context(&pin),
                     slots: None,
                     virtual_relation: crate::sysrel::open_relation,
+                    subquery_runner: crate::subquery_runner::build_subquery_runner,
                 };
                 let usage = Arc::new(analyze_query_column_usage(query, self.language.dialect));
                 // Also kept beside a direct path, for the values it declines.
@@ -1928,6 +1930,36 @@ pub(super) fn try_normalize_literals(
         return None;
     }
     Some((out, binds))
+}
+
+/// The direct plan of a query that has no compiled program yet. `None` covers
+/// both a shape without a direct path and a query that does not bind; the
+/// caller's program reports the error. This parser-aware entry point stays in
+/// the session engine layer, keeping direct execution itself parser-free.
+fn compile_direct_plan(
+    query: &sqlparser::ast::Query,
+    ctx: &ReadContext<'_, '_>,
+) -> Option<DirectPlan> {
+    use sqlparser::ast::{SetExpr, TableFactor};
+    // Only a single-table block can produce one, so other statements are not
+    // bound here.
+    let single_table = query.with.is_none()
+        && query.locks.is_empty()
+        && matches!(query.body.as_ref(), SetExpr::Select(select)
+            if select.from.len() == 1
+                && select.from[0].joins.is_empty()
+                && matches!(select.from[0].relation, TableFactor::Table { .. }));
+    if !single_table {
+        return None;
+    }
+    let usage = analyze_query_column_usage(query, ctx.config.dialect());
+    let logical = crate::planner::bind::bind_query_template(query, ctx, &usage)
+        .ok()
+        .flatten()?;
+    DirectPlan::select(
+        &trixdb_planner::simplify::optimize_logical(logical),
+        ctx.catalog.generation(),
+    )
 }
 
 #[cfg(test)]

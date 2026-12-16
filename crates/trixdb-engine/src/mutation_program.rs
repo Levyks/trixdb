@@ -5,61 +5,70 @@
 //! execution. A statement whose binding reads something that moves between
 //! executions (a zoned clock, a user variable) is remembered as such and bound
 //! on every execution.
+//!
+//! The executor owns the compiled write artifacts and its ports; this engine
+//! module owns the generation-tagged cache that remembers them per statement.
+//! It also attaches the planner-side subquery capture cache and expression
+//! instantiation helpers that need the engine frame.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use trixdb_core::{DbError, Value};
-use trixdb_ir::access::AccessPath;
-use trixdb_planner::access::{AccessTemplate, choose_access, partition_bounds};
+use trixdb_planner::access::{choose_access, partition_bounds};
 
 use crate::catalog::CatalogState;
 use crate::dialect::BindConfig;
-use crate::dml::CompiledTarget;
+use crate::dml::{
+    CandidateAccess, CompiledWriteProgram, DmlWriteProgram, DmlWriteProgramSlot, WriteExprs,
+};
 use crate::planner::subquery::PlannedSubqueryCapture;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, child_exprs};
 
-/// The expressions one execution evaluates.
-#[derive(Clone)]
-pub(crate) struct WriteExprs {
-    pub(crate) assignments: Vec<(usize, BoundExpr)>,
-    pub(crate) predicate: Option<BoundExpr>,
-    pub(crate) order_keys: Vec<(BoundExpr, bool)>,
-    pub(crate) limit: Option<BoundExpr>,
-    /// `RETURNING` items over the stored row image.
-    pub(crate) returning: Vec<BoundExpr>,
-}
-
+/// The compiled program the session cache stores: executor-owned artifacts
+/// plus the planner captures that were converted from the binder's raw ones.
 pub(crate) struct WriteProgram {
-    pub(crate) target: CompiledTarget,
-    pub(crate) captures: Vec<PlannedSubqueryCapture>,
-    pub(crate) exprs: WriteExprs,
-    /// How candidate rows are read, decided with the program from the
-    /// predicate's subquery-free conjuncts.
-    pub(crate) access: AccessTemplate,
-}
-
-/// The candidate read of one execution. It narrows the rows visited; the whole
-/// predicate is still evaluated on each.
-pub(crate) struct CandidateAccess {
-    pub(crate) path: AccessPath,
-    pub(crate) partition_bounds: Vec<(trixdb_ir::CompareOp, i64)>,
+    compiled: CompiledWriteProgram,
+    captures: Vec<PlannedSubqueryCapture>,
 }
 
 impl WriteProgram {
-    /// The compiled access with this execution's keys. `filled` is the
-    /// predicate of [`Self::instantiate`], which decides only when a key guard
-    /// fails (NULL, or a value that is not exactly a key).
-    pub(crate) fn access(
+    fn new(mut compiled: CompiledWriteProgram) -> Self {
+        let captures = std::mem::take(&mut compiled.captures)
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        Self { compiled, captures }
+    }
+
+    pub(crate) fn captures(&self) -> &[PlannedSubqueryCapture] {
+        &self.captures
+    }
+}
+
+impl DmlWriteProgram for WriteProgram {
+    fn target(&self) -> &crate::dml::CompiledTarget {
+        &self.compiled.target
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn has_subqueries(&self) -> bool {
+        !self.captures.is_empty()
+    }
+
+    fn access(
         &self,
         filled: Option<&BoundExpr>,
         binds: &[Value],
         config: &dyn BindConfig,
         slots: &trixdb_ir::RuntimeSlotFrame,
     ) -> Result<CandidateAccess, DbError> {
-        let table = &self.target.table;
+        let table = &self.compiled.target.table;
         let frame = crate::planner::program::Frame::with_values(binds, config, slots);
-        Ok(match frame.bind_access(&self.access, table)? {
+        Ok(match frame.bind_access(&self.compiled.access, table)? {
             Some(bound) => CandidateAccess {
                 path: bound.path,
                 partition_bounds: bound.partition_bounds,
@@ -74,16 +83,14 @@ impl WriteProgram {
         })
     }
 
-    /// The expressions with this execution's parameters and session values in
-    /// place of their slots.
-    pub(crate) fn instantiate<'a>(
+    fn instantiate<'a>(
         &'a self,
         binds: &[Value],
         config: &dyn BindConfig,
         slots: &trixdb_ir::RuntimeSlotFrame,
     ) -> Result<Cow<'a, WriteExprs>, DbError> {
         let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
-        let exprs = &self.exprs;
+        let exprs = &self.compiled.exprs;
         let slotted = exprs
             .assignments
             .iter()
@@ -145,15 +152,12 @@ type Cached = (ProgramKey, Option<Arc<WriteProgram>>);
 pub(crate) struct WriteProgramSlot(Mutex<Option<Cached>>);
 
 impl WriteProgramSlot {
-    /// Resolve the program for this cut and these settings. `compile(true)`
-    /// binds with deferred slots and reports whether the result may be kept;
-    /// `compile(false)` binds this execution's values.
-    pub(crate) fn resolve(
+    fn resolve_inner(
         &self,
         engine_id: u64,
         catalog: &CatalogState,
         config: &dyn BindConfig,
-        compile: impl Fn(bool) -> Result<(WriteProgram, bool), DbError>,
+        compile: &mut dyn FnMut(bool) -> Result<(CompiledWriteProgram, bool), DbError>,
     ) -> Result<Arc<WriteProgram>, DbError> {
         let bind = crate::prepared::ContextFingerprint::from_config(config).to_bind_key();
         let generation = catalog.generation();
@@ -168,13 +172,13 @@ impl WriteProgramSlot {
         };
         match known {
             Some(Some(program)) => return Ok(program),
-            Some(None) => return Ok(Arc::new(compile(false)?.0)),
+            Some(None) => return Ok(Arc::new(WriteProgram::new(compile(false)?.0))),
             None => {}
         }
         // A deferred bind that fails is retried with values, which reports the
         // error the statement really has.
         let reusable = match compile(true) {
-            Ok((program, true)) => Some(Arc::new(program)),
+            Ok((program, true)) => Some(Arc::new(WriteProgram::new(program))),
             _ => None,
         };
         let key = ProgramKey {
@@ -185,7 +189,21 @@ impl WriteProgramSlot {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, reusable.clone()));
         match reusable {
             Some(program) => Ok(program),
-            None => Ok(Arc::new(compile(false)?.0)),
+            None => Ok(Arc::new(WriteProgram::new(compile(false)?.0))),
         }
+    }
+}
+
+impl DmlWriteProgramSlot for WriteProgramSlot {
+    fn resolve(
+        &self,
+        engine_id: u64,
+        catalog: &CatalogState,
+        config: &dyn BindConfig,
+        compile: &mut dyn FnMut(bool) -> Result<(CompiledWriteProgram, bool), DbError>,
+    ) -> Result<Arc<dyn DmlWriteProgram>, DbError> {
+        let program = self.resolve_inner(engine_id, catalog, config, compile)?;
+        let port: Arc<dyn DmlWriteProgram> = program;
+        Ok(port)
     }
 }

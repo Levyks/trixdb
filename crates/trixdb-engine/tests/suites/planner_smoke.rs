@@ -128,6 +128,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         cte_rows: &[],
         rights: trixdb_engine::rights::RightsContext::trusted(state.clone()),
         virtual_relation: trixdb_engine::sysrel::open_relation,
+        subquery_runner: trixdb_engine::subquery_runner::build_subquery_runner,
         slots: None,
     };
     let (_, rows) = collect(plan_query(&query, &ctx).unwrap().exec).unwrap();

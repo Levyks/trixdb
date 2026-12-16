@@ -7,11 +7,11 @@ use trixdb_core::{DataType, DbError, Domain};
 use trixdb_ir::expr::BoundExpr;
 
 use crate::expr::ScalarSubqueryCapture;
-use crate::subquery_runner::{AstSubqueryRunner, ScalarSubqueryRuntime, ScalarSubquerySpec};
-use trixdb_executor::operators::ScalarSubqueryEvaluator;
-use trixdb_ir::expr::SubqueryHandle;
 
-use super::{QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, bind};
+use super::{
+    QueryColumnUsage, QueryProgram, ReadContext, ScalarSubquerySpec, analyze_query_column_usage,
+    bind,
+};
 
 /// Planning results of one captured subquery, each tied to the catalog
 /// generation it was derived under. Clones share it.
@@ -223,6 +223,7 @@ pub(crate) fn build_subquery_specs(
             rights: ctx.rights.clone(),
             slots: None,
             virtual_relation: ctx.virtual_relation,
+            subquery_runner: ctx.subquery_runner,
         };
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect());
         let cache_disabled = ctx.instr.as_ref().is_some_and(|i| i.controls.disable_cache);
@@ -295,45 +296,34 @@ pub(crate) fn build_subquery_specs(
     Ok((specs, slot_types))
 }
 
-pub(crate) fn subquery_runtime(
-    ctx: &ReadContext<'_, '_>,
-) -> Result<ScalarSubqueryRuntime, DbError> {
-    let storage = ctx.storage.clone().ok_or_else(|| {
-        DbError::Unsupported("subqueries are not supported in this execution context".into())
-    })?;
-    let catalog_pin = ctx.catalog_pin.clone().ok_or_else(|| {
-        DbError::Unsupported("subqueries are not supported in this execution context".into())
-    })?;
-    Ok(ScalarSubqueryRuntime {
-        storage,
-        catalog: catalog_pin,
-        frozen: std::sync::Arc::clone(ctx.frozen),
-        config: ctx.config.snapshot(),
-        binds: ctx.binds.to_vec(),
-        layout: ctx.layout.clone(),
-        cancel: ctx.cancel.clone(),
-        rights: ctx.rights.clone(),
-        slots: match ctx.slots {
-            Some(slots) => slots.clone(),
-            None => ctx.config.capture_runtime_frame(),
-        },
-    })
-}
-
 pub(crate) fn build_subquery_evaluator(
     captures: &[PlannedSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
-) -> Result<(SubqueryHandle, Vec<DataType>), DbError> {
+) -> Result<(trixdb_ir::expr::SubqueryHandle, Vec<DataType>), DbError> {
     let (specs, slot_types) = build_subquery_specs(captures, ctx)?;
-    let shapes = specs.iter().map(|spec| spec.shape()).collect();
-    let runtime = subquery_runtime(ctx)?;
-    let (cancel, budget) = (
-        runtime.cancel.clone(),
-        runtime.config.operator_budget_bytes(),
-    );
-    let runner = std::sync::Arc::new(AstSubqueryRunner::new(specs, runtime));
-    let evaluator = SubqueryHandle(std::sync::Arc::new(ScalarSubqueryEvaluator::new(
-        shapes, runner, cancel, budget,
-    )));
+    let evaluator = (ctx.subquery_runner)(specs, ctx)?;
     Ok((evaluator, slot_types))
+}
+
+impl ScalarSubquerySpec {
+    /// Operators over this subquery for the outer row carried by `ctx`.
+    pub(crate) fn open(
+        &self,
+        ctx: &ReadContext<'_, '_>,
+    ) -> Result<trixdb_executor::PlannedQuery, DbError> {
+        match &self.program {
+            Some(program) if program.is_current(ctx.catalog.generation()) => program.open(ctx),
+            _ => super::plan_query_with_column_usage(&self.query, ctx, &self.column_usage),
+        }
+    }
+
+    /// The executor-visible shape of this slot.
+    pub(crate) fn shape(&self) -> trixdb_executor::operators::SubqueryShape {
+        trixdb_executor::operators::SubqueryShape {
+            data_type: self.data_type.clone(),
+            correlated: self.correlated,
+            first_row_only: self.first_row_only,
+            list: self.list,
+        }
+    }
 }

@@ -2895,15 +2895,20 @@ fn bind_table_factor<'t>(
             cte_rows: &[],
             // A view runs with its owner's rights: stored functions in its
             // body need EXECUTE for the owner, not for the caller.
-            rights: ctx.rights.view_frame(&view)?,
+            rights: {
+                ctx.rights
+                    .check_view_owner(&view.schema, view.creation.owner_id)?;
+                ctx.rights.definer(&view.schema, view.creation.owner_id)
+            },
             slots: None,
             virtual_relation: ctx.virtual_relation,
+            subquery_runner: ctx.subquery_runner,
         };
         let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect());
         let Some(inner) = bind_query_impl(query, &child_ctx, &view_usage, binder.defer_binds)
             .map_err(|error| {
                 // Every kind of failure names the view it came out of.
-                ctx.rights.output.note_origin(trixdb_core::DefinitionFrame {
+                ctx.rights.note_origin(trixdb_core::DefinitionFrame {
                     definition: view.qualified_name(),
                     span: Some(crate::dialect::source_span(
                         &view.query_sql,

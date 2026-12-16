@@ -466,6 +466,7 @@ fn physical_run(
         for_update: None,
         cte_rows: &[],
         rights: trixdb_engine::rights::RightsContext::trusted(Arc::clone(catalog)),
+        subquery_runner: trixdb_engine::subquery_runner::build_subquery_runner,
         slots: None,
     };
     let mut planned = plan_query(query, &ctx)?;

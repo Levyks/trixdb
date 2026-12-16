@@ -16,9 +16,7 @@ use crate::catalog::{
 };
 use crate::dialect::BindConfig;
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use crate::mutation_program::{WriteExprs, WriteProgram, WriteProgramSlot};
 use crate::rowstore::find_or_create_partition;
-use crate::subquery_runner::DmlSubqueryEvaluator;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
 use trixdb_dialect_oracle::plsql::{TriggerEvent, TriggerTiming};
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
@@ -31,6 +29,132 @@ use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_ir::{Scope, ScopeColumn};
 use trixdb_planner::access::AccessTemplate;
 use trixdb_rowstore::values::{coerce_column, localize};
+
+/// The executor-owned compiled write artifacts reused across executions of an
+/// UPDATE or DELETE. The engine attaches planner captures and expression
+/// instantiation behind [`DmlWriteProgram`].
+#[derive(Clone)]
+pub(crate) struct WriteExprs {
+    pub(crate) assignments: Vec<(usize, BoundExpr)>,
+    pub(crate) predicate: Option<BoundExpr>,
+    pub(crate) order_keys: Vec<(BoundExpr, bool)>,
+    pub(crate) limit: Option<BoundExpr>,
+    /// `RETURNING` items over the stored row image.
+    pub(crate) returning: Vec<BoundExpr>,
+}
+
+/// What compiling one UPDATE or DELETE produces before the engine caches it.
+pub(crate) struct CompiledWriteProgram {
+    pub(crate) target: CompiledTarget,
+    pub(crate) captures: Vec<ScalarSubqueryCapture>,
+    pub(crate) exprs: WriteExprs,
+    /// How candidate rows are read, decided with the program from the
+    /// predicate's subquery-free conjuncts.
+    pub(crate) access: AccessTemplate,
+}
+
+/// The candidate read of one execution. It narrows the rows visited; the whole
+/// predicate is still evaluated on each.
+pub(crate) struct CandidateAccess {
+    pub(crate) path: AccessPath,
+    pub(crate) partition_bounds: Vec<(trixdb_ir::CompareOp, i64)>,
+}
+
+/// A resolved compiled write program as the executor sees it.
+pub(crate) trait DmlWriteProgram: Send + Sync {
+    fn target(&self) -> &CompiledTarget;
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn has_subqueries(&self) -> bool;
+
+    /// The compiled access with this execution's keys.
+    fn access(
+        &self,
+        filled: Option<&BoundExpr>,
+        binds: &[Value],
+        config: &dyn BindConfig,
+        slots: &trixdb_ir::RuntimeSlotFrame,
+    ) -> Result<CandidateAccess, DbError>;
+
+    /// The expressions with this execution's parameters and session values.
+    fn instantiate<'a>(
+        &'a self,
+        binds: &[Value],
+        config: &dyn BindConfig,
+        slots: &trixdb_ir::RuntimeSlotFrame,
+    ) -> Result<std::borrow::Cow<'a, WriteExprs>, DbError>;
+}
+
+/// Cache port the engine's statement slot implements for UPDATE/DELETE.
+pub(crate) trait DmlWriteProgramSlot {
+    fn resolve(
+        &self,
+        engine_id: u64,
+        catalog: &crate::catalog::CatalogState,
+        config: &dyn BindConfig,
+        compile: &mut dyn FnMut(bool) -> Result<(CompiledWriteProgram, bool), DbError>,
+    ) -> Result<std::sync::Arc<dyn DmlWriteProgram>, DbError>;
+}
+
+/// A bound expression evaluator that also resolves captured subqueries in a
+/// DML row loop.
+pub(crate) trait DmlSubqueryEval {
+    fn eval(&mut self, txn: &Transaction, expr: &BoundExpr, row: &Row) -> Result<Value, DbError>;
+}
+
+/// Request to plan one SQL source query for an INSERT/MERGE/INSERT ALL.
+pub(crate) struct DmlSourceQuery<'a> {
+    pub txn: &'a Transaction,
+    pub frozen: &'a std::sync::Arc<FrozenReadView>,
+    pub catalog: &'a crate::catalog::CatalogState,
+    pub config: &'a dyn BindConfig,
+    pub binds: &'a [Value],
+    pub layout: &'a trixdb_frontend_support::bind::BindLayout,
+    pub cancel: trixdb_core::cancel::Cancel,
+    pub storage: Option<Storage>,
+    pub catalog_pin: Option<std::sync::Arc<crate::catalog::CatalogState>>,
+    pub query: &'a sqlparser::ast::Query,
+}
+
+/// Request to open a subquery evaluator bound to one statement's read view.
+pub(crate) struct DmlEvaluatorRequest<'a> {
+    pub frozen: &'a std::sync::Arc<FrozenReadView>,
+    pub catalog: &'a crate::catalog::CatalogState,
+    pub storage: Option<&'a Storage>,
+    pub config: &'a dyn BindConfig,
+    pub binds: &'a [Value],
+    pub layout: &'a trixdb_frontend_support::bind::BindLayout,
+    pub cancel: &'a trixdb_core::cancel::Cancel,
+    pub slots: &'a trixdb_ir::RuntimeSlotFrame,
+}
+
+/// Materialized rows (and optional deferred projection) of a DML source query.
+pub(crate) type DmlSourceRows = (
+    Vec<ColumnMeta>,
+    Vec<Row>,
+    Option<trixdb_executor::DeferredProjection>,
+);
+
+/// Engine services the DML pipeline needs without naming engine modules:
+/// stored-definition notes, source-query planning and subquery evaluators.
+pub(crate) trait DmlSubqueryHost {
+    fn notes(&self) -> &dyn DefinitionNotes;
+
+    fn plan_query(&self, request: DmlSourceQuery<'_>) -> Result<DmlSourceRows, DbError>;
+
+    fn open_fresh<'a>(
+        &self,
+        captures: &[ScalarSubqueryCapture],
+        probe_txn: &Transaction,
+        request: DmlEvaluatorRequest<'a>,
+    ) -> Result<Box<dyn DmlSubqueryEval + 'a>, DbError>;
+
+    fn open_cached<'a>(
+        &self,
+        program: &dyn DmlWriteProgram,
+        probe_txn: &Transaction,
+        request: DmlEvaluatorRequest<'a>,
+    ) -> Result<Box<dyn DmlSubqueryEval + 'a>, DbError>;
+}
 
 /// Trigger hooks the engine session supplies to the DML pipeline. The DML
 /// owner runs rows through triggers without importing the engine's trigger
@@ -102,9 +226,9 @@ pub struct WriteEnv<'a> {
     /// processing. `None` for nested trigger statements, whose inner rows are
     /// not rows of the statement the client sent.
     pub(crate) fault_row: Option<&'a std::cell::Cell<Option<u64>>>,
-    /// The rights the statement runs with: what stored functions called from
-    /// its expressions, subqueries and source queries run under.
-    pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
+    /// Engine-provided execution services: stored-function rights for nested
+    /// evaluation, source-query planning and definition notes.
+    pub(crate) services: &'a dyn DmlSubqueryHost,
     pub(crate) engine_id: u64,
     /// Session values captured for this statement.
     pub(crate) slots: &'a trixdb_ir::RuntimeSlotFrame,
@@ -116,6 +240,11 @@ pub struct WriteEnv<'a> {
 }
 
 impl<'a> WriteEnv<'a> {
+    /// The stored-definition sink for bind failures in this statement.
+    pub(crate) fn notes(&self) -> &dyn DefinitionNotes {
+        self.services.notes()
+    }
+
     /// Where the rows of a statement with `RETURNING` go. Refused before any
     /// effect when nothing can receive them.
     fn collector(
@@ -333,7 +462,7 @@ impl CompiledTarget {
     fn compile(
         catalog: &crate::catalog::CatalogState,
         table: std::sync::Arc<TableDef>,
-        output: &crate::rights::FunctionOutput,
+        output: &dyn DefinitionNotes,
     ) -> Result<Self, DbError> {
         Ok(Self {
             constraints: std::sync::Arc::new(crate::constraints::TableConstraints::bind(
@@ -353,7 +482,7 @@ impl<'a> TableWriter<'a> {
     ) -> Result<Self, DbError> {
         Self::compiled(
             env,
-            CompiledTarget::compile(env.catalog, table, &env.rights.output)?,
+            CompiledTarget::compile(env.catalog, table, env.notes())?,
         )
     }
 
@@ -833,7 +962,7 @@ fn values_row(
     catalog: &crate::catalog::CatalogState,
     row: Vec<ValuesCell>,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
-    subq_eval: &mut Option<DmlSubqueryEvaluator<'_>>,
+    subq_eval: &mut Option<Box<dyn DmlSubqueryEval + '_>>,
 ) -> Result<Vec<InputCell>, DbError> {
     let exprs: Vec<BoundExpr> = row
         .iter()
@@ -879,7 +1008,7 @@ pub(crate) fn insert_tracked(
     let binds = inputs.values;
     let layout = inputs.layout;
     let returned = env.collector(insert.returning.is_some())?;
-    let program = InsertProgram::compile(catalog, config, insert, &env.rights.output)?;
+    let program = InsertProgram::compile(catalog, config, insert, env.notes())?;
     let table = std::sync::Arc::clone(&program.table);
     let target_columns = &program.target_columns;
     let input_rows = insert_input_rows(
@@ -893,7 +1022,7 @@ pub(crate) fn insert_tracked(
         target_columns.len(),
         sequence_currval,
         env.cancel.clone(),
-        env.rights.clone(),
+        env.services,
     )?;
     // VALUES expressions evaluate in the row loop, so sequence references
     // allocate once per row, in row order, before that row's triggers (Q2.2).
@@ -912,18 +1041,19 @@ pub(crate) fn insert_tracked(
         (!value_captures.is_empty()).then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut value_subq_eval = match &value_frozen {
         None => None,
-        Some(frozen) => Some(DmlSubqueryEvaluator::new_fresh(
+        Some(frozen) => Some(env.services.open_fresh(
             &value_captures,
             txn,
-            frozen,
-            catalog,
-            Some(storage),
-            config,
-            binds,
-            layout,
-            &env.cancel,
-            env.rights.clone(),
-            env.slots,
+            DmlEvaluatorRequest {
+                frozen,
+                catalog,
+                storage: Some(storage),
+                config,
+                binds,
+                layout,
+                cancel: &env.cancel,
+                slots: env.slots,
+            },
         )?),
     };
 
@@ -1084,7 +1214,7 @@ impl VirtualColumns {
     fn compile(
         catalog: &crate::catalog::CatalogState,
         table: &TableDef,
-        output: &crate::rights::FunctionOutput,
+        output: &dyn DefinitionNotes,
     ) -> Result<Self, DbError> {
         if catalog.table_extras(table.id).is_none() {
             return Ok(Self(Default::default()));
@@ -1208,7 +1338,7 @@ impl InsertProgram {
         catalog: &crate::catalog::CatalogState,
         config: &dyn BindConfig,
         insert: &Insert,
-        output: &crate::rights::FunctionOutput,
+        output: &dyn DefinitionNotes,
     ) -> Result<Self, DbError> {
         if insert.overwrite
             || insert.partitioned.is_some()
@@ -1430,7 +1560,7 @@ fn insert_input_rows(
     width: usize,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     cancel: trixdb_core::cancel::Cancel,
-    rights: std::sync::Arc<crate::rights::RightsContext>,
+    services: &dyn DmlSubqueryHost,
 ) -> Result<InsertInputRows, DbError> {
     let Some(source) = &insert.source else {
         if width == 0 {
@@ -1503,19 +1633,18 @@ fn insert_input_rows(
         }
         _ => {
             let frozen = std::sync::Arc::new(trixdb_storage::FrozenReadView::capture(txn));
-            let (schema, rows, deferred) = DmlSubqueryEvaluator::plan_query(
+            let (schema, rows, deferred) = services.plan_query(DmlSourceQuery {
                 txn,
-                &frozen,
+                frozen: &frozen,
                 catalog,
                 config,
                 binds,
                 layout,
                 cancel,
-                rights.clone(),
-                Some(storage.clone()),
-                Some(std::sync::Arc::new(catalog.with_security_of(catalog))),
-                source,
-            )?;
+                storage: Some(storage.clone()),
+                catalog_pin: Some(std::sync::Arc::new(catalog.with_security_of(catalog))),
+                query: source,
+            })?;
             if schema.len() != width {
                 return Err(insert_arity_error(schema.len(), width));
             }
@@ -1618,8 +1747,8 @@ fn compile_update(
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
     deferred: bool,
-    output: &crate::rights::FunctionOutput,
-) -> Result<(WriteProgram, bool), DbError> {
+    output: &dyn DefinitionNotes,
+) -> Result<(CompiledWriteProgram, bool), DbError> {
     let (table, scope) = single_write_table(&update.table, catalog, config)?;
     let rowid_alias = match &update.table.relation {
         TableFactor::Table { alias, .. } => alias
@@ -1678,8 +1807,12 @@ fn compile_update(
             )
         })
         .transpose()?;
-    let (order_keys, limit) =
-        bind_order_limit(&mut binder, &scope, &update.order_by, update.limit.as_ref())?;
+    let (order_keys, limit) = trixdb_frontend_support::expr_bind::bind_order_limit(
+        &mut binder,
+        &scope,
+        &update.order_by,
+        update.limit.as_ref(),
+    )?;
     binder.allow_scalar_subqueries = false;
     let returning = bind_returning(&mut binder, &scope, update.returning.as_deref())?;
     let captures = std::mem::take(&mut binder.scalar_subqueries);
@@ -1706,9 +1839,9 @@ fn compile_update(
         returning,
     };
     Ok((
-        WriteProgram {
+        CompiledWriteProgram {
             target,
-            captures: captures.into_iter().map(Into::into).collect(),
+            captures,
             exprs,
             access,
         },
@@ -1722,8 +1855,8 @@ fn compile_delete(
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     delete: &Delete,
     deferred: bool,
-    output: &crate::rights::FunctionOutput,
-) -> Result<(WriteProgram, bool), DbError> {
+    output: &dyn DefinitionNotes,
+) -> Result<(CompiledWriteProgram, bool), DbError> {
     let tables = match &delete.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
     };
@@ -1761,8 +1894,12 @@ fn compile_delete(
             )
         })
         .transpose()?;
-    let (order_keys, limit) =
-        bind_order_limit(&mut binder, &scope, &delete.order_by, delete.limit.as_ref())?;
+    let (order_keys, limit) = trixdb_frontend_support::expr_bind::bind_order_limit(
+        &mut binder,
+        &scope,
+        &delete.order_by,
+        delete.limit.as_ref(),
+    )?;
     binder.allow_scalar_subqueries = false;
     let returning = bind_returning(&mut binder, &scope, delete.returning.as_deref())?;
     let captures = std::mem::take(&mut binder.scalar_subqueries);
@@ -1776,9 +1913,9 @@ fn compile_delete(
         returning,
     };
     Ok((
-        WriteProgram {
+        CompiledWriteProgram {
             target,
-            captures: captures.into_iter().map(Into::into).collect(),
+            captures,
             exprs,
             access,
         },
@@ -1799,7 +1936,7 @@ pub(crate) fn update_tracked(
     config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
-    slot: &WriteProgramSlot,
+    slot: &dyn DmlWriteProgramSlot,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
@@ -1817,15 +1954,8 @@ pub(crate) fn update_tracked(
         ));
     }
     let returned = env.collector(update.returning.is_some())?;
-    let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
-        compile_update(
-            catalog,
-            config,
-            inputs,
-            update,
-            deferred,
-            &env.rights.output,
-        )
+    let program = slot.resolve(env.engine_id, catalog, config, &mut |deferred| {
+        compile_update(catalog, config, inputs, update, deferred, env.notes())
     })?;
     let exprs = program.instantiate(binds, config, env.slots)?;
     let WriteExprs {
@@ -1835,13 +1965,13 @@ pub(crate) fn update_tracked(
         returning,
         ..
     } = &*exprs;
-    let captures = &program.captures;
+    let has_subqueries = program.has_subqueries();
     let row_limit = evaluate_limit(exprs.limit.as_ref())?;
-    let table = std::sync::Arc::clone(&program.target.table);
+    let table = std::sync::Arc::clone(&program.target().table);
     if let Some(items) = &update.returning {
         env.describe_returning(items, returning);
     }
-    let mut writer = TableWriter::compiled(env, program.target.clone())?;
+    let mut writer = TableWriter::compiled(env, program.target().clone())?;
     writer.defer_uniqueness(config.semantics().deferred_uniqueness);
 
     let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
@@ -1852,21 +1982,22 @@ pub(crate) fn update_tracked(
     let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
-    let frozen = (!captures.is_empty()).then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
+    let frozen = has_subqueries.then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut subq_eval = match &frozen {
         None => None,
-        Some(frozen) => Some(DmlSubqueryEvaluator::new(
-            captures,
+        Some(frozen) => Some(env.services.open_cached(
+            program.as_ref(),
             txn,
-            frozen,
-            catalog,
-            Some(storage),
-            config,
-            binds,
-            layout,
-            &env.cancel,
-            env.rights.clone(),
-            env.slots,
+            DmlEvaluatorRequest {
+                frozen,
+                catalog,
+                storage: Some(storage),
+                config,
+                binds,
+                layout,
+                cancel: &env.cancel,
+                slots: env.slots,
+            },
         )?),
     };
     // Candidate selection from the statement-start frozen overlay. Each
@@ -2017,7 +2148,7 @@ pub(crate) fn delete_tracked(
     config: &dyn BindConfig,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     delete: &Delete,
-    slot: &WriteProgramSlot,
+    slot: &dyn DmlWriteProgramSlot,
 ) -> Result<(u32, DmlCounts), DbError> {
     let catalog = env.catalog;
     let cancel = &env.cancel;
@@ -2034,15 +2165,8 @@ pub(crate) fn delete_tracked(
         ));
     }
     let returned = env.collector(delete.returning.is_some())?;
-    let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
-        compile_delete(
-            catalog,
-            config,
-            inputs,
-            delete,
-            deferred,
-            &env.rights.output,
-        )
+    let program = slot.resolve(env.engine_id, catalog, config, &mut |deferred| {
+        compile_delete(catalog, config, inputs, delete, deferred, env.notes())
     })?;
     let exprs = program.instantiate(binds, config, env.slots)?;
     let WriteExprs {
@@ -2051,30 +2175,31 @@ pub(crate) fn delete_tracked(
         returning,
         ..
     } = &*exprs;
-    let captures = &program.captures;
+    let has_subqueries = program.has_subqueries();
     let row_limit = evaluate_limit(exprs.limit.as_ref())?;
-    let table = std::sync::Arc::clone(&program.target.table);
+    let table = std::sync::Arc::clone(&program.target().table);
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
     let access = program.access(predicate.as_ref(), binds, config, env.slots)?;
     let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
-    let frozen = (!captures.is_empty()).then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
+    let frozen = has_subqueries.then(|| std::sync::Arc::new(FrozenReadView::capture(txn)));
     let mut subq_eval = match &frozen {
         None => None,
-        Some(frozen) => Some(DmlSubqueryEvaluator::new(
-            captures,
+        Some(frozen) => Some(env.services.open_cached(
+            program.as_ref(),
             txn,
-            frozen,
-            catalog,
-            Some(env.storage),
-            config,
-            binds,
-            layout,
-            cancel,
-            env.rights.clone(),
-            env.slots,
+            DmlEvaluatorRequest {
+                frozen,
+                catalog,
+                storage: Some(env.storage),
+                config,
+                binds,
+                layout,
+                cancel,
+                slots: env.slots,
+            },
         )?),
     };
     // Candidate selection from the statement-start frozen overlay, once per
@@ -2127,7 +2252,7 @@ pub(crate) fn delete_tracked(
     if let Some(items) = &delete.returning {
         env.describe_returning(items, returning);
     }
-    let mut writer = TableWriter::compiled(env, program.target.clone())?;
+    let mut writer = TableWriter::compiled(env, program.target().clone())?;
     writer.before_statement(txn, TriggerEvent::Delete, &[])?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
@@ -2161,25 +2286,6 @@ pub(crate) fn delete_tracked(
             changed: affected,
         },
     ))
-}
-
-/// Bind the `ORDER BY` keys and `LIMIT` of a MySQL `UPDATE`/`DELETE`.
-#[allow(clippy::type_complexity)]
-fn bind_order_limit(
-    binder: &mut Binder<'_>,
-    scope: &trixdb_ir::Scope,
-    order_by: &[sqlparser::ast::OrderByExpr],
-    limit: Option<&sqlparser::ast::Expr>,
-) -> Result<(Vec<(trixdb_ir::expr::BoundExpr, bool)>, Option<BoundExpr>), DbError> {
-    let mut keys = Vec::new();
-    for order in order_by {
-        keys.push((
-            binder.bind(&order.expr, scope)?,
-            order.options.asc == Some(false),
-        ));
-    }
-    let limit = limit.map(|expr| binder.bind(expr, scope)).transpose()?;
-    Ok((keys, limit))
 }
 
 /// The row count of a bound `LIMIT`.
@@ -2358,7 +2464,7 @@ fn compile_insert_program_for_columns(
     target_columns: Vec<usize>,
     catalog: &crate::catalog::CatalogState,
     config: &dyn BindConfig,
-    output: &crate::rights::FunctionOutput,
+    output: &dyn DefinitionNotes,
 ) -> Result<InsertProgram, DbError> {
     let mut defaults = Vec::with_capacity(table.columns.len());
     // One instant for every default of this program.
@@ -2515,7 +2621,7 @@ fn materialize_merge_source(
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     cancel: &trixdb_core::cancel::Cancel,
-    rights: &std::sync::Arc<crate::rights::RightsContext>,
+    services: &dyn DmlSubqueryHost,
 ) -> Result<MergeSource, DbError> {
     let mut dummy_query = config
         .frontend()
@@ -2548,19 +2654,18 @@ fn materialize_merge_source(
         _ => None,
     };
 
-    let (schema, rows, deferred) = DmlSubqueryEvaluator::plan_query(
+    let (schema, rows, deferred) = services.plan_query(DmlSourceQuery {
         txn,
         frozen,
         catalog,
         config,
-        inputs.values,
-        inputs.layout,
-        cancel.clone(),
-        std::sync::Arc::clone(rights),
-        None,
-        None,
-        &dummy_query,
-    )?;
+        binds: inputs.values,
+        layout: inputs.layout,
+        cancel: cancel.clone(),
+        storage: None,
+        catalog_pin: None,
+        query: &dummy_query,
+    })?;
     let rows = match deferred {
         Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
             storage,
@@ -2634,7 +2739,7 @@ pub(crate) fn merge_tracked(
         inputs,
         sequence_currval,
         &env.cancel,
-        &env.rights,
+        env.services,
     )?;
     let source_scope = Scope {
         columns: source_schema
@@ -2784,7 +2889,7 @@ pub(crate) fn merge_tracked(
                     target_cols,
                     env.catalog,
                     config,
-                    &env.rights.output,
+                    env.notes(),
                 )?;
                 let MergeInsertKind::Values(values) = &ins.kind else {
                     return Err(DbError::Unsupported(
@@ -2852,18 +2957,19 @@ pub(crate) fn merge_tracked(
     let mut subq_eval = if captures.is_empty() {
         None
     } else {
-        Some(DmlSubqueryEvaluator::new_fresh(
+        Some(env.services.open_fresh(
             &captures,
             txn,
-            &frozen,
-            env.catalog,
-            Some(env.storage),
-            config,
-            inputs.values,
-            inputs.layout,
-            &env.cancel,
-            env.rights.clone(),
-            env.slots,
+            DmlEvaluatorRequest {
+                frozen: &frozen,
+                catalog: env.catalog,
+                storage: Some(env.storage),
+                config,
+                binds: inputs.values,
+                layout: inputs.layout,
+                cancel: &env.cancel,
+                slots: env.slots,
+            },
         )?)
     };
 
@@ -3215,7 +3321,7 @@ fn compile_multi_into(
     binder: &mut Binder<'_>,
     catalog: &crate::catalog::CatalogState,
     config: &dyn BindConfig,
-    output: &crate::rights::FunctionOutput,
+    output: &dyn DefinitionNotes,
 ) -> Result<CompiledMultiInto, DbError> {
     let table = resolve_table_by_name(&into.table, catalog, config)?;
     let target_cols = resolve_target_columns(&table, &into.columns, config)?;
@@ -3291,19 +3397,18 @@ pub(crate) fn try_execute_insert_all(
         | MultiTableInsertAst::Conditional { source, .. } => source,
     };
     let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
-    let (schema, source_rows, deferred) = DmlSubqueryEvaluator::plan_query(
+    let (schema, source_rows, deferred) = env.services.plan_query(DmlSourceQuery {
         txn,
-        &frozen,
-        env.catalog,
+        frozen: &frozen,
+        catalog: env.catalog,
         config,
         binds,
-        effective_layout,
-        env.cancel.clone(),
-        env.rights.clone(),
-        None,
-        None,
-        source_query,
-    )?;
+        layout: effective_layout,
+        cancel: env.cancel.clone(),
+        storage: None,
+        catalog_pin: None,
+        query: source_query,
+    })?;
     let source_rows = match deferred {
         Some(deferred) => trixdb_executor::seqproj::evaluate_deferred_projection(
             env.storage,
@@ -3344,7 +3449,7 @@ pub(crate) fn try_execute_insert_all(
                     &mut binder,
                     env.catalog,
                     config,
-                    &env.rights.output,
+                    env.notes(),
                 )?);
             }
             CompiledPlan::Unconditional(compiled)
@@ -3366,7 +3471,7 @@ pub(crate) fn try_execute_insert_all(
                         &mut binder,
                         env.catalog,
                         config,
-                        &env.rights.output,
+                        env.notes(),
                     )?);
                 }
                 whens.push((cond, compiled));
@@ -3379,7 +3484,7 @@ pub(crate) fn try_execute_insert_all(
                     &mut binder,
                     env.catalog,
                     config,
-                    &env.rights.output,
+                    env.notes(),
                 )?);
             }
             CompiledPlan::Conditional {
@@ -3395,18 +3500,19 @@ pub(crate) fn try_execute_insert_all(
     let mut subq_eval = if captures.is_empty() {
         None
     } else {
-        Some(DmlSubqueryEvaluator::new_fresh(
+        Some(env.services.open_fresh(
             &captures,
             txn,
-            &frozen,
-            env.catalog,
-            Some(env.storage),
-            config,
-            binds,
-            effective_layout,
-            &env.cancel,
-            env.rights.clone(),
-            env.slots,
+            DmlEvaluatorRequest {
+                frozen: &frozen,
+                catalog: env.catalog,
+                storage: Some(env.storage),
+                config,
+                binds,
+                layout: effective_layout,
+                cancel: &env.cancel,
+                slots: env.slots,
+            },
         )?)
     };
 
@@ -3522,7 +3628,7 @@ fn emit_multi_into_row<'a>(
     env: &WriteEnv<'a>,
     target: &CompiledMultiInto,
     source_row: &Row,
-    subq_eval: &mut Option<DmlSubqueryEvaluator<'_>>,
+    subq_eval: &mut Option<Box<dyn DmlSubqueryEval + '_>>,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
     writers: &mut std::collections::BTreeMap<u32, TableWriter<'a>>,
     counts_by_table: &mut std::collections::BTreeMap<u32, u64>,
