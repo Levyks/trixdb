@@ -86,7 +86,7 @@ Record prepare and plan reuse, session isolation, autocommit, result ownership a
 
 ## Running
 
-Run benchmarks from the repository root using the watchdog. Use a new output path per run. Reserve quick mode for smoke checks. The [performance plan](../ROADMAP.md#performance) defines comparison policy and the [qualification grid](../ROADMAP.md#qualification) defines coverage.
+Run benchmarks from the repository root using the watchdog. Use a new output path per run. Reserve quick mode for smoke checks. The [performance plan](../PERFORMANCE.md#decision-rules) defines comparison policy and the [qualification grid](../PERFORMANCE.md#qualification-grid) defines coverage.
 
 ```sh
 python -B review/roadmap/check.py bench 1800 run --locked --release --bin sqlite_vs_trixdb -- --quick --out <unused-absolute-json-path>

@@ -37,6 +37,24 @@ fn main() {
 
 The default facade includes redb. Use `--no-default-features` for the memory-only build. Enable `tns` for Tokio, `tns-smol` for smol or `mysql` for the MySQL listener.
 
+### Selecting MySQL explicitly
+
+`Database::session()` opens a trusted Oracle owner session. For a trusted MySQL session, select the profile at creation. MySQL defaults to autocommit. The profile choice and the optional network listener are independent.
+
+```rust
+use trixdb::{Database, DbError, SessionConfig, Value};
+
+fn main() -> Result<(), DbError> {
+    let db = Database::in_memory()?;
+    let mut session = db.session_with(SessionConfig::mysql())?;
+    session.execute("CREATE TABLE people (id INT PRIMARY KEY)", &[])?;
+    session.execute("INSERT INTO people (id) VALUES (?)", &[Value::Int64(1)])?;
+    Ok(())
+}
+```
+
+See the [MySQL requirements](MYSQL.md), [Oracle requirements](ORACLE.md) and [mixed-dialect contract](ARCHITECTURE.md#shared-database-contract). These describe the target behavior. [Current support](COMPATIBILITY.md) remains under qualification.
+
 ## Builder, transaction guards and typed results
 
 ```rust
@@ -147,11 +165,11 @@ Oracle and MySQL sessions can address the same tables. Stored domains, constrain
 
 ### Persistent storage layouts and migration
 
-New persistent stores default to the single-file layout (`single.redb`, layout id 2), the measured simplest qualifying candidate. Existing stores are never converted implicitly: `Database::open` validates the persisted physical shape, format marker and layout id, then opens legacy file-per-partition stores (`meta.redb`/`chunks`, including marker-only legacy format) in their recorded layout. Mixed, unknown, malformed or ambiguous roots fail closed instead of guessing.
+New persistent stores default to a single redb file (`single.redb`, layout ID 2). Existing file-per-partition stores use `meta.redb` and `chunks`. The default remains provisional pending the [layout and backend comparison](STORAGE.md#layout-and-backend-decision).
 
-Use `Database::builder().layout(StorageLayout::FilePerPartition)` (or `StorageLayout::SingleFile`) to select the layout explicitly. Explicit selection requires an existing store to match that layout and refuses a mismatch without modifying it. The losing grouped 4/16/64 layout prototypes are not compiled into normal builds; they are available only with the non-default `grouped-layouts` diagnostic feature for storage/engine/facade comparisons.
+Use `Database::builder().layout(StorageLayout::FilePerPartition)` or `StorageLayout::SingleFile` for an explicit layout. Grouped layouts are diagnostic experiments behind `grouped-layouts`. Keep backups and use disposable copies while open, migration and recovery are under qualification.
 
-To migrate an existing file-per-partition database explicitly, stop writers and run:
+To exercise migration, stop writers and use an isolated copy with a fresh destination inside a dedicated temporary directory.
 
 ```rust
 let report = trixdb::Database::migrate_layout(
@@ -161,7 +179,7 @@ let report = trixdb::Database::migrate_layout(
 )?;
 ```
 
-Migration snapshots the source into quarantine (leaving it byte-identical), creates a fresh sibling staging directory, copies logical keys in bounded atomic batches, closes and reopens the staged store, verifies exact logical keys/values/lifecycle plus engine catalog loading, and publishes only on success. Nonempty/aliased destinations and verification failures are refused; failures after publication remove or restore the destination. Cut over by opening `migrated-db` (auto-detected single-file); to roll back before accepting writes on the destination, reopen `legacy-db` in its persisted file-per-partition layout. Keep `legacy-db` as the backup once the destination accepts new writes, since those writes are not replayed backward.
+**Migration is experimental.** The current path can publish the destination before engine catalog verification and attempt to remove that directory on failure. Keep other processes away from the destination and never use it for unrelated data. See the [required migration safeguards](STORAGE.md#inspection-and-migration). The original database cannot recover writes accepted only by the migrated copy.
 
 ## Development
 

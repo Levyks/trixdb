@@ -1,52 +1,33 @@
-# TrixDB compatibility support matrix
+# Compatibility and release claims
 
-This matrix is versioned with the repository. The baseline for the entries
-below is the integrated `v2` pre-release tree recorded in
-[ROADMAP.md](ROADMAP.md#current-position). Entries marked **Unverified** are
-explicitly not release-qualified; they must not be read as passes.
+**Pre-release · HOLD.** TrixDB exposes both dialects. Neither has completed live qualification on the current revision. MySQL can be selected explicitly today. Treat primary-dialect readiness as an open engineering requirement. The [roadmap](ROADMAP.md#current-position) tracks the current action.
 
-## Database and protocol profiles
+## Select a profile
 
-| Profile / path | Status | Evidence and minimal reproduction |
+| Entry point | Current behavior | Required evidence |
 |---|---|---|
-| Embedded Oracle frontend (memory and redb, text/prepared, optimized/generic) | Verified locally | `cargo test -p trixdb-engine --test integration`, including the Oracle corpora listed in [CASES.md](crates/trixdb-difftest/CASES.md); TNS loopback tests in `crates/trixdb/tests/network_oracle_rs.rs`.
-| Embedded MySQL frontend (memory and redb, embedded and wire) | Verified locally | `cargo test -p trixdb-engine --test integration` and `crates/trixdb-server-mysql` suites; corpus inputs in `crates/trixdb-difftest/corpus/mysql`.
-| Oracle TNS listener (Tokio and smol runtimes) | Verified locally | `crates/trixdb-server-tns` tests, `network_oracle_rs.rs`, `network_smol_oracle_rs.rs`, `protocol_fuzz.rs`; malformed-frame and hostile-count guards.
-| MySQL wire listener | Verified locally | `crates/trixdb-server-mysql` unit/wire tests and `malformed_execute.rs`; raw malformed EXECUTE bodies return protocol errors while the listener remains healthy.
-| Real Oracle 11g server | **Unverified** — unavailable | Inputs/ledgers: `crates/trixdb-difftest/CASES.md`, `expected-failures.oracle-11.txt`. No reference run has been recorded; expected results were not generated from TrixDB.
-| Real Oracle 23 Free server | **Unverified** — unavailable | Inputs/ledgers: `CASES.md`, `expected-failures.oracle-23.txt`. Reference-server qualification remains open.
-| Real MySQL 8.4 server | **Unverified** — unavailable | Inputs/ledgers: `CASES.md`, `expected-failures.mysql-8.txt`. Reference-server qualification remains open.
-| Real MariaDB server | **Unverified** — unavailable | MariaDB cases are called out separately in `CASES.md`; no reference-server run has been recorded.
+| `Database::session()` | Trusted embedded owner with Oracle defaults | [Oracle SQL, PL/SQL, catalog and transaction contracts](ORACLE.md) |
+| `Database::session_with(SessionConfig::mysql())` | Trusted embedded MySQL profile, autocommit enabled | [MySQL 8.4 language, modes, roles and application workflows](MYSQL.md) |
+| TNS listener | Oracle wire path with Tokio or smol | [TNS and driver matrix](ORACLE.md#tns-clients-and-qualification) |
+| MySQL listener | MySQL protocol path | [Text, binary and application matrix](MYSQL.md#stored-programs-and-protocol) |
+| Both listeners on one store | Shared catalog and transaction engine | [Cross-dialect reads, writes, rights and restart](ARCHITECTURE.md#shared-database-contract) |
 
-## Clients and tools
+Use authenticated login for untrusted callers. Review [listener restrictions](README.md#listener-authentication-and-transport) before exposing a socket. The embedded default does not select an Oracle server version for qualification.
 
-| Client / environment | Status | Evidence or exclusion |
+## What is actually evidenced
+
+The following are local regression entry points, not per-release certifications. Previous local runs are useful for diagnosis. Repeat them at the relevant [checkpoints](AGENTS.md#verification-cadence) on the candidate.
+
+| Surface | Evidence available to reproduce | Still required |
 |---|---|---|
-| `oracle-rs` (workspace TNS client, Tokio and smol) | Verified locally | `network_oracle_rs.rs`, `network_smol_oracle_rs.rs`, `trixdb-server-tns` backend/loopback tests. |
-| `python-oracledb` thin | Harnessed locally; **Unverified** when the Python module is absent | `crates/trixdb/tests/network_python_oracledb.rs` runs the probe and reports a skip when `oracledb` cannot be imported; no reference-server run. |
-| JDBC Thin (`ojdbc11` 23.5.0.24.07) | Harnessed locally; **Unverified** when Java/JDK is absent | `crates/trixdb/tests/network_jdbc.rs`; skips if `javac`/`java` or the driver jar is unavailable. |
-| ODP.NET managed client | Harnessed locally; **Unverified** when .NET/dependency restore is absent | `crates/trixdb/tests/network_dotnet_odp.rs`; local probe directory `crates/trixdb/tests/dotnet_odp`; restore/runtime failures are reported as skips. |
-| OCI, DBeaver, DataGrip, vendor simulator, Java/ORM workflows | **Unverified** — unavailable | Not exercised in this environment; no claim is made. |
+| SQL and storage | [Integration suite](crates/trixdb-sql/tests/integration.rs), [facade tests](crates/trixdb/tests), [recovery tests](crates/trixdb-storage/tests) | Live MySQL 8.4, Oracle 11g and Oracle 23 Free on exact builds. Independent histories and crash matrix |
+| MySQL wire | [Server tests](crates/trixdb-server-mysql/tests), [malformed execute](crates/trixdb-server-mysql/tests/malformed_execute.rs) | Real drivers, captured protocol comparisons, mode changes, reset, binary metadata, stalled clients and migration workflows |
+| Oracle wire | [Tokio](crates/trixdb/tests/network_oracle_rs.rs), [smol](crates/trixdb/tests/network_smol_oracle_rs.rs), [malformed frames](crates/trixdb-server-tns/tests/protocol_fuzz.rs) | Live references, matching driver captures, OCI, interval and LOB paths, hostile-count handling in dependencies |
+| Applications | [Python](crates/trixdb/tests/network_python_oracledb.rs), [JDBC](crates/trixdb/tests/network_jdbc.rs), [.NET](crates/trixdb/tests/network_dotnet_odp.rs) | Record exact client versions, executed cases and environment skips. Complete both dialects' CLI, GUI, simulator and ORM workflows |
+| Builds and distribution | [CI matrix](.github/workflows/architecture.yml), [release tooling](review/release) | Clean dependency reconstruction, Windows and Linux fixture exchange, feature closure, wasm memory execution, package and consumer checks |
 
-## Build and transport targets
+The [case index](crates/trixdb-difftest/CASES.md) and failure ledgers identify comparison inputs. Historical MariaDB fixtures do not qualify MySQL. MariaDB is outside the supported profiles. A matching failure ledger, skipped driver, local golden or deterministic fuzz regression cannot prove vendor equivalence.
 
-| Target / feature set | Status | Minimal reproduction |
-|---|---|---|
-| Native Windows host, workspace default/all features | Verified locally | `python -B review/roadmap/check.py root 1800 test --locked --workspace`; strict Clippy/documented in `ROADMAP.md`.
-| Feature matrix: default, minimal, redb, `tns`, `tns-smol`, `mysql`, all-features | Verified locally | `cargo check --locked -p trixdb ...` per feature set as recorded in `ROADMAP.md`; standalone MySQL uses the vendored pure-Rust `flate2` backend documented in `vendor/opensrv-mysql/PATCHES.md`.
-| `wasm32-unknown-unknown` minimal memory build and smoke | Verified locally | `cargo check --locked -p trixdb --no-default-features --target wasm32-unknown-unknown`; Node memory create/insert/commit/select smoke recorded in `ROADMAP.md`; wall clock uses a JS `Date.now` shim.
-| Native Linux, cross-platform fixture exchange, time-zone/path-encoding matrix | **Unverified** — unavailable | Not exercised in this environment.
-| External `tnswire` high-count Execute allocation inside valid packets; vendored `opensrv-mysql` internal panics | **Known upstream/vendor limits** | Server adapters guard counts/panics (documented in `ROADMAP.md`); upstream/vendor sources remain the long-term fix point.
+## Updating this page
 
-## Precise exclusions and qualification rules
-
-- Embedded differential and golden profiles are not substitutes for running
-  the reference servers: rows marked **Unverified** stay open in the release
-  gate.
-- A skipped client probe is not a pass. Client probes report runtime or
-  dependency skips explicitly in the test output.
-- Malformed-input and protocol fuzz coverage is deterministic in-process
-  coverage with fixed seeds; it is not a long-running external fuzz campaign.
-- Full `cargo package` publish verification is blocked until internal crates
-  are published in dependency order; staged-consumer packaging and package
-  content listing are verified instead.
+Publish one row per qualified profile, platform and client with the tested revision, vendor and driver versions, settings, path, minimal reproduction, artifact digest, explicit limitations and known differences. Link the underlying [inventory and evidence](QUALIFICATION.md#inventory-and-evidence). Keep unassessed surfaces visible. Advance support claims only after the [release gates](QUALIFICATION.md#integrated-release-checks).
