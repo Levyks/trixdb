@@ -1,23 +1,55 @@
-# Production paths to inspect
+# Production paths
 
-Start at `6e61bfe`. The [current assignment](../THROUGH-G20.md) specifies the work. The [70-item record](THROUGH-G20.md) remains authoritative for scope. Use this page to keep the most important traces together across context resets. Replace each open observation with the final route, source revision, removed path and remaining risks as that group lands. Keep it brief.
+Traces at code revision `e115b7c`, from source reading only. **Nothing was compiled or run.** The [work record](THROUGH-G20.md) is authoritative for item status; symbols below are the ones to re-follow during stabilization. Paths are under `crates/`.
 
 ## A. Prepared read and generic query
 
-**Partial at `8f95c0f`.** Both branches still enter through `Database::session_with` → `Session::prepare` → `execute_prepared_inner` → `execute_statement`. A primary-key point read calls `simple_plan::try_execute_direct_point` → `program_exec::execute_primary_key` → `compile_and_execute_plan` → `execute_program` (`PkGet`) → `read_row_bytes_with`. `trixdb_engine::compile_and_execute_plan` calls that same function. Unique-index probes and index ranges still execute inside `simple_plan` because `ProgramOp::UniqueGet` and `IndexRange` have no interpreter. `generic_only` skips the fast path and uses `plan_from_logical_template` or `plan_query` → `build_query_executor`. That function is the only production constructor of the moved operators: `SemiJoinExec`, `ConnectByExec`, `MergeJoinExec`, `IndexedNestedLoopExec` (probe setup is `SqlInlAccess`), `LookupJoinExec`, `HashJoinExec`, `JoinExec`, `UsingCoalesceExec`, `HashAggregateExec`, and `WindowExec`, each a type alias over `trixdb_executor::volcano`. The old `trixdb-sql` `agg`, `join`, `window`, and `connect_by` modules are gone. Filter, scan, sort, and distinct stay in `trixdb-sql` because they still name SQL row access. `StatementEvalGuard::install` pins binds and `RuntimeSlotFrame` for `BoundExpr::eval`, and `VolcanoExpr::eval_row` calls that inherent eval. `simple_plan` is not retired. G16 stays open.
+- **Point and index-range reads.** `Database::session_with` -> `Session::prepare` (`trixdb-sql/src/session/prepared.rs`: parse, `compile_simple_select`, `QueryProgram::compile`, `Validity`) -> `execute_prepared` -> validity rechecked on the pinned cut -> `execute_fast_snapshot` / `execute_fast_txn` -> `simple_plan::try_execute_direct_point` -> `trixdb_executor::execute_program` (`PkGet`/`UniqueGet` under `GuardedChoice`) -> `read_row_bytes_with`. Ranges: `choose_index_range` -> `IndexWalk` -> `SimpleRowDecoder`.
+- **Everything else.** `execute_statement` -> `PreparedQuery::plan` -> `planner/program.rs::QueryProgram` (physical plan compiled once per `PlanKey`) -> `planner/compiled.rs::open_query` -> `trixdb_executor::build_query_executor` -> volcano operators -> `QueryCursor::streaming(..).tracked(..).owned_by(..)`.
+- **Removed.** Per-execution logical-template instantiation, the thread-local evaluation guard, the materializing simple-select path.
+- **Remaining.** `simple_plan.rs`; some shapes planned from the AST each time; lowering still in `trixdb-sql`; `prepare` probes a plan to describe. `program_exec::compile_and_execute_plan` is used by `trixdb-engine` callers only.
 
 ## B. Constrained write and settlement
 
-**Partial at `48bc187`.** `dml.rs`, `upsert.rs`, `constraints.rs`, `ddl.rs`, and the prepared batch in `session/execute.rs` publish and delete rows through `trixdb_executor::publish_visible_row`, `publish_visible_row_with_scratch`, and `remove_visible_row`. In-place UPDATE and the DDL payload rewrites that keep the same key call `rewrite_visible_payload`. Those wrappers call the existing rowstore functions. Triggers, constraints, statement undo, and affected-row counts stay in the `dml.rs` loops. `execute_unified_insert`, `execute_unified_delete`, and `execute_compiled_insert_row` are deleted; they had no caller and skipped that statement pipeline. `Session::commit_outcome` reports `ordinary_commits_durable()`; `TransactionGuard::commit` copies that flag and leaves an ordinary error unsettled so `Drop` rolls back. Unknown outcome and `RecoveryRequired` settle without claiming durability. At `8b50101`, `Session::txn_scope` is `trixdb_core::TxnState`. `enter_implicit_scope`, `enter_explicit_scope`, `end_txn_scope`, and `mark_invalidated` are the production transitions; the old `TxnScope` enum is gone. At `c5e8128`, `Session::savepoint`, `rollback_to_savepoint`, and `release_savepoint` update that name stack before the storage undo image, and `Session::reset` calls `check_usable` so `InDoubt`, `Invalidated`, and `Committing` are not recycled. Statistics snapshots stay beside the names. Caller-owned cursors are not stored on the session. `LanguageState` is still not the session's settings object.
+- `execute_statement` -> `dml::insert_tracked` / `update_tracked` / `delete_tracked` / `merge_tracked` -> `TableWriter` (statement-before, row locks, BEFORE ROW, virtual columns, NOT NULL, CHECK) -> `insert_row_effects_parts` -> `trixdb_executor::publish_visible_row`, `remove_visible_row` or `rewrite_visible_payload` -> rowstore -> AFTER ROW -> `TableWriter::finish` (`verify_written`, `apply_referential_actions`) -> statement-after.
+- `UPDATE`/`DELETE` compile once per cut in `mutation_program.rs::ProgramSlot`. Array `INSERT` uses the same row effects for trigger-free targets.
+- Settlement: `Session::commit_outcome` -> `TxnState::apply_event` -> `CommitSettlement.durable`; `TransactionGuard::commit` copies it. Unknown outcome settles the guard and still returns the error.
+- **Remaining.** `RETURNING` only as PL/SQL `INTO`; a guarded scope can be ended by SQL run through `CALL`.
 
-## C. Persistence and language context
+## C. Persistence and stored definitions
 
-**Partial at `89d2d05`, domain keys later.** `upgrade_catalog_copy` reads `source.live_partition_ids()`, refuses a destination that already has keys, copies every live partition with `for_each_key` after `ensure_partition`, checks key counts and catalog object counts, and commits only then. A failure returns before `dst_txn.commit()`. The source transaction is read-only. `Domain::from_data_type` matches the current `DataType` enum, and `accepts_null_from` is what prepared execution uses for a typed NULL. Assignment goes through `coerce_column` → `CoercionPlan::validate` → `Domain::enforce`, then `mysql_type::enforce`, which builds a `Domain` and calls `enforce` (bool becomes 0/1 on an integer domain; range errors keep the declared spelling). Row, index, and unique-guard encoding call `Domain::canonical_key` (`canonical_column_key` when `ColumnDef.declared` is set). Point probes, index bounds, and indexed nested-loop probes call `convert_probe_declared` / `convert_column_probe`, which end in that same method. Simple-plan filters and binder `normalize_literal` run `Domain::enforce` on the non-column side before `compare_sql_values`. Grouping, distinct, and join hashes call `Domain::hash_grouped` / `eq_grouped`; numeric families still widen through `NumericDomain` so the 2^53 rule stays transitive. G10.A–C stay open. Oracle-definition execution from a MySQL caller is not re-traced in this revision.
+- Create: `ddl.rs` -> `CreationContext::capture` -> `persist_program_unit` / table and view codecs under `[0x22][kind][schema][0][name]` and the catalog keys -> commit -> `CatalogDiff::from_write_buf` publishes.
+- Reopen: `Catalog::load` checks the header, then decodes. MySQL `CALL` -> `plsql::mysql_call_as_block` -> `execute_admitted_block` -> `routine::resolve_callable` -> `RightsContext::enter` -> `with_language(&unit.creation)` -> `parsed_subprogram` compiled once. A function in a MySQL query goes through `routine::call_function`; triggers through `SessionTriggers::run`.
+- Keys and assignment: `values::coerce_column` -> `CoercionPlan` -> `Domain::enforce`; writers and probes -> `Domain::canonical_key`; join and group -> `hash_grouped` / `eq_grouped`. Order and three-valued compare are still `Value::cmp_sql`.
+- **Upgrade.** `upgrade_catalog_copy` copies every live partition verbatim into an empty destination and compares counts. It has no production caller and is not fit for real data.
 
-## D. Public API and both wire paths
+## D. Embedded API and both wire paths
 
-**Partial at `89d2d05`.** `Param::to_owned_bind` and `params!` keep `OwnedBind.null_domain`. MySQL `on_execute` maps each `ParamValue` through `param_value` into `OwnedBind` and calls `Session::execute_prepared_typed`. Simple-plan comparisons fill `ParameterMeta.data_type`, and `check_typed_nulls` rejects a domain that `Domain::accepts_null_from` refuses. `to_owned_value` still drops the domain and is not the prepared path. MySQL `shutdown` stops admission, waits out `grace` before `abort_all`, then polls `active_workers` until the guards drop or a second grace expires. `outstanding_workers` is that remainder. TNS `shutdown` waits on the same counter after `tnswire` returns. A missing MySQL `StreamEvent::Eof` still finishes as an error, not a clean EOF.
+| Step | TNS | MySQL |
+|---|---|---|
+| Authentication | `TrixdbCredentialSource` -> `login_ticket` -> O5LOGON -> `open_session` | `authenticate` -> `verify_mysql_native` -> `Engine::check_lease` (`CREATE SESSION`) -> session opened on first use; initial database applied by `USE` |
+| Execute | claim -> `Workers::admit` (COMMIT/ROLLBACK unqueued) -> `spawn_blocking` -> `Session::run_cancellable` -> `execute` / `execute_batch_cached` | claim -> `run_worker` -> `run_cancellable` -> `execute` / `execute_current` |
+| Fetch and encode | `TypedCursor` -> one `fetch_bounded` per client fetch -> `ColumnEncoder` | `stream_outcome` -> `CreditGate` -> `RowEncoder`; explicit `Eof`/`Failed` |
+| Cancel | claim's own `CancelSignal` (statement) or cursor flag (fetch); an idle break reaches nothing | claim's `CancelSignal`; socket EOF via `relay_socket` |
+| Worker end | `ActiveWorker` in the closure; `TnsHandle::shutdown` | `ActiveWorkerGuard`; `MysqlHandle::shutdown` |
 
-## E. Tools and final reconciliation
+Embedded: `Database` -> `Engine` -> `Session`; `typed::query_*` -> `query_statement_ref`; `fetch_bounded` and `execute_many_stream` bound memory.
 
-**Open.** The harness no longer pools reader and writer latency or sinks in `slow_reader`, `partition_retention_point`, and `long_cursor`. The row fold runs after the timed bracket. Wire writes compare each stored row. `windows`, `linux`, and `allocator_default` are skips, not a second warm run. The measuring thread is `Role::Harness` and is left out of allocator totals. G07.A–D stay open because nothing was measured. G20.A/B are not started past the MySQL channel of depth 2. F1–F4 stay unrecorded. Keep executable verification separate.
+**Remaining.** No LOB locators; MySQL warnings and terminator status limited by `opensrv-mysql`; typed bind metadata not kept past validation; TNS describes raw text while execute renumbers binds (sparse `:2`, `:4` labels may differ); TNS batch errors carry the row only in text.
+
+## E. Dependencies, gaps and deferred checks
+
+Manifest edges against the G08 table:
+
+| Edge | Status |
+|---|---|
+| storage, ir -> core; planner -> core, ir, catalog; executor -> core, ir, rowstore, catalog, storage; rowstore -> core, storage, catalog, ir; frontends -> core, ir, catalog, sqlparser | As specified |
+| catalog -> ir | Forbidden; unused in source, drop with the lockfile regeneration |
+| `trixdb-sql` -> all components and both frontends | Legacy owner of binder, lowering, sessions, DML and PL/SQL |
+| engine -> `trixdb-sql` | Legacy; engine re-exports |
+| servers -> `trixdb-sql`; TNS -> `sqlparser` | Forbidden |
+| facade -> storage | Outside the table |
+
+`trixdb-ir` builds Oracle-numbered errors in `expr/{oracle,json}.rs`. The graph checker was not run, so exception counts in `review/roadmap/graph-exceptions.json` may be stale in either direction.
+
+Deferred to stabilization: every compile, lint and feature build (default, minimal, redb, tns, tns-smol, mysql, all, wasm32); all test binaries including `integration` and `integration_test_support`; driver clients; live reference runs; G07 measurements; the three round lines. Start with the action named in the work record.
