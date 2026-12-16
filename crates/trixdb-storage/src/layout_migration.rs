@@ -25,7 +25,7 @@ use super::kv::{
     FORMAT_MARKER_KEY, KvSnapshot, LEGACY_FORMAT_MARKER_VALUE, OrderedKv, RedbDurability, RedbKv,
     StorageLayout, WriteOp, is_storage_private_key,
 };
-use super::redb_file::read_existing_kv_value;
+use super::redb_file::{read_existing_kv_value, read_existing_kv_value_offline};
 #[cfg(feature = "grouped-layouts")]
 use super::single_file::GroupedRedbKv;
 use super::single_file::SingleFileRedbKv;
@@ -119,7 +119,21 @@ fn storage_error(error: impl std::fmt::Display) -> DbError {
 /// anything and return its recorded layout. A missing or empty root yields
 /// `None`; mixed, unknown or malformed entries are refused rather than guessed.
 pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<StorageLayout>, DbError> {
-    let root = root.as_ref();
+    detect_persistent_layout_impl(root.as_ref(), true)
+}
+
+/// Fast layout detection used by the open path itself. The caller already owns
+/// or is about to open the store read/write, so selecting the marker reader
+/// avoids copying a large store merely to open it. The offline/public path
+/// always uses the read-only private-copy marker reader.
+fn detect_persistent_layout_for_open(root: &Path) -> Result<Option<StorageLayout>, DbError> {
+    detect_persistent_layout_impl(root, false)
+}
+
+fn detect_persistent_layout_impl(
+    root: &Path,
+    offline: bool,
+) -> Result<Option<StorageLayout>, DbError> {
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -160,7 +174,7 @@ pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<Storage
     let has_grouped = names.iter().any(|name| name.starts_with("group-"));
     if has_file_per_partition {
         validate_store_shape(root, StorageLayout::FilePerPartition)?;
-        let recorded = read_fpp_marker_layout(root)?;
+        let recorded = read_fpp_marker_layout(root, offline)?;
         if recorded != StorageLayout::FilePerPartition {
             return Err(DbError::Storage(format!(
                 "persistent store {} records layout id {} ({recorded:?}) in a file-per-partition shape; refusing to open or convert implicitly",
@@ -172,7 +186,8 @@ pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<Storage
     }
     if has_single_file {
         validate_store_shape(root, StorageLayout::SingleFile)?;
-        let recorded = super::single_file::read_layout_file_marker(&root.join("single.redb"))?;
+        let recorded =
+            super::single_file::read_layout_file_marker(&root.join("single.redb"), offline)?;
         if recorded != StorageLayout::SingleFile {
             return Err(DbError::Storage(format!(
                 "persistent store {} records layout id {} ({recorded:?}) in a single-file shape; refusing to open or convert implicitly",
@@ -185,12 +200,13 @@ pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<Storage
     if has_grouped {
         #[cfg(feature = "grouped-layouts")]
         {
-            let layout = super::single_file::detect_grouped_layout(root)?;
+            let layout = super::single_file::detect_grouped_layout(root, offline)?;
             validate_store_shape(root, layout)?;
             return Ok(Some(layout));
         }
         #[cfg(not(feature = "grouped-layouts"))]
         {
+            let _ = offline;
             return Err(DbError::Storage(format!(
                 "persistent store {} uses the diagnostic grouped layout prototype, which is not compiled into this build; enable the grouped-layouts feature to open or migrate it",
                 root.display()
@@ -205,13 +221,21 @@ pub fn detect_persistent_layout(root: impl AsRef<Path>) -> Result<Option<Storage
 
 /// Read the legacy-or-current format marker from a file-per-partition
 /// `meta.redb` without mutating the store.
-fn read_fpp_marker_layout(root: &Path) -> Result<StorageLayout, DbError> {
+fn read_fpp_marker_layout(root: &Path, offline: bool) -> Result<StorageLayout, DbError> {
     let path = root.join("meta.redb");
-    let marker = read_existing_kv_value(
-        &path,
-        "file-per-partition metadata file",
-        &FORMAT_MARKER_KEY,
-    )?;
+    let marker = if offline {
+        read_existing_kv_value_offline(
+            &path,
+            "file-per-partition metadata file",
+            &FORMAT_MARKER_KEY,
+        )?
+    } else {
+        read_existing_kv_value(
+            &path,
+            "file-per-partition metadata file",
+            &FORMAT_MARKER_KEY,
+        )?
+    };
     let Some(bytes) = marker else {
         return Err(DbError::Storage(format!(
             "persistent store {} carries no format marker; refusing to initialize a pre-existing unmarked file",
@@ -301,7 +325,7 @@ pub fn open_persistent_layout_with_durability(
     durability: RedbDurability,
 ) -> Result<Arc<dyn OrderedKv>, DbError> {
     let root = root.as_ref();
-    match detect_persistent_layout(root)? {
+    match detect_persistent_layout_for_open(root)? {
         Some(existing) => {
             if existing != layout {
                 return Err(DbError::Storage(format!(
@@ -325,7 +349,7 @@ pub fn open_persistent_with_default(
     durability: RedbDurability,
 ) -> Result<(Arc<dyn OrderedKv>, StorageLayout), DbError> {
     let root = root.as_ref();
-    match detect_persistent_layout(root)? {
+    match detect_persistent_layout_for_open(root)? {
         Some(layout) => Ok((open_existing_layout_raw(root, layout, durability)?, layout)),
         None => Ok((
             create_layout_raw(root, default_layout, durability)?,

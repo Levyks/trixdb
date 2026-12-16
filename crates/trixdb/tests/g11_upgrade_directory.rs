@@ -145,6 +145,70 @@ fn inspection_is_non_mutating_and_aliases_are_rejected() {
     assert_eq!(directory_bytes(&source), before);
 }
 
+fn set_tree_readonly(root: &Path, readonly: bool) {
+    fn walk(root: &Path, dir: &Path, readonly: bool) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, readonly);
+            }
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let is_dir = path.is_dir();
+                let mode = match (is_dir, readonly) {
+                    (true, true) => 0o500,
+                    (true, false) => 0o700,
+                    (false, true) => 0o400,
+                    (false, false) => 0o600,
+                };
+                permissions.set_mode(mode);
+            }
+            #[cfg(not(unix))]
+            {
+                if path.is_file() {
+                    permissions.set_readonly(readonly);
+                }
+            }
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+    }
+    walk(root, root, readonly);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = std::fs::metadata(root).unwrap().permissions();
+        permissions.set_mode(if readonly { 0o500 } else { 0o700 });
+        std::fs::set_permissions(root, permissions).unwrap();
+    }
+}
+
+#[test]
+fn inspection_and_upgrade_work_on_a_read_only_source_without_writing_it() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("readonly-source");
+    let dest = root.path().join("readonly-upgraded");
+    seed_database(&source);
+    let before = directory_bytes(&source);
+    set_tree_readonly(&source, true);
+    let inspected = Database::inspect_catalog(&source);
+    let upgraded = inspected.and_then(|_| Database::upgrade_catalog(&source, &dest));
+    set_tree_readonly(&source, false);
+    let report = upgraded.expect("read-only source must be inspectable and copyable");
+    assert_eq!(report.table_count, 1);
+    assert_eq!(directory_bytes(&source), before);
+    let db = Database::open(&dest).unwrap();
+    let mut session = db.session().unwrap();
+    let rows = session
+        .query("SELECT id FROM t", &[])
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    assert_eq!(rows[0].values[0], Value::Int64(1));
+}
+
 #[test]
 fn upgrade_rejects_destination_only_partition_data() {
     use trixdb_storage::Storage;

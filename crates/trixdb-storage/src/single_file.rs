@@ -30,7 +30,8 @@ use super::kv::{
     RedbDurability, StorageLayout, Visit, Visitor, WriteOp,
 };
 use super::redb_file::{
-    create_new_redb_file, open_validated_redb, read_existing_kv_value, read_kv_value_if_present,
+    create_new_redb_file, open_validated_redb, read_existing_kv_value,
+    read_existing_kv_value_offline, read_kv_value_if_present,
 };
 
 const META_PREFIX: u8 = 0x00;
@@ -202,8 +203,18 @@ fn validate_group_marker(db: &Database, path: &Path, layout: StorageLayout) -> R
 
 /// Read the marker and layout id of one single/grouped store file without
 /// mutating it (recovery-required files are inspected on a private copy).
-pub(crate) fn read_layout_file_marker(path: &Path) -> Result<StorageLayout, DbError> {
-    let marker = read_existing_kv_value(path, "layout store file", &GROUP_MARKER_KEY)?;
+pub(crate) fn read_layout_file_marker(
+    path: &Path,
+    offline: bool,
+) -> Result<StorageLayout, DbError> {
+    let read = |key: &[u8]| {
+        if offline {
+            read_existing_kv_value_offline(path, "layout store file", key)
+        } else {
+            read_existing_kv_value(path, "layout store file", key)
+        }
+    };
+    let marker = read(&GROUP_MARKER_KEY)?;
     let Some(marker) = marker else {
         return Err(DbError::Storage(format!(
             "store {} carries no layout format marker; refusing to initialize a pre-existing unmarked file",
@@ -216,7 +227,7 @@ pub(crate) fn read_layout_file_marker(path: &Path) -> Result<StorageLayout, DbEr
             path.display()
         )));
     }
-    let stored_layout = read_existing_kv_value(path, "layout store file", &GROUP_LAYOUT_KEY)?;
+    let stored_layout = read(&GROUP_LAYOUT_KEY)?;
     match stored_layout.as_deref() {
         Some([id]) => StorageLayout::from_id(*id).ok_or_else(|| {
             DbError::Storage(format!(
@@ -1135,7 +1146,7 @@ impl SingleFileRedbKv {
 /// Every root entry must be a checked grouped file and group zero must carry
 /// the exact grouped format marker and a supported grouped layout id.
 #[cfg(feature = "grouped-layouts")]
-pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbError> {
+pub(crate) fn detect_grouped_layout(root: &Path, offline: bool) -> Result<StorageLayout, DbError> {
     let mut saw_zero = false;
     let mut saw_any = false;
     for entry in std::fs::read_dir(root).map_err(storage_error)? {
@@ -1180,8 +1191,14 @@ pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbErro
         )));
     }
     let group_zero = root.join("group-0000000000000000.redb");
-    let marker =
-        read_existing_kv_value(&group_zero, "grouped layout group file", &GROUP_MARKER_KEY)?;
+    let read = |key: &[u8]| {
+        if offline {
+            read_existing_kv_value_offline(&group_zero, "grouped layout group file", key)
+        } else {
+            read_existing_kv_value(&group_zero, "grouped layout group file", key)
+        }
+    };
+    let marker = read(&GROUP_MARKER_KEY)?;
     let Some(marker) = marker else {
         return Err(DbError::Storage(format!(
             "store {} carries no grouped layout format marker",
@@ -1194,8 +1211,7 @@ pub(crate) fn detect_grouped_layout(root: &Path) -> Result<StorageLayout, DbErro
             group_zero.display()
         )));
     }
-    let stored_layout =
-        read_existing_kv_value(&group_zero, "grouped layout group file", &GROUP_LAYOUT_KEY)?;
+    let stored_layout = read(&GROUP_LAYOUT_KEY)?;
     match stored_layout.as_deref() {
         Some([id]) => match StorageLayout::from_id(*id) {
             Some(layout)

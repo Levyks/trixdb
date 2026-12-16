@@ -334,3 +334,24 @@ pub(crate) fn read_existing_kv_value(
         }
     }
 }
+
+/// Offline marker read that opens only a private copy of `path` read/write.
+/// The source path itself is opened read-only (or not opened at all), so a
+/// read-only or otherwise write-protected offline source can still be
+/// inspected and validated without any write handle on the source.
+pub(crate) fn read_existing_kv_value_offline(
+    path: &Path,
+    label: &str,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, DbError> {
+    validate_existing_redb_file(path, label)?;
+    let copy = copy_for_validation(path, label)?;
+    let value = {
+        let db = Database::open(&copy.path).map_err(storage_error)?;
+        let value = read_kv_value_if_present(&db, key)?;
+        drop(db);
+        value
+    };
+    drop(copy);
+    Ok(value)
+}

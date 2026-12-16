@@ -564,20 +564,6 @@ fn source_entries(source: &Path) -> Result<Vec<EntryMeta>, DbError> {
             source.display()
         )));
     }
-    #[cfg(feature = "redb")]
-    if trixdb_storage::detect_persistent_layout(source)?.is_none() {
-        return Err(DbError::Storage(format!(
-            "no database at {}",
-            source.display()
-        )));
-    }
-    #[cfg(not(feature = "redb"))]
-    if !source.join("meta.redb").is_file() {
-        return Err(DbError::Storage(format!(
-            "no database at {}",
-            source.display()
-        )));
-    }
     let mut entries = Vec::new();
     collect_entries(source, source, &mut entries)?;
     entries.sort_by(|left, right| left.rel.cmp(&right.rel));
@@ -778,6 +764,12 @@ fn snapshot_source_with_hook<F>(
 where
     F: FnMut(),
 {
+    if trixdb_storage::detect_persistent_layout(source)?.is_none() {
+        return Err(DbError::Storage(format!(
+            "no database at {}",
+            source.display()
+        )));
+    }
     let entries = source_entries(source)?;
     let staging_root = unique_staging_dir(label, &std::env::temp_dir())?;
     let guard = OwnedDir::create(staging_root)?;
