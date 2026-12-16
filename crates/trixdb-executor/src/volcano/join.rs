@@ -9,7 +9,7 @@ use trixdb_ir::spec::JoinType;
 use trixdb_storage::profile::{Phase, timed};
 
 use super::{
-    Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr,
+    Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr, VolcanoShape,
     coerce_key_row, estimate_row_bytes, hash_key_row, key_domains_for_types, key_rows_equal,
 };
 
@@ -911,8 +911,8 @@ fn push_bucket(span_opt: Option<&mut BucketSpan>, next: &mut [u32], row_u32: u32
 }
 
 
-fn split_col_or_lit<'a, E: VolcanoExpr>(
-    expr: &'a E,
+fn split_col_or_lit<'e: 'a, 'a, S: VolcanoShape<'e>>(
+    expr: S,
     left: &'a [Value],
     right: &'a [Value],
 ) -> Option<&'a Value> {
@@ -927,8 +927,8 @@ fn split_col_or_lit<'a, E: VolcanoExpr>(
     }
 }
 
-fn eval_split_truth<E: VolcanoExpr>(
-    expr: &E,
+fn eval_split_truth<'e, E: VolcanoExpr>(
+    expr: E::Shape<'e>,
     left: &[Value],
     right: &[Value],
 ) -> Result<SplitTruth, DbError> {
@@ -943,11 +943,11 @@ fn eval_split_truth<E: VolcanoExpr>(
         }));
     }
     if let Some((left_expr, right_expr)) = expr.logical_and() {
-        let left_truth = eval_split_truth(left_expr, left, right)?;
+        let left_truth = eval_split_truth::<E>(left_expr, left, right)?;
         if left_truth == SplitTruth::Fallback {
             return Ok(SplitTruth::Fallback);
         }
-        let right_truth = eval_split_truth(right_expr, left, right)?;
+        let right_truth = eval_split_truth::<E>(right_expr, left, right)?;
         if right_truth == SplitTruth::Fallback {
             return Ok(SplitTruth::Fallback);
         }
@@ -958,11 +958,11 @@ fn eval_split_truth<E: VolcanoExpr>(
         });
     }
     if let Some((left_expr, right_expr)) = expr.logical_or() {
-        let left_truth = eval_split_truth(left_expr, left, right)?;
+        let left_truth = eval_split_truth::<E>(left_expr, left, right)?;
         if left_truth == SplitTruth::Fallback {
             return Ok(SplitTruth::Fallback);
         }
-        let right_truth = eval_split_truth(right_expr, left, right)?;
+        let right_truth = eval_split_truth::<E>(right_expr, left, right)?;
         if right_truth == SplitTruth::Fallback {
             return Ok(SplitTruth::Fallback);
         }
@@ -1339,7 +1339,7 @@ impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
                     return Ok(true);
                 }
                 Some(pred) => {
-                    match eval_split_truth(pred, self.left_scratch.values(), &right.values)? {
+                    match eval_split_truth::<E>(pred.shape(), self.left_scratch.values(), &right.values)? {
                         SplitTruth::Bool(false) | SplitTruth::Null => continue,
                         SplitTruth::Bool(true) => {
                             Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
@@ -1415,7 +1415,7 @@ impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
                 let right = &right_rows[right_index];
                 let accept = match residual {
                     None => true,
-                    Some(pred) => match eval_split_truth(pred, &left_row.values, &right.values)? {
+                    Some(pred) => match eval_split_truth::<E>(pred.shape(), &left_row.values, &right.values)? {
                         SplitTruth::Bool(b) => b,
                         SplitTruth::Null => false,
                         SplitTruth::Fallback => {
@@ -1544,7 +1544,7 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
                         values.extend_from_slice(inner);
                         Ok(true)
                     }
-                    Some(pred) => match eval_split_truth(pred, values, inner)? {
+                    Some(pred) => match eval_split_truth::<E>(pred.shape(), values, inner)? {
                         SplitTruth::Bool(false) | SplitTruth::Null => Ok(false),
                         SplitTruth::Bool(true) => {
                             values.extend_from_slice(inner);
