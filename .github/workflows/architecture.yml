@@ -5,6 +5,11 @@ on:
   push:
   pull_request:
 
+env:
+  # Single source of the immutable wire-library pin shared by every job.
+  TNSWIRE_REPOSITORY: Levyks/tnswire
+  TNSWIRE_SHA: 166f3fdad39368161eda5b94521ee77e22ac4a3e
+
 jobs:
   graph:
     runs-on: ubuntu-latest
@@ -14,15 +19,16 @@ jobs:
           path: trixdb
           # The exception ratchet compares against committed history.
           fetch-depth: 0
-      # The workspace depends on the sibling checkout at ../tnswire.
+      # The workspace depends on the clean sibling checkout at ../tnswire.
       - uses: actions/checkout@v4
         with:
-          repository: Levyks/tnswire
-          ref: b80b4617d590c49cea44458c291b5d900126369d
+          repository: ${{ env.TNSWIRE_REPOSITORY }}
+          ref: ${{ env.TNSWIRE_SHA }}
           path: tnswire
-      - name: Apply the verified tnswire patch
-        working-directory: trixdb
-        run: git -C ../tnswire apply patches/tnswire.patch
+      - name: Verify clean tnswire pin
+        run: |
+          test "$(git -C tnswire rev-parse HEAD)" = "$TNSWIRE_SHA"
+          test -z "$(git -C tnswire status --porcelain)"
       - name: Add the wasm target
         run: rustup target add wasm32-unknown-unknown
       - name: Checker self-test
@@ -52,12 +58,13 @@ jobs:
           path: trixdb
       - uses: actions/checkout@v4
         with:
-          repository: Levyks/tnswire
-          ref: b80b4617d590c49cea44458c291b5d900126369d
+          repository: ${{ env.TNSWIRE_REPOSITORY }}
+          ref: ${{ env.TNSWIRE_SHA }}
           path: tnswire
-      - name: Apply the verified tnswire patch
-        working-directory: trixdb
-        run: git -C ../tnswire apply patches/tnswire.patch
+      - name: Verify clean tnswire pin
+        run: |
+          test "$(git -C tnswire rev-parse HEAD)" = "$TNSWIRE_SHA"
+          test -z "$(git -C tnswire status --porcelain)"
       - name: Add the wasm target
         run: rustup target add wasm32-unknown-unknown
       - name: Build the facade under this feature set
@@ -72,12 +79,13 @@ jobs:
           path: trixdb
       - uses: actions/checkout@v4
         with:
-          repository: Levyks/tnswire
-          ref: b80b4617d590c49cea44458c291b5d900126369d
+          repository: ${{ env.TNSWIRE_REPOSITORY }}
+          ref: ${{ env.TNSWIRE_SHA }}
           path: tnswire
-      - name: Apply the verified tnswire patch
-        working-directory: trixdb
-        run: git -C ../tnswire apply patches/tnswire.patch
+      - name: Verify clean tnswire pin
+        run: |
+          test "$(git -C tnswire rev-parse HEAD)" = "$TNSWIRE_SHA"
+          test -z "$(git -C tnswire status --porcelain)"
       - name: Facade surface
         working-directory: trixdb
         run: cargo test --locked -p trixdb --test g08_facade_surface
