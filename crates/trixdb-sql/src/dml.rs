@@ -836,7 +836,7 @@ pub(crate) fn insert_tracked(
     inputs: crate::params::BindInputs<'_>,
     insert: &Insert,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
-) -> Result<(u32, u64), DbError> {
+) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
     let live_catalog = env.live_catalog;
@@ -895,6 +895,9 @@ pub(crate) fn insert_tracked(
     let mut writer = TableWriter::new(env, std::sync::Arc::clone(&table))?;
     writer.before_statement(txn, TriggerEvent::Insert, &[])?;
     let mut affected = 0u64;
+    // Source rows that found or made a row, and those that changed one.
+    let mut matched = 0u64;
+    let mut changed_rows = 0u64;
     for (row_number, input) in rows.into_iter().enumerate() {
         // Cooperative cancellation + executor fairness in long batches (G):
         // the loop body is effectively synchronous — its awaits resolve
@@ -944,7 +947,11 @@ pub(crate) fn insert_tracked(
             if let (Some(out), Some(image)) = (returned, &updated) {
                 return_row(out, &returning, image)?;
             }
+            matched += 1;
             if let Some(changed) = applied {
+                if updated.is_some() {
+                    changed_rows += 1;
+                }
                 // INSERT IGNORE skipping a conflicting row is a warning.
                 if changed == 0 && matches!(upsert, crate::upsert::Upsert::Ignore) {
                     sequence_currval.warnings = sequence_currval.warnings.saturating_add(1);
@@ -958,12 +965,24 @@ pub(crate) fn insert_tracked(
             return_row(out, &returning, &row)?;
         }
         affected += 1;
+        // A replaced row was already counted as matched by its conflict rule.
+        if upsert.is_none() {
+            matched += 1;
+        }
+        changed_rows += 1;
     }
     // Deferred checks and statement triggers are not row failures.
     env.clear_row();
     writer.finish(txn, env)?;
     writer.after_statement(txn, TriggerEvent::Insert, &[])?;
-    Ok((table.id, affected))
+    Ok((
+        table.id,
+        DmlCounts {
+            affected,
+            matched,
+            changed: changed_rows,
+        },
+    ))
 }
 
 /// DML statement counts (G17.C): matched rows versus rows actually changed
@@ -2861,7 +2880,7 @@ pub(crate) fn merge_tracked(
     inputs: crate::params::BindInputs<'_>,
     merge: &Merge,
     sequence_currval: &mut crate::seqproj::SequenceCurrval,
-) -> Result<(u32, u64), DbError> {
+) -> Result<(u32, DmlCounts), DbError> {
     if merge.clauses.is_empty() {
         return Err(DbError::Syntax("MERGE requires a WHEN clause".into()));
     }
@@ -3150,6 +3169,8 @@ pub(crate) fn merge_tracked(
     }
 
     let mut affected = 0u64;
+    // Updated rows whose image did not change are matched but not changed.
+    let mut unchanged = 0u64;
     let mut events = Vec::new();
     let mut assigned_columns = Vec::new();
     for clause in &clauses {
@@ -3293,6 +3314,9 @@ pub(crate) fn merge_tracked(
                         if let Some(out) = returned {
                             return_row(out, &returning, &stored)?;
                         }
+                        if stored == old_values {
+                            unchanged += 1;
+                        }
                     }
                     affected += 1;
                     break;
@@ -3429,7 +3453,14 @@ pub(crate) fn merge_tracked(
     for event in &events {
         writer.after_statement(txn, *event, &assigned_columns)?;
     }
-    Ok((table.id, affected))
+    Ok((
+        table.id,
+        DmlCounts {
+            affected,
+            matched: affected,
+            changed: affected - unchanged,
+        },
+    ))
 }
 
 struct MultiTableIntoAst {

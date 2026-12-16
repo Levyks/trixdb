@@ -1964,7 +1964,11 @@ impl Session {
                     &layout,
                     &mut first_generated,
                 ) {
-                    Ok(affected) => affected_total = affected,
+                    // Plain inserts: every row is matched and changed.
+                    Ok(affected) => {
+                        affected_total = affected;
+                        counts_total = Some((affected, affected));
+                    }
                     Err(batch_failure) => failure = Some(batch_failure),
                 }
             } else {
@@ -2490,7 +2494,11 @@ impl Session {
                 .ok_or_else(|| DbError::Internal("multitable insert expected".into()))?;
                 stat_churn_out.extend(churn);
                 return Ok((
-                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Write {
+                        affected,
+                        matched: Some(affected),
+                        changed: Some(affected),
+                    }),
                     Vec::new(),
                 ));
             }
@@ -2772,7 +2780,7 @@ impl Session {
                 ))
             }
             Statement::Insert(statement) => {
-                let (table_id, affected) = insert_tracked(
+                let (table_id, counts) = insert_tracked(
                     txn,
                     &write_env,
                     config,
@@ -2781,9 +2789,13 @@ impl Session {
                     sequence_currval,
                 )?;
                 give_back(env, returned, &returned_schema);
-                stat_churn_out.push((table_id, affected));
+                stat_churn_out.push((table_id, counts.affected));
                 Ok((
-                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Write {
+                        affected: counts.affected,
+                        matched: Some(counts.matched),
+                        changed: Some(counts.changed),
+                    }),
                     Vec::new(),
                 ))
             }
@@ -2829,7 +2841,7 @@ impl Session {
                 ))
             }
             Statement::Merge(merge) => {
-                let (table_id, affected) = crate::dml::merge_tracked(
+                let (table_id, counts) = crate::dml::merge_tracked(
                     txn,
                     &write_env,
                     config,
@@ -2838,9 +2850,13 @@ impl Session {
                     sequence_currval,
                 )?;
                 give_back(env, returned, &returned_schema);
-                stat_churn_out.push((table_id, affected));
+                stat_churn_out.push((table_id, counts.affected));
                 Ok((
-                    StatementOutput::Done(DoneOutput::Affected(affected)),
+                    StatementOutput::Done(DoneOutput::Write {
+                        affected: counts.affected,
+                        matched: Some(counts.matched),
+                        changed: Some(counts.changed),
+                    }),
                     Vec::new(),
                 ))
             }
