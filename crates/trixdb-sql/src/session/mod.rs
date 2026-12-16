@@ -373,6 +373,7 @@ impl Engine {
             txn_generation: 0,
             text_cache: TextCache::new(),
             returning: None,
+            function_output: Arc::default(),
             instrumentation: std::sync::Arc::new(crate::controls::PlanInstrumentation::new()),
             pending_stat_churn: std::collections::BTreeMap::new(),
             saved_stat_churn: None,
@@ -909,6 +910,7 @@ pub struct Session {
     /// Present while a PL/SQL `RETURNING ... INTO` statement runs: the rows it
     /// returns.
     pub(super) returning: Option<Vec<trixdb_core::Row>>,
+    pub(super) function_output: Arc<crate::rights::FunctionOutput>,
     pub(super) instrumentation: std::sync::Arc<crate::controls::PlanInstrumentation>,
     /// Uncommitted per-table write counts in this transaction, flushed to the
     /// shared `StatisticsStore` only inside `CommitCompletion`.

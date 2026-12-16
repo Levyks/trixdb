@@ -42,6 +42,10 @@ pub(crate) trait TriggerDriver {
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
     ) -> Result<Option<Vec<(String, Value)>>, DbError>;
+
+    /// Make values the firing statement allocated visible to `CURRVAL` in the
+    /// bodies run from now on.
+    fn observe_sequences(&self, allocated: HashMap<u32, i64>);
 }
 
 type Triggers = Vec<(Arc<TriggerHeader>, Arc<ProgramUnitDef>)>;
@@ -129,6 +133,13 @@ impl<'a> TableTriggers<'a> {
             driver,
             list: Arc::clone(list),
         }))
+    }
+
+    pub(crate) fn observe_sequences(&self, currval: &mut crate::seqproj::SequenceCurrval) {
+        let allocated = currval.take_fresh();
+        if !allocated.is_empty() {
+            self.driver.observe_sequences(allocated);
+        }
     }
 
     fn matches(

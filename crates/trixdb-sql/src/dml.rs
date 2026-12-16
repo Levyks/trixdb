@@ -313,6 +313,13 @@ impl<'a> TableWriter<'a> {
         &self.table
     }
 
+    /// Call once a row's sequence values are allocated, before its triggers.
+    pub(crate) fn observe_sequences(&self, currval: &mut crate::seqproj::SequenceCurrval) {
+        if let Some(triggers) = &self.triggers {
+            triggers.observe_sequences(currval);
+        }
+    }
+
     pub(crate) fn before_statement(
         &self,
         txn: &mut Transaction,
@@ -714,6 +721,41 @@ pub(crate) fn acquire_dml_row_lock(
     Ok(())
 }
 
+/// One source row of an INSERT, not yet or already evaluated.
+enum PendingRow {
+    Exprs(Vec<ValuesCell>),
+    Cells(Vec<InputCell>),
+}
+
+/// Evaluate one `VALUES` row, allocating the sequences it references.
+fn values_row(
+    storage: &Storage,
+    catalog: &crate::catalog::CatalogState,
+    row: Vec<ValuesCell>,
+    sequence_currval: &mut crate::seqproj::SequenceCurrval,
+) -> Result<Vec<InputCell>, DbError> {
+    let exprs: Vec<BoundExpr> = row
+        .iter()
+        .filter_map(|cell| match cell {
+            ValuesCell::Expr(expr) => Some(expr.clone()),
+            ValuesCell::Default => None,
+        })
+        .collect();
+    let materialized =
+        crate::seqproj::allocate_for_row_exprs(storage, catalog, &exprs, sequence_currval)?;
+    let empty = Row::new(Vec::new());
+    let mut values = materialized.iter();
+    row.iter()
+        .map(|cell| match cell {
+            ValuesCell::Default => Ok(InputCell::DefaultKeyword),
+            ValuesCell::Expr(_) => {
+                let expr = values.next().expect("one materialized per expr");
+                Ok(InputCell::Supplied(expr.eval(&empty, None)?))
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn insert_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
@@ -744,45 +786,13 @@ pub(crate) fn insert_tracked(
         env.cancel.clone(),
         env.rights.clone(),
     )?;
-    // VALUES expressions evaluate here — once per row at the async boundary —
-    // so sequence references allocate exactly once per inserted row in
-    // first-use order (Q2.2). INSERT SELECT rows arrive already evaluated by
-    // the deferred projection of their source query.
-    let rows: Vec<Vec<InputCell>> = match input_rows {
-        InsertInputRows::Values(rows) => rows,
-        InsertInputRows::Exprs(rows) => {
-            let empty_row = Row::new(Vec::new());
-            let mut out = Vec::with_capacity(rows.len());
-            for (row_number, row) in rows.into_iter().enumerate() {
-                env.note_row(row_number);
-                let exprs: Vec<crate::expr::BoundExpr> = row
-                    .iter()
-                    .filter_map(|cell| match cell {
-                        ValuesCell::Expr(expr) => Some(expr.clone()),
-                        ValuesCell::Default => None,
-                    })
-                    .collect();
-                let materialized = crate::seqproj::allocate_for_row_exprs(
-                    storage,
-                    catalog,
-                    &exprs,
-                    sequence_currval,
-                )?;
-                let mut expr_iter = materialized.iter();
-                let mut cells = Vec::with_capacity(row.len());
-                for cell in &row {
-                    match cell {
-                        ValuesCell::Default => cells.push(InputCell::DefaultKeyword),
-                        ValuesCell::Expr(_) => {
-                            let expr = expr_iter.next().expect("one materialized per expr");
-                            cells.push(InputCell::Supplied(expr.eval(&empty_row, None)?));
-                        }
-                    }
-                }
-                out.push(cells);
-            }
-            out
-        }
+    // VALUES expressions evaluate in the row loop, so sequence references
+    // allocate once per row, in row order, before that row's triggers (Q2.2).
+    // INSERT SELECT rows arrive already evaluated by the deferred projection of
+    // their source query.
+    let rows: Vec<PendingRow> = match input_rows {
+        InsertInputRows::Values(rows) => rows.into_iter().map(PendingRow::Cells).collect(),
+        InsertInputRows::Exprs(rows) => rows.into_iter().map(PendingRow::Exprs).collect(),
     };
 
     let needs_rowid = program.needs_rowid;
@@ -844,8 +854,13 @@ pub(crate) fn insert_tracked(
             }
             None => None,
         };
+        let input = match input {
+            PendingRow::Cells(cells) => cells,
+            PendingRow::Exprs(row) => values_row(storage, catalog, row, sequence_currval)?,
+        };
         let mut row = program
             .prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
+        writer.observe_sequences(sequence_currval);
         writer.before_insert(txn, &mut row)?;
         if let Some(upsert) = &upsert {
             let partition =
@@ -1664,6 +1679,7 @@ pub(crate) fn update_tracked(
                 eval_row.values[*column_idx] = coerced;
             }
         }
+        writer.observe_sequences(sequence_currval);
         let stored = writer.update(
             txn,
             env,
@@ -3113,6 +3129,7 @@ pub(crate) fn merge_tracked(
                         false
                     };
 
+                    writer.observe_sequences(sequence_currval);
                     if should_delete {
                         writer.delete(txn, t_loc.partition, t_loc.key.clone(), &old_values)?;
                     } else {
@@ -3244,6 +3261,7 @@ pub(crate) fn merge_tracked(
                     rowid,
                     sequence_currval,
                 )?;
+                writer.observe_sequences(sequence_currval);
                 writer.before_insert(txn, &mut new_row)?;
                 writer.insert(txn, env, &new_row)?;
                 affected += 1;
@@ -3873,6 +3891,7 @@ fn emit_multi_into_row<'a>(
     let writer = writers
         .get_mut(&table.id)
         .expect("opened before the first row");
+    writer.observe_sequences(sequence_currval);
     writer.before_insert(txn, &mut new_row)?;
     writer.insert(txn, env, &new_row)?;
     *counts_by_table.entry(table.id).or_insert(0) += 1;

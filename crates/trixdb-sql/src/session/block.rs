@@ -47,6 +47,16 @@ impl Session {
         self.execute_block(sql, binds)
     }
 
+    /// Whether `name` is a stored procedure, function or package member as
+    /// this session resolves it.
+    pub(super) fn names_stored_unit(&self, name: &str) -> bool {
+        let catalog = self
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        crate::routine::resolve_callable(&catalog, &self.language.schema, name).is_some()
+    }
+
     pub(super) fn execute_block(
         &mut self,
         sql: &str,
@@ -223,6 +233,9 @@ impl PlsqlHost for SessionHost<'_> {
     }
 
     fn dbms_output(&mut self) -> &mut DbmsOutputBuffer {
+        self.session
+            .function_output
+            .drain_into(&mut self.session.dbms_output);
         &mut self.session.dbms_output
     }
 

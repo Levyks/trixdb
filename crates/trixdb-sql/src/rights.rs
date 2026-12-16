@@ -30,7 +30,7 @@
 //! and the names of another.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sqlparser::ast::Statement;
 use trixdb_core::{DbError, Dialect};
@@ -302,6 +302,35 @@ pub struct RightsContext {
     /// The objects of the statement's catalog cut with the users, roles and
     /// grants current when the statement was authorized.
     pub(crate) security: Arc<CatalogState>,
+    /// Where `DBMS_OUTPUT` of functions called from queries goes: the
+    /// session's, shared by every context derived from its statements.
+    pub(crate) output: Arc<FunctionOutput>,
+}
+
+/// `DBMS_OUTPUT` written by stored functions called from SQL, held until the
+/// session next reads or merges its buffer. A function may run while a cursor
+/// is fetched, after its statement returned.
+#[derive(Debug, Default)]
+pub struct FunctionOutput(Mutex<Vec<crate::plsql::DbmsOutputBuffer>>);
+
+impl FunctionOutput {
+    pub(crate) fn deliver(&self, written: crate::plsql::DbmsOutputBuffer) {
+        if written.is_empty() {
+            return;
+        }
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(written);
+    }
+
+    /// Append everything delivered to `buffer`, under its limits.
+    pub(crate) fn drain_into(&self, buffer: &mut crate::plsql::DbmsOutputBuffer) {
+        let pending = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for written in pending {
+            buffer.absorb(written);
+        }
+    }
 }
 
 impl RightsContext {
@@ -313,6 +342,7 @@ impl RightsContext {
         Arc::new(Self {
             rights: EffectiveRights::caller(None, false, false),
             security: catalog,
+            output: Arc::default(),
         })
     }
 
@@ -321,6 +351,7 @@ impl RightsContext {
         Arc::new(Self {
             rights: self.rights.definer(owner, &self.security),
             security: Arc::clone(&self.security),
+            output: Arc::clone(&self.output),
         })
     }
 
@@ -333,6 +364,7 @@ impl RightsContext {
                 .definer(owner, &self.security)
                 .with_language(creation),
             security: Arc::clone(&self.security),
+            output: Arc::clone(&self.output),
         })
     }
 
@@ -348,6 +380,7 @@ impl RightsContext {
         Ok(Arc::new(Self {
             rights,
             security: Arc::clone(&self.security),
+            output: Arc::clone(&self.output),
         }))
     }
 
@@ -386,6 +419,7 @@ impl RightsContext {
         Ok(Arc::new(Self {
             rights,
             security: Arc::clone(&self.security),
+            output: Arc::clone(&self.output),
         }))
     }
 }

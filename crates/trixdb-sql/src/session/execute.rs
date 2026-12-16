@@ -172,6 +172,13 @@ struct SessionTriggers<'a, 'e> {
 }
 
 impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
+    fn observe_sequences(&self, allocated: std::collections::HashMap<u32, i64>) {
+        let mut nested = self.env.nested.borrow_mut();
+        for (sequence, value) in allocated {
+            nested.sequence_currval.insert(sequence, value);
+        }
+    }
+
     fn run(
         &self,
         txn: &mut Transaction,
@@ -446,6 +453,13 @@ impl Session {
             && let Some(execution) = self.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
+        }
+        // A stored unit keeps its own language: the MySQL caller only names it.
+        if matches!(self.language.dialect, trixdb_core::Dialect::MySql)
+            && let Some((block, callee)) = crate::plsql::mysql_call_as_block(sql)
+            && self.names_stored_unit(&callee)
+        {
+            return self.execute_admitted_block(&block, binds, Some(callee));
         }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         let result = self.execute_parsed_core_with(
@@ -1220,6 +1234,7 @@ impl Session {
                 self.returning = Some(nested.returning.take().unwrap_or_default());
             }
             nested.merge_into(&mut self.dbms_output, &mut self.sequence_currval);
+            self.function_output.drain_into(&mut self.dbms_output);
             let result = result.and_then(|value| {
                 if is_read_committed {
                     let txn = self.txn.as_mut().expect("transaction ensured");
