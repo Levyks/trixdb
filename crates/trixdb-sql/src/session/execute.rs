@@ -143,6 +143,9 @@ pub(crate) struct NestedState {
     sequence_currval: crate::seqproj::SequenceCurrval,
     /// `CURRVAL` as the session had it when the statement started.
     seeded: std::collections::HashMap<u32, i64>,
+    /// Present when the caller of the running statement wants its `RETURNING`
+    /// rows, which it then holds.
+    returning: Option<Vec<Row>>,
 }
 
 impl NestedState {
@@ -201,6 +204,13 @@ struct SessionTriggers<'a, 'e> {
 }
 
 impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
+    fn observe_sequences(&self, allocated: std::collections::HashMap<u32, i64>) {
+        let mut nested = self.env.nested.borrow_mut();
+        for (sequence, value) in allocated {
+            nested.sequence_currval.insert(sequence, value);
+        }
+    }
+
     fn run(
         &self,
         txn: &mut Transaction,
@@ -374,6 +384,14 @@ impl crate::plsql::PlsqlHost for TriggerHost<'_, '_> {
         }
     }
 
+    fn execute_returning(&mut self, sql: &str, binds: &[Value]) -> Result<Vec<Row>, DbError> {
+        let outer = self.env.nested.borrow_mut().returning.replace(Vec::new());
+        let executed = self.execute_sql(sql, binds);
+        let rows = std::mem::replace(&mut self.env.nested.borrow_mut().returning, outer);
+        executed?;
+        Ok(rows.unwrap_or_default())
+    }
+
     fn dbms_output(&mut self) -> &mut crate::plsql::DbmsOutputBuffer {
         &mut self.output
     }
@@ -467,6 +485,13 @@ impl Session {
             && let Some(execution) = self.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
+        }
+        // A stored unit keeps its own language: the MySQL caller only names it.
+        if matches!(self.language.dialect, trixdb_core::Dialect::MySql)
+            && let Some((block, callee)) = crate::plsql::mysql_call_as_block(sql)
+            && self.names_stored_unit(&callee)
+        {
+            return self.execute_admitted_block(&block, binds, Some(callee));
         }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         let result = self.execute_parsed_core_with(
@@ -637,7 +662,10 @@ impl Session {
     ) -> Result<PreparedExecution<'b>, DbError> {
         use std::borrow::Cow;
         if !self.instrumentation.controls.disable_cache {
-            if let Some((parsed, text, norm_binds)) = self.text_cache.probe_with_binds(sql) {
+            if let Some((parsed, text, norm_binds)) = self
+                .text_cache
+                .probe_with_binds(sql, super::prepared::parse_language(&self.language))
+            {
                 self.instrumentation
                     .stats
                     .count(&self.instrumentation.stats.parse_cache_hits, 1);
@@ -667,12 +695,19 @@ impl Session {
                 )
             {
                 self.repair_pending_statement()?;
-                let (parsed, norm_text) = if let Some(hit) = self.text_cache.probe_norm(&norm_sql) {
+                let (parsed, norm_text) = if let Some(hit) = self
+                    .text_cache
+                    .probe_norm(&norm_sql, super::prepared::parse_language(&self.language))
+                {
                     hit
                 } else {
                     let parsed = Arc::new(crate::parser::parse_statement(&norm_sql, self.language.dialect)?);
                     let text = if parsed.account.is_none() {
-                        self.text_cache.insert_norm(&norm_sql, &parsed)
+                        self.text_cache.insert_norm(
+                            &norm_sql,
+                            super::prepared::parse_language(&self.language),
+                            &parsed,
+                        )
                     } else {
                         Arc::from(norm_sql.as_str())
                     };
@@ -681,7 +716,13 @@ impl Session {
                 let nb: Arc<[Value]> = Arc::from(norm_binds.clone());
                 if parsed.account.is_none() {
                     self.text_cache
-                        .insert_normalized_exact(sql, Arc::clone(&norm_text), &parsed, nb);
+                        .insert_normalized_exact(
+                            sql,
+                            super::prepared::parse_language(&self.language),
+                            Arc::clone(&norm_text),
+                            &parsed,
+                            nb,
+                        );
                 }
                 return Ok((norm_text, parsed, Cow::Owned(norm_binds)));
             }
@@ -701,7 +742,9 @@ impl Session {
         // and no string copies. Repair and bind validation below run
         // regardless of hits.
         if !self.instrumentation.controls.disable_cache
-            && let Some((parsed, text)) = self.text_cache.probe(sql)
+            && let Some((parsed, text)) = self
+                .text_cache
+                .probe(sql, super::prepared::parse_language(&self.language))
         {
             self.instrumentation
                 .stats
@@ -1182,6 +1225,7 @@ impl Session {
             } else {
                 NestedState::default()
             });
+            nested.borrow_mut().returning = self.returning.is_some().then(Vec::new);
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
@@ -1223,9 +1267,12 @@ impl Session {
                 outcome
             };
             // Output and allocated values stay even when the statement failed.
-            nested
-                .into_inner()
-                .merge_into(&mut self.dbms_output, &mut self.sequence_currval);
+            let mut nested = nested.into_inner();
+            if self.returning.is_some() {
+                self.returning = Some(nested.returning.take().unwrap_or_default());
+            }
+            nested.merge_into(&mut self.dbms_output, &mut self.sequence_currval);
+            self.function_output.drain_into(&mut self.dbms_output);
             let result = result.and_then(|value| {
                 if is_read_committed {
                     let txn = self.txn.as_mut().expect("transaction ensured");
@@ -1891,6 +1938,7 @@ impl Session {
             let insert_ast = match &stmt.inner.parsed.statement {
                 Statement::Insert(insert)
                     if batch_insert_eligible(insert)
+                        && insert.returning.is_none()
                         && !insert_target_triggered(
                             &pinned,
                             &self.language,
@@ -2155,7 +2203,7 @@ impl Session {
                         &mut constraints,
                         Some(&mut write_scratch),
                     )?;
-                    constraints.finish(txn, &cancel)
+                    constraints.verify_written(txn)
                 })();
                 match row_result {
                     Ok(()) => {
@@ -2211,7 +2259,7 @@ impl Session {
                 // Each row of an array insert is its own statement.
                 .and_then(|()| {
                     let txn = self.txn.as_mut().expect("batch transaction ensured");
-                    constraints.finish(txn, &cancel)
+                    constraints.verify_written(txn)
                 });
             match row_result {
                 Ok(()) => {
@@ -2387,6 +2435,13 @@ impl Session {
         // pay for it. Writes the statement itself performs never feed back
         // into its scans.
         let triggers = SessionTriggers { env, authorized };
+        // Taken, so that statements triggers run do not add to it.
+        let returned = env
+            .nested
+            .borrow_mut()
+            .returning
+            .take()
+            .map(std::cell::RefCell::new);
         let write_env = crate::dml::WriteEnv {
             storage: &engine.inner.storage,
             catalog: catalog_state,
@@ -2398,6 +2453,9 @@ impl Session {
             triggers: Some(&triggers),
             fault_row: (env.trigger_depth.get() == 0).then_some(&env.fault_row),
             rights: authorized.context(),
+            engine_id: engine.inner.engine_id,
+            slots: env.slots,
+            returning: returned.as_ref(),
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -2736,6 +2794,7 @@ impl Session {
                     statement,
                     sequence_currval,
                 )?;
+                give_back(env, returned);
                 stat_churn_out.push((table_id, affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
@@ -2749,8 +2808,10 @@ impl Session {
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
+                    &parsed.write_program,
                     sequence_currval,
                 )?;
+                give_back(env, returned);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -2768,7 +2829,9 @@ impl Session {
                     config,
                     crate::params::BindInputs::new(binds, &parsed.bind_layout),
                     statement,
+                    &parsed.write_program,
                 )?;
+                give_back(env, returned);
                 stat_churn_out.push((table_id, counts.affected));
                 Ok((
                     StatementOutput::Done(DoneOutput::Write {
@@ -3185,6 +3248,13 @@ fn lock_new_writes(
     Ok(stale)
 }
 
+/// Hand the collected `RETURNING` rows back to the caller that asked.
+fn give_back(env: &StatementEnv<'_>, returned: Option<std::cell::RefCell<Vec<Row>>>) {
+    if let Some(rows) = returned {
+        env.nested.borrow_mut().returning = Some(rows.into_inner());
+    }
+}
+
 /// Whether the compiled batch driver must step aside because the insert target
 /// has triggers. A target that cannot be resolved also steps aside, so the
 /// ordinary path reports the error.
@@ -3245,6 +3315,9 @@ fn instead_of_insert(
     binds: &[Value],
 ) -> Result<u64, DbError> {
     use crate::trigger::TriggerDriver;
+    if insert.returning.is_some() {
+        return Err(DbError::Unsupported("RETURNING from an INSERT into a view".into()));
+    }
     let view = env
         .catalog
         .view(schema, name)

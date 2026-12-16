@@ -135,6 +135,8 @@ pub(super) struct Authorized<'cut> {
     /// The live catalog the grants were read from, taken once.
     live: Arc<CatalogState>,
     context: OnceLock<Arc<RightsContext>>,
+    /// The session's sink for `DBMS_OUTPUT` of functions.
+    output: Arc<crate::rights::FunctionOutput>,
 }
 
 impl<'cut> Authorized<'cut> {
@@ -177,6 +179,7 @@ impl<'cut> Authorized<'cut> {
             Arc::new(RightsContext {
                 rights: self.rights.clone(),
                 security,
+                output: Arc::clone(&self.output),
             })
         }))
     }
@@ -207,6 +210,7 @@ impl<'cut> Authorized<'cut> {
             rights: frame.rights.clone(),
             live: Arc::clone(&parent.live),
             context,
+            output: Arc::clone(&frame.output),
         })
     }
 }
@@ -354,7 +358,11 @@ impl super::Session {
         } else {
             Arc::new(cut.with_security_of(&live))
         };
-        Arc::new(RightsContext { rights, security })
+        Arc::new(RightsContext {
+            rights,
+            security,
+            output: Arc::clone(&self.function_output),
+        })
     }
 
     /// The token for work that passed `rights` on `cut`.
@@ -371,6 +379,7 @@ impl super::Session {
             rights,
             live: self.engine.inner.catalog.pin(),
             context: OnceLock::new(),
+            output: Arc::clone(&self.function_output),
         }
     }
 

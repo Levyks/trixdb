@@ -71,9 +71,7 @@ pub(crate) fn lower_query<'a>(
     query: &'a Query,
     ctx: &ReadContext<'_, '_>,
 ) -> Result<Cow<'a, Query>, DbError> {
-    if ctx.config.dialect != Dialect::Oracle
-        || !mentions_stored_function(query, ctx.catalog, ctx.config)
-    {
+    if !mentions_stored_function(query, ctx.catalog, ctx.config) {
         return Ok(Cow::Borrowed(query));
     }
     let mut owned = query.clone();
@@ -210,6 +208,7 @@ pub(crate) fn resolve_callable(
             .map(|unit| StoredCode::Sub {
                 source: unit.source.clone(),
                 unit: identity(&unit),
+                definition: unit,
             })
     };
     let package = |schema: &str, package: &str, qualifier: String| {
@@ -226,6 +225,7 @@ pub(crate) fn resolve_callable(
                     qualifier,
                     source: body.source.clone(),
                     unit,
+                    definition: body,
                 }
             })
     };
@@ -380,7 +380,10 @@ pub(crate) fn call_function(
         let ddl = crate::plsql::try_dbms_metadata_get_ddl(&mut host, &kind, &name, text(2).as_deref())?;
         return Ok(Value::Varchar(ddl));
     }
-    crate::plsql::call_function_with_host(&mut host, qualified, args)
+    let result = crate::plsql::call_function_with_host(&mut host, qualified, args);
+    // Lines a function wrote stay even when it failed.
+    runtime.rights.output.deliver(host.output);
+    result
 }
 
 /// A PL/SQL host that can query but not modify, so a function called from SQL
@@ -441,6 +444,10 @@ impl PlsqlHost for ReadOnlyHost<'_> {
     }
 
     fn execute_sql(&mut self, _sql: &str, _binds: &[Value]) -> Result<u64, DbError> {
+        Err(DbError::DmlInQuery)
+    }
+
+    fn execute_returning(&mut self, _sql: &str, _binds: &[Value]) -> Result<Vec<Row>, DbError> {
         Err(DbError::DmlInQuery)
     }
 

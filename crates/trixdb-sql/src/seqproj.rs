@@ -24,11 +24,23 @@ pub struct SequenceCurrval {
     pub generated_id: Option<u64>,
     /// Warnings the current statement or batch raised.
     pub warnings: u32,
+    /// Values allocated since triggers last saw them.
+    fresh: HashMap<u32, i64>,
 }
 
 impl SequenceCurrval {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record a value `NEXTVAL` just allocated.
+    fn allocated(&mut self, sequence: u32, value: i64) {
+        self.values.insert(sequence, value);
+        self.fresh.insert(sequence, value);
+    }
+
+    pub(crate) fn take_fresh(&mut self) -> HashMap<u32, i64> {
+        std::mem::take(&mut self.fresh)
     }
 }
 
@@ -81,7 +93,7 @@ pub fn evaluate_deferred_projection(
             }
             let value = next_sequence_value_committed(storage, &sequence)?;
             row_values.insert(id, value);
-            currval.insert(id, value);
+            currval.allocated(id, value);
         }
         let mut values = Vec::with_capacity(deferred.exprs.len());
         for expr in &deferred.exprs {
@@ -123,7 +135,7 @@ pub fn allocate_for_row_exprs(
         }
         let value = next_sequence_value_committed(storage, &sequence)?;
         row_values.insert(id, value);
-        currval.insert(id, value);
+        currval.allocated(id, value);
     }
     exprs
         .iter()

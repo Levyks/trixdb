@@ -950,6 +950,7 @@ fn build_object_row(
     name: &str,
     object_id: i64,
     object_type: &str,
+    valid: bool,
 ) -> Row {
     let mut values = Vec::with_capacity(if all { 13 } else { 12 });
     if all {
@@ -964,7 +965,7 @@ fn build_object_row(
         Value::Null,
         Value::Null,
         Value::Null,
-        Value::Varchar("VALID".into()),
+        Value::Varchar(if valid { "VALID" } else { "INVALID" }.into()),
         Value::Varchar("N".into()),
         Value::Varchar("N".into()),
         Value::Varchar("N".into()),
@@ -1163,6 +1164,8 @@ struct OracleCursor {
     views: Vec<Arc<ViewDef>>,
     sequences: Vec<Arc<SequenceDef>>,
     partitions: Vec<(String, String, Vec<PartitionMeta>)>,
+    /// Views of this scan with a reference that no longer resolves.
+    invalid_views: std::collections::HashSet<u32>,
     static_rows: std::vec::IntoIter<Row>,
     phase: u8,
     idx: usize,
@@ -1203,6 +1206,7 @@ impl OracleCursor {
         let mut sequences = Vec::new();
         let mut partitions = Vec::new();
         let mut static_rows = Vec::new();
+        let mut invalid_views = std::collections::HashSet::new();
 
         match table {
             VirtualTable::Dual => {
@@ -1584,6 +1588,12 @@ impl OracleCursor {
                 tables = visible_tables(catalog, scope, user, access_ref);
                 views = visible_views(catalog, scope, user, access_ref);
                 sequences = visible_sequences(catalog, scope, user, access_ref);
+                invalid_views.extend(
+                    views
+                        .iter()
+                        .filter(|view| !crate::definitions::view_is_valid(catalog, view))
+                        .map(|view| view.id),
+                );
                 // Emitted after the other object kinds.
                 let all = table.includes_owner();
                 for (index, synonym) in visible_synonyms(catalog, scope, user, access_ref)
@@ -1596,6 +1606,7 @@ impl OracleCursor {
                         &synonym.name,
                         (5i64 << 48) | index as i64,
                         "SYNONYM",
+                        true,
                     ));
                 }
                 for (index, unit) in visible_program_units(catalog, scope, user)
@@ -1608,6 +1619,7 @@ impl OracleCursor {
                         &unit.name,
                         (6i64 << 48) | index as i64,
                         unit.kind.object_type(),
+                        crate::definitions::unit_is_valid(catalog, unit),
                     ));
                 }
             }
@@ -1652,6 +1664,7 @@ impl OracleCursor {
             views,
             sequences,
             partitions,
+            invalid_views,
             static_rows: static_rows.into_iter(),
             phase: 0,
             idx: 0,
@@ -1671,6 +1684,7 @@ impl OracleCursor {
             views: Vec::new(),
             sequences: Vec::new(),
             partitions: Vec::new(),
+            invalid_views: std::collections::HashSet::new(),
             static_rows: Vec::new().into_iter(),
             phase: 0,
             idx: 0,
@@ -1993,6 +2007,7 @@ impl OracleCursor {
                             &t.name,
                             (1i64 << 48) | table_id,
                             "TABLE",
+                            true,
                         ));
                     }
                     if let Some(index) = t.indexes.get(self.sub_idx - 1) {
@@ -2003,6 +2018,7 @@ impl OracleCursor {
                             &index.name,
                             (2i64 << 48) | (table_id << 24) | i64::from(index.id),
                             "INDEX",
+                            true,
                         ));
                     }
                     self.idx += 1;
@@ -2021,6 +2037,7 @@ impl OracleCursor {
                         &v.name,
                         (3i64 << 48) | i64::from(v.id),
                         "VIEW",
+                        !self.invalid_views.contains(&v.id),
                     ));
                 }
                 self.phase = 2;
@@ -2036,6 +2053,7 @@ impl OracleCursor {
                 &seq.name,
                 (4i64 << 48) | i64::from(seq.id),
                 "SEQUENCE",
+                true,
             ));
         }
     }

@@ -321,6 +321,8 @@ fn check_key_arity(columns: usize, values: usize) -> Result<(), DbError> {
     Ok(())
 }
 
+pub use crate::creation::DefinitionKey;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableDef {
     pub id: u32,
@@ -658,6 +660,8 @@ pub struct ProgramUnitDef {
     /// recreated under the same name is not the definer. Zero for legacy units
     /// and for owners without a principal record (the embedded owner).
     pub owner_id: u64,
+    /// Per-object definition version (0 = legacy record).
+    pub definition_version: u64,
     /// The interpreter's compiled form of `source`.
     #[serde(skip)]
     pub compiled: crate::creation::CompiledSlot,
@@ -670,6 +674,8 @@ pub struct SynonymDef {
     pub name: String,
     pub target_schema: String,
     pub target_name: String,
+    /// Per-object definition version (0 = legacy record).
+    pub definition_version: u64,
 }
 
 /// Global temporary table commit persistence mode.
@@ -782,6 +788,12 @@ pub struct CatalogState {
     generation: u64,
     /// Advisory optimizer statistics, shared by every later cut.
     statistics: Arc<crate::statistics::StatisticsStore>,
+    /// Artifacts derived from `program_units` (the trigger-by-table index).
+    /// Later cuts share the slot until a program unit changes.
+    unit_index: Arc<crate::creation::CompiledSlot>,
+    /// Parsed forms of stored view queries and column defaults. Later cuts
+    /// share it until a table or a view changes.
+    definitions: Arc<crate::creation::DefinitionCache>,
 }
 
 impl CatalogState {
@@ -804,6 +816,8 @@ impl CatalogState {
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::new(self.statistics.fork_snapshot()),
+            unit_index: Arc::clone(&self.unit_index),
+            definitions: Arc::clone(&self.definitions),
         }
     }
 
@@ -861,6 +875,8 @@ impl CatalogState {
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
+            unit_index: Arc::clone(&self.unit_index),
+            definitions: Arc::clone(&self.definitions),
         })
     }
 
@@ -902,6 +918,8 @@ impl CatalogState {
             table_extras: self.table_extras.clone(),
             generation: self.generation,
             statistics: Arc::clone(&self.statistics),
+            unit_index: Arc::clone(&self.unit_index),
+            definitions: Arc::clone(&self.definitions),
         }
     }
 
@@ -1028,6 +1046,26 @@ impl CatalogState {
     /// Every stored program unit.
     pub fn program_units(&self) -> impl Iterator<Item = &Arc<ProgramUnitDef>> + '_ {
         self.program_units.values()
+    }
+
+    /// An artifact derived from this cut's program units, built at most once
+    /// per set of units. One artifact type per catalog.
+    pub fn unit_index<T: std::any::Any + Send + Sync>(
+        &self,
+        build: impl FnOnce(&Self) -> T,
+    ) -> Arc<T> {
+        match self
+            .unit_index
+            .get_or_try_init(|| Ok::<T, std::convert::Infallible>(build(self)))
+        {
+            Ok(index) => index,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Parsed forms of this cut's stored view queries and column defaults.
+    pub fn definitions(&self) -> &crate::creation::DefinitionCache {
+        &self.definitions
     }
 
     /// Every registered synonym.
@@ -1256,6 +1294,8 @@ impl Catalog {
             table_extras: Arc::new(table_extras),
             generation: 0,
             statistics: Arc::default(),
+            unit_index: Arc::default(),
+            definitions: Arc::default(),
         })
     }
 
@@ -1311,6 +1351,8 @@ impl Catalog {
             table_extras: current.table_extras.clone(),
             generation,
             statistics: Arc::clone(&current.statistics),
+            unit_index: Arc::clone(&current.unit_index),
+            definitions: Arc::default(),
         });
     }
 
@@ -1441,7 +1483,12 @@ fn view_catalog_key(view_id: u32) -> Vec<u8> {
 pub fn persist_view(txn: &mut Transaction, view: &ViewDef) -> Result<(), DbError> {
     crate::upgrade::stamp_header_in_txn(txn)?;
     let mut record = view.clone();
-    record.definition_version = next_definition_version(view.definition_version);
+    let previous = match txn.get(0, &view_catalog_key(view.id))? {
+        Some(bytes) => crate::catalog_codec::decode_view(&bytes)?.definition_version,
+        None => 0,
+    };
+    record.definition_version =
+        next_definition_version(previous.max(view.definition_version));
     let payload = crate::catalog_codec::encode_view(&record);
     txn.put(0, view_catalog_key(record.id), payload);
     // Tables and views share Oracle's schema-object namespace. Writing the same
@@ -1679,13 +1726,24 @@ fn decode_synonym_entry(key: &[u8], value: &[u8]) -> Result<SynonymDef, DbError>
         .ok_or_else(|| DbError::Storage("malformed synonym catalog payload".into()))?;
     let target_schema = String::from_utf8(value[..nul].to_vec())
         .map_err(|_| DbError::Storage("invalid UTF-8 in synonym target schema".into()))?;
-    let target_name = String::from_utf8(value[nul + 1..].to_vec())
+    // A record written before versions has no trailer.
+    let (target_name, definition_version) = match value[nul + 1..].iter().position(|b| *b == 0) {
+        Some(end) => {
+            let version = value[nul + 1 + end + 1..]
+                .try_into()
+                .map_err(|_| DbError::Storage("malformed synonym version".into()))?;
+            (&value[nul + 1..nul + 1 + end], u64::from_be_bytes(version))
+        }
+        None => (&value[nul + 1..], 0),
+    };
+    let target_name = String::from_utf8(target_name.to_vec())
         .map_err(|_| DbError::Storage("invalid UTF-8 in synonym target name".into()))?;
     Ok(SynonymDef {
         schema,
         name,
         target_schema,
         target_name,
+        definition_version,
     })
 }
 
@@ -1720,12 +1778,15 @@ pub fn persist_program_unit(
     unit: &ProgramUnitDef,
 ) -> Result<(), DbError> {
     crate::upgrade::stamp_header_in_txn(txn)?;
-    let payload = crate::catalog_codec::encode_program_unit(unit);
-    txn.put(
-        0,
-        program_unit_catalog_key(&unit.schema, unit.kind, &unit.name),
-        payload,
-    );
+    let key = program_unit_catalog_key(&unit.schema, unit.kind, &unit.name);
+    let previous = match txn.get(0, &key)? {
+        Some(bytes) => decode_program_unit_entry(&key, &bytes)?.definition_version,
+        None => 0,
+    };
+    let mut record = unit.clone();
+    record.definition_version = next_definition_version(previous);
+    let payload = crate::catalog_codec::encode_program_unit(&record);
+    txn.put(0, key, payload);
     Ok(())
 }
 
@@ -1740,15 +1801,18 @@ pub fn delete_program_unit(
 
 pub fn persist_synonym(txn: &mut Transaction, synonym: &SynonymDef) -> Result<(), DbError> {
     crate::upgrade::stamp_header_in_txn(txn)?;
-    let mut payload = Vec::with_capacity(synonym.target_schema.len() + synonym.target_name.len() + 1);
+    let key = synonym_catalog_key(&synonym.schema, &synonym.name);
+    let previous = match txn.get(0, &key)? {
+        Some(bytes) => decode_synonym_entry(&key, &bytes)?.definition_version,
+        None => 0,
+    };
+    let mut payload = Vec::new();
     payload.extend_from_slice(synonym.target_schema.as_bytes());
     payload.push(0);
     payload.extend_from_slice(synonym.target_name.as_bytes());
-    txn.put(
-        0,
-        synonym_catalog_key(&synonym.schema, &synonym.name),
-        payload,
-    );
+    payload.push(0);
+    payload.extend_from_slice(&next_definition_version(previous).to_be_bytes());
+    txn.put(0, key, payload);
     Ok(())
 }
 
@@ -2482,6 +2546,19 @@ impl CatalogDiff {
                 }
             }
         }
+        let unit_index = if Arc::ptr_eq(&program_units, &base.program_units) {
+            Arc::clone(&base.unit_index)
+        } else {
+            Arc::default()
+        };
+        let definitions = if Arc::ptr_eq(&tables, &base.tables)
+            && Arc::ptr_eq(&views, &base.views)
+            && Arc::ptr_eq(&table_extras, &base.table_extras)
+        {
+            Arc::clone(&base.definitions)
+        } else {
+            Arc::default()
+        };
         CatalogState {
             tables,
             views,
@@ -2496,6 +2573,8 @@ impl CatalogDiff {
             table_extras,
             generation,
             statistics: Arc::clone(&base.statistics),
+            unit_index,
+            definitions,
         }
     }
 }

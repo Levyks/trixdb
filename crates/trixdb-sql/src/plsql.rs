@@ -57,6 +57,37 @@ pub fn call_statement_as_block(sql: &str) -> Option<String> {
     Some(format!("BEGIN {call}; END;"))
 }
 
+/// MySQL `CALL [schema.]name[(args)]` as the block that runs the same call,
+/// with the catalog key of the callee. Arguments are read as PL/SQL
+/// expressions. `None` for any other statement or name.
+pub(crate) fn mysql_call_as_block(sql: &str) -> Option<(String, String)> {
+    let rest = trixdb_core::sqltext::skip_leading_comments(sql).trim_end();
+    let rest = rest.trim_end_matches(';').trim_end();
+    let word_end = rest.find(char::is_whitespace)?;
+    if !rest[..word_end].eq_ignore_ascii_case("CALL") {
+        return None;
+    }
+    let call = rest[word_end..].trim_start();
+    let name_end = call
+        .find(|c: char| c == '(' || c.is_whitespace())
+        .unwrap_or(call.len());
+    let mut parts = Vec::new();
+    for part in call[..name_end].split('.') {
+        let part = part.trim_matches('`');
+        let plain = !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'));
+        if !plain {
+            return None;
+        }
+        parts.push(part.to_uppercase());
+    }
+    let name = parts.join(".");
+    let block = format!("BEGIN {name}{}; END;", &call[name_end..]);
+    Some((block, name))
+}
+
 /// The name `CALL name(args)` or `EXEC name(args)` calls, as the catalog keys
 /// it (unquoted parts upper-cased, quoted parts as written), or `None` when
 /// `sql` is neither form or names nothing.
@@ -90,7 +121,7 @@ pub fn call_target(sql: &str) -> Option<String> {
 
 /// The text of the `RETURN type` clause of a stored function's `CREATE` text.
 pub(crate) use staged::{
-    call_function_with_host, parse_trigger, run_trigger, stored_return_type,
+    call_function_with_host, compile_package_body, compile_subprogram, parse_trigger, run_trigger, stored_return_type,
     unit_invoker_rights, validate_package_body, with_definition_cause,
 };
 
@@ -121,13 +152,19 @@ impl UnitIdentity {
 #[derive(Debug, Clone)]
 pub enum StoredCode {
     /// The `CREATE` text of a standalone procedure or function.
-    Sub { source: String, unit: UnitIdentity },
+    Sub {
+        source: String,
+        unit: UnitIdentity,
+        /// The catalog record, which keeps the compiled form.
+        definition: std::sync::Arc<crate::catalog::ProgramUnitDef>,
+    },
     /// The `CREATE PACKAGE BODY` text of the package the call names a member
     /// of, with the qualifier a sibling call is prefixed by.
     Package {
         qualifier: String,
         source: String,
         unit: UnitIdentity,
+        definition: std::sync::Arc<crate::catalog::ProgramUnitDef>,
     },
 }
 
@@ -267,6 +304,10 @@ mod staged {
             self.enabled
         }
 
+        pub(crate) fn is_empty(&self) -> bool {
+            self.lines.is_empty() && self.current_line.is_empty()
+        }
+
         pub fn clear(&mut self) {
             self.lines.clear();
             self.current_line.clear();
@@ -372,6 +413,16 @@ mod staged {
         ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError>;
 
         fn execute_sql(&mut self, sql: &str, binds: &[Value]) -> Result<u64, DbError>;
+
+        /// Run DML that has a `RETURNING` clause and return one row per row
+        /// written, as stored after triggers.
+        fn execute_returning(
+            &mut self,
+            _sql: &str,
+            _binds: &[Value],
+        ) -> Result<Vec<Row>, DbError> {
+            Err(DbError::Unsupported("RETURNING ... INTO".into()))
+        }
 
         fn dbms_output(&mut self) -> &mut DbmsOutputBuffer;
 
@@ -1179,6 +1230,11 @@ mod staged {
         },
         Close {
             cursor: String,
+        },
+        /// DML with `RETURNING ... INTO`; `sql` keeps the `RETURNING` items.
+        SqlDmlReturning {
+            sql: String,
+            targets: Vec<StagedTarget>,
         },
         SqlDml {
             sql: String,
@@ -2629,11 +2685,50 @@ mod staged {
                 }
             }
 
+            if let Some((returning, into)) = self.returning_into(start, end)? {
+                let write = self.slice_sql(start, returning);
+                let items = self.slice_sql(returning + 1, into);
+                return Ok(StagedStmt::SqlDmlReturning {
+                    sql: format!("{write} RETURNING {items}"),
+                    targets: parse_target_slice(&self.tokens[into + 1..end])?,
+                });
+            }
+
             let sql = self.slice_sql(start, end);
             Ok(StagedStmt::SqlDml {
                 sql,
                 where_current_of: None,
             })
+        }
+
+        /// The `RETURNING` (or `RETURN`) and `INTO` tokens of a DML statement.
+        fn returning_into(
+            &self,
+            start: usize,
+            end: usize,
+        ) -> Result<Option<(usize, usize)>, DbError> {
+            let mut depth = 0i32;
+            let mut returning = None;
+            for i in start..end {
+                match &self.tokens[i].kind {
+                    STokKind::LParen => depth += 1,
+                    STokKind::RParen => depth -= 1,
+                    STokKind::Word { upper, .. } if depth == 0 => match upper.as_str() {
+                        "RETURNING" | "RETURN" => returning = Some(i),
+                        "BULK" if returning.is_some() => {
+                            return Err(DbError::Unsupported(
+                                "RETURNING ... BULK COLLECT INTO".into(),
+                            ));
+                        }
+                        "INTO" if returning.is_some() => {
+                            return Ok(returning.map(|at| (at, i)));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            Ok(None)
         }
 
         fn parse_exception_section(&mut self) -> Result<Vec<ExceptionHandler>, DbError> {
@@ -3879,26 +3974,57 @@ mod staged {
         Ok(new_image)
     }
 
+    /// A stored procedure or function, parsed once per definition.
+    fn parsed_subprogram(
+        definition: &crate::catalog::ProgramUnitDef,
+    ) -> Result<std::sync::Arc<StoredSub>, DbError> {
+        definition
+            .compiled
+            .get_or_try_init(|| StagedParser::new(&definition.source)?.parse_stored_sub())
+    }
+
+    /// The members of a package body, parsed once per definition. Each use
+    /// sets the qualifier it resolved the package by.
+    fn parsed_package(
+        definition: &crate::catalog::ProgramUnitDef,
+    ) -> Result<std::sync::Arc<Vec<StoredSub>>, DbError> {
+        definition
+            .compiled
+            .get_or_try_init(|| parse_package_body(&definition.source, "").map(|(_, subs)| subs))
+    }
+
+    pub(crate) fn compile_subprogram(
+        definition: &crate::catalog::ProgramUnitDef,
+    ) -> Result<(), DbError> {
+        parsed_subprogram(definition).map(|_| ())
+    }
+
+    pub(crate) fn compile_package_body(
+        definition: &crate::catalog::ProgramUnitDef,
+    ) -> Result<(), DbError> {
+        parsed_package(definition).map(|_| ())
+    }
+
     /// The `RETURN` type text of the function `name` of `code`.
     pub(crate) fn stored_return_type(
         code: &super::StoredCode,
         name: &str,
     ) -> Result<String, DbError> {
-        let sub = match code {
-            super::StoredCode::Sub { source, .. } => StagedParser::new(source)?.parse_stored_sub()?,
-            super::StoredCode::Package {
-                qualifier, source, ..
-            } => {
+        let return_type = match code {
+            super::StoredCode::Sub { definition, .. } => {
+                parsed_subprogram(definition)?.return_type.clone()
+            }
+            super::StoredCode::Package { definition, .. } => {
                 let member = name.rsplit('.').next().unwrap_or(name);
-                parse_package_body(source, qualifier)?
-                    .1
-                    .into_iter()
+                parsed_package(definition)?
+                    .iter()
                     .find(|sub| sub.name == member)
                     .ok_or_else(|| DbError::Syntax(format!("`{name}` is not in the package")))?
+                    .return_type
+                    .clone()
             }
         };
-        sub.return_type
-            .ok_or_else(|| DbError::Syntax("a procedure has no return type".into()))
+        return_type.ok_or_else(|| DbError::Syntax("a procedure has no return type".into()))
     }
 
     /// Check that a package body parses into subprograms the interpreter runs.
@@ -4531,6 +4657,10 @@ mod staged {
                 }
                 StagedStmt::Close { cursor } => {
                     self.exec_close(cursor)?;
+                    Ok(ExecFlow::Normal)
+                }
+                StagedStmt::SqlDmlReturning { sql, targets } => {
+                    self.exec_dml_returning(sql, targets)?;
                     Ok(ExecFlow::Normal)
                 }
                 StagedStmt::SqlDml {
@@ -5316,6 +5446,28 @@ mod staged {
             Ok(ExecFlow::Normal)
         }
 
+        fn exec_dml_returning(
+            &mut self,
+            sql: &str,
+            targets: &[StagedTarget],
+        ) -> Result<(), ExecSignal> {
+            self.validate_targets_declared(targets)?;
+            let (rendered, sql_binds) = self.prepare_sql_with_vars(sql)?;
+            let rows = self
+                .host
+                .execute_returning(&rendered, &sql_binds)
+                .map_err(sql_runtime_err)?;
+            self.last_sql_rowcount = Some(rows.len() as u64);
+            match rows.as_slice() {
+                [] => Ok(()),
+                [row] => self.assign_row_to_targets(targets, &[], row),
+                _ => Err(ExecSignal::RuntimeErr(ActiveException {
+                    error: crate::dialect::oracle::raise::too_many_rows(),
+                    user_exc_id: None,
+                })),
+            }
+        }
+
         fn exec_dml(
             &mut self,
             sql: &str,
@@ -5659,40 +5811,41 @@ crate::dialect::oracle::raise::user_exception_with_code(code, exc_name)
                 .map_err(ExecSignal::CompileErr)?;
             let parsed = match code {
                 None => None,
-                Some(super::StoredCode::Sub { source, unit }) => {
-                    let mut parser = StagedParser::new(&source).map_err(|error| {
+                Some(super::StoredCode::Sub {
+                    unit, definition, ..
+                }) => {
+                    let parsed = parsed_subprogram(&definition).map_err(|error| {
                         ExecSignal::CompileErr(with_definition_cause(
                             error, &unit.owner, &unit.name,
                         ))
                     })?;
-                    let mut sub = parser.parse_stored_sub().map_err(|error| {
-                        ExecSignal::CompileErr(with_definition_cause(
-                            error, &unit.owner, &unit.name,
-                        ))
-                    })?;
+                    let mut sub = StoredSub::clone(&parsed);
                     sub.unit = Some(unit);
                     Some(std::sync::Arc::new(sub))
                 }
                 Some(super::StoredCode::Package {
                     qualifier,
-                    source,
                     unit,
+                    definition,
+                    ..
                 }) => {
                     if !self.packages.contains_key(&qualifier) {
-                        let (_, mut subs) = parse_package_body(&source, &qualifier).map_err(
-                            |error| {
-                                ExecSignal::CompileErr(with_definition_cause(
-                                    error, &unit.owner, &unit.name,
-                                ))
-                            },
-                        )?;
-                        for sub in &mut subs {
-                            sub.unit = Some(unit.clone());
-                        }
-                        self.packages.insert(
-                            qualifier.clone(),
-                            std::sync::Arc::new(subs.into_iter().map(std::sync::Arc::new).collect()),
-                        );
+                        let parsed = parsed_package(&definition).map_err(|error| {
+                            ExecSignal::CompileErr(with_definition_cause(
+                                error, &unit.owner, &unit.name,
+                            ))
+                        })?;
+                        let subs: Vec<_> = parsed
+                            .iter()
+                            .map(|sub| {
+                                let mut sub = sub.clone();
+                                sub.package = Some(qualifier.clone());
+                                sub.unit = Some(unit.clone());
+                                std::sync::Arc::new(sub)
+                            })
+                            .collect();
+                        self.packages
+                            .insert(qualifier.clone(), std::sync::Arc::new(subs));
                     }
                     let member = name.rsplit('.').next().unwrap_or(name);
                     self.packages[&qualifier]

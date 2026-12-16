@@ -94,6 +94,19 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// A frame over values the caller captured itself.
+    pub(crate) fn with_values(
+        binds: &'a [Value],
+        config: &'a LanguageState,
+        slots: &'a trixdb_ir::RuntimeSlotFrame,
+    ) -> Self {
+        Self {
+            binds,
+            config,
+            slots: Some(slots),
+        }
+    }
+
     /// The expression an operator of this execution owns.
     pub(crate) fn expr(&self, expr: &BoundExpr) -> Result<BoundExpr, DbError> {
         if !has_slot(expr) {

@@ -21,8 +21,9 @@
 //! recreated or altered dependency is observed by the next use.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::Dialect;
@@ -101,6 +102,55 @@ impl RightsPolicy {
             2 => Self::CurrentUser,
             _ => return None,
         })
+    }
+}
+
+/// What one entry of a [`DefinitionCache`] was compiled from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DefinitionKey {
+    View { id: u32, version: u64 },
+    Default { table: u32, version: u64, column: usize },
+    Generated { table: u32, version: u64, column: usize },
+}
+
+/// Compiled forms of the stored text of one set of table and view
+/// definitions. The catalog replaces the whole cache when any of them changes,
+/// so an entry never outlives a definition it was built from. Nothing in it is
+/// persisted, and a failed build stores nothing: a view whose table was dropped
+/// is compiled again once the table is back.
+#[derive(Default)]
+pub struct DefinitionCache(Mutex<HashMap<DefinitionKey, Arc<dyn Any + Send + Sync>>>);
+
+impl DefinitionCache {
+    /// The entry for `key`, built and stored when absent.
+    pub fn get_or_try_init<T: Any + Send + Sync, E>(
+        &self,
+        key: DefinitionKey,
+        build: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
+        let stored = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(artifact) = stored.and_then(|stored| stored.downcast::<T>().ok()) {
+            return Ok(artifact);
+        }
+        // Built outside the lock: compiling a definition may compile another.
+        let artifact = Arc::new(build()?);
+        let shared: Arc<dyn Any + Send + Sync> = artifact.clone();
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, shared);
+        Ok(artifact)
+    }
+}
+
+impl fmt::Debug for DefinitionCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DefinitionCache")
     }
 }
 

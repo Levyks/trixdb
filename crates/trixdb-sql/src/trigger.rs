@@ -10,6 +10,7 @@
 //! parsed once per definition object ([`header`]), so ordinary DML does not
 //! re-parse stored program units and a replaced trigger is seen at once.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use trixdb_core::{DbError, Value};
@@ -41,13 +42,76 @@ pub(crate) trait TriggerDriver {
         old: Option<Vec<(String, Value)>>,
         new: Option<Vec<(String, Value)>>,
     ) -> Result<Option<Vec<(String, Value)>>, DbError>;
+
+    /// Make values the firing statement allocated visible to `CURRVAL` in the
+    /// bodies run from now on.
+    fn observe_sequences(&self, allocated: HashMap<u32, i64>);
+}
+
+type Triggers = Vec<(Arc<TriggerHeader>, Arc<ProgramUnitDef>)>;
+
+/// The triggers of one catalog cut by the table they are declared on, so a
+/// write looks up its own table instead of walking every stored unit.
+struct TriggerIndex {
+    by_table: HashMap<String, HashMap<String, Arc<Triggers>>>,
+    /// Trigger units whose header does not parse. Their table is unknown, so
+    /// every write reports them.
+    unparsed: Vec<Arc<ProgramUnitDef>>,
+}
+
+impl TriggerIndex {
+    fn build(catalog: &CatalogState) -> Self {
+        let mut by_table: HashMap<String, HashMap<String, Triggers>> = HashMap::new();
+        let mut unparsed = Vec::new();
+        for unit in catalog
+            .program_units()
+            .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
+        {
+            let Ok(header) = header(unit) else {
+                unparsed.push(Arc::clone(unit));
+                continue;
+            };
+            let (schema, name) = match header.table.as_slice() {
+                [name] => (unit.creation.schema.clone(), name.clone()),
+                [schema, name] => (schema.clone(), name.clone()),
+                _ => continue,
+            };
+            by_table
+                .entry(schema)
+                .or_default()
+                .entry(name)
+                .or_default()
+                .push((header, Arc::clone(unit)));
+        }
+        Self {
+            by_table: by_table
+                .into_iter()
+                .map(|(schema, tables)| {
+                    let tables = tables
+                        .into_iter()
+                        .map(|(name, list)| (name, Arc::new(list)))
+                        .collect();
+                    (schema, tables)
+                })
+                .collect(),
+            unparsed,
+        }
+    }
+
+    fn of(catalog: &CatalogState) -> Arc<Self> {
+        catalog.unit_index(Self::build)
+    }
+
+    fn get(&self, schema: &str, table: &str) -> Option<&Arc<Triggers>> {
+        self.by_table.get(schema)?.get(table)
+    }
 }
 
 /// The triggers defined on one table and the driver that runs them.
 pub(crate) struct TableTriggers<'a> {
     driver: &'a dyn TriggerDriver,
     /// Each trigger with the persisted definition that owns it.
-    list: Vec<(Arc<TriggerHeader>, Arc<ProgramUnitDef>)>,
+    list: Arc<Triggers>,
 }
 
 impl<'a> TableTriggers<'a> {
@@ -61,22 +125,21 @@ impl<'a> TableTriggers<'a> {
         let Some(driver) = driver else {
             return Ok(None);
         };
-        let mut list = Vec::new();
-        for unit in catalog
-            .program_units()
-            .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
-        {
-            let header = header(unit)?;
-            let (schema, name) = match header.table.as_slice() {
-                [name] => (unit.creation.schema.as_str(), name.as_str()),
-                [schema, name] => (schema.as_str(), name.as_str()),
-                _ => continue,
-            };
-            if schema == table.schema && name == table.name {
-                list.push((header, Arc::clone(unit)));
-            }
+        let index = TriggerIndex::of(catalog);
+        if let Some(unit) = index.unparsed.first() {
+            header(unit)?;
         }
-        Ok((!list.is_empty()).then_some(Self { driver, list }))
+        Ok(index.get(&table.schema, &table.name).map(|list| Self {
+            driver,
+            list: Arc::clone(list),
+        }))
+    }
+
+    pub(crate) fn observe_sequences(&self, currval: &mut crate::seqproj::SequenceCurrval) {
+        let allocated = currval.take_fresh();
+        if !allocated.is_empty() {
+            self.driver.observe_sequences(allocated);
+        }
     }
 
     fn matches(
@@ -104,7 +167,7 @@ impl<'a> TableTriggers<'a> {
         event: TriggerEvent,
         changed: &[usize],
     ) -> Result<(), DbError> {
-        for (header, unit) in &self.list {
+        for (header, unit) in self.list.iter() {
             if !header.for_each_row
                 && header.timing == timing
                 && Self::matches(header, table, event, changed)
@@ -128,7 +191,7 @@ impl<'a> TableTriggers<'a> {
         old: Option<&[Value]>,
         mut new: Option<&mut Vec<Value>>,
     ) -> Result<(), DbError> {
-        for (header, unit) in &self.list {
+        for (header, unit) in self.list.iter() {
             if !header.for_each_row
                 || header.timing != timing
                 || !Self::matches(header, table, event, changed)
@@ -168,47 +231,27 @@ impl<'a> TableTriggers<'a> {
     }
 }
 
-/// Trigger definitions attached to `schema.table` for DDL dependency cleanup.
+/// Trigger definitions attached to `schema.table`.
 pub(crate) fn triggers_on(
     catalog: &CatalogState,
     schema: &str,
     table: &str,
 ) -> Vec<Arc<ProgramUnitDef>> {
-    catalog
-        .program_units()
-        .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
-        .filter(|unit| {
-            header(unit).is_ok_and(|header| {
-                let (s, t) = match header.table.as_slice() {
-                    [t] => (unit.creation.schema.as_str(), t.as_str()),
-                    [s, t] => (s.as_str(), t.as_str()),
-                    _ => return false,
-                };
-                s == schema && t == table
-            })
-        })
-        .cloned()
-        .collect()
+    TriggerIndex::of(catalog)
+        .get(schema, table)
+        .map(|list| list.iter().map(|(_, unit)| Arc::clone(unit)).collect())
+        .unwrap_or_default()
 }
 
 /// Whether a write to `schema.table` has to take the trigger-aware row path: a
 /// trigger targets it, or one does not parse (that path reports the error).
 pub(crate) fn may_fire_on(catalog: &CatalogState, schema: &str, table: &str) -> bool {
-    catalog
-        .program_units()
-        .filter(|unit| unit.kind == ProgramUnitKind::Trigger)
-        .any(|unit| {
-            header(unit).map_or(true, |header| match header.table.as_slice() {
-                [t] => unit.creation.schema == schema && t == table,
-                [s, t] => s == schema && t == table,
-                _ => false,
-            })
-        })
+    let index = TriggerIndex::of(catalog);
+    !index.unparsed.is_empty() || index.get(schema, table).is_some()
 }
 
 /// Whether the cut holds any trigger at all.
 pub(crate) fn any_triggers(catalog: &CatalogState) -> bool {
-    catalog
-        .program_units()
-        .any(|unit| unit.kind == ProgramUnitKind::Trigger)
+    let index = TriggerIndex::of(catalog);
+    !index.unparsed.is_empty() || !index.by_table.is_empty()
 }
