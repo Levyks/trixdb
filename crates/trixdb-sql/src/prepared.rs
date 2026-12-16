@@ -705,6 +705,7 @@ impl QueryCursor {
             source,
             pending_error,
             owner: _owner,
+        registration: _registration,
         } = self;
         if let Some(err) = pending_error {
             return Err(err);

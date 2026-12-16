@@ -1,6 +1,7 @@
 //! Session side of accounts: login, `ALTER SESSION`, account DDL, the
 //! per-statement privilege check and pool reset.
 
+use crate::security::CatalogPrivileges as _;
 use trixdb_core::DbError;
 
 use super::*;

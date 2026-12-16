@@ -69,9 +69,23 @@ pub struct ObjectRef {
     pub name: String,
 }
 
-impl CatalogState {
+/// Privilege views of the catalog snapshot, which `trixdb-catalog` owns.
+pub trait CatalogPrivileges {
     /// The id behind a user or role name, predefined roles included.
-    pub fn grantee_id(&self, name: &str) -> Option<u64> {
+    fn grantee_id(&self, name: &str) -> Option<u64>;
+
+    /// The role id behind `name`, if it names a role.
+    fn role_id(&self, name: &str) -> Option<u64>;
+
+    /// The table or view called `name` in `owner`'s schema.
+    fn relation_ref(&self, owner: &str, name: &str) -> Option<ObjectRef>;
+
+    fn sequence_ref(&self, owner: &str, name: &str) -> Option<ObjectRef>;
+}
+
+impl CatalogPrivileges for CatalogState {
+    /// The id behind a user or role name, predefined roles included.
+    fn grantee_id(&self, name: &str) -> Option<u64> {
         if name == "PUBLIC" {
             return Some(PUBLIC_ID);
         }
@@ -83,7 +97,7 @@ impl CatalogState {
     }
 
     /// The role id behind `name`, if it names a role.
-    pub fn role_id(&self, name: &str) -> Option<u64> {
+    fn role_id(&self, name: &str) -> Option<u64> {
         BUILTIN_ROLES
             .iter()
             .find(|(role, _)| *role == name)
@@ -96,7 +110,7 @@ impl CatalogState {
     }
 
     /// The table or view called `name` in `owner`'s schema.
-    pub fn relation_ref(&self, owner: &str, name: &str) -> Option<ObjectRef> {
+    fn relation_ref(&self, owner: &str, name: &str) -> Option<ObjectRef> {
         let (class, id) = if let Some(table) = self.table(owner, name) {
             (ObjectClass::Table, table.id)
         } else {
@@ -110,7 +124,7 @@ impl CatalogState {
         })
     }
 
-    pub fn sequence_ref(&self, owner: &str, name: &str) -> Option<ObjectRef> {
+    fn sequence_ref(&self, owner: &str, name: &str) -> Option<ObjectRef> {
         Some(ObjectRef {
             class: ObjectClass::Sequence,
             id: self.sequence(owner, name)?.id,

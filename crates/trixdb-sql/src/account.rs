@@ -4,6 +4,7 @@
 //! parsed here from its token stream into their own syntax tree and executed
 //! against the catalog.
 
+use crate::security::CatalogPrivileges as _;
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, ObjectType};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};

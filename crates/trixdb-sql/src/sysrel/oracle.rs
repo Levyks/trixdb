@@ -7,6 +7,7 @@
 //! projections derive from the one canonical catalog; nothing Oracle-shaped
 //! is stored.
 
+use crate::security::CatalogPrivileges as _;
 use std::sync::Arc;
 
 use sqlparser::ast::{Expr, visit_expressions};
