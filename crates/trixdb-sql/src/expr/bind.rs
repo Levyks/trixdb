@@ -238,6 +238,12 @@ impl<'a> Binder<'a> {
     /// SYSTIMESTAMP: one stable UTC instant shared by every occurrence and
     /// every row of the executing statement (D3.3).
     fn statement_timestamp(&mut self) -> BoundExpr {
+        if self.capture_bind_slots {
+            return BoundExpr::RuntimeSlot {
+                slot: trixdb_ir::RuntimeSlot::ClockMicros,
+                data_type: DataType::timestamp(),
+            };
+        }
         self.template_uncacheable = true;
         BoundExpr::Literal(Value::Timestamp(self.statement_instant))
     }

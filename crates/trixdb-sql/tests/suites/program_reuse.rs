@@ -109,22 +109,23 @@ fn text_and_prepared_executions_reuse_one_program_and_match_fresh_planning() {
     }
 }
 
+/// `SYSDATE` is a runtime slot of the compiled program; `CURRENT_TIMESTAMP`
+/// carries a zone offset the binder bakes in, so it is planned each time.
 #[test]
-fn a_statement_clock_is_not_compiled_into_a_program() {
+fn the_statement_clock_is_read_by_each_execution_of_one_program() {
     let engine = Engine::in_memory().unwrap();
     let mut session = seed(&engine);
+    let sql = "SELECT SYSDATE FROM a WHERE id <= 2 ORDER BY id";
     session.reset_plan_stats();
-    for _ in 0..3 {
-        rows(
-            &mut session,
-            "SELECT grp, COUNT(*), SYSDATE FROM a GROUP BY grp",
-            &[],
-        );
-    }
-    let stats = session.plan_stats();
-    assert_eq!(stats.program_compiles, 0);
-    assert_eq!(stats.program_uncacheable, 1);
-    assert_eq!(stats.program_opens, 0);
+    let first = rows(&mut session, sql, &[]);
+    assert_eq!(first[0], first[1]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_ne!(rows(&mut session, sql, &[]), first);
+    assert_eq!(session.plan_stats().program_compiles, 1);
+
+    session.reset_plan_stats();
+    rows(&mut session, "SELECT grp, COUNT(*), CURRENT_TIMESTAMP FROM a GROUP BY grp", &[]);
+    assert_eq!(session.plan_stats().program_uncacheable, 1);
 }
 
 /// Correlated, uncorrelated and lateral subqueries compile their body once;
