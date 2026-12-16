@@ -43,7 +43,7 @@ impl Executor for FilterExec {
             if self.examined.is_multiple_of(256) {
                 self.limits.cancel.check()?;
             }
-            if self.predicate.eval(out.as_row(), None)?.truthy() == Some(true) {
+            if self.predicate.eval(out.as_row())?.truthy() == Some(true) {
                 return Ok(true);
             }
         }
@@ -62,7 +62,7 @@ impl Executor for FilterExec {
             if examined.is_multiple_of(256) {
                 limits.cancel.check()?;
             }
-            if predicate.eval(row, None)?.truthy() == Some(true) {
+            if predicate.eval(row)?.truthy() == Some(true) {
                 sink(row)?;
             }
             Ok(())
@@ -175,7 +175,7 @@ impl Executor for ProjectExec {
         }
         values.reserve(self.expressions.len());
         for expression in &self.expressions {
-            values.push(expression.eval(self.scratch.as_row(), None)?);
+            values.push(expression.eval(self.scratch.as_row())?);
         }
         if self.append_input_row {
             values.append(self.scratch.values_mut());
@@ -211,7 +211,7 @@ impl Executor for ProjectExec {
                 }
             } else {
                 for expression in expressions {
-                    values.push(expression.eval(row, None)?);
+                    values.push(expression.eval(row)?);
                 }
                 if append_input_row {
                     values.extend(row.values.iter().cloned());
@@ -513,7 +513,7 @@ impl Executor for RownumFilterExec {
             }
             pad_to(out.values_mut(), self.schema.len() - 1);
             out.values_mut().push(Value::Int64(self.next));
-            if self.predicate.eval(out.as_row(), None)?.truthy() == Some(true) {
+            if self.predicate.eval(out.as_row())?.truthy() == Some(true) {
                 self.next = self.next.saturating_add(1);
                 return Ok(true);
             }

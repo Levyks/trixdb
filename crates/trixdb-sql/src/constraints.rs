@@ -421,7 +421,7 @@ fn evaluate_checks(table: &TableDef, checks: &[BoundCheck], row: &[Value]) -> Re
     }
     let row = Row::new(row.to_vec());
     for check in checks {
-        if check.expr.eval(&row, None)?.truthy() == Some(false) {
+        if check.expr.eval(&row)?.truthy() == Some(false) {
             return Err(DbError::CheckViolation {
                 schema: table.schema.clone(),
                 table: table.display_spelling().to_string(),

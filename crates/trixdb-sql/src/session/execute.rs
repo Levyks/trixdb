@@ -2364,7 +2364,7 @@ impl Session {
                 None => input.push(InputCell::DefaultKeyword),
                 Some(_) => {
                     let expr = expr_iter.next().expect("one materialized per expr");
-                    input.push(InputCell::Supplied(expr.eval(&empty_row, None)?));
+                    input.push(InputCell::Supplied(expr.eval(&empty_row)?));
                 }
             }
         }
@@ -3199,7 +3199,7 @@ fn compile_batch_insert_cells(
         }
         if let sqlparser::ast::Expr::Value(_) = expr
             && let Ok(bound) = binder.bind(expr, &empty_scope)
-            && let Ok(val) = bound.eval(&empty_row, None)
+            && let Ok(val) = bound.eval(&empty_row)
         {
             compiled.push(BatchInsertCell::Static(val));
             continue;
@@ -3351,7 +3351,7 @@ fn instead_of_insert(
                 .iter()
                 .map(|row| {
                     row.iter()
-                        .map(|expr| binder.bind(expr, &scope)?.eval(&empty, None))
+                        .map(|expr| binder.bind(expr, &scope)?.eval(&empty))
                         .collect::<Result<Vec<_>, DbError>>()
                 })
                 .collect::<Result<_, _>>()?

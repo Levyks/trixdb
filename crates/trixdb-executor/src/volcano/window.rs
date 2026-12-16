@@ -107,7 +107,7 @@ fn compare_order<E: VolcanoExpr>(spec: &WindowSpec<E>, a: &Keys, b: &Keys) -> Or
 fn evaluate<E: VolcanoExpr>(spec: &WindowSpec<E>, rows: &[Row], limits: &mut OperatorLimits) -> Result<Vec<Value>, DbError> {
     let mut keys = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
-        let eval = |e: &E| e.eval_row(row, None);
+        let eval = |e: &E| e.eval_row(row);
         keys.push(Keys {
             partition: spec.partition.iter().map(eval).collect::<Result<_, _>>()?,
             order: spec
@@ -148,7 +148,7 @@ fn evaluate<E: VolcanoExpr>(spec: &WindowSpec<E>, rows: &[Row], limits: &mut Ope
 fn argument<E: VolcanoExpr>(spec: &WindowSpec<E>, i: usize, row: &Row) -> Result<Value, DbError> {
     spec.args
         .get(i)
-        .map_or(Ok(Value::Null), |e| e.eval_row(row, None))
+        .map_or(Ok(Value::Null), |e| e.eval_row(row))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -222,7 +222,7 @@ impl<E: VolcanoExpr> JoinExec<E> {
     fn predicate_matches(&self, row: &Row) -> Result<bool, DbError> {
         match (&self.join_type, &self.predicate) {
             (JoinType::Cross, _) => Ok(true),
-            (_, Some(predicate)) => Ok(predicate.eval_row(row, None)?.truthy() == Some(true)),
+            (_, Some(predicate)) => Ok(predicate.eval_row(row)?.truthy() == Some(true)),
             (_, None) => Ok(true),
         }
     }
@@ -543,7 +543,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
     fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {
         match &self.residual {
             None => Ok(true),
-            Some(residual) => Ok(residual.eval_row(combined, None)?.truthy() == Some(true)),
+            Some(residual) => Ok(residual.eval_row(combined)?.truthy() == Some(true)),
         }
     }
 }
@@ -799,7 +799,7 @@ impl<E: VolcanoExpr> MergeJoinExec<E> {
     fn residual_matches(&self, combined: &Row) -> Result<bool, DbError> {
         match &self.residual {
             None => Ok(true),
-            Some(residual) => Ok(residual.eval_row(combined, None)?.truthy() == Some(true)),
+            Some(residual) => Ok(residual.eval_row(combined)?.truthy() == Some(true)),
         }
     }
 }
@@ -1361,7 +1361,7 @@ impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
                         }
                         SplitTruth::Fallback => {
                             Self::combine_into(self.left_scratch.as_row(), right, out.values_mut());
-                            if pred.eval_row(out.as_row(), None)?.truthy() == Some(true) {
+                            if pred.eval_row(out.as_row())?.truthy() == Some(true) {
                                 self.current_left_matched = true;
                                 self.matched_right[right_index] = true;
                                 return Ok(true);
@@ -1440,7 +1440,7 @@ impl<E: VolcanoExpr> Executor for HashJoinExec<E> {
                                 vals.truncate(left_width);
                             }
                             vals.extend_from_slice(&right.values);
-                            let matched = pred.eval_row(out.as_row(), None)?.truthy() == Some(true);
+                            let matched = pred.eval_row(out.as_row())?.truthy() == Some(true);
                             if matched {
                                 left_matched = true;
                                 matched_right[right_index] = true;
@@ -1565,7 +1565,7 @@ impl<E: VolcanoExpr, P: UniqueLookup> LookupProbeState<E, P> {
                         SplitTruth::Fallback => {
                             values.extend_from_slice(inner);
                             let row = Row::new(std::mem::take(values));
-                            let ok = pred.eval_row(&row, None)?.truthy() == Some(true);
+                            let ok = pred.eval_row(&row)?.truthy() == Some(true);
                             *values = row.values;
                             if !ok {
                                 values.truncate(outer_width);

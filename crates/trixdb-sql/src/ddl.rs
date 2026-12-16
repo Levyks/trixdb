@@ -799,7 +799,7 @@ pub fn evaluate_virtual_columns(
         let mut binder = Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
         let bound = binder.bind(&expr, &scope)?;
         let eval_row = Row::new(row.to_vec());
-        let val = bound.eval(&eval_row, None)?;
+        let val = bound.eval(&eval_row)?;
         row[idx] = crate::values::coerce_column(val, col)?;
     }
     Ok(())
@@ -1807,7 +1807,7 @@ fn function_index_column(
         for (part_id, row_key, mut values) in rows {
             let mut padded = values.clone();
             padded.insert(insert_pos, Value::Null);
-            let computed = bound.eval(&Row::new(padded), None)?;
+            let computed = bound.eval(&Row::new(padded))?;
             values.insert(
                 insert_pos,
                 crate::values::coerce_column(computed, &table.columns[insert_pos])?,
@@ -2396,7 +2396,7 @@ pub fn create_sequence(
 fn sequence_i64(expr: &Expr, config: &LanguageState) -> Result<i64, DbError> {
     let mut binder = Binder::new(&[], config, crate::params::BindLayout::empty());
     let bound = binder.bind(expr, &Scope::default())?;
-    match bound.eval(&trixdb_core::Row::new(Vec::new()), None)? {
+    match bound.eval(&trixdb_core::Row::new(Vec::new()))? {
         trixdb_core::Value::Int64(value) => Ok(value),
         other => Err(DbError::TypeMismatch(format!(
             "sequence option must be an integer, got {other:?}"
@@ -3151,7 +3151,7 @@ fn eval_default_for_existing_row(
     let resolved = crate::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)?;
     let materialized =
         crate::seqproj::allocate_for_row_exprs(storage, catalog, &resolved, currval)?;
-    let val = materialized[0].eval(&Row::new(Vec::new()), None)?;
+    let val = materialized[0].eval(&Row::new(Vec::new()))?;
     crate::values::coerce_column(val, target_column)
 }
 
@@ -3385,7 +3385,7 @@ fn alter_add_columns(
                 let val = if let Some(bound) = &virtual_bound {
                     let mut padded = values.clone();
                     padded.insert(insert_pos, Value::Null);
-                    let eval_val = bound.eval(&Row::new(padded), None)?;
+                    let eval_val = bound.eval(&Row::new(padded))?;
                     crate::values::coerce_column(eval_val, &table.columns[insert_pos])?
                 } else {
                     eval_default_for_existing_row(

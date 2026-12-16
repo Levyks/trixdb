@@ -445,8 +445,8 @@ fn compare_rows_for_sort(
     keys: &[SortKey],
 ) -> Result<std::cmp::Ordering, DbError> {
     for key in keys {
-        let av = key.expr.eval_ref(a, None)?;
-        let bv = key.expr.eval_ref(b, None)?;
+        let av = key.expr.eval_ref(a)?;
+        let bv = key.expr.eval_ref(b)?;
         let ordering = compare_values_for_sort(&av, &bv, key.desc, key.nulls_first);
         if ordering != std::cmp::Ordering::Equal {
             return Ok(ordering);

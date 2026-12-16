@@ -102,7 +102,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 let base_row = Row::new(vec![Value::Null; self.input_width]);
                 let mut values = Vec::with_capacity(self.output_exprs.len());
                 for expression in &self.output_exprs {
-                    values.push(expression.eval_row(&base_row, Some(&aggregate_values))?);
+                    values.push(expression.eval_group(&base_row, &aggregate_values)?);
                 }
                 self.rows.push_back(Row::new(values));
                 self.initialized = true;
@@ -150,7 +150,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 .map(AggState<E>::finish)
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(having) = &self.having
-                && having.eval_row(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
+                && having.eval_group(&base_row, &aggregate_values)?.truthy() != Some(true)
             {
                 self.initialized = true;
                 return Ok(());
@@ -158,7 +158,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             {
                 let mut values = Vec::with_capacity(self.output_exprs.len());
                 for expression in &self.output_exprs {
-                    values.push(expression.eval_row(&base_row, Some(&aggregate_values))?);
+                    values.push(expression.eval_group(&base_row, &aggregate_values)?);
                 }
                 if self.carry_input_row {
                     values.extend(base_row.values);
@@ -268,7 +268,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                         }
                     }
                 } else {
-                    match group_exprs[0].eval_row(row, None)? {
+                    match group_exprs[0].eval_row(row)? {
                         Value::Int64(key) => Some(key),
                         Value::Null => None,
                         other => {
@@ -315,7 +315,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 let value_ref = if let Some(col_idx) = single_key_col {
                     &row.values[col_idx]
                 } else {
-                    eval_holder = group_exprs[0].eval_row(row, None)?;
+                    eval_holder = group_exprs[0].eval_row(row)?;
                     &eval_holder
                 };
                 match value_ref {
@@ -380,7 +380,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             } else {
                 key_scratch.clear();
                 for expression in group_exprs {
-                    key_scratch.push(expression.eval_row(row, None)?);
+                    key_scratch.push(expression.eval_row(row)?);
                 }
                 let key = coerce_key_row(&key_scratch, key_domains)?;
                 let hash = hash_key_row(&key, key_domains);
@@ -432,13 +432,13 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 .map(AggState<E>::finish)
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(having) = &self.having
-                && having.eval_row(&base_row, Some(&aggregate_values))?.truthy() != Some(true)
+                && having.eval_group(&base_row, &aggregate_values)?.truthy() != Some(true)
             {
                 continue;
             }
             let mut values = Vec::with_capacity(self.output_exprs.len());
             for expression in &self.output_exprs {
-                values.push(expression.eval_row(&base_row, Some(&aggregate_values))?);
+                values.push(expression.eval_group(&base_row, &aggregate_values)?);
             }
             if self.carry_input_row {
                 values.extend(base_row.values);
@@ -521,7 +521,7 @@ impl<E: VolcanoExpr> KeepState<E> {
         let keys = ordered
             .keys
             .iter()
-            .map(|key| key.expr.eval_row(row, None))
+            .map(|key| key.expr.eval_row(row))
             .collect::<Result<Vec<_>, _>>()?;
         let ordering = match &self.best {
             None => std::cmp::Ordering::Less,
@@ -672,7 +672,7 @@ impl<E: VolcanoExpr> AggState<E> {
             (Some(Some(index)), Some(_)) => row.values.get(index).cloned().ok_or_else(|| {
                 DbError::Internal(format!("row column index {index} out of bounds"))
             })?,
-            (_, Some(arg)) => arg.eval_row(row, None)?,
+            (_, Some(arg)) => arg.eval_row(row)?,
             (_, None) => Value::Int64(1),
         };
         if spec.distinct && spec.arg.is_some() {
@@ -707,7 +707,7 @@ impl<E: VolcanoExpr> AggState<E> {
                             .spec
                             .keys
                             .iter()
-                            .map(|key| key.expr.eval_row(row, None))
+                            .map(|key| key.expr.eval_row(row))
                             .collect::<Result<Vec<_>, _>>()?,
                         _ => vec![value.clone()],
                     };

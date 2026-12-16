@@ -5,25 +5,21 @@ use std::borrow::Cow;
 use trixdb_core::{DataType, DbError, Row, Value};
 use trixdb_ir::expr::{self as coerce, BoundExpr, collect_expr_columns, compare_sql_values};
 use trixdb_ir::value::{NumericOp, numeric_binary, value_to_display_string};
-use trixdb_ir::{BinaryOp, CompareOp};
+use trixdb_ir::{BinaryOp, CompareOp, EvalCtx};
 
 use super::VolcanoExpr;
 
 impl VolcanoExpr for BoundExpr {
-    fn eval_row(
-        &self,
-        row: &Row,
-        aggregates: Option<&[Value]>,
-    ) -> Result<Value, DbError> {
-        self.eval(row, aggregates)
+    fn eval_row(&self, row: &Row) -> Result<Value, DbError> {
+        self.eval(row)
     }
 
-    fn eval_borrow<'a>(
-        &'a self,
-        row: &'a Row,
-        aggregates: Option<&[Value]>,
-    ) -> Result<std::borrow::Cow<'a, Value>, DbError> {
-        self.eval_ref(row, aggregates)
+    fn eval_group(&self, row: &Row, aggregates: &[Value]) -> Result<Value, DbError> {
+        self.eval_ctx(row, &EvalCtx::from_aggregates(Some(aggregates)))
+    }
+
+    fn eval_borrow<'a>(&'a self, row: &'a Row) -> Result<Cow<'a, Value>, DbError> {
+        self.eval_ref(row)
     }
 
     fn convert_probe(value: &Value, data_type: &DataType) -> Option<Value> {

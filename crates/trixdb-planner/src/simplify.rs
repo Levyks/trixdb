@@ -218,7 +218,7 @@ pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
     };
 
     if is_pure_constant(&folded)
-        && let Ok(value) = folded.eval(&Row::new(Vec::new()), None)
+        && let Ok(value) = folded.eval(&Row::new(Vec::new()))
     {
         match &value {
             Value::Bool(_) | Value::Int64(_) | Value::Float64(_) | Value::Decimal(_) => {

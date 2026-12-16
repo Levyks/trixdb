@@ -13,13 +13,11 @@ use trixdb_ir::CompareOp;
 /// Structural accessors cover only the shapes the join residual fast-path and
 /// the aggregate column fast-path already matched. Everything else evaluates.
 pub trait VolcanoExpr: Clone + Send + 'static {
-    fn eval_row(&self, row: &Row, aggregates: Option<&[Value]>) -> Result<Value, DbError>;
+    fn eval_row(&self, row: &Row) -> Result<Value, DbError>;
+    /// Evaluate over a group's representative row and its aggregate values.
+    fn eval_group(&self, row: &Row, aggregates: &[Value]) -> Result<Value, DbError>;
     /// Borrow literals and column slots; every other expression is owned.
-    fn eval_borrow<'a>(
-        &'a self,
-        row: &'a Row,
-        aggregates: Option<&[Value]>,
-    ) -> Result<Cow<'a, Value>, DbError>;
+    fn eval_borrow<'a>(&'a self, row: &'a Row) -> Result<Cow<'a, Value>, DbError>;
     /// Type-directed probe conversion used by indexed joins and semi-joins.
     fn convert_probe(value: &Value, data_type: &DataType) -> Option<Value>;
     fn expr_type(&self) -> DataType;

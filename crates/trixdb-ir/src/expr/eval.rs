@@ -35,11 +35,7 @@ impl BoundExpr {
 
     /// Evaluate for a consumer that only reads the value: column references
     /// and literals are borrowed, so comparing text allocates nothing.
-    pub fn eval_ref<'a>(
-        &'a self,
-        row: &'a Row,
-        aggregate_values: Option<&[Value]>,
-    ) -> Result<Cow<'a, Value>, DbError> {
+    pub fn eval_ref<'a>(&'a self, row: &'a Row) -> Result<Cow<'a, Value>, DbError> {
         match self {
             Self::Literal(value) => Ok(Cow::Borrowed(value)),
             Self::Column { index, .. } => {
@@ -47,15 +43,15 @@ impl BoundExpr {
                     DbError::Internal(format!("row column index {index} out of bounds"))
                 })
             }
-            _ => self.eval(row, aggregate_values).map(Cow::Owned),
+            _ => self.eval(row).map(Cow::Owned),
         }
     }
 
-    /// Evaluate with aggregate inputs only. Operators own expressions whose
+    /// Evaluate an expression over a row alone. Operators own expressions whose
     /// binds and session slots were filled in when they were built; use
-    /// [`Self::eval_ctx`] for an expression that still has slots.
-    pub fn eval(&self, row: &Row, aggregate_values: Option<&[Value]>) -> Result<Value, DbError> {
-        self.eval_ctx(row, &crate::EvalCtx::from_aggregates(aggregate_values))
+    /// [`Self::eval_ctx`] for slots or aggregate references.
+    pub fn eval(&self, row: &Row) -> Result<Value, DbError> {
+        self.eval_ctx(row, &crate::EvalCtx::EMPTY)
     }
 
     /// Nested evaluation keeps binds, runtime slots, aggregates, and the subquery runner.

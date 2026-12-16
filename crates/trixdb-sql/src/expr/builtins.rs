@@ -235,7 +235,7 @@ mod tests {
         let layout = BindLayout::default();
         let mut binder = Binder::new(&[], &config, &layout);
         let bound = binder.bind(expr, &Scope::empty_row())?;
-        bound.eval(&Row::new(vec![]), None)
+        bound.eval(&Row::new(vec![]))
     }
 
     #[test]

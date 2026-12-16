@@ -120,7 +120,7 @@ impl<E: VolcanoExpr> ConnectByExec<E> {
                     let keys = self
                         .siblings
                         .iter()
-                        .map(|key| key.expr.eval_row(&row, None))
+                        .map(|key| key.expr.eval_row(&row))
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok((keys, row))
                 })
@@ -143,7 +143,7 @@ impl<E: VolcanoExpr> ConnectByExec<E> {
         let mut roots = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let is_root = match &self.start_with {
-                Some(expr) => expr.eval_row(row, None)?.truthy() == Some(true),
+                Some(expr) => expr.eval_row(row)?.truthy() == Some(true),
                 None => true,
             };
             if is_root {
@@ -174,7 +174,7 @@ impl<E: VolcanoExpr> ConnectByExec<E> {
         scratch.push(Value::Int64(parent_level));
         debug_assert_eq!(scratch.len(), 2 * (width + 1));
         let scratch_row = Row::new(scratch);
-        Ok(self.condition.eval_row(&scratch_row, None)?.truthy() == Some(true))
+        Ok(self.condition.eval_row(&scratch_row)?.truthy() == Some(true))
     }
 
     /// Whether `index`, just entered at `level`, has no child, and whether
@@ -210,14 +210,14 @@ impl<E: VolcanoExpr> ConnectByExec<E> {
             .map(|(at, path)| {
                 Ok(match (path, parent) {
                     (HierarchyPath<E>::Root(_), Some(parent)) => parent[at].clone(),
-                    (HierarchyPath<E>::Root(expr), None) => expr.eval_row(base, None)?,
+                    (HierarchyPath<E>::Root(expr), None) => expr.eval_row(base)?,
                     (HierarchyPath<E>::Path(expr, separator), parent) => {
                         let mut text = match parent {
                             Some(parent) => E::display(&parent[at]),
                             None => String::new(),
                         };
                         text.push_str(separator);
-                        let value = expr.eval_row(base, None)?;
+                        let value = expr.eval_row(base)?;
                         if !value.is_null() {
                             text.push_str(&E::display(&value));
                         }

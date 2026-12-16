@@ -448,7 +448,7 @@ fn fetch_window(
                 binder.template_uncacheable = true;
                 return Ok(None);
             }
-            let value = bound.eval(&Row::new(Vec::new()), None)?;
+            let value = bound.eval(&Row::new(Vec::new()))?;
             let percent = match value {
                 Value::Int64(v) => Decimal::from(v),
                 Value::Decimal(v) => v,
@@ -515,7 +515,7 @@ fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Res
         binder.template_uncacheable = true;
         return Ok(0);
     }
-    let value = bound.eval(&Row::new(Vec::new()), None)?;
+    let value = bound.eval(&Row::new(Vec::new()))?;
     let negative = DbError::TypeMismatch(format!("{context} must be a non-negative integer"));
     match value {
         Value::Int64(v) if v >= 0 => Ok(v as u64),
@@ -1837,7 +1837,7 @@ fn bind_lateral_join<'t>(
             values.extend(right_row.values);
             let row = Row::new(values);
             let keep = match &predicate {
-                Some(predicate) => predicate.eval(&row, None)?.truthy() == Some(true),
+                Some(predicate) => predicate.eval(&row)?.truthy() == Some(true),
                 None => true,
             };
             if keep {

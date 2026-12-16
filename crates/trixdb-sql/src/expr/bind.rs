@@ -1618,7 +1618,7 @@ impl<'a> Binder<'a> {
                         }
                         let value = self
                             .bind(e, &Scope::default())?
-                            .eval(&trixdb_core::Row::new(Vec::new()), None)?;
+                            .eval(&trixdb_core::Row::new(Vec::new()))?;
                         u64::try_from(value_to_i64(&value, "window frame")?)
                             .map_err(|_| invalid("frame offset must not be negative"))
                     };

@@ -752,7 +752,7 @@ fn values_row(
             ValuesCell::Default => Ok(InputCell::DefaultKeyword),
             ValuesCell::Expr(_) => {
                 let expr = values.next().expect("one materialized per expr");
-                Ok(InputCell::Supplied(expr.eval(&empty, None)?))
+                Ok(InputCell::Supplied(expr.eval(&empty)?))
             }
         })
         .collect()
@@ -976,7 +976,7 @@ impl VirtualColumns {
             .0
             .iter()
             .map(|(index, expr)| {
-                let value = expr.eval(&row, None)?;
+                let value = expr.eval(&row)?;
                 Ok((*index, coerce_column(value, &table.columns[*index])?))
             })
             .collect();
@@ -1144,7 +1144,7 @@ impl InsertProgram {
                         let value = materialized
                             .first()
                             .expect("one in one out")
-                            .eval(&Row::new(Vec::new()), None)?;
+                            .eval(&Row::new(Vec::new()))?;
                         row[index] = coerce_column(value, column)?;
                         if auto.is_some() && sequence_currval.generated_id.is_none() {
                             sequence_currval.generated_id = row[index]
@@ -1397,7 +1397,7 @@ fn return_row(
     let row = Row::new(image.to_vec());
     let values = items
         .iter()
-        .map(|expr| expr.eval(&row, None))
+        .map(|expr| expr.eval(&row))
         .collect::<Result<Vec<_>, _>>()?;
     out.borrow_mut().push(Row::new(values));
     Ok(())
@@ -1620,7 +1620,7 @@ pub(crate) fn update_tracked(
                 let original = Row::new(located.values.clone());
                 let passed = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, predicate, &original)?,
-                    None => predicate.eval(&original, None)?,
+                    None => predicate.eval(&original)?,
                 };
                 if passed.truthy() != Some(true) {
                     continue;
@@ -1637,7 +1637,7 @@ pub(crate) fn update_tracked(
             |located| Row::new(located.values.clone()),
             |expr, row| match &mut subq_eval {
                 Some(eval) => eval.eval(txn, expr, row),
-                None => expr.eval(row, None),
+                None => expr.eval(row),
             },
             None,
             order_keys,
@@ -1680,7 +1680,7 @@ pub(crate) fn update_tracked(
             };
             let value = match &mut subq_eval {
                 Some(eval) => eval.eval(txn, expr, source)?,
-                None => expr.eval(source, None)?,
+                None => expr.eval(source)?,
             };
             let data_type = &table.columns[*column_idx].data_type;
             let value = localize(value, data_type, config.time_zone_minutes)?;
@@ -1815,7 +1815,7 @@ pub(crate) fn delete_tracked(
                 let row = Row::new(located.values.clone());
                 let passed = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, predicate, &row)?,
-                    None => predicate.eval(&row, None)?,
+                    None => predicate.eval(&row)?,
                 };
                 if passed.truthy() != Some(true) {
                     continue;
@@ -1832,7 +1832,7 @@ pub(crate) fn delete_tracked(
             |located| Row::new(located.values.clone()),
             |expr, row| match &mut subq_eval {
                 Some(eval) => eval.eval(txn, expr, row),
-                None => expr.eval(row, None),
+                None => expr.eval(row),
             },
             None,
             order_keys,
@@ -1896,7 +1896,7 @@ fn evaluate_limit(limit: Option<&BoundExpr>) -> Result<Option<u64>, DbError> {
     let Some(expr) = limit else {
         return Ok(None);
     };
-    match expr.eval(&Row::new(Vec::new()), None)? {
+    match expr.eval(&Row::new(Vec::new()))? {
         Value::Int64(n) if n >= 0 => Ok(Some(n as u64)),
         _ => Err(DbError::Syntax("LIMIT must be a non-negative integer".into())),
     }
@@ -2323,7 +2323,7 @@ impl<'a> DmlSubqueryEval<'a> {
 
     fn eval(&mut self, txn: &Transaction, expr: &BoundExpr, row: &Row) -> Result<Value, DbError> {
         if !contains_subquery_marker(expr) {
-            return expr.eval(row, None);
+            return expr.eval(row);
         }
         match expr {
             BoundExpr::ScalarSubquery { slot, .. } => self.eval_scalar(txn, *slot, row),
@@ -2423,7 +2423,7 @@ impl<'a> DmlSubqueryEval<'a> {
             }
             other => {
                 let rewritten = self.substitute_subqueries(txn, other.clone(), row)?;
-                rewritten.eval(row, None)
+                rewritten.eval(row)
             }
         }
     }
@@ -3027,7 +3027,7 @@ pub(crate) fn merge_tracked(
             let combined_row = Row::new(combined);
             let matched = match &mut subq_eval {
                 Some(eval) => eval.eval(txn, &on_cond, &combined_row)?,
-                None => on_cond.eval(&combined_row, None)?,
+                None => on_cond.eval(&combined_row)?,
             };
             if matched.truthy() == Some(true) {
                 target_matches[t_idx].push(s_idx);
@@ -3094,7 +3094,7 @@ pub(crate) fn merge_tracked(
                     if let Some(p) = clause_pred {
                         let v = match &mut subq_eval {
                             Some(eval) => eval.eval(txn, p, &combined_row)?,
-                            None => p.eval(&combined_row, None)?,
+                            None => p.eval(&combined_row)?,
                         };
                         if v.truthy() != Some(true) {
                             continue;
@@ -3103,7 +3103,7 @@ pub(crate) fn merge_tracked(
                     if let Some(p) = update_pred {
                         let v = match &mut subq_eval {
                             Some(eval) => eval.eval(txn, p, &combined_row)?,
-                            None => p.eval(&combined_row, None)?,
+                            None => p.eval(&combined_row)?,
                         };
                         if v.truthy() != Some(true) {
                             continue;
@@ -3131,7 +3131,7 @@ pub(crate) fn merge_tracked(
                     for ((col_idx, _), expr) in assignments.iter().zip(&materialized) {
                         let val = match &mut subq_eval {
                             Some(eval) => eval.eval(txn, expr, &combined_row)?,
-                            None => expr.eval(&combined_row, None)?,
+                            None => expr.eval(&combined_row)?,
                         };
                         let val = localize(
                             val,
@@ -3152,7 +3152,7 @@ pub(crate) fn merge_tracked(
                         let post_row = Row::new(post_combined);
                         let v = match &mut subq_eval {
                             Some(eval) => eval.eval(txn, dp, &post_row)?,
-                            None => dp.eval(&post_row, None)?,
+                            None => dp.eval(&post_row)?,
                         };
                         v.truthy() == Some(true)
                     } else {
@@ -3182,7 +3182,7 @@ pub(crate) fn merge_tracked(
                     if let Some(p) = clause_pred {
                         let v = match &mut subq_eval {
                             Some(eval) => eval.eval(txn, p, &combined_row)?,
-                            None => p.eval(&combined_row, None)?,
+                            None => p.eval(&combined_row)?,
                         };
                         if v.truthy() != Some(true) {
                             continue;
@@ -3235,7 +3235,7 @@ pub(crate) fn merge_tracked(
             if let Some(p) = clause_pred {
                 let v = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, p, &combined_row)?,
-                    None => p.eval(&combined_row, None)?,
+                    None => p.eval(&combined_row)?,
                 };
                 if v.truthy() != Some(true) {
                     continue;
@@ -3244,7 +3244,7 @@ pub(crate) fn merge_tracked(
             if let Some(p) = insert_pred {
                 let v = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, p, &combined_row)?,
-                    None => p.eval(&combined_row, None)?,
+                    None => p.eval(&combined_row)?,
                 };
                 if v.truthy() != Some(true) {
                     continue;
@@ -3273,7 +3273,7 @@ pub(crate) fn merge_tracked(
                             let e = expr_iter.next().expect("one materialized per expr");
                             let val = match &mut subq_eval {
                                 Some(eval) => eval.eval(txn, e, &combined_row)?,
-                                None => e.eval(&combined_row, None)?,
+                                None => e.eval(&combined_row)?,
                             };
                             input.push(InputCell::Supplied(val));
                         }
@@ -3803,7 +3803,7 @@ pub(crate) fn try_execute_insert_all(
                 for (cond, targets) in whens {
                     let v = match &mut subq_eval {
                         Some(eval) => eval.eval(txn, cond, source_row)?,
-                        None => cond.eval(source_row, None)?,
+                        None => cond.eval(source_row)?,
                     };
                     if v.truthy() == Some(true) {
                         for target in targets {
@@ -3897,7 +3897,7 @@ fn emit_multi_into_row<'a>(
                         let e = expr_iter.next().expect("one materialized per expr");
                         let val = match subq_eval {
                             Some(eval) => eval.eval(txn, e, source_row)?,
-                            None => e.eval(source_row, None)?,
+                            None => e.eval(source_row)?,
                         };
                         out.push(InputCell::Supplied(val));
                     }

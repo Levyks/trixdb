@@ -98,7 +98,7 @@ pub fn evaluate_deferred_projection(
         let mut values = Vec::with_capacity(deferred.exprs.len());
         for expr in &deferred.exprs {
             let materialized = materialize_sequence_refs(expr, &row_values, currval)?;
-            values.push(materialized.eval(&row, None)?);
+            values.push(materialized.eval(&row)?);
         }
         out.push(Row::new(values));
     }

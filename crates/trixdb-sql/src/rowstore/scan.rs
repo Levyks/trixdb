@@ -1505,7 +1505,7 @@ impl ScanFilter {
     }
 
     fn accepts_row(&self, row: &trixdb_core::Row) -> Result<bool, DbError> {
-        Ok(self.predicate.eval(row, None)?.truthy() == Some(true))
+        Ok(self.predicate.eval(row)?.truthy() == Some(true))
     }
 
     fn accepts_values(&mut self, values: &mut Vec<Value>) -> Result<bool, DbError> {

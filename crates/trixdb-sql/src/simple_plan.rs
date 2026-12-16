@@ -1268,7 +1268,7 @@ pub(crate) fn execute_simple_select_with_outer(
                     cancel.check()?;
                 }
                 let row = Row::new(located.values);
-                if predicate.eval(&row, None)?.truthy() == Some(true) {
+                if predicate.eval(&row)?.truthy() == Some(true) {
                     matched += 1;
                 }
             }
@@ -1294,7 +1294,7 @@ pub(crate) fn execute_simple_select_with_outer(
         }
         let row = Row::new(located.values);
         if let Some(predicate) = &residual
-            && predicate.eval(&row, None)?.truthy() != Some(true)
+            && predicate.eval(&row)?.truthy() != Some(true)
         {
             continue;
         }

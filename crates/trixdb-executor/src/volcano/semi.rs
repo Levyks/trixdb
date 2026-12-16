@@ -128,7 +128,7 @@ impl<E: VolcanoExpr> SemiJoinExec<E> {
         let mut unknown = false;
         let mut matchable = true;
         for (position, (probe, data_type)) in self.probes.iter().zip(&self.types).enumerate() {
-            let value = probe.eval_borrow(row, None)?;
+            let value = probe.eval_borrow(row)?;
             if value.is_null() {
                 unknown = self.needle && position + 1 == self.types.len();
                 matchable = false;
@@ -173,7 +173,7 @@ impl<E: VolcanoExpr> Executor for SemiJoinExec<E> {
             let accepted = if self.set.is_some() {
                 self.probe(out.as_row())?
             } else {
-                self.fallback.eval_row(out.as_row(), None)?.truthy() == Some(true)
+                self.fallback.eval_row(out.as_row())?.truthy() == Some(true)
             };
             if accepted {
                 return Ok(true);
