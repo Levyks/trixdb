@@ -10,8 +10,7 @@
 //! - the frontend crates `trixdb-dialect-oracle` and `trixdb-dialect-mysql`
 //!   (unbounded);
 //! - `ORACLE_LANGUAGE`: modules that implement Oracle-only language features
-//!   (outer-join and recursive-WITH
-//!   rewrites) and raise conditions that exist nowhere else;
+//!   (the recursive-WITH rewrite) and raise conditions that exist nowhere else;
 //! - no list of producers still to be migrated: every other module raises
 //!   structured conditions only, and only `RAISE_USERS` may call the
 //!   frontend `raise` constructors.
@@ -22,7 +21,6 @@ use std::path::{Path, PathBuf};
 /// helpers that build them) are legal here until the Oracle frontend becomes
 /// its own crate. Caps are the actual counts; they only go down.
 const ORACLE_LANGUAGE: &[(&str, usize)] = &[
-    ("trixdb-sql/src/planner/rewrite.rs", 11),
     ("trixdb-sql/src/planner/recursive.rs", 7),
 ];
 
@@ -35,7 +33,6 @@ const ORACLE_LANGUAGE: &[(&str, usize)] = &[
 /// these modules unnoticed.
 const RAISE_USERS: &[(&str, usize)] = &[
     ("trixdb-sql/src/ddl.rs", 12),
-    ("trixdb-sql/src/plsql.rs", 44),
     ("trixdb-sql/src/account.rs", 1),
     ("trixdb-sql/src/session/admission.rs", 1),
     ("trixdb-sql/src/session/block.rs", 1),

@@ -7877,10 +7877,13 @@ crate::raise::user_exception_with_code(code, exc_name)
                 execute_block_with_host(&mut host, block, &[Value::Int64(2), Value::Null]).unwrap();
             assert_eq!(out.len(), 1);
             assert_eq!(out[0].label, "2");
-            let VarValue::Cursor(cursor) = out.remove(0).value else {
+            let VarValue::Cursor(mut cursor) = out.remove(0).value else {
                 panic!("expected cursor");
             };
-            let rows = cursor.into_rows().unwrap();
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next_row().unwrap() {
+                rows.push(row);
+            }
             assert_eq!(rows.len(), 2);
         }
     }
