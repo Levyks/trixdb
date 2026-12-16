@@ -8,7 +8,7 @@
   "closure-forbidden": 0,
   "config-closure": 0,
   "c-backed-engine": 0,
-  "module-edge": 17,
+  "module-edge": 16,
   "module-external": 3,
   "scan-gap": 0,
   "unmapped-package": 0,
@@ -29,19 +29,6 @@
    "category": "module-edge",
    "from": "dml",
    "to": "config",
-   "sites": 2,
-   "files": [
-    "crates/trixdb-engine/src/dml.rs"
-   ],
-   "owner_goal": "G12",
-   "removal_milestone": "G12 complete: session/config/security state is owned by engine and lower modules receive explicit parameters",
-   "reason": "executor -> engine"
-  },
-  {
-   "id": "module-edge:dml->definitions",
-   "category": "module-edge",
-   "from": "dml",
-   "to": "definitions",
    "sites": 2,
    "files": [
     "crates/trixdb-engine/src/dml.rs"

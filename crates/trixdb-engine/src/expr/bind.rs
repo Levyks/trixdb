@@ -3,10 +3,14 @@
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType as AstDataType, DateTimeField,
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, TrimWhereField,
-    Value as AstValue,
+    Value as AstValue, visit_expressions,
 };
+use std::cell::OnceCell;
+use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex};
 use trixdb_core::{DataType, DbError, Value};
 
+use crate::catalog::{CatalogState, DefinitionKey, TableDef};
 use crate::dialect::BindConfig;
 use crate::dialect::normalize_ident;
 use trixdb_core::Dialect;
@@ -23,6 +27,169 @@ use trixdb_ir::expr::{
     shift_bound_columns, value_to_i64,
 };
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
+
+/// What a bound column default was built from: its text and everything of the
+/// caller's binding reads.
+#[derive(PartialEq)]
+struct DefaultSettings {
+    sql: String,
+    dialect: Dialect,
+    schema: String,
+    empty_string_as_null: bool,
+    user: String,
+    user_id: u64,
+    date_format: Option<String>,
+    timestamp_format: Option<String>,
+    time_zone_minutes: i16,
+    time_zone_region: Option<String>,
+    /// The MySQL variables the text reads, with their typed values: they are
+    /// folded into the bound form.
+    variables: Vec<String>,
+}
+
+/// The current value of every MySQL user or system variable `expr` reads.
+fn variable_values(expr: &Expr, config: &dyn BindConfig) -> Result<Vec<String>, DbError> {
+    let mut values = Vec::new();
+    if !config.semantics().variables {
+        return Ok(values);
+    }
+    let failed = visit_expressions(expr, |node| {
+        let Expr::Identifier(ident) = node else {
+            return ControlFlow::Continue(());
+        };
+        if ident.quote_style.is_some() {
+            return ControlFlow::Continue(());
+        }
+        let name = crate::dialect::normalize_ident(ident, config.dialect());
+        let value = if let Some(variable) = name.strip_prefix("@@") {
+            match config.system_variable(variable) {
+                Ok(value) => value,
+                Err(error) => return ControlFlow::Break(error),
+            }
+        } else if let Some(variable) = name.strip_prefix('@') {
+            config.user_variable(variable)
+        } else {
+            return ControlFlow::Continue(());
+        };
+        values.push(format!("{name}={value:?}"));
+        ControlFlow::Continue(())
+    });
+    match failed {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(values),
+    }
+}
+
+/// Distinct caller settings one column default is kept bound for.
+const MAX_DEFAULT_SETTINGS: usize = 16;
+
+#[derive(Default)]
+struct BoundDefaults(Mutex<Vec<(DefaultSettings, Arc<BoundExpr>)>>);
+
+/// The default of one column bound under `config`, kept in the catalog under
+/// the table's version and the caller settings (G13.B). Clock and identity
+/// reads are left as runtime slots, which [`instantiate_default`] fills for
+/// each statement, and MySQL variables are part of the key. A form that folds
+/// any other session value is not kept.
+pub(crate) fn bound_default(
+    catalog: &CatalogState,
+    table: &TableDef,
+    column: usize,
+    sql: &str,
+    config: &dyn BindConfig,
+) -> Result<Arc<BoundExpr>, DbError> {
+    let version = table.definition_version;
+    let parsed = config.frontend().cached_expression(
+        catalog,
+        DefinitionKey::Default {
+            table: table.id,
+            version,
+            column,
+        },
+        sql,
+    )?;
+    let settings = DefaultSettings {
+        variables: variable_values(&parsed, config)?,
+        sql: sql.to_string(),
+        dialect: config.dialect(),
+        schema: config.schema().to_string(),
+        empty_string_as_null: config.empty_string_as_null(),
+        user: config.user().to_string(),
+        user_id: config.user_id(),
+        date_format: config.date_format().map(str::to_string),
+        timestamp_format: config.timestamp_format().map(str::to_string),
+        time_zone_minutes: config.time_zone_minutes(),
+        time_zone_region: config.time_zone_region().map(str::to_string),
+    };
+    let key = DefinitionKey::BoundDefault {
+        table: table.id,
+        version,
+        column,
+    };
+    let cache = catalog
+        .definitions()
+        .get_or_try_init(key, || Ok::<_, DbError>(BoundDefaults::default()))?;
+    let stored = cache
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(known, _)| *known == settings)
+        .map(|(_, bound)| Arc::clone(bound));
+    if let Some(bound) = stored {
+        return Ok(bound);
+    }
+    let mut binder = Binder::new(
+        &[],
+        config,
+        trixdb_frontend_support::bind::BindLayout::empty(),
+    );
+    binder.allow_sequence_refs = true;
+    binder.capture_bind_slots = true;
+    binder.slot_definition_values = true;
+    let bound = Arc::new(binder.bind(&parsed, &Scope::default())?);
+    if !binder.template_uncacheable {
+        let mut entries = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= MAX_DEFAULT_SETTINGS {
+            entries.clear();
+        }
+        entries.push((settings, Arc::clone(&bound)));
+    }
+    Ok(bound)
+}
+
+/// A bound default with the values of this statement: `clock` is its instant,
+/// the rest comes from `config`, which is read only if the default needs it.
+pub(crate) fn instantiate_default(
+    expr: &BoundExpr,
+    config: &dyn BindConfig,
+    clock: i64,
+    capture_frame: &dyn Fn() -> trixdb_ir::RuntimeSlotFrame,
+) -> Result<BoundExpr, DbError> {
+    fn fill(
+        expr: BoundExpr,
+        frame: &OnceCell<trixdb_ir::RuntimeSlotFrame>,
+        config: &dyn BindConfig,
+        clock: i64,
+        capture_frame: &dyn Fn() -> trixdb_ir::RuntimeSlotFrame,
+    ) -> Result<BoundExpr, DbError> {
+        match expr.node() {
+            ExprKind::RuntimeSlot { slot, .. } => {
+                let frame = frame.get_or_init(|| {
+                    let mut frame = capture_frame();
+                    frame.clock_micros = clock;
+                    frame.clock_offset_minutes = config.offset_at(clock);
+                    frame
+                });
+                Ok(BoundExpr::literal(frame.resolve(slot)))
+            }
+            _ => trixdb_ir::expr::map_bound_children(&expr, |child| {
+                fill(child.to_expr(), frame, config, clock, capture_frame)
+            }),
+        }
+    }
+    fill(expr.clone(), &OnceCell::new(), config, clock, capture_frame)
+}
 
 /// A scalar subquery captured during binding: the raw query AST plus the
 /// column scope visible at the capture position. Correlated references

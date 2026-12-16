@@ -2341,30 +2341,30 @@ fn compile_insert_program_for_columns(
             if catalog.column_identity(table.id, &column.name).is_some() {
                 creation_config.dialect = trixdb_core::Dialect::Oracle;
             }
-            let bound = crate::definitions::bound_default(
-                catalog,
-                &table,
-                index,
-                default_sql,
-                &creation_config,
-            )
-            .and_then(|template| {
-                crate::definitions::instantiate_default(&template, &creation_config, clock)
-            })
-            .and_then(|bound| {
-                trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
-            })
-            .map_err(|error| {
-                output.note_definition(
-                    format_args!("default of {}.{}", table.qualified_name(), column.name),
-                    default_sql,
-                    creation_config.dialect,
-                    error,
-                )
-            })?
-            .into_iter()
-            .next()
-            .expect("one in one out");
+            let bound =
+                crate::expr::bound_default(catalog, &table, index, default_sql, &creation_config)
+                    .and_then(|template| {
+                        crate::expr::instantiate_default(
+                            &template,
+                            &creation_config,
+                            clock,
+                            &|| creation_config.capture_runtime_frame(),
+                        )
+                    })
+                    .and_then(|bound| {
+                        trixdb_executor::seqproj::resolve_dml_sequence_refs(vec![bound], catalog)
+                    })
+                    .map_err(|error| {
+                        output.note_definition(
+                            format_args!("default of {}.{}", table.qualified_name(), column.name),
+                            default_sql,
+                            creation_config.dialect,
+                            error,
+                        )
+                    })?
+                    .into_iter()
+                    .next()
+                    .expect("one in one out");
             defaults.push(Some(bound));
         } else {
             defaults.push(None);
