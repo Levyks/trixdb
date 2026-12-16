@@ -19,7 +19,7 @@ use crate::config::LanguageState;
 use crate::dialect::normalize_ident;
 use crate::dialect::{object_name_parts, resolve_schema_name};
 use crate::expr::{Binder, ScalarSubqueryCapture};
-use crate::mutation_program::{ProgramSlot, WriteExprs, WriteProgram};
+use crate::mutation_program::{WriteExprs, WriteProgram, resolve};
 use crate::rowstore::find_or_create_partition;
 use crate::subquery_runner::DmlSubqueryEvaluator;
 use trixdb_dialect_oracle::insert_all::{MultiTableInsertAst, MultiTableIntoAst};
@@ -1761,7 +1761,7 @@ pub(crate) fn update_tracked(
     config: &LanguageState,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     update: &Update,
-    slot: &ProgramSlot,
+    slot: &trixdb_frontend_support::ProgramCache,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
 ) -> Result<(u32, DmlCounts), DbError> {
     let storage = env.storage;
@@ -1779,7 +1779,7 @@ pub(crate) fn update_tracked(
         ));
     }
     let returned = env.collector(update.returning.is_some())?;
-    let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
+    let program = resolve(slot, env.engine_id, catalog, config, |deferred| {
         compile_update(
             catalog,
             config,
@@ -1979,7 +1979,7 @@ pub(crate) fn delete_tracked(
     config: &LanguageState,
     inputs: trixdb_frontend_support::bind::BindInputs<'_>,
     delete: &Delete,
-    slot: &ProgramSlot,
+    slot: &trixdb_frontend_support::ProgramCache,
 ) -> Result<(u32, DmlCounts), DbError> {
     let catalog = env.catalog;
     let cancel = &env.cancel;
@@ -1996,7 +1996,7 @@ pub(crate) fn delete_tracked(
         ));
     }
     let returned = env.collector(delete.returning.is_some())?;
-    let program = slot.resolve(env.engine_id, catalog, config, |deferred| {
+    let program = resolve(slot, env.engine_id, catalog, config, |deferred| {
         compile_delete(
             catalog,
             config,

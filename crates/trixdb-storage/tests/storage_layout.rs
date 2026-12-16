@@ -4,8 +4,8 @@
 
 use trixdb_storage::key_codec::meta_partition_key;
 use trixdb_storage::{
-    FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, OrderedKv, RedbKv, SingleFileRedbKv, StorageLayout,
-    WriteOp,
+    FORMAT_MARKER_KEY, FORMAT_MARKER_VALUE, GroupedRedbKv, OrderedKv, RedbKv, SingleFileRedbKv,
+    StorageLayout, WriteOp,
 };
 
 const KV_TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
@@ -311,4 +311,214 @@ fn layout_file_touch_measurement_single_file_vs_per_partition() {
         "meta.redb plus one file per partition"
     );
     assert_eq!(single_files, 1, "the single-file layout touches one file");
+}
+
+#[test]
+fn grouped_layouts_bound_file_count_and_keep_snapshots_consistent() {
+    for (layout, group_size) in [
+        (StorageLayout::Grouped4, 4u64),
+        (StorageLayout::Grouped16, 16u64),
+        (StorageLayout::Grouped64, 64u64),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let partitions = [1u64, group_size, group_size * 2 + 1];
+        let deep = partitions[2];
+        {
+            let kv = GroupedRedbKv::open_grouped(dir.path(), layout).unwrap();
+            assert_eq!(kv.layout(), layout);
+            for partition in partitions {
+                kv.ensure_partition(partition).unwrap();
+            }
+            for partition in partitions {
+                kv.ensure_partition(partition).unwrap();
+            }
+            // group0 has metadata plus partition 1; group1 partition N;
+            // group2 partition 2N+1.
+            assert_eq!(recursive_file_count(dir.path()), 3, "{layout:?}");
+
+            let mut batch: Batch = vec![(
+                0,
+                partitions
+                    .iter()
+                    .map(|partition| (meta_partition_key(7, *partition), WriteOp::Put(vec![1])))
+                    .collect(),
+            )];
+            for partition in partitions {
+                batch.push((
+                    partition,
+                    vec![
+                        (
+                            b"a".to_vec(),
+                            WriteOp::Put(format!("old-{partition}").into_bytes()),
+                        ),
+                        (b"b".to_vec(), WriteOp::Put(b"bee".to_vec())),
+                    ],
+                ));
+            }
+            kv.apply_batch(&batch).unwrap();
+            assert_eq!(
+                kv.live_partition_ids().unwrap(),
+                vec![0, 1, group_size, deep]
+            );
+            assert_eq!(recursive_file_count(dir.path()), 3, "{layout:?}");
+
+            let before = kv.snapshot().unwrap();
+            for partition in partitions {
+                assert_eq!(
+                    before.get(partition, b"a").unwrap(),
+                    Some(format!("old-{partition}").into_bytes())
+                );
+            }
+            let mut across: Batch = vec![(
+                0,
+                partitions
+                    .iter()
+                    .map(|partition| (meta_partition_key(8, *partition), WriteOp::Put(vec![1])))
+                    .collect(),
+            )];
+            for partition in partitions {
+                across.push((
+                    partition,
+                    vec![
+                        (
+                            b"a".to_vec(),
+                            WriteOp::Put(format!("new-{partition}").into_bytes()),
+                        ),
+                        (b"b".to_vec(), WriteOp::Delete),
+                        (b"c".to_vec(), WriteOp::Put(b"cee".to_vec())),
+                    ],
+                ));
+            }
+            kv.apply_batch(&across).unwrap();
+
+            // The older snapshot keeps the pre-batch cut in every group and
+            // the new snapshot sees the whole batch.
+            for partition in partitions {
+                assert_eq!(
+                    before.get(partition, b"a").unwrap(),
+                    Some(format!("old-{partition}").into_bytes())
+                );
+                assert_eq!(before.get(partition, b"b").unwrap(), Some(b"bee".to_vec()));
+                assert_eq!(before.get(partition, b"c").unwrap(), None);
+            }
+            let after = kv.snapshot().unwrap();
+            for partition in partitions {
+                assert_eq!(
+                    after.get(partition, b"a").unwrap(),
+                    Some(format!("new-{partition}").into_bytes())
+                );
+                assert_eq!(after.get(partition, b"b").unwrap(), None);
+                assert_eq!(after.get(partition, b"c").unwrap(), Some(b"cee".to_vec()));
+            }
+            for partition in partitions {
+                let mut reverse = Vec::new();
+                after
+                    .visit_reverse(partition, b"", b"\xff", &mut |key, _| {
+                        reverse.push(key.to_vec());
+                        Ok(trixdb_storage::Visit::Continue)
+                    })
+                    .unwrap();
+                assert_eq!(reverse, vec![b"c".to_vec(), b"a".to_vec()]);
+                assert!(after.scan(partition, b"z", b"a").unwrap().next().is_none());
+            }
+            drop(before);
+            drop(after);
+
+            // Dropping a partition purges its prefix in its own group file
+            // and survives reopen; it never creates or removes group files.
+            kv.mark_partition_dropped(group_size).unwrap();
+            assert_eq!(kv.live_partition_ids().unwrap(), vec![0, 1, deep]);
+            assert!(kv.ensure_partition(group_size).is_err());
+            assert_eq!(recursive_file_count(dir.path()), 3, "{layout:?}");
+            kv.close().unwrap();
+        }
+
+        let reopened = GroupedRedbKv::open_grouped(dir.path(), layout).unwrap();
+        assert_eq!(reopened.live_partition_ids().unwrap(), vec![0, 1, deep]);
+        let snapshot = reopened.snapshot().unwrap();
+        assert_eq!(snapshot.get(group_size, b"a").unwrap(), None);
+        assert_eq!(snapshot.get(1, b"a").unwrap(), Some(b"new-1".to_vec()));
+        assert_eq!(snapshot.get(deep, b"c").unwrap(), Some(b"cee".to_vec()));
+        assert_eq!(recursive_file_count(dir.path()), 3, "{layout:?}");
+        drop(snapshot);
+        reopened.close().unwrap();
+
+        // A different layout id is rejected rather than guessed.
+        let other = if layout == StorageLayout::Grouped4 {
+            StorageLayout::Grouped16
+        } else {
+            StorageLayout::Grouped4
+        };
+        let error = GroupedRedbKv::open_grouped(dir.path(), other)
+            .err()
+            .expect("layout mismatch must fail");
+        assert!(
+            error.to_string().contains("expected"),
+            "unexpected error for {layout:?}: {error}"
+        );
+        let error = SingleFileRedbKv::open(dir.path())
+            .err()
+            .expect("single-file open on grouped root must fail");
+        assert!(
+            error.to_string().contains("grouped")
+                || error.to_string().contains("expected")
+                || error.to_string().contains("layout"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn layout_file_count_scales_with_partition_count_and_group_size() {
+    for count in [1u64, 10, 100] {
+        let partitions: Vec<u64> = (1..=count).collect();
+        let per_partition = tempfile::tempdir().unwrap();
+        {
+            let kv = RedbKv::open(per_partition.path()).unwrap();
+            for partition in &partitions {
+                kv.ensure_partition(*partition).unwrap();
+            }
+            kv.close().unwrap();
+        }
+        assert_eq!(
+            recursive_file_count(per_partition.path()),
+            partitions.len() + 1,
+            "file-per-partition ({count} partitions)"
+        );
+
+        let single = tempfile::tempdir().unwrap();
+        {
+            let kv = SingleFileRedbKv::open(single.path()).unwrap();
+            for partition in &partitions {
+                kv.ensure_partition(*partition).unwrap();
+            }
+            kv.close().unwrap();
+        }
+        assert_eq!(
+            recursive_file_count(single.path()),
+            1,
+            "single file ({count} partitions)"
+        );
+
+        for (layout, size) in [
+            (StorageLayout::Grouped4, 4u64),
+            (StorageLayout::Grouped16, 16u64),
+            (StorageLayout::Grouped64, 64u64),
+        ] {
+            let grouped = tempfile::tempdir().unwrap();
+            {
+                let kv = GroupedRedbKv::open_grouped(grouped.path(), layout).unwrap();
+                for partition in &partitions {
+                    kv.ensure_partition(*partition).unwrap();
+                }
+                kv.close().unwrap();
+            }
+            let expected = count / size + 1;
+            assert_eq!(
+                recursive_file_count(grouped.path()) as u64,
+                expected,
+                "{layout:?} ({count} partitions)"
+            );
+        }
+    }
 }

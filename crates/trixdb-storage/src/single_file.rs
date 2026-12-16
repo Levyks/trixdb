@@ -1,17 +1,22 @@
-//! Competing single-file redb layout prototype (storage-layout experiment).
+//! Competing redb layouts: one file for all partitions or one file per group
+//! of 4/16/64 logical partitions.
 //!
-//! All logical partitions live in one `single.redb` table under checked
-//! big-endian namespaces: a reserved metadata range (`0x00`) and a data range
-//! (`0x01`) followed by the logical partition id and the caller key. The layout
-//! persists its layout id and format marker in the reserved range. One redb
-//! transaction applies every partition write and lifecycle transition, giving
-//! atomic multi-partition batches without the multi-file roll-forward WAL.
+//! Every group file has one table with checked big-endian namespaces: a
+//! reserved metadata range (`0x00`) for the format marker, layout id, partition
+//! lifecycle and the multi-group commit journal, and a data range (`0x01`)
+//! followed by the logical partition id and the caller key. A single-group
+//! batch commits in one redb transaction. A batch spanning groups first writes
+//! a durable journal record in group zero, applies each group transaction
+//! idempotently, then clears the journal; reopen completes any interrupted
+//! replay before serving snapshots.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use redb::{Database, ReadOnlyTable, ReadTransaction};
+use serde::{Deserialize, Serialize};
 use trixdb_core::{DbError, PartitionId};
 
 use super::key_codec::META_PARTITION;
@@ -25,9 +30,12 @@ const DATA_PREFIX: u8 = 0x01;
 const META_MARKER_TAG: u8 = 0x01;
 const META_LAYOUT_TAG: u8 = 0x02;
 const META_LIFECYCLE_TAG: u8 = 0x03;
-const SINGLE_FILE_MARKER_KEY: [u8; 2] = [META_PREFIX, META_MARKER_TAG];
-const SINGLE_FILE_LAYOUT_KEY: [u8; 2] = [META_PREFIX, META_LAYOUT_TAG];
-const SINGLE_FILE_MARKER_VALUE: &[u8] = b"TRIXDB-SINGLE\x01";
+const META_WAL_TAG: u8 = 0x04;
+const GROUP_MARKER_KEY: [u8; 2] = [META_PREFIX, META_MARKER_TAG];
+const GROUP_LAYOUT_KEY: [u8; 2] = [META_PREFIX, META_LAYOUT_TAG];
+const GROUP_WAL_KEY: [u8; 2] = [META_PREFIX, META_WAL_TAG];
+const GROUP_MARKER_VALUE: &[u8] = b"TRIXDB-LAYOUT\x01";
+const COMMIT_RECORD_VERSION: u8 = 1;
 
 const LIFECYCLE_PENDING: u8 = b'P';
 const LIFECYCLE_LIVE: u8 = b'L';
@@ -59,8 +67,30 @@ impl Lifecycle {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MultiGroupCommitRecord {
+    version: u8,
+    writes: Vec<PartitionWrites>,
+}
+
 fn storage_error(error: impl std::fmt::Display) -> DbError {
     DbError::Storage(error.to_string())
+}
+
+fn layout_divider(layout: StorageLayout) -> Result<Option<u64>, DbError> {
+    match layout {
+        StorageLayout::SingleFile => Ok(None),
+        StorageLayout::Grouped4 => Ok(Some(4)),
+        StorageLayout::Grouped16 => Ok(Some(16)),
+        StorageLayout::Grouped64 => Ok(Some(64)),
+        StorageLayout::FilePerPartition => Err(DbError::Storage(
+            "file-per-partition is implemented by RedbKv, not the grouped layout".into(),
+        )),
+    }
+}
+
+fn group_of(divider: Option<u64>, partition: PartitionId) -> u64 {
+    divider.map_or(0, |size| partition / size)
 }
 
 fn data_prefix(partition: PartitionId) -> [u8; 9] {
@@ -102,29 +132,31 @@ fn catalog_partition_id(key: &[u8]) -> Option<PartitionId> {
     Some(PartitionId::from_be_bytes(raw))
 }
 
-/// Single-file redb backend used to compare its file-touch, recovery and
-/// snapshot behavior against the file-per-partition `RedbKv` layout.
-pub struct SingleFileRedbKv {
-    root: PathBuf,
-    path: PathBuf,
-    db: Mutex<Option<Database>>,
-    lifecycle: RwLock<BTreeMap<PartitionId, Lifecycle>>,
-    consistency: RwLock<()>,
-    durability: RedbDurability,
+fn group_file_name(layout: StorageLayout, group: u64) -> String {
+    match layout {
+        StorageLayout::SingleFile => "single.redb".to_string(),
+        _ => format!("group-{group:016x}.redb"),
+    }
 }
 
-impl SingleFileRedbKv {
-    pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
-        Self::open_with_durability(root, RedbDurability::Immediate)
-    }
+/// One physical redb file of the single-file or grouped layout.
+struct GroupDb {
+    path: PathBuf,
+    db: Mutex<Option<Database>>,
+}
 
-    pub fn open_with_durability(
-        root: impl AsRef<Path>,
-        durability: RedbDurability,
-    ) -> Result<Self, DbError> {
-        let root = root.as_ref().to_path_buf();
-        std::fs::create_dir_all(&root).map_err(storage_error)?;
-        let path = root.join("single.redb");
+impl GroupDb {
+    fn open_or_create(
+        path: PathBuf,
+        layout: StorageLayout,
+        create: bool,
+    ) -> Result<Arc<Self>, DbError> {
+        if !create && !path.exists() {
+            return Err(DbError::Storage(format!(
+                "missing layout group file {}",
+                path.display()
+            )));
+        }
         let db = Database::create(&path).map_err(storage_error)?;
         {
             let write = db.begin_write().map_err(storage_error)?;
@@ -133,36 +165,93 @@ impl SingleFileRedbKv {
             }
             write.commit().map_err(storage_error)?;
         }
-        let kv = Self {
-            root,
+        let group = Arc::new(Self {
             path,
             db: Mutex::new(Some(db)),
-            lifecycle: RwLock::new(BTreeMap::new()),
-            consistency: RwLock::new(()),
-            durability,
-        };
-        kv.bootstrap_or_validate()?;
-        kv.load_lifecycle()?;
-        Ok(kv)
+        });
+        group.bootstrap_or_validate(layout)?;
+        Ok(group)
     }
 
-    pub fn layout(&self) -> StorageLayout {
-        StorageLayout::SingleFile
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
+    fn bootstrap_or_validate(&self, layout: StorageLayout) -> Result<(), DbError> {
+        let read = self.begin_read()?;
+        let mut initialize = false;
+        {
+            let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+            let marker = table
+                .get(&GROUP_MARKER_KEY[..])
+                .map_err(storage_error)?
+                .map(|value| value.value().to_vec());
+            let stored_layout = table
+                .get(&GROUP_LAYOUT_KEY[..])
+                .map_err(storage_error)?
+                .map(|value| value.value().to_vec());
+            match marker {
+                Some(bytes) => {
+                    if bytes != GROUP_MARKER_VALUE {
+                        return Err(DbError::Storage(format!(
+                            "unsupported layout marker {bytes:?} in {}",
+                            self.path.display()
+                        )));
+                    }
+                    match stored_layout.as_deref() {
+                        Some([id]) if StorageLayout::from_id(*id) == Some(layout) => {}
+                        Some([id]) => {
+                            return Err(DbError::Storage(format!(
+                                "store {} has layout id {id}, expected {} ({layout:?})",
+                                self.path.display(),
+                                layout.id()
+                            )));
+                        }
+                        Some(bytes) => {
+                            return Err(DbError::Storage(format!(
+                                "malformed layout id {bytes:?} in {}",
+                                self.path.display()
+                            )));
+                        }
+                        None => {
+                            return Err(DbError::Storage(format!(
+                                "store {} carries no layout id",
+                                self.path.display()
+                            )));
+                        }
+                    }
+                }
+                None => {
+                    let mut rows = table.range::<&[u8]>(..).map_err(storage_error)?;
+                    if rows.next().is_some() {
+                        return Err(DbError::Storage(format!(
+                            "store {} is populated but carries no format marker",
+                            self.path.display()
+                        )));
+                    }
+                    initialize = true;
+                }
+            }
+        }
+        drop(read);
+        if initialize {
+            let mut write = self.begin_write()?;
+            write.set_durability(redb::Durability::Immediate);
+            {
+                let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
+                table
+                    .insert(&GROUP_MARKER_KEY[..], GROUP_MARKER_VALUE)
+                    .map_err(storage_error)?;
+                table
+                    .insert(&GROUP_LAYOUT_KEY[..], &StorageLayout::as_bytes(layout)[..])
+                    .map_err(storage_error)?;
+            }
+            write.commit().map_err(storage_error)?;
+        }
+        Ok(())
     }
 
     fn begin_read(&self) -> Result<ReadTransaction, DbError> {
         let guard = self.db.lock().unwrap_or_else(|error| error.into_inner());
         let db = guard
             .as_ref()
-            .ok_or_else(|| DbError::Storage("single-file store is closed".into()))?;
+            .ok_or_else(|| DbError::Storage("layout store is closed".into()))?;
         db.begin_read().map_err(storage_error)
     }
 
@@ -170,104 +259,431 @@ impl SingleFileRedbKv {
         let guard = self.db.lock().unwrap_or_else(|error| error.into_inner());
         let db = guard
             .as_ref()
-            .ok_or_else(|| DbError::Storage("single-file store is closed".into()))?;
+            .ok_or_else(|| DbError::Storage("layout store is closed".into()))?;
         db.begin_write().map_err(storage_error)
     }
 
-    fn bootstrap_or_validate(&self) -> Result<(), DbError> {
-        let read = self.begin_read()?;
-        {
-            let table = read.open_table(KV_TABLE).map_err(storage_error)?;
-            let marker = table
-                .get(&SINGLE_FILE_MARKER_KEY[..])
-                .map_err(storage_error)?
-                .map(|value| value.value().to_vec());
-            let layout = table
-                .get(&SINGLE_FILE_LAYOUT_KEY[..])
-                .map_err(storage_error)?
-                .map(|value| value.value().to_vec());
-            if let Some(bytes) = marker {
-                if bytes != SINGLE_FILE_MARKER_VALUE {
-                    return Err(DbError::Storage(format!(
-                        "unsupported single-file format marker {bytes:?} in {}",
-                        self.path.display()
-                    )));
-                }
-                match layout.as_deref() {
-                    Some([id])
-                        if StorageLayout::from_id(*id) == Some(StorageLayout::SingleFile) =>
-                    {
-                        return Ok(());
-                    }
-                    Some(bytes) => {
-                        return Err(DbError::Storage(format!(
-                            "single-file store carries unsupported layout id {bytes:?} in {}",
-                            self.path.display()
-                        )));
-                    }
-                    None => {
-                        return Err(DbError::Storage(format!(
-                            "single-file store carries no layout id in {}",
-                            self.path.display()
-                        )));
-                    }
-                }
-            }
-            let populated = {
-                let mut rows = table.range::<&[u8]>(..).map_err(storage_error)?;
-                rows.next().is_some()
-            };
-            if populated {
-                return Err(DbError::Storage(format!(
-                    "single-file store at {} is populated but carries no format marker",
-                    self.path.display()
-                )));
-            }
-        }
-        drop(read);
+    fn flush(&self, durability: RedbDurability) -> Result<(), DbError> {
         let mut write = self.begin_write()?;
-        write.set_durability(self.durability.redb());
+        write.set_durability(durability.redb());
         {
-            let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
-            table
-                .insert(&SINGLE_FILE_MARKER_KEY[..], SINGLE_FILE_MARKER_VALUE)
-                .map_err(storage_error)?;
-            table
-                .insert(
-                    &SINGLE_FILE_LAYOUT_KEY[..],
-                    &StorageLayout::SingleFile.as_bytes()[..],
-                )
-                .map_err(storage_error)?;
+            let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
         }
         write.commit().map_err(storage_error)
     }
 
+    fn close(&self) {
+        self.db
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
+type SnapshotTableCell = OnceLock<Result<ReadOnlyTable<&'static [u8], &'static [u8]>, String>>;
+
+struct FileSnapshot {
+    txn: ReadTransaction,
+    table: SnapshotTableCell,
+}
+
+impl FileSnapshot {
+    fn new(txn: ReadTransaction) -> Self {
+        Self {
+            txn,
+            table: OnceLock::new(),
+        }
+    }
+
+    fn table(&self) -> Result<&ReadOnlyTable<&'static [u8], &'static [u8]>, DbError> {
+        let result = self.table.get_or_init(|| {
+            self.txn
+                .open_table(KV_TABLE)
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(table) => Ok(table),
+            Err(message) => Err(DbError::Storage(message.clone())),
+        }
+    }
+}
+
+struct GroupedSnapshot {
+    divider: Option<u64>,
+    groups: BTreeMap<u64, FileSnapshot>,
+}
+
+impl GroupedSnapshot {
+    fn file(&self, partition: PartitionId) -> Option<&FileSnapshot> {
+        self.groups.get(&group_of(self.divider, partition))
+    }
+}
+
+impl KvSnapshot for GroupedSnapshot {
+    fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+        let Some(file) = self.file(partition) else {
+            return Ok(None);
+        };
+        let encoded = data_key(partition, key);
+        Ok(file
+            .table()?
+            .get(encoded.as_slice())
+            .map_err(storage_error)?
+            .map(|value| value.value().to_vec()))
+    }
+
+    fn get_with(
+        &self,
+        partition: PartitionId,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
+    ) -> Result<bool, DbError> {
+        let Some(file) = self.file(partition) else {
+            return Ok(false);
+        };
+        let encoded = data_key(partition, key);
+        let Some(value) = file
+            .table()?
+            .get(encoded.as_slice())
+            .map_err(storage_error)?
+        else {
+            return Ok(false);
+        };
+        visitor(value.value())?;
+        Ok(true)
+    }
+
+    fn scan(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = Result<KvPair, DbError>> + Send>, DbError> {
+        if start > end {
+            return Ok(Box::new(Vec::new().into_iter()));
+        }
+        let Some(file) = self.file(partition) else {
+            return Ok(Box::new(Vec::new().into_iter()));
+        };
+        let prefix = data_prefix(partition);
+        let lower = data_key(partition, start);
+        let upper = data_key(partition, end);
+        let table = file.table()?;
+        let mut rows = Vec::new();
+        for item in table
+            .range(lower.as_slice()..upper.as_slice())
+            .map_err(storage_error)?
+        {
+            let (key, value) = item.map_err(storage_error)?;
+            let raw = key.value();
+            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw).to_vec();
+            rows.push((user_key, value.value().to_vec()));
+        }
+        Ok(Box::new(rows.into_iter().map(Ok)))
+    }
+
+    fn visit(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), DbError> {
+        if start > end {
+            return Ok(());
+        }
+        let Some(file) = self.file(partition) else {
+            return Ok(());
+        };
+        let prefix = data_prefix(partition);
+        let lower = data_key(partition, start);
+        let upper = data_key(partition, end);
+        let table = file.table()?;
+        for item in table
+            .range(lower.as_slice()..upper.as_slice())
+            .map_err(storage_error)?
+        {
+            let (key, value) = item.map_err(storage_error)?;
+            let raw = key.value();
+            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
+            if visitor(user_key, value.value())? == Visit::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_reverse(
+        &self,
+        partition: PartitionId,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), DbError> {
+        if start > end {
+            return Ok(());
+        }
+        let Some(file) = self.file(partition) else {
+            return Ok(());
+        };
+        let prefix = data_prefix(partition);
+        let lower = data_key(partition, start);
+        let upper = data_key(partition, end);
+        let table = file.table()?;
+        for item in table
+            .range(lower.as_slice()..upper.as_slice())
+            .map_err(storage_error)?
+            .rev()
+        {
+            let (key, value) = item.map_err(storage_error)?;
+            let raw = key.value();
+            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
+            if visitor(user_key, value.value())? == Visit::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn for_each(&self, partition: PartitionId, visitor: &mut KvVisitor<'_>) -> Result<(), DbError> {
+        let Some(file) = self.file(partition) else {
+            return Ok(());
+        };
+        let prefix = data_prefix(partition);
+        let start = prefix.to_vec();
+        let end = partition_end(partition);
+        let table = file.table()?;
+        for item in table
+            .range(start.as_slice()..end.as_slice())
+            .map_err(storage_error)?
+        {
+            let (key, value) = item.map_err(storage_error)?;
+            let raw = key.value();
+            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
+            visitor(user_key, value.value())?;
+        }
+        Ok(())
+    }
+}
+
+/// Competing redb layout used to compare file-touch, recovery and snapshot
+/// behavior against `RedbKv`. `SingleFileRedbKv` is an alias opening the
+/// single-file layout; grouped layouts map partitions `p` to group `p / N`.
+pub struct GroupedRedbKv {
+    root: PathBuf,
+    layout: StorageLayout,
+    divider: Option<u64>,
+    groups: RwLock<BTreeMap<u64, Arc<GroupDb>>>,
+    lifecycle: RwLock<BTreeMap<PartitionId, Lifecycle>>,
+    consistency: RwLock<()>,
+    in_doubt: AtomicBool,
+    durability: RedbDurability,
+}
+
+/// Single-file redb backend used to compare its file-touch, recovery and
+/// snapshot behavior against the file-per-partition `RedbKv` layout.
+pub type SingleFileRedbKv = GroupedRedbKv;
+
+impl GroupedRedbKv {
+    /// Open the single-file layout.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, DbError> {
+        Self::open_layout_with_durability(
+            root,
+            StorageLayout::SingleFile,
+            RedbDurability::Immediate,
+        )
+    }
+
+    pub fn open_with_durability(
+        root: impl AsRef<Path>,
+        durability: RedbDurability,
+    ) -> Result<Self, DbError> {
+        Self::open_layout_with_durability(root, StorageLayout::SingleFile, durability)
+    }
+
+    /// Open a grouped layout (`Grouped4`, `Grouped16` or `Grouped64`).
+    pub fn open_grouped(root: impl AsRef<Path>, layout: StorageLayout) -> Result<Self, DbError> {
+        Self::open_layout_with_durability(root, layout, RedbDurability::Immediate)
+    }
+
+    pub fn open_layout_with_durability(
+        root: impl AsRef<Path>,
+        layout: StorageLayout,
+        durability: RedbDurability,
+    ) -> Result<Self, DbError> {
+        let divider = layout_divider(layout)?;
+        let root = root.as_ref().to_path_buf();
+        std::fs::create_dir_all(&root).map_err(storage_error)?;
+        let existing = discover_groups(&root, layout)?;
+        let mut groups = BTreeMap::new();
+        for (group, path) in existing {
+            let db = GroupDb::open_or_create(path, layout, false)?;
+            if groups.insert(group, db).is_some() {
+                return Err(DbError::Storage(format!(
+                    "duplicate layout group {group} in {}",
+                    root.display()
+                )));
+            }
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) = groups.entry(0) {
+            let path = root.join(group_file_name(layout, 0));
+            let db = GroupDb::open_or_create(path, layout, true)?;
+            entry.insert(db);
+        }
+        let kv = Self {
+            root,
+            layout,
+            divider,
+            groups: RwLock::new(groups),
+            lifecycle: RwLock::new(BTreeMap::new()),
+            consistency: RwLock::new(()),
+            in_doubt: AtomicBool::new(false),
+            durability,
+        };
+        kv.load_lifecycle()?;
+        kv.recover_pending_journal()?;
+        Ok(kv)
+    }
+
+    pub fn layout(&self) -> StorageLayout {
+        self.layout
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.root.join(group_file_name(self.layout, 0))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn group_path(&self, group: u64) -> PathBuf {
+        self.root.join(group_file_name(self.layout, group))
+    }
+
+    fn group(&self, group: u64) -> Result<Arc<GroupDb>, DbError> {
+        self.groups
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&group)
+            .cloned()
+            .ok_or_else(|| {
+                DbError::Storage(format!(
+                    "layout group {group} is missing in {}",
+                    self.root.display()
+                ))
+            })
+    }
+
+    fn group_or_create(&self, group: u64) -> Result<Arc<GroupDb>, DbError> {
+        if let Ok(existing) = self.group(group) {
+            return Ok(existing);
+        }
+        let path = self.group_path(group);
+        let created = GroupDb::open_or_create(path, self.layout, true)?;
+        let mut groups = self
+            .groups
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(groups.entry(group).or_insert(created).clone())
+    }
+
+    fn ensure_not_in_doubt(&self) -> Result<(), DbError> {
+        if self.in_doubt.load(Ordering::Acquire) {
+            return Err(DbError::Storage(format!(
+                "layout store {} has an uncertain multi-group commit; reopen to recover",
+                self.root.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn load_lifecycle(&self) -> Result<(), DbError> {
-        let read = self.begin_read()?;
-        let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+        let groups: Vec<(u64, Arc<GroupDb>)> = self
+            .groups
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|(group, db)| (*group, Arc::clone(db)))
+            .collect();
+        let mut states = BTreeMap::new();
         let start = [META_PREFIX, META_LIFECYCLE_TAG];
         let end = [META_PREFIX, META_LIFECYCLE_TAG + 1];
-        let mut states = BTreeMap::new();
-        for item in table.range(&start[..]..&end[..]).map_err(storage_error)? {
-            let (key, value) = item.map_err(storage_error)?;
-            let key = key.value();
-            if key.len() != 10 {
-                continue;
-            }
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&key[2..10]);
-            let partition = PartitionId::from_be_bytes(raw);
-            let Some(byte) = value.value().first().copied() else {
-                continue;
-            };
-            if let Some(state) = Lifecycle::from_byte(byte) {
-                states.insert(partition, state);
+        for (group, db) in groups {
+            let read = db.begin_read()?;
+            let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+            for item in table.range(&start[..]..&end[..]).map_err(storage_error)? {
+                let (key, value) = item.map_err(storage_error)?;
+                let key = key.value();
+                if key.len() != 10 || key[0] != META_PREFIX || key[1] != META_LIFECYCLE_TAG {
+                    return Err(DbError::Storage(format!(
+                        "malformed lifecycle key {key:?} in {}",
+                        db.path.display()
+                    )));
+                }
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&key[2..10]);
+                let partition = PartitionId::from_be_bytes(raw);
+                if group_of(self.divider, partition) != group {
+                    return Err(DbError::Storage(format!(
+                        "partition {partition} lifecycle is stored in wrong group {group} in {}",
+                        db.path.display()
+                    )));
+                }
+                let state = value
+                    .value()
+                    .first()
+                    .copied()
+                    .and_then(Lifecycle::from_byte);
+                let Some(state) = state else {
+                    return Err(DbError::Storage(format!(
+                        "malformed lifecycle state for partition {partition} in {}",
+                        db.path.display()
+                    )));
+                };
+                if states.insert(partition, state).is_some() {
+                    return Err(DbError::Storage(format!(
+                        "duplicate lifecycle record for partition {partition} in {}",
+                        db.path.display()
+                    )));
+                }
             }
         }
         *self
             .lifecycle
             .write()
             .unwrap_or_else(|error| error.into_inner()) = states;
+        Ok(())
+    }
+
+    fn recover_pending_journal(&self) -> Result<(), DbError> {
+        let meta = self.group(0)?;
+        let pending = {
+            let read = meta.begin_read()?;
+            let table = read.open_table(KV_TABLE).map_err(storage_error)?;
+            table
+                .get(&GROUP_WAL_KEY[..])
+                .map_err(storage_error)?
+                .map(|value| value.value().to_vec())
+        };
+        let Some(bytes) = pending else {
+            return Ok(());
+        };
+        let record: MultiGroupCommitRecord = postcard::from_bytes(&bytes).map_err(|error| {
+            DbError::Storage(format!(
+                "malformed multi-group commit journal in {}: {error}",
+                meta.path.display()
+            ))
+        })?;
+        if record.version != COMMIT_RECORD_VERSION {
+            return Err(DbError::Storage(format!(
+                "unsupported multi-group commit journal version {} in {}",
+                record.version,
+                meta.path.display()
+            )));
+        }
+        self.replay_writes(&record.writes, RedbDurability::Immediate)?;
+        self.clear_journal()?;
         Ok(())
     }
 
@@ -315,156 +731,208 @@ impl SingleFileRedbKv {
             .collect();
         (publish_live, mark_dropped)
     }
-}
 
-type SnapshotTableCell = OnceLock<Result<ReadOnlyTable<&'static [u8], &'static [u8]>, String>>;
-
-struct SingleFileSnapshot {
-    txn: ReadTransaction,
-    table: SnapshotTableCell,
-}
-
-impl SingleFileSnapshot {
-    fn table(&self) -> Result<&ReadOnlyTable<&'static [u8], &'static [u8]>, DbError> {
-        let result = self.table.get_or_init(|| {
-            self.txn
-                .open_table(KV_TABLE)
-                .map_err(|error| error.to_string())
-        });
-        match result {
-            Ok(table) => Ok(table),
-            Err(message) => Err(DbError::Storage(message.clone())),
-        }
-    }
-}
-
-impl KvSnapshot for SingleFileSnapshot {
-    fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
-        let encoded = data_key(partition, key);
-        let table = self.table()?;
-        Ok(table
-            .get(encoded.as_slice())
-            .map_err(storage_error)?
-            .map(|value| value.value().to_vec()))
-    }
-
-    fn get_with(
-        &self,
-        partition: PartitionId,
-        key: &[u8],
-        visitor: &mut dyn FnMut(&[u8]) -> Result<(), DbError>,
-    ) -> Result<bool, DbError> {
-        let encoded = data_key(partition, key);
-        let table = self.table()?;
-        let Some(value) = table.get(encoded.as_slice()).map_err(storage_error)? else {
-            return Ok(false);
+    fn write_journal(&self, writes: &[PartitionWrites]) -> Result<(), DbError> {
+        let record = MultiGroupCommitRecord {
+            version: COMMIT_RECORD_VERSION,
+            writes: writes.to_vec(),
         };
-        visitor(value.value())?;
-        Ok(true)
-    }
-
-    fn scan(
-        &self,
-        partition: PartitionId,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Box<dyn Iterator<Item = Result<KvPair, DbError>> + Send>, DbError> {
-        if start > end {
-            return Ok(Box::new(Vec::new().into_iter()));
-        }
-        let prefix = data_prefix(partition);
-        let lower = data_key(partition, start);
-        let upper = data_key(partition, end);
-        let table = self.table()?;
-        let mut rows = Vec::new();
-        for item in table
-            .range(lower.as_slice()..upper.as_slice())
-            .map_err(storage_error)?
+        let bytes = postcard::to_allocvec(&record)
+            .map_err(|error| DbError::Storage(format!("encode commit journal: {error}")))?;
+        let meta = self.group(0)?;
+        let mut write = meta.begin_write()?;
+        write.set_durability(redb::Durability::Immediate);
         {
-            let (key, value) = item.map_err(storage_error)?;
-            let raw = key.value();
-            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw).to_vec();
-            rows.push((user_key, value.value().to_vec()));
+            let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
+            table
+                .insert(&GROUP_WAL_KEY[..], bytes.as_slice())
+                .map_err(storage_error)?;
         }
-        Ok(Box::new(rows.into_iter().map(Ok)))
+        write.commit().map_err(storage_error)
     }
 
-    fn visit(
+    fn clear_journal(&self) -> Result<(), DbError> {
+        let meta = self.group(0)?;
+        let mut write = meta.begin_write()?;
+        write.set_durability(redb::Durability::Immediate);
+        {
+            let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
+            table.remove(&GROUP_WAL_KEY[..]).map_err(storage_error)?;
+        }
+        write.commit().map_err(storage_error)
+    }
+
+    fn apply_group(
         &self,
-        partition: PartitionId,
-        start: &[u8],
-        end: &[u8],
-        visitor: &mut Visitor<'_>,
+        group: u64,
+        db: &GroupDb,
+        writes: &[PartitionWrites],
+        publish_live: &BTreeSet<PartitionId>,
+        mark_dropped: &BTreeSet<PartitionId>,
+        durability: redb::Durability,
     ) -> Result<(), DbError> {
-        if start > end {
-            return Ok(());
-        }
-        let prefix = data_prefix(partition);
-        let lower = data_key(partition, start);
-        let upper = data_key(partition, end);
-        let table = self.table()?;
-        for item in table
-            .range(lower.as_slice()..upper.as_slice())
-            .map_err(storage_error)?
+        let mut write = db.begin_write()?;
+        write.set_durability(durability);
         {
-            let (key, value) = item.map_err(storage_error)?;
-            let raw = key.value();
-            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
-            if visitor(user_key, value.value())? == Visit::Stop {
-                break;
+            let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
+            for (partition, ops) in writes {
+                if group_of(self.divider, *partition) != group {
+                    continue;
+                }
+                for (key, op) in ops {
+                    let encoded = data_key(*partition, key);
+                    match op {
+                        WriteOp::Put(value) => {
+                            table
+                                .insert(encoded.as_slice(), value.as_slice())
+                                .map_err(storage_error)?;
+                        }
+                        WriteOp::Delete => {
+                            table.remove(encoded.as_slice()).map_err(storage_error)?;
+                        }
+                    }
+                }
+            }
+            for partition in publish_live {
+                if group_of(self.divider, *partition) != group {
+                    continue;
+                }
+                let key = lifecycle_key(*partition);
+                table
+                    .insert(key.as_slice(), &[Lifecycle::Live.byte()][..])
+                    .map_err(storage_error)?;
+            }
+            for partition in mark_dropped {
+                if group_of(self.divider, *partition) != group {
+                    continue;
+                }
+                let key = lifecycle_key(*partition);
+                table
+                    .insert(key.as_slice(), &[Lifecycle::Dropped.byte()][..])
+                    .map_err(storage_error)?;
+                let start = data_prefix(*partition);
+                let end = partition_end(*partition);
+                table
+                    .retain_in(start.as_slice()..end.as_slice(), |_, _| false)
+                    .map_err(storage_error)?;
             }
         }
-        Ok(())
+        write.commit().map_err(storage_error)
     }
 
-    fn visit_reverse(
+    fn replay_writes(
         &self,
-        partition: PartitionId,
-        start: &[u8],
-        end: &[u8],
-        visitor: &mut Visitor<'_>,
+        writes: &[PartitionWrites],
+        durability: RedbDurability,
     ) -> Result<(), DbError> {
-        if start > end {
-            return Ok(());
+        let (publish_live, mark_dropped) = self.lifecycle_transitions(writes);
+        let groups = touched_groups(self.divider, writes, &publish_live, &mark_dropped);
+        for group in groups {
+            let db = self.group(group)?;
+            self.apply_group(
+                group,
+                &db,
+                writes,
+                &publish_live,
+                &mark_dropped,
+                durability.redb(),
+            )?;
         }
-        let prefix = data_prefix(partition);
-        let lower = data_key(partition, start);
-        let upper = data_key(partition, end);
-        let table = self.table()?;
-        for item in table
-            .range(lower.as_slice()..upper.as_slice())
-            .map_err(storage_error)?
-            .rev()
-        {
-            let (key, value) = item.map_err(storage_error)?;
-            let raw = key.value();
-            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
-            if visitor(user_key, value.value())? == Visit::Stop {
-                break;
-            }
-        }
+        self.apply_lifecycle_memory(&publish_live, &mark_dropped);
         Ok(())
     }
 
-    fn for_each(&self, partition: PartitionId, visitor: &mut KvVisitor<'_>) -> Result<(), DbError> {
-        let prefix = data_prefix(partition);
-        let start = prefix.to_vec();
-        let end = partition_end(partition);
-        let table = self.table()?;
-        for item in table
-            .range(start.as_slice()..end.as_slice())
-            .map_err(storage_error)?
-        {
-            let (key, value) = item.map_err(storage_error)?;
-            let raw = key.value();
-            let user_key = raw.strip_prefix(&prefix[..]).unwrap_or(raw);
-            visitor(user_key, value.value())?;
+    fn apply_lifecycle_memory(
+        &self,
+        publish_live: &BTreeSet<PartitionId>,
+        mark_dropped: &BTreeSet<PartitionId>,
+    ) {
+        let mut states = self
+            .lifecycle
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        for partition in publish_live {
+            states.insert(*partition, Lifecycle::Live);
         }
-        Ok(())
+        for partition in mark_dropped {
+            states.insert(*partition, Lifecycle::Dropped);
+        }
     }
 }
 
-impl OrderedKv for SingleFileRedbKv {
+fn discover_groups(root: &Path, layout: StorageLayout) -> Result<Vec<(u64, PathBuf)>, DbError> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(storage_error)? {
+        let entry = entry.map_err(storage_error)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == "meta.redb" || name == "chunks" {
+            return Err(DbError::Storage(format!(
+                "root {} contains file-per-partition storage; refusing to guess layout",
+                root.display()
+            )));
+        }
+        if name == "single.redb" {
+            if layout != StorageLayout::SingleFile {
+                return Err(DbError::Storage(format!(
+                    "root {} contains single.redb but layout {} was requested",
+                    root.display(),
+                    layout.id()
+                )));
+            }
+            found.push((0, entry.path()));
+            continue;
+        }
+        if let Some(rest) = name.strip_prefix("group-") {
+            let Some(hex) = rest.strip_suffix(".redb") else {
+                continue;
+            };
+            if layout == StorageLayout::SingleFile {
+                return Err(DbError::Storage(format!(
+                    "root {} contains grouped file {name} but single-file layout was requested",
+                    root.display()
+                )));
+            }
+            if hex.len() != 16 {
+                return Err(DbError::Storage(format!(
+                    "malformed grouped layout file name {name} in {}",
+                    root.display()
+                )));
+            }
+            let group = u64::from_str_radix(hex, 16).map_err(|_| {
+                DbError::Storage(format!(
+                    "malformed grouped layout file name {name} in {}",
+                    root.display()
+                ))
+            })?;
+            found.push((group, entry.path()));
+        }
+    }
+    found.sort_by_key(|(group, _)| *group);
+    Ok(found)
+}
+
+fn touched_groups(
+    divider: Option<u64>,
+    writes: &[PartitionWrites],
+    publish_live: &BTreeSet<PartitionId>,
+    mark_dropped: &BTreeSet<PartitionId>,
+) -> BTreeSet<u64> {
+    let mut groups = BTreeSet::new();
+    for (partition, ops) in writes {
+        if !ops.is_empty() {
+            groups.insert(group_of(divider, *partition));
+        }
+    }
+    for partition in publish_live.iter().chain(mark_dropped) {
+        groups.insert(group_of(divider, *partition));
+    }
+    groups
+}
+
+impl OrderedKv for GroupedRedbKv {
     fn ordinary_commit_durable(&self) -> bool {
         self.durability.ordinary_commit_is_durable()
     }
@@ -491,12 +959,18 @@ impl OrderedKv for SingleFileRedbKv {
             .consistency
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let mut write = self.begin_write()?;
-        write.set_durability(redb::Durability::Immediate);
-        {
-            let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
+        self.ensure_not_in_doubt()?;
+        let groups: Vec<Arc<GroupDb>> = self
+            .groups
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for db in groups {
+            db.flush(RedbDurability::Immediate)?;
         }
-        write.commit().map_err(storage_error)
+        Ok(())
     }
 
     fn close(&self) -> Result<(), DbError> {
@@ -504,19 +978,26 @@ impl OrderedKv for SingleFileRedbKv {
             .consistency
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        if self.durability == RedbDurability::None {
-            let mut write = self.begin_write()?;
-            write.set_durability(redb::Durability::Immediate);
-            {
-                let _table = write.open_table(KV_TABLE).map_err(storage_error)?;
-            }
-            write.commit().map_err(storage_error)?;
-        }
-        self.db
-            .lock()
+        let groups: Vec<Arc<GroupDb>> = self
+            .groups
+            .read()
             .unwrap_or_else(|error| error.into_inner())
-            .take();
-        Ok(())
+            .values()
+            .cloned()
+            .collect();
+        let mut result = Ok(());
+        if self.durability == RedbDurability::None {
+            for db in &groups {
+                if let Err(error) = db.flush(RedbDurability::Immediate) {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        for db in groups {
+            db.close();
+        }
+        result
     }
 
     fn snapshot(&self) -> Result<Arc<dyn KvSnapshot>, DbError> {
@@ -524,10 +1005,20 @@ impl OrderedKv for SingleFileRedbKv {
             .consistency
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        let txn = self.begin_read()?;
-        Ok(Arc::new(SingleFileSnapshot {
-            txn,
-            table: OnceLock::new(),
+        self.ensure_not_in_doubt()?;
+        let groups = self
+            .groups
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let mut snapshots = BTreeMap::new();
+        for (group, db) in groups {
+            let txn = db.begin_read()?;
+            snapshots.insert(group, FileSnapshot::new(txn));
+        }
+        Ok(Arc::new(GroupedSnapshot {
+            divider: self.divider,
+            groups: snapshots,
         }))
     }
 
@@ -536,13 +1027,14 @@ impl OrderedKv for SingleFileRedbKv {
             .consistency
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        self.ensure_not_in_doubt()?;
         {
             let states = self
                 .lifecycle
                 .read()
                 .unwrap_or_else(|error| error.into_inner());
             for (partition, ops) in writes {
-                if partition == &0 || ops.is_empty() {
+                if *partition == 0 || ops.is_empty() {
                     continue;
                 }
                 match states.get(partition) {
@@ -561,56 +1053,50 @@ impl OrderedKv for SingleFileRedbKv {
             }
         }
         let (publish_live, mark_dropped) = self.lifecycle_transitions(writes);
-        let mut write = self.begin_write()?;
-        write.set_durability(self.durability.redb());
-        {
-            let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
-            for (partition, ops) in writes {
-                for (key, op) in ops {
-                    let encoded = data_key(*partition, key);
-                    match op {
-                        WriteOp::Put(value) => {
-                            table
-                                .insert(encoded.as_slice(), value.as_slice())
-                                .map_err(storage_error)?;
-                        }
-                        WriteOp::Delete => {
-                            table.remove(encoded.as_slice()).map_err(storage_error)?;
-                        }
-                    }
+        let groups = touched_groups(self.divider, writes, &publish_live, &mark_dropped);
+        if groups.is_empty() {
+            return Ok(());
+        }
+        if groups.len() == 1 {
+            let group = *groups.iter().next().expect("checked nonempty");
+            let db = self.group_or_create(group)?;
+            self.apply_group(
+                group,
+                &db,
+                writes,
+                &publish_live,
+                &mark_dropped,
+                self.durability.redb(),
+            )?;
+            self.apply_lifecycle_memory(&publish_live, &mark_dropped);
+            return Ok(());
+        }
+        self.write_journal(writes)?;
+        for group in &groups {
+            let db = match self.group_or_create(*group) {
+                Ok(db) => db,
+                Err(error) => {
+                    self.in_doubt.store(true, Ordering::Release);
+                    return Err(error);
                 }
-            }
-            for partition in &publish_live {
-                let key = lifecycle_key(*partition);
-                table
-                    .insert(key.as_slice(), &[Lifecycle::Live.byte()][..])
-                    .map_err(storage_error)?;
-            }
-            for partition in &mark_dropped {
-                let key = lifecycle_key(*partition);
-                table
-                    .insert(key.as_slice(), &[Lifecycle::Dropped.byte()][..])
-                    .map_err(storage_error)?;
-                let start = data_prefix(*partition);
-                let end = partition_end(*partition);
-                table
-                    .retain_in(start.as_slice()..end.as_slice(), |_, _| false)
-                    .map_err(storage_error)?;
+            };
+            if let Err(error) = self.apply_group(
+                *group,
+                &db,
+                writes,
+                &publish_live,
+                &mark_dropped,
+                self.durability.redb(),
+            ) {
+                self.in_doubt.store(true, Ordering::Release);
+                return Err(error);
             }
         }
-        write.commit().map_err(storage_error)?;
-        {
-            let mut states = self
-                .lifecycle
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            for partition in publish_live {
-                states.insert(partition, Lifecycle::Live);
-            }
-            for partition in mark_dropped {
-                states.insert(partition, Lifecycle::Dropped);
-            }
+        if let Err(error) = self.clear_journal() {
+            self.in_doubt.store(true, Ordering::Release);
+            return Err(error);
         }
+        self.apply_lifecycle_memory(&publish_live, &mark_dropped);
         Ok(())
     }
 
@@ -619,6 +1105,7 @@ impl OrderedKv for SingleFileRedbKv {
             .consistency
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        self.ensure_not_in_doubt()?;
         if partition == 0 {
             return Ok(());
         }
@@ -637,7 +1124,9 @@ impl OrderedKv for SingleFileRedbKv {
             Some(Lifecycle::Live | Lifecycle::Pending) => return Ok(()),
             None => {}
         }
-        let mut write = self.begin_write()?;
+        let group = group_of(self.divider, partition);
+        let db = self.group_or_create(group)?;
+        let mut write = db.begin_write()?;
         write.set_durability(self.durability.redb());
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
@@ -664,6 +1153,7 @@ impl OrderedKv for SingleFileRedbKv {
             .consistency
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        self.ensure_not_in_doubt()?;
         let known = self
             .lifecycle
             .read()
@@ -672,7 +1162,9 @@ impl OrderedKv for SingleFileRedbKv {
         if !known {
             return Ok(());
         }
-        let mut write = self.begin_write()?;
+        let group = group_of(self.divider, partition);
+        let db = self.group(group)?;
+        let mut write = db.begin_write()?;
         write.set_durability(redb::Durability::Immediate);
         {
             let mut table = write.open_table(KV_TABLE).map_err(storage_error)?;
@@ -695,8 +1187,119 @@ impl OrderedKv for SingleFileRedbKv {
     }
 }
 
-impl Drop for SingleFileRedbKv {
+impl Drop for GroupedRedbKv {
     fn drop(&mut self) {
         let _ = OrderedKv::close(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta_partition_key(table: u32, partition: u64) -> Vec<u8> {
+        let mut out = vec![META_PARTITION];
+        out.extend_from_slice(&table.to_be_bytes());
+        out.extend_from_slice(&partition.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn interrupted_multi_group_journal_is_replayed_idempotently_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        for partition in [1u64, 5u64] {
+            kv.ensure_partition(partition).unwrap();
+        }
+        kv.apply_batch(&[
+            (0, vec![(meta_partition_key(9, 1), WriteOp::Put(vec![1]))]),
+            (1, vec![(b"a".to_vec(), WriteOp::Put(b"one".to_vec()))]),
+            (5, vec![(b"a".to_vec(), WriteOp::Put(b"five".to_vec()))]),
+        ])
+        .unwrap();
+        let pending = vec![
+            (0, vec![(meta_partition_key(9, 5), WriteOp::Put(vec![1]))]),
+            (
+                1,
+                vec![
+                    (b"a".to_vec(), WriteOp::Put(b"ONE".to_vec())),
+                    (b"b".to_vec(), WriteOp::Put(b"two".to_vec())),
+                ],
+            ),
+            (
+                5,
+                vec![
+                    (b"a".to_vec(), WriteOp::Put(b"FIVE".to_vec())),
+                    (b"z".to_vec(), WriteOp::Put(b"last".to_vec())),
+                ],
+            ),
+        ];
+        let (publish_live, mark_dropped) = kv.lifecycle_transitions(&pending);
+        kv.write_journal(&pending).unwrap();
+        // Crash after applying only group zero: group one still has old rows
+        // and the journal remains pending.
+        kv.apply_group(
+            0,
+            &kv.group(0).unwrap(),
+            &pending,
+            &publish_live,
+            &mark_dropped,
+            redb::Durability::Immediate,
+        )
+        .unwrap();
+        drop(kv);
+
+        let reopened = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        assert_eq!(reopened.live_partition_ids().unwrap(), vec![0, 1, 5]);
+        let snapshot = reopened.snapshot().unwrap();
+        assert_eq!(snapshot.get(1, b"a").unwrap(), Some(b"ONE".to_vec()));
+        assert_eq!(snapshot.get(1, b"b").unwrap(), Some(b"two".to_vec()));
+        assert_eq!(snapshot.get(5, b"a").unwrap(), Some(b"FIVE".to_vec()));
+        assert_eq!(snapshot.get(5, b"z").unwrap(), Some(b"last".to_vec()));
+        // The journal was cleared; a second reopen is a normal recovery.
+        drop(snapshot);
+        reopened.close().unwrap();
+        let again = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+        let snapshot = again.snapshot().unwrap();
+        assert_eq!(snapshot.get(5, b"a").unwrap(), Some(b"FIVE".to_vec()));
+        drop(snapshot);
+        again.close().unwrap();
+    }
+
+    #[test]
+    fn malformed_multi_group_journal_fails_closed_and_preserves_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let kv = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4).unwrap();
+            kv.ensure_partition(1).unwrap();
+            let meta = kv.group(0).unwrap();
+            let mut write = meta.begin_write().unwrap();
+            write.set_durability(redb::Durability::Immediate);
+            {
+                let mut table = write.open_table(KV_TABLE).unwrap();
+                table
+                    .insert(&GROUP_WAL_KEY[..], &b"not-a-record"[..])
+                    .unwrap();
+            }
+            write.commit().unwrap();
+            kv.close().unwrap();
+        }
+        let error = GroupedRedbKv::open_grouped(dir.path(), StorageLayout::Grouped4)
+            .err()
+            .expect("malformed journal must fail open");
+        assert!(
+            error
+                .to_string()
+                .contains("malformed multi-group commit journal"),
+            "unexpected error: {error}"
+        );
+        let db = Database::create(dir.path().join("group-0000000000000000.redb")).unwrap();
+        let read = db.begin_read().unwrap();
+        let table = read.open_table(KV_TABLE).unwrap();
+        let stored = table
+            .get(&GROUP_WAL_KEY[..])
+            .unwrap()
+            .map(|value| value.value().to_vec());
+        assert_eq!(stored.as_deref(), Some(&b"not-a-record"[..]));
     }
 }

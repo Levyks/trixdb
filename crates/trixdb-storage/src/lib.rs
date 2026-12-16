@@ -23,7 +23,7 @@ pub use kv::{
 #[cfg(feature = "redb")]
 pub use kv::{FaultPoint, PartitionHandle, RedbKv};
 #[cfg(feature = "redb")]
-pub use single_file::SingleFileRedbKv;
+pub use single_file::{GroupedRedbKv, SingleFileRedbKv};
 pub use txn::{
     CommitCompletion, CommitMetrics, CommitRequest, CommitWaiter, ConflictKey, FrozenReadView,
     LeaseRegistry, LockMode, LockWait, PartitionWriteOverlay, Publication, Savepoint,

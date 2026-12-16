@@ -37,7 +37,7 @@ pub struct ParsedStatement {
     /// What the statement is, classified once by its frontend.
     class: Classification,
     /// The compiled form of an `UPDATE` or `DELETE`, built on first execution.
-    pub(crate) write_program: crate::mutation_program::ProgramSlot,
+    pub(crate) write_program: trixdb_frontend_support::ProgramCache,
 }
 
 /// The parsed query of a stored view.
