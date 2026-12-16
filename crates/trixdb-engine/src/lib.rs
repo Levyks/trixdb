@@ -20,6 +20,7 @@ pub mod dml;
 pub mod engine;
 pub mod password;
 pub mod prepared;
+pub mod program;
 pub mod result;
 pub mod rowstore;
 pub mod session;
@@ -43,6 +44,10 @@ pub use db_upgrade::{
 };
 pub use dialect::fold_unquoted;
 pub use prepared::{Prepared, PreparedArtifacts, PreparedInner, StatementRef};
+pub use program::{
+    CompiledProgramRequest, ProgramAuthorization, ProgramExecutionObserver,
+    stale_program_validity_error,
+};
 pub use session::{CancelSlotGuard, SessionCore, SessionIdentity, TempRows};
 pub use transaction::{CommitSettlement, TransactionManager};
 pub use trixdb_executor::spill::SpillPolicy;

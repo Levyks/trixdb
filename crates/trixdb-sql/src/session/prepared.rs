@@ -830,9 +830,6 @@ impl Session {
         &mut self,
         sql: &str,
     ) -> Result<Option<crate::prepared::Prepared>, DbError> {
-        use crate::prepared::{
-            BindKind, ParameterMeta, ResultColumn, StatementKind,
-        };
         let pin = self.engine.inner.catalog.pin();
         let context = self.compile_resolution_context();
         let source = trixdb_compiler_port::Source {
@@ -880,64 +877,12 @@ impl Session {
         self.core.instrumentation
             .stats
             .count(&self.core.instrumentation.stats.program_compiles, 1);
-        let mut parameters: Vec<ParameterMeta> = (0..program.layout.arity)
-            .map(|position| ParameterMeta {
-                position,
-                data_type: program
-                    .parameter_types
-                    .get(position)
-                    .and_then(Clone::clone)
-                    .or_else(|| program.layout.declared_type(position).cloned()),
-                kind: BindKind::Positional,
-                occurrences: 0,
-            })
-            .collect();
-        for occurrence in &program.layout.occurrences {
-            let Some(meta) = parameters.get_mut(occurrence.slot as usize) else {
-                continue;
-            };
-            meta.occurrences += 1;
-            if meta.occurrences == 1 {
-                meta.kind = match &occurrence.label {
-                    trixdb_frontend_support::bind::BindLabel::Numbered(position) => {
-                        BindKind::Numbered {
-                            position: *position,
-                        }
-                    }
-                    trixdb_frontend_support::bind::BindLabel::Named { spelling, quoted } => {
-                        BindKind::Named {
-                            name: spelling.clone(),
-                            quoted: *quoted,
-                        }
-                    }
-                    trixdb_frontend_support::bind::BindLabel::Anonymous => BindKind::Positional,
-                };
-            }
-        }
-        let columns = program
-            .output
-            .iter()
-            .cloned()
-            .map(|meta| ResultColumn { meta })
-            .collect::<Vec<_>>();
-        let validity = program.validity.clone();
-        let layout = program.layout.clone();
-        Ok(Some(crate::prepared::new_prepared(crate::prepared::CompiledParts {
-            sql: sql.to_string(),
-            parsed: None,
-            program: Some(program),
-            layout,
-            simple_plan: None,
-            column_usage: None,
-            query_program: None,
-            engine: Arc::clone(&self.engine.inner),
-            validity,
-            description: crate::prepared::Description {
-                parameters,
-                columns,
-                kind: StatementKind::Query,
-            },
-        })))
+        Ok(Some(crate::prepared::Prepared::from_program(
+            &self.engine,
+            sql.to_string(),
+            program,
+            crate::prepared::SqlPreparedArtifacts::default(),
+        )))
     }
 
     pub(super) fn prepare_declared(

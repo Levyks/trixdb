@@ -10,7 +10,8 @@ use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_catalog::{
     BUILTIN_ROLES, CatalogDiff, PrincipalKind, TempTableScope, ensure_namespace_registered,
 };
-use trixdb_core::{DbError, IdentityFault, IsolationLevel, ScopeId, TxnEvent, TxnState};
+use trixdb_core::{DbError, IdentityFault, IsolationLevel, Rule, ScopeId, TxnEvent, TxnState};
+use trixdb_compiler_port::TxnAction;
 use trixdb_storage::{ConflictKey, StatementFrameToken, Transaction, WriteOp};
 
 use crate::config::LanguageState;
@@ -496,6 +497,96 @@ impl SessionCore {
 
     pub fn invalidate(&mut self, txn_manager: &mut TransactionManager, reason: impl Into<String>) {
         txn_manager.txn_scope.mark_invalidated(reason);
+    }
+
+    /// Apply one parser-free transaction command produced by the compiler
+    /// frontend. This is the single runtime dispatch for COMMIT, ROLLBACK,
+    /// savepoints, START TRANSACTION, SET TRANSACTION and SET autocommit.
+    pub fn apply_txn_action(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        action: TxnAction,
+    ) -> Result<(), DbError> {
+        match action {
+            TxnAction::Commit => self.commit(engine, txn_manager),
+            TxnAction::Rollback => self.rollback(engine, txn_manager),
+            TxnAction::RollbackToSavepoint(name) => {
+                self.rollback_to_savepoint(engine, txn_manager, &name)
+            }
+            TxnAction::Savepoint(name) => self.savepoint(engine, txn_manager, &name),
+            TxnAction::ReleaseSavepoint(name) => {
+                self.release_savepoint(txn_manager, &name)
+            }
+            TxnAction::Begin {
+                read_only,
+                isolation,
+            } => {
+                let semantics = self.language.semantics();
+                if !semantics.explicit_transactions {
+                    return Err(DbError::Unsupported(
+                        "START TRANSACTION is MySQL syntax; Oracle transactions begin implicitly"
+                            .into(),
+                    ));
+                }
+                if read_only || isolation.is_some() {
+                    return Err(DbError::Unsupported(
+                        "transaction characteristics are not supported; the engine provides one read-write snapshot transaction model"
+                            .into(),
+                    ));
+                }
+                txn_manager.repair_pending_statement()?;
+                self.refuse_if_guarded(txn_manager)?;
+                self.commit(engine, txn_manager)?;
+                self.enter_explicit_scope(txn_manager)
+            }
+            TxnAction::SetTransaction {
+                read_only,
+                isolation,
+            } => {
+                if txn_manager.txn.is_some() {
+                    return Err(DbError::Rule(Rule::SetTransactionNotFirst));
+                }
+                let semantics = self.language.semantics();
+                if read_only && !semantics.strict_transaction_modes {
+                    return Err(DbError::Unsupported(
+                        "SET TRANSACTION characteristic is not supported".into(),
+                    ));
+                }
+                if let Some(isolation) = isolation {
+                    match isolation {
+                        IsolationLevel::ReadCommitted => {}
+                        IsolationLevel::Snapshot if semantics.strict_transaction_modes => {}
+                        other => {
+                            return Err(DbError::Unsupported(format!(
+                                "SET TRANSACTION ISOLATION LEVEL {other:?} is not supported"
+                            )));
+                        }
+                    }
+                    txn_manager.txn_isolation = Some(isolation);
+                }
+                if read_only {
+                    txn_manager.txn_isolation = Some(IsolationLevel::Snapshot);
+                    txn_manager.txn_read_only = true;
+                }
+                Ok(())
+            }
+            TxnAction::SetAutocommit(enabled) => {
+                if !self.language.semantics().explicit_transactions {
+                    return Err(DbError::Unsupported(
+                        "SET autocommit is MySQL syntax".into(),
+                    ));
+                }
+                txn_manager.repair_pending_statement()?;
+                if enabled {
+                    self.commit(engine, txn_manager)?;
+                    self.language.autocommit = true;
+                } else {
+                    self.language.autocommit = false;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn commit(

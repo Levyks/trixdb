@@ -8,7 +8,7 @@ use trixdb_core::DbError;
 use trixdb_ir::{BindKey, ObjectKind, ObjectVersion, Validity};
 
 use crate::engine::{Engine, EngineInnerToken};
-use crate::result::Description;
+use crate::result::{BindKind, Description, ParameterMeta, ResultColumn, StatementKind};
 
 pub use trixdb_compiler_port::BindLayout;
 
@@ -96,6 +96,75 @@ impl<T: PreparedArtifacts> Prepared<T> {
     /// against. Validation and metadata both derive from this one layout.
     pub fn bind_layout(&self) -> &BindLayout {
         &self.inner.layout
+    }
+
+    /// Build a prepared handle from a compiler-port owned program. Identity,
+    /// metadata, bind layout and output description all derive from the
+    /// compiled program; the frontend contributes only its opaque artifacts.
+    pub fn from_program(
+        engine: &Engine,
+        sql: String,
+        program: Arc<trixdb_compiler_port::Program>,
+        artifacts: T,
+    ) -> Self {
+        let mut parameters: Vec<ParameterMeta> = (0..program.layout.arity)
+            .map(|position| ParameterMeta {
+                position,
+                data_type: program
+                    .parameter_types
+                    .get(position)
+                    .and_then(Clone::clone)
+                    .or_else(|| program.layout.declared_type(position).cloned()),
+                kind: BindKind::Positional,
+                occurrences: 0,
+            })
+            .collect();
+        for occurrence in &program.layout.occurrences {
+            let Some(meta) = parameters.get_mut(occurrence.slot as usize) else {
+                continue;
+            };
+            meta.occurrences += 1;
+            if meta.occurrences == 1 {
+                meta.kind = match &occurrence.label {
+                    trixdb_compiler_port::BindLabel::Numbered(position) => {
+                        BindKind::Numbered {
+                            position: *position,
+                        }
+                    }
+                    trixdb_compiler_port::BindLabel::Named { spelling, quoted } => {
+                        BindKind::Named {
+                            name: spelling.clone(),
+                            quoted: *quoted,
+                        }
+                    }
+                    trixdb_compiler_port::BindLabel::Anonymous => BindKind::Positional,
+                };
+            }
+        }
+        let columns = program
+            .output
+            .iter()
+            .cloned()
+            .map(|meta| ResultColumn { meta })
+            .collect::<Vec<_>>();
+        let kind = match &program.command {
+            trixdb_compiler_port::Command::Query(_) => StatementKind::Query,
+        };
+        let validity = program.validity.clone();
+        let layout = program.layout.clone();
+        Self::new(PreparedInner {
+            sql,
+            program: Some(program),
+            layout,
+            engine: Arc::clone(&engine.inner),
+            validity,
+            description: Description {
+                parameters,
+                columns,
+                kind,
+            },
+            artifacts,
+        })
     }
 
     /// Validate an argument count against the handle's compiler bind layout.

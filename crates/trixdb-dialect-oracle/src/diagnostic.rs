@@ -150,6 +150,7 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::ImpureExpression => 54002,
             Rule::ZonedKey => 2329,
             Rule::TransactionControlInTrigger(_) => 4092,
+            Rule::SetTransactionNotFirst => 1453,
             Rule::StatisticsUnavailable { .. } => 20000,
             Rule::IndexEnforcesKey(_) => 2429,
             Rule::MutatingTable(_) => 4091,

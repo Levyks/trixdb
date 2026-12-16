@@ -1,0 +1,360 @@
+//! Engine orchestration for compiler-port owned executable programs.
+//!
+//! The SQL frontend compiles source into an owned [`Program`]; this module
+//! owns runtime admission, transaction and statement frames, cancellation,
+//! catalog validity, authorization hand-off, deferred sequence projection and
+//! cursor lifetime. The program supplies only resolved physical operations and
+//! opens fresh execution state; no source text is parsed or replayed here.
+
+use std::sync::Arc;
+
+use trixdb_compiler_port::{Command, Program, QueryContext};
+use trixdb_core::{DbError, IsolationLevel, StaleReason, TxnEvent, Value};
+use trixdb_executor::operators::collect;
+use trixdb_ir::PlanRights;
+
+use crate::catalog::CatalogState;
+use crate::cursor::{CursorCancelGuard, QueryCursor};
+use crate::engine::Engine;
+use crate::prepared::object_version_matches;
+use crate::result::{ContextFingerprint, Execution, Outcome, SessionStatus};
+use crate::session::SessionCore;
+use crate::transaction::TransactionManager;
+
+/// Admission and completion observations from one compiled program execution.
+/// Test adapters record them; production adapters may audit them without
+/// changing engine policy.
+pub trait ProgramExecutionObserver {
+    fn denied(&self) {}
+    fn admitted(&self) {}
+    fn namespace_write(&self) {}
+    fn authorized(&self) {}
+    fn first_effect(&self) {}
+    fn executed(&self) {}
+}
+
+impl ProgramExecutionObserver for () {}
+
+/// Frontend authorization decision for one compiled program against the
+/// statement's pinned catalog cut. The frontend owns the parser-aware rights
+/// snapshot; the engine calls this at the point it pins the cut.
+pub trait ProgramAuthorization {
+    fn authorize(
+        &self,
+        cut: &CatalogState,
+        program: &Program,
+    ) -> Result<Arc<dyn PlanRights>, DbError>;
+}
+
+/// One compiled program execution request. The frontend supplies the owned
+/// program, bind values and an authorization decision for the pinned cut.
+pub struct CompiledProgramRequest<'a, A: ?Sized> {
+    pub engine: &'a Engine,
+    pub program: &'a Arc<Program>,
+    pub args: &'a [Value],
+    pub authorization: &'a A,
+}
+
+enum ProgramOutput {
+    Rows {
+        schema: Vec<trixdb_core::ColumnMeta>,
+        rows: Vec<trixdb_core::Row>,
+    },
+    Stream {
+        schema: Vec<trixdb_core::ColumnMeta>,
+        exec: Box<dyn trixdb_executor::operators::Executor>,
+    },
+}
+
+impl SessionCore {
+    /// Refresh a READ COMMITTED statement snapshot and pinned catalog cut.
+    pub fn refresh_read_committed(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+    ) -> Result<(), DbError> {
+        let catalog = Arc::clone(&engine.inner.catalog);
+        let generation = Arc::clone(&engine.inner.schema_generation);
+        let (_, (new_pinned, new_gen)) = txn_manager
+            .txn
+            .as_mut()
+            .expect("transaction ensured")
+            .refresh_snapshot_with(&engine.inner.storage, move || {
+                (
+                    catalog.pin(),
+                    generation.load(std::sync::atomic::Ordering::Acquire),
+                )
+            })?;
+        txn_manager.pinned_catalog = Some(new_pinned);
+        // Writes already buffered were shaped by the old definitions: keep
+        // their generation so a schema change still rejects them at commit.
+        let written = txn_manager.txn.as_ref().is_some_and(|txn| {
+            !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty()
+        });
+        if !written {
+            txn_manager.txn_generation = new_gen;
+        }
+        Ok(())
+    }
+
+    /// Execute one compiler-port owned program against this session's pinned
+    /// state. It owns admission, transaction/statement frames, autocommit,
+    /// deferred projection, cursor lifetime and failure settlement; the
+    /// frontend supplies only the compiled program and authorization decision.
+    pub fn execute_compiled_program<A, O>(
+        &mut self,
+        txn_manager: &mut TransactionManager,
+        sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
+        request: CompiledProgramRequest<'_, A>,
+        observer: &O,
+    ) -> Result<Execution, DbError>
+    where
+        A: ProgramAuthorization + ?Sized,
+        O: ProgramExecutionObserver + ?Sized,
+    {
+        let CompiledProgramRequest {
+            engine,
+            program,
+            args,
+            authorization,
+        } = request;
+        self.repair_pending_statement(txn_manager)?;
+        let query_program = match &program.command {
+            Command::Query(program) => Arc::clone(program),
+        };
+        // Session restrictions are admitted before any transaction or effect.
+        if self.read_only && program.effects.refused_by_read_only_session() {
+            observer.denied();
+            return Err(DbError::InsufficientPrivileges(
+                "connection is read-only".into(),
+            ));
+        }
+        if txn_manager.txn_read_only && program.effects.refused_by_read_only_transaction() {
+            observer.denied();
+            return Err(DbError::ReadOnlyTransaction);
+        }
+        observer.admitted();
+        if !self.restricted() {
+            self.register_namespace_observed(engine, txn_manager, observer)?;
+        }
+        self.refresh_user_id(engine);
+        self.require_live_identity(engine, txn_manager)?;
+        let (cancel, slot_guard) = self.open_statement_cancel()?;
+        let scope_was_idle = txn_manager.txn.is_none();
+        self.ensure_txn(engine, txn_manager)?;
+        if scope_was_idle && txn_manager.txn_scope.is_idle() {
+            self.enter_implicit_scope(txn_manager);
+        }
+        txn_manager
+            .txn_scope
+            .apply_event(TxnEvent::StatementStart)?;
+        let is_read_committed =
+            self.effective_isolation(txn_manager) == IsolationLevel::ReadCommitted;
+        if !scope_was_idle && is_read_committed && txn_manager.batch_scope.is_none() {
+            self.refresh_read_committed(engine, txn_manager)?;
+        }
+        let pinned = txn_manager
+            .pinned_catalog
+            .clone()
+            .unwrap_or_else(|| engine.inner.catalog.pin());
+        if let Some(error) = stale_program_validity_error(&self.language, engine, &program.validity, &pinned) {
+            self.instrumentation
+                .stats
+                .count(&self.instrumentation.stats.program_validation_failures, 1);
+            self.discard_opened_transaction(txn_manager, scope_was_idle);
+            return Err(error);
+        }
+        let plan_rights = match authorization.authorize(&pinned, program) {
+            Ok(rights) => rights,
+            Err(error) => {
+                self.discard_opened_transaction(txn_manager, scope_was_idle);
+                return Err(error);
+            }
+        };
+        observer.authorized();
+        if self.restricted() {
+            self.register_namespace_observed(engine, txn_manager, observer)?;
+        }
+        let frame_token = txn_manager
+            .txn
+            .as_mut()
+            .expect("transaction ensured")
+            .push_statement_frame();
+        txn_manager.pending_statement_frame = Some(frame_token);
+        observer.first_effect();
+        sequence_currval.generated_id = None;
+        sequence_currval.warnings = 0;
+        self.language.warning_count = 0;
+        let statement_slots = self.language.capture_runtime_frame();
+        let result = {
+            let txn = txn_manager.txn.as_mut().expect("transaction ensured");
+            let snapshot_seq = txn.snapshot_seq();
+            let lock_handle = txn.lock_handle();
+            let own_write_keys = if txn.is_empty() {
+                Arc::new(std::collections::HashSet::new())
+            } else {
+                Arc::new(
+                    txn.context()
+                        .write_buf
+                        .iter()
+                        .flat_map(|(pid, map)| map.keys().map(move |key| (*pid, key.clone())))
+                        .collect(),
+                )
+            };
+            let retry_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let for_update = Some(trixdb_executor::ForUpdateRuntime {
+                wait_secs: None,
+                lock_handle,
+                snapshot_seq,
+                storage: engine.inner.storage.clone(),
+                retry_flag,
+                own_write_keys,
+            });
+            let frozen = Arc::new(trixdb_storage::FrozenReadView::capture(txn));
+            let ctx = QueryContext {
+                txn,
+                frozen: &frozen,
+                catalog: &pinned,
+                config: &self.language,
+                binds: args,
+                layout: &program.layout,
+                instr: Some(Arc::clone(&self.instrumentation)),
+                cancel: cancel.clone(),
+                storage: Some(engine.inner.storage.clone()),
+                catalog_pin: Some(Arc::clone(&pinned)),
+                pending_stat_churn: Some(&txn_manager.pending_stat_churn),
+                for_update,
+                rights: plan_rights,
+                slots: Some(&statement_slots),
+            };
+            query_program.open(&ctx)
+        };
+        let result = result.and_then(|planned| {
+            let trixdb_executor::PlannedQuery { exec, deferred } = planned;
+            if let Some(deferred) = deferred {
+                let (_, input_rows) = collect(exec)?;
+                let rows = trixdb_executor::seqproj::evaluate_deferred_projection(
+                    &engine.inner.storage,
+                    &pinned,
+                    &deferred,
+                    input_rows,
+                    sequence_currval,
+                )?;
+                Ok(ProgramOutput::Rows {
+                    schema: deferred.schema.clone(),
+                    rows,
+                })
+            } else {
+                let schema = exec.schema().to_vec();
+                Ok(ProgramOutput::Stream { exec, schema })
+            }
+        });
+        let txn = txn_manager.txn.as_mut().expect("transaction ensured");
+        match result {
+            Ok(output) => {
+                txn.commit_statement_frame(frame_token)?;
+                txn_manager.pending_statement_frame = None;
+                if self.effective_autocommit(txn_manager) {
+                    self.commit(engine, txn_manager)?;
+                }
+                observer.executed();
+                self.merge_additive_partitions(engine, txn_manager);
+                self.language.row_count = -1;
+                self.language.warning_count = sequence_currval.warnings;
+                let status = SessionStatus {
+                    in_transaction: txn_manager.txn.is_some(),
+                    autocommit: self.effective_autocommit(txn_manager),
+                    warning_count: self.language.warning_count,
+                };
+                let outcome = match output {
+                    ProgramOutput::Stream { exec, schema } => {
+                        let mut cursor_cancel = None;
+                        if let Some(flag) = cancel.flag_arc() {
+                            cursor_cancel = Some(CursorCancelGuard::new(
+                                self.cancel_handle.clone(),
+                                flag,
+                            ));
+                            slot_guard.disarm();
+                        }
+                        Outcome::Rows(
+                            QueryCursor::streaming(schema, exec, cursor_cancel)
+                                .tracked(&self.cursor_registry)
+                                .owned_by(engine.clone()),
+                        )
+                    }
+                    ProgramOutput::Rows { schema, rows } => {
+                        Outcome::Rows(QueryCursor::from_parts(schema, rows))
+                    }
+                };
+                Ok(Execution { outcome, status })
+            }
+            Err(error) => {
+                let _ = txn_manager
+                    .txn_scope
+                    .apply_event(TxnEvent::StatementFailed);
+                txn_manager.pending_statement_frame = None;
+                if self.effective_autocommit(txn_manager) {
+                    self.rollback(engine, txn_manager)?;
+                } else if let Some(txn) = txn_manager.txn.as_mut()
+                    && let Err(undo) = txn.rollback_statement_frame(frame_token)
+                {
+                    txn_manager.poisoned = true;
+                    return Err(undo);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn register_namespace_observed<O: ProgramExecutionObserver + ?Sized>(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        observer: &O,
+    ) -> Result<(), DbError> {
+        if self.read_only
+            || self.namespace_ensured.as_deref() == Some(self.language.schema.as_str())
+        {
+            return Ok(());
+        }
+        let needs_write = engine
+            .inner
+            .catalog
+            .pin()
+            .namespace_user_id(&self.language.schema)
+            .is_none();
+        self.register_namespace(engine, txn_manager)?;
+        if needs_write {
+            observer.namespace_write();
+        }
+        Ok(())
+    }
+}
+
+/// Stale-program refusal for a compiler-port validity proof that no longer
+/// matches the pinned catalog cut.
+pub fn stale_program_validity_error(
+    language: &crate::config::LanguageState,
+    engine: &Engine,
+    validity: &trixdb_ir::Validity,
+    cut: &CatalogState,
+) -> Option<DbError> {
+    let bind = ContextFingerprint::from_config(language).to_bind_key();
+    let matches = validity.matches_with_objects(
+        engine.inner.engine_id,
+        &bind,
+        cut.generation(),
+        |object| object_version_matches(object, cut),
+    );
+    if matches {
+        return None;
+    }
+    if !validity.bind.same_context(&bind) {
+        Some(DbError::StaleStatement(StaleReason::ContextChanged))
+    } else {
+        Some(DbError::StaleStatement(StaleReason::CatalogChanged {
+            compiled: validity.catalog_generation,
+            pinned: cut.generation(),
+        }))
+    }
+}

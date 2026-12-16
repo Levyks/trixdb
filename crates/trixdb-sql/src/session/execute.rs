@@ -960,95 +960,13 @@ impl Session {
             self.require_live_identity()?;
         }
         // SQL transaction-control statements are session operations rather
-        // than ordinary savepoint-wrapped work (D3.6). They dispatch before
-        // ensure_txn: control flow must never open a storage snapshot just
-        // to close or observe one, and an unsupported clause fails without
-        // changing any active state.
-        match &parsed.statement {
-            Statement::Commit { .. } => {
-                self.commit()?;
-                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
-            }
-            Statement::Rollback { savepoint, .. } => {
-                if let Some(name) = savepoint {
-                    self.rollback_to_savepoint(&name.value)?;
-                } else {
-                    self.rollback()?;
-                }
-                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
-            }
-            Statement::Savepoint { name } => {
-                self.savepoint(&name.value)?;
-                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
-            }
-            Statement::ReleaseSavepoint { name } => {
-                self.release_savepoint(&name.value)?;
-                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
-            }
-            Statement::StartTransaction { modes, .. } => {
-                self.start_transaction(modes)?;
-                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
-            }
-            Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
-                if self.txn_manager.txn.is_some() {
-                    return Err(crate::dialect::oracle::raise::set_transaction_not_first());
-                }
-                let mut requested_iso: Option<IsolationLevel> = None;
-                let mut read_only = false;
-                for mode in modes {
-                    match mode {
-                        sqlparser::ast::TransactionMode::AccessMode(
-                            sqlparser::ast::TransactionAccessMode::ReadWrite,
-                        ) => {}
-                        sqlparser::ast::TransactionMode::AccessMode(
-                            sqlparser::ast::TransactionAccessMode::ReadOnly,
-                        ) if self.core.language.semantics().strict_transaction_modes => {
-                            read_only = true;
-                        }
-                        sqlparser::ast::TransactionMode::IsolationLevel(level) => match level {
-                            sqlparser::ast::TransactionIsolationLevel::ReadCommitted => {
-                                requested_iso = Some(IsolationLevel::ReadCommitted);
-                            }
-                            sqlparser::ast::TransactionIsolationLevel::Serializable
-                                if self.core.language.semantics().strict_transaction_modes =>
-                            {
-                                requested_iso = Some(IsolationLevel::Snapshot);
-                            }
-                            other => {
-                                return Err(DbError::Unsupported(format!(
-                                    "SET TRANSACTION ISOLATION LEVEL {other} is not supported"
-                                )));
-                            }
-                        },
-                        _ => {
-                            return Err(DbError::Unsupported(
-                                "SET TRANSACTION characteristic is not supported".into(),
-                            ));
-                        }
-                    }
-                }
-                if let Some(iso) = requested_iso {
-                    self.txn_manager.txn_isolation = Some(iso);
-                }
-                if read_only {
-                    // Every read of a read-only transaction sees one snapshot.
-                    self.txn_manager.txn_isolation = Some(IsolationLevel::Snapshot);
-                    self.txn_manager.txn_read_only = true;
-                }
-                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
-            }
-            Statement::Set(sqlparser::ast::Set::SingleAssignment {
-                variable, values, ..
-            }) if variable
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
-            {
-                self.apply_autocommit_values(values)?;
-                return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
-            }
-            _ => {}
+        // than ordinary savepoint-wrapped work (D3.6). The frontend only maps
+        // syntax to a parser-free `TxnAction`; the engine owns its dispatch
+        // and semantics before any transaction snapshot is opened.
+        if let Some(action) = transaction_action(&parsed.statement)? {
+            self.core
+                .apply_txn_action(&self.engine, &mut self.txn_manager, action)?;
+            return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
         }
         if let Some(account) = &parsed.account {
             self.execute_account(permit, account)?;
@@ -1178,7 +1096,7 @@ impl Session {
             !is_ddl && self.effective_isolation() == IsolationLevel::ReadCommitted;
         // A batch reads one cut, taken when it starts.
         if !scope_was_idle && is_read_committed && self.txn_manager.batch_scope.is_none() {
-            self.refresh_read_committed()?;
+            self.core.refresh_read_committed(&self.engine, &mut self.txn_manager)?;
         }
 
         let is_prepared = precompiled_usage.is_some();
@@ -1530,7 +1448,7 @@ impl Session {
                     } else {
                         saved_churn
                     };
-                    self.refresh_read_committed()?;
+                    self.core.refresh_read_committed(&self.engine, &mut self.txn_manager)?;
                     self.sequence_currval.warnings = warnings_before;
                     // Ids generated by the undone attempt are not reported.
                     self.sequence_currval.generated_id = None;
@@ -1574,31 +1492,6 @@ impl Session {
 
     /// Give the next statement of a READ COMMITTED transaction a new snapshot
     /// and catalog, keeping its writes and locks.
-    fn refresh_read_committed(&mut self) -> Result<(), DbError> {
-        let catalog = std::sync::Arc::clone(&self.engine.inner.catalog);
-        let generation = std::sync::Arc::clone(&self.engine.inner.schema_generation);
-        let (_, (new_pinned, new_gen)) = self
-            .txn_manager.txn
-            .as_mut()
-            .expect("transaction ensured")
-            .refresh_snapshot_with(&self.engine.inner.storage, move || {
-                (
-                    catalog.pin(),
-                    generation.load(std::sync::atomic::Ordering::Acquire),
-                )
-            })?;
-        self.txn_manager.pinned_catalog = Some(new_pinned);
-        // Writes already buffered were shaped by the old definitions: keep
-        // their generation so a schema change still rejects them at commit.
-        let written = self.txn_manager.txn.as_ref().is_some_and(|txn| {
-            !txn.context().write_buf.is_empty() || !txn.context().conflict_keys.is_empty()
-        });
-        if !written {
-            self.txn_manager.txn_generation = new_gen;
-        }
-        Ok(())
-    }
-
     /// Execute a prepared handle with argument values (P2). Engine identity,
     /// context fingerprint and schema generation are validated before any
     /// data access; a stale handle fails before any side effect and must be
@@ -1647,206 +1540,37 @@ impl Session {
     }
 
     /// Execute one compiler-port owned query program against this session's
-    /// pinned state. The engine owns admission, transaction/statement frames,
-    /// autocommit and cursor lifetime; the program supplies only the compiled
-    /// plan and opens fresh operators per execution.
+    /// pinned state. The engine owns admission, authorization hand-off,
+    /// transaction/statement frames, autocommit, deferred projection and
+    /// cursor lifetime; the SQL frontend only derives the rights snapshot and
+    /// access-plan authorization from the session's parser-aware rights model.
     fn execute_compiled_program(
         &mut self,
         program: &Arc<trixdb_compiler_port::Program>,
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
         self.repair_pending_statement()?;
-        let query_program = match &program.command {
-            trixdb_compiler_port::Command::Query(program) => Arc::clone(program),
+        let observer = SqlProgramObserver {
+            #[cfg(feature = "test-support")]
+            recorder: self.admission_recorder.clone(),
         };
-        let permit = self.admit(program.effects)?;
-        if !self.restricted() {
-            self.register_namespace(&permit)?;
-        }
-        self.refresh_user_id();
-        self.require_live_identity()?;
-        let (cancel, slot_guard) = self.open_statement_cancel()?;
-        let scope_was_idle = self.txn_manager.txn.is_none();
-        self.ensure_txn()?;
-        if scope_was_idle && self.txn_manager.txn_scope.is_idle() {
-            self.enter_implicit_scope();
-        }
-        self.txn_manager.txn_scope
-            .apply_event(trixdb_core::TxnEvent::StatementStart)?;
-        let is_read_committed =
-            self.effective_isolation() == IsolationLevel::ReadCommitted;
-        if !scope_was_idle && is_read_committed && self.txn_manager.batch_scope.is_none() {
-            self.refresh_read_committed()?;
-        }
-        let pinned = self
-            .txn_manager.pinned_catalog
-            .clone()
-            .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        if let Some(error) = self.stale_validity_error(&program.validity, &pinned) {
-            self.core.instrumentation
-                .stats
-                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
-            self.discard_opened_transaction(scope_was_idle);
-            return Err(error);
-        }
-        let authorized = match self.authorize_program(&permit, &pinned, program) {
-            Ok(token) => token,
-            Err(error) => {
-                self.discard_opened_transaction(scope_was_idle);
-                return Err(error);
-            }
+        let authorization = CompiledProgramAuthorization {
+            rights: self.effective_rights(),
+            output: Arc::clone(&self.function_output),
+            live: self.engine.inner.catalog.pin(),
         };
-        if self.restricted() {
-            self.register_namespace(&permit)?;
-        }
-        let frame_token = self
-            .txn_manager.txn
-            .as_mut()
-            .expect("transaction ensured")
-            .push_statement_frame();
-        self.txn_manager.pending_statement_frame = Some(frame_token);
-        self.note(AdmissionEvent::FirstEffect);
-        self.sequence_currval.generated_id = None;
-        self.sequence_currval.warnings = 0;
-        self.core.language.warning_count = 0;
-        let statement_slots = self.capture_runtime_slots();
-        let rights_ctx = authorized.context();
-        let result = {
-            let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
-            let snapshot_seq = txn.snapshot_seq();
-            let lock_handle = txn.lock_handle();
-            let own_write_keys = if txn.is_empty() {
-                Arc::new(std::collections::HashSet::new())
-            } else {
-                Arc::new(
-                    txn.context()
-                        .write_buf
-                        .iter()
-                        .flat_map(|(pid, m)| m.keys().map(move |k| (*pid, k.clone())))
-                        .collect(),
-                )
-            };
-            let retry_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let for_update = Some(trixdb_executor::ForUpdateRuntime {
-                wait_secs: None,
-                lock_handle: lock_handle.clone(),
-                snapshot_seq,
-                storage: self.engine.inner.storage.clone(),
-                retry_flag: Arc::clone(&retry_flag),
-                own_write_keys,
-            });
-            let frozen = Arc::new(trixdb_storage::FrozenReadView::capture(txn));
-            let ctx = trixdb_compiler_port::QueryContext {
-                txn,
-                frozen: &frozen,
-                catalog: &pinned,
-                config: &self.core.language,
-                binds: args,
-                layout: &program.layout,
-                instr: Some(Arc::clone(&self.core.instrumentation)),
-                cancel: cancel.clone(),
-                storage: Some(self.engine.inner.storage.clone()),
-                catalog_pin: Some(Arc::clone(&pinned)),
-                pending_stat_churn: Some(&self.txn_manager.pending_stat_churn),
-                for_update,
-                rights: crate::rights::as_plan_rights(Arc::clone(&rights_ctx)),
-                slots: Some(&statement_slots),
-            };
-            let planned = query_program.open(&ctx);
-            planned.inspect(|_planned| {
-                // Locking reads complete and adopt locks before publishing rows.
-                if let Some(handle) = Some(lock_handle)
-                    && ctx.for_update.is_some()
-                {
-                    let _ = handle;
-                }
-            })
+        let request = trixdb_engine::CompiledProgramRequest {
+            engine: &self.engine,
+            program,
+            args,
+            authorization: &authorization,
         };
-        let result = result.and_then(|planned| {
-            let trixdb_executor::PlannedQuery { exec, deferred } = planned;
-            if let Some(deferred) = deferred {
-                let (_, input_rows) = collect(exec)?;
-                let rows = trixdb_executor::seqproj::evaluate_deferred_projection(
-                    &self.engine.inner.storage,
-                    &pinned,
-                    &deferred,
-                    input_rows,
-                    &mut self.sequence_currval,
-                )?;
-                Ok(StatementOutput::Done(DoneOutput::Rows {
-                    schema: deferred.schema.clone(),
-                    rows,
-                }))
-            } else {
-                let schema = exec.schema().to_vec();
-                Ok(StatementOutput::Stream {
-                    exec,
-                    schema,
-                    cancel: None,
-                })
-            }
-        });
-        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
-        match result {
-            Ok(result) => {
-                txn.commit_statement_frame(frame_token)?;
-                self.txn_manager.pending_statement_frame = None;
-                if self.effective_autocommit() {
-                    self.commit()?;
-                }
-                self.note(AdmissionEvent::Executed);
-                self.merge_additive_partitions();
-                self.core.language.row_count = -1;
-                self.core.language.warning_count = self.sequence_currval.warnings;
-                let status = crate::prepared::SessionStatus {
-                    in_transaction: self.txn_manager.txn.is_some(),
-                    autocommit: self.effective_autocommit(),
-                    warning_count: self.core.language.warning_count,
-                };
-                let outcome = match result {
-                    StatementOutput::Stream {
-                        exec,
-                        schema,
-                        cancel: mut cursor_cancel,
-                    } => {
-                        if let Some(flag) = cancel.flag_arc() {
-                            cursor_cancel = Some(crate::prepared::CursorCancelGuard::new(
-                                self.core.cancel_handle.clone(),
-                                flag,
-                            ));
-                            slot_guard.disarm();
-                        }
-                        crate::prepared::Outcome::Rows(
-                            crate::prepared::QueryCursor::streaming(schema, exec, cursor_cancel)
-                                .tracked(&self.core.cursor_registry)
-                                .owned_by(self.engine.clone()),
-                        )
-                    }
-                    StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
-                        crate::prepared::Outcome::Rows(
-                            crate::prepared::QueryCursor::from_parts(schema, rows),
-                        )
-                    }
-                    _ => crate::prepared::Outcome::Command,
-                };
-                Ok(crate::prepared::Execution { outcome, status })
-            }
-            Err(error) => {
-                let _ = self
-                    .txn_manager.txn_scope
-                    .apply_event(trixdb_core::TxnEvent::StatementFailed);
-                self.txn_manager.pending_statement_frame = None;
-                if self.effective_autocommit() {
-                    self.rollback()?;
-                } else if let Some(txn) = self.txn_manager.txn.as_mut()
-                    && let Err(undo) = txn.rollback_statement_frame(frame_token)
-                {
-                    self.txn_manager.poisoned = true;
-                    return Err(undo);
-                }
-                Err(error)
-            }
-        }
+        self.core.execute_compiled_program(
+            &mut self.txn_manager,
+            &mut self.sequence_currval,
+            request,
+            &observer,
+        )
     }
 
     /// The checks every prepared execution shares, single or batched: the
@@ -2251,7 +1975,7 @@ impl Session {
         let had_txn = self.txn_manager.txn.is_some();
         self.ensure_txn().map_err(fail)?;
         if had_txn && read_committed {
-            self.refresh_read_committed().map_err(fail)?;
+            self.core.refresh_read_committed(&self.engine, &mut self.txn_manager).map_err(fail)?;
         }
         if self.txn_manager.txn_scope.is_idle() {
             self.enter_implicit_scope();
@@ -3872,6 +3596,221 @@ pub(crate) fn statement_kind_name(statement: &Statement) -> &'static str {
 }
 
 /// E9d eligibility: exactly one VALUES row, no ordering/limit/fetch â€” the
+/// shape `execute_many` rows bind into. Everything else uses per-row
+/// dispatch.
+/// Test-support admission observer adapted to the engine's compiled-program
+/// orchestration port.
+struct SqlProgramObserver {
+    #[cfg(feature = "test-support")]
+    recorder: Option<Arc<crate::session::AdmissionRecorder>>,
+}
+
+impl SqlProgramObserver {
+    #[cfg(feature = "test-support")]
+    fn note(&self, event: AdmissionEvent) {
+        if let Some(recorder) = &self.recorder {
+            recorder.push(event);
+        }
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    fn note(&self, _event: AdmissionEvent) {}
+}
+
+impl trixdb_engine::program::ProgramExecutionObserver for SqlProgramObserver {
+    fn denied(&self) {
+        self.note(AdmissionEvent::Denied);
+    }
+
+    fn admitted(&self) {
+        self.note(AdmissionEvent::Admitted);
+    }
+
+    fn namespace_write(&self) {
+        self.note(AdmissionEvent::NamespaceWrite);
+    }
+
+    fn authorized(&self) {
+        self.note(AdmissionEvent::Authorized);
+    }
+
+    fn first_effect(&self) {
+        self.note(AdmissionEvent::FirstEffect);
+    }
+
+    fn executed(&self) {
+        self.note(AdmissionEvent::Executed);
+    }
+}
+
+/// Parser-aware rights snapshot for one compiled program execution.
+struct CompiledProgramAuthorization {
+    rights: crate::rights::EffectiveRights,
+    output: Arc<crate::rights::FunctionOutput>,
+    live: Arc<crate::catalog::CatalogState>,
+}
+
+impl trixdb_engine::ProgramAuthorization for CompiledProgramAuthorization {
+    /// Check a compiled program's resolved access plan against the session's
+    /// rights and the statement's pinned security view, returning the rights
+    /// context the engine threads into planner/executor work.
+    fn authorize(
+        &self,
+        cut: &crate::catalog::CatalogState,
+        program: &trixdb_compiler_port::Program,
+    ) -> Result<Arc<dyn trixdb_ir::PlanRights>, DbError> {
+        use crate::security::CatalogPrivileges as _;
+        let security = if cut.generation() == self.live.generation() {
+            Arc::clone(&self.live)
+        } else {
+            Arc::new(cut.with_security_of(&self.live))
+        };
+        if let Some(subject) = self.rights.principal.as_ref() {
+            let access = crate::security::Access::of_subject(&security, subject.as_subject())
+                .ok_or_else(|| crate::rights::no_longer_exists(&subject.name))?;
+            for target in &program.access.relations {
+                let action = match target.action {
+                    trixdb_compiler_port::AccessAction::Select => crate::security::Action::Select,
+                    trixdb_compiler_port::AccessAction::Insert => crate::security::Action::Insert,
+                    trixdb_compiler_port::AccessAction::Update => crate::security::Action::Update,
+                    trixdb_compiler_port::AccessAction::Delete => crate::security::Action::Delete,
+                    trixdb_compiler_port::AccessAction::Execute => {
+                        return Err(DbError::InsufficientPrivileges(format!(
+                            "EXECUTE on {}.{}",
+                            target.schema, target.name
+                        )));
+                    }
+                };
+                if let Some(object) = security.relation_ref(&target.schema, &target.name) {
+                    access.require(&object, action)?;
+                }
+            }
+            for target in &program.access.sequences {
+                if let Some(object) = security.sequence_ref(&target.schema, &target.name) {
+                    access.require(&object, crate::security::Action::Select)?;
+                }
+            }
+            for target in &program.access.units {
+                self.rights
+                    .check_execute(&security, &target.schema, &target.name)?;
+            }
+        }
+        let context = Arc::new(crate::rights::RightsContext {
+            rights: self.rights.clone(),
+            security,
+            output: Arc::clone(&self.output),
+        });
+        Ok(crate::rights::as_plan_rights(context))
+    }
+}
+
+/// Map SQL transaction-control syntax to the parser-free compiler-port
+/// transaction command. Returns `None` for every other statement.
+fn transaction_action(
+    statement: &Statement,
+) -> Result<Option<trixdb_compiler_port::TxnAction>, DbError> {
+    use trixdb_compiler_port::TxnAction;
+    let action = match statement {
+        Statement::Commit { .. } => TxnAction::Commit,
+        Statement::Rollback { savepoint, .. } => match savepoint {
+            Some(name) => TxnAction::RollbackToSavepoint(name.value.clone()),
+            None => TxnAction::Rollback,
+        },
+        Statement::Savepoint { name } => TxnAction::Savepoint(name.value.clone()),
+        Statement::ReleaseSavepoint { name } => {
+            TxnAction::ReleaseSavepoint(name.value.clone())
+        }
+        Statement::StartTransaction { modes, .. } => {
+            let mut read_only = false;
+            let mut isolation = None;
+            for mode in modes {
+                match mode {
+                    sqlparser::ast::TransactionMode::AccessMode(
+                        sqlparser::ast::TransactionAccessMode::ReadWrite,
+                    ) => {}
+                    sqlparser::ast::TransactionMode::AccessMode(
+                        sqlparser::ast::TransactionAccessMode::ReadOnly,
+                    ) => read_only = true,
+                    sqlparser::ast::TransactionMode::IsolationLevel(
+                        sqlparser::ast::TransactionIsolationLevel::ReadCommitted,
+                    ) => isolation = Some(IsolationLevel::ReadCommitted),
+                    sqlparser::ast::TransactionMode::IsolationLevel(
+                        sqlparser::ast::TransactionIsolationLevel::Serializable,
+                    ) => isolation = Some(IsolationLevel::Snapshot),
+                    sqlparser::ast::TransactionMode::IsolationLevel(level) => {
+                        return Err(DbError::Unsupported(format!(
+                            "transaction characteristics are not supported: {level}"
+                        )));
+                    }
+                }
+            }
+            TxnAction::Begin {
+                read_only,
+                isolation,
+            }
+        }
+        Statement::Set(sqlparser::ast::Set::SetTransaction { modes, .. }) => {
+            let mut read_only = false;
+            let mut isolation = None;
+            for mode in modes {
+                match mode {
+                    sqlparser::ast::TransactionMode::AccessMode(
+                        sqlparser::ast::TransactionAccessMode::ReadWrite,
+                    ) => {}
+                    sqlparser::ast::TransactionMode::AccessMode(
+                        sqlparser::ast::TransactionAccessMode::ReadOnly,
+                    ) => read_only = true,
+                    sqlparser::ast::TransactionMode::IsolationLevel(
+                        sqlparser::ast::TransactionIsolationLevel::ReadCommitted,
+                    ) => isolation = Some(IsolationLevel::ReadCommitted),
+                    sqlparser::ast::TransactionMode::IsolationLevel(
+                        sqlparser::ast::TransactionIsolationLevel::Serializable,
+                    ) => isolation = Some(IsolationLevel::Snapshot),
+                    sqlparser::ast::TransactionMode::IsolationLevel(level) => {
+                        return Err(DbError::Unsupported(format!(
+                            "SET TRANSACTION ISOLATION LEVEL {level} is not supported"
+                        )));
+                    }
+                }
+            }
+            TxnAction::SetTransaction {
+                read_only,
+                isolation,
+            }
+        }
+        Statement::Set(sqlparser::ast::Set::SingleAssignment {
+            variable, values, ..
+        }) if variable
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|ident| ident.value.eq_ignore_ascii_case("autocommit")) =>
+        {
+            let enabled = match values.as_slice() {
+                [sqlparser::ast::Expr::Value(v)] => match &v.value {
+                    sqlparser::ast::Value::Number(n, _) if n == "1" => true,
+                    sqlparser::ast::Value::Number(n, _) if n == "0" => false,
+                    sqlparser::ast::Value::Boolean(b) => *b,
+                    _ => {
+                        return Err(DbError::Unsupported(
+                            "autocommit accepts only 0/1".into(),
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(DbError::Unsupported(
+                        "autocommit accepts a single 0/1 value".into(),
+                    ));
+                }
+            };
+            TxnAction::SetAutocommit(enabled)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(action))
+}
+
+/// E9d eligibility: exactly one VALUES row, no ordering/limit/fetch — the
 /// shape `execute_many` rows bind into. Everything else uses per-row
 /// dispatch.
 pub(crate) fn batch_insert_eligible(insert: &sqlparser::ast::Insert) -> bool {

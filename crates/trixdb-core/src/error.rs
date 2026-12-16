@@ -464,6 +464,8 @@ pub enum Rule {
     /// Transaction control, an implicit commit or DDL inside a trigger. Names
     /// the construct (`COMMIT`, `ROLLBACK`, `SET SAVEPOINT`, `SET TRANSACTION`).
     TransactionControlInTrigger(String),
+    /// `SET TRANSACTION` was issued after the transaction had started.
+    SetTransactionNotFirst,
     /// Statistics cannot be gathered: insufficient privileges or the table
     /// does not exist.
     StatisticsUnavailable {
@@ -607,6 +609,9 @@ impl std::fmt::Display for Rule {
             }
             Self::TransactionControlInTrigger(what) => {
                 write!(f, "cannot {what} in a trigger")
+            }
+            Self::SetTransactionNotFirst => {
+                f.write_str("SET TRANSACTION must be first statement of transaction")
             }
             Self::StatisticsUnavailable { schema, name } => write!(
                 f,

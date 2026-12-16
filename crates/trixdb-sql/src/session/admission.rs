@@ -430,56 +430,6 @@ impl super::Session {
         Ok(())
     }
 
-    /// Authorize a compiler-produced program from its resolved access plan
-    /// against current grants on `cut`. Reauthorizes every invocation.
-    pub(super) fn authorize_program<'cut>(
-        &self,
-        permit: &Permit,
-        cut: &'cut CatalogState,
-        program: &trixdb_compiler_port::Program,
-    ) -> Result<Authorized<'cut>, DbError> {
-        let token = self.issue(permit, cut, self.effective_rights());
-        if token.rights.is_restricted() {
-            let context = token.context();
-            let Some(subject) = token.rights.principal.as_ref() else {
-                self.note(AdmissionEvent::Authorized);
-                return Ok(token);
-            };
-            let access = crate::security::Access::of_subject(
-                &context.security,
-                subject.as_subject(),
-            )
-            .ok_or_else(|| crate::rights::no_longer_exists(&subject.name))?;
-            for target in &program.access.relations {
-                let action = match target.action {
-                    trixdb_compiler_port::AccessAction::Select => crate::security::Action::Select,
-                    trixdb_compiler_port::AccessAction::Insert => crate::security::Action::Insert,
-                    trixdb_compiler_port::AccessAction::Update => crate::security::Action::Update,
-                    trixdb_compiler_port::AccessAction::Delete => crate::security::Action::Delete,
-                    trixdb_compiler_port::AccessAction::Execute => {
-                        return Err(DbError::InsufficientPrivileges(format!(
-                            "EXECUTE on {}.{}",
-                            target.schema, target.name
-                        )));
-                    }
-                };
-                if let Some(object) = context.security.relation_ref(&target.schema, &target.name) {
-                    access.require(&object, action)?;
-                }
-            }
-            for target in &program.access.sequences {
-                if let Some(object) = context.security.sequence_ref(&target.schema, &target.name) {
-                    access.require(&object, crate::security::Action::Select)?;
-                }
-            }
-            for target in &program.access.units {
-                token.rights.check_execute(&context.security, &target.schema, &target.name)?;
-            }
-        }
-        self.note(AdmissionEvent::Authorized);
-        Ok(token)
-    }
-
     /// The token for work whose privileges are system privileges (namespace
     /// DDL, where a schema is a user) or, with `None`, only the existence of the
     /// session's principal (account DDL, which checks each statement itself

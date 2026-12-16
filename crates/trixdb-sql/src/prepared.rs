@@ -19,6 +19,7 @@ pub use trixdb_engine::result::{
 pub(crate) use trixdb_engine::cursor::{CursorCancelGuard, CursorRegistry};
 
 /// Parser-aware compiled artifacts held by a prepared handle.
+#[derive(Default)]
 pub struct SqlPreparedArtifacts {
     /// Parser statement retained for the transitional non-query execution
     /// path. Programs compiled through the compiler port leave this empty.

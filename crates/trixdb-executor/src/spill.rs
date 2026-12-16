@@ -247,35 +247,124 @@ struct FileIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(not(any(unix, windows)))]
     created: Option<std::time::SystemTime>,
 }
 
 impl FileIdentity {
-    fn from_metadata(metadata: &std::fs::Metadata) -> Result<Self, DbError> {
+    fn from_file(file: &File) -> Result<Self, DbError> {
+        let metadata = file.metadata().map_err(spill_io)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(DbError::Storage("spill path is not a regular file".into()));
+            return Err(DbError::Storage(
+                "spill path is not a regular file".into(),
+            ));
         }
-        Ok(Self {
-            #[cfg(unix)]
-            dev: {
-                use std::os::unix::fs::MetadataExt as _;
-                metadata.dev()
-            },
-            #[cfg(unix)]
-            ino: {
-                use std::os::unix::fs::MetadataExt as _;
-                metadata.ino()
-            },
-            #[cfg(not(unix))]
-            created: metadata.created().ok(),
-        })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let info = handle_file_information(file)?;
+            Ok(Self {
+                volume_serial: info.volume_serial_number,
+                file_index: (u64::from(info.file_index_high) << 32)
+                    | u64::from(info.file_index_low),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self {
+                created: metadata.created().ok(),
+            })
+        }
+    }
+
+    fn from_path(path: &Path) -> Result<Self, DbError> {
+        let metadata = std::fs::symlink_metadata(path).map_err(spill_io)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(DbError::Storage(
+                "spill path is not a regular file".into(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let file = File::open(path).map_err(spill_io)?;
+            Self::from_file(&file)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self {
+                created: metadata.created().ok(),
+            })
+        }
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct WindowsFileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: WindowsFileTime,
+    last_access_time: WindowsFileTime,
+    last_write_time: WindowsFileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(
+        file: *mut std::ffi::c_void,
+        information: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn handle_file_information(file: &File) -> Result<ByHandleFileInformation, DbError> {
+    use std::os::windows::io::AsRawHandle as _;
+    let mut information = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+    let ok = unsafe {
+        GetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            information.as_mut_ptr(),
+        )
+    };
+    if ok == 0 {
+        return Err(spill_io(std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { information.assume_init() })
+}
+
 fn file_identity(file: &File) -> Result<FileIdentity, DbError> {
-    let metadata = file.metadata().map_err(spill_io)?;
-    FileIdentity::from_metadata(&metadata)
+    FileIdentity::from_file(file)
 }
 
 struct OwnedRoot {
@@ -717,7 +806,7 @@ impl SpillFile {
                 self.path.display()
             )));
         }
-        if FileIdentity::from_metadata(&metadata)? != self.identity {
+        if FileIdentity::from_path(&self.path)? != self.identity {
             return Err(DbError::ResourceExceeded(format!(
                 "spill file {} was replaced by a different file",
                 self.path.display()
@@ -1008,7 +1097,7 @@ impl SpillFileReader {
         let metadata = handle.metadata().map_err(|error| {
             DbError::ResourceExceeded(format!("spill metadata failed: {error}"))
         })?;
-        if FileIdentity::from_metadata(&metadata)? != file.identity {
+        if FileIdentity::from_file(&handle)? != file.identity {
             return Err(DbError::ResourceExceeded(
                 "spill file changed identity between verification and open".into(),
             ));
@@ -1031,7 +1120,7 @@ impl SpillFileReader {
                 path.display()
             )));
         }
-        let expected_identity = FileIdentity::from_metadata(&before)?;
+        let expected_identity = FileIdentity::from_path(path)?;
         if before.len() != expected_bytes {
             return Err(corrupt(format!(
                 "file length {} does not match recorded {expected_bytes} bytes",
@@ -1043,7 +1132,7 @@ impl SpillFileReader {
         let metadata = handle.metadata().map_err(|error| {
             DbError::ResourceExceeded(format!("spill metadata failed: {error}"))
         })?;
-        if FileIdentity::from_metadata(&metadata)? != expected_identity {
+        if FileIdentity::from_file(&handle)? != expected_identity {
             return Err(DbError::ResourceExceeded(
                 "spill file was replaced while opening it".into(),
             ));
