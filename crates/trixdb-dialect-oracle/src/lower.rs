@@ -51,6 +51,11 @@ pub fn expression<H: LowerHost>(
 ) -> Result<Option<BoundExpr>, DbError> {
     match expr {
         Expr::Function(function) => call(host, function, scope),
+        Expr::Prior(inner) => host.prior(inner).map(Some),
+        // Query blocks rewrite `(+)` before binding; elsewhere it has no join.
+        Expr::OuterJoin(_) => Err(DbError::Unsupported(
+            "Oracle (+) outer-join syntax is not supported; use ANSI OUTER JOIN".into(),
+        )),
         Expr::Prefixed { prefix, .. } if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") => {
             host.hierarchy_column(expr, scope).map(Some)
         }

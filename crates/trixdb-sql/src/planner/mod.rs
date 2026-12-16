@@ -21,7 +21,6 @@ mod cost;
 pub(crate) mod direct;
 pub(crate) mod program;
 mod recursive;
-mod pivot;
 pub(crate) mod rewrite;
 mod semijoin;
 pub(crate) mod subquery;
@@ -579,6 +578,12 @@ impl trixdb_frontend_support::lower::RelationShapes for ReadContext<'_, '_> {
             None => self.catalog.view(&schema, &table)?.scope(None),
         };
         Some(scope.columns.iter().map(|c| c.name.clone()).collect())
+    }
+
+    fn output_columns(&self, query: &sqlparser::ast::Query) -> Result<Vec<String>, DbError> {
+        let usage = analyze_query_column_usage(query, self.config.dialect);
+        let bound = bind::bind_query(query, self, &usage)?;
+        Ok(bound.output_schema.into_iter().map(|c| c.name).collect())
     }
 
     fn row_address(

@@ -2,9 +2,11 @@
 //! plain values, the statement and session readings, JSON and its operators,
 //! `GROUP_CONCAT` and the operators MySQL spells its own way.
 
+use std::ops::ControlFlow;
+
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
-    FunctionArguments,
+    FunctionArguments, Ident, visit_expressions_mut,
 };
 use trixdb_core::{DataType, DbError, Value};
 use trixdb_frontend_support::lower::{
@@ -200,6 +202,26 @@ fn special_arguments<H: LowerHost>(
         }
         _ => return Ok(None),
     }))
+}
+
+/// `VALUES(c)` in `ON DUPLICATE KEY UPDATE` reads column `c` of the rejected
+/// row, which the engine exposes under `rejected_row`.
+pub fn rejected_row_values(mut expr: Expr, rejected_row: &str) -> Expr {
+    let _ = visit_expressions_mut(&mut expr, |node| {
+        if let Expr::Function(function) = node
+            && function.name.to_string().eq_ignore_ascii_case("VALUES")
+            && let FunctionArguments::List(list) = &function.args
+            && let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(column)))] =
+                list.args.as_slice()
+        {
+            *node = Expr::CompoundIdentifier(vec![
+                Ident::with_quote('`', rejected_row),
+                column.clone(),
+            ]);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr
 }
 
 /// `GROUP_CONCAT`.

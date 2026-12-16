@@ -12,8 +12,9 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use trixdb_core::DbError;
 
-use super::{ReadContext, analyze_query_column_usage, bind::bind_query};
-use crate::ident::normalize_ident;
+use trixdb_frontend_support::lower::RelationShapes;
+
+use crate::naming::normalize_ident;
 
 /// A query whose clauses are then replaced node by node.
 fn skeleton(sql: &str) -> Result<Query, DbError> {
@@ -31,12 +32,13 @@ fn quoted(name: &str) -> Ident {
     Ident::with_quote('"', name)
 }
 
-fn source_columns(table: &TableFactor, ctx: &ReadContext<'_, '_>) -> Result<Vec<String>, DbError> {
+fn source_columns(
+    table: &TableFactor,
+    shapes: &impl RelationShapes,
+) -> Result<Vec<String>, DbError> {
     let mut query = skeleton("SELECT * FROM t")?;
     set_from(&mut query, table);
-    let usage = analyze_query_column_usage(&query, ctx.config.dialect);
-    let bound = bind_query(&query, ctx, &usage)?;
-    Ok(bound.output_schema.into_iter().map(|c| c.name).collect())
+    shapes.output_columns(&query)
 }
 
 fn set_from(query: &mut Query, table: &TableFactor) {
@@ -87,11 +89,10 @@ fn restricted(aggregate: &Expr, column: &Expr, value: &Expr) -> Result<Expr, DbE
 }
 
 /// Lower a `PIVOT`/`UNPIVOT` factor; `None` for every other factor.
-pub(super) fn lower(
+pub fn lower(
     factor: &TableFactor,
-    ctx: &ReadContext<'_, '_>,
+    shapes: &impl RelationShapes,
 ) -> Result<Option<TableFactor>, DbError> {
-    let dialect = ctx.config.dialect;
     let (query, alias) = match factor {
         TableFactor::Pivot {
             table,
@@ -116,9 +117,9 @@ pub(super) fn lower(
             let mut note = |expr: &Expr| {
                 let _ = visit_expressions(expr, |expr| {
                     match expr {
-                        Expr::Identifier(ident) => consumed.push(normalize_ident(ident, dialect)),
+                        Expr::Identifier(ident) => consumed.push(normalize_ident(ident)),
                         Expr::CompoundIdentifier(parts) => {
-                            consumed.extend(parts.last().map(|p| normalize_ident(p, dialect)));
+                            consumed.extend(parts.last().map(|p| normalize_ident(p)));
                         }
                         _ => {}
                     }
@@ -131,7 +132,7 @@ pub(super) fn lower(
             }
             let mut projection = Vec::new();
             let mut group = Vec::new();
-            for name in source_columns(table, ctx)? {
+            for name in source_columns(table, shapes)? {
                 if !consumed.contains(&name) {
                     group.push(Expr::Identifier(quoted(&name)));
                     projection.push(SelectItem::UnnamedExpr(Expr::Identifier(quoted(&name))));
@@ -139,12 +140,12 @@ pub(super) fn lower(
             }
             for value in values {
                 let label = match &value.alias {
-                    Some(alias) => normalize_ident(alias, dialect),
+                    Some(alias) => normalize_ident(alias),
                     None => value.expr.to_string(),
                 };
                 for aggregate in aggregate_functions {
                     let name = match &aggregate.alias {
-                        Some(alias) => format!("{label}_{}", normalize_ident(alias, dialect)),
+                        Some(alias) => format!("{label}_{}", normalize_ident(alias)),
                         None => label.clone(),
                     };
                     projection.push(SelectItem::ExprWithAlias {
@@ -172,7 +173,7 @@ pub(super) fn lower(
             let listed: Vec<String> = columns
                 .iter()
                 .map(|column| match &column.expr {
-                    Expr::Identifier(ident) => Ok(normalize_ident(ident, dialect)),
+                    Expr::Identifier(ident) => Ok(normalize_ident(ident)),
                     other => Err(DbError::Unsupported(format!(
                         "UNPIVOT list item `{other}` is not a column"
                     ))),
@@ -183,7 +184,7 @@ pub(super) fn lower(
                     "UNPIVOT supports one value column".into(),
                 ));
             };
-            let kept: Vec<String> = source_columns(table, ctx)?
+            let kept: Vec<String> = source_columns(table, shapes)?
                 .into_iter()
                 .filter(|column| !listed.contains(column))
                 .collect();
@@ -204,11 +205,11 @@ pub(super) fn lower(
                         .collect();
                     select.projection.push(SelectItem::ExprWithAlias {
                         expr: Expr::value(Value::SingleQuotedString(label)),
-                        alias: quoted(&normalize_ident(name, dialect)),
+                        alias: quoted(&normalize_ident(name)),
                     });
                     select.projection.push(SelectItem::ExprWithAlias {
                         expr: Expr::Identifier(quoted(source)),
-                        alias: quoted(&normalize_ident(value, dialect)),
+                        alias: quoted(&normalize_ident(value)),
                     });
                     select.selection = (!include_nulls).then(|| {
                         Expr::IsNotNull(Box::new(Expr::Identifier(quoted(source))))

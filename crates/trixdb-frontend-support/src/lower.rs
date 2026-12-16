@@ -4,7 +4,7 @@
 
 use sqlparser::ast::{
     DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    ObjectName,
+    ObjectName, Query,
 };
 use trixdb_core::{DbError, Value};
 use trixdb_ir::Scope;
@@ -53,6 +53,9 @@ pub trait LowerHost {
 
     /// A session variable (`@name`) or system variable (`@@name`).
     fn variable(&mut self, name: &str, system: bool) -> Result<BoundExpr, DbError>;
+
+    /// `inner` read from the parent row of a hierarchical condition.
+    fn prior(&mut self, inner: &Expr) -> Result<BoundExpr, DbError>;
 
     /// The hidden column a hierarchical query adds for a path expression.
     fn hierarchy_column(&self, written: &Expr, scope: &Scope) -> Result<BoundExpr, DbError>;
@@ -200,4 +203,7 @@ pub trait RelationShapes {
 
     /// The row address of a table that has one.
     fn row_address(&self, name: &ObjectName) -> Option<RowAddress>;
+
+    /// The column names `query` returns.
+    fn output_columns(&self, query: &Query) -> Result<Vec<String>, DbError>;
 }

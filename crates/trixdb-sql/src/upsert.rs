@@ -3,12 +3,8 @@
 //! the new row's primary key or one of its unique keys.
 
 use crate::CatalogScope;
-use std::ops::ControlFlow;
 
-use sqlparser::ast::{
-    AssignmentTarget, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Insert,
-    OnInsert, visit_expressions_mut,
-};
+use sqlparser::ast::{AssignmentTarget, Insert, OnInsert};
 use trixdb_core::{DbError, Row, Value};
 use trixdb_storage::Transaction;
 
@@ -88,29 +84,13 @@ pub(crate) fn compile(
             .column_index(&name)
             .filter(|index| !table.columns[*index].hidden)
             .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
-        let value = rewrite_values_calls(assignment.value.clone());
+        let value = trixdb_dialect_mysql::lower::rejected_row_values(
+            assignment.value.clone(),
+            NEW_ROW,
+        );
         bound.push((column, binder.bind(&value, &scope)?));
     }
     Ok(Some(Upsert::Update(bound)))
-}
-
-/// `VALUES(c)` → `__NEW_ROW.c`.
-fn rewrite_values_calls(mut expr: Expr) -> Expr {
-    let _ = visit_expressions_mut(&mut expr, |node| {
-        if let Expr::Function(function) = node
-            && function.name.to_string().eq_ignore_ascii_case("VALUES")
-            && let FunctionArguments::List(list) = &function.args
-            && let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(column)))] =
-                list.args.as_slice()
-        {
-            *node = Expr::CompoundIdentifier(vec![
-                Ident::with_quote('`', NEW_ROW),
-                column.clone(),
-            ]);
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    expr
 }
 
 /// Apply the rule to one row about to be inserted. Returns the affected count

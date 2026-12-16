@@ -420,24 +420,6 @@ impl<'a> Binder<'a> {
                     negated: !*negated,
                 })
             }
-            Expr::Prior(inner) => {
-                let Some((prior_scope, shift)) = self.prior_scope.clone() else {
-                    return Err(DbError::Unsupported(
-                        "PRIOR cannot be nested and is only valid inside a CONNECT BY condition"
-                            .into(),
-                    ));
-                };
-                // Nested PRIOR has no meaning in Oracle: clearing the scope
-                // while binding the operand makes a second PRIOR error out
-                // instead of silently shifting twice.
-                let saved = self.prior_scope.take();
-                let bound = self.bind(inner, &prior_scope);
-                self.prior_scope = saved;
-                shift_bound_columns(bound?, shift)
-            }
-            Expr::OuterJoin(_) => Err(DbError::Unsupported(
-                "Oracle (+) outer-join syntax is not supported; use ANSI OUTER JOIN".into(),
-            )),
             Expr::Value(value) => self.bind_literal(value),
             Expr::TypedString(typed) => {
                 let raw = typed
@@ -1487,6 +1469,19 @@ impl LowerHost for Binder<'_> {
         } else {
             self.config.user_variable(name)
         }))
+    }
+
+    fn prior(&mut self, inner: &Expr) -> Result<BoundExpr, DbError> {
+        // Clearing the scope while binding the operand makes a nested PRIOR
+        // fail instead of shifting twice.
+        let Some((prior_scope, shift)) = self.prior_scope.take() else {
+            return Err(DbError::Unsupported(
+                "PRIOR cannot be nested and is only valid inside a CONNECT BY condition".into(),
+            ));
+        };
+        let bound = Binder::bind(self, inner, &prior_scope);
+        self.prior_scope = Some((prior_scope, shift));
+        shift_bound_columns(bound?, shift)
     }
 
     fn hierarchy_column(&self, written: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {

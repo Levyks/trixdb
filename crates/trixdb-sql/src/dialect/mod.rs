@@ -201,6 +201,18 @@ impl Frontend {
         }
     }
 
+    /// The derived table a `FROM` factor only this frontend reads stands for.
+    pub fn lower_table_factor<S: RelationShapes>(
+        &self,
+        factor: &sqlparser::ast::TableFactor,
+        shapes: &S,
+    ) -> Result<Option<sqlparser::ast::TableFactor>, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::pivot::lower(factor, shapes),
+            Self::MySql(_) => Ok(None),
+        }
+    }
+
     /// Arithmetic this frontend gives dates; the operands are returned when
     /// the operator means what it says.
     pub fn temporal_arithmetic(

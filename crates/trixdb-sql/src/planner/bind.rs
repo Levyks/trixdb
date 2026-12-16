@@ -1978,7 +1978,7 @@ fn bind_table_factor<'t>(
     column_usage: &QueryColumnUsage,
 ) -> Result<Option<BoundRelation>, DbError> {
     // The lowered form depends only on the catalog: PIVOT takes a value list.
-    if let Some(derived) = super::pivot::lower(factor, ctx)? {
+    if let Some(derived) = ctx.config.frontend().lower_table_factor(factor, ctx)? {
         return bind_table_factor(&derived, ctx, binder, selection, mode, column_usage);
     }
     if let TableFactor::Derived {
