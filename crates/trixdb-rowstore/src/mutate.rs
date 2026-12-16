@@ -168,9 +168,6 @@ pub fn write_row_and_indexes_visible(
 /// - owned by a retired row (no live row at the owner identity): reclaimable
 ///   debt, the new claim overwrites it;
 /// - malformed owner bytes: corruption — fail closed, never treat as free.
-/// The unique-violation payload for the primary key (`index == None`) or a
-/// unique index of `table`, as seen by `row`. Built only on the failure path:
-/// the accepted-write path pays nothing for the display names.
 fn display_value(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -191,6 +188,9 @@ fn display_value(value: &Value) -> String {
     }
 }
 
+/// The unique-violation payload for the primary key (`index == None`) or a
+/// unique index of `table`, as seen by `row`. Built only on the failure path:
+/// the accepted-write path pays nothing for the display names.
 fn unique_violation(table: &TableDef, index: Option<&IndexDef>, row: &[Value]) -> DbError {
     let (description, values) = match index {
         None => (
