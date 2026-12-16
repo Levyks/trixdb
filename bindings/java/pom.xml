@@ -13,6 +13,7 @@
     <modules>
         <module>trixdb-native</module>
         <module>trixdb-jdbc</module>
+        <module>trixdb-spring-test</module>
     </modules>
 
     <properties>
