@@ -38,7 +38,7 @@ impl Compiler for CountingCompiler {
 }
 
 fn rows(outcome: Outcome) -> Vec<Vec<Value>> {
-    let Outcome::Rows(mut cursor) = outcome else {
+    let Outcome::Rows(cursor) = outcome else {
         panic!("expected rows");
     };
     cursor
@@ -128,4 +128,169 @@ fn injected_compiler_prepare_executes_owned_query_program() {
         .prepare("SELECT name FROM missing_people WHERE id = :1")
         .unwrap_err();
     assert!(matches!(missing, DbError::TableNotFound(_)), "{missing:?}");
+}
+
+
+#[test]
+fn ten_thousand_prepared_executions_reuse_one_compilation_and_return_changing_values() {
+    let compiler = Arc::new(CountingCompiler {
+        inner: SqlCompiler,
+        calls: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+    });
+    let engine =
+        Engine::in_memory_with_compiler(Arc::clone(&compiler) as Arc<dyn Compiler>).unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    session
+        .execute(
+            "CREATE TABLE people (id NUMBER PRIMARY KEY, name VARCHAR2(32))",
+            &[],
+        )
+        .unwrap();
+    for id in 1..=100i64 {
+        session
+            .execute(
+                "INSERT INTO people VALUES (:1, :2)",
+                &[Value::Int64(id), Value::Varchar(format!("person-{id}"))],
+            )
+            .unwrap();
+    }
+    session.commit().unwrap();
+    let before_prepare = compiler.calls.load(Ordering::Acquire);
+    let statement = session
+        .prepare("SELECT name FROM people WHERE id = :1")
+        .unwrap();
+    assert_eq!(compiler.calls.load(Ordering::Acquire), before_prepare + 1);
+    let after_prepare = compiler.calls.load(Ordering::Acquire);
+    for i in 0..10_000i64 {
+        let id = i % 100 + 1;
+        let result = session
+            .execute_prepared(&statement, &[Value::Int64(id)])
+            .unwrap();
+        let rows = rows(result.outcome);
+        assert_eq!(
+            rows,
+            vec![vec![Value::Varchar(format!("person-{id}"))]],
+            "iteration {i}"
+        );
+    }
+    assert_eq!(
+        compiler.calls.load(Ordering::Acquire),
+        after_prepare,
+        "one compilation for 10,000 valid executions"
+    );
+}
+
+#[test]
+fn prepared_program_is_revalidated_reauthorized_and_rebound_on_schema_change() {
+    let compiler = Arc::new(CountingCompiler {
+        inner: SqlCompiler,
+        calls: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+    });
+    let engine =
+        Engine::in_memory_with_compiler(Arc::clone(&compiler) as Arc<dyn Compiler>).unwrap();
+    let mut admin = engine.session(SessionConfig::oracle());
+    admin
+        .execute(
+            "CREATE TABLE people (id NUMBER PRIMARY KEY, name VARCHAR2(32))",
+            &[],
+        )
+        .unwrap();
+    admin
+        .execute("INSERT INTO people VALUES (1, 'alice')", &[])
+        .unwrap();
+    admin.execute("CREATE USER reader IDENTIFIED BY \"pw\"", &[]).unwrap();
+    admin.execute("GRANT CREATE SESSION TO reader", &[]).unwrap();
+    admin.execute("GRANT SELECT ON people TO reader", &[]).unwrap();
+    admin.commit().unwrap();
+    let mut reader = engine
+        .open_authenticated(
+            engine.authenticate("READER", "pw").unwrap(),
+            SessionConfig::oracle(),
+        )
+        .unwrap();
+    let statement = reader
+        .prepare("SELECT name FROM people WHERE id = :1")
+        .unwrap();
+    assert_eq!(
+        rows(
+            reader
+                .execute_prepared(&statement, &[Value::Int64(1)])
+                .unwrap()
+                .outcome
+        ),
+        vec![vec![Value::Varchar("alice".into())]]
+    );
+    // Revoke before the next invocation: reauthorization refuses before effects.
+    admin.execute("REVOKE SELECT ON people FROM reader", &[]).unwrap();
+    admin.commit().unwrap();
+    let error = reader
+        .execute_prepared(&statement, &[Value::Int64(1)])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DbError::StaleStatement(_)
+                | DbError::InsufficientPrivileges(_)
+                | DbError::TableNotFound(_)
+        ),
+        "{error:?}"
+    );
+    // Preparing on the revoked cut is refused before planning describes anything.
+    let revoked = reader
+        .prepare("SELECT name FROM people WHERE id = :1")
+        .unwrap_err();
+    assert!(
+        matches!(
+            revoked,
+            DbError::InsufficientPrivileges(_) | DbError::TableNotFound(_)
+        ),
+        "{revoked:?}"
+    );
+    admin.execute("GRANT SELECT ON people TO reader", &[]).unwrap();
+    admin.commit().unwrap();
+    let fresh = reader
+        .prepare("SELECT name FROM people WHERE id = :1")
+        .unwrap();
+    let refreshed = reader
+        .execute_prepared(&fresh, &[Value::Int64(1)])
+        .unwrap();
+    assert_eq!(rows(refreshed.outcome), vec![vec![Value::Varchar("alice".into())]]);
+    // Schema change makes the old handle stale; shadow/recreate resolves anew.
+    admin
+        .execute("ALTER TABLE people ADD extra NUMBER", &[])
+        .unwrap();
+    admin
+        .execute("CREATE TABLE shadowed (id NUMBER PRIMARY KEY, name VARCHAR2(32))", &[])
+        .unwrap();
+    admin
+        .execute("INSERT INTO shadowed VALUES (1, 'shadow')", &[])
+        .unwrap();
+    admin.execute("DROP TABLE people", &[]).unwrap();
+    admin
+        .execute("CREATE TABLE people (id NUMBER PRIMARY KEY, name VARCHAR2(32))", &[])
+        .unwrap();
+    admin
+        .execute("INSERT INTO people VALUES (1, 'recreated')", &[])
+        .unwrap();
+    admin.commit().unwrap();
+    let stale = reader
+        .execute_prepared(&statement, &[Value::Int64(1)])
+        .unwrap_err();
+    assert!(matches!(stale, DbError::StaleStatement(_)), "{stale:?}");
+    admin.execute("GRANT SELECT ON people TO reader", &[]).unwrap();
+    admin.commit().unwrap();
+    let fresh = reader
+        .prepare("SELECT name FROM people WHERE id = :1")
+        .unwrap();
+    assert_eq!(
+        rows(
+            reader
+                .execute_prepared(&fresh, &[Value::Int64(1)])
+                .unwrap()
+                .outcome
+        ),
+        vec![vec![Value::Varchar("recreated".into())]]
+    );
 }
