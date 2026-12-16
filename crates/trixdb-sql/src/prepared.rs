@@ -556,6 +556,7 @@ impl CursorRegistry {
 }
 
 /// Held by one live streaming cursor.
+#[derive(Debug)]
 struct CursorRegistration(std::sync::Arc<CursorRegistry>);
 
 impl Drop for CursorRegistration {
@@ -705,6 +706,7 @@ impl QueryCursor {
             source,
             pending_error,
             owner: _owner,
+        registration: _registration,
         } = self;
         if let Some(err) = pending_error {
             return Err(err);

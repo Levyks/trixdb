@@ -7,6 +7,7 @@
 //! private fields and are built only in this module, so an execution path that
 //! skips a stage does not compile.
 
+use crate::security::CatalogPrivileges as _;
 use std::sync::{Arc, OnceLock};
 
 use trixdb_core::DbError;

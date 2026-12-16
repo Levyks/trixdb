@@ -1,12 +1,12 @@
 //! One prepared-query execution entry for plans the physical program can run.
 //!
 //! `compile_and_execute_plan` optimizes a typed plan, lowers a reusable
-//! [`trixdb_ir::Program`], and runs that program. Prepared primary-key and
-//! unique-index point reads compile their program once into the cached
-//! `SimpleSelectPlan` and execute it through the same interpreter with only
-//! per-call [`trixdb_executor::Execution`] state. Joins, windows, aggregation
-//! and other shapes the program interpreter does not implement yet stay on
-//! the volcano operators, reached from the same statement arm.
+//! [`trixdb_ir::Program`], and runs that program. It is the entry point for
+//! callers that hold a typed plan (`trixdb-engine`); SQL statements do not pass
+//! through it. A prepared point read lowers its program in
+//! `simple_plan::compile_direct_point_program` and calls
+//! [`trixdb_executor::execute_program`] itself; other query shapes run on the
+//! operators opened from a `planner::QueryProgram`.
 
 use std::sync::Arc;
 

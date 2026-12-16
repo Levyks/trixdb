@@ -58,7 +58,7 @@ impl TextCacheEntry {
             self.language = language;
             self.usage = None;
             self.simple_plan = None;
-            self.logical_template = None;
+            self.query_program = None;
         }
     }
 }
