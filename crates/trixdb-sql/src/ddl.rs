@@ -392,6 +392,9 @@ pub fn create_table_with_hints(
             )?;
         }
         column.default_sql = default_sql;
+        if column.default_sql.is_some() {
+            column.default_creation = Some(crate::config::CreationContext::capture(config));
+        }
         columns.push(column);
     }
 
@@ -477,11 +480,13 @@ pub fn create_table_with_hints(
         };
         for pending in &pending_virtuals {
             validate_virtual_expr(&pending.expr, &non_virtual_scope, config)?;
-            table_extras
+            let column_extras = table_extras
                 .columns
                 .entry(pending.col_name.clone())
-                .or_default()
-                .generated_expr_sql = Some(pending.expr.to_string());
+                .or_default();
+            column_extras.generated_expr_sql = Some(pending.expr.to_string());
+            column_extras.generated_creation =
+                Some(crate::config::CreationContext::capture(config));
         }
     }
 
@@ -776,19 +781,19 @@ pub fn evaluate_virtual_columns(
     let Some(extras) = extras else {
         return Ok(());
     };
-    let creation_config = table.creation.binding_config();
     let scope = table.scope(None);
     for (idx, col) in table.columns.iter().enumerate() {
         if col.hidden {
             continue;
         }
-        let Some(expr_sql) = extras
-            .columns
-            .get(&col.name)
-            .and_then(|c| c.generated_expr_sql.as_deref())
-        else {
+        let col_extras = extras.columns.get(&col.name);
+        let Some(expr_sql) = col_extras.and_then(|c| c.generated_expr_sql.as_deref()) else {
             continue;
         };
+        let creation_config = col_extras
+            .and_then(|c| c.generated_creation.as_ref())
+            .unwrap_or(&table.creation)
+            .binding_config();
         let expr = crate::dml::parse_default_expr(expr_sql, &creation_config)?;
         let mut binder = Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
         let bound = binder.bind(&expr, &scope)?;
@@ -1792,11 +1797,12 @@ fn function_index_column(
     } else {
         table.columns.len()
     };
-    extras
-        .columns
-        .entry(name.clone())
-        .or_default()
-        .generated_expr_sql = Some(expr.to_string());
+    {
+        let column_extras = extras.columns.entry(name.clone()).or_default();
+        column_extras.generated_expr_sql = Some(expr.to_string());
+        column_extras.generated_creation =
+            Some(crate::config::CreationContext::capture(config));
+    }
     shift_slots_for_insert(table, insert_pos);
     let mut column = ColumnDef::visible(name.clone(), data_type, true)?;
     column.hidden = true;
@@ -3134,13 +3140,14 @@ fn eval_default_for_existing_row(
     catalog: &CatalogState,
     table: &TableDef,
     default_sql: Option<&str>,
+    creation: &crate::config::CreationContext,
     target_column: &ColumnDef,
     currval: &mut crate::seqproj::SequenceCurrval,
 ) -> Result<Value, DbError> {
     let Some(sql) = default_sql else {
         return Ok(Value::Null);
     };
-    let creation_config = table.creation.binding_config();
+    let creation_config = creation.binding_config();
     let expr = crate::dml::parse_default_expr(sql, &creation_config)?;
     let mut binder = Binder::new(&[], &creation_config, crate::params::BindLayout::empty());
     binder.allow_sequence_refs = true;
@@ -3347,11 +3354,10 @@ fn alter_add_columns(
         }
         if let Some(expr) = &virtual_expr {
             validate_virtual_expr(expr, &table.scope(None), config)?;
-            extras
-                .columns
-                .entry(col_name.clone())
-                .or_default()
-                .generated_expr_sql = Some(expr.to_string());
+            let column_extras = extras.columns.entry(col_name.clone()).or_default();
+            column_extras.generated_expr_sql = Some(expr.to_string());
+            column_extras.generated_creation =
+                Some(crate::config::CreationContext::capture(config));
         }
 
         shift_slots_for_insert(table, insert_pos);
@@ -3363,6 +3369,10 @@ fn alter_add_columns(
             )?;
         }
         new_col.default_sql = default_sql;
+        if new_col.default_sql.is_some() {
+            new_col.default_creation =
+                Some(crate::config::CreationContext::capture(config));
+        }
         table.columns.insert(insert_pos, new_col);
 
         if has_rows {
@@ -3387,6 +3397,10 @@ fn alter_add_columns(
                         catalog,
                         table,
                         table.columns[insert_pos].default_sql.as_deref(),
+                        table.columns[insert_pos]
+                            .default_creation
+                            .as_ref()
+                            .unwrap_or(&table.creation),
                         &table.columns[insert_pos],
                         &mut currval,
                     )?
@@ -4173,6 +4187,7 @@ fn alter_set_unused_columns(
         col.hidden = true;
         col.nullable = true;
         col.default_sql = None;
+        col.default_creation = None;
         col.spelling.clear();
         col.name = format!("SYS_C{}_UNUSED_{idx}", table.id);
     }
@@ -4309,6 +4324,8 @@ fn alter_modify_columns(
                         ));
                     }
                     table.columns[col_idx].default_sql = Some(serialized);
+                    table.columns[col_idx].default_creation =
+                        Some(crate::config::CreationContext::capture(config));
                 }
                 ColumnOption::DialectSpecific(_) => {}
                 other => {
@@ -4376,10 +4393,13 @@ fn alter_column_op(
                 ));
             }
             table.columns[col_idx].default_sql = Some(serialized);
+            table.columns[col_idx].default_creation =
+                Some(crate::config::CreationContext::capture(config));
             Ok(())
         }
         AlterColumnOperation::DropDefault => {
             table.columns[col_idx].default_sql = None;
+            table.columns[col_idx].default_creation = None;
             if let Some(col_ext) = extras.columns.get_mut(&col_name) {
                 col_ext.default_on_null = false;
             }
@@ -4656,6 +4676,38 @@ pub fn execute_oracle_ddl_command(
             }
             ensure_namespace_in_txn(txn, &schema)?;
             let dependency_name = format!("{schema}.{name}");
+            // Capture the definition context and revision at creation (G13.A):
+            // language/settings/schema and the stable owner identity, never
+            // passwords or transaction options.
+            let creation = crate::config::CreationContext::capture(config);
+            let rights = match kind {
+                crate::catalog::ProgramUnitKind::Trigger => {
+                    crate::catalog::RightsPolicy::Definer
+                }
+                crate::catalog::ProgramUnitKind::Procedure
+                | crate::catalog::ProgramUnitKind::Function
+                | crate::catalog::ProgramUnitKind::PackageSpec => {
+                    if crate::plsql::unit_invoker_rights(source)? {
+                        crate::catalog::RightsPolicy::CurrentUser
+                    } else {
+                        crate::catalog::RightsPolicy::Definer
+                    }
+                }
+                crate::catalog::ProgramUnitKind::PackageBody => catalog
+                    .program_unit(
+                        &schema,
+                        crate::catalog::ProgramUnitKind::PackageSpec,
+                        &name,
+                    )
+                    .map(|spec| spec.rights)
+                    .unwrap_or(crate::catalog::RightsPolicy::Definer),
+            };
+            // Only a user principal can be a definer; the embedded owner's
+            // schemas have none.
+            let owner_id = catalog
+                .principal(&schema)
+                .filter(|principal| principal.kind == crate::security::PrincipalKind::User)
+                .map_or(0, |principal| principal.id);
             crate::catalog::persist_program_unit(
                 txn,
                 &crate::catalog::ProgramUnitDef {
@@ -4663,6 +4715,10 @@ pub fn execute_oracle_ddl_command(
                     name,
                     kind: *kind,
                     source: source.clone(),
+                    creation,
+                    rights,
+                    owner_id,
+                    compiled: Default::default(),
                 },
             )?;
             if *kind == crate::catalog::ProgramUnitKind::Trigger {

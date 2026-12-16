@@ -9,7 +9,12 @@ pub use trixdb_catalog::CreationContext;
 /// binding-only [`LanguageState`] from a persisted [`CreationContext`] (T3).
 pub trait CreationContextExt {
     fn capture(config: &LanguageState) -> Self;
+    /// For text whose value is stored or constrains stored data: every
+    /// setting is the captured one.
     fn binding_config(&self) -> LanguageState;
+    /// For defaults and views: the captured language and name scope, with the
+    /// caller's identity, formats and time zone.
+    fn caller_binding_config(&self, caller: &LanguageState) -> LanguageState;
 }
 
 impl CreationContextExt for CreationContext {
@@ -18,18 +23,41 @@ impl CreationContextExt for CreationContext {
             dialect: config.dialect,
             schema: config.schema.clone(),
             empty_string_as_null: config.empty_string_as_null,
+            settings: trixdb_catalog::BindSettings {
+                date_format: config.date_format.clone(),
+                timestamp_format: config.timestamp_format.clone(),
+                time_zone_minutes: config.time_zone_minutes,
+                time_zone_region: config.time_zone_region.clone(),
+            },
         }
     }
 
     fn binding_config(&self) -> LanguageState {
-        LanguageState::from_config(&SessionConfig {
+        let mut state = LanguageState::from_config(&SessionConfig {
             dialect: self.dialect,
             schema: self.schema.clone(),
             user: self.schema.clone(),
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
             operator_budget_bytes: 1 << 30,
-        })
+        });
+        state.date_format = self.settings.date_format.clone();
+        state.timestamp_format = self.settings.timestamp_format.clone();
+        state.time_zone_minutes = self.settings.time_zone_minutes;
+        state.time_zone_region = self.settings.time_zone_region.clone();
+        state
+    }
+
+    fn caller_binding_config(&self, caller: &LanguageState) -> LanguageState {
+        LanguageState {
+            user: caller.user.clone(),
+            date_format: caller.date_format.clone(),
+            timestamp_format: caller.timestamp_format.clone(),
+            time_zone_minutes: caller.time_zone_minutes,
+            time_zone_region: caller.time_zone_region.clone(),
+            display_params: caller.display_params.clone(),
+            ..self.binding_config()
+        }
     }
 }
 

@@ -25,6 +25,8 @@ const META_SYNONYM_CATALOG: u8 = crate::upgrade::tag_registry::META_SYNONYM_CATA
 const META_TABLE_EXT_CATALOG: u8 = crate::upgrade::tag_registry::META_TABLE_EXT_CATALOG;
 const META_PROGRAM_UNIT_CATALOG: u8 = crate::upgrade::tag_registry::META_PROGRAM_UNIT_CATALOG;
 
+pub use crate::creation::{BindSettings, CompiledSlot, CreationContext, RightsPolicy};
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
     pub name: String,
@@ -35,7 +37,7 @@ pub struct ColumnDef {
     /// time so deterministic literals and SYSDATE-style defaults both work.
     pub default_sql: Option<String>,
     /// Declared spelling exactly as written in the creating DDL (quotes
-    /// stripped), captured per architecture invariant 2 — the canonical
+    /// stripped), captured per architecture invariant 2 - the canonical
     /// `name` is the case-insensitive resolution key, never the identity.
     /// Empty means the spelling is the canonical key itself (older catalog
     /// objects predating capture, internal synthetic columns).
@@ -51,6 +53,11 @@ pub struct ColumnDef {
     pub domain: Domain,
     /// Provenance of [`Self::domain`] for stable legacy migration.
     pub domain_provenance: DomainProvenance,
+    /// Creation context of this column's default expression (G13.A). The
+    /// column's CREATE TABLE context when the table was created, or the ALTER
+    /// context that added/replaced the default. `None` on legacy objects means
+    /// the owning table's creation context applies.
+    pub default_creation: Option<crate::creation::CreationContext>,
 }
 
 impl ColumnDef {
@@ -68,6 +75,7 @@ impl ColumnDef {
             default_sql: None,
             spelling: String::new(),
             declared: String::new(),
+            default_creation: None,
             domain,
             domain_provenance: DomainProvenance::CanonicalType,
         })
@@ -157,6 +165,7 @@ impl ColumnDef {
             declared: String::new(),
             domain: Domain::Signed { bits: 64 },
             domain_provenance: DomainProvenance::CanonicalType,
+            default_creation: None,
         }
     }
 }
@@ -346,6 +355,9 @@ pub struct TableDef {
 pub struct CheckDef {
     pub name: String,
     pub expr_sql: String,
+    /// Context of the DDL that added this CHECK (G13.A); `None` on legacy
+    /// objects means the owning table's creation context.
+    pub creation: Option<crate::creation::CreationContext>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,13 +641,26 @@ impl ProgramUnitKind {
 }
 
 /// A stored PL/SQL program unit. The source is the full `CREATE` text; it is
-/// parsed when the unit runs, so replacing a unit takes effect immediately.
+/// parsed under the persisted creation context, so replacing a unit takes
+/// effect immediately and callers in another dialect never rebind it under
+/// their own language.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramUnitDef {
     pub schema: String,
     pub name: String,
     pub kind: ProgramUnitKind,
     pub source: String,
+    /// Captured creation language/schema/settings (G13.A).
+    pub creation: crate::creation::CreationContext,
+    /// Effective rights policy (`AUTHID`); triggers are always definer rights.
+    pub rights: crate::creation::RightsPolicy,
+    /// Principal id of the owning user at creation, so a user dropped and
+    /// recreated under the same name is not the definer. Zero for legacy units
+    /// and for owners without a principal record (the embedded owner).
+    pub owner_id: u64,
+    /// The interpreter's compiled form of `source`.
+    #[serde(skip)]
+    pub compiled: crate::creation::CompiledSlot,
 }
 
 /// Persistent definition of an Oracle synonym (`CREATE SYNONYM`).
@@ -682,11 +707,18 @@ pub struct ColumnExtras {
     pub generated_expr_sql: Option<String>,
     #[serde(default)]
     pub identity: Option<IdentityDef>,
+    /// Context of the DDL that added the generated expression (G13.A); `None`
+    /// on legacy objects means the owning table's creation context.
+    #[serde(default)]
+    pub generated_creation: Option<crate::creation::CreationContext>,
 }
 
 impl ColumnExtras {
     pub fn is_empty(&self) -> bool {
-        !self.default_on_null && self.generated_expr_sql.is_none() && self.identity.is_none()
+        !self.default_on_null
+            && self.generated_expr_sql.is_none()
+            && self.identity.is_none()
+            && self.generated_creation.is_none()
     }
 }
 
@@ -1680,14 +1712,7 @@ fn decode_program_unit_key(key: &[u8]) -> Result<(String, ProgramUnitKind, Strin
 
 fn decode_program_unit_entry(key: &[u8], value: &[u8]) -> Result<ProgramUnitDef, DbError> {
     let (schema, kind, name) = decode_program_unit_key(key)?;
-    let source = String::from_utf8(value.to_vec())
-        .map_err(|_| DbError::Storage("invalid UTF-8 in program unit source".into()))?;
-    Ok(ProgramUnitDef {
-        schema,
-        name,
-        kind,
-        source,
-    })
+    crate::catalog_codec::decode_program_unit(value, &schema, kind, &name)
 }
 
 pub fn persist_program_unit(
@@ -1695,10 +1720,11 @@ pub fn persist_program_unit(
     unit: &ProgramUnitDef,
 ) -> Result<(), DbError> {
     crate::upgrade::stamp_header_in_txn(txn)?;
+    let payload = crate::catalog_codec::encode_program_unit(unit);
     txn.put(
         0,
         program_unit_catalog_key(&unit.schema, unit.kind, &unit.name),
-        unit.source.as_bytes().to_vec(),
+        payload,
     );
     Ok(())
 }

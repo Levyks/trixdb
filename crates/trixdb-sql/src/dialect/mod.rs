@@ -9,6 +9,7 @@ pub use trixdb_ir::dialect::{
     ConcatMode, DialectSemantics, ParamSlot, SEMANTICS_VERSION, UniqueNulls,
 };
 
+use sqlparser::ast::Ident;
 use trixdb_core::Dialect;
 
 /// Closed dispatch over the supported SQL frontends (G14.B).
@@ -39,12 +40,31 @@ impl Frontend {
             Self::MySql(p) => trixdb_dialect_mysql::render(fault, p),
         }
     }
+
+    /// Frontend-owned identifier resolution key (G14.B).
+    pub fn normalize_ident(&self, ident: &Ident) -> String {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::naming::normalize_ident(ident),
+            Self::MySql(_) => trixdb_dialect_mysql::naming::normalize_ident(ident),
+        }
+    }
+
+    /// Frontend-owned folding of an already textual unquoted name.
+    pub fn fold_unquoted(&self, name: &str) -> String {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::naming::fold_unquoted(name),
+            Self::MySql(_) => trixdb_dialect_mysql::naming::fold_unquoted(name),
+        }
+    }
+
+    /// Whether this frontend accepts its native account/session extension
+    /// grammar.
+    pub fn supports_account_statements(&self) -> bool {
+        matches!(self, Self::Oracle(_))
+    }
 }
 
 /// Convenience helper retaining closed semantics dispatch for callers.
 pub fn semantics_for(dialect: Dialect) -> DialectSemantics {
-    match dialect {
-        Dialect::Oracle => trixdb_dialect_oracle::SEMANTICS,
-        Dialect::MySql => trixdb_dialect_mysql::SEMANTICS,
-    }
+    Frontend::for_dialect(dialect).semantics()
 }

@@ -69,8 +69,6 @@ pub struct WriteEnv<'a> {
     /// The rights the statement runs with: what stored functions called from
     /// its expressions, subqueries and source queries run under.
     pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
-    /// Versioned target-specific trigger dependency (G17.D).
-    pub(crate) trigger_index: &'a crate::trigger::TriggerIndex,
 }
 
 impl WriteEnv<'_> {
@@ -260,7 +258,6 @@ impl<'a> TableWriter<'a> {
                 env.triggers,
                 env.catalog,
                 &table,
-                env.trigger_index,
             )?,
             virtuals: VirtualColumns::compile(env.catalog, &table)?,
             dependencies: update_dependency_columns(&table),
@@ -736,12 +733,17 @@ impl VirtualColumns {
         if catalog.table_extras(table.id).is_none() {
             return Ok(Self(columns));
         }
-        let config = table.creation.binding_config();
         let scope = table.scope(None);
         for (index, column) in table.columns.iter().enumerate() {
             let Some(sql) = catalog.column_generated_expr(table.id, &column.name) else {
                 continue;
             };
+            let creation = catalog
+                .table_extras(table.id)
+                .and_then(|extras| extras.columns.get(&column.name))
+                .and_then(|extras| extras.generated_creation.as_ref())
+                .unwrap_or(&table.creation);
+            let config = creation.binding_config();
             let expr = parse_default_expr(sql, &config)?;
             let mut binder = Binder::new(&[], &config, crate::params::BindLayout::empty());
             columns.push((index, binder.bind(&expr, &scope)?));
@@ -832,7 +834,7 @@ impl InsertProgram {
             .table(&schema, &name)
             .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{name}")))?;
         let target_columns = insert_target_columns(&table, insert, config)?;
-        let mut program = compile_insert_program_for_columns(table, target_columns, catalog)?;
+        let mut program = compile_insert_program_for_columns(table, target_columns, catalog, config)?;
         program.offset_minutes = config.time_zone_minutes;
         Ok(program)
     }
@@ -2198,11 +2200,16 @@ fn compile_insert_program_for_columns(
     table: std::sync::Arc<TableDef>,
     target_columns: Vec<usize>,
     catalog: &crate::catalog::CatalogState,
+    config: &LanguageState,
 ) -> Result<InsertProgram, DbError> {
     let mut defaults = Vec::with_capacity(table.columns.len());
     for column in &table.columns {
         if let Some(default_sql) = &column.default_sql {
-            let mut creation_config = table.creation.binding_config();
+            let mut creation_config = column
+                .default_creation
+                .as_ref()
+                .unwrap_or(&table.creation)
+                .caller_binding_config(config);
             // An identity default is the engine's own `NEXTVAL` reference.
             if catalog.column_identity(table.id, &column.name).is_some() {
                 creation_config.dialect = trixdb_core::Dialect::Oracle;
@@ -2564,6 +2571,7 @@ pub(crate) fn merge_tracked(
                     table_arc.clone(),
                     target_cols,
                     env.catalog,
+                    config,
                 )?;
                 let MergeInsertKind::Values(values) = &ins.kind else {
                     return Err(DbError::Unsupported(
@@ -3182,7 +3190,7 @@ fn compile_multi_into(
 ) -> Result<CompiledMultiInto, DbError> {
     let table = resolve_table_by_name(&into.table, catalog, config)?;
     let target_cols = resolve_target_columns(&table, &into.columns, config)?;
-    let program = compile_insert_program_for_columns(table, target_cols, catalog)?;
+    let program = compile_insert_program_for_columns(table, target_cols, catalog, config)?;
     let values = match &into.values {
         None => {
             if source_scope.columns.len() != program.target_columns.len() {

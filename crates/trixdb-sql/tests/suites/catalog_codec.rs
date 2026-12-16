@@ -4,6 +4,7 @@
 
 use trixdb_core::{DataType, IntervalUnit, PartitionMeta, PartitionSpec};
 use trixdb_sql::catalog::{ColumnDef, IndexColumnDef, IndexDef, TableDef};
+use trixdb_sql::config::CreationContextExt as _;
 use trixdb_sql::catalog_codec::{
     decode_partition_meta, decode_sequence, decode_table, decode_view, encode_partition_meta,
     encode_sequence, encode_table, encode_view,
@@ -43,7 +44,7 @@ fn fixture_table() -> TableDef {
             constraint: Some(trixdb_sql::catalog::ConstraintProvenance::PrimaryKey),
         }],
         partition: None,
-        creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::SessionConfig::oracle()),
+        creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::LanguageState::oracle()),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         definition_version: 1,
@@ -158,11 +159,27 @@ fn sequence_and_view_roundtrips() {
         name: "V".into(),
         spelling: String::new(),
         query_sql: "SELECT 1 FROM DUAL".into(),
-        creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::SessionConfig::oracle()),
+        creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::LanguageState::oracle()),
         columns: vec![ColumnDef::visible("X", DataType::Bool, true).unwrap()],
         definition_version: 1,
     };
     assert_eq!(decode_view(&encode_view(&view)).unwrap(), view);
+}
+
+#[test]
+fn legacy_program_unit_source_decodes_with_oracle_context_and_roundtrips() {
+    use trixdb_sql::catalog::ProgramUnitKind;
+    use trixdb_sql::catalog_codec::{decode_program_unit, encode_program_unit};
+    let legacy = b"CREATE OR REPLACE PROCEDURE P IS BEGIN NULL; END;";
+    let unit = decode_program_unit(legacy, "APP", ProgramUnitKind::Procedure, "P").unwrap();
+    assert_eq!(unit.source.as_bytes(), legacy);
+    assert_eq!(unit.creation.dialect, trixdb_core::Dialect::Oracle);
+    assert_eq!(unit.creation.schema, "APP");
+    assert_eq!(unit.rights, trixdb_sql::catalog::RightsPolicy::Definer);
+    assert_eq!(unit.owner_id, 0);
+    let encoded = encode_program_unit(&unit);
+    let decoded = decode_program_unit(&encoded, "APP", ProgramUnitKind::Procedure, "P").unwrap();
+    assert_eq!(decoded, unit);
 }
 
 #[test]

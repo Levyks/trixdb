@@ -15,7 +15,7 @@ use crate::catalog::CatalogState;
 use crate::effects::Effects;
 use crate::parser::ParsedStatement;
 use super::SessionIdentity;
-use crate::rights::{EffectiveRights, RightsContext, RightsSubject};
+use crate::rights::{EffectiveRights, NameScope, RightsContext, RightsSubject};
 
 #[cfg(feature = "test-support")]
 use std::sync::Mutex;
@@ -299,15 +299,15 @@ impl super::Session {
     }
 
     /// A stored unit starts running in this session with `rights`: its SQL is
-    /// checked against them and its unqualified names resolve in the schema
-    /// they name (the owner's for a definer frame; see
-    /// `EffectiveRights::scoped_config`).
+    /// checked against them, parses in the language the unit was created in
+    /// and resolves names in the frame's schema. Only those fields and the
+    /// rights change; every exit restores them (G13.B/C).
     pub(super) fn push_frame(&mut self, rights: EffectiveRights) {
-        let outer_schema = self.language.schema.clone();
-        if let Some(schema) = rights.frame_schema() {
-            self.language.schema = schema.to_string();
+        let outer = NameScope::of(&self.language);
+        if let Some(scope) = rights.scope_change(&self.language) {
+            scope.apply(&mut self.language);
         }
-        self.definer_frames.push(super::DefinerFrame { rights, outer_schema });
+        self.definer_frames.push(super::DefinerFrame { rights, outer });
     }
 
     /// The innermost stored unit ended.
@@ -316,12 +316,12 @@ impl super::Session {
     }
 
     /// Drop every frame above `depth`, whatever way they were left, and give
-    /// back the schema the session had before the first of them.
+    /// back the scope the session had before the first of them.
     pub(super) fn unwind_frames(&mut self, depth: usize) {
         if self.definer_frames.len() > depth {
-            let outer = self.definer_frames[depth].outer_schema.clone();
+            let outer = self.definer_frames[depth].outer.clone();
             self.definer_frames.truncate(depth);
-            self.language.schema = outer;
+            outer.apply(&mut self.language);
         }
     }
 

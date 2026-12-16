@@ -116,6 +116,7 @@ pub(crate) fn define(
                 checks.push(CheckDef {
                     name,
                     expr_sql: check.expr.to_string(),
+                    creation: Some(crate::config::CreationContext::capture(config)),
                 });
             }
             Declared::ForeignKey { name, columns, key } => {
@@ -378,11 +379,15 @@ fn bind_checks(table: &TableDef) -> Result<Vec<BoundCheck>, DbError> {
     if table.checks.is_empty() {
         return Ok(Vec::new());
     }
-    let config = table.creation.binding_config();
     table
         .checks
         .iter()
         .map(|check| {
+            let config = check
+                .creation
+                .as_ref()
+                .unwrap_or(&table.creation)
+                .binding_config();
             let expr = crate::dml::parse_default_expr(&check.expr_sql, &config)?;
             let mut binder = Binder::new(&[], &config, crate::params::BindLayout::empty());
             Ok(BoundCheck {

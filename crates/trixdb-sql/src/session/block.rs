@@ -250,7 +250,8 @@ impl PlsqlHost for SessionHost<'_> {
     fn enter_routine(&mut self, unit: &crate::plsql::UnitIdentity) -> Result<(), DbError> {
         // EXECUTE is checked for the rights running now, on the grants current
         // now; the unit then runs with its owner's rights (or the caller's
-        // under AUTHID CURRENT_USER). USER stays the session's user.
+        // under AUTHID CURRENT_USER), in the language it was created in.
+        // USER stays the session's user.
         let cut = self
             .session
             .pinned_catalog

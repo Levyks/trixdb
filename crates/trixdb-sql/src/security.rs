@@ -746,7 +746,7 @@ fn trigger_table_schema(
 
 /// Whether statements in this dialect can carry account syntax.
 pub(crate) fn account_dialect(dialect: Dialect) -> bool {
-    dialect == Dialect::Oracle
+    crate::dialect::Frontend::for_dialect(dialect).supports_account_statements()
 }
 
 /// The system privileges that create a program unit in the user's own schema,

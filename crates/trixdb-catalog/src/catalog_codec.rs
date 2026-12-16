@@ -879,6 +879,7 @@ pub const COLUMN_FIELD_SPELLING: u8 = 6;
 pub const COLUMN_FIELD_DECLARED: u8 = 7;
 pub const COLUMN_FIELD_DOMAIN: u8 = 8;
 pub const COLUMN_FIELD_DOMAIN_PROVENANCE: u8 = 9;
+pub const COLUMN_FIELD_DEFAULT_CREATION: u8 = 10;
 
 const PROVENANCE_CANONICAL: u8 = 1;
 const PROVENANCE_DECLARATION: u8 = 2;
@@ -908,6 +909,9 @@ fn encode_column(column: &ColumnDef) -> Vec<u8> {
             DomainProvenance::LegacyUnknown => PROVENANCE_LEGACY_UNKNOWN,
         },
     );
+    if let Some(creation) = &column.default_creation {
+        w.raw(COLUMN_FIELD_DEFAULT_CREATION, &encode_creation(creation));
+    }
     w.out
 }
 
@@ -923,6 +927,7 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         COLUMN_FIELD_DECLARED,
         COLUMN_FIELD_DOMAIN,
         COLUMN_FIELD_DOMAIN_PROVENANCE,
+        COLUMN_FIELD_DEFAULT_CREATION,
     ])?;
     let type_payload = r.required(COLUMN_FIELD_TYPE)?;
     let data_type = decode_data_type(type_payload)?;
@@ -957,6 +962,11 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
             Domain::migrate_declared(&data_type, declared_opt)?
         }
     };
+    let default_creation = r
+        .fields
+        .get(&COLUMN_FIELD_DEFAULT_CREATION)
+        .map(|payload| decode_creation(payload))
+        .transpose()?;
     let column = ColumnDef {
         name: r.strf(COLUMN_FIELD_NAME)?,
         data_type,
@@ -969,6 +979,7 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         declared,
         domain,
         domain_provenance,
+        default_creation,
     };
     column.validate_domain()?;
     Ok(column)
@@ -1183,12 +1194,44 @@ fn encode_creation(creation: &crate::creation::CreationContext) -> Vec<u8> {
     );
     w.strf(2, &creation.schema);
     w.raw(3, &[u8::from(creation.empty_string_as_null)]);
+    if !creation.settings.is_default() {
+        w.raw(4, &encode_bind_settings(&creation.settings));
+    }
     w.out
+}
+
+fn encode_bind_settings(settings: &crate::creation::BindSettings) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    if let Some(format) = &settings.date_format {
+        w.strf(1, format);
+    }
+    if let Some(format) = &settings.timestamp_format {
+        w.strf(2, format);
+    }
+    w.i64f(3, i64::from(settings.time_zone_minutes));
+    if let Some(region) = &settings.time_zone_region {
+        w.strf(4, region);
+    }
+    w.out
+}
+
+fn decode_bind_settings(data: &[u8]) -> Result<crate::creation::BindSettings, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3, 4])?;
+    let minutes = r.opt_i64f(3)?.unwrap_or(0);
+    let time_zone_minutes = i16::try_from(minutes)
+        .map_err(|_| corrupt("bind settings time-zone offset out of range"))?;
+    Ok(crate::creation::BindSettings {
+        date_format: r.opt_strf(1)?,
+        timestamp_format: r.opt_strf(2)?,
+        time_zone_minutes,
+        time_zone_region: r.opt_strf(4)?,
+    })
 }
 
 fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3])?;
+    r.reject_unknown(&[1, 2, 3, 4])?;
     let dialect = match r.required(1)? {
         [1] => trixdb_core::Dialect::Oracle,
         [2] => trixdb_core::Dialect::MySql,
@@ -1204,10 +1247,15 @@ fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbEr
         [1] => true,
         _ => return Err(corrupt("malformed empty-string policy byte")),
     };
+    let settings = match r.fields.get(&4) {
+        None => crate::creation::BindSettings::default(),
+        Some(payload) => decode_bind_settings(payload)?,
+    };
     Ok(crate::creation::CreationContext {
         dialect,
         schema: r.strf(2)?,
         empty_string_as_null,
+        settings,
     })
 }
 
@@ -1215,15 +1263,24 @@ fn encode_check(check: &CheckDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.strf(1, &check.name);
     w.strf(2, &check.expr_sql);
+    if let Some(creation) = &check.creation {
+        w.raw(3, &encode_creation(creation));
+    }
     w.out
 }
 
 fn decode_check(data: &[u8]) -> Result<CheckDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2])?;
+    r.reject_unknown(&[1, 2, 3])?;
+    let creation = r
+        .fields
+        .get(&3)
+        .map(|payload| decode_creation(payload))
+        .transpose()?;
     Ok(CheckDef {
         name: r.strf(1)?,
         expr_sql: r.strf(2)?,
+        creation,
     })
 }
 
@@ -1539,6 +1596,61 @@ pub fn decode_sequence(data: &[u8]) -> Result<SequenceDef, DbError> {
     })
 }
 
+const PROGRAM_UNIT_FORMAT_MAGIC: &[u8; 5] = b"TXPU\x01";
+
+/// Encode persisted definition metadata for a program unit (G13.A/B).
+/// Legacy stores hold raw UTF-8 source bytes with no magic prefix; the magic
+/// is outside the grammar of any legacy source text.
+pub fn encode_program_unit(unit: &crate::catalog::ProgramUnitDef) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.raw(1, &encode_creation(&unit.creation));
+    w.u8f(2, unit.rights.tag());
+    w.u64f(3, unit.owner_id);
+    w.strf(4, &unit.source);
+    let mut out = Vec::with_capacity(PROGRAM_UNIT_FORMAT_MAGIC.len() + w.out.len());
+    out.extend_from_slice(PROGRAM_UNIT_FORMAT_MAGIC);
+    out.extend_from_slice(&w.out);
+    out
+}
+
+/// Decode a program unit value. Legacy raw-source values decode under their
+/// persisted schema with the Oracle defaults (G11/G13.A migration).
+pub fn decode_program_unit(
+    data: &[u8],
+    schema: &str,
+    kind: crate::catalog::ProgramUnitKind,
+    name: &str,
+) -> Result<crate::catalog::ProgramUnitDef, DbError> {
+    let unit = |source, creation, rights, owner_id| crate::catalog::ProgramUnitDef {
+        schema: schema.to_string(),
+        name: name.to_string(),
+        kind,
+        source,
+        creation,
+        rights,
+        owner_id,
+        compiled: Default::default(),
+    };
+    let Some(body) = data.strip_prefix(PROGRAM_UNIT_FORMAT_MAGIC) else {
+        let source = String::from_utf8(data.to_vec())
+            .map_err(|_| corrupt("invalid UTF-8 in legacy program unit source"))?;
+        let creation =
+            crate::creation::CreationContext::new(trixdb_core::Dialect::Oracle, schema, true);
+        return Ok(unit(source, creation, crate::creation::RightsPolicy::Definer, 0));
+    };
+    let r = TlvReader::parse(body)?;
+    r.reject_unknown(&[1, 2, 3, 4])?;
+    let rights_tag = r.u8f(2)?;
+    let rights = crate::creation::RightsPolicy::from_tag(rights_tag)
+        .ok_or_else(|| corrupt(format!("unknown rights policy tag {rights_tag}")))?;
+    Ok(unit(
+        r.strf(4)?,
+        decode_creation(r.required(1)?)?,
+        rights,
+        r.u64f(3)?,
+    ))
+}
+
 pub fn encode_partition_meta(partition: &PartitionMeta) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.u64f(1, partition.id);
@@ -1612,12 +1724,15 @@ fn encode_column_extras(name: &str, col: &ColumnExtras) -> Vec<u8> {
     if let Some(identity) = &col.identity {
         w.raw(4, &encode_identity(identity));
     }
+    if let Some(creation) = &col.generated_creation {
+        w.raw(5, &encode_creation(creation));
+    }
     w.out
 }
 
 fn decode_column_extras(data: &[u8]) -> Result<(String, ColumnExtras), DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5])?;
     let name = r.strf(1)?;
     let default_on_null = r.opt_boolf(2)?.unwrap_or(false);
     let generated_expr_sql = r.opt_strf(3)?;
@@ -1626,12 +1741,18 @@ fn decode_column_extras(data: &[u8]) -> Result<(String, ColumnExtras), DbError> 
         .get(&4)
         .map(|payload| decode_identity(payload))
         .transpose()?;
+    let generated_creation = r
+        .fields
+        .get(&5)
+        .map(|payload| decode_creation(payload))
+        .transpose()?;
     Ok((
         name,
         ColumnExtras {
             default_on_null,
             generated_expr_sql,
             identity,
+            generated_creation,
         },
     ))
 }
@@ -1710,6 +1831,7 @@ mod tests {
                     sequence_schema: "DEFAULT".into(),
                     sequence_name: "ISEQ$$_1_0".into(),
                 }),
+                generated_creation: None,
             },
         );
         extras.columns.insert(
@@ -1718,6 +1840,11 @@ mod tests {
                 default_on_null: true,
                 generated_expr_sql: Some("PRICE * QTY".into()),
                 identity: None,
+                generated_creation: Some(crate::creation::CreationContext::new(
+                    trixdb_core::Dialect::MySql,
+                    "APP",
+                    false,
+                )),
             },
         );
         let bytes = encode_table_extras(&extras);

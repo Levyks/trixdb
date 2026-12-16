@@ -1059,7 +1059,11 @@ fn parent_constraint_name(catalog: &CatalogState, fk: &ForeignKeyDef) -> Option<
 }
 
 fn check_constraint_columns(table_def: &TableDef, check: &CheckDef) -> Vec<String> {
-    let dialect = table_def.creation.dialect;
+    let dialect = check
+        .creation
+        .as_ref()
+        .unwrap_or(&table_def.creation)
+        .dialect;
     let parsed = match dialect {
         Dialect::Oracle => Parser::new(&OracleDialect {})
             .try_with_sql(&check.expr_sql)
@@ -1391,11 +1395,11 @@ impl OracleCursor {
                     .iter()
                     .filter(|unit| unit.kind == crate::catalog::ProgramUnitKind::Trigger)
                 {
-                    let Ok(header) = crate::plsql::parse_trigger(&unit.source) else {
+                    let Ok(header) = crate::trigger::header(unit) else {
                         continue;
                     };
                     let (table_owner, table_name) = match header.table.as_slice() {
-                        [name] => (unit.schema.clone(), name.clone()),
+                        [name] => (unit.creation.schema.clone(), name.clone()),
                         [owner, name] => (owner.clone(), name.clone()),
                         _ => continue,
                     };
@@ -1967,6 +1971,7 @@ impl OracleCursor {
                     declared: String::new(),
                     domain: col.domain.clone(),
                     domain_provenance: col.domain_provenance,
+                    default_creation: col.default_creation.clone(),
                 };
                 return Some(build_tab_col_row(all, &v.schema, &v.name, &synthetic, col_id));
             }
@@ -2336,15 +2341,12 @@ impl SystemRelationProvider for OracleSystemRelations {
         parts: &[String],
         _session: &crate::config::LanguageState,
     ) -> Option<ResolvedSystemRelation> {
-        let name = match parts {
-            [name] => name.clone(),
-            [schema, name] if schema == "SYS" => name.clone(),
-            _ => return None,
-        };
-        let table = virtual_table_for_name(&name)?;
+        // Qualification rules are owned by the Oracle frontend (G14.B/D).
+        let name = trixdb_dialect_oracle::relations::resolve_virtual_relation(parts)?;
+        let table = virtual_table_for_name(name)?;
         Some(ResolvedSystemRelation {
             relation: Arc::new(OracleRelation { table }),
-            qualifier: name,
+            qualifier: name.to_string(),
         })
     }
 }

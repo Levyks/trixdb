@@ -4,8 +4,8 @@
 //! with `sqlparser` and answered here instead of going through the planner.
 
 use sqlparser::ast::{
-    Expr, ObjectName, Set, ShowStatementIn, ShowStatementInClause, ShowStatementOptions,
-    Statement, Use,
+    Expr, ObjectName, SelectItem, Set, SetExpr, ShowStatementIn, ShowStatementInClause,
+    ShowStatementOptions, Statement, Use,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
@@ -182,7 +182,7 @@ impl Session {
     }
 
     fn assign_variable(&mut self, name: &str, value: &Expr) -> Result<(), DbError> {
-        let evaluated = self.scalar_of(&value.to_string())?;
+        let evaluated = self.scalar_of(value)?;
         if let Some(user) = name.strip_prefix('@').filter(|n| !n.starts_with('@')) {
             self.language.set_user_variable(user, evaluated);
             self.clear_plan_caches();
@@ -193,9 +193,25 @@ impl Session {
         Ok(())
     }
 
-    /// The value of a constant expression, found by running it as a query.
-    fn scalar_of(&mut self, expression: &str) -> Result<Value, DbError> {
-        let execution = self.execute(&format!("SELECT {expression}"), &[])?;
+    /// The value of a `SET` expression, found by running the parsed
+    /// expression as the select list of a query. It is never formatted back
+    /// to text and parsed again.
+    fn scalar_of(&mut self, expression: &Expr) -> Result<Value, DbError> {
+        let mut probe = Parser::parse_sql(&MySqlDialect {}, "SELECT NULL")
+            .map_err(|error| DbError::Internal(error.to_string()))?;
+        let Some(mut statement) = probe.pop() else {
+            return Err(DbError::Internal("empty SET probe".into()));
+        };
+        if let Statement::Query(query) = &mut statement
+            && let SetExpr::Select(select) = query.body.as_mut()
+        {
+            select.projection = vec![SelectItem::UnnamedExpr(expression.clone())];
+        }
+        // `FROM DUAL` inside a subquery means the same as in any statement.
+        trixdb_dialect_mysql::headings::pin_headings(&mut statement, "");
+        // The text is only the plan-cache key; no statement can be spelled so.
+        let key = format!("\u{1}SET {expression}");
+        let execution = self.execute_synthetic(ParsedStatement::synthetic(statement, &key))?;
         let Outcome::Rows(mut cursor) = execution.outcome else {
             return Ok(Value::Null);
         };

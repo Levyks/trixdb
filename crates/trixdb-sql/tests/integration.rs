@@ -39,6 +39,8 @@ mod correctness_regressions;
 mod count_sink;
 #[path = "suites/creation_context.rs"]
 mod creation_context;
+#[path = "suites/definition_language.rs"]
+mod definition_language;
 #[path = "suites/date_keys.rs"]
 mod date_keys;
 #[path = "suites/ddl_cancellation.rs"]

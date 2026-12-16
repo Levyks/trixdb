@@ -1,26 +1,78 @@
 //! Creation contexts and persisted executable definition metadata (T3, T5, G13).
+//!
+//! Which setting of a stored definition comes from where, following Oracle and
+//! MySQL:
+//!
+//! - creation-captured: the SQL language (with its empty-string rule) and, for
+//!   views, defaults and checks, the schema unqualified names resolve in;
+//! - creation-captured for expressions whose value is stored or constrains
+//!   stored data (checks, generated columns, expression indexes): date and
+//!   timestamp formats and time zone, so the writer cannot change the result;
+//! - current caller: those formats and the time zone for defaults, views and
+//!   program units, and `USER`;
+//! - definer: privileges and the name scope of a definer-rights unit (the
+//!   owner's schema);
+//! - statement runtime: the clock, binds and sequence values.
+//!
+//! Passwords, connection resources and transaction options are never stored.
+//!
+//! No dependency list is persisted: stored text is compiled from source in its
+//! definition context against the statement's catalog cut, so a dropped,
+//! recreated or altered dependency is observed by the next use.
 
-use std::sync::Arc;
+use std::any::Any;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use trixdb_core::Dialect;
 
+/// Session binding settings captured with a stored definition (G13.A).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BindSettings {
+    /// `NLS_DATE_FORMAT` captured at creation, when set.
+    pub date_format: Option<String>,
+    /// `NLS_TIMESTAMP_FORMAT` captured at creation, when set.
+    pub timestamp_format: Option<String>,
+    /// Session time zone offset in minutes east of UTC.
+    pub time_zone_minutes: i16,
+    /// Named session time zone region, when set.
+    pub time_zone_region: Option<String>,
+}
+
+impl BindSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The language context under which a stored object was created.
 /// Persisted with tables, views, defaults, checks, and program units so stored
-/// expressions always re-parse and re-bind under their definition context.
+/// text always re-parses and re-binds under its definition language.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CreationContext {
     pub dialect: Dialect,
     pub schema: String,
     pub empty_string_as_null: bool,
+    /// Creation-captured binding settings (G13.A). Older catalog objects
+    /// without the field decode to defaults.
+    #[serde(default)]
+    pub settings: BindSettings,
 }
 
 impl Default for CreationContext {
     fn default() -> Self {
+        Self::new(Dialect::Oracle, "DEFAULT", true)
+    }
+}
+
+impl CreationContext {
+    pub fn new(dialect: Dialect, schema: impl Into<String>, empty_string_as_null: bool) -> Self {
         Self {
-            dialect: Dialect::Oracle,
-            schema: "DEFAULT".to_string(),
-            empty_string_as_null: true,
+            dialect,
+            schema: schema.into(),
+            empty_string_as_null,
+            settings: BindSettings::default(),
         }
     }
 }
@@ -35,38 +87,68 @@ pub enum RightsPolicy {
     CurrentUser,
 }
 
-/// Kind of persisted executable definition (G13.A).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DefinitionKind {
-    View,
-    ColumnDefault,
-    GeneratedColumn,
-    CheckConstraint,
-    ExpressionIndex,
-    Procedure,
-    Function,
-    Package,
-    Trigger,
+impl RightsPolicy {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Definer => 1,
+            Self::CurrentUser => 2,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            1 => Self::Definer,
+            2 => Self::CurrentUser,
+            _ => return None,
+        })
+    }
 }
 
-/// Dependency edge tracked on a stored definition (G13.B).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Dependency {
-    pub target_schema: String,
-    pub target_name: String,
-    pub target_id: Option<u32>,
-    pub target_version: u64,
+/// The compiled form of one immutable catalog definition, built on first use.
+///
+/// It belongs to the definition object that holds it: replacing or dropping
+/// the definition discards it, so there is no key to go stale and no
+/// process-wide cache. It is never persisted, never takes part in equality,
+/// and a clone (the start of a modified definition) starts empty.
+#[derive(Default)]
+pub struct CompiledSlot(OnceLock<Arc<dyn Any + Send + Sync>>);
+
+impl CompiledSlot {
+    /// The stored artifact, building and storing it when absent. A failed
+    /// build stores nothing.
+    pub fn get_or_try_init<T: Any + Send + Sync, E>(
+        &self,
+        build: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
+        if let Some(stored) = self.0.get()
+            && let Ok(artifact) = Arc::clone(stored).downcast::<T>()
+        {
+            return Ok(artifact);
+        }
+        let artifact = Arc::new(build()?);
+        let shared: Arc<dyn Any + Send + Sync> = artifact.clone();
+        // A concurrent first use may have won; both built from the same source.
+        let _ = self.0.set(shared);
+        Ok(artifact)
+    }
 }
 
-/// Persisted executable definition metadata carrying immutable creation context,
-/// rights policy, owner identity, and recorded dependencies (G13.A/B).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Definition {
-    pub id: u64,
-    pub kind: DefinitionKind,
-    pub source: Arc<str>,
-    pub creation: CreationContext,
-    pub rights: RightsPolicy,
-    pub owner_id: u64,
-    pub references: Arc<[Dependency]>,
+impl Clone for CompiledSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CompiledSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CompiledSlot {}
+
+impl fmt::Debug for CompiledSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CompiledSlot")
+    }
 }

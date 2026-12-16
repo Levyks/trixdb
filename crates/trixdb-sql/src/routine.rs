@@ -196,36 +196,37 @@ pub(crate) fn resolve_callable(
     current_schema: &str,
     name: &str,
 ) -> Option<StoredCode> {
+    let identity = |unit: &crate::catalog::ProgramUnitDef| UnitIdentity {
+        owner: unit.schema.clone(),
+        name: unit.name.clone(),
+        creation: unit.creation.clone(),
+        rights: unit.rights,
+        owner_id: unit.owner_id,
+    };
     let standalone = |schema: &str, object: &str| {
         [ProgramUnitKind::Procedure, ProgramUnitKind::Function]
             .into_iter()
             .find_map(|kind| catalog.program_unit(schema, kind, object))
             .map(|unit| StoredCode::Sub {
                 source: unit.source.clone(),
-                unit: UnitIdentity {
-                    owner: unit.schema.clone(),
-                    name: unit.name.clone(),
-                    invoker_rights: crate::plsql::unit_invoker_rights(&unit.source)
-                        .unwrap_or(false),
-                },
+                unit: identity(&unit),
             })
     };
     let package = |schema: &str, package: &str, qualifier: String| {
         catalog
             .program_unit(schema, ProgramUnitKind::PackageBody, package)
-            .map(|body| StoredCode::Package {
-                qualifier,
-                source: body.source.clone(),
-                unit: UnitIdentity {
-                    owner: body.schema.clone(),
-                    name: body.name.clone(),
-                    // AUTHID sits on the package specification.
-                    invoker_rights: catalog
-                        .program_unit(schema, ProgramUnitKind::PackageSpec, package)
-                        .is_some_and(|spec| {
-                            crate::plsql::unit_invoker_rights(&spec.source).unwrap_or(false)
-                        }),
-                },
+            .map(|body| {
+                // AUTHID sits on the package specification.
+                let spec = catalog.program_unit(schema, ProgramUnitKind::PackageSpec, package);
+                let mut unit = identity(&body);
+                if let Some(spec) = spec {
+                    unit.rights = spec.rights;
+                }
+                StoredCode::Package {
+                    qualifier,
+                    source: body.source.clone(),
+                    unit,
+                }
             })
     };
     let parts: Vec<&str> = name.split('.').collect();
@@ -363,7 +364,7 @@ pub(crate) fn call_function(
         runtime,
         txn,
         output: DbmsOutputBuffer::new(),
-        frames: crate::rights::Frames::new(Arc::clone(&runtime.rights)),
+        frames: crate::rights::Frames::new(runtime.rights.sql_call()?),
     };
     if qualified == GET_DDL {
         let text = |index: usize| -> Option<String> {
@@ -400,14 +401,17 @@ impl PlsqlHost for ReadOnlyHost<'_> {
         sql: &str,
         binds: &[Value],
     ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
-        let parsed = crate::parser::parse_statement(sql, self.runtime.config.dialect)?;
+        // The SQL of a stored function parses and binds under the running
+        // definition's language/schema context, independent of the caller's
+        // dialect (G13.B/C).
+        let frame = Arc::clone(self.frames.current());
+        let config = self.frames.config(&self.runtime.config);
+        let parsed = crate::parser::parse_statement(sql, config.dialect)?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
             return Err(DbError::DmlInQuery);
         };
         // The SQL of a stored function is checked against the rights of the
         // function's owner, on the security view of the calling statement.
-        let frame = Arc::clone(self.frames.current());
-        let config = self.frames.config(&self.runtime.config);
         frame
             .rights
             .check_statement(&frame.security, &parsed, &config)?;

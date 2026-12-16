@@ -244,6 +244,44 @@ pub mod tag_registry {
         TagDoc { tag: 7, name: "declared", note: "legacy MySQL COLUMN_TYPE declaration provenance" },
         TagDoc { tag: 8, name: "domain", note: "validated typed Domain TLV (new records)" },
         TagDoc { tag: 9, name: "domain_provenance", note: "CanonicalType=1, Declaration=2, LegacyUnknown=3" },
+        TagDoc { tag: 10, name: "default_creation", note: "CreationContext of the default; absent = table creation" },
+    ];
+
+    pub const CREATION_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "dialect", note: "1 Oracle, 2 MySql" },
+        TagDoc { tag: 2, name: "schema", note: "string" },
+        TagDoc { tag: 3, name: "empty_string_as_null", note: "bool byte" },
+        TagDoc { tag: 4, name: "settings", note: "BindSettings; absent = defaults" },
+    ];
+
+    pub const BIND_SETTINGS_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "date_format", note: "optional string" },
+        TagDoc { tag: 2, name: "timestamp_format", note: "optional string" },
+        TagDoc { tag: 3, name: "time_zone_minutes", note: "i64" },
+        TagDoc { tag: 4, name: "time_zone_region", note: "optional string" },
+    ];
+
+    pub const CHECK_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "name", note: "string" },
+        TagDoc { tag: 2, name: "expr_sql", note: "stored predicate text" },
+        TagDoc { tag: 3, name: "creation", note: "CreationContext; absent = table creation" },
+    ];
+
+    pub const COLUMN_EXTRAS_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "name", note: "column name" },
+        TagDoc { tag: 2, name: "default_on_null", note: "bool" },
+        TagDoc { tag: 3, name: "generated_expr_sql", note: "stored expression text" },
+        TagDoc { tag: 4, name: "identity", note: "IdentityDef" },
+        TagDoc { tag: 5, name: "generated_creation", note: "CreationContext; absent = table creation" },
+    ];
+
+    /// Program unit values are `b"TXPU\x01"` followed by these fields; a value
+    /// without the magic is legacy raw source.
+    pub const PROGRAM_UNIT_FIELDS: &[TagDoc] = &[
+        TagDoc { tag: 1, name: "creation", note: "CreationContext" },
+        TagDoc { tag: 2, name: "rights", note: "1 Definer, 2 CurrentUser" },
+        TagDoc { tag: 3, name: "owner_id", note: "u64 principal id; 0 none" },
+        TagDoc { tag: 4, name: "source", note: "CREATE text" },
     ];
 
     pub const TABLE_FIELDS: &[TagDoc] = &[

@@ -51,8 +51,6 @@ pub(crate) struct EngineInner {
     lifecycle: EngineLifecycle,
     pub(super) unique_build_budget: usize,
     pub(super) sweep_barrier: std::sync::Arc<SweepBarrierSlot>,
-    /// Versioned, target-specific trigger dependency cache (G17.D).
-    pub(super) trigger_index: crate::trigger::TriggerIndex,
 }
 
 struct EngineLifecycle {
@@ -267,7 +265,6 @@ impl Engine {
             },
             unique_build_budget: options.unique_build_budget,
             sweep_barrier: std::sync::Arc::new(StdMutex::new(None)),
-            trigger_index: crate::trigger::TriggerIndex::new(),
         });
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(period) = options.retention_janitor_interval {
@@ -820,7 +817,8 @@ pub(super) enum SessionIdentity {
 #[derive(Debug)]
 pub(super) struct DefinerFrame {
     pub(super) rights: crate::rights::EffectiveRights,
-    pub(super) outer_schema: String,
+    /// The scope the session had before this frame entered.
+    pub(super) outer: crate::rights::NameScope,
 }
 
 pub struct Session {

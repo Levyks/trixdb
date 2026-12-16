@@ -98,6 +98,43 @@ pub(crate) struct StatementEnv<'a> {
     /// Session values captured once for this statement. Nested statements
     /// receive their own frame.
     pub(crate) slots: &'a trixdb_ir::RuntimeSlotFrame,
+    /// Session state that nested executions of this statement add to.
+    pub(crate) nested: &'a std::cell::RefCell<NestedState>,
+}
+
+/// What trigger bodies share with the statement that fired them (G13.C): the
+/// `DBMS_OUTPUT` buffer and `CURRVAL` state, handed from each nested frame to
+/// the next and merged into the session when the statement ends.
+#[derive(Default)]
+pub(crate) struct NestedState {
+    output: crate::plsql::DbmsOutputBuffer,
+    sequence_currval: crate::seqproj::SequenceCurrval,
+    /// `CURRVAL` as the session had it when the statement started.
+    seeded: std::collections::HashMap<u32, i64>,
+}
+
+impl NestedState {
+    fn seeded(session: &crate::seqproj::SequenceCurrval) -> Self {
+        let mut state = Self::default();
+        state.seeded.clone_from(session);
+        state.sequence_currval.clone_from(session);
+        state
+    }
+
+    /// Apply what nested executions produced; sequences they did not move keep
+    /// the value the statement itself left in the session.
+    fn merge_into(
+        self,
+        output: &mut crate::plsql::DbmsOutputBuffer,
+        currval: &mut crate::seqproj::SequenceCurrval,
+    ) {
+        output.absorb(self.output);
+        for (sequence, value) in self.sequence_currval.iter() {
+            if self.seeded.get(sequence) != Some(value) {
+                currval.insert(*sequence, *value);
+            }
+        }
+    }
 }
 
 impl<'a> StatementEnv<'a> {
@@ -117,6 +154,7 @@ impl<'a> StatementEnv<'a> {
             trigger_depth: std::cell::Cell::new(self.trigger_depth.get()),
             fault_row: std::cell::Cell::new(None),
             slots: self.slots,
+            nested: self.nested,
         }
     }
 }
@@ -134,7 +172,7 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
     fn run(
         &self,
         txn: &mut Transaction,
-        owner: &str,
+        unit: &crate::catalog::ProgramUnitDef,
         header: &crate::plsql::TriggerHeader,
         event: crate::plsql::TriggerEvent,
         old: Option<Vec<(String, Value)>>,
@@ -147,21 +185,39 @@ impl crate::trigger::TriggerDriver for SessionTriggers<'_, '_> {
         }
         self.env.trigger_depth.set(depth + 1);
         // A trigger body always runs with the rights of the schema that owns
-        // the trigger, whoever fired it, on the security view of the firing
-        // statement. Session restrictions carry over.
-        let frame = self.authorized.context().definer(owner);
+        // the trigger, in the language it was created in, on the security view
+        // of the firing statement. Session restrictions carry over.
+        let frame = self
+            .authorized
+            .context()
+            .trigger_frame(&unit.schema, &unit.creation);
+        let (output, sequence_currval) = {
+            let mut nested = self.env.nested.borrow_mut();
+            (
+                std::mem::take(&mut nested.output),
+                std::mem::take(&mut nested.sequence_currval),
+            )
+        };
         let mut host = TriggerHost {
             env: self.env,
             authorized: self.authorized,
             frames: crate::rights::Frames::new(frame),
             txn,
-            sequence_currval: crate::seqproj::SequenceCurrval::default(),
-            output: crate::plsql::DbmsOutputBuffer::new(),
+            sequence_currval,
+            output,
             instr: Arc::new(crate::controls::PlanInstrumentation::new()),
         };
         let result = crate::plsql::run_trigger(&mut host, header, event, old, new);
+        {
+            let mut nested = self.env.nested.borrow_mut();
+            nested.output = host.output;
+            nested.sequence_currval = host.sequence_currval;
+        }
         self.env.trigger_depth.set(depth);
-        result
+        // The outer caller learns which definition failed.
+        result.map_err(|error| {
+            crate::plsql::with_definition_cause(error, &unit.schema, &unit.name)
+        })
     }
 }
 
@@ -181,14 +237,11 @@ struct TriggerHost<'a, 'e> {
 
 impl TriggerHost<'_, '_> {
     fn run(&mut self, sql: &str, binds: &[Value]) -> Result<StatementOutput, DbError> {
-        // Trigger bodies always parse and bind under their persisted definition
-        // language context (Oracle PL/SQL triggers keep Oracle dialect & owner
-        // schema even when fired by a MySQL caller — G13.B/C).
-        let def_dialect = trixdb_core::Dialect::Oracle;
-        let parsed = crate::parser::parse_statement(sql, def_dialect)?;
-        let mut def_config = self.frames.current().scoped_config(self.env.config).into_owned();
-        def_config.dialect = def_dialect;
-        def_config.empty_string_as_null = true;
+        // Trigger bodies parse and bind in the language they were created in
+        // and resolve names in the frame's schema, whatever dialect the firing
+        // session speaks (G13.B/C).
+        let def_config = self.frames.config(self.env.config).into_owned();
+        let parsed = crate::parser::parse_statement(sql, def_config.dialect)?;
         let nested = Authorized::authorize_nested(
             self.authorized,
             self.frames.current(),
@@ -209,10 +262,18 @@ impl TriggerHost<'_, '_> {
             trigger_depth: std::cell::Cell::new(self.env.trigger_depth.get()),
             fault_row: std::cell::Cell::new(None),
             slots: &nested_slots,
+            nested: self.env.nested,
         };
         let mut compiled = None;
         let mut churn = Vec::new();
-        let (output, _) = Session::execute_statement(
+        // Triggers this statement fires continue from this body's state.
+        let before = {
+            let mut nested = self.env.nested.borrow_mut();
+            nested.output = std::mem::take(&mut self.output);
+            nested.sequence_currval.clone_from(&self.sequence_currval);
+            nested.sequence_currval.clone()
+        };
+        let executed = Session::execute_statement(
             &def_env,
             &nested,
             &mut *self.txn,
@@ -228,7 +289,17 @@ impl TriggerHost<'_, '_> {
                 instr: &self.instr,
             },
             &mut churn,
-        )?;
+        );
+        {
+            let mut nested = self.env.nested.borrow_mut();
+            self.output = std::mem::take(&mut nested.output);
+            for (sequence, value) in nested.sequence_currval.iter() {
+                if before.get(sequence) != Some(value) {
+                    self.sequence_currval.insert(*sequence, *value);
+                }
+            }
+        }
+        let (output, _) = executed?;
         Ok(output)
     }
 }
@@ -466,7 +537,7 @@ impl Session {
         // execute before the ordinary parser path. Preflight the keyword
         // first so SET/USE never executes through query(); only a row result
         // is returned, everything else is refused as a command.
-        if matches!(self.config.dialect, trixdb_core::Dialect::MySql) {
+        if matches!(self.language.dialect, trixdb_core::Dialect::MySql) {
             let keyword = sql
                 .trim_start()
                 .chars()
@@ -486,7 +557,7 @@ impl Session {
         }
         let (text, parsed, eff_binds) = self.prepare_execution_with_norm(sql, binds)?;
         let row_producing = matches!(parsed.statement, Statement::Query(_))
-            || (matches!(self.config.dialect, trixdb_core::Dialect::MySql)
+            || (matches!(self.language.dialect, trixdb_core::Dialect::MySql)
                 && matches!(
                     parsed.statement,
                     Statement::ShowTables { .. }
@@ -1067,6 +1138,12 @@ impl Session {
             let mut newly_compiled_template: Option<Option<Arc<CompiledQueryTemplate>>> = None;
             let mut failed_row = None;
             let statement_slots = self.capture_runtime_slots();
+            // Only trigger bodies read the session's `CURRVAL` through here.
+            let nested = std::cell::RefCell::new(if crate::trigger::any_triggers(&pinned) {
+                NestedState::seeded(&self.sequence_currval)
+            } else {
+                NestedState::default()
+            });
             let result = {
                 let txn = self.txn.as_mut().expect("transaction ensured");
                 let snapshot_seq = txn.snapshot_seq();
@@ -1085,6 +1162,7 @@ impl Session {
                     trigger_depth: std::cell::Cell::new(0),
                     fault_row: std::cell::Cell::new(None),
                     slots: &statement_slots,
+                    nested: &nested,
                 };
                 let outcome = Self::execute_statement(
                     &env,
@@ -1106,6 +1184,10 @@ impl Session {
                 failed_row = env.fault_row.take();
                 outcome
             };
+            // Output and allocated values stay even when the statement failed.
+            nested
+                .into_inner()
+                .merge_into(&mut self.dbms_output, &mut self.sequence_currval);
             let result = result.and_then(|value| {
                 if is_read_committed {
                     let txn = self.txn.as_mut().expect("transaction ensured");
@@ -1765,7 +1847,6 @@ impl Session {
                 Statement::Insert(insert)
                     if batch_insert_eligible(insert)
                         && !insert_target_triggered(
-                            &self.engine.inner.trigger_index,
                             &pinned,
                             &self.language,
                             insert,
@@ -2273,7 +2354,6 @@ impl Session {
             triggers: Some(&triggers),
             fault_row: (env.trigger_depth.get() == 0).then_some(&env.fault_row),
             rights: authorized.context(),
-            trigger_index: &engine.inner.trigger_index,
         };
         match parsed.extension.as_deref() {
             Some(StatementExtension::Ddl(command)) => {
@@ -2627,21 +2707,10 @@ impl Session {
                 ))
             }
             Statement::Insert(statement)
-                if instead_of_targets(
-                    catalog_state,
-                    config,
-                    statement,
-                    &engine.inner.trigger_index,
-                )?
-                .is_some() =>
+                if instead_of_targets(catalog_state, config, statement)?.is_some() =>
             {
-                let (view_schema, view_name) = instead_of_targets(
-                    catalog_state,
-                    config,
-                    statement,
-                    &engine.inner.trigger_index,
-                )?
-                .expect("checked above");
+                let (view_schema, view_name) = instead_of_targets(catalog_state, config, statement)?
+                    .expect("checked above");
                 let affected = instead_of_insert(
                     env,
                     &triggers,
@@ -3195,7 +3264,6 @@ fn lock_new_writes(
 /// has triggers. A target that cannot be resolved also steps aside, so the
 /// ordinary path reports the error.
 fn insert_target_triggered(
-    trigger_index: &crate::trigger::TriggerIndex,
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     insert: &sqlparser::ast::Insert,
@@ -3208,10 +3276,7 @@ fn insert_target_triggered(
     };
     let (schema, object) = crate::planner::resolve_schema_name(&parts, config);
     let (schema, object) = catalog.resolve_object_name(&schema, &object);
-    !matches!(
-        trigger_index.for_table(catalog, &schema, &object),
-        Ok(None)
-    )
+    crate::trigger::may_fire_on(catalog, &schema, &object)
 }
 
 /// The view an `INSERT` targets when an `INSTEAD OF INSERT` trigger handles it.
@@ -3219,7 +3284,6 @@ fn instead_of_targets(
     catalog: &crate::catalog::CatalogState,
     config: &LanguageState,
     insert: &sqlparser::ast::Insert,
-    trigger_index: &crate::trigger::TriggerIndex,
 ) -> Result<Option<(String, String)>, DbError> {
     let sqlparser::ast::TableObject::TableName(name) = &insert.table else {
         return Ok(None);
@@ -3230,17 +3294,16 @@ fn instead_of_targets(
     if catalog.view(&schema, &object).is_none() {
         return Ok(None);
     }
-    let entries = trigger_index.for_table(catalog, &schema, &object)?;
-    let handled = entries.is_some_and(|entries| {
-        entries.iter().any(|entry| {
-            entry.header.timing == crate::plsql::TriggerTiming::InsteadOf
-                && entry
-                    .header
+    let handled = crate::trigger::triggers_on(catalog, &schema, &object)
+        .iter()
+        .filter_map(|unit| crate::trigger::header(unit).ok())
+        .any(|header| {
+            header.timing == crate::plsql::TriggerTiming::InsteadOf
+                && header
                     .events
                     .iter()
                     .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
-        })
-    });
+        });
     Ok(handled.then_some((schema, object)))
 }
 
@@ -3323,26 +3386,21 @@ fn instead_of_insert(
             rows.into_iter().map(|row| row.values).collect()
         }
     };
-    let headers: Vec<_> = env
-        .engine
-        .inner
-        .trigger_index
-        .for_table(env.catalog, schema, name)?
-        .map(|entries| {
-            entries
-                .iter()
-                .filter(|entry| {
-                    entry.header.timing == crate::plsql::TriggerTiming::InsteadOf
-                        && entry
-                            .header
-                            .events
-                            .iter()
-                            .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
-                })
-                .map(|entry| (Arc::clone(&entry.header), entry.owner.clone()))
-                .collect()
+    let headers: Vec<_> = crate::trigger::triggers_on(env.catalog, schema, name)
+        .iter()
+        .filter_map(|unit| {
+            crate::trigger::header(unit)
+                .ok()
+                .map(|header| (header, std::sync::Arc::clone(unit)))
         })
-        .unwrap_or_default();
+        .filter(|(header, _)| {
+            header.timing == crate::plsql::TriggerTiming::InsteadOf
+                && header
+                    .events
+                    .iter()
+                    .any(|(event, _)| *event == crate::plsql::TriggerEvent::Insert)
+        })
+        .collect();
     let mut affected = 0u64;
     for values in source_rows {
         if values.len() != targets.len() {
@@ -3360,10 +3418,10 @@ fn instead_of_insert(
             image[*index].1 =
                 crate::values::coerce_column(value, &view.columns[*index])?;
         }
-        for (header, owner) in &headers {
+        for (header, unit) in &headers {
             triggers.run(
                 txn,
-                owner,
+                unit,
                 header,
                 crate::plsql::TriggerEvent::Insert,
                 None,

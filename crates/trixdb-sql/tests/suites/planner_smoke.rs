@@ -1,6 +1,7 @@
 use sqlparser::ast::Statement;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_sql::catalog::{Catalog, ColumnDef, TableDef};
+use trixdb_sql::config::CreationContextExt as _;
 use trixdb_sql::executor::collect;
 use trixdb_sql::parser::parse_statement;
 use trixdb_sql::planner::{ReadContext, plan_query};
@@ -19,7 +20,7 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
         primary_key,
         indexes: Vec::new(),
         partition: None,
-        creation: trixdb_sql::config::CreationContext::capture(&SessionConfig::oracle()),
+        creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::LanguageState::oracle()),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         definition_version: 1,

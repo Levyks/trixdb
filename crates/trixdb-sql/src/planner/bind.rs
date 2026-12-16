@@ -2221,8 +2221,7 @@ fn bind_table_factor<'t>(
                 view.qualified_name()
             )));
         }
-        let mut view_config = view.creation.binding_config();
-        view_config.user = ctx.config.user.clone();
+        let view_config = view.creation.caller_binding_config(ctx.config);
         let parsed = crate::parser::parse_statement(&view.query_sql, view_config.dialect)
             .map_err(|error| invalid_view_error(&view, error))?;
         let sqlparser::ast::Statement::Query(query) = parsed.statement else {

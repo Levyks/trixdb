@@ -6,9 +6,8 @@
 use std::time::Instant;
 use trixdb_core::{DataType, Row, Value};
 use trixdb_sql::catalog::{Catalog, ColumnDef, TableDef};
+use trixdb_sql::config::CreationContextExt as _;
 use trixdb_sql::rowstore::{LazyScan, write_row_and_indexes};
-use trixdb_core::Dialect;
-use trixdb_sql::{SessionConfig};
 use trixdb_storage::{Storage, Visit};
 
 const ROWS: i64 = 100_000;
@@ -24,14 +23,7 @@ fn table(id: u32, name: &str, columns: Vec<ColumnDef>, primary_key: Vec<usize>) 
         primary_key,
         indexes: Vec::new(),
         partition: None,
-        creation: trixdb_sql::config::CreationContext::capture(&SessionConfig {
-            dialect: Dialect::Oracle,
-            schema: "DEFAULT".into(),
-            empty_string_as_null: true,
-            autocommit: false,
-            operator_budget_bytes: 1 << 30,
-            ..SessionConfig::oracle()
-        }),
+        creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::LanguageState::oracle()),
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         definition_version: 1,

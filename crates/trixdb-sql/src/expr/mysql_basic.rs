@@ -9,123 +9,22 @@ use crate::values::value_to_display_string;
 
 const DAY: i64 = 86_400_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Basic {
-    CharLength,
-    Repeat,
-    Space,
-    Hex,
-    Unhex,
-    Bin,
-    Oct,
-    Ord,
-    Locate,
-    InsertStr,
-    SubstringIndex,
-    Strcmp,
-    Quote,
-    Elt,
-    Field,
-    FindInSet,
-    ConcatWs,
-    Truncate,
-    Exp,
-    Ln,
-    Log,
-    Log10,
-    Log2,
-    Sin,
-    Cos,
-    Tan,
-    Atan,
-    Atan2,
-    Pi,
-    Year,
-    Month,
-    Day,
-    Hour,
-    Minute,
-    Second,
-    DayOfWeek,
-    WeekDay,
-    DayOfYear,
-    DayName,
-    MonthName,
-    Quarter,
-    Date,
-    ToDays,
-    FromDays,
-    TimeToSec,
-    MakeDate,
-}
+// The closed operation set and its spelling/arity registry are owned by the
+// MySQL frontend crate (G14.B).
+pub use trixdb_dialect_mysql::functions::Basic;
 
-impl Basic {
-    pub(super) fn lookup(name: &str) -> Option<(Basic, usize, usize)> {
-        use Basic::*;
-        Some(match name {
-            "CHAR_LENGTH" | "CHARACTER_LENGTH" => (CharLength, 1, 1),
-            "REPEAT" => (Repeat, 2, 2),
-            "SPACE" => (Space, 1, 1),
-            "HEX" => (Hex, 1, 1),
-            "UNHEX" => (Unhex, 1, 1),
-            "BIN" => (Bin, 1, 1),
-            "OCT" => (Oct, 1, 1),
-            "ORD" => (Ord, 1, 1),
-            "LOCATE" => (Locate, 2, 3),
-            "INSERT" => (InsertStr, 4, 4),
-            "SUBSTRING_INDEX" => (SubstringIndex, 3, 3),
-            "STRCMP" => (Strcmp, 2, 2),
-            "QUOTE" => (Quote, 1, 1),
-            "ELT" => (Elt, 2, usize::MAX),
-            "FIELD" => (Field, 2, usize::MAX),
-            "FIND_IN_SET" => (FindInSet, 2, 2),
-            "CONCAT_WS" => (ConcatWs, 2, usize::MAX),
-            "TRUNCATE" => (Truncate, 2, 2),
-            "EXP" => (Exp, 1, 1),
-            "LN" => (Ln, 1, 1),
-            "LOG" => (Log, 1, 2),
-            "LOG10" => (Log10, 1, 1),
-            "LOG2" => (Log2, 1, 1),
-            "SIN" => (Sin, 1, 1),
-            "COS" => (Cos, 1, 1),
-            "TAN" => (Tan, 1, 1),
-            "ATAN" => (Atan, 1, 1),
-            "ATAN2" => (Atan2, 2, 2),
-            "PI" => (Pi, 0, 0),
-            "YEAR" => (Year, 1, 1),
-            "MONTH" => (Month, 1, 1),
-            "DAY" | "DAYOFMONTH" => (Day, 1, 1),
-            "HOUR" => (Hour, 1, 1),
-            "MINUTE" => (Minute, 1, 1),
-            "SECOND" => (Second, 1, 1),
-            "DAYOFWEEK" => (DayOfWeek, 1, 1),
-            "WEEKDAY" => (WeekDay, 1, 1),
-            "DAYOFYEAR" => (DayOfYear, 1, 1),
-            "DAYNAME" => (DayName, 1, 1),
-            "MONTHNAME" => (MonthName, 1, 1),
-            "QUARTER" => (Quarter, 1, 1),
-            "DATE" => (Date, 1, 1),
-            "TO_DAYS" => (ToDays, 1, 1),
-            "FROM_DAYS" => (FromDays, 1, 1),
-            "TIME_TO_SEC" => (TimeToSec, 1, 1),
-            "MAKEDATE" => (MakeDate, 2, 2),
-            _ => return None,
-        })
-    }
-
-    pub(super) fn data_type(self) -> DataType {
-        use Basic::*;
-        match self {
-            CharLength | Ord | Locate | Strcmp | Field | FindInSet | Year | Month | Day | Hour
-            | Minute | Second | DayOfWeek | WeekDay | DayOfYear | Quarter | ToDays | TimeToSec
-            => DataType::Int64,
-            Unhex => DataType::Bytes,
-            Exp | Ln | Log | Log10 | Log2 | Sin | Cos | Tan | Atan | Atan2 | Pi | Truncate => {
-                DataType::Float64
-            }
-            Date | FromDays | MakeDate => DataType::DateOnly,
-            _ => DataType::Varchar { max_len: None },
+pub(super) fn basic_data_type(self_: Basic) -> DataType {
+    use Basic::*;
+    match self_ {
+        CharLength | Ord | Locate | Strcmp | Field | FindInSet | Year | Month | Day | Hour
+        | Minute | Second | DayOfWeek | WeekDay | DayOfYear | Quarter | ToDays | TimeToSec
+        => DataType::Int64,
+        Unhex => DataType::Bytes,
+        Exp | Ln | Log | Log10 | Log2 | Sin | Cos | Tan | Atan | Atan2 | Pi | Truncate => {
+            DataType::Float64
         }
+        Date | FromDays | MakeDate => DataType::DateOnly,
+        _ => DataType::Varchar { max_len: None },
     }
 }
 
