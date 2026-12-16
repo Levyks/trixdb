@@ -6,13 +6,14 @@
 //! stored with each user.
 
 mod convert;
+mod inbound;
 mod session;
 
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -75,8 +76,16 @@ pub struct MysqlOptions {
     /// Maximum encoded result row / packet payload (G20.B). MySQL packets are
     /// split at this protocol ceiling; a single value above it is rejected.
     pub max_packet_bytes: usize,
+    /// Ceiling on one client command and on long data awaiting its execute
+    /// (G20.A). Passing it closes the connection.
+    pub max_inbound_bytes: usize,
     /// Maximum concurrent blocking engine workers across this listener (G20.A).
+    /// Keep it at or above `max_sessions`: a statement holds its permit while
+    /// it runs and a result holds one until it is delivered.
     pub max_workers: Option<usize>,
+    /// Absolute deadline from accept to completed login, however slowly the
+    /// client keeps the socket busy (G20.A).
+    pub handshake_timeout: Duration,
     /// Inactivity deadline for reading the next client packet. `None` disables.
     pub read_timeout: Option<Duration>,
     /// Deadline for one write making progress on the socket. `None` disables.
@@ -95,7 +104,9 @@ impl Default for MysqlOptions {
             fetch_rows: 256,
             max_single_row_bytes: 8 * 1024 * 1024,
             max_packet_bytes: opensrv_mysql::U24_MAX,
+            max_inbound_bytes: 64 * 1024 * 1024,
             max_workers: Some(256),
+            handshake_timeout: Duration::from_secs(30),
             read_timeout: Some(Duration::from_secs(15 * 60)),
             write_timeout: Some(Duration::from_secs(30)),
         }
@@ -115,7 +126,9 @@ impl std::fmt::Debug for MysqlOptions {
             .field("fetch_rows", &self.fetch_rows)
             .field("max_single_row_bytes", &self.max_single_row_bytes)
             .field("max_packet_bytes", &self.max_packet_bytes)
+            .field("max_inbound_bytes", &self.max_inbound_bytes)
             .field("max_workers", &self.max_workers)
+            .field("handshake_timeout", &self.handshake_timeout)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .finish()
@@ -216,12 +229,15 @@ impl MysqlHandle {
     }
 }
 
-/// Wraps the socket read half with an inactivity deadline for each `poll_read`.
-/// A client that stops mid-packet or stalls a slow-drip handshake cannot hold
-/// a connection task forever (G20.A).
+/// Wraps the socket read half with an inactivity deadline, restarted by every
+/// read that makes progress, and the inbound byte budget (G20.A).
 struct ReadDeadline<S> {
     inner: S,
     timeout: DirectionTimeout,
+    meter: inbound::InboundMeter,
+    /// Set by the shim once the login verified.
+    established: Arc<AtomicBool>,
+    handshake: DirectionTimeout,
 }
 
 struct DirectionTimeout {
@@ -259,9 +275,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for ReadDeadline<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if !self.established.load(Ordering::Acquire)
+            && let Poll::Ready(Err(error)) = self.handshake.poll_deadline(cx, "handshake")
+        {
+            return Poll::Ready(Err(error));
+        }
+        let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(result) => {
                 self.timeout.reset();
+                if result.is_ok() {
+                    self.meter.observe(&buf.filled()[before..])?;
+                }
                 Poll::Ready(result)
             }
             Poll::Pending => match self.timeout.poll_deadline(cx, "read") {
@@ -291,10 +316,33 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
                 Poll::Ready(result)
             }
             Poll::Pending => match self.timeout.poll_deadline(cx, "write") {
-                Poll::Ready(err) => Poll::Ready(err),
-                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
             },
         }
+    }
+
+    // `opensrv-mysql` writes header and payload vectored; the default would
+    // send the header alone.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(result) => {
+                self.timeout.reset();
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.timeout.poll_deadline(cx, "write") {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -363,6 +411,8 @@ pub async fn serve_with_listener(
     let worker_limit = options.max_workers.map(|n| Arc::new(Semaphore::new(n.max(1))));
     let read_timeout = options.read_timeout;
     let write_timeout = options.write_timeout;
+    let handshake_timeout = options.handshake_timeout;
+    let max_inbound_bytes = options.max_inbound_bytes.max(1024);
     let options = Arc::new(options);
     let accept_stop = Arc::clone(&stop);
     let accept_force = Arc::clone(&force);
@@ -373,6 +423,13 @@ pub async fn serve_with_listener(
         loop {
             tokio::select! {
                 _ = accept_stop.notified() => break,
+                // Reap finished connections so the set stays bounded by the
+                // live ones.
+                Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                    if joined.is_err() {
+                        accept_accounting.errors.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
                     let permit = match &limit {
@@ -394,12 +451,16 @@ pub async fn serve_with_listener(
                         next_id,
                     );
                     let conn_acc = Arc::clone(&accept_accounting);
+                    let established = shim.established();
                     let _ = stream.set_nodelay(true);
                     connections.spawn(async move {
                         let (reader, writer) = stream.into_split();
                         let reader = ReadDeadline {
                             inner: reader,
                             timeout: DirectionTimeout::new(read_timeout),
+                            meter: inbound::InboundMeter::new(max_inbound_bytes),
+                            established,
+                            handshake: DirectionTimeout::new(Some(handshake_timeout)),
                         };
                         let writer = WriteDeadline {
                             inner: writer,

@@ -263,43 +263,107 @@ impl ColumnEncoder {
         })
     }
 
+    /// Encode `value` as the described column type. Schema inference is not
+    /// exact for every expression, so a value of a neighbouring type is
+    /// converted to the described one; a value the column cannot carry is an
+    /// error, never bytes in the wrong layout.
     pub(crate) fn encode(&self, value: Value) -> Result<Cell, DbError> {
-        let value_is_null = matches!(value, Value::Null);
-        if value_is_null && !self.nullable {
+        if value.is_null() {
+            if self.nullable {
+                return Ok(Cell::Null);
+            }
             return Err(DbError::Internal(format!(
                 "NULL value for NOT NULL result column {}",
                 self.column.column
             )));
         }
-        let cell = cell(value, &self.data_type);
-        let agrees = match (&self.data_type, &cell) {
-            (_, Cell::Null) => self.nullable,
-            (DataType::Int64 | DataType::Bool, Cell::Int(_)) => true,
-            (DataType::Unsigned { .. }, Cell::Int(_) | Cell::UInt(_)) => true,
-            (DataType::Float64, Cell::Float(_)) => true,
-            (DataType::Decimal { .. }, Cell::Text(_)) => true,
-            (DataType::Bytes, Cell::Bytes(_)) => true,
-            (DataType::DateOnly, Cell::Date(_)) => true,
-            (DataType::Date
-            | DataType::Timestamp { .. }
-            | DataType::TimestampTz { .. }
-            | DataType::TimestampLtz { .. }, Cell::DateTime(_)) => true,
-            (DataType::Time { .. }, Cell::Time(_)) => true,
-            (DataType::Varchar { .. }
-            | DataType::Json
-            | DataType::Uuid
-            | DataType::Enum { .. }
-            | DataType::IntervalYm { .. }
-            | DataType::IntervalDs { .. }, Cell::Text(_)) => true,
-            _ => false,
+        let found = value.clone();
+        self.conform(value).ok_or_else(|| {
+            DbError::Internal(format!(
+                "value {found:?} does not fit the {:?} result column {}",
+                self.data_type, self.column.column
+            ))
+        })
+    }
+
+    fn conform(&self, value: Value) -> Option<Cell> {
+        use ColumnType::*;
+        Some(match self.column.coltype {
+            MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_LONG | MYSQL_TYPE_LONGLONG => {
+                self.integer(value)?
+            }
+            MYSQL_TYPE_NEWDECIMAL => Cell::Text(match value {
+                Value::Decimal(n) => n.to_string(),
+                Value::Int64(v) => v.to_string(),
+                Value::Bool(v) => i64::from(v).to_string(),
+                Value::Float64(v) if v.is_finite() => v.to_string(),
+                _ => return None,
+            }),
+            MYSQL_TYPE_DOUBLE => Cell::Float(match value {
+                Value::Float64(v) => v,
+                Value::Int64(v) => v as f64,
+                Value::Decimal(n) => n.to_f64(),
+                _ => return None,
+            }),
+            MYSQL_TYPE_BLOB => Cell::Bytes(match value {
+                Value::Bytes(b) => b,
+                Value::Varchar(s) => s.into_bytes(),
+                _ => return None,
+            }),
+            MYSQL_TYPE_DATETIME => match cell(value, &self.data_type) {
+                Cell::DateTime(dt) => Cell::DateTime(dt),
+                Cell::Date(d) => Cell::DateTime(d.and_hms_opt(0, 0, 0)?),
+                _ => return None,
+            },
+            MYSQL_TYPE_DATE => match cell(value, &self.data_type) {
+                Cell::Date(d) => Cell::Date(d),
+                _ => return None,
+            },
+            MYSQL_TYPE_TIME => match value {
+                Value::Time(micros) => Cell::Time(micros),
+                _ => return None,
+            },
+            // Character columns carry any value as its text.
+            _ => match cell(value, &self.data_type) {
+                Cell::Int(v) => Cell::Text(v.to_string()),
+                Cell::UInt(v) => Cell::Text(v.to_string()),
+                Cell::Float(v) => Cell::Text(v.to_string()),
+                Cell::DateTime(dt) => Cell::Text(dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()),
+                Cell::Date(d) => Cell::Text(d.format("%Y-%m-%d").to_string()),
+                Cell::Time(micros) => Cell::Text(time_text(micros)),
+                other => other,
+            },
+        })
+    }
+
+    fn integer(&self, value: Value) -> Option<Cell> {
+        let unsigned = self.column.colflags.contains(ColumnFlags::UNSIGNED_FLAG);
+        let n: i128 = match value {
+            // An unsigned column stores its upper half as the same 64 bits.
+            Value::Int64(v) if unsigned => i128::from(v as u64),
+            Value::Int64(v) => i128::from(v),
+            Value::Bool(v) => i128::from(v),
+            Value::Decimal(n) => n.to_i128()?,
+            _ => return None,
         };
-        if !agrees {
-            return Err(DbError::Internal(format!(
-                "encoder produced {:?} for a {:?} result column {}",
-                cell, self.data_type, self.column.column
-            )));
+        let bits = match self.column.coltype {
+            ColumnType::MYSQL_TYPE_TINY => 8,
+            ColumnType::MYSQL_TYPE_SHORT => 16,
+            ColumnType::MYSQL_TYPE_LONG => 32,
+            _ => 64,
+        };
+        let (low, high) = if unsigned {
+            (0, (1i128 << bits) - 1)
+        } else {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        };
+        if n < low || n > high {
+            return None;
         }
-        Ok(cell)
+        Some(match i64::try_from(n) {
+            Ok(n) => Cell::Int(n),
+            Err(_) => Cell::UInt(u64::try_from(n).ok()?),
+        })
     }
 }
 
@@ -630,6 +694,31 @@ mod encoder_tests {
         cells[2].to_mysql_text(&mut nul_text).unwrap();
         assert_eq!(nul_text, vec![3, b'a', 0, b'b']);
         assert_eq!(encoder.wire_row_bytes(&cells, ResultMode::Text), decimal_text.len() + tz_text.len() + nul_text.len());
+    }
+
+    #[test]
+    fn loosely_inferred_values_are_converted_to_the_described_type() {
+        let schema = vec![
+            meta("total", DataType::Int64, true),
+            meta("price", DataType::Decimal { precision: None, scale: None }, true),
+            meta("label", DataType::Varchar { max_len: None }, true),
+        ];
+        let encoder = RowEncoder::new(&schema).unwrap();
+        let cells = encoder
+            .encode_row(vec![
+                Value::Decimal("42".parse().unwrap()),
+                Value::Int64(7),
+                Value::Int64(9),
+            ])
+            .unwrap();
+        assert_eq!(cells, [Cell::Int(42), Cell::Text("7".into()), Cell::Text("9".into())]);
+        // A fraction cannot travel in an 8-byte integer slot.
+        assert!(encoder
+            .encode_row(vec![Value::Decimal("1.5".parse().unwrap()), Value::Null, Value::Null])
+            .is_err());
+        let tiny = RowEncoder::new(&[meta("t", DataType::Unsigned { bits: 8 }, true)]).unwrap();
+        assert_eq!(tiny.encode_row(vec![Value::Int64(255)]).unwrap(), [Cell::Int(255)]);
+        assert!(tiny.encode_row(vec![Value::Int64(256)]).is_err());
     }
 
     #[test]

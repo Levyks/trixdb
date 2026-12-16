@@ -165,22 +165,22 @@ pub fn load_report(path: &Path) -> Result<Report, CompareError> {
             }
         } else {
             let primary = s.roles.iter().find(|r| r.primary).ok_or_else(|| {
-                CompareError::Corrupt(path.clone(), format!("{}: mixed-role sample has no primary series", sample_key(s)))
+                CompareError::Corrupt(path.into(), format!("{}: mixed-role sample has no primary series", sample_key(s)))
             })?;
             if s.latency.count != primary.ops || primary.latency.count != primary.ops {
                 return Err(CompareError::Corrupt(
-                    path.clone(),
+                    path.into(),
                     format!("{}: primary latency count {} != primary ops {}", sample_key(s), s.latency.count, primary.ops),
                 ));
             }
             let summed: u64 = s.roles.iter().map(|r| r.ops).sum();
             if summed != s.ops {
-                return Err(CompareError::Corrupt(path.clone(), format!("{}: role ops {summed} != sample ops {}", sample_key(s), s.ops)));
+                return Err(CompareError::Corrupt(path.into(), format!("{}: role ops {summed} != sample ops {}", sample_key(s), s.ops)));
             }
             for role in &s.roles {
                 if role.latency.count != role.ops {
                     return Err(CompareError::Corrupt(
-                        path.clone(),
+                        path.into(),
                         format!("{}: role {} latency count {} != ops {}", sample_key(s), role.role, role.latency.count, role.ops),
                     ));
                 }
@@ -201,13 +201,8 @@ pub fn load_report(path: &Path) -> Result<Report, CompareError> {
         {
             return Err(CompareError::Corrupt(path.into(), format!("{}: invalid offered rate {offered}", sample_key(s))));
         }
-        if let Some(wait) = &s.queue_wait {
-            let actual = s.offered_ops_per_s.ok_or_else(|| {
-                CompareError::Corrupt(path.clone(), format!("{}: queue_wait present without offered_ops_per_s", sample_key(s)))
-            })?;
-            if !actual.is_finite() || actual <= 0.0 {
-                return Err(CompareError::Corrupt(path.into(), format!("{}: invalid offered rate {actual}", sample_key(s))));
-            }
+        if s.queue_wait.is_some() && s.offered_ops_per_s.is_none() {
+            return Err(CompareError::Corrupt(path.into(), format!("{}: queue_wait present without offered_ops_per_s", sample_key(s))));
         }
         if s.elapsed_ns == 0 {
             return Err(CompareError::Corrupt(path.into(), format!("{}: zero elapsed time", sample_key(s))));

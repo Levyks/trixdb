@@ -6,7 +6,9 @@ use tnswire::error::Result;
 use tnswire::runtime::AsyncRuntime;
 use trixdb_core::cancel::{CancelFlag, CancelHandle};
 use trixdb_core::DbError;
-use trixdb_engine::{Engine, Prepared, Session, SessionConfig, StatementExecution};
+use trixdb_engine::{BatchFailure, Engine, MutationResult, Prepared, Session, SessionConfig};
+
+use crate::workers::Workers;
 
 /// Resource ceilings applied by the TNS backend (G20.A/B).
 #[derive(Debug, Clone, Copy)]
@@ -20,6 +22,10 @@ pub struct TrixdbLimits {
     pub max_batch_bytes: usize,
     /// Hard cap for one oversized encoded result row.
     pub max_single_row_bytes: usize,
+    /// Concurrent blocking engine workers across the listener. Keep it at or
+    /// above the session cap: a statement holds its slot while it waits on row
+    /// locks.
+    pub max_workers: Option<usize>,
 }
 
 impl Default for TrixdbLimits {
@@ -29,6 +35,7 @@ impl Default for TrixdbLimits {
             max_fetch_rows: 1024,
             max_batch_bytes: 4 * 1024 * 1024,
             max_single_row_bytes: 8 * 1024 * 1024,
+            max_workers: Some(256),
         }
     }
 }
@@ -243,6 +250,7 @@ impl StatementCache {
         self.entries.retain(|(key, _)| key != sql);
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -252,29 +260,23 @@ pub(crate) fn lock_cache<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T>
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Execute a single-row statement through the bounded prepared cache, retrying
-/// exactly once after a stale-handle error by re-preparing (no side effects
-/// occurred because validation precedes any access).
-pub(crate) fn execute_cached(
+/// Run array DML through the bounded prepared cache, re-preparing once when the
+/// cached handle went stale. Validation precedes any row, so the retry repeats
+/// no side effect.
+pub(crate) fn execute_batch_cached(
     session: &mut Session,
     cache: &StdMutex<StatementCache>,
     sql: &str,
-    values: &[trixdb_core::Value],
-) -> std::result::Result<StatementExecution, DbError> {
-    let prepared = {
-        let mut cache = lock_cache(cache);
-        cache.prepare(session, sql)?
-    };
-    match session.execute_prepared(&prepared, values) {
-        Err(DbError::StaleStatement(_)) => {
+    rows: &[Vec<trixdb_core::Value>],
+) -> std::result::Result<std::result::Result<MutationResult, BatchFailure>, DbError> {
+    let prepared = lock_cache(cache).prepare(session, sql)?;
+    match session.execute_many(&prepared, rows) {
+        Err(failure) if matches!(failure.error, DbError::StaleStatement(_)) => {
             lock_cache(cache).invalidate(sql);
-            let prepared = {
-                let mut cache = lock_cache(cache);
-                cache.prepare(session, sql)?
-            };
-            session.execute_prepared(&prepared, values)
+            let prepared = lock_cache(cache).prepare(session, sql)?;
+            Ok(session.execute_many(&prepared, rows))
         }
-        other => other,
+        other => Ok(other),
     }
 }
 
@@ -286,7 +288,7 @@ pub struct TrixdbBackendFactory<R: AsyncRuntime> {
     read_only: bool,
     auth: trixdb_engine::ListenerAuth,
     limits: TrixdbLimits,
-    active_workers: Arc<std::sync::atomic::AtomicUsize>,
+    workers: Workers,
 }
 
 impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
@@ -297,7 +299,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             read_only: false,
             auth: trixdb_engine::ListenerAuth::CatalogOnly,
             limits: TrixdbLimits::default(),
-            active_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            workers: Workers::new(TrixdbLimits::default().max_workers),
         }
     }
 
@@ -313,11 +315,12 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
 
     pub fn limits(mut self, limits: TrixdbLimits) -> Self {
         self.limits = limits;
+        self.workers.set_limit(limits.max_workers);
         self
     }
 
     pub fn active_workers(&self) -> Arc<std::sync::atomic::AtomicUsize> {
-        Arc::clone(&self.active_workers)
+        self.workers.active()
     }
 }
 
@@ -390,7 +393,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
                 self.limits.max_cached_statements,
             ))),
             claims: Arc::new(CancelClaims::default()),
-            active_workers: Arc::clone(&self.active_workers),
+            workers: self.workers.clone(),
         }))
     }
 }
@@ -421,7 +424,7 @@ pub struct TrixdbBackend<R: AsyncRuntime> {
     pub(crate) caps: DescribeCaps,
     pub(crate) statements: Arc<StdMutex<StatementCache>>,
     pub(crate) claims: Arc<CancelClaims>,
-    pub(crate) active_workers: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) workers: Workers,
 }
 
 impl<R: AsyncRuntime> Drop for TrixdbBackend<R> {

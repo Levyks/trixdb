@@ -8,6 +8,7 @@
 mod backend;
 mod convert;
 mod session;
+mod workers;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -61,6 +62,8 @@ pub struct TnsOptions {
     pub max_fetch_rows: usize,
     /// Hard cap for one oversized encoded result row (G20.B).
     pub max_single_row_bytes: usize,
+    /// Maximum concurrent blocking engine workers across the listener (G20.A).
+    pub max_workers: Option<usize>,
     /// Absolute deadline from accept to completed login (G20.A).
     pub handshake_timeout: Duration,
     /// Presentational database unique name sent during Oracle authentication.
@@ -88,6 +91,7 @@ impl Default for TnsOptions {
             max_pending_output_bytes: 4 * 1024 * 1024,
             max_fetch_rows: 1024,
             max_single_row_bytes: 8 * 1024 * 1024,
+            max_workers: Some(256),
             handshake_timeout: Duration::from_secs(30),
             db_unique_name: "TRIXDB".into(),
             service_name: "TRIXDB".into(),
@@ -109,6 +113,7 @@ impl std::fmt::Debug for TnsOptions {
             .field("max_pending_output_bytes", &self.max_pending_output_bytes)
             .field("max_fetch_rows", &self.max_fetch_rows)
             .field("max_single_row_bytes", &self.max_single_row_bytes)
+            .field("max_workers", &self.max_workers)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("read_only", &self.read_only)
             .field(
@@ -407,6 +412,7 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
         max_fetch_rows: options.max_fetch_rows,
         max_batch_bytes: options.max_pending_output_bytes,
         max_single_row_bytes: options.max_single_row_bytes,
+        max_workers: options.max_workers,
     };
     let factory = Arc::new(
         TrixdbBackendFactory::with_runtime(engine, runtime.clone())

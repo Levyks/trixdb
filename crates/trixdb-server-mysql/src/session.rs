@@ -22,7 +22,7 @@ use opensrv_mysql::{
 use rand::RngCore;
 use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use trixdb_core::{DbError, Fault, FaultContext, Phase, Value};
+use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_core::cancel::CancelHandle;
 use trixdb_engine::{
     Engine, FetchLimits, MutationResult, Outcome, Prepared, Session, SessionConfig, SessionStatus,
@@ -53,6 +53,8 @@ pub struct TrixdbShim {
     claims: Arc<CancelClaims>,
     prepared: HashMap<u32, Prepared>,
     next_statement: u32,
+    /// Ends the listener's handshake deadline.
+    established: Arc<AtomicBool>,
 }
 
 impl Drop for TrixdbShim {
@@ -355,7 +357,12 @@ impl TrixdbShim {
             claims: Arc::new(CancelClaims::default()),
             prepared: HashMap::new(),
             next_statement: 0,
+            established: Arc::default(),
         }
+    }
+
+    pub(crate) fn established(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.established)
     }
 
     /// The session of this connection, opened on first use from the verified
@@ -531,9 +538,10 @@ async fn stream_outcome(
             let batch_rows = std::num::NonZeroUsize::new(fetch_rows.max(1))
                 .expect("nonzero fetch rows");
             let mut limits = FetchLimits::new(batch_rows, max_batch_bytes.max(1024));
-            limits.hard_value_cap_bytes = max_single_row_bytes
-                .max(1)
-                .min(max_packet_bytes.max(1));
+            // `opensrv-mysql` splits at U24_MAX without the empty terminator a
+            // payload of exactly that multiple needs, so stay strictly below.
+            let max_packet_bytes = max_packet_bytes.clamp(1, opensrv_mysql::U24_MAX - 1);
+            limits.hard_value_cap_bytes = max_single_row_bytes.clamp(1, max_packet_bytes);
             let worker_token = token;
             tokio::task::spawn_blocking(move || {
                 let _active = guard;
@@ -548,7 +556,11 @@ async fn stream_outcome(
                         match cursor.fetch_bounded(limits) {
                             Ok(fetched) => {
                                 let eof = fetched.eof;
-                                if !fetched.rows.is_empty() {
+                                if fetched.rows.is_empty() {
+                                    // Nothing was queued for the consumer to
+                                    // acknowledge.
+                                    credits.release();
+                                } else {
                                     let mut encoded = Vec::with_capacity(fetched.rows.len());
                                     for row in fetched.rows {
                                         let result = encoder.encode_row(row.values).and_then(|cells| {
@@ -740,6 +752,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         };
         let accepted = identity.is_some();
         *lock(&self.authenticated) = identity;
+        self.established.store(accepted, Ordering::Release);
         accepted
     }
 
@@ -847,12 +860,15 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             Ok(session) => session,
             Err(error) => return send(results, Err(unlocated(error))).await,
         };
-        let claim = self.claims.begin(self.cancel_handle.clone());
+        let mut claim = self.claims.begin(self.cancel_handle.clone());
         let token = claim.token();
         let limiter = self.limiter.clone();
         let accounting = Arc::clone(&self.accounting);
         let reply = match binds {
-            Err(error) => Err(unlocated(error)),
+            Err(error) => {
+                claim.finish();
+                Err(unlocated(error))
+            }
             Ok(binds) => {
                 let executed = run_worker(
                     &limiter,
@@ -889,7 +905,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         )
                         .await
                     }
-                    Err(fault) => Err(fault),
+                    Err(fault) => {
+                        claim.finish();
+                        Err(fault)
+                    }
                 }
             }
         };
@@ -912,7 +931,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             Ok(session) => session,
             Err(error) => return send(results, Err(unlocated(error))).await,
         };
-        let claim = self.claims.begin(self.cancel_handle.clone());
+        let mut claim = self.claims.begin(self.cancel_handle.clone());
         let token = claim.token();
         let limiter = self.limiter.clone();
         let accounting = Arc::clone(&self.accounting);
@@ -946,7 +965,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 )
                 .await
             }
-            Err(fault) => Err(fault),
+            Err(fault) => {
+                claim.finish();
+                Err(fault)
+            }
         };
         send(results, reply).await
     }

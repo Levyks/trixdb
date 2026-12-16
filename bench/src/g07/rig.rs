@@ -216,12 +216,14 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
                 if let Err(e) = guarded("begin", &mut || worker.begin()) {
                     first_error.get_or_insert(e);
                 }
+                // Harness buffers are sized before the allocator scope opens so
+                // their growth is not charged to the measured operations.
+                let mut lat = Vec::with_capacity(ops);
+                let mut ttfr = Vec::with_capacity(ops);
+                let mut queue = Vec::with_capacity(if per_thread_rate.is_some() { ops } else { 0 });
                 warm.wait();
                 start.wait();
                 let t0 = Instant::now();
-                let mut lat = Vec::with_capacity(ops);
-                let mut ttfr = Vec::new();
-                let mut queue = Vec::new();
                 let (mut rows, mut sink, mut errors) = (0u64, 0u64, first_error.is_some() as u64);
                 for k in 0..ops {
                     let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.before(warmup + k)));

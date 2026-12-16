@@ -229,18 +229,48 @@ impl ColumnEncoder {
         if value.is_null() {
             return Ok(None);
         }
+        // Schema inference is not exact for every expression. Character
+        // columns carry a number or interval as its text, and a BINARY_DOUBLE
+        // slot takes any number as a double.
+        if self.oracle_type == 1 {
+            let text = match value {
+                Value::Bool(v) => Some(i64::from(*v).to_string()),
+                Value::Int64(v) => Some(v.to_string()),
+                Value::Float64(v) => Some(v.to_string()),
+                Value::Decimal(v) => Some(v.to_string()),
+                Value::Time(v) if !matches!(self.data_type, DataType::Time { .. }) => {
+                    Some(trixdb_core::datetime::time_to_string(*v))
+                }
+                Value::IntervalYm(v) => Some(trixdb_core::datetime::interval_ym_to_string(*v)),
+                Value::IntervalDs(v) => Some(trixdb_core::datetime::interval_ds_to_string(*v)),
+                _ => None,
+            };
+            if let Some(text) = text {
+                return Ok(Some(text.into_bytes()));
+            }
+        }
+        if self.oracle_type == 101 {
+            let number = match value {
+                Value::Int64(v) => Some(*v as f64),
+                Value::Decimal(v) => Some(v.to_f64()),
+                _ => None,
+            };
+            if let Some(number) = number {
+                return encode_value(&Value::Float64(number), 101, self.oci);
+            }
+        }
         let agrees = match &self.data_type {
-            DataType::Bytes => matches!(value, Value::Bytes(_)),
+            DataType::Bytes => matches!(value, Value::Bytes(_) | Value::Varchar(_)),
             DataType::Varchar { .. }
             | DataType::Json
             | DataType::Uuid
             | DataType::Enum { .. } => matches!(value, Value::Varchar(_)),
-            DataType::Date | DataType::DateOnly => matches!(value, Value::Timestamp(_)),
-            DataType::Timestamp { .. } | DataType::TimestampLtz { .. } => {
-                matches!(value, Value::Timestamp(_))
-            }
-            DataType::TimestampTz { .. } => {
-                matches!(value, Value::TimestampTz { .. } | Value::Timestamp(_))
+            DataType::Date
+            | DataType::DateOnly
+            | DataType::Timestamp { .. }
+            | DataType::TimestampTz { .. }
+            | DataType::TimestampLtz { .. } => {
+                matches!(value, Value::Timestamp(_) | Value::TimestampTz { .. })
             }
             DataType::Time { .. } => matches!(value, Value::Time(_)),
             DataType::IntervalYm { .. } => matches!(value, Value::IntervalYm(_)),
@@ -484,6 +514,23 @@ mod tests {
             true,
         );
         assert!(ColumnEncoder::new(&too_long, DescribeCaps::LENIENT).is_err());
+    }
+
+    #[test]
+    fn compiled_encoder_converts_loosely_inferred_values() {
+        let text = trixdb_core::ColumnMeta::new("t", DataType::Varchar { max_len: None }, true);
+        let text = ColumnEncoder::new(&text, DescribeCaps::LENIENT).unwrap();
+        assert_eq!(text.encode(&Value::Int64(42)).unwrap().unwrap(), b"42");
+        let double = trixdb_core::ColumnMeta::new("d", DataType::Float64, true);
+        let caps = DescribeCaps {
+            native_binary_floats: true,
+            ..DescribeCaps::LENIENT
+        };
+        let double = ColumnEncoder::new(&double, caps).unwrap();
+        assert_eq!(
+            double.encode(&Value::Int64(2)).unwrap(),
+            encode_value(&Value::Float64(2.0), 101, false).unwrap()
+        );
     }
 
     #[test]
