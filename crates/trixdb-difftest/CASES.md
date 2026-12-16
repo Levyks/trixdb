@@ -133,6 +133,59 @@ An `@target` suffix narrows the observation to that path. Use the unsuffixed ID 
 | [`oracle_features::trigger_dbms_output_does_not_fail_dml`](corpus/oracle_features.sql#L530) | Triggers | Trigger event log, NEW image and rollback |
 | [`oracle_features::trigger_before_row_modifies_new_in_merge`](corpus/oracle_features.sql#L537) | Triggers | Trigger event log, NEW image and rollback |
 
+## Oracle Wave 1 probes (45)
+
+Authored from the pinned 11g/23 reference manuals; reference execution and
+artifacts are tracked per profile in `inventory/oracle.json`. These are
+probe inputs, not reference observations.
+
+| Source case | Area | Evidence to capture |
+|---|---|---|
+| [`oracle_probes::typed_date_bind_projection`](corpus/oracle_probes.sql#L8) | Values and sessions | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::typed_date_bind_equality`](corpus/oracle_probes.sql#L15) | Values and sessions | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::typed_date_bind_null_projection`](corpus/oracle_probes.sql#L22) | Values and sessions | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::typed_date_bind_to_char_default_format`](corpus/oracle_probes.sql#L29) | Values and sessions | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::date_literal_leap_day_boundary`](corpus/oracle_probes.sql#L36) | Values and sessions | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::date_literal_invalid_day`](corpus/oracle_probes.sql#L42) | Values and sessions | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::heading_arithmetic_source_text`](corpus/oracle_probes.sql#L49) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::heading_quoted_alias_case`](corpus/oracle_probes.sql#L55) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::heading_named_bind_spelling`](corpus/oracle_probes.sql#L61) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::heading_q_quote_literal`](corpus/oracle_probes.sql#L68) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::heading_comment_expression`](corpus/oracle_probes.sql#L74) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::heading_dbms_lob_substr_spelling`](corpus/oracle_probes.sql#L80) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::heading_keep_dense_rank_spelling`](corpus/oracle_probes.sql#L86) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::heading_parenthesised_union_columns`](corpus/oracle_probes.sql#L95) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::heading_interval_cast_spelling`](corpus/oracle_probes.sql#L102) | SQL and metadata | Source spans, headings, values and diagnostics |
+| [`oracle_probes::interval_month_arithmetic_distinguishes_day`](corpus/oracle_probes.sql#L110) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::interval_month_end_boundary_invalid`](corpus/oracle_probes.sql#L116) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::interval_fractional_second_numtodsinterval`](corpus/oracle_probes.sql#L121) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::interval_negative_year_month`](corpus/oracle_probes.sql#L127) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::interval_leading_precision_boundary`](corpus/oracle_probes.sql#L133) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::interval_leading_precision_invalid`](corpus/oracle_probes.sql#L139) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::interval_extract_day_field`](corpus/oracle_probes.sql#L144) | Types and drivers | Descriptor, exact cells, driver and fetch phase |
+| [`oracle_probes::trigger_statement_level_fires_once_for_multirow`](corpus/oracle_probes.sql#L152) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_update_of_column_mask_skips_other_column`](corpus/oracle_probes.sql#L162) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_when_false_skips_row`](corpus/oracle_probes.sql#L174) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_created_disabled_does_not_fire`](corpus/oracle_probes.sql#L184) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_alter_disable_skips_rows`](corpus/oracle_probes.sql#L194) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_failure_rolls_back_log_row`](corpus/oracle_probes.sql#L206) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_before_update_old_new_pair`](corpus/oracle_probes.sql#L216) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_instead_of_insert_on_view_redirects`](corpus/oracle_probes.sql#L227) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_statement_trigger_reads_table_allowed`](corpus/oracle_probes.sql#L237) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::trigger_compound_insert_probe`](corpus/oracle_probes.sql#L247) | Triggers | Trigger event log, NEW image and rollback |
+| [`oracle_probes::json_object_constructor`](corpus/oracle_probes.sql#L259) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::json_array_constructor`](corpus/oracle_probes.sql#L265) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::json_table_basic`](corpus/oracle_probes.sql#L271) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::json_value_default_expression`](corpus/oracle_probes.sql#L277) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::nls_numeric_characters_affects_to_char`](corpus/oracle_probes.sql#L283) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::deferrable_constraint_metadata`](corpus/oracle_probes.sql#L290) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::invisible_column_omitted_from_wildcard`](corpus/oracle_probes.sql#L297) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::forall_bulk_insert_probe`](corpus/oracle_probes.sql#L305) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::bulk_collect_probe`](corpus/oracle_probes.sql#L318) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::package_variable_probe`](corpus/oracle_probes.sql#L334) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::xmltable_probe`](corpus/oracle_probes.sql#L342) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::object_type_catalog_probe`](corpus/oracle_probes.sql#L348) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
+| [`oracle_probes::collection_type_catalog_probe`](corpus/oracle_probes.sql#L355) | SQL and metadata | Authored Oracle expectation; reference evidence in inventory |
 ## MariaDB cases (out of scope; retained reference inputs only) (79)
 
 [Failure ledger](expected-failures.mysql-8.txt)
