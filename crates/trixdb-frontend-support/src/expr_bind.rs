@@ -2107,11 +2107,57 @@ impl LowerHost for Binder<'_> {
 
     fn full_text(
         &mut self,
-        _mode: trixdb_ir::mysql::MatchMode,
-        _args: Vec<BoundExpr>,
-        _scope: &Scope,
+        mode: trixdb_ir::mysql::MatchMode,
+        args: Vec<BoundExpr>,
+        scope: &Scope,
     ) -> Result<BoundExpr, DbError> {
-        Err(DbError::Unsupported("MATCH ... AGAINST".into()))
+        let not_found = || DbError::Mysql {
+            code: 1191,
+            message: "Can't find FULLTEXT index matching the column list".into(),
+        };
+        // `args` is the query followed by the named columns.
+        if args.len() < 2 {
+            return Err(not_found());
+        }
+        let mut slots = Vec::with_capacity(args.len() - 1);
+        for expr in &args[1..] {
+            let ExprKind::Column { index, .. } = expr.node() else {
+                return Err(not_found());
+            };
+            slots.push(*index);
+        }
+        let index = scope
+            .fulltext_indexes
+            .iter()
+            .find(|index| {
+                if index.columns.len() != slots.len() {
+                    return false;
+                }
+                let mut have = index.columns.clone();
+                let mut wanted = slots.clone();
+                have.sort_unstable();
+                wanted.sort_unstable();
+                have == wanted
+            })
+            .ok_or_else(not_found)?;
+        let mut ordered = Vec::with_capacity(args.len());
+        ordered.push(args[0].clone());
+        for &slot in &index.columns {
+            let position = slots
+                .iter()
+                .position(|candidate| *candidate == slot)
+                .ok_or_else(not_found)?;
+            ordered.push(args[position + 1].clone());
+        }
+        let call = trixdb_ir::mysql::Call::new(
+            trixdb_ir::mysql::Func::Match {
+                mode,
+                table: index.table_id,
+                index: index.index_id,
+            },
+            trixdb_ir::mysql::Ty::DOUBLE,
+        );
+        Ok(BoundExpr::scalar(ScalarFunc::MySql(call), ordered))
     }
 
     fn prior(&mut self, inner: &Expr) -> Result<BoundExpr, DbError> {

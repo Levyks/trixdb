@@ -86,6 +86,8 @@ mod exists_probe;
 mod fake_frontend;
 #[path = "suites/foreign_key_waits.rs"]
 mod foreign_key_waits;
+#[path = "suites/fulltext.rs"]
+mod fulltext;
 #[path = "suites/fuzz_qualification.rs"]
 mod fuzz_qualification;
 #[path = "suites/g02_namespace.rs"]

@@ -346,7 +346,11 @@ pub enum Func {
     SetInsertId,
     NameConst,
     /// Documents searched for words, see the full-text module of the engine.
-    Match(MatchMode),
+    Match {
+        mode: MatchMode,
+        table: u32,
+        index: u32,
+    },
     ExtractValue,
     UpdateXml,
     Geo(super::geometry::Geo),
@@ -1225,7 +1229,7 @@ pub fn result_type(
         Variable => Ty::NULL,
         RowKey => Ty::binary(u32::MAX),
         NameConst => arg(1),
-        Match(_) => Ty::DOUBLE,
+        Match { .. } => Ty::DOUBLE,
         ExtractValue | UpdateXml => fresh(u32::MAX),
     })
 }

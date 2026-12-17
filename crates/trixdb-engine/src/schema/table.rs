@@ -592,6 +592,14 @@ fn declared_indexes(
                 prefix: *prefix,
             });
         }
+        if spec.kind == IndexKind::Fulltext {
+            if spec.unique {
+                return Err(DbError::Unsupported(
+                    "FULLTEXT indexes cannot be unique".into(),
+                ));
+            }
+            validate_fulltext_columns(columns, &resolved)?;
+        }
         let fallback = spec
             .keys
             .first()
@@ -610,13 +618,47 @@ fn declared_indexes(
             fallback,
             resolved,
             spec.unique,
-            IndexKind::Secondary,
+            spec.kind,
             constraint,
             ConstraintState::ENABLED_VALIDATED,
             spec.attributes,
         );
     }
     Ok(indexes)
+}
+
+/// A FULLTEXT index covers whole character columns, in the column's
+/// character set; expressions, prefixes, directions and uniqueness do not
+/// belong to it.
+pub(super) fn validate_fulltext_columns(
+    columns: &[ColumnDef],
+    key: &[IndexColumnDef],
+) -> Result<(), DbError> {
+    if key.is_empty() {
+        return Err(DbError::Syntax("FULLTEXT index requires columns".into()));
+    }
+    for part in key {
+        if part.prefix.is_some() {
+            return Err(DbError::Unsupported(
+                "prefix lengths are not supported on FULLTEXT indexes".into(),
+            ));
+        }
+        if part.desc {
+            return Err(DbError::Unsupported(
+                "descending columns are not supported on FULLTEXT indexes".into(),
+            ));
+        }
+        let column = columns.get(part.column_idx).ok_or_else(|| {
+            DbError::Internal("FULLTEXT index column is out of range".into())
+        })?;
+        if column.hidden || !column.data_type.is_text() {
+            return Err(DbError::Unsupported(format!(
+                "FULLTEXT index column `{}` must be a character column",
+                column.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn partition_spec(

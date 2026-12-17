@@ -12,6 +12,7 @@ mod compare;
 pub mod convert;
 mod crypto;
 mod eval;
+mod fulltext;
 mod func;
 mod geometry;
 mod json;
@@ -25,7 +26,7 @@ mod times;
 mod xml;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use trixdb_core::{CharsetId, CollationId, DataType, DbError, Value};
 
@@ -36,6 +37,7 @@ pub use cipher::BlockMode;
 pub use compare::{CompareMode, aggregate_collation, common_mode, compare, compare_mode};
 pub use convert::{decimal_text, double_text, float_text};
 pub use eval::eval;
+pub use fulltext::{FulltextCorpus, FulltextSource};
 pub use func::{
     Call, Context, Func, MatchMode, Signature, common_type, concat_type, function, function_names,
     result_type,
@@ -717,6 +719,8 @@ pub struct Env {
     pub variables: Arc<UserVariables>,
     /// Generators of `RAND(seed)`, by the place of the call's node.
     seeded: Mutex<std::collections::HashMap<usize, eval::SeededRandom>>,
+    /// Statement-snapshot access for FULLTEXT indexes.
+    fulltext: OnceLock<Arc<dyn FulltextSource>>,
 }
 
 impl std::ops::Deref for Env {
@@ -766,7 +770,18 @@ impl Env {
             row: AtomicU64::new(1),
             variables: Arc::default(),
             seeded: Mutex::default(),
+            fulltext: OnceLock::new(),
         }
+    }
+
+    /// Give this statement's expressions access to the rows of FULLTEXT
+    /// indexes through the statement snapshot. Idempotent for one execution.
+    pub fn install_fulltext_source(&self, source: Arc<dyn FulltextSource>) {
+        let _ = self.fulltext.set(source);
+    }
+
+    pub fn fulltext_source(&self) -> Option<&Arc<dyn FulltextSource>> {
+        self.fulltext.get()
     }
 
     /// The same settings and clock with warnings that go nowhere.

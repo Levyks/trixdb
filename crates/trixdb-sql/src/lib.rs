@@ -16,6 +16,7 @@ pub mod dialect;
 #[cfg(test)]
 mod expr_tests;
 mod frontend_compiler;
+mod fulltext;
 mod mysql_ddl;
 mod names;
 mod normalize;

@@ -64,9 +64,19 @@ impl ScopeColumn {
     }
 }
 
+/// A FULLTEXT index visible to the binder, with the scope positions of its
+/// columns in index key order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FulltextIndexScope {
+    pub table_id: u32,
+    pub index_id: u32,
+    pub columns: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Scope {
     pub columns: Vec<ScopeColumn>,
+    pub fulltext_indexes: Vec<FulltextIndexScope>,
 }
 
 impl Scope {
@@ -119,9 +129,20 @@ impl Scope {
     }
 
     pub fn merge(&self, other: &Self) -> Self {
+        let offset = self.columns.len();
         let mut columns = self.columns.clone();
         columns.extend(other.columns.iter().cloned());
-        Self { columns }
+        let mut fulltext_indexes = self.fulltext_indexes.clone();
+        fulltext_indexes.extend(other.fulltext_indexes.iter().cloned().map(|mut index| {
+            for column in &mut index.columns {
+                *column += offset;
+            }
+            index
+        }));
+        Self {
+            columns,
+            fulltext_indexes,
+        }
     }
 
     pub fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<usize, DbError> {

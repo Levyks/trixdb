@@ -1,7 +1,7 @@
 //! Parser-independent binder-scope and stored-definition notes ports.
 
-use trixdb_catalog::{TableDef, ViewDef};
-use trixdb_ir::{Scope, ScopeColumn};
+use trixdb_catalog::{IndexKind, TableDef, ViewDef};
+use trixdb_ir::{FulltextIndexScope, Scope, ScopeColumn};
 
 /// Projection of catalog relations into a binder scope.
 pub trait CatalogScope {
@@ -10,6 +10,16 @@ pub trait CatalogScope {
 
 impl CatalogScope for TableDef {
     fn scope(&self, qualifier: Option<String>) -> Scope {
+        let fulltext_indexes = self
+            .indexes
+            .iter()
+            .filter(|index| index.kind == IndexKind::Fulltext)
+            .map(|index| FulltextIndexScope {
+                table_id: self.id,
+                index_id: index.id,
+                columns: index.columns.iter().map(|column| column.column_idx).collect(),
+            })
+            .collect();
         Scope {
             columns: self
                 .columns
@@ -26,6 +36,7 @@ impl CatalogScope for TableDef {
                     .with_nullable(column.nullable)
                 })
                 .collect(),
+            fulltext_indexes,
         }
     }
 }
@@ -33,6 +44,7 @@ impl CatalogScope for TableDef {
 impl CatalogScope for ViewDef {
     fn scope(&self, qualifier: Option<String>) -> Scope {
         Scope {
+            fulltext_indexes: Vec::new(),
             columns: self
                 .columns
                 .iter()

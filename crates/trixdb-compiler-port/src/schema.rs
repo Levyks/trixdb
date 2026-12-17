@@ -9,7 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use trixdb_catalog::{
-    ColumnDef, DeleteRule, IdentityGeneration, IndexAttributes, Label, ProgramUnitKind, RightsPolicy, TempTableScope,
+    ColumnDef, DeleteRule, IdentityGeneration, IndexAttributes, IndexKind, Label, ProgramUnitKind,
+    RightsPolicy, TempTableScope,
 };
 use trixdb_core::{ConstraintState, DataType, IntervalUnit};
 
@@ -186,6 +187,7 @@ pub enum IndexKey {
 pub struct NewIndex {
     /// `None` takes a name from the first key.
     pub name: Option<Label>,
+    pub kind: IndexKind,
     pub unique: bool,
     /// The index was declared by a `UNIQUE` constraint inside a table
     /// definition and so also has a constraint row.
