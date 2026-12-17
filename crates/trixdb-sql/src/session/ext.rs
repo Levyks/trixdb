@@ -888,18 +888,11 @@ pub(crate) trait SessionRuntime {
 
     fn execute_account(
         &mut self,
-        permit: &Permit,
+        _permit: &Permit,
         statement: &AccountStatement,
     ) -> Result<(), DbError>;
 
 
-    fn execute_account_ddl(
-        &mut self,
-        permit: &Permit,
-        statement: &AccountStatement,
-    ) -> Result<(), DbError>;
-
-    /// Whether the session is a created user checked against its grants.
     fn restricted(&self) -> bool;
 
 
@@ -1001,19 +994,6 @@ pub(crate) trait SessionRuntime {
     /// session's principal (account DDL, which checks each statement itself
     /// against the same cut). Grants are those of `cut`, which callers take
     /// fresh under exclusive schema admission.
-    fn authorize_system<'cut>(
-        &self,
-        permit: &Permit,
-        cut: &'cut CatalogState,
-        privilege: Option<&str>,
-    ) -> Result<Authorized<'cut>, DbError>;
-
-
-    /// The token for gathering statistics on `schema.name`: the owner or
-    /// `ANALYZE ANY`. `ANALYZE` and `DBMS_STATS.GATHER_TABLE_STATS` are the
-    /// same operation and both come here. Statistics are published in memory
-    /// and nothing is written to storage, so neither is refused by a read-only
-    /// session or `READ ONLY` transaction, and neither commits.
     fn authorize_statistics<'cut>(
         &self,
         permit: &Permit,
@@ -1496,83 +1476,13 @@ impl SessionRuntime for Session {
 
     fn execute_account(
         &mut self,
-        permit: &Permit,
+        _permit: &Permit,
         statement: &AccountStatement,
     ) -> Result<(), DbError> {
         match statement {
             AccountStatement::AlterSession(setting) => self.alter_session(setting),
-            _ => self.execute_account_ddl(permit, statement),
+            _ => self.execute_account_ddl(statement),
         }
-    }
-
-    fn execute_account_ddl(
-        &mut self,
-        permit: &Permit,
-        statement: &AccountStatement,
-    ) -> Result<(), DbError> {
-        self.precommit_before_ddl(true)?;
-        let admission = self.engine.inner.schema_admission.clone().write_owned();
-        self.ensure_txn()?;
-        self.txn_manager.ddl_private_txn = true;
-        let pinned = self
-            .txn_manager.pinned_catalog
-            .clone()
-            .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        // The cut is fresh under exclusive admission. Which account change the
-        // user may make is decided against it inside `apply`.
-        let authorized = match self.authorize_system(permit, &pinned, None) {
-            Ok(token) => token,
-            Err(error) => {
-                self.discard_ddl_private_txn();
-                return Err(error);
-            }
-        };
-        self.note(AdmissionEvent::FirstEffect);
-        // The statement is checked against the rights it runs with: the
-        // session's user, or the owner of the stored unit issuing it. `USER`
-        // is not touched; only the copy handed to `apply` names the principal.
-        let rights = self.effective_rights();
-        let subject = rights.principal.as_ref().map(|who| who.as_subject());
-        let mut issuer_config = self.core.language.clone();
-        if let Some(who) = &rights.principal {
-            issuer_config.user = who.name.clone();
-        }
-        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
-        let partitions = match crate::account::apply(
-            txn,
-            authorized.cut(),
-            &issuer_config,
-            subject,
-            statement,
-            &crate::account::SqlAccountDropHost,
-        ) {
-            Ok(partitions) => partitions,
-            Err(error) => {
-                self.discard_ddl_private_txn();
-                return Err(error);
-            }
-        };
-        let txn = self.txn_manager.txn.take().expect("transaction ensured");
-        self.txn_manager.ddl_private_txn = false;
-        self.txn_manager.pinned_catalog = None;
-        self.end_txn_scope();
-        // Only dropping objects can invalidate another transaction's writes.
-        let destructive = matches!(statement, AccountStatement::DropUser { .. });
-        if let Err(error) = self.commit_ddl_private(txn, admission, destructive) {
-            if matches!(
-                error,
-                DbError::CommitOutcomeUnknown { .. } | DbError::RecoveryRequired(_)
-            ) {
-                self.mark_invalidated(&error);
-            }
-            return Err(error);
-        }
-        for partition in partitions {
-            if let Err(error) = self.engine.inner.storage.mark_partition_dropped(partition) {
-                tracing::warn!(partition, %error, "committed DROP USER left a partition");
-            }
-        }
-        Ok(())
     }
     /// Whether the session is a created user checked against its grants.
     #[inline]
@@ -1781,31 +1691,6 @@ impl SessionRuntime for Session {
             rights.check_execute(&security, &target.schema, &target.name)?;
         }
         Ok(())
-    }
-
-    /// The token for work whose privileges are system privileges (namespace
-    /// DDL, where a schema is a user) or, with `None`, only the existence of the
-    /// session's principal (account DDL, which checks each statement itself
-    /// against the same cut). Grants are those of `cut`, which callers take
-    /// fresh under exclusive schema admission.
-    fn authorize_system<'cut>(
-        &self,
-        permit: &Permit,
-        cut: &'cut CatalogState,
-        privilege: Option<&str>,
-    ) -> Result<Authorized<'cut>, DbError> {
-        let rights = self.effective_rights();
-        if let Some(who) = &rights.principal {
-            let access = crate::security::Access::of_subject(cut, who.as_subject())
-                .ok_or_else(|| crate::rights::no_longer_exists(&who.name))?;
-            if let Some(privilege) = privilege
-                && !access.has_system(privilege)
-            {
-                return Err(DbError::InsufficientPrivileges(privilege.to_string()));
-            }
-        }
-        self.note(AdmissionEvent::Authorized);
-        Ok(self.issue(permit, cut, rights))
     }
 
     /// The token for gathering statistics on `schema.name`: the owner or
@@ -5317,5 +5202,57 @@ impl trixdb_engine::CompiledProgramFrontend for super::SqlFrontend {
 
     fn sequence_currval_mut(&mut self) -> &mut trixdb_executor::seqproj::SequenceCurrval {
         &mut self.sequence_currval
+    }
+}
+
+impl trixdb_engine::account::AccountExecutionFrontend for super::SqlFrontend {
+    type Observer = SqlProgramObserver;
+
+    fn account_observer(&self) -> Self::Observer {
+        #[cfg(feature = "test-support")]
+        {
+            SqlProgramObserver::new(self.admission_recorder.clone())
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            SqlProgramObserver::new()
+        }
+    }
+
+    fn authorize_account(
+        &self,
+        session: &Session,
+        cut: &CatalogState,
+    ) -> Result<(), DbError> {
+        let rights = session.effective_rights();
+        if let Some(who) = &rights.principal {
+            trixdb_engine::access::Access::of_subject(cut, crate::security::Subject {
+                name: &who.name,
+                id: who.id,
+            })
+            .ok_or_else(|| crate::rights::no_longer_exists(&who.name))?;
+        }
+        Ok(())
+    }
+
+    fn account_snapshot(
+        &self,
+        session: &Session,
+    ) -> trixdb_engine::account::AccountExecutionSnapshot {
+        let rights = session.effective_rights();
+        let mut issuer_config = session.core.language.clone();
+        let subject = rights.principal.as_ref().map(|who| (who.name.clone(), who.id));
+        if let Some(who) = &rights.principal {
+            issuer_config.user = who.name.clone();
+        }
+        trixdb_engine::account::AccountExecutionSnapshot {
+            issuer_config,
+            subject_name: subject.as_ref().map(|(name, _)| name.clone()),
+            subject_id: subject.and_then(|(_, id)| id),
+        }
+    }
+
+    fn account_drop_host(&self) -> &'static dyn trixdb_engine::account::AccountDropHost {
+        &crate::account::SQL_ACCOUNT_DROP_HOST
     }
 }

@@ -12,6 +12,8 @@ pub use trixdb_engine::account::apply;
 
 pub struct SqlAccountDropHost;
 
+pub static SQL_ACCOUNT_DROP_HOST: SqlAccountDropHost = SqlAccountDropHost;
+
 impl trixdb_engine::account::AccountDropHost for SqlAccountDropHost {
     fn drop_owned_objects(
         &self,
