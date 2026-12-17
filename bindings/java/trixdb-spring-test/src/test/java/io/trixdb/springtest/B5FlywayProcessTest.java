@@ -159,7 +159,7 @@ class B5FlywayProcessTest {
 
     @ParameterizedTest
     @EnumSource(SqlDialect.class)
-    void flywayCreatesMissingSchemaAndViewOnlySchemaIsNotEmpty(
+    void flywayRespectsSchemaProvisioningAndViewOnlySchemaIsNotEmpty(
             SqlDialect dialect, @TempDir Path dir) throws Exception {
         String baseName = "flyway-create-" + dialect + "-" + UUID.randomUUID();
         String baseUrl = "jdbc:trixdb:mem:" + baseName
@@ -169,10 +169,6 @@ class B5FlywayProcessTest {
         try (TrixDataSource ds = new TrixDataSource(baseUrl);
              Connection admin = DriverManager.getConnection(baseUrl);
              Statement st = admin.createStatement()) {
-            String createView = dialect == SqlDialect.ORACLE
-                    ? "CREATE USER " + viewSchema + " IDENTIFIED BY viewpw;"
-                      // USER statement is direct-only; execute separately below.
-                    : "";
             if (dialect == SqlDialect.ORACLE) {
                 st.execute("CREATE USER " + viewSchema + " IDENTIFIED BY viewpw");
                 st.execute("GRANT CREATE SESSION TO " + viewSchema);
@@ -198,12 +194,19 @@ class B5FlywayProcessTest {
                             : "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '"
                               + viewSchema + "' AND TABLE_NAME = 'flyway_schema_history'"));
 
-            // Missing schema is created accurately through Flyway's lifecycle.
             Flyway createFw = Flyway.configure()
                     .dataSource(ds)
                     .locations("filesystem:" + dir.toAbsolutePath())
                     .defaultSchema(schemaName)
                     .load();
+            if (dialect == SqlDialect.ORACLE) {
+                FlywayException error = assertThrows(FlywayException.class, createFw::migrate);
+                assertTrue(error.getMessage().contains("Provision Oracle schema"), error.getMessage());
+                assertEquals(0, count(baseUrl,
+                        "SELECT COUNT(*) FROM ALL_USERS WHERE USERNAME = '" + schemaName + "'"));
+                st.execute("CREATE USER " + schemaName + " IDENTIFIED BY test_schema_pw");
+                st.execute("GRANT CREATE SESSION TO " + schemaName);
+            }
             assertEquals(1, createFw.migrate().migrationsExecuted);
             createFw.validate();
             assertEquals(1, count(baseUrl,

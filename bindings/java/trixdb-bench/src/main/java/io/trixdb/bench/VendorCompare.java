@@ -29,16 +29,12 @@ public final class VendorCompare {
         compareProfile(
                 "mysql",
                 env("TRIXDB_MYSQL_URL", "jdbc:trixdb:mem:vendor-compare?dialect=mysql&keepAlive=true"),
-                "",
-                "",
                 mysqlVendorUrl,
                 env("MYSQL_USER", "root"),
                 env("MYSQL_PASSWORD", "TrixdbQual123"));
         compareProfile(
                 "oracle",
                 env("TRIXDB_ORACLE_URL", "jdbc:trixdb:mem:vendor-compare-ora?dialect=oracle&keepAlive=true"),
-                "",
-                "",
                 oracleVendorUrl,
                 env("ORACLE_USER", "system"),
                 env("ORACLE_PASSWORD", "TrixdbQual123"));
@@ -59,8 +55,6 @@ public final class VendorCompare {
     private static void compareProfile(
             String profile,
             String trixUrl,
-            String ignoredUser,
-            String ignoredPassword,
             String vendorUrl,
             String vendorUser,
             String vendorPassword) throws Exception {
@@ -94,18 +88,18 @@ public final class VendorCompare {
 
         try (Connection trix = open(trixUrl, "", "")) {
             trixTyped = typedWorkflow(trix, table, ddl, insert, select);
-            trixPagination = paginationWorkflow(trix, table, insert, pagination);
+            trixPagination = paginationWorkflow(trix, pagination);
             trixDatabase = scalarText(trix, profile.equals("oracle") ? "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual" : "SELECT DATABASE()");
             trixIdentity = identity(trix);
-            trixBatch = batchWorkflow(trix, table, insert);
+            trixBatch = batchWorkflow(trix, table);
             trixRollback = transactionWorkflow(trix, table, insert);
         }
         try (Connection vendor = open(vendorUrl, vendorUser, vendorPassword)) {
             vendorTyped = typedWorkflow(vendor, table, ddl, insert, select);
-            vendorPagination = paginationWorkflow(vendor, table, insert, pagination);
+            vendorPagination = paginationWorkflow(vendor, pagination);
             vendorDatabase = scalarText(vendor, profile.equals("oracle") ? "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual" : "SELECT DATABASE()");
             vendorIdentity = identity(vendor);
-            vendorBatch = batchWorkflow(vendor, table, insert);
+            vendorBatch = batchWorkflow(vendor, table);
             vendorRollback = transactionWorkflow(vendor, table, insert);
         }
 
@@ -116,6 +110,20 @@ public final class VendorCompare {
         System.out.println("  pagination_trix=[" + trixPagination + "] vendor=[" + vendorPagination + "]");
         System.out.println("  schema_expr_trix=[" + trixDatabase + "] vendor=[" + vendorDatabase + "]");
         System.out.println("  identity_trix=[" + trixIdentity + "] vendor=[" + vendorIdentity + "]");
+        checkWorkflow(profile, "typed values",
+                "1,alpha,12345.67,true,2026-12-16,2026-12-16T12:34:56.123456,01020304"
+                        + "|2,null,null,false,null,null,null",
+                trixTyped, vendorTyped);
+        checkWorkflow(profile, "transactions", "rollbackAbsent=true commitPresent=true", trixRollback, vendorRollback);
+        checkWorkflow(profile, "batch", "[1,1]", trixBatch, vendorBatch);
+        checkWorkflow(profile, "bound pagination", "ok rows=1 id=1", trixPagination, vendorPagination);
+    }
+
+    private static void checkWorkflow(String profile, String workflow, String expected, String trix, String vendor) {
+        if (!expected.equals(vendor) || !expected.equals(trix)) {
+            throw new AssertionError(profile + " " + workflow + " expected [" + expected
+                    + "] but TrixDB returned [" + trix + "] and the reference returned [" + vendor + "]");
+        }
     }
 
     private static String typedWorkflow(Connection c, String table, String ddl, String insert, String select) throws Exception {
@@ -172,14 +180,20 @@ public final class VendorCompare {
         ps.setNull(7, java.sql.Types.VARBINARY);
     }
 
-    private static String paginationWorkflow(Connection c, String table, String insert, String sql) {
+    private static String paginationWorkflow(Connection c, String sql) {
         try (PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setInt(1, 1);
             int rows = 0;
+            long firstId = 0;
             try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) rows++;
+                while (rs.next()) {
+                    if (rows == 0) {
+                        firstId = rs.getLong(1);
+                    }
+                    rows++;
+                }
             }
-            return "ok rows=" + rows;
+            return "ok rows=" + rows + " id=" + firstId;
         } catch (SQLException e) {
             return "error state=" + e.getSQLState() + " code=" + e.getErrorCode() + " message=" + e.getMessage();
         }
@@ -198,7 +212,7 @@ public final class VendorCompare {
         return md.getDatabaseProductName() + "/" + md.getDatabaseProductVersion();
     }
 
-    private static String batchWorkflow(Connection c, String table, String insert) throws Exception {
+    private static String batchWorkflow(Connection c, String table) throws Exception {
         try (Statement st = c.createStatement()) {
             st.executeUpdate("UPDATE " + table + " SET name = 'beta' WHERE id = 1");
             st.executeUpdate("UPDATE " + table + " SET name = 'gamma' WHERE id = 2");

@@ -143,6 +143,7 @@ public final class TrixResultSet implements ResultSet {
     @Override
     public boolean next() throws SQLException {
         ensureOpen();
+        releaseCurrentLobs();
         if (maxRows > 0 && totalRowsRead >= maxRows) {
             currentRow = null;
             releaseNative(false);
@@ -165,7 +166,8 @@ public final class TrixResultSet implements ResultSet {
             }
             int remaining = maxRows > 0 ? Math.min(fetchSize, maxRows - totalRowsRead) : fetchSize;
             try {
-                RowBatch batch = cursor.fetch(Math.max(1, remaining), DEFAULT_MAX_BATCH_BYTES);
+                RowBatch batch = cursor.fetchWithLobs(
+                        Math.max(1, remaining), DEFAULT_MAX_BATCH_BYTES, TrixLobSupport.CHUNK_BYTES);
                 TrixTransportMetrics.fetchCall(batch.rows().size(), batch.bytes());
                 currentBatch = batch.rows();
                 batchIndex = -1;
@@ -185,6 +187,63 @@ public final class TrixResultSet implements ResultSet {
                 throw TrixErrorMapper.toSqlException(err);
             }
         }
+    }
+
+    private void releaseCurrentLobs() throws SQLException {
+        FfiRow row = currentRow;
+        currentRow = null;
+        if (row == null || cursor == null) {
+            return;
+        }
+        try {
+            for (FfiValue value : row.values()) {
+                if (value instanceof FfiValue.Lob lob) {
+                    TrixTransportMetrics.nativeCall();
+                    cursor.releaseLob(lob.id);
+                }
+            }
+        } catch (TrixError error) {
+            currentBatch = List.of();
+            releaseNative(false);
+            throw mapLobError(error);
+        }
+    }
+
+    // Native LOBs are row-scoped. An already opened stream must fail even when
+    // its next bytes are buffered after the result set advances or closes.
+    private TrixLobSupport.Source lobSource(FfiValue.Lob lob) {
+        FfiRow row = currentRow;
+        return new TrixLobSupport.Source() {
+            @Override
+            public long byteLength() {
+                return lob.length;
+            }
+
+            @Override
+            public void checkOpen() throws SQLException {
+                if (cursor == null || currentRow != row) {
+                    throw TrixErrorMapper.closed("LOB");
+                }
+            }
+
+            @Override
+            public byte[] read(long offset, int bytes) throws SQLException {
+                checkOpen();
+                try {
+                    TrixTransportMetrics.nativeCall();
+                    return cursor.readLob(lob.id, offset, bytes);
+                } catch (TrixError error) {
+                    throw mapLobError(error);
+                }
+            }
+        };
+    }
+
+    private SQLException mapLobError(TrixError error) {
+        if (statement instanceof TrixStatement ts) {
+            ts.connection.handleError(error);
+        }
+        return TrixErrorMapper.toSqlException(error);
     }
 
     private void releaseNative(boolean forceClose) {
@@ -291,6 +350,10 @@ public final class TrixResultSet implements ResultSet {
         if (val instanceof FfiValue.Float64 f) return Double.toString(f.value);
         if (val instanceof FfiValue.Bool b) return Boolean.toString(b.value);
         if (val instanceof FfiValue.Bytes b) return new String(b.value, StandardCharsets.UTF_8);
+        if (val instanceof FfiValue.Uuid uuid) return TrixTypeCodec.toUuid(uuid).toString();
+        if (val instanceof FfiValue.Lob lob) {
+            return new String(TrixLobSupport.materialize(lobSource(lob)), StandardCharsets.UTF_8);
+        }
         if (val instanceof FfiValue.Timestamp ts) {
             SqlTypeTag tag = columns.get(columnIndex - 1).typeTag();
             if (tag == SqlTypeTag.DATE || tag == SqlTypeTag.DATE_ONLY) {
@@ -432,6 +495,7 @@ public final class TrixResultSet implements ResultSet {
         if (lastWasNull) return null;
         if (val instanceof FfiValue.Bytes b) return b.value.clone();
         if (val instanceof FfiValue.Varchar s) return s.value.getBytes(StandardCharsets.UTF_8);
+        if (val instanceof FfiValue.Lob lob) return TrixLobSupport.materialize(lobSource(lob));
         throw new SQLException("Cannot convert value to byte[] at column " + columnIndex, "22018");
     }
 
@@ -489,6 +553,9 @@ public final class TrixResultSet implements ResultSet {
     public Object getObject(int columnIndex) throws SQLException {
         FfiValue val = cell(columnIndex);
         if (lastWasNull) return null;
+        if (val instanceof FfiValue.Lob lob) {
+            return lob.text ? getString(columnIndex) : getBytes(columnIndex);
+        }
         return TrixTypeCodec.toJavaObject(val, columns.get(columnIndex - 1).typeTag());
     }
 
@@ -569,9 +636,18 @@ public final class TrixResultSet implements ResultSet {
             throw new SQLException("Cannot convert value to Instant", "22007");
         }
         if (type == UUID.class) {
-            String s = getString(columnIndex);
-            return s == null ? null : (T) UUID.fromString(s);
+            FfiValue value = cell(columnIndex);
+            if (lastWasNull) return null;
+            if (value instanceof FfiValue.Uuid uuid) return type.cast(TrixTypeCodec.toUuid(uuid));
+            try {
+                return type.cast(UUID.fromString(getString(columnIndex)));
+            } catch (IllegalArgumentException e) {
+                throw new SQLException("Cannot convert value to UUID", "22018", e);
+            }
         }
+        if (type == Blob.class) return type.cast(getBlob(columnIndex));
+        if (type == Clob.class) return type.cast(getClob(columnIndex));
+        if (type == NClob.class) return type.cast(getNClob(columnIndex));
         Object obj = getObject(columnIndex);
         if (obj == null) return null;
         if (type.isInstance(obj)) return type.cast(obj);
@@ -607,6 +683,9 @@ public final class TrixResultSet implements ResultSet {
 
     @Override
     public InputStream getBinaryStream(int columnIndex) throws SQLException {
+        if (cell(columnIndex) instanceof FfiValue.Lob lob) {
+            return TrixLobSupport.stream(lobSource(lob), 0, lob.length);
+        }
         byte[] bytes = getBytes(columnIndex);
         return bytes == null ? null : new ByteArrayInputStream(bytes);
     }
@@ -615,6 +694,9 @@ public final class TrixResultSet implements ResultSet {
 
     @Override
     public Reader getCharacterStream(int columnIndex) throws SQLException {
+        if (cell(columnIndex) instanceof FfiValue.Lob lob) {
+            return TrixLobSupport.reader(lobSource(lob));
+        }
         String s = getString(columnIndex);
         return s == null ? null : new StringReader(s);
     }
@@ -627,6 +709,9 @@ public final class TrixResultSet implements ResultSet {
 
     @Override
     public InputStream getAsciiStream(int columnIndex) throws SQLException {
+        if (cell(columnIndex) instanceof FfiValue.Lob lob) {
+            return TrixLobSupport.asciiStream(TrixLobSupport.reader(lobSource(lob)));
+        }
         String s = getString(columnIndex);
         return s == null ? null : new ByteArrayInputStream(s.getBytes(StandardCharsets.US_ASCII));
     }
@@ -636,6 +721,9 @@ public final class TrixResultSet implements ResultSet {
     @Override
     @Deprecated
     public InputStream getUnicodeStream(int columnIndex) throws SQLException {
+        if (cell(columnIndex) instanceof FfiValue.Lob lob && lob.text) {
+            return TrixLobSupport.stream(lobSource(lob), 0, lob.length);
+        }
         String s = getString(columnIndex);
         return s == null ? null : new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
     }
@@ -700,18 +788,27 @@ public final class TrixResultSet implements ResultSet {
     @Override public Ref getRef(String columnLabel) throws SQLException { throw TrixErrorMapper.unsupported("Ref"); }
     @Override
     public Blob getBlob(int columnIndex) throws SQLException {
+        if (cell(columnIndex) instanceof FfiValue.Lob lob) {
+            return TrixLobSupport.blob(lobSource(lob));
+        }
         byte[] bytes = getBytes(columnIndex);
         return bytes == null ? null : TrixLobSupport.blob(bytes);
     }
     @Override public Blob getBlob(String columnLabel) throws SQLException { return getBlob(findColumn(columnLabel)); }
     @Override
     public Clob getClob(int columnIndex) throws SQLException {
+        if (cell(columnIndex) instanceof FfiValue.Lob lob) {
+            return TrixLobSupport.nclob(lobSource(lob));
+        }
         String text = getString(columnIndex);
         return text == null ? null : TrixLobSupport.clob(text);
     }
     @Override public Clob getClob(String columnLabel) throws SQLException { return getClob(findColumn(columnLabel)); }
     @Override
     public NClob getNClob(int columnIndex) throws SQLException {
+        if (cell(columnIndex) instanceof FfiValue.Lob lob) {
+            return TrixLobSupport.nclob(lobSource(lob));
+        }
         String text = getString(columnIndex);
         return text == null ? null : TrixLobSupport.nclob(text);
     }

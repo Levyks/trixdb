@@ -14,7 +14,6 @@ import org.flywaydb.core.api.FlywayException;
 import org.flywaydb.core.internal.database.base.Schema;
 import org.flywaydb.core.internal.database.base.Table;
 import org.flywaydb.core.internal.jdbc.JdbcTemplate;
-import org.flywaydb.core.internal.util.StringUtils;
 
 /**
  * TrixDB schema adapter. Uses TrixDB's visible dictionaries and exact
@@ -68,25 +67,8 @@ final class TrixFlywaySchema extends Schema<TrixFlywayDatabase, TrixFlywayTable>
     @Override
     protected void doCreate() throws SQLException {
         if (database.isOracleDialect()) {
-            String user = name.toUpperCase(Locale.ROOT);
-            boolean created = false;
-            try {
-                jdbcTemplate.execute(
-                        "CREATE USER " + user + " IDENTIFIED BY \"FFllyywwaayy00!!\"");
-                created = true;
-                jdbcTemplate.execute("GRANT CREATE SESSION TO " + user);
-                jdbcTemplate.execute("GRANT RESOURCE TO " + user);
-            } catch (SQLException | RuntimeException e) {
-                if (created) {
-                    try {
-                        jdbcTemplate.execute("DROP USER " + user + " CASCADE");
-                    } catch (SQLException ignored) {
-                        // Preserve the original creation failure.
-                    }
-                }
-                throw e;
-            }
-            return;
+            throw new FlywayException("Provision Oracle schema " + database.quote(name)
+                    + " explicitly before migration. TrixDB Flyway does not create login accounts.");
         }
         jdbcTemplate.execute("CREATE SCHEMA " + database.quote(name));
     }
@@ -94,27 +76,14 @@ final class TrixFlywaySchema extends Schema<TrixFlywayDatabase, TrixFlywayTable>
     @Override
     protected void doDrop() throws SQLException {
         if (database.isOracleDialect()) {
-            String current = jdbcTemplate.getConnection().getSchema();
-            if (sameName(current)) {
-                throw new FlywayException(
-                        "Refusing to drop the current TrixDB Oracle schema " + database.quote(name));
-            }
-            jdbcTemplate.execute(
-                    "DROP USER " + name.toUpperCase(Locale.ROOT) + " CASCADE");
-            return;
+            throw new FlywayException("Oracle account removal requires explicit administration: "
+                    + database.quote(name));
         }
         jdbcTemplate.execute("DROP SCHEMA " + database.quote(name));
     }
 
     @Override
     protected void doClean() throws SQLException {
-        if (database.isOracleDialect()) {
-            String current = jdbcTemplate.getConnection().getSchema();
-            if (sameName(current) && !"DEFAULT".equalsIgnoreCase(name)) {
-                // Current user schema is still cleanable in TrixDB: it owns the
-                // objects and the user itself is not dropped by clean.
-            }
-        }
         List<String> views = objectNames("VIEW");
         for (String view : views) {
             jdbcTemplate.execute("DROP VIEW " + database.quote(name, view));

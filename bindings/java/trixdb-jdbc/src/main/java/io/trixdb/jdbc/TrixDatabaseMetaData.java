@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
@@ -459,8 +460,8 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
         if (isOracle()) {
             query(
                     "SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE, DATA_LENGTH, DATA_PRECISION, "
-                            + "DATA_SCALE, NULLABLE, COLUMN_ID, CHAR_LENGTH, DATA_DEFAULT "
-                            + "FROM ALL_TAB_COLUMNS ORDER BY OWNER, TABLE_NAME, COLUMN_ID",
+                            + "DATA_SCALE, NULLABLE, COLUMN_ID, CHAR_LENGTH, DATA_DEFAULT, IDENTITY_COLUMN "
+                            + "FROM ALL_TAB_COLS WHERE USER_GENERATED = 'YES' ORDER BY OWNER, TABLE_NAME, COLUMN_ID",
                     rs -> {
                         String schem = rs.getString(1);
                         String table = rs.getString(2);
@@ -479,7 +480,7 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                         String columnDef = valueOrNull(rs, 11);
                         addColumnRow(rows, schem, table, colName, typeName, typeName,
                                 dataLen, precision, scale, charLen, nullableStr, ordinal,
-                                columnDef, true);
+                                columnDef, true, "YES".equalsIgnoreCase(rs.getString(12)));
                     });
         } else {
             query(
@@ -507,11 +508,8 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                         String extra = rs.getString(12);
                         addColumnRow(rows, schem, table, colName, typeName, columnType,
                                 charLen, precision, scale, charLen, nullableStr, ordinal,
-                                columnDef, false);
-                        // extra is currently empty in the MySQL dictionary; keep future-proof.
-                        if (extra != null && extra.isEmpty()) {
-                            // no-op
-                        }
+                                columnDef, false, extra != null
+                                        && extra.toLowerCase(Locale.ROOT).contains("auto_increment"));
                     });
         }
         return TrixResultSet.inMemory(null, cols, rows);
@@ -531,7 +529,8 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
             String nullableStr,
             long ordinal,
             String columnDef,
-            boolean oracle) {
+            boolean oracle,
+            boolean identity) {
         boolean isNullable = "Y".equalsIgnoreCase(nullableStr) || "YES".equalsIgnoreCase(nullableStr);
         int jdbcType = mapJdbcType(typeName, columnType, oracle);
         boolean numeric = jdbcType == Types.BIGINT || jdbcType == Types.INTEGER
@@ -553,7 +552,6 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
         if (isCharacterType(typeName) && charLen != null) {
             octetLength = charLen;
         }
-        boolean identity = isIdentityDefault(columnDef);
         String autoIncrement = identity ? "YES" : "NO";
         String effectiveDefault = identity ? null : columnDef;
         long columnDecimalDigits = scale != null ? scale : 0L;
@@ -583,14 +581,6 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                 nullValue(),
                 str(autoIncrement),
                 str("NO"))));
-    }
-
-    private static boolean isIdentityDefault(String columnDef) {
-        if (columnDef == null) {
-            return false;
-        }
-        String upper = columnDef.toUpperCase();
-        return upper.contains("ISEQ$$_") && upper.contains("NEXTVAL");
     }
 
     private static boolean isCharacterType(String typeName) {
@@ -624,8 +614,8 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                 || up.equals("BINARY_DOUBLE") || up.equals("BINARY_FLOAT")) return Types.DOUBLE;
         if (up.startsWith("VARCHAR") || up.startsWith("NVARCHAR") || up.startsWith("CHAR")
                 || up.startsWith("NCHAR") || up.equals("CLOB") || up.equals("TEXT")
-                || up.equals("LONGTEXT") || up.equals("ENUM") || up.equals("JSON")
-                || up.equals("UUID")) return Types.VARCHAR;
+                || up.equals("LONGTEXT") || up.equals("ENUM") || up.equals("JSON")) return Types.VARCHAR;
+        if (up.equals("UUID")) return Types.OTHER;
         if (up.contains("BLOB") || up.equals("LONGVARBINARY")) return Types.LONGVARBINARY;
         if (up.contains("BINARY") || up.equals("RAW") || up.equals("BYTES")) return Types.VARBINARY;
         if (up.equals("UNSIGNED")) return Types.NUMERIC;
@@ -1096,7 +1086,7 @@ public final class TrixDatabaseMetaData implements DatabaseMetaData {
                 new TypeRow("TIMESTAMP", Types.TIMESTAMP, 26L, "'", "'", null, false, 2),
                 new TypeRow("TIMESTAMP_WITH_TIMEZONE", Types.TIMESTAMP_WITH_TIMEZONE, 26L, "'", "'", null, false, 2),
                 new TypeRow("JSON", Types.VARCHAR, 0L, null, null, null, true, 10),
-                new TypeRow("UUID", Types.VARCHAR, 36L, "'", "'", null, false, 10),
+                new TypeRow("UUID", Types.OTHER, 36L, "'", "'", null, false, 10),
         };
         for (TypeRow t : types) {
             rows.add(new FfiRow(List.of(
