@@ -26,10 +26,10 @@ pub use domain::{
 };
 pub use error::{
     ConstraintAction, DatetimeFault, DbError, DefinitionFrame, DevelopmentRefusal, Diagnostic,
-    Fault, FaultContext, ForeignKeyRef, FunctionFault, IdentityFault, LengthUnit,
+    EvaluatorFault, Fault, FaultContext, ForeignKeyRef, FunctionFault, IdentityFault, LengthUnit,
     MAX_DEFINITION_FRAMES, NamedWindowFault, NotNullColumn, ObjectKind, Phase, RaisedCondition,
     RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault, Span, StaleReason, TemporalFault,
-    UniqueKey, Vendor, WindowFrameFault, WriteKind, definition_suffix,
+    UniqueKey, VariableFault, Vendor, WindowFrameFault, WriteKind, definition_suffix,
 };
 pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 pub use password::Password;

@@ -126,6 +126,15 @@ pub enum DbError {
     /// MySQL system variable name that is not registered (ER_UNKNOWN_SYSTEM_VARIABLE).
     #[error("unknown system variable: {0}")]
     UnknownSystemVariable(String),
+    /// A MySQL session variable could not be read or assigned as asked.
+    #[error("{0}")]
+    Variable(VariableFault),
+    /// A condition raised by a vendor-language expression evaluator or its
+    /// warnings area, carrying that language's own diagnostic code and text.
+    /// The renderer of that language passes it through; another renderer wraps
+    /// it as a generic error without translating the number.
+    #[error("{0}")]
+    Evaluator(EvaluatorFault),
     /// A database name is already registered in the session catalog.
     #[error("database '{0}' already exists")]
     DatabaseExists(String),
@@ -301,6 +310,85 @@ pub enum DbError {
     /// result. Raised by the shared evaluator; each renderer numbers it.
     #[error("{0}")]
     Function(FunctionFault),
+}
+
+/// A condition of the MySQL system-variable subsystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VariableFault {
+    /// `ER_WRONG_VALUE_FOR_VAR`.
+    WrongValue { name: String, value: String },
+    /// `ER_WRONG_TYPE_FOR_VAR`.
+    WrongType { name: String },
+    /// `ER_CANT_SET_READ_ONLY_VARIABLE` for a variable always read only.
+    ReadOnly { name: String },
+    /// A variable exists only in the other scope.
+    WrongScope { name: String, global: bool },
+    /// `ER_GLOBAL_VARIABLE`.
+    GlobalVariable { name: String },
+    /// `ER_SESSION_VARIABLE`.
+    SessionVariable { name: String },
+    /// `ER_VARIABLE_READ_ONLY` for a global-only variable assigned per session.
+    GlobalOnly { name: String },
+    /// Collation does not belong to the character set.
+    CollationCharset { collation: String, charset: String },
+    /// `ER_UNKNOWN_LOCALE`.
+    UnknownLocale { value: String },
+    /// `ER_UNKNOWN_CHARACTER_SET`.
+    UnknownCharset { name: String },
+    /// `ER_UNKNOWN_COLLATION`.
+    UnknownCollation { name: String },
+}
+
+impl std::fmt::Display for VariableFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongValue { name, value } => {
+                write!(f, "Variable '{name}' can't be set to the value of '{value}'")
+            }
+            Self::WrongType { name } => {
+                write!(f, "Incorrect argument type to variable '{name}'")
+            }
+            Self::ReadOnly { name } => write!(f, "Variable '{name}' is a read only variable"),
+            Self::WrongScope { name, global } => write!(
+                f,
+                "Variable '{name}' is a {} variable",
+                if *global { "GLOBAL" } else { "SESSION" }
+            ),
+            Self::GlobalVariable { name } => write!(
+                f,
+                "Variable '{name}' is a GLOBAL variable and should be set with SET GLOBAL"
+            ),
+            Self::SessionVariable { name } => write!(
+                f,
+                "Variable '{name}' is a SESSION variable and can't be used with SET GLOBAL"
+            ),
+            Self::GlobalOnly { name } => write!(
+                f,
+                "SESSION variable '{name}' is read-only. Use SET GLOBAL to assign the value"
+            ),
+            Self::CollationCharset { collation, charset } => write!(
+                f,
+                "COLLATION '{collation}' is not valid for CHARACTER SET '{charset}'"
+            ),
+            Self::UnknownLocale { value } => write!(f, "Unknown locale: '{value}'"),
+            Self::UnknownCharset { name } => write!(f, "Unknown character set: '{name}'"),
+            Self::UnknownCollation { name } => write!(f, "Unknown collation: '{name}'"),
+        }
+    }
+}
+
+/// A condition emitted by a vendor-language expression evaluator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatorFault {
+    pub vendor: Vendor,
+    pub code: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for EvaluatorFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 /// What `SIGNAL` and `RESIGNAL` raise.
@@ -1224,7 +1312,10 @@ impl DbError {
     /// Whether the condition exists only as one vendor's error, with no neutral
     /// meaning a shared layer could act on.
     pub fn is_vendor_specific(&self) -> bool {
-        matches!(self, Self::Oracle { .. } | Self::Mysql { .. })
+        matches!(
+            self,
+            Self::Oracle { .. } | Self::Mysql { .. } | Self::Evaluator(_)
+        )
     }
 
     /// Whether the caller may retry, and what must happen first.

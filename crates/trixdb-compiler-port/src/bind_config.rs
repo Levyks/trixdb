@@ -45,6 +45,11 @@ pub trait BindConfig: std::fmt::Debug + Send + Sync {
     fn timestamp_format(&self) -> Option<&str>;
     fn capture_creation(&self) -> trixdb_catalog::CreationContext;
     fn capture_runtime_frame(&self) -> trixdb_ir::RuntimeSlotFrame;
+    /// The MySQL evaluation environment of a statement starting at `clock`,
+    /// when this session speaks MySQL.
+    fn mysql_env_at(&self, _clock: i64) -> Option<Arc<trixdb_ir::mysql::Env>> {
+        None
+    }
     fn snapshot(&self) -> Arc<dyn BindConfig>;
     fn view_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig>;
     fn caller_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig>;

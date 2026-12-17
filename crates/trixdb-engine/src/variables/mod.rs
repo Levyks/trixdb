@@ -111,8 +111,8 @@ pub fn find(name: &str) -> Option<&'static Variable> {
         .map(|at| &TABLE[at])
 }
 
-fn my(code: u16, message: String) -> DbError {
-    DbError::Mysql { code, message }
+fn variable_fault(fault: trixdb_core::VariableFault) -> DbError {
+    DbError::Variable(fault)
 }
 
 fn unknown(name: &str) -> DbError {
@@ -176,21 +176,16 @@ impl Variable {
     }
 
     fn refused(&self, value: &Value) -> DbError {
-        my(
-            1231,
-            format!(
-                "Variable '{}' can't be set to the value of '{}'",
-                self.name,
-                shown(value)
-            ),
-        )
+        variable_fault(trixdb_core::VariableFault::WrongValue {
+            name: self.name.to_string(),
+            value: shown(value),
+        })
     }
 
     fn wrong_type(&self) -> DbError {
-        my(
-            1232,
-            format!("Incorrect argument type to variable '{}'", self.name),
-        )
+        variable_fault(trixdb_core::VariableFault::WrongType {
+            name: self.name.to_string(),
+        })
     }
 
     fn truncated(&self, value: &Value, diagnostics: &Diagnostics) {
@@ -399,10 +394,15 @@ impl Variables {
             _ => (None, lower.as_str()),
         };
         let variable = find(bare).ok_or_else(|| unknown(bare))?;
-        let misplaced = |kind| my(1238, format!("Variable '{bare}' is a {kind} variable"));
+        let misplaced = |global| {
+            variable_fault(trixdb_core::VariableFault::WrongScope {
+                name: bare.to_string(),
+                global,
+            })
+        };
         match (scope, variable.scope) {
-            (Some(VariableScope::Session), Scope::Global) => Err(misplaced("GLOBAL")),
-            (Some(VariableScope::Global), Scope::Session) => Err(misplaced("SESSION")),
+            (Some(VariableScope::Session), Scope::Global) => Err(misplaced(true)),
+            (Some(VariableScope::Global), Scope::Session) => Err(misplaced(false)),
             (Some(VariableScope::Global), _) | (_, Scope::Global) => Ok(self.globals.get(variable)),
             _ => Ok(self.session_value(variable)),
         }
@@ -435,35 +435,25 @@ impl Variables {
         let variable = find(name).ok_or_else(|| unknown(name))?;
         let name = variable.name;
         if variable.access == Access::ReadOnly {
-            return Err(my(
-                1238,
-                format!("Variable '{name}' is a read only variable"),
-            ));
+            return Err(variable_fault(trixdb_core::VariableFault::ReadOnly {
+                name: name.to_string(),
+            }));
         }
         match (scope, variable.scope) {
             (VariableScope::Session, Scope::Global) => {
-                return Err(my(
-                    1229,
-                    format!(
-                        "Variable '{name}' is a GLOBAL variable and should be set with SET GLOBAL"
-                    ),
-                ));
+                return Err(variable_fault(trixdb_core::VariableFault::GlobalVariable {
+                    name: name.to_string(),
+                }));
             }
             (VariableScope::Global, Scope::Session) => {
-                return Err(my(
-                    1228,
-                    format!(
-                        "Variable '{name}' is a SESSION variable and can't be used with SET GLOBAL"
-                    ),
-                ));
+                return Err(variable_fault(trixdb_core::VariableFault::SessionVariable {
+                    name: name.to_string(),
+                }));
             }
             (VariableScope::Session, _) if variable.access == Access::GlobalOnly => {
-                return Err(my(
-                    1621,
-                    format!(
-                        "SESSION variable '{name}' is read-only. Use SET GLOBAL to assign the value"
-                    ),
-                ));
+                return Err(variable_fault(trixdb_core::VariableFault::GlobalOnly {
+                    name: name.to_string(),
+                }));
             }
             _ => {}
         }
@@ -509,13 +499,11 @@ impl Variables {
             Some(name) => {
                 let collation = collation_named(name)?;
                 if collation.charset() != charset {
-                    return Err(my(
-                        1253,
-                        format!(
-                            "COLLATION '{}' is not valid for CHARACTER SET '{}'",
-                            collation.name(),
-                            charset.name()
-                        ),
+                    return Err(variable_fault(
+                        trixdb_core::VariableFault::CollationCharset {
+                            collation: collation.name().to_string(),
+                            charset: charset.name().to_string(),
+                        },
                     ));
                 }
                 collation
@@ -587,7 +575,11 @@ impl Variables {
                 settings.lc_time_names = match value {
                     Value::Int64(0) => "en_US".to_string(),
                     _ => trixdb_ir::mysql::locale_name(text()?)
-                        .ok_or_else(|| my(1649, format!("Unknown locale: '{}'", shown(value))))?
+                        .ok_or_else(|| {
+                            variable_fault(trixdb_core::VariableFault::UnknownLocale {
+                                value: shown(value),
+                            })
+                        })?
                         .to_string(),
                 };
                 let chosen = settings.lc_time_names.clone();
@@ -712,19 +704,19 @@ fn client_charset(name: Option<&str>, diagnostics: &Diagnostics) -> Result<Chars
     if charset.is_client_charset() {
         Ok(charset)
     } else {
-        Err(my(
-            1231,
-            format!(
-                "Variable 'character_set_client' can't be set to the value of '{}'",
-                charset.name()
-            ),
-        ))
+        Err(variable_fault(trixdb_core::VariableFault::WrongValue {
+            name: "character_set_client".to_string(),
+            value: charset.name().to_string(),
+        }))
     }
 }
 
 fn charset_named(name: &str, diagnostics: &Diagnostics) -> Result<CharsetId> {
-    let charset = CharsetId::from_name(name)
-        .ok_or_else(|| my(1115, format!("Unknown character set: '{name}'")))?;
+    let charset = CharsetId::from_name(name).ok_or_else(|| {
+        variable_fault(trixdb_core::VariableFault::UnknownCharset {
+            name: name.to_string(),
+        })
+    })?;
     if !charset.is_supported() {
         return Err(DbError::Unsupported(format!(
             "this build has no conversion for character set {name}"
@@ -744,8 +736,11 @@ fn charset_named(name: &str, diagnostics: &Diagnostics) -> Result<CharsetId> {
 }
 
 fn collation_named(name: &str) -> Result<CollationId> {
-    let collation = CollationId::from_name(name)
-        .ok_or_else(|| my(1273, format!("Unknown collation: '{name}'")))?;
+    let collation = CollationId::from_name(name).ok_or_else(|| {
+        variable_fault(trixdb_core::VariableFault::UnknownCollation {
+            name: name.to_string(),
+        })
+    })?;
     if collation.is_supported() {
         Ok(collation)
     } else {
@@ -761,7 +756,7 @@ fn parse_zone(text: &str) -> Result<(Zone, String)> {
         return Ok((Zone::Offset(0), "SYSTEM".to_string()));
     }
     let zone = trixdb_ir::mysql::parse_zone(text)
-        .ok_or_else(|| my(1298, format!("Unknown or incorrect time zone: '{text}'")))?;
+        .ok_or_else(|| DbError::UnknownTimeZone(text.to_string()))?;
     let spelled = match &zone {
         Zone::Region(_) => text.to_string(),
         Zone::Offset(minutes) => {
@@ -793,8 +788,21 @@ mod tests {
 
     fn code(result: Result<Vec<u16>>) -> u16 {
         match result {
-            Err(DbError::Mysql { code, .. }) => code,
+            Err(DbError::Variable(fault)) => match fault {
+                trixdb_core::VariableFault::WrongValue { .. } => 1231,
+                trixdb_core::VariableFault::WrongType { .. } => 1232,
+                trixdb_core::VariableFault::ReadOnly { .. }
+                | trixdb_core::VariableFault::WrongScope { .. } => 1238,
+                trixdb_core::VariableFault::GlobalVariable { .. } => 1229,
+                trixdb_core::VariableFault::SessionVariable { .. } => 1228,
+                trixdb_core::VariableFault::GlobalOnly { .. } => 1621,
+                trixdb_core::VariableFault::CollationCharset { .. } => 1253,
+                trixdb_core::VariableFault::UnknownLocale { .. } => 1649,
+                trixdb_core::VariableFault::UnknownCharset { .. } => 1115,
+                trixdb_core::VariableFault::UnknownCollation { .. } => 1273,
+            },
             Err(DbError::UnknownSystemVariable(_)) => 1193,
+            Err(DbError::UnknownTimeZone(_)) => 1298,
             other => panic!("expected a refusal, got {other:?}"),
         }
     }

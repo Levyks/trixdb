@@ -55,14 +55,6 @@ mod builtin_tests {
                 Value::Varchar("!hi".into())
             );
             assert_eq!(
-                eval_sql(dialect, "SELECT LTRIM('xxabc', 'x') FROM dual").unwrap(),
-                Value::Varchar("abc".into())
-            );
-            assert_eq!(
-                eval_sql(dialect, "SELECT RTRIM('abcyx', 'xy') FROM dual").unwrap(),
-                Value::Varchar("abc".into())
-            );
-            assert_eq!(
                 eval_sql(dialect, "SELECT LPAD('42', 5, '0') FROM dual").unwrap(),
                 Value::Varchar("00042".into())
             );
@@ -106,6 +98,26 @@ mod builtin_tests {
                 .is_err()
             );
         }
+
+        // LTRIM/RTRIM take a trim set in Oracle, while MySQL's native forms
+        // take no second argument and trim spaces only.
+        assert_eq!(
+            eval_sql(Dialect::Oracle, "SELECT LTRIM('xxabc', 'x') FROM dual").unwrap(),
+            Value::Varchar("abc".into())
+        );
+        assert_eq!(
+            eval_sql(Dialect::Oracle, "SELECT RTRIM('abcyx', 'xy') FROM dual").unwrap(),
+            Value::Varchar("abc".into())
+        );
+        assert_eq!(
+            eval_sql(Dialect::MySql, "SELECT LTRIM('  abc')").unwrap(),
+            Value::Varchar("abc".into())
+        );
+        assert_eq!(
+            eval_sql(Dialect::MySql, "SELECT RTRIM('abc  ')").unwrap(),
+            Value::Varchar("abc".into())
+        );
+        assert!(eval_sql(Dialect::MySql, "SELECT LTRIM('xxabc', 'x')").is_err());
 
         // Dialect-specific REPLACE empty/NULL & CHR/CHAR & INSTR
         assert_eq!(

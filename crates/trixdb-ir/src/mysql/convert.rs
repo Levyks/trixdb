@@ -243,6 +243,11 @@ pub fn to_double(value: &Value, ty: &Ty, env: &Env) -> Result<Option<f64>> {
 
 pub fn text_to_double(text: &str, env: &Env) -> Result<f64> {
     let numeral = numeral(text, true);
+    if numeral.text.is_empty() && env.strict_write() {
+        return Err(DbError::InvalidNumber {
+            text: text.to_string(),
+        });
+    }
     let value: f64 = numeral.text.parse().unwrap_or(0.0);
     if value.is_infinite() {
         truncated(env, "DOUBLE", text)?;
@@ -381,6 +386,11 @@ pub fn double_to_decimal(value: f64, env: &Env) -> Result<Decimal> {
 
 pub fn text_to_decimal(text: &str, env: &Env) -> Result<Decimal> {
     let numeral = numeral(text, true);
+    if numeral.text.is_empty() && env.strict_write() {
+        return Err(DbError::InvalidNumber {
+            text: text.to_string(),
+        });
+    }
     if !numeral.whole {
         truncated(env, "DECIMAL", text)?;
     }

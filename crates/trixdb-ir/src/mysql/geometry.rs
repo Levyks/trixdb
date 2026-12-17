@@ -916,6 +916,7 @@ fn witnesses(a: &Shape, b: &Shape) -> Vec<Point> {
                 let u = ((c.0 - p.0) * (q.1 - p.1) - (c.1 - p.1) * (q.0 - p.0)) / denominator;
                 if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
                     along.push(t);
+                    out.push((p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1)));
                 }
             }
         }
@@ -986,7 +987,6 @@ fn meeting(a: &Shape, b: &Shape) -> Meeting {
             _ => None,
         })
         .collect();
-    let corners: Vec<Point> = a.points().into_iter().chain(b.points()).collect();
     let areas = a.dimension() == Some(2) && b.dimension() == Some(2);
     for p in witnesses(a, b)
         .into_iter()
@@ -1003,11 +1003,18 @@ fn meeting(a: &Shape, b: &Shape) -> Meeting {
         }
         if in_a == 1 && in_b == 1 {
             meeting.interiors = true;
-            meeting.along |= !corners.contains(&p);
+            if areas {
+                meeting.along = true;
+            }
         }
         meeting.a_outside |= in_a >= 0 && in_b < 0;
         meeting.b_outside |= in_b >= 0 && in_a < 0;
     }
+    meeting.along |= segments(a).iter().any(|(p, q)| {
+        segments(b)
+            .iter()
+            .any(|(r, s)| positive_overlap((*p, *q), (*r, *s)))
+    });
     meeting.any |= meeting.interiors
         || segments(a).iter().any(|(p, q)| {
             segments(b)
@@ -1015,6 +1022,23 @@ fn meeting(a: &Shape, b: &Shape) -> Meeting {
                 .any(|(r, s)| segments_meet(*p, *q, *r, *s))
         });
     meeting
+}
+
+/// Whether two collinear segments share a positive length.
+fn positive_overlap(a: (Point, Point), b: (Point, Point)) -> bool {
+    let (p, q) = a;
+    let (c, d) = b;
+    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+    let length = dx * dx + dy * dy;
+    if length == 0.0 || dx * (c.1 - p.1) - dy * (c.0 - p.0) != 0.0
+        || dx * (d.1 - p.1) - dy * (d.0 - p.0) != 0.0
+    {
+        return false;
+    }
+    let t = |point: Point| ((point.0 - p.0) * dx + (point.1 - p.1) * dy) / length;
+    let (t0, t1) = (t(c).min(t(d)), t(c).max(t(d)));
+    let (low, high) = (t0.max(0.0), t1.min(1.0));
+    high > low
 }
 
 fn relates(relation: Relation, a: &Shape, b: &Shape) -> Option<bool> {

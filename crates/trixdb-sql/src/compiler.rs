@@ -157,8 +157,9 @@ impl Compiler for SqlCompiler {
             config.frontend(),
         )
         .map_err(prepare_fault)?;
+        let env_dependent = config.dialect() == Dialect::MySql && template.needs_env();
         Ok(ColumnDefault {
-            fixed: reusable && !template.has_slots(),
+            fixed: reusable && !template.has_slots() && !env_dependent,
             expr: instantiate_default(&template, config.as_ref(), clock, &|| {
                 config.capture_runtime_frame()
             })

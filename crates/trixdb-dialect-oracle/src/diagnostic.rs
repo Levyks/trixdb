@@ -279,6 +279,15 @@ fn classify(error: &DbError) -> (u32, String) {
                 name.to_ascii_lowercase()
             ),
         ),
+        DbError::Variable(fault) => (
+            600,
+            format!("error raised by the MySQL dialect: {fault}"),
+        ),
+        DbError::Evaluator(fault) if fault.vendor == Vendor::Mysql => (
+            600,
+            format!("error raised by the MySQL dialect: {}", fault.message),
+        ),
+        DbError::Evaluator(fault) => (600, fault.message.clone()),
 
         // Structured conditions.
         DbError::ForeignKeyParentMissing(fk) => ora(

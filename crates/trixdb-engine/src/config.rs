@@ -293,6 +293,10 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
         LanguageState::capture_runtime_frame(self)
     }
 
+    fn mysql_env_at(&self, clock: i64) -> Option<std::sync::Arc<trixdb_ir::mysql::Env>> {
+        (self.dialect == Dialect::MySql).then(|| LanguageState::mysql_env(self, clock))
+    }
+
     fn snapshot(&self) -> std::sync::Arc<dyn trixdb_compiler_port::BindConfig> {
         std::sync::Arc::new(self.clone())
     }

@@ -462,7 +462,9 @@ impl Condition {
     /// The number the error brings.
     pub fn code(&self) -> Option<u16> {
         match &self.error {
-            DbError::Mysql { code, .. } => Some(*code),
+            DbError::Evaluator(fault) if fault.vendor == trixdb_core::Vendor::Mysql => {
+                Some(fault.code)
+            }
             _ => None,
         }
     }
@@ -811,7 +813,7 @@ impl Env {
     pub fn warn(&self, code: u16, message: impl Into<String>) -> Result<(), DbError> {
         let message = message.into();
         if escalates(code) && self.strict_write() {
-            return Err(DbError::Mysql { code, message });
+            return Err(error(code, message));
         }
         self.diagnostics
             .push(Condition::new(Level::Warning, code, message));
@@ -855,10 +857,11 @@ impl Env {
 }
 
 pub(crate) fn error(code: u16, message: impl Into<String>) -> DbError {
-    DbError::Mysql {
+    DbError::Evaluator(trixdb_core::EvaluatorFault {
+        vendor: trixdb_core::Vendor::Mysql,
         code,
         message: message.into(),
-    }
+    })
 }
 
 /// `ER_WRONG_ARGUMENTS`.

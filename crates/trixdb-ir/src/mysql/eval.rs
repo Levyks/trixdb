@@ -242,6 +242,9 @@ fn checked_int(args: &Args<'_>, value: Option<Int>, operator: &str) -> Result<Va
 
 fn division_by_zero(env: &Env) -> Result<Value> {
     if env.modes.has(SqlModes::ERROR_FOR_DIVISION_BY_ZERO) {
+        if env.strict_write() {
+            return Err(DbError::DivisionByZero);
+        }
         env.warn(1365, "Division by 0")?;
     }
     Ok(Value::Null)

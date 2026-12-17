@@ -323,7 +323,12 @@ pub fn instantiate_default(
             }),
         }
     }
-    fill(expr.clone(), &OnceCell::new(), config, clock, capture_frame)
+    let filled = fill(expr.clone(), &OnceCell::new(), config, clock, capture_frame)?;
+    if config.dialect() == Dialect::MySql && filled.needs_env() {
+        Ok(filled.with_env(config.mysql_env_at(clock)))
+    } else {
+        Ok(filled)
+    }
 }
 
 /// A scalar subquery captured during binding: the raw query AST plus the

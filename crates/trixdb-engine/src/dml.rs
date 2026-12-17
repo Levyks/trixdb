@@ -1293,7 +1293,7 @@ impl InsertProgram {
     /// session are bound for it, the others are shared.
     pub fn for_statement(&self, lowering: &Lowering<'_>) -> Result<Self, DbError> {
         let mut program = self.clone();
-        let clock = trixdb_core::datetime::now_micros();
+        let clock = lowering.config.capture_runtime_frame().clock_micros;
         for (index, default) in program.defaults.iter_mut().enumerate() {
             if default.as_ref().is_some_and(|default| !default.fixed) {
                 *default = compile_default(&self.table, index, lowering, clock)?;
@@ -1966,7 +1966,7 @@ fn compile_insert_program_for_columns(
 ) -> Result<InsertProgram, DbError> {
     let catalog = lowering.catalog;
     // One instant for every default of this program.
-    let clock = trixdb_core::datetime::now_micros();
+    let clock = lowering.config.capture_runtime_frame().clock_micros;
     let defaults = (0..table.columns.len())
         .map(|index| compile_default(&table, index, lowering, clock))
         .collect::<Result<_, _>>()?;

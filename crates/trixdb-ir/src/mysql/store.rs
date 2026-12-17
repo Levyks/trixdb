@@ -287,6 +287,23 @@ impl Target<'_> {
     }
 
     fn out_of_range(&self, env: &Env) -> Result<()> {
+        if env.strict_write() {
+            let domain = match self.data_type {
+                DataType::Decimal { precision: Some(precision), scale } => {
+                    trixdb_core::RangeDomain::Decimal {
+                        precision: *precision,
+                        scale: *scale,
+                    }
+                }
+                _ => trixdb_core::RangeDomain::DeclaredType {
+                    declared: self.declared.to_string(),
+                },
+            };
+            return Err(DbError::OutOfRange {
+                domain,
+                column: Some(self.name.to_string()),
+            });
+        }
         env.warn(
             1264,
             format!(
@@ -327,6 +344,11 @@ impl Target<'_> {
     fn number(&self, text: &str, kind: &str, env: &Env) -> Result<Decimal> {
         let numeral = convert::numeral(text, true);
         if numeral.text.is_empty() {
+            if env.strict_write() {
+                return Err(DbError::InvalidNumber {
+                    text: text.to_string(),
+                });
+            }
             self.incorrect(kind, 1366, text, env)?;
             return Ok(Decimal::ZERO);
         }
@@ -957,7 +979,10 @@ mod tests {
 
     fn code(result: Result<Value>) -> u16 {
         match result {
-            Err(DbError::Mysql { code, .. }) => code,
+            Err(DbError::Evaluator(fault)) => fault.code,
+            Err(DbError::OutOfRange { .. }) => 1264,
+            Err(DbError::InvalidNumber { .. }) => 1366,
+            Err(DbError::DivisionByZero) => 1365,
             other => panic!("expected an error, got {other:?}"),
         }
     }

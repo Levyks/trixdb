@@ -21,15 +21,15 @@ fn rows(session: &mut trixdb_sql::Session, sql: &str, binds: &[Value]) -> Vec<Ve
 /// The shared fixture: one table per creation dialect, each written and read
 /// back through both dialect sessions, in both directions.
 fn matrix_roundtrip(engine: &Engine) {
-    for (creator, table) in [
-        (SessionConfig::oracle(), "mx_oracle"),
-        (SessionConfig::mysql(), "mx_mysql"),
+    for (creator, table, number) in [
+        (SessionConfig::oracle(), "mx_oracle", "NUMBER(10,2)"),
+        (SessionConfig::mysql(), "mx_mysql", "DECIMAL(10,2)"),
     ] {
         let mut create_session = engine.session(creator);
         create_session
             .execute(
                 &format!(
-                    "CREATE TABLE {table}(id INTEGER PRIMARY KEY, n NUMBER(10,2), s VARCHAR(30), ts TIMESTAMP)"
+                    "CREATE TABLE {table}(id INTEGER PRIMARY KEY, n {number}, s VARCHAR(30), ts TIMESTAMP)"
                 ),
                 &[],
             )

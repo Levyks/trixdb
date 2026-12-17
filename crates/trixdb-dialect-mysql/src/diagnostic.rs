@@ -427,6 +427,25 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             1193,
             format!("Unknown system variable '{}'", name.to_ascii_lowercase()),
         ),
+        DbError::Variable(fault) => {
+            use trixdb_core::VariableFault as F;
+            match fault {
+                F::WrongValue { .. } => (1231, fault.to_string()),
+                F::WrongType { .. } => (1232, fault.to_string()),
+                F::ReadOnly { .. } | F::WrongScope { .. } => (1238, fault.to_string()),
+                F::GlobalVariable { .. } => (1229, fault.to_string()),
+                F::SessionVariable { .. } => (1228, fault.to_string()),
+                F::GlobalOnly { .. } => (1621, fault.to_string()),
+                F::CollationCharset { .. } => (1253, fault.to_string()),
+                F::UnknownLocale { .. } => (1649, fault.to_string()),
+                F::UnknownCharset { .. } => (1115, fault.to_string()),
+                F::UnknownCollation { .. } => (1273, fault.to_string()),
+            }
+        }
+        DbError::Evaluator(fault) if fault.vendor == Vendor::Mysql => {
+            (fault.code, fault.message.clone())
+        }
+        DbError::Evaluator(fault) => generic(fault.message.clone()),
         DbError::Unsupported(_) => plain(1235),
         DbError::Internal(_) => generic("Internal error".to_string()),
         // MySQL has no hierarchical-query execution.
