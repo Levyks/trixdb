@@ -71,11 +71,7 @@ fn compiled(parsed: ParsedStatement) -> Statement {
     }
 }
 
-fn described(
-    parsed: &ParsedStatement,
-    family: &'static str,
-    action: StatementAction,
-) -> Statement {
+fn described(parsed: &ParsedStatement, family: &'static str, action: StatementAction) -> Statement {
     Statement {
         source: Arc::clone(&parsed.original_sql),
         layout: parsed.bind_layout.clone(),
@@ -274,10 +270,9 @@ pub(crate) fn family(statement: &Ast) -> &'static str {
         Ast::Truncate(_) => "TRUNCATE",
         Ast::Analyze(_) => "ANALYZE",
         Ast::Savepoint { .. } | Ast::ReleaseSavepoint { .. } => "savepoint control",
-        Ast::Commit { .. }
-        | Ast::Rollback { .. }
-        | Ast::StartTransaction { .. }
-        | Ast::Set(_) => "transaction control",
+        Ast::Commit { .. } | Ast::Rollback { .. } | Ast::StartTransaction { .. } | Ast::Set(_) => {
+            "transaction control"
+        }
         Ast::Explain { .. } => "EXPLAIN",
         Ast::ShowTables { .. } | Ast::ShowColumns { .. } | Ast::ShowCreate { .. } => "SHOW",
         _ => "this",

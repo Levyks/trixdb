@@ -268,7 +268,10 @@ pub fn opaque_key_hash(value: &Value) -> u64 {
             6u8.hash(&mut hasher);
             v.hash(&mut hasher);
         }
-        Value::Uuid(v) => { 12u8.hash(&mut hasher); v.hash(&mut hasher); }
+        Value::Uuid(v) => {
+            12u8.hash(&mut hasher);
+            v.hash(&mut hasher);
+        }
         Value::Bytes(v) => {
             7u8.hash(&mut hasher);
             v.hash(&mut hasher);

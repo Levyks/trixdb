@@ -28,10 +28,17 @@ pub const BOOTSTRAP_ROUNDS: usize = 10_000;
 pub enum CompareError {
     Missing(PathBuf),
     Corrupt(PathBuf, String),
-    SchemaMismatch { path: PathBuf, found: u32, expected: u32 },
+    SchemaMismatch {
+        path: PathBuf,
+        found: u32,
+        expected: u32,
+    },
     ChecksumMismatch(String),
     Incomparable(String),
-    InsufficientPairs { found: usize, required: usize },
+    InsufficientPairs {
+        found: usize,
+        required: usize,
+    },
     Usage(String),
 }
 
@@ -50,8 +57,16 @@ impl fmt::Display for CompareError {
         match self {
             CompareError::Missing(p) => write!(f, "missing result: {}", p.display()),
             CompareError::Corrupt(p, why) => write!(f, "corrupt result {}: {why}", p.display()),
-            CompareError::SchemaMismatch { path, found, expected } => {
-                write!(f, "schema mismatch in {}: schema_version {found}, this tool reads {expected}", path.display())
+            CompareError::SchemaMismatch {
+                path,
+                found,
+                expected,
+            } => {
+                write!(
+                    f,
+                    "schema mismatch in {}: schema_version {found}, this tool reads {expected}",
+                    path.display()
+                )
             }
             CompareError::ChecksumMismatch(why) => write!(f, "checksum mismatch: {why}"),
             CompareError::Incomparable(why) => write!(f, "incomparable results: {why}"),
@@ -72,7 +87,13 @@ impl std::error::Error for CompareError {}
 
 fn sample_key(s: &Sample) -> String {
     let params: Vec<String> = s.params.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    format!("{:?}/{}/{:?}/{}", s.layer, s.workload, s.variant, params.join(","))
+    format!(
+        "{:?}/{}/{:?}/{}",
+        s.layer,
+        s.workload,
+        s.variant,
+        params.join(",")
+    )
 }
 
 /// Every histogram in a report must retain all observations and its summary
@@ -126,23 +147,60 @@ fn validate_histogram(
 pub fn load_report(path: &Path) -> Result<Report, CompareError> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(CompareError::Missing(path.into())),
-        Err(e) => return Err(CompareError::Corrupt(path.into(), format!("unreadable: {e}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CompareError::Missing(path.into()));
+        }
+        Err(e) => {
+            return Err(CompareError::Corrupt(
+                path.into(),
+                format!("unreadable: {e}"),
+            ));
+        }
     };
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| CompareError::Corrupt(path.into(), format!("not JSON: {e}")))?;
-    let found = value.get("schema_version").and_then(|v| v.as_u64()).ok_or_else(|| CompareError::Corrupt(path.into(), "no schema_version".into()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| CompareError::Corrupt(path.into(), format!("not JSON: {e}")))?;
+    let found = value
+        .get("schema_version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| CompareError::Corrupt(path.into(), "no schema_version".into()))?;
     if found as u32 != SCHEMA_VERSION {
-        return Err(CompareError::SchemaMismatch { path: path.into(), found: found as u32, expected: SCHEMA_VERSION });
+        return Err(CompareError::SchemaMismatch {
+            path: path.into(),
+            found: found as u32,
+            expected: SCHEMA_VERSION,
+        });
     }
-    let report: Report = serde_json::from_value(value).map_err(|e| CompareError::Corrupt(path.into(), format!("does not match the report schema: {e}")))?;
+    let report: Report = serde_json::from_value(value).map_err(|e| {
+        CompareError::Corrupt(
+            path.into(),
+            format!("does not match the report schema: {e}"),
+        )
+    })?;
     if report.kind != REPORT_KIND {
-        return Err(CompareError::Corrupt(path.into(), format!("kind '{}' is not a layer report", report.kind)));
+        return Err(CompareError::Corrupt(
+            path.into(),
+            format!("kind '{}' is not a layer report", report.kind),
+        ));
     }
     match &report.integrity {
-        None => return Err(CompareError::Corrupt(path.into(), "no integrity digest (unsealed report)".into())),
-        Some(i) if i.algorithm != "sha256" => return Err(CompareError::Corrupt(path.into(), format!("unknown digest algorithm {}", i.algorithm))),
+        None => {
+            return Err(CompareError::Corrupt(
+                path.into(),
+                "no integrity digest (unsealed report)".into(),
+            ));
+        }
+        Some(i) if i.algorithm != "sha256" => {
+            return Err(CompareError::Corrupt(
+                path.into(),
+                format!("unknown digest algorithm {}", i.algorithm),
+            ));
+        }
         Some(i) if i.digest != report.digest() => {
-            return Err(CompareError::Corrupt(path.into(), "integrity digest does not match the contents (file was modified or truncated)".into()));
+            return Err(CompareError::Corrupt(
+                path.into(),
+                "integrity digest does not match the contents (file was modified or truncated)"
+                    .into(),
+            ));
         }
         _ => {}
     }
@@ -157,38 +215,75 @@ pub fn load_report(path: &Path) -> Result<Report, CompareError> {
             )));
         }
         if s.errors > 0 && !s.notes.iter().any(|n| n.contains("conflict_retries")) {
-            return Err(CompareError::Corrupt(path.into(), format!("{} recorded {} errors", sample_key(s), s.errors)));
+            return Err(CompareError::Corrupt(
+                path.into(),
+                format!("{} recorded {} errors", sample_key(s), s.errors),
+            ));
         }
         if s.roles.is_empty() {
             if s.latency.count != s.ops {
-                return Err(CompareError::Corrupt(path.into(), format!("{}: latency count {} != ops {}", sample_key(s), s.latency.count, s.ops)));
+                return Err(CompareError::Corrupt(
+                    path.into(),
+                    format!(
+                        "{}: latency count {} != ops {}",
+                        sample_key(s),
+                        s.latency.count,
+                        s.ops
+                    ),
+                ));
             }
         } else {
             let primary = s.roles.iter().find(|r| r.primary).ok_or_else(|| {
-                CompareError::Corrupt(path.into(), format!("{}: mixed-role sample has no primary series", sample_key(s)))
+                CompareError::Corrupt(
+                    path.into(),
+                    format!("{}: mixed-role sample has no primary series", sample_key(s)),
+                )
             })?;
             if s.latency.count != primary.ops || primary.latency.count != primary.ops {
                 return Err(CompareError::Corrupt(
                     path.into(),
-                    format!("{}: primary latency count {} != primary ops {}", sample_key(s), s.latency.count, primary.ops),
+                    format!(
+                        "{}: primary latency count {} != primary ops {}",
+                        sample_key(s),
+                        s.latency.count,
+                        primary.ops
+                    ),
                 ));
             }
             let summed: u64 = s.roles.iter().map(|r| r.ops).sum();
             if summed != s.ops {
-                return Err(CompareError::Corrupt(path.into(), format!("{}: role ops {summed} != sample ops {}", sample_key(s), s.ops)));
+                return Err(CompareError::Corrupt(
+                    path.into(),
+                    format!(
+                        "{}: role ops {summed} != sample ops {}",
+                        sample_key(s),
+                        s.ops
+                    ),
+                ));
             }
             for role in &s.roles {
                 if role.latency.count != role.ops {
                     return Err(CompareError::Corrupt(
                         path.into(),
-                        format!("{}: role {} latency count {} != ops {}", sample_key(s), role.role, role.latency.count, role.ops),
+                        format!(
+                            "{}: role {} latency count {} != ops {}",
+                            sample_key(s),
+                            role.role,
+                            role.latency.count,
+                            role.ops
+                        ),
                     ));
                 }
             }
         }
         validate_histogram(path, &sample_key(s), "latency", &s.latency)?;
         for role in &s.roles {
-            validate_histogram(path, &sample_key(s), &format!("role {}", role.role), &role.latency)?;
+            validate_histogram(
+                path,
+                &sample_key(s),
+                &format!("role {}", role.role),
+                &role.latency,
+            )?;
         }
         if let Some(ttfr) = &s.ttfr {
             validate_histogram(path, &sample_key(s), "ttfr", ttfr)?;
@@ -199,20 +294,39 @@ pub fn load_report(path: &Path) -> Result<Report, CompareError> {
         if let Some(offered) = s.offered_ops_per_s
             && (!offered.is_finite() || offered <= 0.0)
         {
-            return Err(CompareError::Corrupt(path.into(), format!("{}: invalid offered rate {offered}", sample_key(s))));
+            return Err(CompareError::Corrupt(
+                path.into(),
+                format!("{}: invalid offered rate {offered}", sample_key(s)),
+            ));
         }
         if s.queue_wait.is_some() && s.offered_ops_per_s.is_none() {
-            return Err(CompareError::Corrupt(path.into(), format!("{}: queue_wait present without offered_ops_per_s", sample_key(s))));
+            return Err(CompareError::Corrupt(
+                path.into(),
+                format!(
+                    "{}: queue_wait present without offered_ops_per_s",
+                    sample_key(s)
+                ),
+            ));
         }
         if s.elapsed_ns == 0 {
-            return Err(CompareError::Corrupt(path.into(), format!("{}: zero elapsed time", sample_key(s))));
+            return Err(CompareError::Corrupt(
+                path.into(),
+                format!("{}: zero elapsed time", sample_key(s)),
+            ));
         }
         // Throughput is derived data: recompute it from ops and elapsed time instead of trusting the stored field.
         let recomputed = s.ops as f64 / (s.elapsed_ns as f64 / 1e9);
-        if !s.achieved_ops_per_s.is_finite() || (recomputed - s.achieved_ops_per_s).abs() > recomputed.abs() * 1e-6 {
+        if !s.achieved_ops_per_s.is_finite()
+            || (recomputed - s.achieved_ops_per_s).abs() > recomputed.abs() * 1e-6
+        {
             return Err(CompareError::Corrupt(
                 path.into(),
-                format!("{}: stored achieved_ops_per_s {} disagrees with ops/elapsed {}", sample_key(s), s.achieved_ops_per_s, recomputed),
+                format!(
+                    "{}: stored achieved_ops_per_s {} disagrees with ops/elapsed {}",
+                    sample_key(s),
+                    s.achieved_ops_per_s,
+                    recomputed
+                ),
             ));
         }
     }
@@ -225,13 +339,22 @@ pub struct Pair {
     pub candidate: Report,
 }
 
-fn pair_files(dir: &Path) -> Result<BTreeMap<u32, (Option<PathBuf>, Option<PathBuf>)>, CompareError> {
+fn pair_files(
+    dir: &Path,
+) -> Result<BTreeMap<u32, (Option<PathBuf>, Option<PathBuf>)>, CompareError> {
     let entries = std::fs::read_dir(dir).map_err(|_| CompareError::Missing(dir.into()))?;
     let mut map: BTreeMap<u32, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(rest) = name.strip_prefix("pair-").and_then(|r| r.strip_suffix(".json")) else { continue };
-        let Some((n, role)) = rest.split_once('-') else { continue };
+        let Some(rest) = name
+            .strip_prefix("pair-")
+            .and_then(|r| r.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let Some((n, role)) = rest.split_once('-') else {
+            continue;
+        };
         let Ok(n) = n.parse::<u32>() else { continue };
         let slot = map.entry(n).or_default();
         match role {
@@ -250,20 +373,38 @@ pub fn load_pairs(dir: &Path) -> Result<Vec<Pair>, CompareError> {
     }
     let mut pairs = Vec::new();
     for (n, (b, c)) in files {
-        let b = b.ok_or_else(|| CompareError::Missing(dir.join(format!("pair-{n:02}-baseline.json"))))?;
-        let c = c.ok_or_else(|| CompareError::Missing(dir.join(format!("pair-{n:02}-candidate.json"))))?;
+        let b =
+            b.ok_or_else(|| CompareError::Missing(dir.join(format!("pair-{n:02}-baseline.json"))))?;
+        let c = c.ok_or_else(|| {
+            CompareError::Missing(dir.join(format!("pair-{n:02}-candidate.json")))
+        })?;
         let baseline = load_report(&b)?;
         let candidate = load_report(&c)?;
         for (report, path, role) in [(&baseline, &b, "baseline"), (&candidate, &c, "candidate")] {
             match &report.manifest.pair {
                 Some(p) if p.role == role && p.pair_index == n => {}
                 Some(p) => {
-                    return Err(CompareError::Corrupt(path.clone(), format!("manifest says pair {} role {}, file name says pair {n} role {role}", p.pair_index, p.role)));
+                    return Err(CompareError::Corrupt(
+                        path.clone(),
+                        format!(
+                            "manifest says pair {} role {}, file name says pair {n} role {role}",
+                            p.pair_index, p.role
+                        ),
+                    ));
                 }
-                None => return Err(CompareError::Corrupt(path.clone(), "manifest has no pair info (not produced by `g07_compare run`)".into())),
+                None => {
+                    return Err(CompareError::Corrupt(
+                        path.clone(),
+                        "manifest has no pair info (not produced by `g07_compare run`)".into(),
+                    ));
+                }
             }
         }
-        pairs.push(Pair { index: n, baseline, candidate });
+        pairs.push(Pair {
+            index: n,
+            baseline,
+            candidate,
+        });
     }
     Ok(pairs)
 }
@@ -276,25 +417,64 @@ pub fn check_comparable(a: &Report, b: &Report, what: &str) -> Result<(), Compar
             .comparable
             .iter()
             .filter(|(k, v)| b.manifest.comparable.get(*k) != Some(v))
-            .map(|(k, v)| format!("{k}: '{v}' vs '{}'", b.manifest.comparable.get(k).cloned().unwrap_or_else(|| "<absent>".into())))
-            .chain(b.manifest.comparable.keys().filter(|k| !a.manifest.comparable.contains_key(*k)).map(|k| format!("{k}: <absent> vs present")))
+            .map(|(k, v)| {
+                format!(
+                    "{k}: '{v}' vs '{}'",
+                    b.manifest
+                        .comparable
+                        .get(k)
+                        .cloned()
+                        .unwrap_or_else(|| "<absent>".into())
+                )
+            })
+            .chain(
+                b.manifest
+                    .comparable
+                    .keys()
+                    .filter(|k| !a.manifest.comparable.contains_key(*k))
+                    .map(|k| format!("{k}: <absent> vs present")),
+            )
             .collect();
-        return Err(CompareError::Incomparable(format!("{what}: settings differ ({})", diff.join("; "))));
+        return Err(CompareError::Incomparable(format!(
+            "{what}: settings differ ({})",
+            diff.join("; ")
+        )));
     }
     let ka: BTreeMap<String, &Sample> = a.samples.iter().map(|s| (sample_key(s), s)).collect();
     let kb: BTreeMap<String, &Sample> = b.samples.iter().map(|s| (sample_key(s), s)).collect();
     if ka.keys().ne(kb.keys()) {
-        let only_a: Vec<_> = ka.keys().filter(|k| !kb.contains_key(*k)).take(3).cloned().collect();
-        let only_b: Vec<_> = kb.keys().filter(|k| !ka.contains_key(*k)).take(3).cloned().collect();
-        return Err(CompareError::Incomparable(format!("{what}: different workload sets (first only-left {only_a:?}, only-right {only_b:?})")));
+        let only_a: Vec<_> = ka
+            .keys()
+            .filter(|k| !kb.contains_key(*k))
+            .take(3)
+            .cloned()
+            .collect();
+        let only_b: Vec<_> = kb
+            .keys()
+            .filter(|k| !ka.contains_key(*k))
+            .take(3)
+            .cloned()
+            .collect();
+        return Err(CompareError::Incomparable(format!(
+            "{what}: different workload sets (first only-left {only_a:?}, only-right {only_b:?})"
+        )));
     }
     for (k, sa) in &ka {
         let sb = kb[k];
-        if sa.ops != sb.ops || sa.threads != sb.threads || sa.contract != sb.contract || sa.seed != sb.seed {
-            return Err(CompareError::Incomparable(format!("{what}: {k} ran with different ops/threads/seed/contract")));
+        if sa.ops != sb.ops
+            || sa.threads != sb.threads
+            || sa.contract != sb.contract
+            || sa.seed != sb.seed
+        {
+            return Err(CompareError::Incomparable(format!(
+                "{what}: {k} ran with different ops/threads/seed/contract"
+            )));
         }
         if sa.checksum.observed != sb.checksum.observed {
-            return Err(CompareError::ChecksumMismatch(format!("{what}: {k} produced different results ({} vs {})", sa.checksum.observed, sb.checksum.observed)));
+            return Err(CompareError::ChecksumMismatch(format!(
+                "{what}: {k} produced different results ({} vs {})",
+                sa.checksum.observed, sb.checksum.observed
+            )));
         }
     }
     Ok(())
@@ -310,7 +490,11 @@ pub fn median(values: &mut [f64]) -> f64 {
     if n == 0 {
         return f64::NAN;
     }
-    if n % 2 == 1 { values[n / 2] } else { (values[n / 2 - 1] + values[n / 2]) / 2.0 }
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) / 2.0
+    }
 }
 
 /// 95% percentile bootstrap interval of the median of `ratios`, resampling pairs.
@@ -400,8 +584,14 @@ fn metric(
 ) -> MetricResult {
     if let Some(why) = refusal {
         return MetricResult {
-            metric: name.into(), ratios: vec![], median_ratio: None, ci95: None, baseline_median: None, candidate_median: None,
-            verdict: "refused".into(), note: why,
+            metric: name.into(),
+            ratios: vec![],
+            median_ratio: None,
+            ci95: None,
+            baseline_median: None,
+            candidate_median: None,
+            verdict: "refused".into(),
+            note: why,
         };
     }
     let ratios: Vec<f64> = base.iter().zip(&cand).map(|(b, c)| c / b).collect();
@@ -411,24 +601,51 @@ fn metric(
     let (mut b, mut c) = (base.clone(), cand.clone());
     let (bm, cm) = (median(&mut b), median(&mut c));
     // Orient so that `worse` > 1: higher latency, or lower throughput.
-    let (worse_med, worse_lo, worse_hi) = if higher_is_better { (1.0 / med, 1.0 / ci.1, 1.0 / ci.0) } else { (med, ci.0, ci.1) };
+    let (worse_med, worse_lo, worse_hi) = if higher_is_better {
+        (1.0 / med, 1.0 / ci.1, 1.0 / ci.0)
+    } else {
+        (med, ci.0, ci.1)
+    };
     let verdict = if worse_med > 1.0 + threshold {
-        if worse_lo > 1.0 { "regression" } else { "review" }
+        if worse_lo > 1.0 {
+            "regression"
+        } else {
+            "review"
+        }
     } else if worse_med < 1.0 - threshold && worse_hi < 1.0 {
         "improvement"
     } else {
         "no_change"
     };
     let note = match (verdict, allowed) {
-        (_, false) => "no claim: fewer than the required pairs, a self-comparison, or a non-release/quick run".to_string(),
-        ("regression", _) => format!("worse by {:.1}% (CI excludes no-change); beyond the {:.0}% review threshold", (worse_med - 1.0) * 100.0, threshold * 100.0),
-        ("review", _) => format!("median worse by {:.1}% but the CI spans no-change; investigate, do not claim", (worse_med - 1.0) * 100.0),
-        ("improvement", _) => format!("better by {:.1}% with CI excluding no-change", (1.0 - worse_med) * 100.0),
+        (_, false) => {
+            "no claim: fewer than the required pairs, a self-comparison, or a non-release/quick run"
+                .to_string()
+        }
+        ("regression", _) => format!(
+            "worse by {:.1}% (CI excludes no-change); beyond the {:.0}% review threshold",
+            (worse_med - 1.0) * 100.0,
+            threshold * 100.0
+        ),
+        ("review", _) => format!(
+            "median worse by {:.1}% but the CI spans no-change; investigate, do not claim",
+            (worse_med - 1.0) * 100.0
+        ),
+        ("improvement", _) => format!(
+            "better by {:.1}% with CI excluding no-change",
+            (1.0 - worse_med) * 100.0
+        ),
         _ => "within the review threshold".to_string(),
     };
     MetricResult {
-        metric: name.into(), ratios, median_ratio: Some(med), ci95: Some(ci), baseline_median: Some(bm), candidate_median: Some(cm),
-        verdict: verdict.into(), note,
+        metric: name.into(),
+        ratios,
+        median_ratio: Some(med),
+        ci95: Some(ci),
+        baseline_median: Some(bm),
+        candidate_median: Some(cm),
+        verdict: verdict.into(),
+        note,
     }
 }
 
@@ -455,8 +672,16 @@ fn context_metric(name: &str, base: Vec<f64>, cand: Vec<f64>, note: String) -> M
 fn request_metrics(b: &[&Sample], c: &[&Sample], allowed: bool, seed: u64) -> Vec<MetricResult> {
     let mut out = Vec::new();
     let histograms: [(&str, fn(&Sample) -> Option<&Histogram>, &str); 2] = [
-        ("ttfr", |s| s.ttfr.as_ref(), "a run has no observable first row"),
-        ("queue_wait", |s| s.queue_wait.as_ref(), "a run is closed-loop (no --pace)"),
+        (
+            "ttfr",
+            |s| s.ttfr.as_ref(),
+            "a run has no observable first row",
+        ),
+        (
+            "queue_wait",
+            |s| s.queue_wait.as_ref(),
+            "a run is closed-loop (no --pace)",
+        ),
     ];
     for (label, pick, absent) in histograms {
         let base: Vec<Option<&Histogram>> = b.iter().map(|s| pick(s)).collect();
@@ -467,17 +692,49 @@ fn request_metrics(b: &[&Sample], c: &[&Sample], allowed: bool, seed: u64) -> Ve
                 base.iter().copied().collect::<Option<Vec<_>>>(),
                 cand.iter().copied().collect::<Option<Vec<_>>>(),
             ) else {
-                out.push(metric(&name, vec![], vec![], false, 0.0, allowed, Some(absent.to_string()), seed));
+                out.push(metric(
+                    &name,
+                    vec![],
+                    vec![],
+                    false,
+                    0.0,
+                    allowed,
+                    Some(absent.to_string()),
+                    seed,
+                ));
                 continue;
             };
-            let fewest = base.iter().chain(cand.iter()).map(|h| h.count).min().unwrap_or(0);
-            let values = |side: &[&Histogram]| -> Vec<f64> { side.iter().map(|h| hist_stat(h, which)).collect() };
+            let fewest = base
+                .iter()
+                .chain(cand.iter())
+                .map(|h| h.count)
+                .min()
+                .unwrap_or(0);
+            let values = |side: &[&Histogram]| -> Vec<f64> {
+                side.iter().map(|h| hist_stat(h, which)).collect()
+            };
             let (base, cand) = (values(&base), values(&cand));
             if which == "p99" && fewest < MIN_P99_SAMPLES {
-                let why = format!("p99 refused: only {fewest} observations per run (< {MIN_P99_SAMPLES})");
-                out.push(metric(&name, vec![], vec![], false, 0.0, allowed, Some(why), seed));
+                let why = format!(
+                    "p99 refused: only {fewest} observations per run (< {MIN_P99_SAMPLES})"
+                );
+                out.push(metric(
+                    &name,
+                    vec![],
+                    vec![],
+                    false,
+                    0.0,
+                    allowed,
+                    Some(why),
+                    seed,
+                ));
             } else if base.iter().any(|v| *v == 0.0) {
-                out.push(context_metric(&name, base, cand, format!("{fewest} observations per run; zero baseline, no ratio")));
+                out.push(context_metric(
+                    &name,
+                    base,
+                    cand,
+                    format!("{fewest} observations per run; zero baseline, no ratio"),
+                ));
             } else {
                 let mut m = metric(&name, base, cand, false, P99_THRESHOLD, allowed, None, seed);
                 if m.verdict == "regression" || m.verdict == "review" {
@@ -488,10 +745,22 @@ fn request_metrics(b: &[&Sample], c: &[&Sample], allowed: bool, seed: u64) -> Ve
             }
         }
     }
-    let rate = |side: &[&Sample]| -> Option<Vec<f64>> { side.iter().map(|s| s.offered_ops_per_s).collect() };
+    let rate = |side: &[&Sample]| -> Option<Vec<f64>> {
+        side.iter().map(|s| s.offered_ops_per_s).collect()
+    };
     match (rate(b), rate(c)) {
-        (Some(base), Some(cand)) => out.push(context_metric("offered_ops_per_s", base, cand, "paced target rate".into())),
-        _ => out.push(context_metric("offered_ops_per_s", vec![], vec![], "refused: a run is closed-loop (no --pace)".into())),
+        (Some(base), Some(cand)) => out.push(context_metric(
+            "offered_ops_per_s",
+            base,
+            cand,
+            "paced target rate".into(),
+        )),
+        _ => out.push(context_metric(
+            "offered_ops_per_s",
+            vec![],
+            vec![],
+            "refused: a run is closed-loop (no --pace)".into(),
+        )),
     }
     out.push(context_metric(
         "achieved_ops_per_s",
@@ -504,46 +773,83 @@ fn request_metrics(b: &[&Sample], c: &[&Sample], allowed: bool, seed: u64) -> Ve
         "errors",
         b.iter().map(|s| s.errors as f64).collect(),
         c.iter().map(|s| s.errors as f64).collect(),
-        format!("total errors across pairs: baseline {}, candidate {}", total(b), total(c)),
+        format!(
+            "total errors across pairs: baseline {}, candidate {}",
+            total(b),
+            total(c)
+        ),
     ));
     out
 }
 
 /// What a report was built from: revision, dirty-diff hash and overlay identity.
 fn identity(r: &Report) -> String {
-    let o = r.manifest.source.overlay.as_ref().map(|v| v.to_string()).unwrap_or_default();
-    format!("{}+{}+{}", r.manifest.source.revision, r.manifest.source.dirty_diff_sha256, o)
+    let o = r
+        .manifest
+        .source
+        .overlay
+        .as_ref()
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    format!(
+        "{}+{}+{}",
+        r.manifest.source.revision, r.manifest.source.dirty_diff_sha256, o
+    )
 }
 
 /// Pairing rules a comparative claim rests on (ROADMAP.md#performance). Returns `(baseline, candidate)` identities.
-fn check_pairing(pairs: &[Pair], exploratory: bool) -> Result<(String, String, Vec<String>), CompareError> {
+fn check_pairing(
+    pairs: &[Pair],
+    exploratory: bool,
+) -> Result<(String, String, Vec<String>), CompareError> {
     let mut soft = Vec::new();
     for p in pairs {
         let (Some(b), Some(c)) = (&p.baseline.manifest.pair, &p.candidate.manifest.pair) else {
-            return Err(CompareError::Incomparable(format!("pair {}: missing pair info", p.index)));
+            return Err(CompareError::Incomparable(format!(
+                "pair {}: missing pair info",
+                p.index
+            )));
         };
         if b.order > 1 || c.order > 1 || b.order == c.order {
-            return Err(CompareError::Incomparable(format!("pair {}: orders must be 0 and 1, got baseline {} candidate {}", p.index, b.order, c.order)));
+            return Err(CompareError::Incomparable(format!(
+                "pair {}: orders must be 0 and 1, got baseline {} candidate {}",
+                p.index, b.order, c.order
+            )));
         }
     }
     for w in pairs.windows(2) {
-        let (a, b) = (w[0].baseline.manifest.pair.as_ref().unwrap(), w[1].baseline.manifest.pair.as_ref().unwrap());
+        let (a, b) = (
+            w[0].baseline.manifest.pair.as_ref().unwrap(),
+            w[1].baseline.manifest.pair.as_ref().unwrap(),
+        );
         if a.order == b.order {
-            return Err(CompareError::Incomparable(format!("pairs {} and {} ran baseline in the same position: order must alternate across pairs", w[0].index, w[1].index)));
+            return Err(CompareError::Incomparable(format!(
+                "pairs {} and {} ran baseline in the same position: order must alternate across pairs",
+                w[0].index, w[1].index
+            )));
         }
     }
     let bid = identity(&pairs[0].baseline);
     let cid = identity(&pairs[0].candidate);
     for p in pairs {
         if identity(&p.baseline) != bid {
-            return Err(CompareError::Incomparable(format!("pair {} baseline was built from a different revision than pair {}", p.index, pairs[0].index)));
+            return Err(CompareError::Incomparable(format!(
+                "pair {} baseline was built from a different revision than pair {}",
+                p.index, pairs[0].index
+            )));
         }
         if identity(&p.candidate) != cid {
-            return Err(CompareError::Incomparable(format!("pair {} candidate was built from a different revision than pair {}", p.index, pairs[0].index)));
+            return Err(CompareError::Incomparable(format!(
+                "pair {} candidate was built from a different revision than pair {}",
+                p.index, pairs[0].index
+            )));
         }
         for r in [&p.baseline, &p.candidate] {
             if r.manifest.profile != "release" {
-                soft.push(format!("pair {} profile is '{}', not release", p.index, r.manifest.profile));
+                soft.push(format!(
+                    "pair {} profile is '{}', not release",
+                    p.index, r.manifest.profile
+                ));
             }
             if r.manifest.quick {
                 soft.push(format!("pair {} was a --quick run", p.index));
@@ -551,14 +857,20 @@ fn check_pairing(pairs: &[Pair], exploratory: bool) -> Result<(String, String, V
         }
     }
     if !exploratory && !soft.is_empty() {
-        return Err(CompareError::Incomparable(format!("a claim needs release, non-quick runs: {}", soft.join("; "))));
+        return Err(CompareError::Incomparable(format!(
+            "a claim needs release, non-quick runs: {}",
+            soft.join("; ")
+        )));
     }
     Ok((bid, cid, soft))
 }
 
 pub fn compare(pairs: &[Pair], exploratory: bool) -> Result<Comparison, CompareError> {
     if pairs.len() < MIN_PAIRS && !exploratory {
-        return Err(CompareError::InsufficientPairs { found: pairs.len(), required: MIN_PAIRS });
+        return Err(CompareError::InsufficientPairs {
+            found: pairs.len(),
+            required: MIN_PAIRS,
+        });
     }
     let (bid, cid, soft) = check_pairing(pairs, exploratory)?;
     let self_comparison = bid == cid;
@@ -566,33 +878,69 @@ pub fn compare(pairs: &[Pair], exploratory: bool) -> Result<Comparison, CompareE
     // Every report must be comparable to the first baseline, and each pair's two sides to each other.
     let anchor = &pairs[0].baseline;
     for p in pairs {
-        check_comparable(anchor, &p.baseline, &format!("pair {} baseline vs pair {} baseline", pairs[0].index, p.index))?;
-        check_comparable(&p.baseline, &p.candidate, &format!("pair {} baseline vs candidate", p.index))?;
+        check_comparable(
+            anchor,
+            &p.baseline,
+            &format!(
+                "pair {} baseline vs pair {} baseline",
+                pairs[0].index, p.index
+            ),
+        )?;
+        check_comparable(
+            &p.baseline,
+            &p.candidate,
+            &format!("pair {} baseline vs candidate", p.index),
+        )?;
     }
     let mut workloads = Vec::new();
     let mut credible = Vec::new();
     for (n, s0) in anchor.samples.iter().enumerate() {
         let key = sample_key(s0);
         fn find<'a>(r: &'a Report, key: &str) -> &'a Sample {
-            r.samples.iter().find(|s| sample_key(s) == key).expect("checked comparable")
+            r.samples
+                .iter()
+                .find(|s| sample_key(s) == key)
+                .expect("checked comparable")
         }
         let b: Vec<&Sample> = pairs.iter().map(|p| find(&p.baseline, &key)).collect();
         let c: Vec<&Sample> = pairs.iter().map(|p| find(&p.candidate, &key)).collect();
-        let min_n = b.iter().chain(c.iter()).map(|s| s.latency.count).min().unwrap_or(0);
+        let min_n = b
+            .iter()
+            .chain(c.iter())
+            .map(|s| s.latency.count)
+            .min()
+            .unwrap_or(0);
         let seed = 0x6A07 + n as u64;
         let mut metrics = vec![metric(
             "throughput_ops_per_s",
-            b.iter().map(|s| s.ops as f64 / (s.elapsed_ns as f64 / 1e9)).collect(),
-            c.iter().map(|s| s.ops as f64 / (s.elapsed_ns as f64 / 1e9)).collect(),
-            true, THROUGHPUT_THRESHOLD, claim_allowed, None, seed,
+            b.iter()
+                .map(|s| s.ops as f64 / (s.elapsed_ns as f64 / 1e9))
+                .collect(),
+            c.iter()
+                .map(|s| s.ops as f64 / (s.elapsed_ns as f64 / 1e9))
+                .collect(),
+            true,
+            THROUGHPUT_THRESHOLD,
+            claim_allowed,
+            None,
+            seed,
         )];
-        for (which, threshold, is_claim) in [("p50", 0.10, false), ("p95", 0.10, false), ("p99", P99_THRESHOLD, true), ("max", P99_THRESHOLD, false)] {
+        for (which, threshold, is_claim) in [
+            ("p50", 0.10, false),
+            ("p95", 0.10, false),
+            ("p99", P99_THRESHOLD, true),
+            ("max", P99_THRESHOLD, false),
+        ] {
             let refusal = (which == "p99" && min_n < MIN_P99_SAMPLES).then(|| format!("p99 refused: only {min_n} requests per run (< {MIN_P99_SAMPLES}); the tail rests on fewer than 10 observations"));
             let mut m = metric(
                 &format!("latency_{which}_ns"),
                 b.iter().map(|s| hist_stat(&s.latency, which)).collect(),
                 c.iter().map(|s| hist_stat(&s.latency, which)).collect(),
-                false, threshold, claim_allowed, refusal, seed + 1,
+                false,
+                threshold,
+                claim_allowed,
+                refusal,
+                seed + 1,
             );
             if !is_claim && which != "p99" && m.verdict != "refused" {
                 // Reported for context; only throughput and p99 carry review thresholds in ROADMAP.md.
@@ -605,27 +953,57 @@ pub fn compare(pairs: &[Pair], exploratory: bool) -> Result<Comparison, CompareE
         }
         metrics.extend(request_metrics(&b, &c, claim_allowed, seed + 2));
         for m in &metrics {
-            if m.verdict == "regression" && claim_allowed && (m.metric == "throughput_ops_per_s" || m.metric == "latency_p99_ns") {
+            if m.verdict == "regression"
+                && claim_allowed
+                && (m.metric == "throughput_ops_per_s" || m.metric == "latency_p99_ns")
+            {
                 credible.push(format!("{key}: {} {}", m.metric, m.note));
             }
         }
-        workloads.push(WorkloadResult { key, pairs: pairs.len(), requests_per_run: min_n, metrics });
+        workloads.push(WorkloadResult {
+            key,
+            pairs: pairs.len(),
+            requests_per_run: min_n,
+            metrics,
+        });
     }
-    Ok(Comparison { pairs: pairs.len(), claim_allowed, kind: if self_comparison { "self_comparison" } else { "revision_comparison" }.into(), baseline_identity: bid, candidate_identity: cid, workloads, credible_regressions: credible })
+    Ok(Comparison {
+        pairs: pairs.len(),
+        claim_allowed,
+        kind: if self_comparison {
+            "self_comparison"
+        } else {
+            "revision_comparison"
+        }
+        .into(),
+        baseline_identity: bid,
+        candidate_identity: cid,
+        workloads,
+        credible_regressions: credible,
+    })
 }
 
 pub fn render(c: &Comparison) -> String {
     let mut out = format!(
         "paired runs: {} ({})\nthresholds: throughput {:.0}%, p99 {:.0}%; bootstrap {} rounds over pairs; p99 refused below {} requests per run\n\n",
         c.pairs,
-        if c.kind == "self_comparison" { "SELF-COMPARISON of identical builds: pipeline check, no regression claim" } else if c.claim_allowed { "claim allowed" } else { "EXPLORATORY: no claim" },
+        if c.kind == "self_comparison" {
+            "SELF-COMPARISON of identical builds: pipeline check, no regression claim"
+        } else if c.claim_allowed {
+            "claim allowed"
+        } else {
+            "EXPLORATORY: no claim"
+        },
         THROUGHPUT_THRESHOLD * 100.0,
         P99_THRESHOLD * 100.0,
         BOOTSTRAP_ROUNDS,
         MIN_P99_SAMPLES
     );
     for w in &c.workloads {
-        out.push_str(&format!("{}  (requests per run: {})\n", w.key, w.requests_per_run));
+        out.push_str(&format!(
+            "{}  (requests per run: {})\n",
+            w.key, w.requests_per_run
+        ));
         for m in &w.metrics {
             match (m.median_ratio, m.ci95) {
                 (Some(r), Some((lo, hi))) => out.push_str(&format!(
@@ -657,7 +1035,9 @@ pub mod testing {
     use crate::alloc::ThreadAlloc;
 
     pub fn sample(workload: &str, base_ns: u64, ops: u64, jitter: u64) -> Sample {
-        let raw: Vec<u64> = (0..ops).map(|i| base_ns + (i * 7919 + jitter) % (base_ns / 4 + 1)).collect();
+        let raw: Vec<u64> = (0..ops)
+            .map(|i| base_ns + (i * 7919 + jitter) % (base_ns / 4 + 1))
+            .collect();
         let elapsed: u64 = raw.iter().sum();
         Sample {
             layer: Layer::Session,
@@ -674,7 +1054,13 @@ pub mod testing {
             copied: None,
             high_water: Some(1),
             retained: Some(0),
-            alloc_threads: Some(vec![ThreadAlloc { slot: 0, role: "harness".into(), allocs: 1, bytes: 1, frees: 0 }]),
+            alloc_threads: Some(vec![ThreadAlloc {
+                slot: 0,
+                role: "harness".into(),
+                allocs: 1,
+                bytes: 1,
+                frees: 0,
+            }]),
             latency: Histogram::from_ns(raw),
             roles: Vec::new(),
             ttfr: None,
@@ -694,7 +1080,11 @@ pub mod testing {
                 read_back: vec!["isolation".into()],
                 not_read_back: BTreeMap::new(),
             },
-            checksum: Checksum { expected: "00ff".into(), observed: "00ff".into(), ok: true },
+            checksum: Checksum {
+                expected: "00ff".into(),
+                observed: "00ff".into(),
+                ok: true,
+            },
             notes: vec![],
             unavailable: BTreeMap::new(),
         }
@@ -709,9 +1099,23 @@ pub mod testing {
             kind: REPORT_KIND.into(),
             manifest: Manifest {
                 tool: "test".into(),
-                source: SourceInfo { revision: role.into(), dirty: "false".into(), dirty_diff_sha256: String::new(), overlay: None },
-                tnswire: WireSourceInfo { present: false, revision: String::new(), dirty: "unknown".into(), patch_sha256: String::new() },
-                harness: HarnessSourceInfo { revision: "test".into(), dirty: "false".into(), diff_sha256: String::new() },
+                source: SourceInfo {
+                    revision: role.into(),
+                    dirty: "false".into(),
+                    dirty_diff_sha256: String::new(),
+                    overlay: None,
+                },
+                tnswire: WireSourceInfo {
+                    present: false,
+                    revision: String::new(),
+                    dirty: "unknown".into(),
+                    patch_sha256: String::new(),
+                },
+                harness: HarnessSourceInfo {
+                    revision: "test".into(),
+                    dirty: "false".into(),
+                    diff_sha256: String::new(),
+                },
                 rustc: "rustc test".into(),
                 profile: "release".into(),
                 opt_level: "3".into(),
@@ -720,11 +1124,20 @@ pub mod testing {
                 features: String::new(),
                 allocator: "system".into(),
                 host: HostInfo {
-                    os: "test".into(), arch: "test".into(), family: "test".into(),
-                    cpu_model: Opt::none("test"), logical_cpus: Opt::none("test"), ram_bytes: Opt::none("test"),
-                    os_version: Opt::none("test"), os_build: Opt::none("test"), machine_model: Opt::none("test"),
-                    filesystem: Opt::none("test"), device: Opt::none("test"), power_policy: Opt::none("test"),
-                    available_ram_bytes: Opt::none("test"), background: BTreeMap::new(),
+                    os: "test".into(),
+                    arch: "test".into(),
+                    family: "test".into(),
+                    cpu_model: Opt::none("test"),
+                    logical_cpus: Opt::none("test"),
+                    ram_bytes: Opt::none("test"),
+                    os_version: Opt::none("test"),
+                    os_build: Opt::none("test"),
+                    machine_model: Opt::none("test"),
+                    filesystem: Opt::none("test"),
+                    device: Opt::none("test"),
+                    power_policy: Opt::none("test"),
+                    available_ram_bytes: Opt::none("test"),
+                    background: BTreeMap::new(),
                 },
                 seed: 1,
                 datasets: vec![],
@@ -732,7 +1145,11 @@ pub mod testing {
                 quick: false,
                 timer_overhead_ns: 30,
                 comparable,
-                pair: Some(PairInfo { pair_index: pair, role: role.into(), order }),
+                pair: Some(PairInfo {
+                    pair_index: pair,
+                    role: role.into(),
+                    order,
+                }),
                 build: BTreeMap::new(),
             },
             grid: vec![],
@@ -746,15 +1163,35 @@ pub mod testing {
 
     pub fn write(dir: &Path, r: &Report) {
         let p = r.manifest.pair.as_ref().unwrap();
-        std::fs::write(dir.join(format!("pair-{:02}-{}.json", p.pair_index, p.role)), r.to_json()).unwrap();
+        std::fs::write(
+            dir.join(format!("pair-{:02}-{}.json", p.pair_index, p.role)),
+            r.to_json(),
+        )
+        .unwrap();
     }
 
     /// `pairs` alternating pairs where the candidate's request time is `slowdown` times the baseline's.
     pub fn write_pairs(dir: &Path, pairs: u32, slowdown: f64, ops: u64) {
         for i in 0..pairs {
             let jitter = i as u64 * 13;
-            write(dir, &report("baseline", i, (i % 2) as u8, vec![sample("pk_read", 10_000, ops, jitter)]));
-            write(dir, &report("candidate", i, ((i + 1) % 2) as u8, vec![sample("pk_read", (10_000.0 * slowdown) as u64, ops, jitter)]));
+            write(
+                dir,
+                &report(
+                    "baseline",
+                    i,
+                    (i % 2) as u8,
+                    vec![sample("pk_read", 10_000, ops, jitter)],
+                ),
+            );
+            write(
+                dir,
+                &report(
+                    "candidate",
+                    i,
+                    ((i + 1) % 2) as u8,
+                    vec![sample("pk_read", (10_000.0 * slowdown) as u64, ops, jitter)],
+                ),
+            );
         }
     }
 }
@@ -774,16 +1211,34 @@ mod tests {
         write_pairs(d.path(), 6, 1.2, 2_000);
         let c = compare(&load_pairs(d.path()).unwrap(), false).unwrap();
         assert!(c.claim_allowed);
-        assert!(c.credible_regressions.iter().any(|r| r.contains("throughput")), "{:?}", c.credible_regressions);
-        assert!(c.credible_regressions.iter().any(|r| r.contains("p99")), "{:?}", c.credible_regressions);
+        assert!(
+            c.credible_regressions
+                .iter()
+                .any(|r| r.contains("throughput")),
+            "{:?}",
+            c.credible_regressions
+        );
+        assert!(
+            c.credible_regressions.iter().any(|r| r.contains("p99")),
+            "{:?}",
+            c.credible_regressions
+        );
     }
 
     #[test]
     fn identical_revisions_are_a_labelled_self_comparison_without_claim() {
         let d = tmp();
         for i in 0..5u32 {
-            for (role, order) in [("baseline", (i % 2) as u8), ("candidate", ((i + 1) % 2) as u8)] {
-                let mut r = report(role, i, order, vec![sample("pk_read", 10_000, 2_000, i as u64 * 13)]);
+            for (role, order) in [
+                ("baseline", (i % 2) as u8),
+                ("candidate", ((i + 1) % 2) as u8),
+            ] {
+                let mut r = report(
+                    role,
+                    i,
+                    order,
+                    vec![sample("pk_read", 10_000, 2_000, i as u64 * 13)],
+                );
                 r.manifest.source.revision = "same".into();
                 r.seal();
                 write(d.path(), &r);
@@ -799,7 +1254,10 @@ mod tests {
     fn reports_first_row_queue_wait_rates_and_errors() {
         let d = tmp();
         for i in 0..5u32 {
-            for (role, order) in [("baseline", (i % 2) as u8), ("candidate", ((i + 1) % 2) as u8)] {
+            for (role, order) in [
+                ("baseline", (i % 2) as u8),
+                ("candidate", ((i + 1) % 2) as u8),
+            ] {
                 let mut s = sample("pk_read", 10_000, 2_000, u64::from(i) * 13);
                 s.ttfr = Some(Histogram::from_ns(vec![500; 2_000]));
                 s.queue_wait = Some(Histogram::from_ns(vec![0; 2_000]));
@@ -809,7 +1267,13 @@ mod tests {
         }
         let c = compare(&load_pairs(d.path()).unwrap(), false).unwrap();
         let text = render(&c);
-        for name in ["ttfr_p50_ns", "queue_wait_p99_ns", "offered_ops_per_s", "achieved_ops_per_s", "errors"] {
+        for name in [
+            "ttfr_p50_ns",
+            "queue_wait_p99_ns",
+            "offered_ops_per_s",
+            "achieved_ops_per_s",
+            "errors",
+        ] {
             assert!(text.contains(name), "{name}: {text}");
         }
     }
@@ -818,11 +1282,22 @@ mod tests {
     fn refuses_pairs_that_do_not_alternate_order() {
         let d = tmp();
         for i in 0..5u32 {
-            write(d.path(), &report("baseline", i, 0, vec![sample("pk_read", 10_000, 2_000, 0)]));
-            write(d.path(), &report("candidate", i, 1, vec![sample("pk_read", 10_000, 2_000, 0)]));
+            write(
+                d.path(),
+                &report("baseline", i, 0, vec![sample("pk_read", 10_000, 2_000, 0)]),
+            );
+            write(
+                d.path(),
+                &report("candidate", i, 1, vec![sample("pk_read", 10_000, 2_000, 0)]),
+            );
         }
-        let err = compare(&load_pairs(d.path()).unwrap(), false).err().unwrap();
-        assert!(matches!(err, CompareError::Incomparable(ref w) if w.contains("alternate")), "{err}");
+        let err = compare(&load_pairs(d.path()).unwrap(), false)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, CompareError::Incomparable(ref w) if w.contains("alternate")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -838,11 +1313,19 @@ mod tests {
             .collect();
         assert!(bad.is_empty(), "{}", render(&c));
         for name in ["throughput_ops_per_s", "latency_p50_ns", "latency_p99_ns"] {
-            let m = c.workloads[0].metrics.iter().find(|m| m.metric == name).unwrap();
+            let m = c.workloads[0]
+                .metrics
+                .iter()
+                .find(|m| m.metric == name)
+                .unwrap();
             assert_eq!(m.verdict, "no_change", "{name}: {}", render(&c));
         }
         for name in ["ttfr_p50_ns", "queue_wait_p50_ns"] {
-            let m = c.workloads[0].metrics.iter().find(|m| m.metric == name).unwrap();
+            let m = c.workloads[0]
+                .metrics
+                .iter()
+                .find(|m| m.metric == name)
+                .unwrap();
             assert_eq!(m.verdict, "refused", "{name}: {}", render(&c));
         }
     }
@@ -852,7 +1335,11 @@ mod tests {
         let d = tmp();
         write_pairs(d.path(), 5, 1.5, 100);
         let c = compare(&load_pairs(d.path()).unwrap(), false).unwrap();
-        let p99 = c.workloads[0].metrics.iter().find(|m| m.metric == "latency_p99_ns").unwrap();
+        let p99 = c.workloads[0]
+            .metrics
+            .iter()
+            .find(|m| m.metric == "latency_p99_ns")
+            .unwrap();
         assert_eq!(p99.verdict, "refused");
         assert!(p99.note.contains("only 100 requests"));
     }
@@ -862,7 +1349,16 @@ mod tests {
         let d = tmp();
         write_pairs(d.path(), 4, 1.5, 2_000);
         let err = compare(&load_pairs(d.path()).unwrap(), false).unwrap_err();
-        assert!(matches!(err, CompareError::InsufficientPairs { found: 4, required: 5 }), "{err}");
+        assert!(
+            matches!(
+                err,
+                CompareError::InsufficientPairs {
+                    found: 4,
+                    required: 5
+                }
+            ),
+            "{err}"
+        );
         assert_eq!(err.exit_code(), 3);
         let c = compare(&load_pairs(d.path()).unwrap(), true).unwrap();
         assert!(!c.claim_allowed);
@@ -875,15 +1371,24 @@ mod tests {
         write_pairs(d.path(), 5, 1.0, 2_000);
         std::fs::remove_file(d.path().join("pair-03-candidate.json")).unwrap();
         let err = load_pairs(d.path()).err().unwrap();
-        assert!(matches!(err, CompareError::Missing(ref p) if p.ends_with("pair-03-candidate.json")), "{err}");
+        assert!(
+            matches!(err, CompareError::Missing(ref p) if p.ends_with("pair-03-candidate.json")),
+            "{err}"
+        );
         assert_eq!(err.exit_code(), 2);
     }
 
     #[test]
     fn empty_directory_is_missing() {
         let d = tmp();
-        assert!(matches!(load_pairs(d.path()).err().unwrap(), CompareError::Missing(_)));
-        assert!(matches!(load_pairs(&d.path().join("nope")).err().unwrap(), CompareError::Missing(_)));
+        assert!(matches!(
+            load_pairs(d.path()).err().unwrap(),
+            CompareError::Missing(_)
+        ));
+        assert!(matches!(
+            load_pairs(&d.path().join("nope")).err().unwrap(),
+            CompareError::Missing(_)
+        ));
     }
 
     #[test]
@@ -894,13 +1399,19 @@ mod tests {
         let original = std::fs::read_to_string(&victim).unwrap();
         // Truncated file
         std::fs::write(&victim, &original[..original.len() / 2]).unwrap();
-        assert!(matches!(load_pairs(d.path()).err().unwrap(), CompareError::Corrupt(..)));
+        assert!(matches!(
+            load_pairs(d.path()).err().unwrap(),
+            CompareError::Corrupt(..)
+        ));
         // Edited number: JSON stays valid, digest no longer matches
         let tampered = original.replacen("\"ops\": 2000", "\"ops\": 2001", 1);
         assert_ne!(tampered, original);
         std::fs::write(&victim, tampered).unwrap();
         let err = load_pairs(d.path()).err().unwrap();
-        assert!(matches!(err, CompareError::Corrupt(_, ref why) if why.contains("digest")), "{err}");
+        assert!(
+            matches!(err, CompareError::Corrupt(_, ref why) if why.contains("digest")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -908,17 +1419,36 @@ mod tests {
         let d = tmp();
         write_pairs(d.path(), 5, 1.0, 2_000);
         let victim = d.path().join("pair-00-candidate.json");
-        let text = std::fs::read_to_string(&victim).unwrap().replacen("\"schema_version\": 1", "\"schema_version\": 99", 1);
+        let text = std::fs::read_to_string(&victim).unwrap().replacen(
+            "\"schema_version\": 1",
+            "\"schema_version\": 99",
+            1,
+        );
         std::fs::write(&victim, text).unwrap();
         let err = load_pairs(d.path()).err().unwrap();
-        assert!(matches!(err, CompareError::SchemaMismatch { found: 99, expected: 1, .. }), "{err}");
+        assert!(
+            matches!(
+                err,
+                CompareError::SchemaMismatch {
+                    found: 99,
+                    expected: 1,
+                    ..
+                }
+            ),
+            "{err}"
+        );
     }
 
     #[test]
     fn failed_checksum_is_an_error() {
         let d = tmp();
         write_pairs(d.path(), 5, 1.0, 2_000);
-        let mut bad = report("candidate", 2, 1, vec![sample("pk_read", 10_000, 2_000, 26)]);
+        let mut bad = report(
+            "candidate",
+            2,
+            1,
+            vec![sample("pk_read", 10_000, 2_000, 26)],
+        );
         bad.samples[0].checksum.observed = "dead".into();
         bad.samples[0].checksum.ok = false;
         bad.seal();
@@ -931,48 +1461,97 @@ mod tests {
     fn different_results_between_builds_are_a_checksum_mismatch() {
         let d = tmp();
         write_pairs(d.path(), 5, 1.0, 2_000);
-        let mut other = report("candidate", 2, 1, vec![sample("pk_read", 10_000, 2_000, 26)]);
+        let mut other = report(
+            "candidate",
+            2,
+            1,
+            vec![sample("pk_read", 10_000, 2_000, 26)],
+        );
         other.samples[0].checksum.observed = "beef".into();
         other.samples[0].checksum.expected = "beef".into();
         other.seal();
         write(d.path(), &other);
-        let err = compare(&load_pairs(d.path()).unwrap(), false).err().unwrap();
-        assert!(matches!(err, CompareError::ChecksumMismatch(ref w) if w.contains("different results")), "{err}");
+        let err = compare(&load_pairs(d.path()).unwrap(), false)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, CompareError::ChecksumMismatch(ref w) if w.contains("different results")),
+            "{err}"
+        );
     }
 
     #[test]
     fn incomparable_settings_are_an_error() {
         let d = tmp();
         write_pairs(d.path(), 5, 1.0, 2_000);
-        let mut other = report("candidate", 2, 1, vec![sample("pk_read", 10_000, 2_000, 26)]);
-        other.manifest.comparable.insert("allocator".into(), "jemalloc".into());
+        let mut other = report(
+            "candidate",
+            2,
+            1,
+            vec![sample("pk_read", 10_000, 2_000, 26)],
+        );
+        other
+            .manifest
+            .comparable
+            .insert("allocator".into(), "jemalloc".into());
         other.seal();
         write(d.path(), &other);
-        let err = compare(&load_pairs(d.path()).unwrap(), false).err().unwrap();
-        assert!(matches!(err, CompareError::Incomparable(ref w) if w.contains("allocator")), "{err}");
+        let err = compare(&load_pairs(d.path()).unwrap(), false)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, CompareError::Incomparable(ref w) if w.contains("allocator")),
+            "{err}"
+        );
     }
 
     #[test]
     fn different_workload_sets_are_incomparable() {
         let d = tmp();
         write_pairs(d.path(), 5, 1.0, 2_000);
-        let other = report("candidate", 2, 1, vec![sample("other_workload", 10_000, 2_000, 26)]);
+        let other = report(
+            "candidate",
+            2,
+            1,
+            vec![sample("other_workload", 10_000, 2_000, 26)],
+        );
         write(d.path(), &other);
-        let err = compare(&load_pairs(d.path()).unwrap(), false).err().unwrap();
-        assert!(matches!(err, CompareError::Incomparable(ref w) if w.contains("workload sets")), "{err}");
+        let err = compare(&load_pairs(d.path()).unwrap(), false)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, CompareError::Incomparable(ref w) if w.contains("workload sets")),
+            "{err}"
+        );
     }
 
     #[test]
     fn truncated_or_tampered_role_histograms_are_refused() {
         let d = tmp();
         write_pairs(d.path(), 5, 1.0, 2_000);
-        let mut truncated = report("candidate", 2, 1, vec![sample("pk_read", 10_000, 2_000, 26)]);
+        let mut truncated = report(
+            "candidate",
+            2,
+            1,
+            vec![sample("pk_read", 10_000, 2_000, 26)],
+        );
         truncated.samples[0].latency.raw_truncated = true;
         truncated.seal();
         write(d.path(), &truncated);
         let err = load_pairs(d.path()).err().unwrap();
-        assert!(matches!(err, CompareError::Corrupt(_, ref why) if why.contains("truncated")), "{err}");
-        write(d.path(), &report("candidate", 2, 1, vec![sample("pk_read", 10_000, 2_000, 26)]));
+        assert!(
+            matches!(err, CompareError::Corrupt(_, ref why) if why.contains("truncated")),
+            "{err}"
+        );
+        write(
+            d.path(),
+            &report(
+                "candidate",
+                2,
+                1,
+                vec![sample("pk_read", 10_000, 2_000, 26)],
+            ),
+        );
 
         let base = sample("pk_read", 10_000, 2_000, 26);
         let primary_latency = base.latency.clone();
@@ -1002,7 +1581,10 @@ mod tests {
         bad_role.seal();
         write(d.path(), &bad_role);
         let err = load_pairs(d.path()).err().unwrap();
-        assert!(matches!(err, CompareError::Corrupt(_, ref why) if why.contains("role reader") && why.contains("truncated")), "{err}");
+        assert!(
+            matches!(err, CompareError::Corrupt(_, ref why) if why.contains("role reader") && why.contains("truncated")),
+            "{err}"
+        );
     }
 
     #[test]

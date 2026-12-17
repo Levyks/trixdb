@@ -99,14 +99,12 @@ async fn run() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = Database::open(dir.path().join("probe.redb"))?;
     let mut session = db.session().unwrap();
-    session
-        .execute(
-            "CREATE TABLE probe_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
-            &[],
-        )?;
+    session.execute(
+        "CREATE TABLE probe_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
+        &[],
+    )?;
     session.commit()?;
-    let insert = session
-        .prepare("INSERT INTO probe_big VALUES (?, ?, ?)")?;
+    let insert = session.prepare("INSERT INTO probe_big VALUES (?, ?, ?)")?;
     let mut base = 1i64;
     while base <= ROWS {
         let rows = batch_rows(base, 1000.min(ROWS - base + 1));
@@ -120,8 +118,7 @@ async fn run() -> Result<()> {
 
     // Layer 2: COUNT(*).
     let ns = measure_min!(ITERS, {
-        let outcome = session
-            .execute("SELECT COUNT(*) FROM probe_big", &[])?;
+        let outcome = session.execute("SELECT COUNT(*) FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
@@ -131,8 +128,7 @@ async fn run() -> Result<()> {
 
     // Layer 3: SUM(amount).
     let ns = measure_min!(ITERS, {
-        let outcome = session
-            .execute("SELECT SUM(amount) FROM probe_big", &[])?;
+        let outcome = session.execute("SELECT SUM(amount) FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
@@ -142,8 +138,7 @@ async fn run() -> Result<()> {
 
     // Layer 4: full materialization.
     let ns = measure_min!(ITERS, {
-        let outcome = session
-            .execute("SELECT amount, label FROM probe_big", &[])?;
+        let outcome = session.execute("SELECT amount, label FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
@@ -155,14 +150,12 @@ async fn run() -> Result<()> {
     // from engine-pipeline cost.
     let mem = Database::in_memory()?;
     let mut msession = mem.session().unwrap();
-    msession
-        .execute(
-            "CREATE TABLE probe_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
-            &[],
-        )?;
+    msession.execute(
+        "CREATE TABLE probe_big (id NUMBER PRIMARY KEY, amount NUMBER, label VARCHAR2(40))",
+        &[],
+    )?;
     msession.commit()?;
-    let insert = msession
-        .prepare("INSERT INTO probe_big VALUES (?, ?, ?)")?;
+    let insert = msession.prepare("INSERT INTO probe_big VALUES (?, ?, ?)")?;
     let mut base = 1i64;
     while base <= ROWS {
         let rows = batch_rows(base, 1000.min(ROWS - base + 1));
@@ -173,8 +166,7 @@ async fn run() -> Result<()> {
         base += 1000;
     }
     let ns = measure_min!(ITERS, {
-        let outcome = msession
-            .execute("SELECT COUNT(*) FROM probe_big", &[])?;
+        let outcome = msession.execute("SELECT COUNT(*) FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };
@@ -182,8 +174,7 @@ async fn run() -> Result<()> {
     });
     println!("layer5 COUNT(*) memory backend: {ns} ns/row (min)");
     let ns = measure_min!(ITERS, {
-        let outcome = msession
-            .execute("SELECT SUM(amount) FROM probe_big", &[])?;
+        let outcome = msession.execute("SELECT SUM(amount) FROM probe_big", &[])?;
         let Outcome::Rows(rows) = outcome.outcome else {
             panic!()
         };

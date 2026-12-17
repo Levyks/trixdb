@@ -18,7 +18,9 @@ use sqlparser::dialect::Dialect as SqlpDialect;
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 use trixdb_core::DbError;
 
-pub use trixdb_compiler_port::bind::{BindInputs, BindLabel, BindLayout, MAX_BIND_SLOTS, Occurrence};
+pub use trixdb_compiler_port::bind::{
+    BindInputs, BindLabel, BindLayout, MAX_BIND_SLOTS, Occurrence,
+};
 
 /// Maps 1-based line/character-column locations to byte offsets. Columns are
 /// Unicode scalar values as counted by the sqlparser tokenizer; CRLF is a

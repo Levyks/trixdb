@@ -10,10 +10,10 @@
 use std::sync::Arc;
 
 use sqlparser::ast::{Query, Statement};
-use trixdb_compiler_port::schema::DefinitionTables;
-use trixdb_core::DbError;
 use sqlparser::dialect::OracleDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
+use trixdb_compiler_port::schema::DefinitionTables;
+use trixdb_core::DbError;
 
 use crate::catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind, TableDef, ViewDef};
 use crate::config::{CreationContext, CreationContextExt as _};
@@ -265,18 +265,18 @@ pub(crate) fn unit_is_valid(catalog: &CatalogState, unit: &Arc<ProgramUnitDef>) 
         return false;
     }
     match unit.kind {
-        ProgramUnitKind::Trigger => crate::trigger::header(
-            unit,
-            &crate::trigger_compiler::SqlTriggerCompiler,
-        )
-        .is_ok_and(|trigger| {
-            trigger
-                .target(&unit.creation.schema)
-                .is_some_and(|(schema, name)| {
-                    catalog.table(&schema, &name).is_some()
-                        || catalog.view(&schema, &name).is_some()
-                })
-        }),
+        ProgramUnitKind::Trigger => {
+            crate::trigger::header(unit, &crate::trigger_compiler::SqlTriggerCompiler).is_ok_and(
+                |trigger| {
+                    trigger
+                        .target(&unit.creation.schema)
+                        .is_some_and(|(schema, name)| {
+                            catalog.table(&schema, &name).is_some()
+                                || catalog.view(&schema, &name).is_some()
+                        })
+                },
+            )
+        }
         ProgramUnitKind::Procedure | ProgramUnitKind::Function => {
             trixdb_dialect_oracle::plsql::compile_subprogram(unit).is_ok()
         }

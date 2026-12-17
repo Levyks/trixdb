@@ -402,5 +402,4 @@ fn finding_c_commit_drop_settles_not_invalidates() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

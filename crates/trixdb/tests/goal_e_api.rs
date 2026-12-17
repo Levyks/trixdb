@@ -1,5 +1,4 @@
-//! Source-pass regression tests for G18.A/B and G19.A/C/D (unrun during the
-//! source-only campaign; deferred to stabilization).
+//! The public database, session and transaction API (G18.A/B, G19.A/C/D).
 
 #[allow(unused_imports)]
 use std::num::NonZeroUsize;
@@ -657,6 +656,3 @@ fn insert_ignore_counts_warnings() {
     let next = session.execute("INSERT INTO w VALUES (3)", &[]).unwrap();
     assert_eq!(next.status.warning_count, 0);
 }
-
-
-

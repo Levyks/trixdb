@@ -47,7 +47,12 @@ mod tests {
     fn a_limit_is_a_whole_non_negative_number() {
         assert_eq!(row_count(&Value::Int64(0), "LIMIT").unwrap(), 0);
         assert_eq!(row_count(&decimal("3.00"), "LIMIT").unwrap(), 3);
-        for refused in [Value::Null, Value::Int64(-1), decimal("1.5"), decimal("99999999999999999999")] {
+        for refused in [
+            Value::Null,
+            Value::Int64(-1),
+            decimal("1.5"),
+            decimal("99999999999999999999"),
+        ] {
             assert!(row_count(&refused, "LIMIT").is_err(), "{refused:?}");
         }
     }
@@ -64,7 +69,6 @@ mod tests {
         assert!(row_bound(&Value::Bool(true), "FETCH").is_err());
     }
 }
-
 
 /// One analytic function call: what to compute and over which window.
 #[derive(Debug, Clone)]

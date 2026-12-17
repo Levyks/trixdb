@@ -12,17 +12,17 @@ use std::sync::{Mutex, RwLock};
 
 use boltffi::export;
 use trixdb::{
-    BatchMode, BoundParam, Cancel, CancelHandle, CancelSignal, Database, Dialect,
-    Durability, FetchLimits, InsertedKeys, MemoryTemplate, Outcome, Prepared, QueryCursor, Session,
+    BatchMode, BoundParam, Cancel, CancelHandle, CancelSignal, Database, Dialect, Durability,
+    FetchLimits, InsertedKeys, MemoryTemplate, Outcome, Prepared, QueryCursor, Session,
     StatementRef,
 };
 
 pub use error::{ErrorCode, ErrorPhase, RetryKind, TrixError};
 pub use types::{
-    BatchOutcome, BindKindTag, ColumnDescriptor, ExecutionSummary, FfiParam, FfiRow, FfiValue, KeyRequest, KeyRows,
-    MutationOutcome, OutcomeKind, ParamMeta, ParamRow, RowBatch, SessionOptions,
-    SessionStateSnapshot, SessionStatusSnapshot, SqlDialect, SqlTypeTag, StatementDescription,
-    StatementKindTag, TxnStateKind,
+    BatchOutcome, BindKindTag, ColumnDescriptor, ExecutionSummary, FfiParam, FfiRow, FfiValue,
+    KeyRequest, KeyRows, MutationOutcome, OutcomeKind, ParamMeta, ParamRow, RowBatch,
+    SessionOptions, SessionStateSnapshot, SessionStatusSnapshot, SqlDialect, SqlTypeTag,
+    StatementDescription, StatementKindTag, TxnStateKind,
 };
 
 boltffi::scaffolding!();
@@ -86,7 +86,10 @@ impl TrixDatabase {
         })
     }
 
-    pub fn open_with_durability(path: String, immediate_durability: bool) -> Result<TrixDatabase, TrixError> {
+    pub fn open_with_durability(
+        path: String,
+        immediate_durability: bool,
+    ) -> Result<TrixDatabase, TrixError> {
         let durability = if immediate_durability {
             Durability::Immediate
         } else {
@@ -223,8 +226,9 @@ impl TrixDatabase {
             guard.take()
         };
         if let Some(db) = taken {
-            db.close()
-                .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit))?;
+            db.close().map_err(|e| {
+                TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit)
+            })?;
         }
         Ok(())
     }
@@ -238,8 +242,9 @@ impl TrixDatabase {
             guard.take()
         };
         if let Some(db) = taken {
-            db.shutdown()
-                .map_err(|e| TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit))?;
+            db.shutdown().map_err(|e| {
+                TrixError::from_db_error(e, Dialect::Oracle, None, ErrorPhase::Commit)
+            })?;
         }
         Ok(())
     }
@@ -306,8 +311,6 @@ pub fn new_cancel_token() -> TrixCancelToken {
     TrixCancelToken { cancel, signal }
 }
 
-
-
 /// Lock-free cancellation handle for an in-flight statement on a session.
 #[export]
 pub struct TrixCancelHandle {
@@ -373,7 +376,11 @@ pub struct TrixCursor {
 
 impl TrixCursor {
     fn from_cursor(cursor: QueryCursor, dialect: Dialect) -> Self {
-        let columns = cursor.columns().iter().map(ColumnDescriptor::from).collect();
+        let columns = cursor
+            .columns()
+            .iter()
+            .map(ColumnDescriptor::from)
+            .collect();
         Self {
             inner: Mutex::new(Some(cursor)),
             columns,
@@ -388,39 +395,78 @@ impl TrixCursor {
         self.columns.clone()
     }
 
-    pub fn fetch_with_lobs(&self, max_rows: u32, max_bytes: u64, inline_bytes: u32) -> Result<RowBatch, TrixError> {
-        let rows = NonZeroUsize::new(max_rows as usize).ok_or_else(|| TrixError::invalid_argument("zero row limit"))?;
-        let mut guard = self.inner.lock().map_err(|_| TrixError::internal("cursor lock poisoned"))?;
-        let cursor = guard.as_mut().ok_or_else(|| TrixError::handle_closed("cursor"))?;
-        let batch = cursor.fetch_with_lobs(FetchLimits::new(rows, max_bytes as usize), inline_bytes as usize)
+    pub fn fetch_with_lobs(
+        &self,
+        max_rows: u32,
+        max_bytes: u64,
+        inline_bytes: u32,
+    ) -> Result<RowBatch, TrixError> {
+        let rows = NonZeroUsize::new(max_rows as usize)
+            .ok_or_else(|| TrixError::invalid_argument("zero row limit"))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("cursor lock poisoned"))?;
+        let cursor = guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("cursor"))?;
+        let batch = cursor
+            .fetch_with_lobs(
+                FetchLimits::new(rows, max_bytes as usize),
+                inline_bytes as usize,
+            )
             .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))?;
         Ok(RowBatch {
-            rows: batch.rows.into_iter().map(|row| FfiRow { values: row.into_iter().map(|cell| match cell {
-                trixdb::CursorCell::Inline(v) => v.into(),
-                trixdb::CursorCell::Lob {id,length,text} => FfiValue::Lob {id,length,text},
-            }).collect() }).collect(),
+            rows: batch
+                .rows
+                .into_iter()
+                .map(|row| FfiRow {
+                    values: row
+                        .into_iter()
+                        .map(|cell| match cell {
+                            trixdb::CursorCell::Inline(v) => v.into(),
+                            trixdb::CursorCell::Lob { id, length, text } => {
+                                FfiValue::Lob { id, length, text }
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
             bytes: batch.bytes as u64,
             eof: batch.eof,
         })
     }
 
     pub fn read_lob(&self, id: u64, offset: u64, max_bytes: u32) -> Result<Vec<u8>, TrixError> {
-        let guard = self.inner.lock().map_err(|_| TrixError::internal("cursor lock poisoned"))?;
-        guard.as_ref().ok_or_else(|| TrixError::handle_closed("cursor"))?
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("cursor lock poisoned"))?;
+        guard
+            .as_ref()
+            .ok_or_else(|| TrixError::handle_closed("cursor"))?
             .read_lob(id, offset, max_bytes.min(1024 * 1024) as usize)
             .map(<[u8]>::to_vec)
             .map_err(|e| TrixError::from_db_error(e, self.dialect, None, ErrorPhase::Fetch))
     }
 
     pub fn release_lob(&self, id: u64) -> Result<(), TrixError> {
-        let mut guard = self.inner.lock().map_err(|_| TrixError::internal("cursor lock poisoned"))?;
-        guard.as_mut().ok_or_else(|| TrixError::handle_closed("cursor"))?.release_lob(id);
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TrixError::internal("cursor lock poisoned"))?;
+        guard
+            .as_mut()
+            .ok_or_else(|| TrixError::handle_closed("cursor"))?
+            .release_lob(id);
         Ok(())
     }
 
     pub fn fetch(&self, max_rows: u32, max_bytes: u64) -> Result<RowBatch, TrixError> {
         let Some(non_zero_rows) = NonZeroUsize::new(max_rows as usize) else {
-            return Err(TrixError::invalid_argument("max_rows must be greater than zero"));
+            return Err(TrixError::invalid_argument(
+                "max_rows must be greater than zero",
+            ));
         };
         let mut guard = self
             .inner
@@ -515,7 +561,10 @@ impl TrixSession {
         }
     }
 
-    fn convert_params(params: Vec<FfiParam>, dialect: Dialect) -> Result<Vec<BoundParam>, TrixError> {
+    fn convert_params(
+        params: Vec<FfiParam>,
+        dialect: Dialect,
+    ) -> Result<Vec<BoundParam>, TrixError> {
         params
             .into_iter()
             .map(|p| p.into_bound_param(dialect))
@@ -613,9 +662,9 @@ impl TrixSession {
             })
         });
         let execution = execution.map_err(|e| {
-                let ctx = session.last_fault_context();
-                TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
-            })?;
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+        })?;
         Self::build_execution(execution, receipts.keys, dialect)
     }
 
@@ -697,14 +746,12 @@ impl TrixSession {
         let dialect = session.config().dialect;
         let bound = Self::convert_params(params, dialect)?;
         let (execution, receipts) = session.with_receipts(keys.into_columns(), |s| {
-            s.run_cancellable(cancel, |s| {
-                s.execute_prepared_bound(prepared, &bound)
-            })
+            s.run_cancellable(cancel, |s| s.execute_prepared_bound(prepared, &bound))
         });
         let execution = execution.map_err(|e| {
-                let ctx = session.last_fault_context();
-                TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
-            })?;
+            let ctx = session.last_fault_context();
+            TrixError::from_db_error(e, dialect, Some(ctx), ErrorPhase::Execute)
+        })?;
         Self::build_execution(execution, receipts.keys, dialect)
     }
 
@@ -803,17 +850,25 @@ impl TrixSession {
 
         let mut converted = Vec::with_capacity(rows.len());
         for (index, row) in rows.into_iter().enumerate() {
-            converted.push(Ok(Self::convert_params(row.params, dialect).map_err(|mut e| {
-                e.batch_row = Some(index as u64);
-                e.batch_committed = Some(0);
-                e
-            })?));
+            converted.push(Ok(Self::convert_params(row.params, dialect).map_err(
+                |mut e| {
+                    e.batch_row = Some(index as u64);
+                    e.batch_committed = Some(0);
+                    e
+                },
+            )?));
         }
-        let mode = if atomic { BatchMode::atomic() } else {
-            BatchMode::ChunkCommit { max_rows: NonZeroUsize::new(chunk_size.max(1) as usize).unwrap() }
+        let mode = if atomic {
+            BatchMode::atomic()
+        } else {
+            BatchMode::ChunkCommit {
+                max_rows: NonZeroUsize::new(chunk_size.max(1) as usize).unwrap(),
+            }
         };
         let (result, receipts) = session.with_receipts(keys.into_columns(), |s| {
-            s.run_cancellable(cancel, |s| s.execute_many_bound_stream(prepared, converted, mode))
+            s.run_cancellable(cancel, |s| {
+                s.execute_many_bound_stream(prepared, converted, mode)
+            })
         });
         match result {
             Ok(result) => Ok(BatchOutcome {
@@ -822,7 +877,11 @@ impl TrixSession {
                 counts: receipts.counts,
             }),
             Err(failure) => {
-                let mut err = TrixError::from_batch_failure(failure, dialect, Some(session.last_fault_context()));
+                let mut err = TrixError::from_batch_failure(
+                    failure,
+                    dialect,
+                    Some(session.last_fault_context()),
+                );
                 err.batch_counts = receipts.counts;
                 Err(err)
             }
@@ -838,7 +897,12 @@ impl TrixSession {
     ) -> Result<BatchOutcome, TrixError> {
         let never = Cancel::never();
         self.execute_batch_prepared_with_cancel_impl(
-            &never, stmt, rows, atomic, chunk_size, KeyRequest::None,
+            &never,
+            stmt,
+            rows,
+            atomic,
+            chunk_size,
+            KeyRequest::None,
         )
     }
 
@@ -1197,7 +1261,10 @@ mod tests {
                 let db = TrixDatabase::open(db_path).unwrap();
                 let s = db.connect(opts(dialect)).unwrap();
                 let c = s
-                    .query("SELECT id, name FROM people ORDER BY id".to_string(), vec![])
+                    .query(
+                        "SELECT id, name FROM people ORDER BY id".to_string(),
+                        vec![],
+                    )
                     .unwrap();
                 let batch = c.fetch(16, 65536).unwrap();
                 assert_eq!(batch.rows.len(), 2);

@@ -177,8 +177,7 @@ impl Session {
         }
         // A batch that is the whole of its transaction is undone by dropping
         // the transaction, so its rows need no undo of their own.
-        let disposable =
-            idle && autocommit && !read_committed && self.core.temp_rows.is_empty();
+        let disposable = idle && autocommit && !read_committed && self.core.temp_rows.is_empty();
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         txn.set_suppress_statement_undo(disposable);
         let frame = txn.push_statement_frame();
@@ -266,9 +265,14 @@ impl Session {
             && !inner.statement.class.returning
         {
             let cut = self.current_cut();
-            if let Some(totals) =
-                self.run_compiled_insert(&cut, &inner.program, source.as_ref(), stmt, rows, &authorized)?
-            {
+            if let Some(totals) = self.run_compiled_insert(
+                &cut,
+                &inner.program,
+                source.as_ref(),
+                stmt,
+                rows,
+                &authorized,
+            )? {
                 return Ok(totals);
             }
         }
@@ -332,7 +336,8 @@ impl Session {
             notes: authorized.rights.output.as_ref(),
             compiler: inner.compiler.as_ref(),
         };
-        let compiled = CompiledInsert::resolve(&program.compiled, &lowering, source).map_err(whole)?;
+        let compiled =
+            CompiledInsert::resolve(&program.compiled, &lowering, source).map_err(whole)?;
         let BoundInsertInputs::Values {
             rows: templates,
             captures: None,
@@ -640,9 +645,7 @@ impl Session {
     where
         I: IntoIterator<Item = Result<Vec<BoundParam>, DbError>>,
     {
-        let rows = rows
-            .into_iter()
-            .map(|row| stmt.describe().admit(&row?));
+        let rows = rows.into_iter().map(|row| stmt.describe().admit(&row?));
         self.execute_many_stream(stmt, rows, mode)
     }
 }

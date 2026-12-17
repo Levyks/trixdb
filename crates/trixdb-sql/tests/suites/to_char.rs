@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn session() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -97,6 +97,5 @@ fn to_char_in_nvl_idiom() {
         "none",
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

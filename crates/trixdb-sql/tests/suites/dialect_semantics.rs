@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn engine_session() -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -145,6 +145,5 @@ fn oracle_sequence_option_order_and_cycle_are_honored() {
         vec![vec![Value::Int64(1)]]
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

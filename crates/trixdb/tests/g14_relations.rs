@@ -1,6 +1,5 @@
 //! Typed virtual relations: column and filter pushdown keep the answers of a
 //! full scan (G14.D).
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, Session, Value};
@@ -85,6 +84,3 @@ fn pushed_columns_and_filters_match_an_unpushed_scan() {
         vec![vec![text("B")]]
     );
 }
-
-
-

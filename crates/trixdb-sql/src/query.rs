@@ -346,7 +346,9 @@ impl QueryPort for Explain {
         #[cfg(target_arch = "wasm32")]
         let elapsed_us = 0;
         let report = Report {
-            trace: trace.into_inner().unwrap_or_else(|error| error.into_inner()),
+            trace: trace
+                .into_inner()
+                .unwrap_or_else(|error| error.into_inner()),
             actual_rows,
             elapsed_us,
             before,
@@ -528,7 +530,11 @@ impl Explain {
                 before.program_fallbacks,
                 after.program_fallbacks,
             ),
-            ("plan_lowerings", before.plan_lowerings, after.plan_lowerings),
+            (
+                "plan_lowerings",
+                before.plan_lowerings,
+                after.plan_lowerings,
+            ),
         ]
         .into_iter()
         .map(|(name, before, after)| format!("\"{name}\":{}", after.saturating_sub(before)))

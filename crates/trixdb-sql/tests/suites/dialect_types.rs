@@ -2,7 +2,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 
 fn mysql() -> Session {
     Engine::in_memory().unwrap().session(SessionConfig::mysql())
@@ -170,7 +170,10 @@ fn native_uuid_generation_and_strict_vendor_mode() {
         let engine = Engine::in_memory().unwrap();
         let mut s = engine.session(config.clone());
         let Outcome::Rows(cursor) = s
-            .execute(&format!("SELECT UUID_V4(), UUID_V7(), UUID_V7(){from}"), &[])
+            .execute(
+                &format!("SELECT UUID_V4(), UUID_V7(), UUID_V7(){from}"),
+                &[],
+            )
             .unwrap()
             .outcome
         else {
@@ -205,7 +208,10 @@ fn native_uuid_indexes_and_rows_survive_reopen() {
     let path = dir.path().join("uuid.redb");
     {
         let mut s = Engine::open(&path).unwrap().session(SessionConfig::mysql());
-        run(&mut s, "CREATE TABLE u (id UUID PRIMARY KEY, alt UUID NOT NULL)");
+        run(
+            &mut s,
+            "CREATE TABLE u (id UUID PRIMARY KEY, alt UUID NOT NULL)",
+        );
         run(&mut s, "CREATE UNIQUE INDEX ux ON u (alt DESC)");
         run(
             &mut s,
@@ -227,14 +233,23 @@ fn native_uuid_indexes_and_rows_survive_reopen() {
     let mut s = Engine::open(&path).unwrap().session(SessionConfig::mysql());
     assert_eq!(
         rows(&mut s, "SELECT id FROM u ORDER BY id"),
-        ["00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"],
+        [
+            "00000000-0000-0000-0000-000000000000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        ],
     );
     assert_eq!(
-        rows(&mut s, "SELECT alt FROM u WHERE alt = '00000000000000000000000000000002'"),
+        rows(
+            &mut s,
+            "SELECT alt FROM u WHERE alt = '00000000000000000000000000000002'"
+        ),
         ["00000000-0000-0000-0000-000000000002"],
     );
     assert_eq!(
-        rows(&mut s, "SELECT id FROM u WHERE id = 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF'"),
+        rows(
+            &mut s,
+            "SELECT id FROM u WHERE id = 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF'"
+        ),
         ["ffffffff-ffff-ffff-ffff-ffffffffffff"],
     );
 }
@@ -347,6 +362,5 @@ fn timestamp_with_local_time_zone_follows_the_session() {
         ["TIMESTAMP(3) WITH LOCAL TIME ZONE"]
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

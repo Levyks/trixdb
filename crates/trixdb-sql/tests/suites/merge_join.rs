@@ -5,9 +5,9 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
+use trixdb_engine::result::Execution;
 use trixdb_sql::controls::PlanControls;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {
@@ -279,6 +279,5 @@ fn forced_merge_large_interleaved_correctness() {
         }
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

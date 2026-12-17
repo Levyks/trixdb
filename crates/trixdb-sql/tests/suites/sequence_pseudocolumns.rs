@@ -6,7 +6,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -348,6 +348,5 @@ fn oracle_default_minmax_materialize_in_dictionary() {
     );
     assert_eq!(explicit, vec![vec![Value::Int64(5), Value::Int64(50)]]);
 }
-
 
 use trixdb_sql::EngineExt as _;

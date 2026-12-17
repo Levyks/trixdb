@@ -2,9 +2,7 @@
 //! Parser-free bind configuration and policy live in `trixdb-engine::dialect`;
 //! this module keeps the parser-facing `Frontend` wrapper over the profiles.
 
-pub use trixdb_compiler_port::{
-    BindConfig, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
-};
+pub use trixdb_compiler_port::{BindConfig, DialectPolicy, DialectPolicyOp, DialectPolicyResult};
 pub(crate) use trixdb_dialect_mysql as mysql;
 pub(crate) use trixdb_dialect_oracle as oracle;
 pub use trixdb_engine::dialect::{
@@ -84,10 +82,7 @@ pub trait BindConfigExt: BindConfig {
         self.frontend().normalize_ident(ident)
     }
 
-    fn object_name_parts(
-        &self,
-        name: &sqlparser::ast::ObjectName,
-    ) -> Result<Vec<String>, DbError> {
+    fn object_name_parts(&self, name: &sqlparser::ast::ObjectName) -> Result<Vec<String>, DbError> {
         self.frontend().object_name_parts(name)
     }
 

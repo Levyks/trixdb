@@ -10,14 +10,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use trixdb_core::datetime;
 use trixdb_core::numeric::parse_exact_decimal;
 use trixdb_core::{DataType, Domain, Number, RoundingStrategy, Value};
+use trixdb_engine::cursor::FetchLimits;
+use trixdb_engine::result::Outcome;
 use trixdb_sql::catalog::ProgramUnitKind;
 use trixdb_sql::catalog_codec::{
     decode_column, decode_domain, decode_partition_meta, decode_program_unit, decode_sequence,
     decode_table, decode_table_extras, decode_view, encode_domain, encode_table,
 };
 use trixdb_sql::keyutil::{decode_canonical_key_component, decode_exact_key_component};
-use trixdb_engine::cursor::FetchLimits;
-use trixdb_engine::result::{Outcome};
 use trixdb_sql::{Engine, Session, SessionConfig, validate_bound_params};
 use trixdb_storage::key_codec::{
     RawV2Row, decode_row, decode_row_v2_complement_into, encode_key_component, encode_row,
@@ -979,6 +979,5 @@ fn resource_limits_reject_adversarial_inputs_without_panicking() {
         Err(_) => panic!("fetch_bounded panicked on hard cap"),
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

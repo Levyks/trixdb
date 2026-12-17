@@ -225,5 +225,3 @@ fn timestamp_excess_fraction_is_rejected() {
     );
     s.execute("ROLLBACK", &[]).unwrap();
 }
-
-

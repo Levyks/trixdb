@@ -50,6 +50,3 @@ fn embedded_builder_transaction_guard_and_cardinality_helpers() {
     // query_one fails on 0 rows
     assert!(query_one(&mut s, "SELECT v FROM kv WHERE k = :1", &[Value::Int64(99)]).is_err());
 }
-
-
-

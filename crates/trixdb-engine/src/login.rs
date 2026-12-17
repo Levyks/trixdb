@@ -52,7 +52,6 @@ impl Engine {
             .is_some_and(|verifiers| verifiers.matches(password)))
     }
 
-
     /// One consistent read of `user`'s identity and stored verifiers, from a
     /// single storage snapshot and catalog pin. `Ok(None)` when no principal
     /// of that name exists (so a development listener may take over the

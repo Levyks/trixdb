@@ -223,5 +223,3 @@ fn multi_key_using_coalesces_each_key() {
     assert_eq!(result[1][0], Value::Int64(2), "right-only k1 coalesces");
     assert_eq!(result[1][1], Value::Int64(2), "right-only k2 coalesces");
 }
-
-

@@ -10,7 +10,7 @@
 #[allow(unused_imports)]
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::result::{Outcome};
+use trixdb_engine::result::Outcome;
 use trixdb_sql::{Engine, PlanControls, Session, SessionConfig};
 
 const SQL: &str = "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t \
@@ -243,6 +243,5 @@ fn cliff(session: &mut Session, backend: &str, rounds: usize) {
         }
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

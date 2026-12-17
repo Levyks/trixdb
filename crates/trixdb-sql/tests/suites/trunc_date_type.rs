@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn session() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -187,6 +187,5 @@ fn group_by_trunc_expression() {
     // Two day-groups: (23rd, fa<=2) and (24th, fa=3).
     assert_eq!(rows.len(), 2, "one row per truncated day: {rows:?}");
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -4,8 +4,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn row_list(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {
@@ -256,6 +256,5 @@ fn count_join_group_by_and_distinct_unaffected() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].values[1], Value::Int64(2));
 }
-
 
 use trixdb_sql::EngineExt as _;

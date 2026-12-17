@@ -50,7 +50,12 @@ impl Ctx {
     }
 
     pub fn spec(&self) -> RunSpec {
-        RunSpec { warmup: self.env.warmup, ops: self.env.ops, pace_ops_per_s: self.env.pace, tolerate_errors: false }
+        RunSpec {
+            warmup: self.env.warmup,
+            ops: self.env.ops,
+            pace_ops_per_s: self.env.pace,
+            tolerate_errors: false,
+        }
     }
 
     pub fn skip(&mut self, layer: Option<Layer>, workload: &str, reason: &str, hook: Option<&str>) {
@@ -65,7 +70,12 @@ impl Ctx {
     pub fn fail(&mut self, what: &str, error: &anyhow::Error) {
         let message = format!("{what}: {error:#}");
         eprintln!("!!! FAILED {message}");
-        self.unavailable.push(UnavailableRecord { layer: None, workload: what.into(), reason: format!("failed: {error:#}"), hook_needed: None });
+        self.unavailable.push(UnavailableRecord {
+            layer: None,
+            workload: what.into(),
+            reason: format!("failed: {error:#}"),
+            hook_needed: None,
+        });
         self.failures.push(message);
     }
 
@@ -73,22 +83,43 @@ impl Ctx {
         if !sample.checksum.ok {
             self.failures.push(format!(
                 "{:?}/{}/{:?}: checksum expected {} observed {} errors {} notes {:?}",
-                sample.layer, sample.workload, sample.variant, sample.checksum.expected, sample.checksum.observed, sample.errors, sample.notes
+                sample.layer,
+                sample.workload,
+                sample.variant,
+                sample.checksum.expected,
+                sample.checksum.observed,
+                sample.errors,
+                sample.notes
             ));
         }
         self.samples.push(sample);
     }
 
     pub fn dataset(&mut self, entry: DatasetEntry) {
-        self.datasets.entry(entry.name.clone() + &format!("@{}", entry.rows)).or_insert(entry);
+        self.datasets
+            .entry(entry.name.clone() + &format!("@{}", entry.rows))
+            .or_insert(entry);
     }
 
     pub fn base_params(&self) -> BTreeMap<String, String> {
         let mut p = BTreeMap::new();
-        p.insert("backend".into(), if self.env.file { "file".into() } else { "memory".into() });
+        p.insert(
+            "backend".into(),
+            if self.env.file {
+                "file".into()
+            } else {
+                "memory".into()
+            },
+        );
         p.insert("warmup".into(), self.env.warmup.to_string());
         p.insert("ops_per_thread".into(), self.env.ops.to_string());
-        p.insert("pace".into(), self.env.pace.map(|r| r.to_string()).unwrap_or_else(|| "closed_loop".into()));
+        p.insert(
+            "pace".into(),
+            self.env
+                .pace
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "closed_loop".into()),
+        );
         p
     }
 }
@@ -110,7 +141,11 @@ pub fn read_fixture(ctx: &mut Ctx, dataset: &str, rows: u64) -> Result<Arc<ReadF
     if let Some(f) = ctx.read_fix.get(&key) {
         return Ok(f.clone());
     }
-    let dir = ctx.scratch.dir.path().join(format!("read-{dataset}-{rows}"));
+    let dir = ctx
+        .scratch
+        .dir
+        .path()
+        .join(format!("read-{dataset}-{rows}"));
     std::fs::create_dir_all(&dir)?;
     let engine = open_engine(ctx.env.file, &dir, "engine.redb")?;
     let mut session = open_session(&engine, IsolationLevel::ReadCommitted, true)?;
@@ -133,7 +168,14 @@ pub fn read_fixture(ctx: &mut Ctx, dataset: &str, rows: u64) -> Result<Arc<ReadF
     }
     let schema = session.config().schema.clone();
     let file = ctx.env.file;
-    let fix = Arc::new(ReadFix { engine, schema, rows, raw: std::sync::OnceLock::new(), dir, file });
+    let fix = Arc::new(ReadFix {
+        engine,
+        schema,
+        rows,
+        raw: std::sync::OnceLock::new(),
+        dir,
+        file,
+    });
     ctx.read_fix.insert(key, fix.clone());
     Ok(fix)
 }
@@ -143,19 +185,34 @@ impl ReadFix {
         if let Some(db) = self.raw.get() {
             return Ok(db.clone());
         }
-        let db = export_raw_redb(&self.engine.storage().kv(), &self.dir.join("raw.redb"), self.file)?;
+        let db = export_raw_redb(
+            &self.engine.storage().kv(),
+            &self.dir.join("raw.redb"),
+            self.file,
+        )?;
         Ok(self.raw.get_or_init(|| db).clone())
     }
     pub fn table(&self, name: &str) -> Result<Arc<trixdb_sql::catalog::TableDef>> {
-        self.engine.catalog().pin().table(&self.schema, &name.to_uppercase()).ok_or_else(|| anyhow!("table {name} missing"))
+        self.engine
+            .catalog()
+            .pin()
+            .table(&self.schema, &name.to_uppercase())
+            .ok_or_else(|| anyhow!("table {name} missing"))
     }
     pub fn session_config(&self) -> trixdb_sql::SessionConfig {
-        trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() }
+        trixdb_sql::SessionConfig {
+            autocommit: true,
+            ..trixdb_sql::SessionConfig::oracle()
+        }
     }
 }
 
 #[cfg(feature = "wire")]
-pub fn wire_fixture(ctx: &mut Ctx, dataset: &str, rows: u64) -> Result<Arc<crate::fixture::wire::WireFixture>> {
+pub fn wire_fixture(
+    ctx: &mut Ctx,
+    dataset: &str,
+    rows: u64,
+) -> Result<Arc<crate::fixture::wire::WireFixture>> {
     use crate::fixture::wire::WireFixture;
     let key = (dataset.to_string(), rows);
     if let Some(f) = ctx.wire_fix.get(&key) {
@@ -251,10 +308,19 @@ pub fn read_layers(
                     Layer::OrderedKv => kv_read(&env, plan, fix.engine.storage().kv(), e2e),
                     Layer::Transaction => txn_read(&env, plan, fix.engine.storage().clone(), e2e),
                     Layer::RowStore => rowstore_read(&env, plan, &fix.engine, &fix.schema, e2e)?,
-                    Layer::Physical => physical_read(&env, plan, &fix.engine, fix.session_config(), e2e),
+                    Layer::Physical => {
+                        physical_read(&env, plan, &fix.engine, fix.session_config(), e2e)
+                    }
                     Layer::Session => {
                         let session = fix.engine.session(fix.session_config());
-                        let (w, c) = session_read_worker(&env, plan, session, e2e, IsolationLevel::ReadCommitted, true)?;
+                        let (w, c) = session_read_worker(
+                            &env,
+                            plan,
+                            session,
+                            e2e,
+                            IsolationLevel::ReadCommitted,
+                            true,
+                        )?;
                         (vec![w], c)
                     }
                     Layer::Wire => wire_read_for(&env, plan, wire.as_ref(), e2e)?,
@@ -263,7 +329,9 @@ pub fn read_layers(
             let (workers, contract) = match built {
                 Ok(b) => b,
                 Err(e) => {
-                    if plan.keys.is_none() && matches!(layer, Layer::Redb | Layer::OrderedKv | Layer::Transaction) {
+                    if plan.keys.is_none()
+                        && matches!(layer, Layer::Redb | Layer::OrderedKv | Layer::Transaction)
+                    {
                         ctx.skip(Some(layer), &plan.name, "raw ordered-key layers do not evaluate predicates or scans; scan workloads start at RowStore", Some("none: by design"));
                     } else {
                         ctx.fail(&label, &e);
@@ -282,8 +350,14 @@ pub fn read_layers(
             let end_to_end = e2e;
             let _ = end_to_end;
             // Wire connection per op is slow: run fewer operations.
-            let expected = plan.one_sink.map(|o| o.wrapping_mul(ctx.env.ops as u64)).unwrap_or(plan.expected_sink);
-            let sample = measure(ctx, layer, &plan.name, variant, params, workers, contract, expected, notes, copied, false);
+            let expected = plan
+                .one_sink
+                .map(|o| o.wrapping_mul(ctx.env.ops as u64))
+                .unwrap_or(plan.expected_sink);
+            let sample = measure(
+                ctx, layer, &plan.name, variant, params, workers, contract, expected, notes,
+                copied, false,
+            );
             match sample {
                 Ok(s) => out.push(s),
                 Err(e) => ctx.fail(&label, &e),
@@ -299,17 +373,34 @@ pub type WireHandle = crate::fixture::wire::WireFixture;
 pub struct WireHandle;
 
 #[cfg(feature = "wire")]
-fn wire_read_for(env: &Env, plan: &ReadPlan, wire: Option<&Arc<WireHandle>>, e2e: bool) -> Result<(Vec<Box<dyn Worker>>, ExecContract)> {
-    let fix = wire.ok_or_else(|| anyhow!("wire fixture not prepared"))?.clone();
+fn wire_read_for(
+    env: &Env,
+    plan: &ReadPlan,
+    wire: Option<&Arc<WireHandle>>,
+    e2e: bool,
+) -> Result<(Vec<Box<dyn Worker>>, ExecContract)> {
+    let fix = wire
+        .ok_or_else(|| anyhow!("wire fixture not prepared"))?
+        .clone();
     Ok(crate::layers::wire_layer::wire_read(env, plan, fix, e2e))
 }
 #[cfg(not(feature = "wire"))]
-fn wire_read_for(_: &Env, _: &ReadPlan, _: Option<&Arc<WireHandle>>, _: bool) -> Result<(Vec<Box<dyn Worker>>, ExecContract)> {
+fn wire_read_for(
+    _: &Env,
+    _: &ReadPlan,
+    _: Option<&Arc<WireHandle>>,
+    _: bool,
+) -> Result<(Vec<Box<dyn Worker>>, ExecContract)> {
     Err(anyhow!("built without the `wire` feature"))
 }
 
 /// The write chain through the requested layers.
-pub fn write_layers(ctx: &mut Ctx, layers: &[Layer], txn_rows: usize, extra: &BTreeMap<String, String>) -> Result<()> {
+pub fn write_layers(
+    ctx: &mut Ctx,
+    layers: &[Layer],
+    txn_rows: usize,
+    extra: &BTreeMap<String, String>,
+) -> Result<()> {
     let total = ctx.env.warmup + ctx.env.ops;
     // Scratch engine supplies key bytes via the real RowStore path.
     let sdir = ctx.scratch.unique_dir(&format!("keys-{txn_rows}"))?;
@@ -317,7 +408,13 @@ pub fn write_layers(ctx: &mut Ctx, layers: &[Layer], txn_rows: usize, extra: &BT
     let mut s = open_session(&scratch_engine, IsolationLevel::ReadCommitted, true)?;
     ddl(&mut s, &write_ddl_vec())?;
     let schema = s.config().schema.clone();
-    let sets = Arc::new(precompute_writes(ctx.env.seed, txn_rows, total, &scratch_engine, &schema)?);
+    let sets = Arc::new(precompute_writes(
+        ctx.env.seed,
+        txn_rows,
+        total,
+        &scratch_engine,
+        &schema,
+    )?);
     let write_digest = hash_value_rows(sets.iter().flat_map(|set| set.rows.iter()));
     let write_rows_total = sets.len() as u64 * txn_rows as u64;
     ctx.dataset(DatasetEntry {
@@ -360,9 +457,26 @@ pub fn write_layers(ctx: &mut Ctx, layers: &[Layer], txn_rows: usize, extra: &BT
             params.insert("txn_rows".into(), txn_rows.to_string());
             params.insert("indexes".into(), "pk+idx(grp)+unique(s)".into());
             let notes = vec!["identical row/index/guard keys: write set precomputed by the RowStore path and replayed verbatim at Redb/OrderedKv/Transaction".to_string()];
-            let WriteRun { workers, contract, verify, keepalive } = run;
+            let WriteRun {
+                workers,
+                contract,
+                verify,
+                keepalive,
+            } = run;
             let copied = matches!(layer, Layer::Redb | Layer::OrderedKv).then_some("no commit coordinator on this layer's path: the engine copied-bytes counter does not describe it");
-            let sample = measure(ctx, layer, "write_chain", variant, params, workers, contract, expected, notes, copied, false);
+            let sample = measure(
+                ctx,
+                layer,
+                "write_chain",
+                variant,
+                params,
+                workers,
+                contract,
+                expected,
+                notes,
+                copied,
+                false,
+            );
             match sample {
                 Ok(mut s) => {
                     if matches!(layer, Layer::Redb | Layer::OrderedKv) {
@@ -390,7 +504,12 @@ pub fn write_layers(ctx: &mut Ctx, layers: &[Layer], txn_rows: usize, extra: &BT
 }
 
 #[cfg(feature = "wire")]
-fn wire_write_for(env: &Env, txn_rows: usize, sets: Arc<Vec<WriteSet>>, e2e: bool) -> Result<WriteRun> {
+fn wire_write_for(
+    env: &Env,
+    txn_rows: usize,
+    sets: Arc<Vec<WriteSet>>,
+    e2e: bool,
+) -> Result<WriteRun> {
     wire_write_run(env, txn_rows, sets, e2e)
 }
 #[cfg(not(feature = "wire"))]
@@ -423,7 +542,11 @@ impl Worker for SessionClosure {
 
 pub fn is_conflict(e: &trixdb_core::DbError) -> bool {
     let text = e.to_string().to_lowercase();
-    text.contains("conflict") || text.contains("serializ") || text.contains("deadlock") || text.contains("lock") || text.contains("retry")
+    text.contains("conflict")
+        || text.contains("serializ")
+        || text.contains("deadlock")
+        || text.contains("lock")
+        || text.contains("retry")
 }
 
 pub fn expect_eq<T: PartialEq + std::fmt::Debug>(what: &str, a: T, b: T) -> Result<()> {

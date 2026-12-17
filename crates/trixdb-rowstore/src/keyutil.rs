@@ -372,7 +372,11 @@ pub fn decode_exact_key_component(
                 _ => Value::Timestamp(value),
             }
         }
-        DataType::Uuid => Value::Uuid(payload.try_into().map_err(|_| DbError::Storage("invalid UUID key".into()))?),
+        DataType::Uuid => Value::Uuid(
+            payload
+                .try_into()
+                .map_err(|_| DbError::Storage("invalid UUID key".into()))?,
+        ),
         DataType::Varchar { .. } | DataType::Enum { .. } => Value::Varchar(
             String::from_utf8(decode_terminated_key_bytes(payload)?)
                 .map_err(|_| DbError::Storage("varchar key payload is not valid UTF-8".into()))?,

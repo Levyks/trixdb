@@ -226,5 +226,4 @@ pub fn login_as(
     engine.open_authenticated(engine.authenticate(user, password)?, config)
 }
 
-
 use trixdb_sql::EngineExt as _;

@@ -203,5 +203,4 @@ fn in_subquery_respects_operator_budget() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

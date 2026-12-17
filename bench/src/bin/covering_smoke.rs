@@ -1,8 +1,8 @@
 //! Covering probe correctness + performance smoke test with exact types.
 
-use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
+use trixdb_sql::EngineExt as _;
 use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn main() {
@@ -12,10 +12,24 @@ fn main() {
         let engine = Engine::in_memory().unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         // INTEGER columns — exact-reconstruction types.
-        session.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, branch INTEGER, balance INTEGER)", &[]).unwrap();
-        session.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, account_id INTEGER, amount INTEGER)", &[]).unwrap();
-        session.execute("CREATE INDEX idx_a_branch ON a(branch)", &[]).unwrap();
-        session.execute("CREATE INDEX idx_t_account ON t(account_id)", &[]).unwrap();
+        session
+            .execute(
+                "CREATE TABLE a(id INTEGER PRIMARY KEY, branch INTEGER, balance INTEGER)",
+                &[],
+            )
+            .unwrap();
+        session
+            .execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, account_id INTEGER, amount INTEGER)",
+                &[],
+            )
+            .unwrap();
+        session
+            .execute("CREATE INDEX idx_a_branch ON a(branch)", &[])
+            .unwrap();
+        session
+            .execute("CREATE INDEX idx_t_account ON t(account_id)", &[])
+            .unwrap();
         let ins_a = session.prepare("INSERT INTO a VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=500i64)
             .map(|i| vec![Value::Int64(i), Value::Int64(i % 10), Value::Int64(i * 3)])
@@ -23,7 +37,13 @@ fn main() {
         session.execute_many(&ins_a, &batch).unwrap();
         let ins_t = session.prepare("INSERT INTO t VALUES(?, ?, ?)").unwrap();
         let batch: Vec<Vec<Value>> = (1..=500i64)
-            .map(|i| vec![Value::Int64(i), Value::Int64((i * 37 % 500) + 1), Value::Int64(i * 7)])
+            .map(|i| {
+                vec![
+                    Value::Int64(i),
+                    Value::Int64((i * 37 % 500) + 1),
+                    Value::Int64(i * 7),
+                ]
+            })
             .collect();
         session.execute_many(&ins_t, &batch).unwrap();
         session.execute("COMMIT", &[]).unwrap();
@@ -42,12 +62,19 @@ fn main() {
             }
         }
         // Output correctness: select actual values through the index.
-        let result = session.execute("SELECT id, amount FROM t WHERE account_id = 42 ORDER BY id", &[]).unwrap();
+        let result = session
+            .execute(
+                "SELECT id, amount FROM t WHERE account_id = 42 ORDER BY id",
+                &[],
+            )
+            .unwrap();
         if let Outcome::Rows(mut rows) = result.outcome {
             let mut count = 0;
             while let Some(row) = rows.next_row().unwrap() {
                 count += 1;
-                if count == 1 { println!("  first row: {:?}", row); }
+                if count == 1 {
+                    println!("  first row: {:?}", row);
+                }
             }
             println!("  output rows: {count}");
         }
@@ -84,14 +111,38 @@ fn main() {
         // Scaling: entries-per-probe marginal cost. account_id 42 matches 1
         // row; build a dense key matching many rows via modulo.
         for (label, sql) in [
-            ("count empty key", "SELECT COUNT(*) FROM t WHERE account_id = 999999"),
-            ("count 1 match", "SELECT COUNT(*) FROM t WHERE account_id = 42"),
-            ("count all 500 (range)", "SELECT COUNT(*) FROM t WHERE account_id >= 1"),
-            ("count(amount) range - NOT covered", "SELECT COUNT(amount) FROM t WHERE account_id >= 1"),
-            ("count(account_id) range - covered", "SELECT COUNT(account_id) FROM t WHERE account_id >= 1"),
-            ("sum(amount) range - NOT covered", "SELECT SUM(amount) FROM t WHERE account_id >= 1"),
-            ("GENERIC covered", "SELECT COUNT(account_id) FROM t WHERE account_id >= 1 AND id + 1 > 0"),
-            ("GENERIC not covered", "SELECT COUNT(amount) FROM t WHERE account_id >= 1 AND id + 1 > 0"),
+            (
+                "count empty key",
+                "SELECT COUNT(*) FROM t WHERE account_id = 999999",
+            ),
+            (
+                "count 1 match",
+                "SELECT COUNT(*) FROM t WHERE account_id = 42",
+            ),
+            (
+                "count all 500 (range)",
+                "SELECT COUNT(*) FROM t WHERE account_id >= 1",
+            ),
+            (
+                "count(amount) range - NOT covered",
+                "SELECT COUNT(amount) FROM t WHERE account_id >= 1",
+            ),
+            (
+                "count(account_id) range - covered",
+                "SELECT COUNT(account_id) FROM t WHERE account_id >= 1",
+            ),
+            (
+                "sum(amount) range - NOT covered",
+                "SELECT SUM(amount) FROM t WHERE account_id >= 1",
+            ),
+            (
+                "GENERIC covered",
+                "SELECT COUNT(account_id) FROM t WHERE account_id >= 1 AND id + 1 > 0",
+            ),
+            (
+                "GENERIC not covered",
+                "SELECT COUNT(amount) FROM t WHERE account_id >= 1 AND id + 1 > 0",
+            ),
         ] {
             let mut times = Vec::new();
             for round in 0..10 {

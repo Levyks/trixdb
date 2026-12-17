@@ -479,5 +479,4 @@ fn case_insensitive_column_collation_is_refused_on_decode() {
     assert!(decode_table(&encode_table(&table)).is_err());
 }
 
-
 use trixdb_sql::EngineExt as _;

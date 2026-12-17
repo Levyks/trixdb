@@ -24,7 +24,9 @@ fn usage(message: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(cmd) = args.first().cloned() else { return usage("subcommand required: run | compare | validate") };
+    let Some(cmd) = args.first().cloned() else {
+        return usage("subcommand required: run | compare | validate");
+    };
     let rest = &args[1..];
     match cmd.as_str() {
         "validate" => {
@@ -34,7 +36,11 @@ fn main() -> ExitCode {
             let mut code = 0u8;
             for path in rest {
                 match load_report(&PathBuf::from(path)) {
-                    Ok(r) => println!("ok: {path} ({} samples, schema {})", r.samples.len(), r.schema_version),
+                    Ok(r) => println!(
+                        "ok: {path} ({} samples, schema {})",
+                        r.samples.len(),
+                        r.schema_version
+                    ),
                     Err(e) => {
                         eprintln!("error: {e}");
                         code = e.exit_code() as u8;
@@ -55,8 +61,11 @@ fn main() -> ExitCode {
                     other => return usage(&format!("unknown argument {other}")),
                 }
             }
-            let Some(dir) = dir else { return usage("compare needs --dir") };
-            let result = load_pairs(&PathBuf::from(&dir)).and_then(|pairs| compare(&pairs, exploratory));
+            let Some(dir) = dir else {
+                return usage("compare needs --dir");
+            };
+            let result =
+                load_pairs(&PathBuf::from(&dir)).and_then(|pairs| compare(&pairs, exploratory));
             match result {
                 Ok(c) => {
                     print!("{}", render(&c));
@@ -65,9 +74,14 @@ fn main() -> ExitCode {
                             eprintln!("error: refusing to overwrite {path}");
                             return ExitCode::from(64);
                         }
-                        std::fs::write(&path, serde_json::to_string_pretty(&c).unwrap()).expect("write comparison json");
+                        std::fs::write(&path, serde_json::to_string_pretty(&c).unwrap())
+                            .expect("write comparison json");
                     }
-                    if fail && !c.credible_regressions.is_empty() { ExitCode::from(10) } else { ExitCode::SUCCESS }
+                    if fail && !c.credible_regressions.is_empty() {
+                        ExitCode::from(10)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -91,28 +105,41 @@ fn main() -> ExitCode {
                     other => return usage(&format!("unknown argument {other}")),
                 }
             }
-            let (Some(base), Some(cand), Some(out)) = (base, cand, out) else { return usage("run needs --baseline, --candidate and --out-dir") };
+            let (Some(base), Some(cand), Some(out)) = (base, cand, out) else {
+                return usage("run needs --baseline, --candidate and --out-dir");
+            };
             if pairs == 0 {
                 return usage("--pairs must be a positive integer");
             }
             let out = PathBuf::from(out);
             std::fs::create_dir_all(&out).expect("create out dir");
             for i in 0..pairs {
-                let order = if i % 2 == 0 { ["baseline", "candidate"] } else { ["candidate", "baseline"] };
+                let order = if i % 2 == 0 {
+                    ["baseline", "candidate"]
+                } else {
+                    ["candidate", "baseline"]
+                };
                 for (position, role) in order.iter().enumerate() {
                     let file = out.join(format!("pair-{i:02}-{role}.json"));
                     if file.exists() {
-                        eprintln!("error: {} exists; refusing to overwrite results", file.display());
+                        eprintln!(
+                            "error: {} exists; refusing to overwrite results",
+                            file.display()
+                        );
                         return ExitCode::from(64);
                     }
                     let bin = if *role == "baseline" { &base } else { &cand };
                     eprintln!("pair {i} position {position}: {role} -> {}", file.display());
                     let status = Command::new(bin)
                         .args(&passthrough)
-                        .arg("--out").arg(&file)
-                        .arg("--pair-index").arg(i.to_string())
-                        .arg("--role").arg(role)
-                        .arg("--order").arg(position.to_string())
+                        .arg("--out")
+                        .arg(&file)
+                        .arg("--pair-index")
+                        .arg(i.to_string())
+                        .arg("--role")
+                        .arg(role)
+                        .arg("--order")
+                        .arg(position.to_string())
                         .status();
                     match status {
                         Ok(s) if s.success() => {}

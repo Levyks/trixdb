@@ -75,8 +75,7 @@ fn run_statement(session: &mut Session, sql: &str, ordered: bool) -> Outcome {
             }
             other => Outcome::Affected(match other {
                 trixdb_sql::Outcome::Mutation(mutation) => mutation.affected,
-                trixdb_sql::Outcome::Command
-                | trixdb_sql::Outcome::Plsql(_) => 0,
+                trixdb_sql::Outcome::Command | trixdb_sql::Outcome::Plsql(_) => 0,
                 trixdb_sql::Outcome::Rows(_) => unreachable!("rows handled above"),
             }),
         },

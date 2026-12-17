@@ -4,7 +4,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session
@@ -656,6 +656,5 @@ fn lazy_dictionary_streaming_supports_early_close_on_large_catalog() {
     );
     assert_eq!(limited.len(), 5);
 }
-
 
 use trixdb_sql::EngineExt as _;

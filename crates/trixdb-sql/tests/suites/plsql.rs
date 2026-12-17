@@ -6,7 +6,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
 use trixdb_dialect_oracle::plsql::VarValue;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -226,6 +226,5 @@ fn substitution_never_touches_string_literals() {
     assert_eq!(row.values[0], Value::Int64(3));
     assert!(cursor.next_row().unwrap().is_none());
 }
-
 
 use trixdb_sql::EngineExt as _;

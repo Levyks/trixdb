@@ -756,6 +756,3 @@ fn migration_refuses_occupied_alias_and_ambiguous_targets() {
     );
     assert_eq!(tree(&ambiguous), ambiguous_before);
 }
-
-
-

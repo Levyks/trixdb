@@ -216,5 +216,4 @@ fn writer_leases_are_counted_until_released() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

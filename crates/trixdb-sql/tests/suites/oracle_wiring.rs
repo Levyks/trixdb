@@ -323,5 +323,4 @@ fn read_only_sessions_refuse_writes_inside_blocks() {
     assert_eq!(count(&mut s, "t"), Value::Int64(0));
 }
 
-
 use trixdb_sql::EngineExt as _;

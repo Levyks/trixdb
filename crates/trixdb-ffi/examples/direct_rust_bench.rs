@@ -4,9 +4,7 @@
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use trixdb::{
-    BoundParam, Database, FetchLimits, SessionConfig, StatementRef, Value,
-};
+use trixdb::{BoundParam, Database, FetchLimits, SessionConfig, StatementRef, Value};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows: i64 = 1024;
@@ -33,9 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ];
         session.execute_statement_ref(StatementRef::Sql(insert), &bound)?;
     }
-    let prepared = session.prepare(
-        "SELECT id, a, b, c, d FROM bench WHERE id >= ? ORDER BY id",
-    )?;
+    let prepared = session.prepare("SELECT id, a, b, c, d FROM bench WHERE id >= ? ORDER BY id")?;
     let params = [BoundParam::value(Value::Int64(1))];
     let limits = FetchLimits::new(NonZeroUsize::new(fetch_size).unwrap(), 4 * 1024 * 1024);
 
@@ -43,14 +39,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fetched_rows = 0u64;
     let mut engine_bytes = 0u64;
     for _ in 0..3 {
-        drain(&mut session, &prepared, &params, limits, &mut fetch_calls, &mut fetched_rows, &mut engine_bytes)?;
+        drain(
+            &mut session,
+            &prepared,
+            &params,
+            limits,
+            &mut fetch_calls,
+            &mut fetched_rows,
+            &mut engine_bytes,
+        )?;
     }
     fetch_calls = 0;
     fetched_rows = 0;
     engine_bytes = 0;
     let started = Instant::now();
     for _ in 0..iterations {
-        drain(&mut session, &prepared, &params, limits, &mut fetch_calls, &mut fetched_rows, &mut engine_bytes)?;
+        drain(
+            &mut session,
+            &prepared,
+            &params,
+            limits,
+            &mut fetch_calls,
+            &mut fetched_rows,
+            &mut engine_bytes,
+        )?;
     }
     let elapsed = started.elapsed();
     let per_iter = elapsed.as_nanos() as f64 / iterations as f64;

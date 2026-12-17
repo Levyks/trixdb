@@ -191,18 +191,20 @@ fn bind_checks(
         .filter(|check| check.state.enabled)
         .map(|check| {
             let creation = check.creation.as_ref().unwrap_or(&table.creation);
-            let expr = compiler.compile_check(catalog, table, check).map_err(|fault| {
-                output.note_definition(
-                    format_args!(
-                        "check constraint {} on {}",
-                        check.name,
-                        table.qualified_name()
-                    ),
-                    &check.expr_sql,
-                    creation.dialect,
-                    fault.condition,
-                )
-            })?;
+            let expr = compiler
+                .compile_check(catalog, table, check)
+                .map_err(|fault| {
+                    output.note_definition(
+                        format_args!(
+                            "check constraint {} on {}",
+                            check.name,
+                            table.qualified_name()
+                        ),
+                        &check.expr_sql,
+                        creation.dialect,
+                        fault.condition,
+                    )
+                })?;
             Ok(BoundCheck {
                 name: check.name.clone(),
                 expr,

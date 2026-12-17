@@ -59,7 +59,9 @@ fn fixture() -> trixdb_sql::Session {
 
 fn scalar(execution: trixdb_engine::result::Execution) -> Value {
     match execution.outcome {
-        trixdb_engine::result::Outcome::Rows(rows) => rows.into_rows().unwrap()[0].values[0].clone(),
+        trixdb_engine::result::Outcome::Rows(rows) => {
+            rows.into_rows().unwrap()[0].values[0].clone()
+        }
         other => panic!("expected rows, got {other:?}"),
     }
 }
@@ -145,6 +147,5 @@ fn eliminated_filter_still_correct_under_projection() {
         ]
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

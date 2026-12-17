@@ -7,9 +7,7 @@ use trixdb_catalog::Catalog;
 use trixdb_core::DbError;
 use trixdb_storage::{Storage, key_codec};
 
-use crate::catalog::{
-    CatalogDiff, CatalogState, delete_partition_bucket_guard, scan_partitions,
-};
+use crate::catalog::{CatalogDiff, CatalogState, delete_partition_bucket_guard, scan_partitions};
 use crate::compiler_port::{Compiler, ScriptAnalysis, Source};
 use crate::config::EngineOptions;
 use crate::keyutil;
@@ -290,7 +288,8 @@ impl Engine {
                 *inner
                     .janitor
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(JanitorHandle { stop, join });
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some(JanitorHandle { stop, join });
             }
         }
         Self { inner }
@@ -470,8 +469,7 @@ pub fn sweep_guard_debt(
             report.inspected += 1;
             report.bytes_inspected += key.len() + value.len();
             let table_id = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
-            let (owner_partition, _generation, pk_suffix) =
-                keyutil::decode_guard_owner(&value)?;
+            let (owner_partition, _generation, pk_suffix) = keyutil::decode_guard_owner(&value)?;
             let table = state.tables().find(|table| table.id == table_id).cloned();
             let is_debt = match table {
                 None => true,
@@ -484,8 +482,7 @@ pub fn sweep_guard_debt(
                     if retired_partition {
                         true
                     } else {
-                        let owner_row_key =
-                            keyutil::row_key_for_pk_suffix(table_id, pk_suffix);
+                        let owner_row_key = keyutil::row_key_for_pk_suffix(table_id, pk_suffix);
                         txn.get(owner_partition, &owner_row_key)?.is_none()
                     }
                 }

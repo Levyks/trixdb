@@ -4,8 +4,8 @@
 
 use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Domain, OwnedBind, Value};
 
-use crate::cursor::QueryCursor;
 use crate::config::LanguageState;
+use crate::cursor::QueryCursor;
 
 /// What kind of statement a prepared handle represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

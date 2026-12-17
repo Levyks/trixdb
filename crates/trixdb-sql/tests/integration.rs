@@ -112,12 +112,6 @@ mod input_cells;
 mod leading_comments;
 #[path = "suites/lock_table.rs"]
 mod lock_table;
-#[path = "suites/receipts.rs"]
-mod receipts;
-#[path = "suites/uuids.rs"]
-mod uuids;
-#[path = "suites/row_limits.rs"]
-mod row_limits;
 #[path = "suites/long_statements.rs"]
 mod long_statements;
 #[path = "suites/mysql_audit.rs"]
@@ -168,6 +162,8 @@ mod primary_alias;
 mod query_paths;
 #[path = "suites/read_committed.rs"]
 mod read_committed;
+#[path = "suites/receipts.rs"]
+mod receipts;
 #[path = "suites/release_batch_matrix.rs"]
 mod release_batch_matrix;
 #[path = "suites/release_join_using.rs"]
@@ -178,6 +174,8 @@ mod release_numeric;
 mod release_p0;
 #[path = "suites/retention.rs"]
 mod retention;
+#[path = "suites/row_limits.rs"]
+mod row_limits;
 #[path = "suites/scalar_subquery.rs"]
 mod scalar_subquery;
 #[path = "suites/scan_forms.rs"]
@@ -210,6 +208,8 @@ mod txn_state_machine;
 mod unique_build;
 #[path = "suites/unique_nulls.rs"]
 mod unique_nulls;
+#[path = "suites/uuids.rs"]
+mod uuids;
 #[cfg(feature = "test-support")]
 #[path = "suites/work_counts.rs"]
 mod work_counts;

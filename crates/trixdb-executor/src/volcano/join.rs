@@ -196,7 +196,7 @@ impl<E: VolcanoExpr> JoinExec<E> {
             self.examined += 1;
             self.limits
                 .account_row(self.examined, buf.as_row(), "nested-loop right side")?;
-            self.right_rows.push(buf.to_row());
+            self.right_rows.push(buf.take_row());
         }
         self.matched_right = vec![false; self.right_rows.len()];
         self.initialized_right = true;
@@ -1517,7 +1517,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
                     JoinHashIndex::Str(_) => JoinHashIndex::Str(FxHashMap::default()),
                     JoinHashIndex::Generic(_) => JoinHashIndex::Generic(FxHashMap::default()),
                 };
-                let overflow_row = buf.to_row();
+                let overflow_row = buf.take_row();
                 return self.initialize_spilled_join(right, overflow_row, seed);
             }
             self.examined += 1;
@@ -1581,7 +1581,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
                         .push((!has_null_key).then_some(coerced));
                 }
             }
-            self.right_rows.push(buf.to_row());
+            self.right_rows.push(buf.take_row());
         }
         self.matched_right = vec![false; self.right_rows.len()];
         self.initialized_right = true;
@@ -1614,7 +1614,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
         while right.next_into(&mut buf)? {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
-            let row = buf.to_row();
+            let row = buf.take_row();
             total_estimated = total_estimated.saturating_add(estimate_row_bytes(&row));
             temp_writer.push(&row)?;
         }
@@ -1670,7 +1670,7 @@ impl<E: VolcanoExpr> HashJoinExec<E> {
         while left_exec.next_into(&mut left_buf)? {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
-            let row = left_buf.to_row();
+            let row = left_buf.take_row();
             let partition =
                 partition_index(&row.values, &self.left_keys, &self.key_domains, partitions)?;
             left_writers[partition].push(&row)?;

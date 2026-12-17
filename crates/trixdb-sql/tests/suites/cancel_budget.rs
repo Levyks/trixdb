@@ -6,7 +6,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture(rows: i64) -> (trixdb_sql::Session, trixdb_sql::Engine) {
     let engine = Engine::in_memory().unwrap();
@@ -396,6 +396,5 @@ fn a_break_signalled_before_the_statement_starts_is_kept_and_spares_older_cursor
     assert!(matches!(refused, Err(DbError::Cancelled)));
     assert!(older.next_row().unwrap().is_some());
 }
-
 
 use trixdb_sql::EngineExt as _;

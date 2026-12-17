@@ -83,7 +83,11 @@ pub struct TrixError {
 
 impl std::fmt::Display for TrixError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}:{}] {}", self.sql_state, self.vendor_code, self.message)
+        write!(
+            f,
+            "[{}:{}] {}",
+            self.sql_state, self.vendor_code, self.message
+        )
     }
 }
 
@@ -164,18 +168,21 @@ impl TrixError {
         fallback_phase: ErrorPhase,
     ) -> Self {
         let retry = RetryKind::from(err.retry());
-        let phase = context.as_ref()
+        let phase = context
+            .as_ref()
             .map(|ctx| ErrorPhase::from(ctx.phase))
             .unwrap_or(fallback_phase);
         let (code, fallback_state) = classify_db_error(&err);
-        let context = context.unwrap_or_else(|| FaultContext::in_phase(match phase {
-            ErrorPhase::Connect => Phase::Connect,
-            ErrorPhase::Prepare => Phase::Prepare,
-            ErrorPhase::Execute => Phase::Execute,
-            ErrorPhase::Fetch => Phase::Fetch,
-            ErrorPhase::Commit => Phase::Commit,
-            ErrorPhase::Rollback => Phase::Rollback,
-        }));
+        let context = context.unwrap_or_else(|| {
+            FaultContext::in_phase(match phase {
+                ErrorPhase::Connect => Phase::Connect,
+                ErrorPhase::Prepare => Phase::Prepare,
+                ErrorPhase::Execute => Phase::Execute,
+                ErrorPhase::Fetch => Phase::Fetch,
+                ErrorPhase::Commit => Phase::Commit,
+                ErrorPhase::Rollback => Phase::Rollback,
+            })
+        });
         let diagnostic = trixdb::render_diagnostic(dialect, &trixdb::Fault::new(err, context));
         let sql_state = diagnostic.state.unwrap_or(fallback_state);
         let vendor_code = diagnostic.code as i32;
@@ -207,112 +214,46 @@ impl TrixError {
 
 fn classify_db_error(err: &DbError) -> (ErrorCode, &'static str) {
     match err {
-        DbError::Syntax(_) | DbError::PlsqlCompile(_) => (
-            ErrorCode::Syntax,
-            "42000",
-        ),
-        DbError::TableNotFound(_) => (
-            ErrorCode::TableNotFound,
-            "42S02",
-        ),
-        DbError::InvalidObject(_) | DbError::ProgramUnitNotFound(_) => (
-            ErrorCode::InvalidObject,
-            "42000",
-        ),
-        DbError::TableAlreadyExists(_) => (
-            ErrorCode::TableAlreadyExists,
-            "42S01",
-        ),
-        DbError::ColumnNotFound(_) => (
-            ErrorCode::ColumnNotFound,
-            "42S22",
-        ),
-        DbError::UniqueViolation(_) => (
-            ErrorCode::UniqueViolation,
-            "23000",
-        ),
-        DbError::NotNullViolation(_) | DbError::SetNullOnNotNull { .. } | DbError::ColumnHasNulls { .. } => (
-            ErrorCode::NotNullViolation,
-            "23000",
-        ),
-        DbError::ForeignKeyParentMissing(_) => (
-            ErrorCode::ForeignKeyViolation,
-            "23000",
-        ),
-        DbError::ForeignKeyChildExists(_) | DbError::ReferencedKeyInUse { .. } => (
-            ErrorCode::ForeignKeyViolation,
-            "23000",
-        ),
-        DbError::CheckViolation { .. } => (
-            ErrorCode::CheckViolation,
-            "23000",
-        ),
-        DbError::TypeMismatch(_) | DbError::SetOperationTypeMismatch { .. } => (
-            ErrorCode::TypeMismatch,
-            "22000",
-        ),
-        DbError::OutOfRange { .. } => (
-            ErrorCode::OutOfRange,
-            "22003",
-        ),
-        DbError::NumericOverflow { .. } => (
-            ErrorCode::NumericOverflow,
-            "22003",
-        ),
-        DbError::ValueTooLong { .. } | DbError::AggregateOutputTooLong { .. } => (
-            ErrorCode::ValueTooLong,
-            "22001",
-        ),
-        DbError::DivisionByZero => (
-            ErrorCode::DivisionByZero,
-            "22012",
-        ),
-        DbError::InvalidNumber { .. } => (
-            ErrorCode::InvalidNumber,
-            "22018",
-        ),
-        DbError::InvalidTemporal { .. } | DbError::UnknownTimeZone(_) => (
-            ErrorCode::InvalidTemporal,
-            "22007",
-        ),
-        DbError::SerializationConflict => (
-            ErrorCode::SerializationConflict,
-            "40001",
-        ),
-        DbError::DeadlockDetected => (
-            ErrorCode::DeadlockDetected,
-            "40001",
-        ),
-        DbError::LockWaitTimeout => (
-            ErrorCode::LockWaitTimeout,
-            "HY000",
-        ),
-        DbError::ResourceBusy(_) => (
-            ErrorCode::ResourceBusy,
-            "HY000",
-        ),
-        DbError::AuthenticationFailed => (
-            ErrorCode::AuthenticationFailed,
-            "28000",
-        ),
+        DbError::Syntax(_) | DbError::PlsqlCompile(_) => (ErrorCode::Syntax, "42000"),
+        DbError::TableNotFound(_) => (ErrorCode::TableNotFound, "42S02"),
+        DbError::InvalidObject(_) | DbError::ProgramUnitNotFound(_) => {
+            (ErrorCode::InvalidObject, "42000")
+        }
+        DbError::TableAlreadyExists(_) => (ErrorCode::TableAlreadyExists, "42S01"),
+        DbError::ColumnNotFound(_) => (ErrorCode::ColumnNotFound, "42S22"),
+        DbError::UniqueViolation(_) => (ErrorCode::UniqueViolation, "23000"),
+        DbError::NotNullViolation(_)
+        | DbError::SetNullOnNotNull { .. }
+        | DbError::ColumnHasNulls { .. } => (ErrorCode::NotNullViolation, "23000"),
+        DbError::ForeignKeyParentMissing(_) => (ErrorCode::ForeignKeyViolation, "23000"),
+        DbError::ForeignKeyChildExists(_) | DbError::ReferencedKeyInUse { .. } => {
+            (ErrorCode::ForeignKeyViolation, "23000")
+        }
+        DbError::CheckViolation { .. } => (ErrorCode::CheckViolation, "23000"),
+        DbError::TypeMismatch(_) | DbError::SetOperationTypeMismatch { .. } => {
+            (ErrorCode::TypeMismatch, "22000")
+        }
+        DbError::OutOfRange { .. } => (ErrorCode::OutOfRange, "22003"),
+        DbError::NumericOverflow { .. } => (ErrorCode::NumericOverflow, "22003"),
+        DbError::ValueTooLong { .. } | DbError::AggregateOutputTooLong { .. } => {
+            (ErrorCode::ValueTooLong, "22001")
+        }
+        DbError::DivisionByZero => (ErrorCode::DivisionByZero, "22012"),
+        DbError::InvalidNumber { .. } => (ErrorCode::InvalidNumber, "22018"),
+        DbError::InvalidTemporal { .. } | DbError::UnknownTimeZone(_) => {
+            (ErrorCode::InvalidTemporal, "22007")
+        }
+        DbError::SerializationConflict => (ErrorCode::SerializationConflict, "40001"),
+        DbError::DeadlockDetected => (ErrorCode::DeadlockDetected, "40001"),
+        DbError::LockWaitTimeout => (ErrorCode::LockWaitTimeout, "HY000"),
+        DbError::ResourceBusy(_) => (ErrorCode::ResourceBusy, "HY000"),
+        DbError::AuthenticationFailed => (ErrorCode::AuthenticationFailed, "28000"),
         DbError::InsufficientPrivileges(_)
         | DbError::CreateSessionDenied(_)
-        | DbError::NotGranted(_) => (
-            ErrorCode::InsufficientPrivileges,
-            "42000",
-        ),
-        DbError::ReadOnlyTransaction => (
-            ErrorCode::ReadOnlyTransaction,
-            "25006",
-        ),
-        DbError::Cancelled => (
-            ErrorCode::Cancelled,
-            "HY008",
-        ),
-        DbError::SavepointMissing(_) => (
-            ErrorCode::SavepointMissing,
-            "3B001",
-        ),
+        | DbError::NotGranted(_) => (ErrorCode::InsufficientPrivileges, "42000"),
+        DbError::ReadOnlyTransaction => (ErrorCode::ReadOnlyTransaction, "25006"),
+        DbError::Cancelled => (ErrorCode::Cancelled, "HY008"),
+        DbError::SavepointMissing(_) => (ErrorCode::SavepointMissing, "3B001"),
         DbError::CommitOutcomeUnknown { .. } => (ErrorCode::CommitOutcomeUnknown, "08007"),
         DbError::RecoveryRequired(_) => (ErrorCode::RecoveryRequired, "08006"),
         DbError::SessionInvalidated { .. } => (ErrorCode::SessionInvalidated, "08003"),
@@ -321,7 +262,9 @@ fn classify_db_error(err: &DbError) -> (ErrorCode, &'static str) {
         DbError::WrongEngine(_) => (ErrorCode::WrongEngine, "08000"),
         DbError::Unsupported(_) => (ErrorCode::Unsupported, "0A000"),
         DbError::Storage(_) | DbError::Partition(_) => (ErrorCode::Storage, "HY000"),
-        DbError::ResourceExceeded(_) | DbError::OutputBufferOverflow { .. } => (ErrorCode::ResourceExceeded, "53000"),
+        DbError::ResourceExceeded(_) | DbError::OutputBufferOverflow { .. } => {
+            (ErrorCode::ResourceExceeded, "53000")
+        }
         vendor if vendor.is_vendor_specific() => (ErrorCode::VendorError, "HY000"),
         DbError::ColumnCountMismatch { .. }
         | DbError::SetOperationColumnCount { .. }

@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 #[test]
 fn eviction_beyond_capacity_stays_correct() {
@@ -149,6 +149,5 @@ fn literal_only_point_queries_share_cached_plan_and_preserve_oracle_nulls() {
         Value::Int64(6)
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

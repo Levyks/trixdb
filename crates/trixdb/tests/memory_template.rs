@@ -455,6 +455,3 @@ fn templated_catalog_matches_reload_and_isolates_children() {
     };
     assert!(rows.next_row().unwrap().is_some());
 }
-
-
-

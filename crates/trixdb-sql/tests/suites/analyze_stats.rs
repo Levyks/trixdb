@@ -6,7 +6,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session
@@ -404,6 +404,5 @@ fn join_search_preserves_outer_join_barriers() {
         vec![vec![Value::Int64(0), Value::Int64(0), Value::Int64(0)]]
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

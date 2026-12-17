@@ -39,14 +39,22 @@ impl Histogram {
         sorted.sort_unstable();
         let mut buckets: Vec<u64> = Vec::new();
         for &v in &raw {
-            let b = if v == 0 { 0 } else { 63 - v.leading_zeros() as usize };
+            let b = if v == 0 {
+                0
+            } else {
+                63 - v.leading_zeros() as usize
+            };
             if buckets.len() <= b {
                 buckets.resize(b + 1, 0);
             }
             buckets[b] += 1;
         }
         let truncated = raw.len() > RAW_CAP;
-        let mean = if raw.is_empty() { 0.0 } else { raw.iter().map(|&v| v as f64).sum::<f64>() / raw.len() as f64 };
+        let mean = if raw.is_empty() {
+            0.0
+        } else {
+            raw.iter().map(|&v| v as f64).sum::<f64>() / raw.len() as f64
+        };
         Histogram {
             count,
             min_ns: sorted.first().copied().unwrap_or(0),

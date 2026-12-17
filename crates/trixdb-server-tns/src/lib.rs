@@ -524,8 +524,8 @@ mod tests {
     //! (`TrixdbBackendFactory::open_typed`) are the two real steps a login
     //! passes; the races between them are driven here through both.
 
-    use trixdb_sql::EngineExt as _;
     use std::net::SocketAddr;
+    use trixdb_sql::EngineExt as _;
 
     use tnswire::backend::LoginContext;
     use tnswire::profile::WireProfile;
@@ -736,6 +736,3 @@ mod tests {
         refused(open(&engine, &dev(), context));
     }
 }
-
-
-

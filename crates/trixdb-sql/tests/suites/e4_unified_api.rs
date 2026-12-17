@@ -224,5 +224,4 @@ fn text_cache_eviction_is_lru_and_bounded() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

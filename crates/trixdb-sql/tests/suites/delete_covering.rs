@@ -12,7 +12,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 
 fn session(engine: &Engine) -> Session {
     engine.session(SessionConfig::oracle())
@@ -119,6 +119,5 @@ fn delete_all_rows_through_covering_index() {
     s.execute("COMMIT", &[]).unwrap();
     assert_eq!(count(&mut s, "SELECT COUNT(*) FROM t"), 9);
 }
-
 
 use trixdb_sql::EngineExt as _;

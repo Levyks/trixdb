@@ -1,5 +1,4 @@
 //! Definition provenance and diagnostic origin regression cases (G13).
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, DbError, Session, Value};
@@ -164,6 +163,3 @@ fn a_cached_default_follows_the_variable_it_reads() {
         .unwrap();
     assert_ne!(rows[0].values[0], rows[1].values[0]);
 }
-
-
-

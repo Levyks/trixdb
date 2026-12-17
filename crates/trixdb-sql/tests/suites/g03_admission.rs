@@ -2290,5 +2290,4 @@ mod recorded {
     }
 }
 
-
 use trixdb_sql::EngineExt as _;

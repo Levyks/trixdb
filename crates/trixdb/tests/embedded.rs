@@ -590,6 +590,3 @@ fn persistent_views_survive_reopen() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].values[1], Value::Varchar("yes".into()));
 }
-
-
-

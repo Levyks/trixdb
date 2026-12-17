@@ -965,7 +965,8 @@ fn build_tab_column_row(
 }
 
 fn build_tab_col_row(
-    identity: bool, all: bool,
+    identity: bool,
+    all: bool,
     owner: &str,
     object_name: &str,
     column: &trixdb_catalog::ColumnDef,
@@ -2009,7 +2010,8 @@ impl OracleCursor {
                             self.visible_col_id += 1;
                         }
                         return Some(build_tab_col_row(
-                            catalog.column_identity(t.id, &col.name).is_some(), all,
+                            catalog.column_identity(t.id, &col.name).is_some(),
+                            all,
                             &t.schema,
                             &t.name,
                             col,

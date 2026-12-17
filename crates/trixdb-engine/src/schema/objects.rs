@@ -10,9 +10,9 @@ use trixdb_catalog::{
     delete_partition_metadata, delete_program_unit, delete_sequence_catalog_entry,
     delete_synonym_catalog_entry, delete_table_catalog_entry, delete_table_comment,
     delete_table_extras, delete_view_catalog_entry, ensure_namespace_in_txn,
-    persist_column_comment, persist_program_unit, persist_sequence, persist_synonym,
-    persist_table, persist_table_comment, persist_table_dependencies, persist_view,
-    read_sequence_state, scan_partitions,
+    persist_column_comment, persist_program_unit, persist_sequence, persist_synonym, persist_table,
+    persist_table_comment, persist_table_dependencies, persist_view, read_sequence_state,
+    scan_partitions,
 };
 use trixdb_compiler_port::Compiler;
 use trixdb_compiler_port::schema::{

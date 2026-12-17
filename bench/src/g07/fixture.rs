@@ -9,7 +9,9 @@ use std::path::Path;
 use anyhow::{Result, anyhow, bail, ensure};
 use tempfile::TempDir;
 use trixdb_core::{Row, Value};
-use trixdb_sql::{Engine, EngineExt as _, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig};
+use trixdb_sql::{
+    Engine, EngineExt as _, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig,
+};
 use trixdb_storage::RedbDurability;
 
 use crate::data::*;
@@ -33,7 +35,11 @@ pub fn open_engine(file: bool, dir: &Path, name: &str) -> Result<Engine> {
 }
 
 pub fn durability_label(file: bool) -> String {
-    if file { "redb:Immediate".into() } else { "memory:not_applicable".into() }
+    if file {
+        "redb:Immediate".into()
+    } else {
+        "memory:not_applicable".into()
+    }
 }
 
 pub fn iso_label(i: IsolationLevel) -> &'static str {
@@ -44,8 +50,15 @@ pub fn iso_label(i: IsolationLevel) -> &'static str {
 }
 
 /// Open a session with `isolation` and `autocommit` set and asserted.
-pub fn open_session(engine: &Engine, isolation: IsolationLevel, autocommit: bool) -> Result<Session> {
-    let mut session = engine.session(SessionConfig { autocommit, ..SessionConfig::oracle() });
+pub fn open_session(
+    engine: &Engine,
+    isolation: IsolationLevel,
+    autocommit: bool,
+) -> Result<Session> {
+    let mut session = engine.session(SessionConfig {
+        autocommit,
+        ..SessionConfig::oracle()
+    });
     configure(&mut session, isolation, autocommit)?;
     Ok(session)
 }
@@ -57,8 +70,16 @@ pub fn configure(session: &mut Session, isolation: IsolationLevel, autocommit: b
         IsolationLevel::Snapshot => "ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE",
     };
     session.execute(sql, &[])?;
-    ensure!(session.isolation_level() == isolation, "isolation read back {:?}, expected {isolation:?}", session.isolation_level());
-    ensure!(session.config().autocommit == autocommit, "autocommit read back {}, expected {autocommit}", session.config().autocommit);
+    ensure!(
+        session.isolation_level() == isolation,
+        "isolation read back {:?}, expected {isolation:?}",
+        session.isolation_level()
+    );
+    ensure!(
+        session.config().autocommit == autocommit,
+        "autocommit read back {}, expected {autocommit}",
+        session.config().autocommit
+    );
     Ok(())
 }
 
@@ -81,7 +102,9 @@ pub fn scalar_i64(session: &mut Session, sql: &str) -> Result<i64> {
 pub fn insert_all(session: &mut Session, sql: &str, rows: Vec<Vec<Value>>) -> Result<()> {
     let prepared = session.prepare(sql)?;
     for chunk in rows.chunks(2_000) {
-        session.execute_many(&prepared, chunk).map_err(|e| anyhow!("{e}"))?;
+        session
+            .execute_many(&prepared, chunk)
+            .map_err(|e| anyhow!("{e}"))?;
     }
     Ok(())
 }
@@ -95,14 +118,28 @@ pub fn ddl(session: &mut Session, statements: &[String]) -> Result<()> {
 
 /// Create and fill `g07_pk`; verify count and column sum against the generator.
 pub fn load_pk(session: &mut Session, seed: u64, rows: u64) -> Result<()> {
-    ddl(session, &PK_DDL.iter().map(|s| s.to_string()).collect::<Vec<_>>())?;
-    let all = (1..=rows as i64).map(|id| pk_row(seed, id).to_vec()).collect();
-    insert_all(session, "INSERT INTO g07_pk (id, grp, v, s) VALUES (:1, :2, :3, :4)", all)?;
+    ddl(
+        session,
+        &PK_DDL.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+    )?;
+    let all = (1..=rows as i64)
+        .map(|id| pk_row(seed, id).to_vec())
+        .collect();
+    insert_all(
+        session,
+        "INSERT INTO g07_pk (id, grp, v, s) VALUES (:1, :2, :3, :4)",
+        all,
+    )?;
     session.commit()?;
     let count = scalar_i64(session, "SELECT COUNT(*) FROM g07_pk")?;
     ensure!(count == rows as i64, "loaded {count} rows, expected {rows}");
     let sum = scalar_i64(session, "SELECT SUM(v) FROM g07_pk")?;
-    let expect: i64 = (1..=rows as i64).map(|id| match pk_row(seed, id)[2] { Value::Int64(v) => v, _ => 0 }).sum();
+    let expect: i64 = (1..=rows as i64)
+        .map(|id| match pk_row(seed, id)[2] {
+            Value::Int64(v) => v,
+            _ => 0,
+        })
+        .sum();
     ensure!(sum == expect, "loaded v sum {sum}, expected {expect}");
     Ok(())
 }
@@ -111,7 +148,13 @@ pub fn load_wide(session: &mut Session, seed: u64, cols: usize, rows: u64) -> Re
     ddl(session, &wide_ddl(cols))?;
     let marks: Vec<String> = (1..=cols).map(|i| format!(":{i}")).collect();
     let sql = format!("INSERT INTO g07_w{cols} VALUES ({})", marks.join(", "));
-    insert_all(session, &sql, (1..=rows as i64).map(|id| wide_row(seed, cols, id)).collect())?;
+    insert_all(
+        session,
+        &sql,
+        (1..=rows as i64)
+            .map(|id| wide_row(seed, cols, id))
+            .collect(),
+    )?;
     session.commit()?;
     let count = scalar_i64(session, &format!("SELECT COUNT(*) FROM g07_w{cols}"))?;
     ensure!(count == rows as i64, "loaded {count} rows, expected {rows}");
@@ -126,13 +169,18 @@ impl Scratch {
     /// A new empty directory under the scratch root; never reused within a run.
     pub fn unique_dir(&self, prefix: &str) -> Result<std::path::PathBuf> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = self.dir.path().join(format!("{prefix}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let dir = self.dir.path().join(format!(
+            "{prefix}-{}",
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
 
     pub fn new() -> Result<Scratch> {
-        Ok(Scratch { dir: tempfile::Builder::new().prefix("g07-").tempdir()? })
+        Ok(Scratch {
+            dir: tempfile::Builder::new().prefix("g07-").tempdir()?,
+        })
     }
 }
 
@@ -160,16 +208,36 @@ pub mod wire {
 
     impl WireFixture {
         pub fn start(file: bool) -> Result<WireFixture> {
-            let dir = if file { Some(tempfile::Builder::new().prefix("g07-wire-").tempdir()?) } else { None };
+            let dir = if file {
+                Some(tempfile::Builder::new().prefix("g07-wire-").tempdir()?)
+            } else {
+                None
+            };
             let db = match &dir {
-                Some(d) => Database::open_with_options(d.path().join("wire.redb"), engine_options())?,
+                Some(d) => {
+                    Database::open_with_options(d.path().join("wire.redb"), engine_options())?
+                }
                 None => Database::in_memory_with_options(engine_options())?,
             };
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-            let options = TnsOptions { bootstrap_admin: Some((USER.into(), PASSWORD.into())), ..TnsOptions::default() };
-            let handle = rt.block_on(db.serve_tns_with_options("127.0.0.1:0", options)).map_err(|e| anyhow!("{e}"))?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            let options = TnsOptions {
+                bootstrap_admin: Some((USER.into(), PASSWORD.into())),
+                ..TnsOptions::default()
+            };
+            let handle = rt
+                .block_on(db.serve_tns_with_options("127.0.0.1:0", options))
+                .map_err(|e| anyhow!("{e}"))?;
             let port = handle.local_addr().port();
-            Ok(WireFixture { rt, db, port, handle: Some(handle), _dir: dir })
+            Ok(WireFixture {
+                rt,
+                db,
+                port,
+                handle: Some(handle),
+                _dir: dir,
+            })
         }
 
         /// A loader session in the wire user's schema, so wire clients see the tables.
@@ -187,9 +255,15 @@ pub mod wire {
         pub fn connect(&self) -> Result<OracleConnection> {
             let mut last = None;
             for _ in 0..40 {
-                match self.rt.block_on(OracleConnection::connect_with_config(OracleConfig::new(
-                    "127.0.0.1", self.port, "TRIXDB", USER, PASSWORD,
-                ))) {
+                match self
+                    .rt
+                    .block_on(OracleConnection::connect_with_config(OracleConfig::new(
+                        "127.0.0.1",
+                        self.port,
+                        "TRIXDB",
+                        USER,
+                        PASSWORD,
+                    ))) {
                     Ok(c) => return Ok(c),
                     Err(e) => {
                         last = Some(e);

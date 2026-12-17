@@ -77,5 +77,4 @@ fn counter_never_wraps_at_u64_extreme() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

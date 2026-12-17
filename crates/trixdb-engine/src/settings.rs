@@ -214,7 +214,9 @@ impl Session {
         let live = self.engine.inner.catalog.pin();
         let holds_objects = live.views().any(|view| view.schema == name)
             || live.tables().any(|table| table.schema == name)
-            || live.sequences_list().any(|sequence| sequence.schema == name)
+            || live
+                .sequences_list()
+                .any(|sequence| sequence.schema == name)
             || live.program_units().any(|unit| unit.schema == name);
         if holds_objects {
             return Err(DbError::DatabaseNotEmpty(name.to_lowercase()));

@@ -8,7 +8,7 @@ use tnswire::runtime::AsyncRuntime;
 use trixdb_core::DbError;
 use trixdb_core::cancel::{Cancel, CancelFlag, CancelSignal};
 use trixdb_engine::cursor::BatchFailure;
-use trixdb_engine::result::{MutationResult};
+use trixdb_engine::result::MutationResult;
 use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 
 use crate::workers::Workers;
@@ -481,8 +481,6 @@ mod tests {
     use std::sync::Arc;
     use trixdb_sql::EngineExt as _;
     #[allow(unused_imports)]
-
-
     #[test]
     fn statement_cache_is_bounded_by_bytes_as_well_as_entries() {
         let engine = trixdb_sql::Engine::in_memory().unwrap();
@@ -545,6 +543,3 @@ mod tests {
         assert_eq!(cache.len(), 1, "an oversized statement is not cached");
     }
 }
-
-
-

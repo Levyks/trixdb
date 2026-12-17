@@ -12,7 +12,10 @@ pub type PointFn = Box<dyn Fn(&mut Ctx) -> Result<()>>;
 
 pub enum Action {
     Run(PointFn),
-    Skip { reason: String, hook: Option<&'static str> },
+    Skip {
+        reason: String,
+        hook: Option<&'static str>,
+    },
 }
 
 pub struct Point {
@@ -31,16 +34,42 @@ impl Point {
     }
 }
 
-fn run(axis: &'static str, value: &str, quick: bool, f: impl Fn(&mut Ctx) -> Result<()> + 'static) -> Point {
-    Point { axis, value: value.into(), action: Action::Run(Box::new(f)), quick, heavy: false }
+fn run(
+    axis: &'static str,
+    value: &str,
+    quick: bool,
+    f: impl Fn(&mut Ctx) -> Result<()> + 'static,
+) -> Point {
+    Point {
+        axis,
+        value: value.into(),
+        action: Action::Run(Box::new(f)),
+        quick,
+        heavy: false,
+    }
 }
 
 fn heavy(axis: &'static str, value: &str, f: impl Fn(&mut Ctx) -> Result<()> + 'static) -> Point {
-    Point { axis, value: value.into(), action: Action::Run(Box::new(f)), quick: false, heavy: true }
+    Point {
+        axis,
+        value: value.into(),
+        action: Action::Run(Box::new(f)),
+        quick: false,
+        heavy: true,
+    }
 }
 
 fn skip(axis: &'static str, value: &str, reason: &str, hook: Option<&'static str>) -> Point {
-    Point { axis, value: value.into(), action: Action::Skip { reason: reason.into(), hook }, quick: false, heavy: false }
+    Point {
+        axis,
+        value: value.into(),
+        action: Action::Skip {
+            reason: reason.into(),
+            hook,
+        },
+        quick: false,
+        heavy: false,
+    }
 }
 
 pub fn grid() -> Vec<Point> {
@@ -63,15 +92,29 @@ pub fn grid() -> Vec<Point> {
     ));
 
     // ---- projection
-    for v in ["2of12", "3of64", "all12", "all64", "surv0", "surv1", "surv10", "surv50", "surv100"] {
+    for v in [
+        "2of12", "3of64", "all12", "all64", "surv0", "surv1", "surv10", "surv50", "surv100",
+    ] {
         let name = v.to_string();
-        g.push(run("projection", v, v == "surv10", move |c| projection_point(c, &name)));
+        g.push(run("projection", v, v == "surv10", move |c| {
+            projection_point(c, &name)
+        }));
     }
 
     // ---- numeric
-    for v in ["signed", "unsigned", "dec_int", "dec_frac", "text", "time", "mixed_widths"] {
+    for v in [
+        "signed",
+        "unsigned",
+        "dec_int",
+        "dec_frac",
+        "text",
+        "time",
+        "mixed_widths",
+    ] {
         let name = v.to_string();
-        g.push(run("numeric", v, v == "signed", move |c| numeric_point(c, &name)));
+        g.push(run("numeric", v, v == "signed", move |c| {
+            numeric_point(c, &name)
+        }));
     }
 
     // ---- writes
@@ -89,9 +132,19 @@ pub fn grid() -> Vec<Point> {
             heavy: n >= 1_000,
         });
     }
-    for v in ["idx0", "idx2", "idx8", "unique", "fk", "trigger_unrelated", "trigger_active"] {
+    for v in [
+        "idx0",
+        "idx2",
+        "idx8",
+        "unique",
+        "fk",
+        "trigger_unrelated",
+        "trigger_active",
+    ] {
         let name = v.to_string();
-        g.push(run("writes", v, false, move |c| write_variant_point(c, &name)));
+        g.push(run("writes", v, false, move |c| {
+            write_variant_point(c, &name)
+        }));
     }
 
     // ---- partition
@@ -99,11 +152,21 @@ pub fn grid() -> Vec<Point> {
         for touch in ["touch1", "touch2", "touchmany"] {
             let value = format!("p{parts}_{touch}");
             if touch == "touch2" && parts < 2 {
-                g.push(skip("partition", &value, "touching 2 partitions needs at least 2 partitions", None));
+                g.push(skip(
+                    "partition",
+                    &value,
+                    "touching 2 partitions needs at least 2 partitions",
+                    None,
+                ));
                 continue;
             }
             if touch == "touchmany" && parts == 1 {
-                g.push(skip("partition", &value, "with 1 partition 'many' is identical to touch1", None));
+                g.push(skip(
+                    "partition",
+                    &value,
+                    "with 1 partition 'many' is identical to touch1",
+                    None,
+                ));
                 continue;
             }
             let t = touch.to_string();
@@ -116,11 +179,21 @@ pub fn grid() -> Vec<Point> {
             });
         }
     }
-    g.push(run("partition", "retention_concurrent", false, partition_retention_point));
+    g.push(run(
+        "partition",
+        "retention_concurrent",
+        false,
+        partition_retention_point,
+    ));
 
     // ---- concurrency: worker counts (disjoint writers) and access patterns (4 workers)
     for n in [1usize, 2, 4, 8, 16] {
-        g.push(run("concurrency", &format!("workers{n}"), n == 2, move |c| concurrency_point(c, "disjoint", n)));
+        g.push(run(
+            "concurrency",
+            &format!("workers{n}"),
+            n == 2,
+            move |c| concurrency_point(c, "disjoint", n),
+        ));
     }
     for pat in ["hot_key", "skew", "long_cursor", "commit_bursts"] {
         let p = pat.to_string();
@@ -131,12 +204,20 @@ pub fn grid() -> Vec<Point> {
     }
 
     // ---- environment
-    g.push(run("environment", "warm", true, |c| environment_point(c, "warm")));
-    g.push(run("environment", "cold_start", false, |c| environment_point(c, "cold_start")));
+    g.push(run("environment", "warm", true, |c| {
+        environment_point(c, "warm")
+    }));
+    g.push(run("environment", "cold_start", false, |c| {
+        environment_point(c, "cold_start")
+    }));
     for os in ["windows", "linux"] {
         let why = match skip_reason_for_os(os) {
-            Some(host) => format!("{host} The warm point is the measurement for this host; environment={os} is not a second workload."),
-            None => format!("this host is {os}. The warm point already records that host. A second pk matrix would alias environment=warm."),
+            Some(host) => format!(
+                "{host} The warm point is the measurement for this host; environment={os} is not a second workload."
+            ),
+            None => format!(
+                "this host is {os}. The warm point already records that host. A second pk matrix would alias environment=warm."
+            ),
         };
         g.push(skip("environment", os, &why, None));
     }
@@ -149,10 +230,15 @@ pub fn grid() -> Vec<Point> {
         ),
         None,
     ));
-    for (feature, name) in [("jemalloc", "allocator_jemalloc"), ("mimalloc", "allocator_mimalloc")] {
+    for (feature, name) in [
+        ("jemalloc", "allocator_jemalloc"),
+        ("mimalloc", "allocator_mimalloc"),
+    ] {
         let built = crate::alloc::inner_name() == feature;
         if built {
-            g.push(run("environment", name, false, |c| environment_point(c, "warm")));
+            g.push(run("environment", name, false, |c| {
+                environment_point(c, "warm")
+            }));
         } else {
             g.push(skip(
                 "environment",
@@ -164,8 +250,12 @@ pub fn grid() -> Vec<Point> {
     }
 
     // ---- client
-    g.push(run("client", "embedded_owned", true, |c| client_point(c, "embedded_owned")));
-    g.push(run("client", "embedded_borrowed", false, |c| client_point(c, "embedded_borrowed")));
+    g.push(run("client", "embedded_owned", true, |c| {
+        client_point(c, "embedded_owned")
+    }));
+    g.push(run("client", "embedded_borrowed", false, |c| {
+        client_point(c, "embedded_borrowed")
+    }));
     g.push(run("client", "tns", false, |c| client_point(c, "tns")));
     g.push(skip(
         "client",
@@ -173,8 +263,12 @@ pub fn grid() -> Vec<Point> {
         "the bench workspace has no MySQL client (mysql_async is only a dev-dependency of trixdb-server-mysql); adding one requires resolving a new dependency set for the bench lock",
         Some("bench dependency on mysql_async plus a MySQL wire fixture over Database::serve_mysql"),
     ));
-    g.push(run("client", "slow_reader", false, |c| client_point(c, "slow_reader")));
-    g.push(run("client", "disconnected_reader", false, |c| client_point(c, "disconnected_reader")));
+    g.push(run("client", "slow_reader", false, |c| {
+        client_point(c, "slow_reader")
+    }));
+    g.push(run("client", "disconnected_reader", false, |c| {
+        client_point(c, "disconnected_reader")
+    }));
     g
 }
 
@@ -206,9 +300,22 @@ pub fn list(points: &[Point]) -> String {
         let (status, note) = match &p.action {
             Action::Run(_) if p.heavy => ("runnable(heavy: select explicitly)", String::new()),
             Action::Run(_) => ("runnable", String::new()),
-            Action::Skip { reason, hook } => ("skipped", format!("{reason}{}", hook.map(|h| format!(" [hook: {h}]")).unwrap_or_default())),
+            Action::Skip { reason, hook } => (
+                "skipped",
+                format!(
+                    "{reason}{}",
+                    hook.map(|h| format!(" [hook: {h}]")).unwrap_or_default()
+                ),
+            ),
         };
-        out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", p.axis, p.value, status, if p.quick { "yes" } else { "" }, note));
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            p.axis,
+            p.value,
+            status,
+            if p.quick { "yes" } else { "" },
+            note
+        ));
     }
     out
 }
@@ -236,8 +343,17 @@ pub fn execute(ctx: &mut Ctx, points: &[Point], selection: &Selection) {
                 }
             }
         };
-        let workloads: Vec<String> = ctx.samples[before..].iter().map(|s| format!("{:?}/{}/{:?}", s.layer, s.workload, s.variant)).collect();
-        ctx.grid.push(GridRecord { axis: p.axis.into(), value: p.value.clone(), status, reason, workloads });
+        let workloads: Vec<String> = ctx.samples[before..]
+            .iter()
+            .map(|s| format!("{:?}/{}/{:?}", s.layer, s.workload, s.variant))
+            .collect();
+        ctx.grid.push(GridRecord {
+            axis: p.axis.into(),
+            value: p.value.clone(),
+            status,
+            reason,
+            workloads,
+        });
     }
     let _ = Layer::ALL;
 }

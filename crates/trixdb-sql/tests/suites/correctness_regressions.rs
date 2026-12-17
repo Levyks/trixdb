@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use trixdb_core::{DataType, DbError, Value};
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, EngineOptions, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, EngineOptions, Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -1200,6 +1200,5 @@ fn covering_join_lookup_reconstructs_exact_index_values() {
         ]
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

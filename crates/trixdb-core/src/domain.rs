@@ -550,8 +550,16 @@ impl Domain {
                 };
                 Value::Int64(normalized)
             }
-            (Self::Uuid, Value::Varchar(text)) => Value::Uuid(crate::Uuid::try_parse(&text).map_err(|_| DbError::TypeMismatch(format!("invalid UUID for {column}")))?.into_bytes()),
-            (Self::Uuid, Value::Bytes(bytes)) => Value::Uuid(bytes.try_into().map_err(|_| DbError::TypeMismatch(format!("invalid UUID for {column}")))?),
+            (Self::Uuid, Value::Varchar(text)) => Value::Uuid(
+                crate::Uuid::try_parse(&text)
+                    .map_err(|_| DbError::TypeMismatch(format!("invalid UUID for {column}")))?
+                    .into_bytes(),
+            ),
+            (Self::Uuid, Value::Bytes(bytes)) => Value::Uuid(
+                bytes
+                    .try_into()
+                    .map_err(|_| DbError::TypeMismatch(format!("invalid UUID for {column}")))?,
+            ),
             (Self::Enum(members), Value::Varchar(text)) => {
                 match members
                     .iter()

@@ -147,6 +147,23 @@ class GeneratedKeysTest {
     }
 
     @Test
+    void skippedRowsAreAWarningOfTheStatementThatSkippedThem() throws Exception {
+        try (Connection conn = open(SqlDialect.MY_SQL, ""); Statement st = conn.createStatement()) {
+            createTable(conn, SqlDialect.MY_SQL);
+            st.executeUpdate("INSERT INTO t (n) VALUES (1)");
+            assertNull(st.getWarnings());
+            assertEquals(1, st.executeUpdate("INSERT IGNORE INTO t (n) VALUES (1), (2), (1)"));
+            assertTrue(st.getWarnings().getMessage().contains("2 warning"), st.getWarnings().getMessage());
+            assertEquals("01000", st.getWarnings().getSQLState());
+            st.clearWarnings();
+            assertNull(st.getWarnings());
+            st.executeUpdate("INSERT IGNORE INTO t (n) VALUES (1)");
+            st.executeUpdate("INSERT INTO t (n) VALUES (3)");
+            assertNull(st.getWarnings(), "warnings belong to the last execution");
+        }
+    }
+
+    @Test
     void mysqlReportsTheSelectedCatalog() throws Exception {
         try (Connection conn = open(SqlDialect.MY_SQL, ""); Statement st = conn.createStatement()) {
             assertEquals("default", conn.getCatalog());

@@ -1,5 +1,4 @@
 //! Stored keys and comparisons use the same domain as assignment.
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, SessionConfig, Value};
@@ -171,6 +170,3 @@ fn memory_template_forks_do_not_share_catalog_or_rows() {
             .is_err()
     );
 }
-
-
-

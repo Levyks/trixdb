@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn session() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -87,6 +87,5 @@ fn decode_nested_in_driver_shape() {
         "NUMBER decodes to jdbc type 2, got {v:?}"
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -4,7 +4,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session
@@ -116,6 +116,5 @@ fn aliasless_derived_table_is_oracle_legal() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], Value::Int64(3));
 }
-
 
 use trixdb_sql::EngineExt as _;

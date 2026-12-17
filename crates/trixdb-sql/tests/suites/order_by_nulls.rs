@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -177,6 +177,5 @@ fn null_ordering_applies_before_direction_for_non_null_pairs() {
         vec![None, None, Some(30), Some(20), Some(10)]
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

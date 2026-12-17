@@ -41,8 +41,14 @@ fn coerce_unsigned(value: Value, bits: u8, target: &DataType) -> Result<Value, D
 fn coerce_uuid(value: Value, target: &DataType) -> Result<Value, DbError> {
     match &value {
         Value::Uuid(_) => Ok(value),
-        Value::Varchar(s) => trixdb_core::Uuid::try_parse(s).map(|id| Value::Uuid(id.into_bytes())).or_else(|_| type_err(&value, target)),
-        Value::Bytes(bytes) => bytes.as_slice().try_into().map(Value::Uuid).or_else(|_| type_err(&value, target)),
+        Value::Varchar(s) => trixdb_core::Uuid::try_parse(s)
+            .map(|id| Value::Uuid(id.into_bytes()))
+            .or_else(|_| type_err(&value, target)),
+        Value::Bytes(bytes) => bytes
+            .as_slice()
+            .try_into()
+            .map(Value::Uuid)
+            .or_else(|_| type_err(&value, target)),
         _ => type_err(&value, target),
     }
 }

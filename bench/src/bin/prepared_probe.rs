@@ -2,12 +2,12 @@
 //! queries and point inserts. The comparison decides how much headroom the
 //! deep operator-tree caching refactor can actually win back.
 
-use trixdb_sql::EngineExt as _;
 use std::time::Instant;
+use trixdb_sql::EngineExt as _;
 
 use anyhow::Result;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -20,14 +20,12 @@ fn main() -> Result<()> {
 async fn run() -> Result<()> {
     let engine = Engine::in_memory()?;
     let mut session = engine.session(SessionConfig::oracle());
-    session
-        .execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])?;
+    session.execute("CREATE TABLE items (id NUMBER PRIMARY KEY, v NUMBER)", &[])?;
     for index in 0..1000i64 {
-        session
-            .execute(
-                "INSERT INTO items (id, v) VALUES (?, ?)",
-                &[Value::Int64(index), Value::Int64(index)],
-            )?;
+        session.execute(
+            "INSERT INTO items (id, v) VALUES (?, ?)",
+            &[Value::Int64(index), Value::Int64(index)],
+        )?;
     }
     session.execute("COMMIT", &[])?;
 
@@ -37,8 +35,7 @@ async fn run() -> Result<()> {
     let start = Instant::now();
     for index in 0..ROUNDS {
         let key = (index % 1000) as i64;
-        let result = session
-            .execute("SELECT v FROM items WHERE id = ?", &[Value::Int64(key)])?;
+        let result = session.execute("SELECT v FROM items WHERE id = ?", &[Value::Int64(key)])?;
         debug_assert!(matches!(result.outcome, Outcome::Rows(_)));
     }
     let text_select = start.elapsed().as_micros() as f64 / ROUNDS as f64;
@@ -48,8 +45,7 @@ async fn run() -> Result<()> {
     let start = Instant::now();
     for index in 0..ROUNDS {
         let key = (index % 1000) as i64;
-        let execution = session
-            .execute_prepared(&stmt, &[Value::Int64(key)])?;
+        let execution = session.execute_prepared(&stmt, &[Value::Int64(key)])?;
         let Outcome::Rows(mut cursor) = execution.outcome else {
             panic!()
         };
@@ -61,25 +57,22 @@ async fn run() -> Result<()> {
     // Text-warm point insert.
     let start = Instant::now();
     for index in 0..ROUNDS {
-        session
-            .execute(
-                "INSERT INTO items (id, v) VALUES (?, ?)",
-                &[Value::Int64(10_000 + index as i64), Value::Int64(1)],
-            )?;
+        session.execute(
+            "INSERT INTO items (id, v) VALUES (?, ?)",
+            &[Value::Int64(10_000 + index as i64), Value::Int64(1)],
+        )?;
     }
     session.execute("ROLLBACK", &[])?;
     let text_insert = start.elapsed().as_micros() as f64 / ROUNDS as f64;
 
     // Prepared point insert.
-    let insert = session
-        .prepare("INSERT INTO items (id, v) VALUES (?, ?)")?;
+    let insert = session.prepare("INSERT INTO items (id, v) VALUES (?, ?)")?;
     let start = Instant::now();
     for index in 0..ROUNDS {
-        session
-            .execute_prepared(
-                &insert,
-                &[Value::Int64(20_000 + index as i64), Value::Int64(1)],
-            )?;
+        session.execute_prepared(
+            &insert,
+            &[Value::Int64(20_000 + index as i64), Value::Int64(1)],
+        )?;
     }
     session.execute("ROLLBACK", &[])?;
     let prepared_insert = start.elapsed().as_micros() as f64 / ROUNDS as f64;

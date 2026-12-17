@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -328,6 +328,5 @@ fn correlated_fast_path_matches_unindexed_and_covers_nulls_composite_binds() {
         );
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

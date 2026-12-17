@@ -32,8 +32,8 @@ fn utf8_len(first: u8) -> usize {
 
 pub use staged::{
     CompiledTrigger, call_function_with_host, compile_package_body, compile_subprogram,
-    compile_trigger, parse_trigger, run_compiled_trigger, run_trigger,
-    stored_return_type, unit_invoker_rights, validate_package_body, with_definition_cause,
+    compile_trigger, parse_trigger, run_compiled_trigger, run_trigger, stored_return_type,
+    unit_invoker_rights, validate_package_body, with_definition_cause,
 };
 
 pub use staged::{execute_block_with_host, try_dbms_metadata_get_ddl};
@@ -5451,10 +5451,7 @@ mod staged {
                     })?;
                     let v = self.eval_expr(&arg.expr)?;
                     if let Some(text) = value_to_output_string(&v) {
-                        self.host
-                            .output()
-                            .try_put(&text)
-                            .map_err(sql_runtime_err)?;
+                        self.host.output().try_put(&text).map_err(sql_runtime_err)?;
                     }
                     Ok(())
                 }
@@ -5473,10 +5470,7 @@ mod staged {
                     Ok(())
                 }
                 "DBMS_OUTPUT.NEW_LINE" => {
-                    self.host
-                        .output()
-                        .try_new_line()
-                        .map_err(sql_runtime_err)?;
+                    self.host.output().try_new_line().map_err(sql_runtime_err)?;
                     Ok(())
                 }
                 "DBMS_OUTPUT.GET_LINE" => {
@@ -5562,10 +5556,8 @@ mod staged {
                     let list = self.eval_expr(&first.expr)?;
                     let list = trixdb_ir::value::value_to_display_string(&list);
                     for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-                        let (table, query) = self
-                            .host
-                            .materialized_view(name)
-                            .map_err(|error| {
+                        let (table, query) =
+                            self.host.materialized_view(name).map_err(|error| {
                                 ExecSignal::CompileErr(match error {
                                     DbError::DropTargetMissing { name, .. } => {
                                         let (schema, object) =

@@ -334,7 +334,7 @@ async fn oracle_rs_abandoned_cursor_then_successful_query() {
 }
 
 /// Declared CLOB and BLOB columns arrive as locators and are read through the
-/// LOB RPC (unrun, G20.B).
+/// LOB RPC (G20.B).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oracle_rs_reads_lobs_through_locators_in_chunks() {
     use oracle_rs::types::{LobData, LobValue};

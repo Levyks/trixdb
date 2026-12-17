@@ -8,9 +8,9 @@
 #[allow(unused_imports)]
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_dialect_oracle::plsql::{
-    OutputBuffer, ProceduralHost, PlsqlOutBind, VarValue, execute_block_with_host,
+    OutputBuffer, PlsqlOutBind, ProceduralHost, VarValue, execute_block_with_host,
 };
-use trixdb_engine::result::{Outcome};
+use trixdb_engine::result::Outcome;
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 struct SessionHost<'a> {
@@ -623,6 +623,5 @@ fn staged_zero_divide_reraise_dbms_lob_stats_and_compile_errors() {
     assert!(matches!(err, DbError::PlsqlCompile(_)));
     assert_eq!(trixdb_sql::oracle::code(&err), 6550);
 }
-
 
 use trixdb_sql::EngineExt as _;

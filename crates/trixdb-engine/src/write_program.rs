@@ -385,7 +385,8 @@ impl CompiledMerge {
     ) -> Result<MergeBody, DbError> {
         let template = self.body.resolve(lowering, headings, |context| {
             let scope = source_scope(headings, self.source.qualifier.as_deref());
-            let body = source.lower_body(context, &self.target.table, &self.bound.qualifier, &scope)?;
+            let body =
+                source.lower_body(context, &self.target.table, &self.bound.qualifier, &scope)?;
             Ok(MergeBody {
                 on: body.on_cond,
                 clauses: body
@@ -425,10 +426,7 @@ fn source_scope(headings: &[ColumnMeta], qualifier: Option<&str>) -> trixdb_ir::
     }
 }
 
-fn merge_clause(
-    lowering: &Lowering<'_>,
-    clause: BoundMergeClause,
-) -> Result<MergeClause, DbError> {
+fn merge_clause(lowering: &Lowering<'_>, clause: BoundMergeClause) -> Result<MergeClause, DbError> {
     Ok(match clause {
         BoundMergeClause::MatchedUpdate {
             clause_pred,

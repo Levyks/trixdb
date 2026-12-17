@@ -18,8 +18,8 @@ use sqlparser::ast::{
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::{TableDef, ViewDef};
-use trixdb_frontend_support::expr_bind::Binder;
 use trixdb_core::Dialect;
+use trixdb_frontend_support::expr_bind::Binder;
 use trixdb_ir::BinaryOp;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
 use trixdb_ir::spec::JoinType;
@@ -314,11 +314,7 @@ fn bind_query_typed<'t>(
         None
     };
 
-    let row_limit = bind_row_limit(
-        query,
-        &mut binder,
-        ctx.config.semantics().clamps_row_limit,
-    )?;
+    let row_limit = bind_row_limit(query, &mut binder, ctx.config.semantics().clamps_row_limit)?;
     if deferred_exprs_present
         && row_limit
             .as_ref()

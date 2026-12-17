@@ -239,5 +239,4 @@ fn mysql_date_uuid_and_group_concat_functions() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

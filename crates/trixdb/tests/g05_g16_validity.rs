@@ -1,6 +1,5 @@
 //! Prepared-plan validity, pinned-cut invalidation, unique-index program path
-//! and cross-session runtime-slot isolation. Source-only regression cases;
-//! not executed during the source pass.
+//! and cross-session runtime-slot isolation.
 
 #[allow(unused_imports)]
 use trixdb::{Database, DbError, Outcome, SessionConfig, Value};
@@ -425,6 +424,3 @@ fn uid_is_the_principal_id_and_revoke_applies_to_a_shared_handle() {
         Value::Int64(a_id)
     );
 }
-
-
-

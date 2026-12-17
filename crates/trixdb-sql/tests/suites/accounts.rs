@@ -459,5 +459,4 @@ fn a_login_session_follows_its_principal_not_its_name() {
     assert_eq!(values(&mut again, "SELECT sal FROM scott.emp").len(), 1);
 }
 
-
 use trixdb_sql::EngineExt as _;

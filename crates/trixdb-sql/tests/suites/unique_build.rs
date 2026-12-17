@@ -93,5 +93,4 @@ fn nonunique_build_tracks_nothing_and_allows_duplicates() {
     session.commit().unwrap();
 }
 
-
 use trixdb_sql::EngineExt as _;

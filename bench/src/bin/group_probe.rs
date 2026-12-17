@@ -1,8 +1,8 @@
 //! Focused grouped-aggregate probe: 5000 rows, GROUP BY integer column.
 
-use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
+use trixdb_sql::EngineExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
@@ -47,7 +47,8 @@ fn main() {
             times[0]
         );
 
-        let sql = "SELECT branch * 100000 + id / 2, COUNT(*) FROM acct GROUP BY branch * 100000 + id / 2";
+        let sql =
+            "SELECT branch * 100000 + id / 2, COUNT(*) FROM acct GROUP BY branch * 100000 + id / 2";
         for _ in 0..2 {
             let _ = session.execute(sql, &[]).unwrap();
         }

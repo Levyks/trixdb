@@ -1,7 +1,7 @@
 //! Generated edge cases tying a domain's order and equality to its key bytes
 //! (G10.C): 2^53, 2^63, 2^64, 38 significant digits, signed zero, negative
 //! epochs, embedded NUL and prefix ordering, both directions, partial NULLs.
-//! Source-pass cases, not executed during that campaign.
+//!
 
 use std::cmp::Ordering;
 

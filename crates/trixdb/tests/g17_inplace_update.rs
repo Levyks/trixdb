@@ -1,5 +1,4 @@
 //! In-place UPDATE of a non-key column must keep the secondary index.
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, Value};
@@ -37,6 +36,3 @@ fn update_non_key_column_keeps_secondary_index() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].values[0], Value::Varchar("new".into()));
 }
-
-
-

@@ -35,7 +35,9 @@ impl Layer {
         Layer::Wire,
     ];
     pub fn parse(name: &str) -> Option<Layer> {
-        Layer::ALL.into_iter().find(|l| format!("{l:?}").eq_ignore_ascii_case(name))
+        Layer::ALL
+            .into_iter()
+            .find(|l| format!("{l:?}").eq_ignore_ascii_case(name))
     }
 }
 
@@ -268,10 +270,16 @@ pub struct Opt<T> {
 
 impl<T> Opt<T> {
     pub fn some(value: T) -> Self {
-        Opt { value: Some(value), unavailable: None }
+        Opt {
+            value: Some(value),
+            unavailable: None,
+        }
     }
     pub fn none(reason: impl Into<String>) -> Self {
-        Opt { value: None, unavailable: Some(reason.into()) }
+        Opt {
+            value: None,
+            unavailable: Some(reason.into()),
+        }
     }
 }
 
@@ -408,7 +416,10 @@ impl Report {
     }
 
     pub fn seal(&mut self) {
-        self.integrity = Some(Integrity { algorithm: "sha256".into(), digest: self.digest() });
+        self.integrity = Some(Integrity {
+            algorithm: "sha256".into(),
+            digest: self.digest(),
+        });
     }
 
     pub fn to_json(&self) -> String {

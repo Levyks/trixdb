@@ -288,7 +288,7 @@ impl<'a> ExprRef<'a> {
                     fraction_precision: 6,
                 },
                 Value::Uuid(_) => DataType::Uuid,
-        Value::Bytes(_) => DataType::Bytes,
+                Value::Bytes(_) => DataType::Bytes,
             },
             ExprKind::Column { data_type, .. }
             | ExprKind::BindSlot { data_type, .. }
@@ -333,8 +333,7 @@ impl<'a> ExprRef<'a> {
                             precision: None,
                             scale: None,
                         }
-                    } else if matches!(l, DataType::Float64) || matches!(r, DataType::Float64)
-                    {
+                    } else if matches!(l, DataType::Float64) || matches!(r, DataType::Float64) {
                         DataType::Float64
                     } else if matches!(l, DataType::Decimal { .. })
                         || matches!(r, DataType::Decimal { .. })

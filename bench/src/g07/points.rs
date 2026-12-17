@@ -17,13 +17,26 @@ use crate::rig::*;
 use crate::runner::*;
 
 pub const ALL_LAYERS: [Layer; 7] = Layer::ALL;
-pub const SQL_LAYERS: [Layer; 4] = [Layer::RowStore, Layer::Physical, Layer::Session, Layer::Wire];
+pub const SQL_LAYERS: [Layer; 4] = [
+    Layer::RowStore,
+    Layer::Physical,
+    Layer::Session,
+    Layer::Wire,
+];
 
 fn params(pairs: &[(&str, String)]) -> BTreeMap<String, String> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
-fn wire_for(ctx: &mut Ctx, dataset: &str, rows: u64, layers: &[Layer]) -> Result<Option<Arc<WireHandle>>> {
+fn wire_for(
+    ctx: &mut Ctx,
+    dataset: &str,
+    rows: u64,
+    layers: &[Layer],
+) -> Result<Option<Arc<WireHandle>>> {
     if !layers.contains(&Layer::Wire) {
         return Ok(None);
     }
@@ -54,7 +67,13 @@ fn with_ops<T>(ctx: &mut Ctx, ops: usize, f: impl FnOnce(&mut Ctx) -> T) -> T {
     r
 }
 
-pub fn pk_matrix(ctx: &mut Ctx, rows: u64, layers: &[Layer], variants: &[Variant], extra: &BTreeMap<String, String>) -> Result<()> {
+pub fn pk_matrix(
+    ctx: &mut Ctx,
+    rows: u64,
+    layers: &[Layer],
+    variants: &[Variant],
+    extra: &BTreeMap<String, String>,
+) -> Result<()> {
     let fix = read_fixture(ctx, "pk", rows)?;
     let wire = wire_for(ctx, "pk", rows, layers)?;
     let table = fix.table("g07_pk")?;
@@ -81,8 +100,13 @@ pub fn scan_matrix(
     let plan = scan_plan(&ctx.env, cols, rows, proj, pct);
     let mut extra = extra.clone();
     extra.insert("survivor_pct".into(), pct.to_string());
-    extra.insert("projected_columns".into(), format!("{}/{}", proj.len(), cols));
-    let samples = with_ops(ctx, 40, |ctx| read_layers(ctx, &fix, &plan, layers, variants, wire, &extra));
+    extra.insert(
+        "projected_columns".into(),
+        format!("{}/{}", proj.len(), cols),
+    );
+    let samples = with_ops(ctx, 40, |ctx| {
+        read_layers(ctx, &fix, &plan, layers, variants, wire, &extra)
+    });
     push_all(ctx, samples);
     Ok(())
 }
@@ -95,9 +119,24 @@ pub fn rows_default(ctx: &Ctx) -> u64 {
 
 pub fn size_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
     let extra = params(&[("axis_size", rows.to_string())]);
-    pk_matrix(ctx, rows, &ALL_LAYERS, &[Variant::Close, Variant::EndToEnd], &extra)?;
+    pk_matrix(
+        ctx,
+        rows,
+        &ALL_LAYERS,
+        &[Variant::Close, Variant::EndToEnd],
+        &extra,
+    )?;
     let proj: Vec<usize> = vec![0, 2, 3];
-    scan_matrix(ctx, 12, rows, &proj, 10, &SQL_LAYERS, &[Variant::Close], &extra)
+    scan_matrix(
+        ctx,
+        12,
+        rows,
+        &proj,
+        10,
+        &SQL_LAYERS,
+        &[Variant::Close],
+        &extra,
+    )
 }
 
 // ---------------- projection ----------------
@@ -117,7 +156,16 @@ pub fn projection_point(ctx: &mut Ctx, name: &str) -> Result<()> {
         "surv100" => (12, vec![0, 2, 3], 100),
         other => bail!("unknown projection point {other}"),
     };
-    scan_matrix(ctx, cols, rows, &proj, pct, &SQL_LAYERS, &[Variant::Close], &extra)
+    scan_matrix(
+        ctx,
+        cols,
+        rows,
+        &proj,
+        pct,
+        &SQL_LAYERS,
+        &[Variant::Close],
+        &extra,
+    )
 }
 
 // ---------------- numeric ----------------
@@ -129,14 +177,23 @@ fn num_load(ctx: &mut Ctx, engine: &Engine, rows: u64) -> Result<()> {
     insert_all(
         &mut s,
         &format!("INSERT INTO g07_num VALUES ({})", marks.join(", ")),
-        (1..=rows as i64).map(|id| num_row(ctx.env.seed, id)).collect(),
+        (1..=rows as i64)
+            .map(|id| num_row(ctx.env.seed, id))
+            .collect(),
     )?;
     s.commit()?;
     ctx.dataset(num_rows_dataset(ctx.env.seed, rows));
     Ok(())
 }
 
-fn num_plan(env: &Env, rows: u64, cols: &[usize], names: &[&str], table: &str, expected_of: impl Fn(i64) -> Vec<Value>) -> ReadPlan {
+fn num_plan(
+    env: &Env,
+    rows: u64,
+    cols: &[usize],
+    names: &[&str],
+    table: &str,
+    expected_of: impl Fn(i64) -> Vec<Value>,
+) -> ReadPlan {
     let mut sink = 0u64;
     let mut count = 0u64;
     for id in 1..=rows as i64 {
@@ -168,7 +225,11 @@ struct BoundCmp;
 impl BoundCmp {
     fn lt(col: usize, v: i64) -> trixdb_ir::expr::BoundExpr {
         use trixdb_ir::expr::BoundExpr;
-        BoundExpr::binary(BoundExpr::column(col, trixdb_core::DataType::Int64, String::new()), trixdb_ir::BinaryOp::Lt, BoundExpr::literal(Value::Int64(v)))
+        BoundExpr::binary(
+            BoundExpr::column(col, trixdb_core::DataType::Int64, String::new()),
+            trixdb_ir::BinaryOp::Lt,
+            BoundExpr::literal(Value::Int64(v)),
+        )
     }
 }
 
@@ -195,7 +256,10 @@ pub fn numeric_point(ctx: &mut Ctx, name: &str) -> Result<()> {
         let row = num_row(seed, id);
         proj.iter().map(|&c| row[c].clone()).collect()
     });
-    let schema = open_session(&engine, IsolationLevel::ReadCommitted, true)?.config().schema.clone();
+    let schema = open_session(&engine, IsolationLevel::ReadCommitted, true)?
+        .config()
+        .schema
+        .clone();
     let fix = Arc::new(ReadFix {
         engine,
         schema,
@@ -209,7 +273,15 @@ pub fn numeric_point(ctx: &mut Ctx, name: &str) -> Result<()> {
         ctx.skip(Some(layer), &plan.name, "wire sink converts only integer and text columns; decimal/time/float columns need an oracle-rs value decoder in the sink", Some("typed oracle-rs row decoder in bench"));
     }
     let samples = with_ops(ctx, 40, |ctx| {
-        read_layers(ctx, &fix, &plan, &[Layer::RowStore, Layer::Physical, Layer::Session], &[Variant::Close], None, &extra)
+        read_layers(
+            ctx,
+            &fix,
+            &plan,
+            &[Layer::RowStore, Layer::Physical, Layer::Session],
+            &[Variant::Close],
+            None,
+            &extra,
+        )
     });
     push_all(ctx, samples);
     Ok(())
@@ -219,12 +291,19 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
     let seed = ctx.env.seed;
     let dir = ctx.scratch.unique_dir("num-unsigned")?;
     let engine = open_engine(ctx.env.file, &dir, "engine.redb")?;
-    let mut s = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::mysql() });
+    let mut s = engine.session(trixdb_sql::SessionConfig {
+        autocommit: true,
+        ..trixdb_sql::SessionConfig::mysql()
+    });
     s.execute(NUM_DDL_UNSIGNED, &[])?;
     let all: Vec<Vec<Value>> = (1..=rows as i64)
         .map(|id| {
             let (i, sel, u) = numu_row(seed, id);
-            vec![Value::Int64(i), Value::Int64(sel), Value::Decimal(Number::from_i128_with_scale(u as i128, 0))]
+            vec![
+                Value::Int64(i),
+                Value::Int64(sel),
+                Value::Decimal(Number::from_i128_with_scale(u as i128, 0)),
+            ]
         })
         .collect();
     insert_all(&mut s, "INSERT INTO g07_numu VALUES (?, ?, ?)", all)?;
@@ -235,7 +314,9 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
         let (_, sel, u) = numu_row(seed, id);
         if sel < 50 {
             count += 1;
-            one = one.wrapping_add(fold_row(&[Value::Decimal(Number::from_i128_with_scale(u as i128, 0))]));
+            one = one.wrapping_add(fold_row(&[Value::Decimal(Number::from_i128_with_scale(
+                u as i128, 0,
+            ))]));
         }
     }
     let plan = ReadPlan {
@@ -255,14 +336,34 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
     };
     let env = ctx.env.clone();
     let (w, c) = {
-        let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::mysql() });
-        ensure!(session.isolation_level() == IsolationLevel::Snapshot, "mysql session isolation read back {:?}", session.isolation_level());
+        let session = engine.session(trixdb_sql::SessionConfig {
+            autocommit: true,
+            ..trixdb_sql::SessionConfig::mysql()
+        });
+        ensure!(
+            session.isolation_level() == IsolationLevel::Snapshot,
+            "mysql session isolation read back {:?}",
+            session.isolation_level()
+        );
         session_read_worker_raw(&env, &plan, session)?
     };
     let sample = with_ops(ctx, 40, |ctx| {
         measure(
-            ctx, Layer::Session, &plan.name, Variant::Close, params(&[("axis_numeric", "unsigned".into()), ("dialect", "mysql".into()), ("rows", rows.to_string())]),
-            vec![w], c, plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64), vec!["BIGINT UNSIGNED column created and read through a MySQL-dialect session".into()], Some(NO_COMMIT_PATH), false,
+            ctx,
+            Layer::Session,
+            &plan.name,
+            Variant::Close,
+            params(&[
+                ("axis_numeric", "unsigned".into()),
+                ("dialect", "mysql".into()),
+                ("rows", rows.to_string()),
+            ]),
+            vec![w],
+            c,
+            plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64),
+            vec!["BIGINT UNSIGNED column created and read through a MySQL-dialect session".into()],
+            Some(NO_COMMIT_PATH),
+            false,
         )
     })?;
     ctx.push(sample);
@@ -272,7 +373,10 @@ fn unsigned_point(ctx: &mut Ctx, rows: u64) -> Result<()> {
 // ---------------- writes ----------------
 
 pub fn writes_rows_point(ctx: &mut Ctx, txn_rows: usize) -> Result<()> {
-    let layers: Vec<Layer> = Layer::ALL.into_iter().filter(|l| *l != Layer::Wire || txn_rows <= 100).collect();
+    let layers: Vec<Layer> = Layer::ALL
+        .into_iter()
+        .filter(|l| *l != Layer::Wire || txn_rows <= 100)
+        .collect();
     if txn_rows > 100 {
         ctx.skip(Some(Layer::Wire), &format!("write_chain_rows{txn_rows}"), "oracle-rs issues one round trip per row; > 100 rows per transaction measures client round trips, not the wire layer", Some("batch execute in the client or a wire array-DML path"));
     }
@@ -287,12 +391,15 @@ pub fn writes_rows_point(ctx: &mut Ctx, txn_rows: usize) -> Result<()> {
 }
 
 const WX_COLS: &str = "id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, s VARCHAR2(24), x1 INTEGER, x2 INTEGER, x3 INTEGER, x4 INTEGER, x5 INTEGER, x6 INTEGER, x7 INTEGER, x8 INTEGER";
-const WX_INSERT: &str = "INSERT INTO g07_wx VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12)";
+const WX_INSERT: &str =
+    "INSERT INTO g07_wx VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12)";
 
 fn wx_row(seed: u64, id: i64) -> Vec<Value> {
     let mut row = pk_row(seed, id).to_vec();
     for k in 1..=8u64 {
-        row.push(Value::Int64((hash64(seed ^ (0x300 + k), id as u64) % 1000) as i64));
+        row.push(Value::Int64(
+            (hash64(seed ^ (0x300 + k), id as u64) % 1000) as i64,
+        ));
     }
     row
 }
@@ -308,8 +415,12 @@ fn wx_ddl(variant: &str) -> Result<Vec<String>> {
     }
     match variant {
         "idx0" | "fk" | "trigger_unrelated" | "trigger_active" => {}
-        "idx2" => (1..=2).for_each(|k| d.push(format!("CREATE INDEX g07_wx_x{k} ON g07_wx (x{k})"))),
-        "idx8" => (1..=8).for_each(|k| d.push(format!("CREATE INDEX g07_wx_x{k} ON g07_wx (x{k})"))),
+        "idx2" => {
+            (1..=2).for_each(|k| d.push(format!("CREATE INDEX g07_wx_x{k} ON g07_wx (x{k})")))
+        }
+        "idx8" => {
+            (1..=8).for_each(|k| d.push(format!("CREATE INDEX g07_wx_x{k} ON g07_wx (x{k})")))
+        }
         "unique" => d.push("CREATE UNIQUE INDEX g07_wx_s ON g07_wx (s)".into()),
         other => bail!("unknown write variant {other}"),
     }
@@ -334,15 +445,27 @@ pub fn write_variant_point(ctx: &mut Ctx, variant: &str) -> Result<()> {
     let mut setup = open_session(&engine, IsolationLevel::ReadCommitted, true)?;
     ddl(&mut setup, &wx_ddl(variant)?)?;
     if variant == "fk" {
-        insert_all(&mut setup, "INSERT INTO g07_wp VALUES (:1)", (0..100).map(|g| vec![Value::Int64(g)]).collect())?;
+        insert_all(
+            &mut setup,
+            "INSERT INTO g07_wp VALUES (:1)",
+            (0..100).map(|g| vec![Value::Int64(g)]).collect(),
+        )?;
     }
     let mut session = open_session(&engine, IsolationLevel::ReadCommitted, false)?;
     let prepared = session.prepare(WX_INSERT)?;
     let rows_per = txn_rows;
     let batches: Vec<Vec<Vec<Value>>> = (0..total)
-        .map(|op| (0..rows_per).map(|r| wx_row(seed, WRITE_BASE_ID + (op * rows_per + r) as i64)).collect())
+        .map(|op| {
+            (0..rows_per)
+                .map(|r| wx_row(seed, WRITE_BASE_ID + (op * rows_per + r) as i64))
+                .collect()
+        })
         .collect();
-    let expected_v: i64 = batches.iter().flatten().map(|r| value_i64(&r[2]).unwrap()).sum();
+    let expected_v: i64 = batches
+        .iter()
+        .flatten()
+        .map(|r| value_i64(&r[2]).unwrap())
+        .sum();
     let measured = ctx.env.ops * rows_per;
     let dataset_digest = hash_value_rows(batches.iter().flatten());
     ctx.dataset(DatasetEntry {
@@ -357,7 +480,8 @@ pub fn write_variant_point(ctx: &mut Ctx, variant: &str) -> Result<()> {
     let worker = SessionClosure {
         session,
         op: Box::new(move |s: &mut Session, i: usize| {
-            s.execute_many(&prepared, &b2[i]).map_err(|e| anyhow!("{e}"))?;
+            s.execute_many(&prepared, &b2[i])
+                .map_err(|e| anyhow!("{e}"))?;
             s.commit()?;
             Ok(OpOut::count(rows_per as u64, rows_per as u64))
         }),
@@ -373,21 +497,45 @@ pub fn write_variant_point(ctx: &mut Ctx, variant: &str) -> Result<()> {
         &["isolation", "autocommit"],
     );
     let mut sample = measure(
-        ctx, Layer::Session, "write_variant", Variant::Close,
-        params(&[("axis_writes", variant.to_string()), ("txn_rows", rows_per.to_string()), ("table", "g07_wx".into())]),
-        vec![Box::new(worker)], contract, measured as u64, vec![], None, false,
+        ctx,
+        Layer::Session,
+        "write_variant",
+        Variant::Close,
+        params(&[
+            ("axis_writes", variant.to_string()),
+            ("txn_rows", rows_per.to_string()),
+            ("table", "g07_wx".into()),
+        ]),
+        vec![Box::new(worker)],
+        contract,
+        measured as u64,
+        vec![],
+        None,
+        false,
     )?;
     let count = scalar_i64(&mut setup, "SELECT COUNT(*) FROM g07_wx")?;
     let sum = scalar_i64(&mut setup, "SELECT SUM(v) FROM g07_wx")?;
     if count != (total * rows_per) as i64 || sum != expected_v {
         sample.checksum.ok = false;
         sample.checksum.observed = "state_verification_failed".into();
-        sample.notes.push(format!("state: count {count} sum {sum}, expected count {} sum {expected_v}", total * rows_per));
+        sample.notes.push(format!(
+            "state: count {count} sum {sum}, expected count {} sum {expected_v}",
+            total * rows_per
+        ));
     } else {
-        sample.notes.push("post-run SQL verification passed: count and sum(v) match the generator".into());
+        sample
+            .notes
+            .push("post-run SQL verification passed: count and sum(v) match the generator".into());
     }
     ctx.push(sample);
-    for layer in [Layer::Redb, Layer::OrderedKv, Layer::Transaction, Layer::RowStore, Layer::Physical, Layer::Wire] {
+    for layer in [
+        Layer::Redb,
+        Layer::OrderedKv,
+        Layer::Transaction,
+        Layer::RowStore,
+        Layer::Physical,
+        Layer::Wire,
+    ] {
         ctx.skip(Some(layer), &format!("write_variant:{variant}"), "constraint, foreign-key, secondary-index count and trigger variants are owned by the Session statement path; lower layers replay a fixed key set", Some("none: by design"));
     }
     Ok(())
@@ -401,15 +549,29 @@ const PT_BASE: i64 = 1_700_000_000_000_000 - (1_700_000_000_000_000 % DAY_MICROS
 
 fn pt_row(seed: u64, id: i64, parts: u64) -> Vec<Value> {
     let day = (hash64(seed ^ 0x77, id as u64) % parts) as i64;
-    vec![Value::Int64(id), Value::Timestamp(PT_BASE + day * DAY_MICROS + (id % 3_600) * 1_000_000), Value::Int64((hash64(seed ^ 0x78, id as u64) % 1_000_000) as i64)]
+    vec![
+        Value::Int64(id),
+        Value::Timestamp(PT_BASE + day * DAY_MICROS + (id % 3_600) * 1_000_000),
+        Value::Int64((hash64(seed ^ 0x78, id as u64) % 1_000_000) as i64),
+    ]
 }
 
-fn pt_engine(ctx: &mut Ctx, name: &str, parts: u64, rows: u64, retention: Option<i64>) -> Result<(Engine, Session)> {
+fn pt_engine(
+    ctx: &mut Ctx,
+    name: &str,
+    parts: u64,
+    rows: u64,
+    retention: Option<i64>,
+) -> Result<(Engine, Session)> {
     let dir = ctx.scratch.unique_dir(&format!("pt-{name}"))?;
     let engine = open_engine(ctx.env.file, &dir, "engine.redb")?;
     let mut s = open_session(&engine, IsolationLevel::ReadCommitted, true)?;
-    let retention_clause = retention.map(|d| format!(" RETENTION (NUMTODSINTERVAL({d}, 'DAY'))")).unwrap_or_default();
-    let ddl = format!("CREATE TABLE g07_pt (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, v INTEGER) PARTITION BY RANGE (ts) INTERVAL (NUMTODSINTERVAL(1, 'DAY')){retention_clause}");
+    let retention_clause = retention
+        .map(|d| format!(" RETENTION (NUMTODSINTERVAL({d}, 'DAY'))"))
+        .unwrap_or_default();
+    let ddl = format!(
+        "CREATE TABLE g07_pt (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL, v INTEGER) PARTITION BY RANGE (ts) INTERVAL (NUMTODSINTERVAL(1, 'DAY')){retention_clause}"
+    );
     s.execute(&ddl, &[])?;
     eprintln!("  pt: table created, loading {rows} rows over {parts} partitions");
     // Engine behavior (see README, "Partitioned insert cost"): inside ONE transaction every row that targets a
@@ -420,7 +582,9 @@ fn pt_engine(ctx: &mut Ctx, name: &str, parts: u64, rows: u64, retention: Option
     let mut rest = Vec::new();
     for id in 1..=rows as i64 {
         let row = pt_row(ctx.env.seed, id, parts);
-        let Value::Timestamp(ts) = row[1] else { unreachable!() };
+        let Value::Timestamp(ts) = row[1] else {
+            unreachable!()
+        };
         if seen.insert((ts - PT_BASE) / DAY_MICROS) {
             s.execute(PT_INSERT, &row)?;
             s.commit()?;
@@ -452,7 +616,9 @@ fn pt_expected(seed: u64, parts: u64, rows: u64, d0: i64, d1: i64) -> (u64, u64)
     let (mut n, mut sink) = (0u64, 0u64);
     for id in 1..=rows as i64 {
         let row = pt_row(seed, id, parts);
-        let Value::Timestamp(ts) = row[1] else { unreachable!() };
+        let Value::Timestamp(ts) = row[1] else {
+            unreachable!()
+        };
         let day = (ts - PT_BASE) / DAY_MICROS;
         if day >= d0 && day < d1 {
             n += 1;
@@ -463,7 +629,10 @@ fn pt_expected(seed: u64, parts: u64, rows: u64, d0: i64, d1: i64) -> (u64, u64)
 }
 
 pub fn partition_point(ctx: &mut Ctx, parts: u64, touch: &str) -> Result<()> {
-    let rows = std::env::var("G07_PT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or((parts * 10).clamp(100, 1_000));
+    let rows = std::env::var("G07_PT_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or((parts * 10).clamp(100, 1_000));
     let (d0, d1) = match touch {
         "touch1" => (0, 1),
         "touch2" => {
@@ -494,13 +663,40 @@ pub fn partition_point(ctx: &mut Ctx, parts: u64, touch: &str) -> Result<()> {
         one_sink: Some(one),
         rows_per_op: count,
     };
-    let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() });
+    let session = engine.session(trixdb_sql::SessionConfig {
+        autocommit: true,
+        ..trixdb_sql::SessionConfig::oracle()
+    });
     let env = ctx.env.clone();
-    let (w, c) = session_read_worker(&env, &plan, session, false, IsolationLevel::ReadCommitted, true)?;
+    let (w, c) = session_read_worker(
+        &env,
+        &plan,
+        session,
+        false,
+        IsolationLevel::ReadCommitted,
+        true,
+    )?;
     drop(setup);
-    let p = params(&[("axis_partition", format!("p{parts}_{touch}")), ("partitions", parts.to_string()), ("touched_days", (d1 - d0).to_string()), ("rows", rows.to_string())]);
+    let p = params(&[
+        ("axis_partition", format!("p{parts}_{touch}")),
+        ("partitions", parts.to_string()),
+        ("touched_days", (d1 - d0).to_string()),
+        ("rows", rows.to_string()),
+    ]);
     let sample = with_ops(ctx, 40, |ctx| {
-        measure(ctx, Layer::Session, &plan.name, Variant::Close, p, vec![w], c, plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64), vec!["counters.plan.partitions_pruned shows the pruning the predicate achieved".into()], Some(NO_COMMIT_PATH), false)
+        measure(
+            ctx,
+            Layer::Session,
+            &plan.name,
+            Variant::Close,
+            p,
+            vec![w],
+            c,
+            plan.one_sink.unwrap().wrapping_mul(ctx.env.ops as u64),
+            vec!["counters.plan.partitions_pruned shows the pruning the predicate achieved".into()],
+            Some(NO_COMMIT_PATH),
+            false,
+        )
     })?;
     ctx.push(sample);
     Ok(())
@@ -509,7 +705,10 @@ pub fn partition_point(ctx: &mut Ctx, parts: u64, touch: &str) -> Result<()> {
 /// A reader scans the newest partitions while another thread keeps running retention.
 pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
     let parts = 20u64;
-    let rows = std::env::var("G07_PT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| rows_default(ctx));
+    let rows = std::env::var("G07_PT_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| rows_default(ctx));
     let (engine, setup) = pt_engine(ctx, "retention", parts, rows, Some(10))?;
     let seed = ctx.env.seed;
     // The newest 5 days stay inside the retention window for the whole run.
@@ -520,7 +719,10 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
         name: "partition_scan_with_retention".into(),
         table: "g07_pt".into(),
         sql: sql.into(),
-        params: Arc::new(vec![vec![Value::Timestamp(PT_BASE + d0 * DAY_MICROS), Value::Timestamp(PT_BASE + d1 * DAY_MICROS)]]),
+        params: Arc::new(vec![vec![
+            Value::Timestamp(PT_BASE + d0 * DAY_MICROS),
+            Value::Timestamp(PT_BASE + d1 * DAY_MICROS),
+        ]]),
         proj: vec![2],
         out_text: vec![false],
         preds: Arc::new(vec![None]),
@@ -531,9 +733,19 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
         one_sink: Some(one),
         rows_per_op: count,
     };
-    let session = engine.session(trixdb_sql::SessionConfig { autocommit: true, ..trixdb_sql::SessionConfig::oracle() });
+    let session = engine.session(trixdb_sql::SessionConfig {
+        autocommit: true,
+        ..trixdb_sql::SessionConfig::oracle()
+    });
     let env = ctx.env.clone();
-    let (reader, c) = session_read_worker(&env, &plan, session, false, IsolationLevel::ReadCommitted, true)?;
+    let (reader, c) = session_read_worker(
+        &env,
+        &plan,
+        session,
+        false,
+        IsolationLevel::ReadCommitted,
+        true,
+    )?;
     struct Sweeper {
         engine: Engine,
         now: i64,
@@ -548,9 +760,17 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
     }
     let dropped = Arc::new(AtomicU64::new(0));
     // Retention keeps 10 days: with now = day 20, days 0..10 are dropped on the first sweep.
-    let sweeper = Sweeper { engine: engine.clone(), now: PT_BASE + parts as i64 * DAY_MICROS, dropped: dropped.clone() };
+    let sweeper = Sweeper {
+        engine: engine.clone(),
+        now: PT_BASE + parts as i64 * DAY_MICROS,
+        dropped: dropped.clone(),
+    };
     drop(setup);
-    let p = params(&[("axis_partition", "retention_concurrent".into()), ("partitions", parts.to_string()), ("rows", rows.to_string())]);
+    let p = params(&[
+        ("axis_partition", "retention_concurrent".into()),
+        ("partitions", parts.to_string()),
+        ("rows", rows.to_string()),
+    ]);
     let sample = with_ops(ctx, 40, |ctx| {
         measure(
             ctx,
@@ -570,7 +790,10 @@ pub fn partition_retention_point(ctx: &mut Ctx) -> Result<()> {
         )
     });
     let mut sample = sample?;
-    sample.notes.push(format!("retention dropped {} partitions during the run", dropped.load(Ordering::Relaxed)));
+    sample.notes.push(format!(
+        "retention dropped {} partitions during the run",
+        dropped.load(Ordering::Relaxed)
+    ));
     ctx.push(sample);
     Ok(())
 }
@@ -608,7 +831,8 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
     let mut notes = Vec::new();
     let mut tolerate = false;
     let mut verify: Box<dyn FnOnce(&mut Session) -> Result<()>> = Box::new(|_| Ok(()));
-    let mk = |isolation: IsolationLevel| -> Result<Session> { open_session(&engine, isolation, false) };
+    let mk =
+        |isolation: IsolationLevel| -> Result<Session> { open_session(&engine, isolation, false) };
 
     match pattern {
         "disjoint" => {
@@ -623,7 +847,10 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                             None => upd.insert(s.prepare(UPD)?),
                         };
                         let id = 1 + (i * threads + t) as i64;
-                        s.execute_prepared(p, &[Value::Int64(new_v(seed, id as u64)), Value::Int64(id)])?;
+                        s.execute_prepared(
+                            p,
+                            &[Value::Int64(new_v(seed, id as u64)), Value::Int64(id)],
+                        )?;
                         s.commit()?;
                         Ok(OpOut::count(1, 1))
                     }),
@@ -664,7 +891,12 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                             1 + (h / 100 % rows) as i64
                         };
                         for attempt in 0..500 {
-                            let r = s.execute_prepared(p, &[Value::Int64((h % 1_000_000) as i64), Value::Int64(id)]).and_then(|_| s.commit());
+                            let r = s
+                                .execute_prepared(
+                                    p,
+                                    &[Value::Int64((h % 1_000_000) as i64), Value::Int64(id)],
+                                )
+                                .and_then(|_| s.commit());
                             match r {
                                 Ok(()) => {
                                     return Ok(OpOut::count(1, 1));
@@ -693,7 +925,10 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
             });
         }
         "long_cursor" => {
-            ensure!(threads >= 2, "long_cursor needs a reader and at least one writer");
+            ensure!(
+                threads >= 2,
+                "long_cursor needs a reader and at least one writer"
+            );
             // Worker 0 holds one cursor over the whole table while the others commit updates.
             let s = mk(IsolationLevel::ReadCommitted)?;
             let batch = 100usize;
@@ -701,22 +936,24 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
             workers.push(Box::new(RoleWorker {
                 role: "reader",
                 inner: Box::new(SessionClosure {
-                session: s,
-                op: Box::new(move |s: &mut Session, _i: usize| {
-                    if cursor.is_none() {
-                        let ex = s.execute("SELECT id, v FROM g07_pk ORDER BY id", &[])?;
-                        let Outcome::Rows(c) = ex.outcome else { bail!("rows expected") };
-                        cursor = Some(c);
-                    }
-                    let got = cursor.as_mut().unwrap().fetch(batch, 1 << 20)?;
-                    let mut out = OpOut::default();
-                    for row in got {
-                        out.rows += 1;
-                        out.pending_fold.push(row.values);
-                    }
-                    Ok(out)
+                    session: s,
+                    op: Box::new(move |s: &mut Session, _i: usize| {
+                        if cursor.is_none() {
+                            let ex = s.execute("SELECT id, v FROM g07_pk ORDER BY id", &[])?;
+                            let Outcome::Rows(c) = ex.outcome else {
+                                bail!("rows expected")
+                            };
+                            cursor = Some(c);
+                        }
+                        let got = cursor.as_mut().unwrap().fetch(batch, 1 << 20)?;
+                        let mut out = OpOut::default();
+                        for row in got {
+                            out.rows += 1;
+                            out.pending_fold.push(row.values);
+                        }
+                        Ok(out)
+                    }),
                 }),
-            }),
             }));
             // Reader rows from the original data: pulled in measured ops only.
             let first = ctx.env.warmup * batch;
@@ -731,18 +968,24 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                 workers.push(Box::new(RoleWorker {
                     role: "writer",
                     inner: Box::new(SessionClosure {
-                    session: s,
-                    op: Box::new(move |s: &mut Session, i: usize| {
-                        let p = match &upd {
-                            Some(p) => p,
-                            None => upd.insert(s.prepare(UPD)?),
-                        };
-                        // Update rows the cursor has not reached yet: it must still see the old values.
-                        let id = 1 + (rows / 2) as i64 + (i * threads + t) as i64;
-                        s.execute_prepared(p, &[Value::Int64(new_v(seed ^ 0x99, id as u64) + 1_000_000), Value::Int64(id)])?;
-                        s.commit()?;
-                        Ok(OpOut::count(0, 1))
-                    }),
+                        session: s,
+                        op: Box::new(move |s: &mut Session, i: usize| {
+                            let p = match &upd {
+                                Some(p) => p,
+                                None => upd.insert(s.prepare(UPD)?),
+                            };
+                            // Update rows the cursor has not reached yet: it must still see the old values.
+                            let id = 1 + (rows / 2) as i64 + (i * threads + t) as i64;
+                            s.execute_prepared(
+                                p,
+                                &[
+                                    Value::Int64(new_v(seed ^ 0x99, id as u64) + 1_000_000),
+                                    Value::Int64(id),
+                                ],
+                            )?;
+                            s.commit()?;
+                            Ok(OpOut::count(0, 1))
+                        }),
                     }),
                 }));
             }
@@ -765,7 +1008,9 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
                                 None => insert.insert(s.prepare(INSERT_WR)?),
                             };
                             let base = WRITE_BASE_ID + ((i * 64 + t) * burst) as i64;
-                            let rows: Vec<Vec<Value>> = (0..burst).map(|r| pk_row(seed, base + r as i64).to_vec()).collect();
+                            let rows: Vec<Vec<Value>> = (0..burst)
+                                .map(|r| pk_row(seed, base + r as i64).to_vec())
+                                .collect();
                             s.execute_many(p, &rows).map_err(|e| anyhow!("{e}"))?;
                             s.commit()?;
                             Ok(OpOut::count(burst as u64, burst as u64))
@@ -804,14 +1049,35 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
         }
         other => bail!("unknown concurrency pattern {other}"),
     }
-    let mut contract = contract(iso_label(IsolationLevel::ReadCommitted), Some(false), ctx.env.file, "prepared", "none", 1, "operations completed (count)", &["isolation", "autocommit"]);
+    let mut contract = contract(
+        iso_label(IsolationLevel::ReadCommitted),
+        Some(false),
+        ctx.env.file,
+        "prepared",
+        "none",
+        1,
+        "operations completed (count)",
+        &["isolation", "autocommit"],
+    );
     if pattern == "long_cursor" {
         contract.sink = "fold of rows from the cursor opened before the writers committed. Writer completions are a separate series.".into();
     }
     let mut sample = measure(
-        ctx, Layer::Session, &format!("concurrency_{pattern}"), Variant::Close,
-        params(&[("axis_concurrency", pattern.to_string()), ("workers", threads.to_string()), ("rows", rows.to_string())]),
-        workers, contract, expected, notes, None, tolerate,
+        ctx,
+        Layer::Session,
+        &format!("concurrency_{pattern}"),
+        Variant::Close,
+        params(&[
+            ("axis_concurrency", pattern.to_string()),
+            ("workers", threads.to_string()),
+            ("rows", rows.to_string()),
+        ]),
+        workers,
+        contract,
+        expected,
+        notes,
+        None,
+        tolerate,
     )?;
     let r = retries.load(Ordering::Relaxed);
     if pattern == "hot_key" || pattern == "skew" {
@@ -819,19 +1085,28 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
         sample.counters.retries = Some(r);
         sample.unavailable.remove("counters.conflicts");
         sample.unavailable.remove("counters.retries");
-        sample.notes.push(format!("conflict_retries={r} (each retry rolls back and re-executes the statement)"));
+        sample.notes.push(format!(
+            "conflict_retries={r} (each retry rolls back and re-executes the statement)"
+        ));
     }
     if pattern == "long_cursor" {
         let want = (ops * (threads - 1)) as u64;
         match sample.roles.iter().find(|role| role.role == "writer") {
-            Some(role) if role.sink == want => sample.notes.push(format!("writer series completed {want} updates")),
+            Some(role) if role.sink == want => sample
+                .notes
+                .push(format!("writer series completed {want} updates")),
             Some(role) => {
                 sample.checksum.ok = false;
-                sample.notes.push(format!("writer series sink {} expected {want} completed updates", role.sink));
+                sample.notes.push(format!(
+                    "writer series sink {} expected {want} completed updates",
+                    role.sink
+                ));
             }
             None => {
                 sample.checksum.ok = false;
-                sample.notes.push("writer series missing from the long_cursor sample".into());
+                sample
+                    .notes
+                    .push("writer series missing from the long_cursor sample".into());
             }
         }
     }
@@ -840,7 +1115,9 @@ pub fn concurrency_point(ctx: &mut Ctx, pattern: &str, threads: usize) -> Result
         sample.checksum.observed = "state_verification_failed".into();
         sample.notes.push(format!("state verification: {e:#}"));
     } else {
-        sample.notes.push("post-run state verification passed".into());
+        sample
+            .notes
+            .push("post-run state verification passed".into());
     }
     ctx.push(sample);
     Ok(())
@@ -869,26 +1146,60 @@ impl Worker for BurstWorker {
 
 pub fn environment_point(ctx: &mut Ctx, name: &str) -> Result<()> {
     let rows = rows_default(ctx);
-    let extra = params(&[("axis_environment", name.to_string()), ("host_os", std::env::consts::OS.into()), ("allocator", crate::alloc::inner_name().into())]);
+    let extra = params(&[
+        ("axis_environment", name.to_string()),
+        ("host_os", std::env::consts::OS.into()),
+        ("allocator", crate::alloc::inner_name().into()),
+    ]);
     match name {
         "warm" => pk_matrix(ctx, rows, &[Layer::Session], &[Variant::Close], &extra),
         "cold_start" => {
             // Reopen the file engine in this process and time the first operations with no warmup.
-            ensure!(ctx.env.file, "cold start reopens a file; run with the file backend");
+            ensure!(
+                ctx.env.file,
+                "cold start reopens a file; run with the file backend"
+            );
             let fix = read_fixture(ctx, "pk", rows)?;
             let dir = fix.dir.clone();
             let schema = fix.schema.clone();
             ctx.read_fix.clear();
             drop(fix);
             let engine = open_engine(true, &dir, "engine.redb")?;
-            let fix = Arc::new(ReadFix { engine, schema, rows, raw: std::sync::OnceLock::new(), dir, file: true });
+            let fix = Arc::new(ReadFix {
+                engine,
+                schema,
+                rows,
+                raw: std::sync::OnceLock::new(),
+                dir,
+                file: true,
+            });
             let table = fix.table("g07_pk")?;
-            let plan = pk_plan(&Env { warmup: 0, ..ctx.env.clone() }, &table, rows);
+            let plan = pk_plan(
+                &Env {
+                    warmup: 0,
+                    ..ctx.env.clone()
+                },
+                &table,
+                rows,
+            );
             let saved = ctx.env.warmup;
             ctx.env.warmup = 0;
             let mut extra = extra;
-            extra.insert("os_page_cache".into(), "warm (process-cold only: engine reopened, OS file cache not dropped)".into());
-            let samples = with_ops(ctx, 200, |ctx| read_layers(ctx, &fix, &plan, &[Layer::Session], &[Variant::Close], None, &extra));
+            extra.insert(
+                "os_page_cache".into(),
+                "warm (process-cold only: engine reopened, OS file cache not dropped)".into(),
+            );
+            let samples = with_ops(ctx, 200, |ctx| {
+                read_layers(
+                    ctx,
+                    &fix,
+                    &plan,
+                    &[Layer::Session],
+                    &[Variant::Close],
+                    None,
+                    &extra,
+                )
+            });
             ctx.env.warmup = saved;
             push_all(ctx, samples);
             Ok(())
@@ -906,20 +1217,46 @@ pub fn client_point(ctx: &mut Ctx, name: &str) -> Result<()> {
         "embedded_owned" => {
             let saved = ctx.env.streamed;
             ctx.env.streamed = false;
-            let r = pk_matrix(ctx, rows, &[Layer::Session], &[Variant::Close], &extra)
-                .and_then(|_| scan_matrix(ctx, 12, rows, &[0, 2, 3], 10, &[Layer::Session], &[Variant::Close], &extra));
+            let r =
+                pk_matrix(ctx, rows, &[Layer::Session], &[Variant::Close], &extra).and_then(|_| {
+                    scan_matrix(
+                        ctx,
+                        12,
+                        rows,
+                        &[0, 2, 3],
+                        10,
+                        &[Layer::Session],
+                        &[Variant::Close],
+                        &extra,
+                    )
+                });
             ctx.env.streamed = saved;
             r
         }
         "embedded_borrowed" => {
             let saved = ctx.env.streamed;
             ctx.env.streamed = true;
-            let r = scan_matrix(ctx, 12, rows, &[0, 2, 3], 10, &[Layer::Physical, Layer::Session], &[Variant::Close], &extra);
+            let r = scan_matrix(
+                ctx,
+                12,
+                rows,
+                &[0, 2, 3],
+                10,
+                &[Layer::Physical, Layer::Session],
+                &[Variant::Close],
+                &extra,
+            );
             ctx.env.streamed = saved;
             ctx.skip(Some(Layer::Session), "embedded_borrowed", "Session cursors yield owned Row values; `streamed_rows` pulls one row at a time and retains none, but zero-copy borrowed slices are only reachable at Physical via Executor::next_into", Some("QueryCursor::next_into(&mut RowBuf) public borrowed pull"));
             r
         }
-        "tns" => pk_matrix(ctx, rows, &[Layer::Wire], &[Variant::Close, Variant::EndToEnd], &extra),
+        "tns" => pk_matrix(
+            ctx,
+            rows,
+            &[Layer::Wire],
+            &[Variant::Close, Variant::EndToEnd],
+            &extra,
+        ),
         "slow_reader" => slow_reader(ctx, rows),
         "disconnected_reader" => disconnected_reader(ctx, rows),
         _ => unreachable!(),
@@ -957,7 +1294,9 @@ fn slow_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
         op: Box::new(move |s: &mut Session, _i: usize| {
             let started = std::time::Instant::now();
             let ex = s.execute(&sql, &[])?;
-            let Outcome::Rows(mut c) = ex.outcome else { bail!("rows expected") };
+            let Outcome::Rows(mut c) = ex.outcome else {
+                bail!("rows expected")
+            };
             let mut out = OpOut::default();
             loop {
                 let batch = c.fetch(100, 1 << 20)?;
@@ -986,13 +1325,24 @@ fn slow_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
                 Some(p) => p,
                 None => ins.insert(s.prepare(INSERT_WR)?),
             };
-            let rows: Vec<Vec<Value>> = (0..10).map(|k| pk_row(seed, WRITE_BASE_ID + (i * 10 + k) as i64).to_vec()).collect();
+            let rows: Vec<Vec<Value>> = (0..10)
+                .map(|k| pk_row(seed, WRITE_BASE_ID + (i * 10 + k) as i64).to_vec())
+                .collect();
             s.execute_many(p, &rows).map_err(|e| anyhow!("{e}"))?;
             s.commit()?;
             Ok(OpOut::count(10, 10))
         }),
     };
-    let mut c = contract(iso_label(IsolationLevel::ReadCommitted), Some(true), ctx.env.file, "unprepared_text_each_call", "streamed_rows", 0, "fold of the reader's projected rows", &["isolation", "autocommit"]);
+    let mut c = contract(
+        iso_label(IsolationLevel::ReadCommitted),
+        Some(true),
+        ctx.env.file,
+        "unprepared_text_each_call",
+        "streamed_rows",
+        0,
+        "fold of the reader's projected rows",
+        &["isolation", "autocommit"],
+    );
     c.prepared = "reader (autocommit on): unprepared text each call; writer (autocommit off): prepared statement, explicit commit".into();
     let measured_ops = ctx.env.ops.min(30).max(2);
     let mut sample = with_ops(ctx, 30, |ctx| {
@@ -1014,15 +1364,22 @@ fn slow_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
     let want_writes = (measured_ops * 10) as u64;
     match sample.roles.iter().find(|role| role.role == "writer") {
         Some(role) if role.sink == want_writes && role.rows == want_writes => {
-            sample.notes.push(format!("writer series inserted {want_writes} rows"));
+            sample
+                .notes
+                .push(format!("writer series inserted {want_writes} rows"));
         }
         Some(role) => {
             sample.checksum.ok = false;
-            sample.notes.push(format!("writer series sink {} rows {} expected {want_writes} inserted rows", role.sink, role.rows));
+            sample.notes.push(format!(
+                "writer series sink {} rows {} expected {want_writes} inserted rows",
+                role.sink, role.rows
+            ));
         }
         None => {
             sample.checksum.ok = false;
-            sample.notes.push("writer series missing from the slow_reader sample".into());
+            sample
+                .notes
+                .push("writer series missing from the slow_reader sample".into());
         }
     }
     ctx.push(sample);
@@ -1049,21 +1406,44 @@ fn disconnected_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
             // Open a result larger than one batch, read the first batch, then vanish.
             {
                 let conn = self.fix.connect()?;
-                let r = self.fix.rt.block_on(conn.query(&self.sql, &[])).map_err(|e| anyhow!("{e:?}"))?;
+                let r = self
+                    .fix
+                    .rt
+                    .block_on(conn.query(&self.sql, &[]))
+                    .map_err(|e| anyhow!("{e:?}"))?;
                 ensure!(!r.rows.is_empty(), "scan returned no rows");
                 // dropped without close: the socket closes under the open server cursor
             }
             // The listener must still serve a correct, independent query.
             let conn = self.fix.connect()?;
-            let r = self.fix.rt.block_on(conn.query(&self.count_sql, &[])).map_err(|e| anyhow!("{e:?}"))?;
-            let n = crate::fixture::wire::row_i64(&r.rows[0], 0).ok_or_else(|| anyhow!("count missing"))?;
+            let r = self
+                .fix
+                .rt
+                .block_on(conn.query(&self.count_sql, &[]))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let n = crate::fixture::wire::row_i64(&r.rows[0], 0)
+                .ok_or_else(|| anyhow!("count missing"))?;
             ensure!(n as u64 == self.rows, "count {n} after disconnect");
             self.fix.rt.block_on(conn.close()).ok();
             Ok(OpOut::count(1, 1))
         }
     }
-    let w = Disc { fix: fix.clone(), sql: plan.sql.clone(), count_sql: verify_sql.into(), rows };
-    let c = contract("server_default", None, ctx.env.file, "connection_per_operation", "none", 0, "operations completed (count)", &[]);
+    let w = Disc {
+        fix: fix.clone(),
+        sql: plan.sql.clone(),
+        count_sql: verify_sql.into(),
+        rows,
+    };
+    let c = contract(
+        "server_default",
+        None,
+        ctx.env.file,
+        "connection_per_operation",
+        "none",
+        0,
+        "operations completed (count)",
+        &[],
+    );
     let ops = ctx.env.ops;
     let mut sample = with_ops(ctx, 30, |ctx| {
         let n = ctx.env.ops as u64;
@@ -1083,11 +1463,15 @@ fn disconnected_reader(ctx: &mut Ctx, rows: u64) -> Result<()> {
 
 #[cfg(not(feature = "wire"))]
 fn disconnected_reader(ctx: &mut Ctx, _rows: u64) -> Result<()> {
-    ctx.skip(Some(Layer::Wire), "disconnected_reader", "built without the `wire` feature", Some("build with --features wire"));
+    ctx.skip(
+        Some(Layer::Wire),
+        "disconnected_reader",
+        "built without the `wire` feature",
+        Some("build with --features wire"),
+    );
     Ok(())
 }
 
 pub fn skip_reason_for_os(wanted: &str) -> Option<String> {
     (std::env::consts::OS != wanted).then(|| format!("this host is {}; the {wanted} run needs a {wanted} machine (same commands, same seeds)", std::env::consts::OS))
 }
-

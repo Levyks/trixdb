@@ -5,8 +5,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
+use trixdb_engine::result::Outcome;
 use trixdb_sql::controls::PlanControls;
-use trixdb_engine::result::{Outcome};
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 fn count(session: &mut Session, sql: &str, binds: &[Value]) -> i64 {
@@ -297,6 +297,5 @@ fn rows_query(session: &mut Session, sql: &str) -> Vec<trixdb_core::Row> {
     };
     rows.into_rows().unwrap()
 }
-
 
 use trixdb_sql::EngineExt as _;

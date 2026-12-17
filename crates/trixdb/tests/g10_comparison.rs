@@ -263,6 +263,3 @@ fn trigger_new_and_referential_actions_enforce_domains() {
     run(&mut s, "INSERT INTO t VALUES (1, 98)");
     assert!(s.execute("INSERT INTO t VALUES (2, 99)", &[]).is_err());
 }
-
-
-

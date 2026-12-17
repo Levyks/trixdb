@@ -32,7 +32,12 @@ pub struct OpOut {
 
 impl OpOut {
     pub fn count(rows: u64, sink: u64) -> Self {
-        Self { rows, sink, ttfr_ns: None, pending_fold: Vec::new() }
+        Self {
+            rows,
+            sink,
+            ttfr_ns: None,
+            pending_fold: Vec::new(),
+        }
     }
 }
 
@@ -111,7 +116,10 @@ pub fn commit_now() -> trixdb_storage::CommitMetrics {
     trixdb_storage::commit_metrics()
 }
 
-pub fn commit_delta(a: &trixdb_storage::CommitMetrics, b: &trixdb_storage::CommitMetrics) -> CommitDelta {
+pub fn commit_delta(
+    a: &trixdb_storage::CommitMetrics,
+    b: &trixdb_storage::CommitMetrics,
+) -> CommitDelta {
     CommitDelta {
         enqueued: b.enqueued - a.enqueued,
         dequeued: b.dequeued - a.dequeued,
@@ -194,7 +202,20 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
     }
     let per_thread_rate = spec.pace_ops_per_s.map(|r| r / threads as f64);
     let (warmup, ops) = (spec.warmup, spec.ops);
-    type Out = (usize, String, Vec<u64>, Vec<u64>, Vec<u64>, u64, u64, u64, Option<String>, Instant, Instant, WorkerExtra);
+    type Out = (
+        usize,
+        String,
+        Vec<u64>,
+        Vec<u64>,
+        Vec<u64>,
+        u64,
+        u64,
+        u64,
+        Option<String>,
+        Instant,
+        Instant,
+        WorkerExtra,
+    );
     let outs: Mutex<Vec<Out>> = Mutex::new(Vec::new());
     let mut alloc_report = None;
     let mut commit = CommitDelta::default();
@@ -213,7 +234,11 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
                 let mut first_error: Option<String> = None;
                 let guarded = |what: &str, f: &mut dyn FnMut()| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
-                        let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                        let m = p
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_default();
                         format!("{what} panicked: {m}")
                     })
                 };
@@ -248,7 +273,9 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
                 let t0 = Instant::now();
                 let (mut rows, mut sink, mut errors) = (0u64, 0u64, first_error.is_some() as u64);
                 for k in 0..ops {
-                    let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.before(warmup + k)));
+                    let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker.before(warmup + k)
+                    }));
                     if before.is_err() {
                         errors += 1;
                         first_error.get_or_insert_with(|| "before() panicked".to_string());
@@ -264,8 +291,10 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
                         begun = Instant::now();
                         queue.push(begun.saturating_duration_since(intended).as_nanos() as u64);
                     }
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.op(warmup + k)))
-                        .unwrap_or_else(|_| Err(anyhow!("operation panicked")));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker.op(warmup + k)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow!("operation panicked")));
                     let took = begun.elapsed().as_nanos() as u64;
                     match result {
                         Ok(mut out) => {
@@ -287,8 +316,23 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
                     lat.push(took);
                 }
                 let t1 = Instant::now();
-                let extra = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.finish())).unwrap_or_default();
-                outs.lock().unwrap().push((t, series, lat, ttfr, queue, rows, sink, errors, first_error, t0, t1, extra));
+                let extra =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.finish()))
+                        .unwrap_or_default();
+                outs.lock().unwrap().push((
+                    t,
+                    series,
+                    lat,
+                    ttfr,
+                    queue,
+                    rows,
+                    sink,
+                    errors,
+                    first_error,
+                    t0,
+                    t1,
+                    extra,
+                ));
             });
         }
         warm.wait();
@@ -311,7 +355,11 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
         stages = trixdb_core::stage::stages()
             .into_iter()
             .filter(|(_, _, calls)| *calls > 0)
-            .map(|(stage, nanos, calls)| PhaseTotal { phase: format!("{stage:?}"), nanos, calls })
+            .map(|(stage, nanos, calls)| PhaseTotal {
+                phase: format!("{stage:?}"),
+                nanos,
+                calls,
+            })
             .collect();
         events = trixdb_core::stage::counters()
             .into_iter()
@@ -324,7 +372,11 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
     let outs = outs.into_inner().unwrap();
     let t_min = outs.iter().map(|o| o.9).min().unwrap();
     let t_max = outs.iter().map(|o| o.10).max().unwrap();
-    let primary_series = outs.iter().find(|o| o.0 == 0).map(|o| o.1.clone()).unwrap_or_default();
+    let primary_series = outs
+        .iter()
+        .find(|o| o.0 == 0)
+        .map(|o| o.1.clone())
+        .unwrap_or_default();
     let mixed = outs.iter().any(|o| o.1 != primary_series);
     let mut result = RunResult {
         latencies: Vec::new(),
@@ -379,7 +431,11 @@ pub fn run(spec: &RunSpec, workers: Vec<Box<dyn Worker>>) -> Result<RunResult> {
     }
     result.roles = role_map.into_values().collect();
     if result.errors > 0 && !spec.tolerate_errors {
-        return Err(anyhow!("{} operation(s) failed, first: {}", result.errors, result.first_error.clone().unwrap_or_default()));
+        return Err(anyhow!(
+            "{} operation(s) failed, first: {}",
+            result.errors,
+            result.first_error.clone().unwrap_or_default()
+        ));
     }
     Ok(result)
 }
@@ -436,15 +492,28 @@ pub fn hex(v: u64) -> String {
 pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     let mut unavailable = d.extra_unavailable;
     let (allocs, bytes, high_water, retained, alloc_threads) = match &r.alloc {
-        Some(a) => (Some(a.allocs), Some(a.bytes), Some(a.high_water), Some(a.retained), Some(a.threads.clone())),
+        Some(a) => (
+            Some(a.allocs),
+            Some(a.bytes),
+            Some(a.high_water),
+            Some(a.retained),
+            Some(a.threads.clone()),
+        ),
         None => {
             for f in ["allocs", "bytes", "high_water", "retained", "alloc_threads"] {
-                unavailable.insert(f.into(), "counting allocator not installed in this binary".into());
+                unavailable.insert(
+                    f.into(),
+                    "counting allocator not installed in this binary".into(),
+                );
             }
             (None, None, None, None, None)
         }
     };
-    let copied = if d.copied_unavailable.is_none() { Some(r.commit.payload_bytes_cloned) } else { None };
+    let copied = if d.copied_unavailable.is_none() {
+        Some(r.commit.payload_bytes_cloned)
+    } else {
+        None
+    };
     if let Some(reason) = d.copied_unavailable {
         unavailable.insert("copied".into(), reason);
     }
@@ -455,7 +524,10 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         }
     }
     if plan.is_none() {
-        unavailable.insert("counters.plan".into(), "layer does not run through a Session (PlanStats are per session)".into());
+        unavailable.insert(
+            "counters.plan".into(),
+            "layer does not run through a Session (PlanStats are per session)".into(),
+        );
     }
     let stage_enabled = trixdb_core::stage::ENABLED;
     let file_backend = d.params.get("backend").map(|v| v == "file").unwrap_or(true);
@@ -464,8 +536,11 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         .get("survivor_pct")
         .and_then(|v| v.parse::<i64>().ok())
         .is_some_and(|pct| pct < 100);
-    let decoded_rows = plan.as_ref().map(|p| p.projected_row_decodes + p.full_row_decodes);
-    let stage_decoded_columns = stage_enabled.then(|| r.events.get("DecodedColumns").copied().unwrap_or(0));
+    let decoded_rows = plan
+        .as_ref()
+        .map(|p| p.projected_row_decodes + p.full_row_decodes);
+    let stage_decoded_columns =
+        stage_enabled.then(|| r.events.get("DecodedColumns").copied().unwrap_or(0));
     let decoded_columns = match (stage_decoded_columns, decoded_rows) {
         (Some(0), Some(rows)) if rows > 0 => None,
         (Some(0), None) if r.rows > 0 => None,
@@ -480,24 +555,44 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     } else {
         None
     };
-    let sync_calls = r.stages.iter().find(|p| p.phase == "Sync").map(|p| p.calls).unwrap_or(0);
+    let sync_calls = r
+        .stages
+        .iter()
+        .find(|p| p.phase == "Sync")
+        .map(|p| p.calls)
+        .unwrap_or(0);
     let flushes_gap = stage_enabled && file_backend && r.commit.publications > 0 && sync_calls == 0;
-    let flushes = if stage_enabled && !flushes_gap { Some(sync_calls) } else { None };
+    let flushes = if stage_enabled && !flushes_gap {
+        Some(sync_calls)
+    } else {
+        None
+    };
     // Stage::Publication is entered after acquiring the publication write
     // lock and dropped while that lock is still held, so its span is the
     // lock-held duration (not the lock acquisition wait).
     let publication_lock_duration_ns = stage_enabled.then(|| {
-        r.stages.iter().find(|p| p.phase == "Publication").map(|p| p.nanos).unwrap_or(0)
+        r.stages
+            .iter()
+            .find(|p| p.phase == "Publication")
+            .map(|p| p.nanos)
+            .unwrap_or(0)
     });
     let waits = stage_enabled.then(|| {
         let mut map = BTreeMap::new();
         for stage in ["QueueWait", "ReadGateWait"] {
-            let calls = r.stages.iter().find(|p| p.phase == stage).map(|p| p.calls).unwrap_or(0);
+            let calls = r
+                .stages
+                .iter()
+                .find(|p| p.phase == stage)
+                .map(|p| p.calls)
+                .unwrap_or(0);
             map.insert(stage.to_string(), calls);
         }
         map
     });
-    let compile_count = plan.as_ref().map(|p| p.program_compiles + p.subquery_compiles);
+    let compile_count = plan
+        .as_ref()
+        .map(|p| p.program_compiles + p.subquery_compiles);
     let fallbacks = plan.as_ref().map(|p| p.program_fallbacks);
     let variants = plan.as_ref().map(|p| {
         let mut map = BTreeMap::new();
@@ -558,14 +653,16 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         let reason = if stage_enabled {
             "stage-profile Sync recorded 0 calls on a file-backend commit path with publications; Stage::Sync is not wired on that path (hook request: count flushes/commits in trixdb-storage commit metrics)".to_string()
         } else {
-            "stage-profile feature is off (Stage::Sync calls require --features instrument)".to_string()
+            "stage-profile feature is off (Stage::Sync calls require --features instrument)"
+                .to_string()
         };
         unavailable.insert("counters.flushes".into(), reason);
     }
     if waits.is_none() {
         unavailable.insert(
             "counters.waits".into(),
-            "stage-profile feature is off (wait-stage call counts require --features instrument)".into(),
+            "stage-profile feature is off (wait-stage call counts require --features instrument)"
+                .into(),
         );
     }
     unavailable.insert(
@@ -586,17 +683,30 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
             "stage-profile feature is off (Stage::Publication records publication-lock-held duration when enabled); lock acquisition wait is not timed (hook request: record publication.write() acquisition in the commit coordinator)".into(),
         );
     }
-    let stmt = r.extras.iter().filter_map(|e| e.stmt.as_ref()).fold(None::<StmtSections>, |acc, s| {
-        let mut a = acc.unwrap_or(StmtSections { entry_nanos: 0, plan_nanos: 0, exec_nanos: 0, close_nanos: 0, statements: 0 });
-        a.entry_nanos += s.entry_nanos;
-        a.plan_nanos += s.plan_nanos;
-        a.exec_nanos += s.exec_nanos;
-        a.close_nanos += s.close_nanos;
-        a.statements += s.statements;
-        Some(a)
-    });
+    let stmt =
+        r.extras
+            .iter()
+            .filter_map(|e| e.stmt.as_ref())
+            .fold(None::<StmtSections>, |acc, s| {
+                let mut a = acc.unwrap_or(StmtSections {
+                    entry_nanos: 0,
+                    plan_nanos: 0,
+                    exec_nanos: 0,
+                    close_nanos: 0,
+                    statements: 0,
+                });
+                a.entry_nanos += s.entry_nanos;
+                a.plan_nanos += s.plan_nanos;
+                a.exec_nanos += s.exec_nanos;
+                a.close_nanos += s.close_nanos;
+                a.statements += s.statements;
+                Some(a)
+            });
     if stmt.is_none() {
-        unavailable.insert("counters.stmt_sections".into(), "superseded by counters.stages (stage-profile)".into());
+        unavailable.insert(
+            "counters.stmt_sections".into(),
+            "superseded by counters.stages (stage-profile)".into(),
+        );
     }
     let profile = {
         let mut totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -609,7 +719,16 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
                 t.1 += p.calls;
             }
         }
-        any.then(|| totals.into_iter().map(|(phase, (nanos, calls))| PhaseTotal { phase, nanos, calls }).collect::<Vec<_>>())
+        any.then(|| {
+            totals
+                .into_iter()
+                .map(|(phase, (nanos, calls))| PhaseTotal {
+                    phase,
+                    nanos,
+                    calls,
+                })
+                .collect::<Vec<_>>()
+        })
     };
     if profile.is_none() {
         unavailable.insert(
@@ -636,7 +755,10 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     }
     let queue_wait = (!r.queue_wait.is_empty()).then(|| Histogram::from_ns(r.queue_wait));
     if queue_wait.is_none() {
-        unavailable.insert("queue_wait".into(), "closed-loop run (no --pace); offered rate and queue wait are undefined".into());
+        unavailable.insert(
+            "queue_wait".into(),
+            "closed-loop run (no --pace); offered rate and queue wait are undefined".into(),
+        );
         unavailable.insert("offered_ops_per_s".into(), "closed-loop run".into());
     }
     let achieved = r.ops as f64 / (r.elapsed_ns.max(1) as f64 / 1e9);
@@ -651,13 +773,19 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
     let stages = if stage_enabled {
         Some(r.stages)
     } else {
-        unavailable.insert("counters.stages".into(), "stage-profile feature is off (build bench with --features instrument)".into());
+        unavailable.insert(
+            "counters.stages".into(),
+            "stage-profile feature is off (build bench with --features instrument)".into(),
+        );
         None
     };
     let events = if stage_enabled {
         Some(r.events)
     } else {
-        unavailable.insert("counters.events".into(), "stage-profile feature is off (build bench with --features instrument)".into());
+        unavailable.insert(
+            "counters.events".into(),
+            "stage-profile feature is off (build bench with --features instrument)".into(),
+        );
         None
     };
     Sample {
@@ -705,7 +833,11 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
             publication_lock_duration_ns,
         },
         contract: d.contract,
-        checksum: Checksum { expected: hex(d.expected_sink), observed: hex(r.sink), ok },
+        checksum: Checksum {
+            expected: hex(d.expected_sink),
+            observed: hex(r.sink),
+            ok,
+        },
         notes,
         unavailable,
     }

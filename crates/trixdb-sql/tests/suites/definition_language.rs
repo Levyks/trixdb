@@ -1,4 +1,4 @@
-//! G13/G14 source regression suite (unrun in the source pass).
+//! Stored definitions and the language they were written in (G13, G14).
 //!
 //! Covers persisted definition contexts, nested definition language
 //! switching, recompilation after dependency and definition changes, session
@@ -6,7 +6,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut cursor) = session.execute(sql, &[]).unwrap().outcome else {
@@ -276,6 +276,5 @@ fn stored_expressions_refuse_the_frontends_nondeterministic_builtins() {
             .is_err()
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

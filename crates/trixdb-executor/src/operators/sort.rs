@@ -129,7 +129,7 @@ impl DistinctExec {
                 spilled = true;
             }
             if rows.is_empty() && row_bytes > budget {
-                let row = buf.to_row();
+                let row = buf.take_row();
                 let mut writer = SpillRunWriter::new(Arc::clone(&scope));
                 self.limits.cancel.check()?;
                 writer.push(&row)?;
@@ -140,7 +140,7 @@ impl DistinctExec {
                 continue;
             }
             self.limits.charge_workspace(row_bytes, "distinct")?;
-            rows.push(buf.to_row());
+            rows.push(buf.take_row());
         }
         if !spilled {
             for row in &rows {
@@ -515,7 +515,7 @@ impl SortExec {
             }
             self.limits
                 .charge_workspace(estimate_row_bytes(buf.as_row()), "sort")?;
-            rows.push(buf.to_row());
+            rows.push(buf.take_row());
             if rows.len() >= batch {
                 self.sort_rows(&mut rows)?;
                 for dropped in rows.drain(top..) {
@@ -599,7 +599,7 @@ impl SortExec {
             {
                 input_sorted = false;
             }
-            rows.push(buf.to_row());
+            rows.push(buf.take_row());
         }
         if !input_sorted {
             self.sort_rows(&mut rows)?;
@@ -661,7 +661,7 @@ impl SortExec {
             if rows.is_empty() && row_bytes > budget {
                 // A single row larger than the operator memory budget is
                 // still sortable with spill: it becomes its own run.
-                let row = buf.to_row();
+                let row = buf.take_row();
                 let mut writer = SpillRunWriter::new(Arc::clone(&scope));
                 self.limits.cancel.check()?;
                 writer.push(&row)?;
@@ -672,7 +672,7 @@ impl SortExec {
                 continue;
             }
             self.limits.charge_workspace(row_bytes, "sort")?;
-            rows.push(buf.to_row());
+            rows.push(buf.take_row());
         }
         if !spilled {
             if !rows.is_empty() {

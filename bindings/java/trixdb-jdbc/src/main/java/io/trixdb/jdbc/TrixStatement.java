@@ -37,6 +37,7 @@ public class TrixStatement implements Statement {
     protected long currentUpdateCount = -1L;
     /** Keys of the last execution, when it was asked for them. */
     protected KeyRows generatedKeys;
+    private SQLWarning warnings;
     private TrixResultSet generatedKeysResultSet;
     protected volatile TrixCancellation.Scope activeScope;
     private final List<TrixResultSet> keptResults = new ArrayList<>();
@@ -63,6 +64,7 @@ public class TrixStatement implements Statement {
             currentResultSet = null;
         }
         generatedKeys = null;
+        warnings = null;
         if (generatedKeysResultSet != null) {
             toClose.add(generatedKeysResultSet);
             generatedKeysResultSet = null;
@@ -118,6 +120,11 @@ public class TrixStatement implements Statement {
         try {
             TrixTransportMetrics.nativeCall();
             ExecutionSummary summary = execution.summary();
+            int raised = summary.status().warningCount();
+            if (raised > 0) {
+                // The engine counts warnings and keeps no text for them.
+                warnings = new SQLWarning("The statement raised " + raised + " warning(s)", "01000");
+            }
             if (summary.kind() == OutcomeKind.ROWS) {
                 TrixTransportMetrics.nativeCall();
                 TrixCursor cursor = execution.takeCursor();
@@ -558,8 +565,8 @@ public class TrixStatement implements Statement {
         this.queryTimeout = seconds;
     }
 
-    @Override public SQLWarning getWarnings() throws SQLException { ensureOpen(); return null; }
-    @Override public void clearWarnings() throws SQLException { ensureOpen(); }
+    @Override public SQLWarning getWarnings() throws SQLException { ensureOpen(); return warnings; }
+    @Override public void clearWarnings() throws SQLException { ensureOpen(); warnings = null; }
     @Override public void setCursorName(String name) throws SQLException { throw TrixErrorMapper.unsupported("setCursorName"); }
 
     @Override

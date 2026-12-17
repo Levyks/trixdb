@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn row_values(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = result.outcome else {
@@ -875,6 +875,5 @@ fn stored_view_sql_reparses_oracle_literals() {
         vec![vec![Value::Int64(2), Value::Varchar("it's after".into())]]
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

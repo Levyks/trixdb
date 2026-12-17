@@ -65,6 +65,3 @@ fn renaming_a_column_moves_its_comment_text_only() {
         .unwrap();
     assert_eq!(rows[0].values[0], Value::Varchar("kept".into()));
 }
-
-
-

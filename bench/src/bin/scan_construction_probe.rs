@@ -1,8 +1,8 @@
 //! Isolate per-probe cost components: LazyScan construction vs first pull.
 
-use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
+use trixdb_sql::EngineExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
@@ -11,7 +11,10 @@ fn main() {
         let engine = Engine::in_memory().unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         session
-            .execute("CREATE TABLE t(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[])
+            .execute(
+                "CREATE TABLE t(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)",
+                &[],
+            )
             .unwrap();
         session
             .execute("CREATE INDEX idx_account ON t(account_id)", &[])
@@ -36,7 +39,10 @@ fn main() {
             }
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        println!("full SQL point select: {:.2}us per query", times[times.len() / 2]);
+        println!(
+            "full SQL point select: {:.2}us per query",
+            times[times.len() / 2]
+        );
 
         // COUNT(*) variant — isolates row construction.
         let sql = "SELECT COUNT(*) FROM t WHERE account_id = 7";
@@ -51,6 +57,9 @@ fn main() {
             }
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        println!("full SQL count point: {:.2}us per query", times[times.len() / 2]);
+        println!(
+            "full SQL count point: {:.2}us per query",
+            times[times.len() / 2]
+        );
     });
 }

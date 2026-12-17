@@ -15,14 +15,20 @@ async fn main() {
             };
             let mut session = db.session().unwrap();
             session
-                .execute("CREATE TABLE payload_t(id NUMBER PRIMARY KEY, v VARCHAR(5000))", &[])
+                .execute(
+                    "CREATE TABLE payload_t(id NUMBER PRIMARY KEY, v VARCHAR(5000))",
+                    &[],
+                )
                 .unwrap();
             let value = "x".repeat(size);
             // Warm.
             for i in 0..50i64 {
                 session
                     .execute(
-                        &format!("INSERT INTO payload_t VALUES({i}, '{}')", &value[..size.min(100)]),
+                        &format!(
+                            "INSERT INTO payload_t VALUES({i}, '{}')",
+                            &value[..size.min(100)]
+                        ),
                         &[],
                     )
                     .unwrap();
@@ -32,7 +38,10 @@ async fn main() {
             let n = 200i64;
             for i in 50..50 + n {
                 session
-                    .execute(&format!("INSERT INTO payload_t VALUES({i}, '{value}')"), &[])
+                    .execute(
+                        &format!("INSERT INTO payload_t VALUES({i}, '{value}')"),
+                        &[],
+                    )
                     .unwrap();
                 session.execute("COMMIT", &[]).unwrap();
             }

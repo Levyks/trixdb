@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn scalar(session: &mut trixdb_sql::Session, sql: &str) -> Value {
     let result = session.execute(sql, &[]).unwrap();
@@ -146,6 +146,5 @@ fn pk_point_and_range_access_still_exact_without_secondary() {
         Value::Int64(3)
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

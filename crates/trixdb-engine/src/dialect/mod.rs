@@ -10,8 +10,8 @@ pub use trixdb_ir::dialect::{DialectSemantics, ParamSlot, SEMANTICS_VERSION};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
-use trixdb_core::{DbError, Dialect, Value};
 use trixdb_compiler_port::policy;
+use trixdb_core::{DbError, Dialect, Value};
 
 /// A binding configuration built from a persisted creation context. The
 /// frontend is selected by the context's dialect and the caller merges its

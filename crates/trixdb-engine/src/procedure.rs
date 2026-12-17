@@ -118,7 +118,10 @@ impl Session {
                 _ => None,
             })
         {
-            cursor.attach_cancel(CursorCancelGuard::new(self.core.cancel_handle.clone(), flag));
+            cursor.attach_cancel(CursorCancelGuard::new(
+                self.core.cancel_handle.clone(),
+                flag,
+            ));
             slot_guard.disarm();
         }
         Ok(Execution {
@@ -170,11 +173,7 @@ impl Session {
         if cut.table(&schema, &name).is_none() {
             return Err(statistics_denied(&schema, &name));
         }
-        let cancel = self
-            .core
-            .block_cancel
-            .clone()
-            .unwrap_or_else(Cancel::never);
+        let cancel = self.core.block_cancel.clone().unwrap_or_else(Cancel::never);
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         crate::command::execute_analyze(
             txn,

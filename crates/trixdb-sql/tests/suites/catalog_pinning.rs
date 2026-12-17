@@ -6,7 +6,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn count(session: &mut trixdb_sql::Session, sql: &str) -> i64 {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -146,6 +146,5 @@ fn reopened_engine_publishes_consistent_state() {
     let mut session = engine.session(SessionConfig::oracle());
     assert_eq!(count(&mut session, "SELECT COUNT(*) FROM ro"), 1);
 }
-
 
 use trixdb_sql::EngineExt as _;

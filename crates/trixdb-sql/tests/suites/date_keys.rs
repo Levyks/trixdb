@@ -15,7 +15,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 
 fn micros(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32, us: u32) -> i64 {
     use chrono::{NaiveDate, NaiveTime};
@@ -508,6 +508,5 @@ fn date_descending_index_column() {
         "Jan-1 and the whole-second Jan-2 rows are both below Jan-2 10:00:00.5"
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

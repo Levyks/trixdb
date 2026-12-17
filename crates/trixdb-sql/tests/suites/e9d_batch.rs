@@ -4,8 +4,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows_of(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {
@@ -180,6 +180,5 @@ fn batch_then_rollback_undoes_everything() {
     let rows = rows_of(session.execute("SELECT COUNT(*) FROM b", &[]).unwrap());
     assert_eq!(rows[0].values[0], Value::Int64(0));
 }
-
 
 use trixdb_sql::EngineExt as _;

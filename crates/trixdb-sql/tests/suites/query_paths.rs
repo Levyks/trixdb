@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use trixdb_core::Value;
-use trixdb_engine::result::{Outcome};
+use trixdb_engine::result::Outcome;
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 fn text(value: &Value) -> String {
@@ -1162,6 +1162,5 @@ fn oracle_date_expressions_describe_as_date() {
         );
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

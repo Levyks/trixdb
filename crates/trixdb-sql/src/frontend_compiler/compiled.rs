@@ -26,13 +26,13 @@ use trixdb_planner::access::{AccessTemplate, choose_access, exactly_enforced, pa
 use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockSpec, RowLockWait};
 
 use super::program::bind_access;
-use trixdb_compiler_port::Frame;
 use super::recursive::{Member, RecursiveTable};
 use super::subquery::SemiJoinPlan;
 use super::subquery::build_subquery_evaluator;
 use super::{LogicalSubqueryBatch, PartitionScanTrace, ReadContext};
 use crate::catalog::{TableDef, ViewDef, scan_partitions_visible};
 use crate::dialect::BindConfig;
+use trixdb_compiler_port::Frame;
 
 /// Outer rows a semi-join answers with per-row index probes before reading the
 /// whole inner side.
@@ -955,9 +955,7 @@ fn open_join(
     Ok(match &join.strategy {
         JoinStrategy::Merge(spec) => {
             let partitions = scan_partitions(ctx, frame, &spec.right, &[])?;
-            if !frame.is_describing()
-                && (partitions.len() != 1 || !held || !single_partition)
-            {
+            if !frame.is_describing() && (partitions.len() != 1 || !held || !single_partition) {
                 return Err(DbError::Unsupported(
                     "forced merge join rejected: a scan spans partitions or lost its order".into(),
                 ));

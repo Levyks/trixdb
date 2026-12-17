@@ -39,4 +39,3 @@ pub fn grammar_dialect() -> &'static dyn sqlparser::dialect::Dialect {
 
 /// Oracle dialect semantics value.
 pub const SEMANTICS: DialectSemantics = trixdb_ir::dialect::ORACLE_SEMANTICS;
-

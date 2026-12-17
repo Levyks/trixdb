@@ -8,7 +8,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Dialect;
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 
 fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     let execution = session
@@ -157,6 +157,5 @@ fn enforcement_identical_regardless_of_provenance() {
     };
     assert!(violated, "bare unique index must enforce uniqueness");
 }
-
 
 use trixdb_sql::EngineExt as _;

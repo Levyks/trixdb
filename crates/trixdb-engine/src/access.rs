@@ -30,11 +30,7 @@ pub fn purge_object_grants(
 
 /// Remove every `EXECUTE` grant on a dropped program unit, so a unit created
 /// later under the same name starts with none.
-pub fn purge_execute_grants(
-    txn: &mut Transaction,
-    owner: &str,
-    name: &str,
-) -> Result<(), DbError> {
+pub fn purge_execute_grants(txn: &mut Transaction, owner: &str, name: &str) -> Result<(), DbError> {
     for (key, _) in txn.scan(0, &[META_GRANT], &[META_GRANT + 1])? {
         if matches!(
             decode_grant_key(&key)?.privilege,
@@ -305,6 +301,4 @@ impl<'a> Access<'a> {
     pub fn catalog(&self) -> &CatalogState {
         self.catalog
     }
-
 }
-

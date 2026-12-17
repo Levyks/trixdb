@@ -1,8 +1,8 @@
 use boltffi::data;
 use trixdb::{
     BindKind, BoundParam, ColumnMeta, DataType, Decimal, Description, Dialect, Domain,
-    InsertedKeys, KeyColumns, MutationResult, ParameterMeta, Row, SessionConfig, SessionStatus, StatementKind, TxnState,
-    Value,
+    InsertedKeys, KeyColumns, MutationResult, ParameterMeta, Row, SessionConfig, SessionStatus,
+    StatementKind, TxnState, Value,
 };
 
 use crate::error::TrixError;
@@ -239,7 +239,9 @@ impl From<&ParameterMeta> for ParamMeta {
     fn from(meta: &ParameterMeta) -> Self {
         let (kind, numbered_position, name, quoted) = match &meta.kind {
             BindKind::Positional => (BindKindTag::Positional, None, None, false),
-            BindKind::Numbered { position } => (BindKindTag::Numbered, Some(*position), None, false),
+            BindKind::Numbered { position } => {
+                (BindKindTag::Numbered, Some(*position), None, false)
+            }
             BindKind::Named { name, quoted } => {
                 (BindKindTag::Named, None, Some(name.clone()), *quoted)
             }
@@ -301,20 +303,49 @@ impl From<&Description> for StatementDescription {
 #[data]
 #[derive(Debug, Clone, PartialEq)]
 pub enum FfiValue {
-    Uuid { value: Vec<u8> },
-    Lob { id: u64, length: u64, text: bool },
+    Uuid {
+        value: Vec<u8>,
+    },
+    Lob {
+        id: u64,
+        length: u64,
+        text: bool,
+    },
     Null,
-    Bool { value: bool },
-    Int64 { value: i64 },
-    Float64 { value: f64 },
-    Decimal { text: String },
-    Varchar { value: String },
-    Timestamp { micros: i64 },
-    Bytes { value: Vec<u8> },
-    TimestampTz { utc_micros: i64, offset_minutes: i16 },
-    Time { micros: i64 },
-    IntervalYm { months: i32 },
-    IntervalDs { micros: i64 },
+    Bool {
+        value: bool,
+    },
+    Int64 {
+        value: i64,
+    },
+    Float64 {
+        value: f64,
+    },
+    Decimal {
+        text: String,
+    },
+    Varchar {
+        value: String,
+    },
+    Timestamp {
+        micros: i64,
+    },
+    Bytes {
+        value: Vec<u8>,
+    },
+    TimestampTz {
+        utc_micros: i64,
+        offset_minutes: i16,
+    },
+    Time {
+        micros: i64,
+    },
+    IntervalYm {
+        months: i32,
+    },
+    IntervalDs {
+        micros: i64,
+    },
 }
 
 impl From<Value> for FfiValue {
@@ -348,16 +379,22 @@ impl From<Value> for FfiValue {
 impl FfiValue {
     pub fn into_engine_value(self) -> Result<Value, TrixError> {
         Ok(match self {
-            Self::Uuid { value } => Value::Uuid(value.try_into().map_err(|_| TrixError::invalid_argument("expected 16 UUID bytes"))?),
-            Self::Lob { .. } => return Err(TrixError::invalid_argument("LOB handles are read-only")),
+            Self::Uuid { value } => Value::Uuid(
+                value
+                    .try_into()
+                    .map_err(|_| TrixError::invalid_argument("expected 16 UUID bytes"))?,
+            ),
+            Self::Lob { .. } => {
+                return Err(TrixError::invalid_argument("LOB handles are read-only"));
+            }
             Self::Null => Value::Null,
             Self::Bool { value } => Value::Bool(value),
             Self::Int64 { value } => Value::Int64(value),
             Self::Float64 { value } => Value::Float64(value),
             Self::Decimal { text } => {
-                let parsed: Decimal = text
-                    .parse()
-                    .map_err(|e| TrixError::invalid_argument(format!("invalid decimal `{text}`: {e}")))?;
+                let parsed: Decimal = text.parse().map_err(|e| {
+                    TrixError::invalid_argument(format!("invalid decimal `{text}`: {e}"))
+                })?;
                 Value::Decimal(parsed)
             }
             Self::Varchar { value } => Value::Varchar(value),
@@ -391,7 +428,12 @@ impl FfiParam {
                 if let Some(tag) = self.null_type {
                     let dt = tag.to_default_data_type();
                     let domain = Domain::from_data_type(&dt).map_err(|e| {
-                        TrixError::from_db_error(e, dialect, None, crate::error::ErrorPhase::Execute)
+                        TrixError::from_db_error(
+                            e,
+                            dialect,
+                            None,
+                            crate::error::ErrorPhase::Execute,
+                        )
                     })?;
                     Ok(BoundParam::null(domain).with_data_type(dt))
                 } else {
@@ -465,9 +507,13 @@ pub enum KeyRequest {
     None,
     /// The identity or `AUTO_INCREMENT` column.
     Identity,
-    Named { columns: Vec<String> },
+    Named {
+        columns: Vec<String>,
+    },
     /// Positions in the table, from one.
-    Positions { columns: Vec<u32> },
+    Positions {
+        columns: Vec<u32>,
+    },
 }
 
 impl KeyRequest {

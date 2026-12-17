@@ -4,8 +4,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {
@@ -203,6 +203,5 @@ fn aggregate_values_correct_across_groups() {
     assert_eq!(as_f64(&sum2), 5.0);
     assert_eq!(as_f64(&out[0].values[5]), 15.0);
 }
-
 
 use trixdb_sql::EngineExt as _;

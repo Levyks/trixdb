@@ -62,11 +62,7 @@ impl KeyCollector {
                         Dialect::Oracle => column.name.as_str(),
                         Dialect::MySql => column.display_spelling(),
                     };
-                    ColumnMeta::new(
-                        name,
-                        column.data_type.clone(),
-                        column.nullable,
-                    )
+                    ColumnMeta::new(name, column.data_type.clone(), column.nullable)
                 })
                 .collect();
             self.source = Some((table.id, positions));

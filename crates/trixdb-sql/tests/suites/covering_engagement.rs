@@ -2,8 +2,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -402,6 +402,5 @@ fn covering_respects_uncommitted_overlay() {
         .unwrap();
     assert_eq!(scalar(result), Value::Int64(0));
 }
-
 
 use trixdb_sql::EngineExt as _;

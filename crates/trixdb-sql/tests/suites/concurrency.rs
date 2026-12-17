@@ -1,6 +1,6 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn count(session: &mut trixdb_sql::Session, sql: &str) -> i64 {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -226,6 +226,5 @@ fn dropping_unique_index_releases_value_guards() {
         .unwrap();
     assert_eq!(count(&mut session, "SELECT COUNT(*) FROM du"), 2);
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -1,5 +1,4 @@
 //! SQL savepoints and pool reset go through `TxnState`.
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, Value};
@@ -47,6 +46,3 @@ fn reset_rolls_back_open_work_and_restores_opening_schema() {
     let after = rows(&mut session, "SELECT id FROM t");
     assert!(after.is_empty());
 }
-
-
-

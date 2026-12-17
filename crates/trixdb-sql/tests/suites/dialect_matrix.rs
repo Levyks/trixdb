@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str, binds: &[Value]) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, binds).unwrap().outcome else {
@@ -231,6 +231,5 @@ fn lossy_input_is_rejected_in_both_dialects() {
         session.execute("SELECT 1", &[]).ok();
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -66,6 +66,3 @@ fn forks_compile_their_own_views_triggers_and_routines() {
         Value::Int64(2)
     );
 }
-
-
-

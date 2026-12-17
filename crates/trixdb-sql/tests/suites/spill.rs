@@ -829,5 +829,4 @@ fn spilled_window_quota_failure_cleans_up_files() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

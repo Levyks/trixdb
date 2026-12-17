@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -168,6 +168,5 @@ fn reserved_word_columns_need_quoting_but_still_fold_exactly() {
     let result = rows(&mut session, r#"SELECT "select" FROM rw"#);
     assert_eq!(result, vec![vec![Value::Varchar("x".into())]]);
 }
-
 
 use trixdb_sql::EngineExt as _;

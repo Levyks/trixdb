@@ -15,7 +15,7 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 use trixdb_ir::access::RangeProgram;
 use trixdb_storage::{FrozenReadView, key_codec};
 
-use crate::volcano::{Executor, RowBuf};
+use crate::volcano::{Executor, READ_AHEAD_BYTES, RowBuf};
 use crate::{PointRead, read_row_bytes_with};
 
 /// Outcome of encoding a range program's bounds for one execution.
@@ -350,11 +350,13 @@ impl<D: RowDecoder> IndexRangeExec<D> {
             queue,
             ..
         } = self;
+        let mut read_ahead = 0usize;
         walk.advance(PointRead::Frozen(view.as_ref()), cancel, &mut |bytes| {
             if let Some(row) = decoder.decode(bytes)? {
                 queue.push_back(row);
+                read_ahead = read_ahead.saturating_add(bytes.len());
             }
-            Ok(if queue.len() >= target {
+            Ok(if queue.len() >= target || read_ahead >= READ_AHEAD_BYTES {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())

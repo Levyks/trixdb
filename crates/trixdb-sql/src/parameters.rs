@@ -159,8 +159,10 @@ impl Target<'_> {
             Expr::Nested(inner) => return self.column_of(inner),
             _ => return None,
         };
-        self.table
-            .column_index(&crate::parser::normalize_ident(ident, self.config.dialect()))
+        self.table.column_index(&crate::parser::normalize_ident(
+            ident,
+            self.config.dialect(),
+        ))
     }
 
     /// Type the slot of `expr`, when it is a placeholder, from `column`.

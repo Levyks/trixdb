@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn engine_session() -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -376,6 +376,5 @@ fn exclusive_and_contradictory_scan_bounds_return_exact_rows() {
         .is_empty()
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

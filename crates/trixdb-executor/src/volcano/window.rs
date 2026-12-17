@@ -63,7 +63,7 @@ impl<E: VolcanoExpr> WindowExec<E> {
             self.limits.poll_cancel(rows.len() as u64 + 1)?;
             self.limits
                 .charge_workspace(estimate_row_bytes(buf.as_row()), "window")?;
-            rows.push(buf.to_row());
+            rows.push(buf.take_row());
         }
         let mut columns = Vec::with_capacity(self.specs.len());
         for spec in &self.specs {

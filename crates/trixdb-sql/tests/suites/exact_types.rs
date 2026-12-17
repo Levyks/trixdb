@@ -308,5 +308,4 @@ fn oracle_interval_columns_can_be_declared() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

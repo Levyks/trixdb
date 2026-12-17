@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use trixdb_catalog::{CatalogState, CheckDef, CompiledSlot, CreationContext, ProgramUnitDef, TableDef, ViewDef};
+use trixdb_catalog::{
+    CatalogState, CheckDef, CompiledSlot, CreationContext, ProgramUnitDef, TableDef, ViewDef,
+};
 use trixdb_core::{ColumnMeta, DataType, Dialect, Fault, Span};
 use trixdb_ir::Validity;
 use trixdb_ir::expr::BoundExpr;
@@ -117,11 +119,7 @@ pub trait Compiler: Send + Sync {
 
     /// Replace the literals of a simple query by binds. `None` when any literal
     /// could shape the statement.
-    fn normalize(
-        &self,
-        source: &Source<'_>,
-        empty_string_as_null: bool,
-    ) -> Option<NormalizedText>;
+    fn normalize(&self, source: &Source<'_>, empty_string_as_null: bool) -> Option<NormalizedText>;
 
     /// Classify a source or script for transport adapters without exposing
     /// parser or dialect types.
@@ -131,8 +129,11 @@ pub trait Compiler: Send + Sync {
     fn view_access(&self, catalog: &CatalogState, view: &ViewDef) -> Result<ViewAccess, Fault>;
 
     /// The tables a stored view reads, through other views.
-    fn view_tables(&self, catalog: &CatalogState, view: &ViewDef)
-    -> Result<DefinitionTables, Fault>;
+    fn view_tables(
+        &self,
+        catalog: &CatalogState,
+        view: &ViewDef,
+    ) -> Result<DefinitionTables, Fault>;
 
     /// The tables the text of a stored routine may name.
     fn unit_tables(&self, catalog: &CatalogState, unit: &ProgramUnitDef) -> DefinitionTables;

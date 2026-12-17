@@ -141,7 +141,15 @@ pub fn render_diagnostic(dialect: Dialect, fault: &Fault) -> Diagnostic {
         Dialect::Oracle => trixdb_sql::oracle::render(fault, &Default::default()),
     }
 }
-pub use trixdb_sql::{AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam, Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection, DEFAULT_PERSISTENT_LAYOUT, Description, EngineOptions, Execution, FetchLimits, FetchedBatch, InsertedKeys, KeyColumns, LanguageState, MutationResult, Outcome, OwnedRowIter, ParameterMeta, Prepared, PrincipalLease, QueryCursor, Receipts, ResultColumn, ScopeId, Session, SessionConfig, SessionStatus, SpillPolicy, StatementKind, StatementRef, StorageLayout, SweepReport, TxnState, validate_bound_params, value_cost};
+pub use trixdb_sql::{
+    AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam,
+    Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection,
+    DEFAULT_PERSISTENT_LAYOUT, Description, EngineOptions, Execution, FetchLimits, FetchedBatch,
+    InsertedKeys, KeyColumns, LanguageState, MutationResult, Outcome, OwnedRowIter, ParameterMeta,
+    Prepared, PrincipalLease, QueryCursor, Receipts, ResultColumn, ScopeId, Session, SessionConfig,
+    SessionStatus, SpillPolicy, StatementKind, StatementRef, StorageLayout, SweepReport, TxnState,
+    validate_bound_params, value_cost,
+};
 pub use typed::{
     BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,
     execute_returning, query_one, query_optional, query_optional_scalar, query_scalar,
@@ -920,6 +928,5 @@ impl Database {
         self.engine.sweep_guards_now()
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

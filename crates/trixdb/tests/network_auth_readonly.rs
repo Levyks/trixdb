@@ -367,6 +367,3 @@ fn database_ensure_bootstrap_admin_is_idempotent() {
         .execute("SELECT COUNT(*) FROM app.check_tbl", &[])
         .unwrap();
 }
-
-
-

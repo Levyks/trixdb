@@ -8,7 +8,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
 /**
- * Reproducer entity for engine request #4 (Oracle identity generated keys).
+ * An entity whose key the database generates (identity column).
  * It intentionally uses GenerationType.IDENTITY with no sequence fallback.
  */
 @Entity

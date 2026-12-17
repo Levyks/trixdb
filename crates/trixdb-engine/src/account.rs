@@ -311,7 +311,8 @@ pub fn apply(
                 .principal(name)
                 .filter(|principal| principal.kind == PrincipalKind::User)
                 .ok_or_else(|| DbError::UnknownPrincipal(name.clone()))?;
-            let partitions = crate::schema::drop_owned_objects(txn, catalog, compiler, name, *cascade)?;
+            let partitions =
+                crate::schema::drop_owned_objects(txn, catalog, compiler, name, *cascade)?;
             revoke_where(txn, catalog, |grant| {
                 grant.grantee == principal.id || grant.grantor == principal.id
             })?;

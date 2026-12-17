@@ -8,7 +8,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 
 fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     let execution = session
@@ -129,6 +129,5 @@ fn user_ids_survive_rollback_of_object_creation() {
     let zzz = user_id_of(&mut session, "ZZZ");
     assert!(mmm != bbb && bbb != zzz && mmm != zzz, "ids must be unique");
 }
-
 
 use trixdb_sql::EngineExt as _;

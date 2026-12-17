@@ -129,7 +129,6 @@ impl SessionCore {
     }
 }
 
-
 /// Rows a session preserves in `ON COMMIT PRESERVE ROWS` temporary tables.
 pub type TempRows = BTreeMap<ConflictKey, Vec<u8>>;
 
@@ -177,12 +176,11 @@ impl SessionCore {
     /// Open the cancellation generation of one statement and publish its
     /// signal in the session slot. A caller-owned request token wins over a
     /// fresh statement token so a break signalled before entry is preserved.
-    pub fn open_statement_cancel(
-        &mut self,
-    ) -> Result<(Cancel, CancelSlotGuard), DbError> {
-        let request = self.request_cancel.as_ref().and_then(|cancel| {
-            Some((cancel.clone(), cancel.signal()?))
-        });
+    pub fn open_statement_cancel(&mut self) -> Result<(Cancel, CancelSlotGuard), DbError> {
+        let request = self
+            .request_cancel
+            .as_ref()
+            .and_then(|cancel| Some((cancel.clone(), cancel.signal()?)));
         let (cancel, signal) = match request {
             Some((cancel, signal)) => {
                 cancel.check()?;
@@ -303,11 +301,7 @@ impl SessionCore {
     }
 
     /// Make the rows this session preserved visible to a new transaction.
-    pub fn restore_temp_rows(
-        &mut self,
-        engine: &Engine,
-        txn_manager: &mut TransactionManager,
-    ) {
+    pub fn restore_temp_rows(&mut self, engine: &Engine, txn_manager: &mut TransactionManager) {
         if self.temp_rows.is_empty() {
             return;
         }
@@ -348,7 +342,11 @@ impl SessionCore {
             let keys: Vec<Vec<u8>> = context
                 .write_buf
                 .get(&0)
-                .map(|part| part.range(start_key..end_key).map(|(key, _)| key.clone()).collect())
+                .map(|part| {
+                    part.range(start_key..end_key)
+                        .map(|(key, _)| key.clone())
+                        .collect()
+                })
                 .unwrap_or_default();
             if !keys.is_empty() {
                 let overlay = std::sync::Arc::make_mut(&mut context.write_buf);
@@ -392,8 +390,7 @@ impl SessionCore {
         txn_manager.txn_scope.check_usable()?;
         if self.cursor_registry.active() > 0 {
             return Err(DbError::Unsupported(
-                "cannot reset a session while a streaming cursor is open; close it first"
-                    .into(),
+                "cannot reset a session while a streaming cursor is open; close it first".into(),
             ));
         }
         if Arc::strong_count(&self.instrumentation) != 1 {
@@ -403,9 +400,7 @@ impl SessionCore {
         }
         txn_manager.guard_scope = None;
         self.rollback(engine, txn_manager)?;
-        txn_manager
-            .txn_scope
-            .apply_event(TxnEvent::Reset)?;
+        txn_manager.txn_scope.apply_event(TxnEvent::Reset)?;
         self.language = LanguageState::from_config(config);
         self.refresh_user_id(engine);
         self.block_cancel = None;
@@ -475,10 +470,7 @@ impl SessionCore {
 
     /// Effective autocommit: the configured flag suspended by an explicit
     /// scope, a running batch or an anonymous block.
-    pub fn effective_autocommit(
-        &self,
-        txn_manager: &TransactionManager,
-    ) -> bool {
+    pub fn effective_autocommit(&self, txn_manager: &TransactionManager) -> bool {
         self.language.autocommit
             && !txn_manager.txn_scope.is_explicit()
             && txn_manager.batch_scope.is_none()
@@ -486,7 +478,9 @@ impl SessionCore {
     }
 
     pub fn effective_isolation(&self, txn_manager: &TransactionManager) -> IsolationLevel {
-        txn_manager.txn_isolation.unwrap_or(txn_manager.session_isolation)
+        txn_manager
+            .txn_isolation
+            .unwrap_or(txn_manager.session_isolation)
     }
 
     /// Whether the active scope belongs to a transaction guard.
@@ -601,9 +595,7 @@ impl SessionCore {
                 self.rollback_to_savepoint(engine, txn_manager, &name)
             }
             TxnAction::Savepoint(name) => self.savepoint(engine, txn_manager, &name),
-            TxnAction::ReleaseSavepoint(name) => {
-                self.release_savepoint(txn_manager, &name)
-            }
+            TxnAction::ReleaseSavepoint(name) => self.release_savepoint(txn_manager, &name),
             TxnAction::Begin {
                 read_only,
                 isolation,
@@ -695,9 +687,7 @@ impl SessionCore {
         txn_manager.txn_isolation = None;
         txn_manager.txn_read_only = false;
         let Some(mut txn) = txn_manager.txn.take() else {
-            let _ = txn_manager
-                .txn_scope
-                .apply_event(TxnEvent::CommitSettled);
+            let _ = txn_manager.txn_scope.apply_event(TxnEvent::CommitSettled);
             txn_manager.pinned_catalog = None;
             if !self.identity_is_live(engine) {
                 return Err(self.dead_identity_error());
@@ -714,9 +704,7 @@ impl SessionCore {
         let commit_result = self.commit_txn_inner(engine, txn_manager, txn);
         match &commit_result {
             Ok(()) => {
-                let _ = txn_manager
-                    .txn_scope
-                    .apply_event(TxnEvent::CommitSettled);
+                let _ = txn_manager.txn_scope.apply_event(TxnEvent::CommitSettled);
                 self.temp_rows = preserved;
             }
             Err(error)
@@ -834,9 +822,7 @@ impl SessionCore {
         txn_manager.pending_commit = None;
         match &result {
             Ok(_) => {
-                let _ = txn_manager
-                    .txn_scope
-                    .apply_event(TxnEvent::DdlPostcommit);
+                let _ = txn_manager.txn_scope.apply_event(TxnEvent::DdlPostcommit);
                 self.temp_rows = preserved;
             }
             Err(error)
@@ -1317,11 +1303,7 @@ impl Session {
     /// The statement and binds of a text execution. A simple query whose
     /// literals can be binds shares one statement with every other spelling of
     /// them.
-    fn resolve_text(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<Resolved, DbError> {
+    fn resolve_text(&mut self, sql: &str, binds: &[Value]) -> Result<Resolved, DbError> {
         if !self.core.instrumentation.controls.disable_cache {
             let language = ParseLanguage::of(&self.core.language);
             let known = self.statements.borrow_mut().resolve(sql, language);
@@ -1472,11 +1454,7 @@ impl Session {
             SessionStatement::ShowDatabases { pattern } => {
                 let matches = pattern.as_ref().map(|pattern| {
                     BoundExpr::like(
-                        BoundExpr::column(
-                            0,
-                            DataType::Varchar { max_len: None },
-                            String::new(),
-                        ),
+                        BoundExpr::column(0, DataType::Varchar { max_len: None }, String::new()),
                         false,
                         BoundExpr::literal(Value::Varchar(pattern.clone())),
                         true,

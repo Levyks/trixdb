@@ -96,12 +96,8 @@ impl TransactionManager {
         }
         let catalog = Arc::clone(catalog);
         let generation = Arc::clone(schema_generation);
-        let (txn, (pinned, captured_generation)) = storage.begin_with(move || {
-            (
-                catalog.pin(),
-                generation.load(Ordering::Acquire),
-            )
-        })?;
+        let (txn, (pinned, captured_generation)) =
+            storage.begin_with(move || (catalog.pin(), generation.load(Ordering::Acquire)))?;
         self.txn = Some(txn);
         self.pinned_catalog = Some(pinned);
         self.txn_generation = captured_generation;
@@ -197,8 +193,7 @@ impl TransactionManager {
                     });
                 }
                 Some(Err(_)) => {
-                    self.txn_scope
-                        .apply_event(TxnEvent::CommitRolledBack)?;
+                    self.txn_scope.apply_event(TxnEvent::CommitRolledBack)?;
                 }
                 _ => {
                     self.txn_scope.apply_event(TxnEvent::CommitSettled)?;

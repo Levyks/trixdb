@@ -19,7 +19,9 @@ fn scan_us(sql: &str, session: &mut trixdb::Session, rows_expect: usize) -> f64 
     for _ in 0..5 {
         let start = Instant::now();
         let result = session.execute(sql, &[]).unwrap();
-        let trixdb::Outcome::Rows(rows) = result.outcome else { panic!() };
+        let trixdb::Outcome::Rows(rows) = result.outcome else {
+            panic!()
+        };
         let count = rows.into_rows().unwrap().len();
         let elapsed = start.elapsed().as_nanos() as f64;
         best = best.min(elapsed / count as f64);
@@ -32,7 +34,10 @@ fn main() {
     let mut session = db.session().unwrap();
     // Narrow rows: 3 int columns. Wide rows: 12 mixed columns with text.
     session
-        .execute("CREATE TABLE dec_narrow(a NUMBER PRIMARY KEY, b NUMBER, c NUMBER)", &[])
+        .execute(
+            "CREATE TABLE dec_narrow(a NUMBER PRIMARY KEY, b NUMBER, c NUMBER)",
+            &[],
+        )
         .unwrap();
     session
         .execute(
@@ -41,9 +46,17 @@ fn main() {
         )
         .unwrap();
     let n = 2000i64;
-    let insert = session.prepare("INSERT INTO dec_narrow VALUES(?, ?, ?)").unwrap();
+    let insert = session
+        .prepare("INSERT INTO dec_narrow VALUES(?, ?, ?)")
+        .unwrap();
     let rows: Vec<Vec<trixdb::Value>> = (1..=n)
-        .map(|i| vec![trixdb::Value::Int64(i), trixdb::Value::Int64(i * 2), trixdb::Value::Int64(i * 3)])
+        .map(|i| {
+            vec![
+                trixdb::Value::Int64(i),
+                trixdb::Value::Int64(i * 2),
+                trixdb::Value::Int64(i * 3),
+            ]
+        })
         .collect();
     session.execute_many(&insert, &rows).unwrap();
     let insert = session

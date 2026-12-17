@@ -1,6 +1,6 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 fn q(s: &mut Session, sql: &str) {
     let res: Result<String, trixdb_core::DbError> = (|| {
         let e = s.execute(sql, &[])?;
@@ -17,11 +17,7 @@ fn q(s: &mut Session, sql: &str) {
     })();
     match res {
         Ok(v) => println!("{sql} => {v}"),
-        Err(e) => println!(
-            "{sql} => ERR {:?} code={}",
-            e,
-            trixdb_sql::oracle::code(&e)
-        ),
+        Err(e) => println!("{sql} => ERR {:?} code={}", e, trixdb_sql::oracle::code(&e)),
     }
 }
 fn run(e: &Engine) {
@@ -127,6 +123,5 @@ fn decimals() {
     let mut s = e.session(SessionConfig::oracle());
     q(&mut s, "SELECT TRUNC(1.1,30) FROM dual");
 }
-
 
 use trixdb_sql::EngineExt as _;

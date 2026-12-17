@@ -73,13 +73,13 @@ pub(crate) fn lower(
         None => {}
     }
     Ok(Some(Command::Schema(match &parsed.statement {
-        Statement::CreateTable(create) => SchemaCommand::CreateTable(Box::new(
-            lowering.create_table(
+        Statement::CreateTable(create) => {
+            SchemaCommand::CreateTable(Box::new(lowering.create_table(
                 create,
                 parsed.partition_clause.as_ref(),
                 &parsed.create_hints,
-            )?,
-        )),
+            )?))
+        }
         Statement::CreateView(create) if create.materialized => {
             SchemaCommand::CreateTable(Box::new(lowering.create_materialized_view(create)?))
         }
@@ -648,11 +648,8 @@ impl Lowering<'_> {
             if columns.iter().any(|column| column.name == name) {
                 return Err(DbError::ColumnAlreadyExists(name));
             }
-            let mut column = ColumnDef::visible(
-                name.clone(),
-                heading.data_type.clone(),
-                heading.nullable,
-            )?;
+            let mut column =
+                ColumnDef::visible(name.clone(), heading.data_type.clone(), heading.nullable)?;
             if folds && explicit.is_empty() && heading.name != name {
                 column.spelling.clone_from(&heading.name);
             }
@@ -811,10 +808,7 @@ impl Lowering<'_> {
         })
     }
 
-    fn alter_operation(
-        &self,
-        operation: &AlterTableOperation,
-    ) -> Result<AlterOperation, DbError> {
+    fn alter_operation(&self, operation: &AlterTableOperation) -> Result<AlterOperation, DbError> {
         Ok(match operation {
             AlterTableOperation::AddColumn {
                 if_not_exists,
@@ -873,10 +867,12 @@ impl Lowering<'_> {
                 ..
             } => {
                 let options: Vec<_> = options.iter().collect();
-                self.modify(
-                    self.frontend
-                        .lower_change(col_name, Some(data_type), &options, false)?,
-                )
+                self.modify(self.frontend.lower_change(
+                    col_name,
+                    Some(data_type),
+                    &options,
+                    false,
+                )?)
             }
             AlterTableOperation::AlterColumn { column_name, op } => {
                 self.alter_column(column_name, op)?
@@ -960,8 +956,12 @@ impl Lowering<'_> {
     fn alter_table_oracle(&self, alter: &OracleAlterTable) -> Result<SchemaCommand, DbError> {
         let mut operations = Vec::with_capacity(alter.operations.len());
         for operation in &alter.operations {
-            let names =
-                |columns: &[Ident]| columns.iter().map(|name| self.name(name)).collect::<Vec<_>>();
+            let names = |columns: &[Ident]| {
+                columns
+                    .iter()
+                    .map(|name| self.name(name))
+                    .collect::<Vec<_>>()
+            };
             operations.push(match operation {
                 OracleAlterTableOp::AddColumn {
                     column,
@@ -1027,12 +1027,10 @@ impl Lowering<'_> {
 
     fn oracle_command(&self, command: &OracleDdlCommand) -> Result<Command, DbError> {
         Ok(Command::Schema(match command {
-            OracleDdlCommand::CommentOnTable { target, comment } => {
-                SchemaCommand::CommentOnTable {
-                    target: self.target(target)?,
-                    comment: comment.clone().unwrap_or_default(),
-                }
-            }
+            OracleDdlCommand::CommentOnTable { target, comment } => SchemaCommand::CommentOnTable {
+                target: self.target(target)?,
+                comment: comment.clone().unwrap_or_default(),
+            },
             OracleDdlCommand::CommentOnColumn { target, comment } => {
                 let parts = self.frontend.object_name_parts(target)?;
                 let (schema, table, column) = match parts.as_slice() {
@@ -1040,8 +1038,7 @@ impl Lowering<'_> {
                     [schema, table, column] => (schema.as_str(), table, column),
                     _ => {
                         return Err(DbError::Syntax(
-                            "COMMENT ON COLUMN requires table.column or schema.table.column"
-                                .into(),
+                            "COMMENT ON COLUMN requires table.column or schema.table.column".into(),
                         ));
                     }
                 };
@@ -1235,12 +1232,7 @@ fn apply_constraint_states(specs: &mut [ConstraintSpec], hints: &OracleCreateHin
                 name,
                 columns,
                 state,
-            } => (
-                OracleConstraintKind::PrimaryKey,
-                name,
-                only(columns),
-                state,
-            ),
+            } => (OracleConstraintKind::PrimaryKey, name, only(columns), state),
             ConstraintSpec::Unique {
                 name,
                 columns,
@@ -1251,23 +1243,13 @@ fn apply_constraint_states(specs: &mut [ConstraintSpec], hints: &OracleCreateHin
                 column,
                 state,
                 ..
-            } => (
-                OracleConstraintKind::Check,
-                name,
-                column.as_deref(),
-                state,
-            ),
+            } => (OracleConstraintKind::Check, name, column.as_deref(), state),
             ConstraintSpec::ForeignKey {
                 name,
                 columns,
                 state,
                 ..
-            } => (
-                OracleConstraintKind::ForeignKey,
-                name,
-                only(columns),
-                state,
-            ),
+            } => (OracleConstraintKind::ForeignKey, name, only(columns), state),
             ConstraintSpec::Index { .. } => continue,
         };
         let matching = hints.iter().position(|hint| {

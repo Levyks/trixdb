@@ -3,8 +3,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -450,6 +450,5 @@ fn descending_fetch_first_is_bounded_work_not_full_sort() {
          a ratio near 1 means the reverse-scan elimination regressed to materialize-and-sort"
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

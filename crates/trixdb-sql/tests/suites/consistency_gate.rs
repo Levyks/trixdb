@@ -144,5 +144,4 @@ fn checker_classifies_injected_corruption() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

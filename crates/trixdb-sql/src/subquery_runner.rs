@@ -15,17 +15,16 @@
 
 use std::sync::Arc;
 
-use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_compiler_port::dml::{
     DmlEvaluatorRequest, DmlSourcePlan, DmlSourceQuery, DmlSourceRows, DmlSubqueryEval,
     DmlSubqueryPlan, SourceQuery,
 };
 use trixdb_compiler_port::procedure::{OutputBuffer, ProceduralHost, StoredCode, UnitIdentity};
-use trixdb_engine::dml::contains_subquery_marker;
+use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_dialect_oracle::routine::{GET_DDL, resolve_callable};
+use trixdb_engine::dml::contains_subquery_marker;
 
 use crate::dialect::BindConfig;
-use trixdb_frontend_support::expr_bind::ScalarSubqueryCapture;
 use crate::frontend_compiler::ScalarSubquerySpec;
 use crate::frontend_compiler::subquery::PlannedSubqueryCapture;
 use crate::frontend_compiler::subquery::build_subquery_specs;
@@ -33,6 +32,7 @@ use crate::frontend_compiler::{
     QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, drain,
     plan_query_with_column_usage,
 };
+use trixdb_frontend_support::expr_bind::ScalarSubqueryCapture;
 use trixdb_ir::SubqueryRunner;
 use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef};
 use trixdb_storage::{FrozenReadView, Storage, Transaction};
@@ -337,8 +337,7 @@ impl ProceduralHost for ReadOnlyHost<'_> {
         // The SQL of a stored function is checked against the rights of the
         // function's owner, on the security view of the calling statement.
         if frame.rights.is_restricted() {
-            let plan =
-                crate::security::access_plan(&frame.security, &parsed, config.as_ref())?;
+            let plan = crate::security::access_plan(&frame.security, &parsed, config.as_ref())?;
             frame
                 .rights
                 .check_plan(&frame.security, &crate::compiler::SqlCompiler, &plan)?;
@@ -845,10 +844,7 @@ impl DmlSourcePlan for SqlSourceQuery {
     }
 }
 
-pub(crate) fn source_query(
-    query: sqlparser::ast::Query,
-    config: &dyn BindConfig,
-) -> SourceQuery {
+pub(crate) fn source_query(query: sqlparser::ast::Query, config: &dyn BindConfig) -> SourceQuery {
     SourceQuery::new(Arc::new(SqlSourceQuery::new(query, config)))
 }
 

@@ -1,8 +1,8 @@
 //! Decompose outer-side join costs with query variants.
 
-use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
+use trixdb_sql::EngineExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {

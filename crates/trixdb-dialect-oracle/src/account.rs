@@ -6,9 +6,7 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 use trixdb_catalog::{Action, SYSTEM_PRIVILEGES};
 use trixdb_core::{DbError, Password};
 
-pub use trixdb_compiler_port::account::{
-    AccountStatement, IsolationSetting, Item, SessionSetting,
-};
+pub use trixdb_compiler_port::account::{AccountStatement, IsolationSetting, Item, SessionSetting};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Word {

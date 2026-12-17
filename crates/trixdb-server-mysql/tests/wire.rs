@@ -114,7 +114,7 @@ async fn small_batches_stream_every_row_and_an_oversized_row_is_an_error() {
     assert_eq!(report.outstanding_workers, 0);
 }
 
-/// A prepared handle outlives DDL on the server side (unrun).
+/// A prepared handle outlives DDL on the server side.
 #[tokio::test]
 async fn a_prepared_statement_survives_a_catalog_change() {
     let handle = serve(provisioned_engine(), "127.0.0.1:0", MysqlOptions::default())
@@ -139,7 +139,7 @@ async fn a_prepared_statement_survives_a_catalog_change() {
     handle.stop().await;
 }
 
-/// Warnings, status flags and both row counts reach the client (unrun, G20.C).
+/// Warnings, status flags and both row counts reach the client (G20.C).
 #[tokio::test]
 async fn ok_packets_carry_warnings_and_matched_or_changed_rows() {
     let engine = provisioned_engine();
@@ -187,6 +187,5 @@ async fn ok_packets_carry_warnings_and_matched_or_changed_rows() {
     drop(found);
     handle.stop().await;
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use trixdb_core::{DbError, Value};
-use trixdb_engine::result::{Outcome};
+use trixdb_engine::result::Outcome;
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 fn main() {
@@ -307,6 +307,5 @@ fn retention(backend: &str, txns: i64) {
     churn(&mut writer);
     report("released", started);
 }
-
 
 use trixdb_sql::EngineExt as _;

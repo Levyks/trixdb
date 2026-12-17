@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use trixdb_core::{DbError, Value};
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn engine_session() -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -310,6 +310,5 @@ fn bind_dependent_result_type_matches_between_planned_and_generic_execution() {
     let fetched = cursor.fetch(10, 1 << 20).unwrap();
     assert_eq!(fetched[0].values, vec![Value::Int64(42)]);
 }
-
 
 use trixdb_sql::EngineExt as _;

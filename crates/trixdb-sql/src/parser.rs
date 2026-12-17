@@ -453,9 +453,14 @@ impl Frontend {
         Ok(data_type)
     }
 
-    fn check_declared_type(&self, data_type: Option<&trixdb_core::DataType>) -> Result<(), DbError> {
+    fn check_declared_type(
+        &self,
+        data_type: Option<&trixdb_core::DataType>,
+    ) -> Result<(), DbError> {
         if self.strict_vendor() && matches!(data_type, Some(trixdb_core::DataType::Uuid)) {
-            return Err(DbError::Unsupported("UUID requires TrixDB extensions".into()));
+            return Err(DbError::Unsupported(
+                "UUID requires TrixDB extensions".into(),
+            ));
         }
         Ok(())
     }
@@ -982,7 +987,8 @@ mod tests {
         assert!(parsed.effects().allocates_sequence);
         assert_eq!(parsed.bind_layout.arity, 1);
 
-        let alter = parse_statement("ALTER SESSION SET CURRENT_SCHEMA = s", Dialect::Oracle).unwrap();
+        let alter =
+            parse_statement("ALTER SESSION SET CURRENT_SCHEMA = s", Dialect::Oracle).unwrap();
         assert!(alter.is_session_state());
         assert!(!alter.effects().refused_by_read_only_session());
     }
@@ -1030,20 +1036,26 @@ mod tests {
 
     fn no_panic<T>(what: &str, input: &[u8], f: impl FnOnce() -> T) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        assert!(result.is_ok(), "{what} panicked for malformed input {input:02x?}");
+        assert!(
+            result.is_ok(),
+            "{what} panicked for malformed input {input:02x?}"
+        );
     }
 
     fn no_panic_text<T>(what: &str, input: &str, f: impl FnOnce() -> T) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        assert!(result.is_ok(), "{what} panicked for malformed input {input:?}");
+        assert!(
+            result.is_ok(),
+            "{what} panicked for malformed input {input:?}"
+        );
     }
 
     #[test]
     fn parser_and_bind_scanner_never_panic_on_fuzzed_sql() {
         let fragments = [
-            "SELECT", ":", "?", "$", "1", "x", "(", ")", ",", "'a'", "\"q\"", "/*", "*/", "--", "\n",
-            "FROM", "DUAL", "WHERE", "=", "AND", "NOT", "BETWEEN", "NULL", "OR", "||", "q'[", "]'",
-            ";", "`", "N'", "x'00'", "CAST", "AS", "INTERVAL", "DATE", "''", "@",
+            "SELECT", ":", "?", "$", "1", "x", "(", ")", ",", "'a'", "\"q\"", "/*", "*/", "--",
+            "\n", "FROM", "DUAL", "WHERE", "=", "AND", "NOT", "BETWEEN", "NULL", "OR", "||", "q'[",
+            "]'", ";", "`", "N'", "x'00'", "CAST", "AS", "INTERVAL", "DATE", "''", "@",
         ];
         let mut rng = FuzzRng(0x243f_6a88_85a3_08d3);
         for _ in 0..2500 {
@@ -1066,9 +1078,46 @@ mod tests {
     #[test]
     fn lexical_extensions_and_script_scanners_never_panic_on_fuzzed_text() {
         let fragments = [
-            "SELECT", " ", ":", ":1", ":a", "?", "'", "\"", "q'[", "]'", "/*", "*/", "--", "\n",
-            "#", "N'", "x'", "0x", "e", "E", "+", "-", ".", "||", ";", "/", "$", "\\", "(", ")", ",",
-            "@", "BEGIN", "END", "DECLARE", "CREATE", "PROCEDURE", "\\u{fffd}", "??", "\\0",
+            "SELECT",
+            " ",
+            ":",
+            ":1",
+            ":a",
+            "?",
+            "'",
+            "\"",
+            "q'[",
+            "]'",
+            "/*",
+            "*/",
+            "--",
+            "\n",
+            "#",
+            "N'",
+            "x'",
+            "0x",
+            "e",
+            "E",
+            "+",
+            "-",
+            ".",
+            "||",
+            ";",
+            "/",
+            "$",
+            "\\",
+            "(",
+            ")",
+            ",",
+            "@",
+            "BEGIN",
+            "END",
+            "DECLARE",
+            "CREATE",
+            "PROCEDURE",
+            "\\u{fffd}",
+            "??",
+            "\\0",
         ];
         let alphabet: Vec<char> = "abcXYZ0123 :?';\"`[]{}()/*-+\\n\\r\\0\\u{fffd}??\\\\$.,#@"
             .chars()
@@ -1146,7 +1195,9 @@ mod tests {
         assert!(parse_statement("SELECT FROM", Dialect::Oracle).is_err());
         assert!(parse_statement("SELECT 1 /* unterminated", Dialect::Oracle).is_err());
         assert!(parse_statement("SELECT q'[unterminated", Dialect::Oracle).is_err());
-        let _ = parse_statement(";Z[(\\0[\\u{fffd}:\\0c\\u{1f600}/\\u{fffd}\\n]", Dialect::Oracle);
+        let _ = parse_statement(
+            ";Z[(\\0[\\u{fffd}:\\0c\\u{1f600}/\\u{fffd}\\n]",
+            Dialect::Oracle,
+        );
     }
-
 }

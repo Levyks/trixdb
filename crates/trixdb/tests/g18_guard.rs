@@ -1,5 +1,4 @@
 //! Guarded transaction and savepoint regression cases (G18.C).
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, Session, TransactionGuard, Value, params};
@@ -87,6 +86,3 @@ fn implicit_commit_ddl_is_refused_directly_and_from_stored_code() {
     assert!(session.execute("SELECT * FROM side", &[]).is_err());
     assert!(session.execute("SELECT * FROM direct_side", &[]).is_err());
 }
-
-
-

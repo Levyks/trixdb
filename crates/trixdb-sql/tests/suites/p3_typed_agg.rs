@@ -4,8 +4,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -190,6 +190,5 @@ fn grouped_aggregation_still_correct() {
         assert_eq!(sum, expected, "group {k}");
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

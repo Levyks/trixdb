@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use trixdb_catalog::CatalogState;
-use trixdb_compiler_port::{BindLabel, Command, Program, Source, Statement, StatementAction};
 pub use trixdb_compiler_port::BindLayout;
+use trixdb_compiler_port::{BindLabel, Command, Program, Source, Statement, StatementAction};
 use trixdb_core::domain::{IntervalSpec, ZonePolicy};
 use trixdb_core::{DataType, DbError, Domain, OwnedBind, StaleReason, Value};
 use trixdb_ir::{BindKey, ObjectKind, ObjectVersion};
@@ -229,7 +229,9 @@ pub fn object_version_matches(object: &ObjectVersion, catalog: &CatalogState) ->
         };
     };
     let present = match object.kind {
-        ObjectKind::Table => catalog.table(schema, name).is_some_and(|table| table.id == id),
+        ObjectKind::Table => catalog
+            .table(schema, name)
+            .is_some_and(|table| table.id == id),
         ObjectKind::View => catalog.view(schema, name).is_some_and(|view| view.id == id),
         ObjectKind::Sequence => catalog
             .sequence(schema, name)
@@ -239,8 +241,7 @@ pub fn object_version_matches(object: &ObjectVersion, catalog: &CatalogState) ->
             .program_units()
             .any(|unit| unit.schema == *schema && unit.name == *name),
     };
-    present
-        && (object.definition_version == 0 || object.definition_version == catalog.generation())
+    present && (object.definition_version == 0 || object.definition_version == catalog.generation())
 }
 
 impl Description {
@@ -464,11 +465,7 @@ impl Session {
     /// parameters (their values are not read). The description then types every
     /// column computed from a bind, including a bind projected as it is, which
     /// has no type of its own.
-    pub fn prepare_typed(
-        &mut self,
-        sql: &str,
-        params: &[BoundParam],
-    ) -> Result<Prepared, DbError> {
+    pub fn prepare_typed(&mut self, sql: &str, params: &[BoundParam]) -> Result<Prepared, DbError> {
         self.prepare_declaring(sql, declared_types(params))
     }
 

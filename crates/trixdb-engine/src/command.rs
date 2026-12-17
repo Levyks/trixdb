@@ -3,12 +3,12 @@
 
 use trixdb_catalog::CatalogState;
 use trixdb_core::{DbError, PartitionMeta, ReferencedTarget, SequenceFault};
+use trixdb_executor::remove_visible_row as delete_row_and_indexes;
 use trixdb_storage::key_codec::table_range;
 use trixdb_storage::{Transaction, key_codec};
-use trixdb_executor::remove_visible_row as delete_row_and_indexes;
 
 use crate::catalog::{
-    allocate_counter_range, ensure_namespace_in_txn, persist_sequence, scan_partitions, SequenceDef,
+    SequenceDef, allocate_counter_range, ensure_namespace_in_txn, persist_sequence, scan_partitions,
 };
 use crate::constraints::referencing;
 use trixdb_compiler_port::{AnalyzeTable, CreateSequence, TruncateTable};
@@ -192,7 +192,6 @@ fn persist_sequence_command(
     Ok(sequence)
 }
 
-
 pub fn execute_rename_tables(
     txn: &mut Transaction,
     catalog: &CatalogState,
@@ -221,7 +220,8 @@ pub fn execute_rename_tables(
     let mut leaving: HashSet<(String, String)> = HashSet::new();
     let mut pending: Vec<Pending> = Vec::with_capacity(renames.len());
     for entry in renames {
-        let (old_schema, old_name) = catalog.resolve_object_name(&entry.old_schema, &entry.old_name);
+        let (old_schema, old_name) =
+            catalog.resolve_object_name(&entry.old_schema, &entry.old_name);
         if !leaving.insert((old_schema.clone(), old_name.clone())) {
             return Err(DbError::TableAlreadyExists(format!(
                 "duplicate RENAME source {old_schema}.{old_name}"
@@ -230,7 +230,8 @@ pub fn execute_rename_tables(
         let source = catalog
             .table(&old_schema, &old_name)
             .ok_or_else(|| DbError::TableNotFound(format!("{old_schema}.{old_name}")))?;
-        let (new_schema, new_name) = catalog.resolve_object_name(&entry.new_schema, &entry.new_name);
+        let (new_schema, new_name) =
+            catalog.resolve_object_name(&entry.new_schema, &entry.new_name);
         let table_comment = catalog
             .table_comment(&old_schema, &old_name)
             .map(str::to_string);

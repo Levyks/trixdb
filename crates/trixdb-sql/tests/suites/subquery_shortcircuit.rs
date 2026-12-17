@@ -7,7 +7,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 
 fn fixture() -> Session {
     let engine = Engine::in_memory().unwrap();
@@ -134,6 +134,5 @@ fn correlated_subquery_in_projection_still_correct() {
         Err(e) => panic!("correlated projection failed: {e}"),
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

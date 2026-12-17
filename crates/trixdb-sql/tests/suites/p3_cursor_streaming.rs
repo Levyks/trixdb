@@ -570,5 +570,4 @@ fn streaming_small_scan_content_exact() {
     assert_eq!(all, expected_rows());
 }
 
-
 use trixdb_sql::EngineExt as _;

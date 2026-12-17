@@ -54,7 +54,10 @@ static FREE_LEN: AtomicUsize = AtomicUsize::new(0);
 static FREE_LOCK: AtomicBool = AtomicBool::new(false);
 
 fn with_free_list<T>(f: impl FnOnce() -> T) -> T {
-    while FREE_LOCK.compare_exchange_weak(false, true, std::sync::atomic::Ordering::Acquire, Relaxed).is_err() {
+    while FREE_LOCK
+        .compare_exchange_weak(false, true, std::sync::atomic::Ordering::Acquire, Relaxed)
+        .is_err()
+    {
         std::hint::spin_loop();
     }
     let out = f();

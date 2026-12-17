@@ -750,5 +750,4 @@ fn mixed_representation_join_lookup_finds_all_representations() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

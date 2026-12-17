@@ -199,7 +199,9 @@ impl TrixdbEngine {
                 }
                 Ok(out)
             }
-            other => Err(anyhow!("expected rows but statement completed as {other:?}")),
+            other => Err(anyhow!(
+                "expected rows but statement completed as {other:?}"
+            )),
         }
     }
 

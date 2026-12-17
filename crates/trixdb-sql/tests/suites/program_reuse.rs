@@ -1,12 +1,11 @@
 //! A generic query is compiled once per statement and opened once per
 //! execution. Bind values still choose the access path, and every execution
 //! matches a session that plans from the syntax tree each time.
-//! Source-only regression cases; not executed during the source pass.
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
+use trixdb_engine::result::Outcome;
 use trixdb_sql::controls::PlanControls;
-use trixdb_engine::result::{Outcome};
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 fn rows(session: &mut Session, sql: &str, binds: &[Value]) -> Vec<Vec<Value>> {
@@ -500,6 +499,5 @@ fn direct_plans_match_the_generic_program() {
         rows(&mut generic, sql, &[Value::Int64(6)]),
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

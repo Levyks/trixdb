@@ -259,9 +259,7 @@ impl FileIdentity {
     fn from_file(file: &File) -> Result<Self, DbError> {
         let metadata = file.metadata().map_err(spill_io)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(DbError::Storage(
-                "spill path is not a regular file".into(),
-            ));
+            return Err(DbError::Storage("spill path is not a regular file".into()));
         }
         #[cfg(unix)]
         {
@@ -291,9 +289,7 @@ impl FileIdentity {
     fn from_path(path: &Path) -> Result<Self, DbError> {
         let metadata = std::fs::symlink_metadata(path).map_err(spill_io)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(DbError::Storage(
-                "spill path is not a regular file".into(),
-            ));
+            return Err(DbError::Storage("spill path is not a regular file".into()));
         }
         #[cfg(windows)]
         {
@@ -352,10 +348,7 @@ fn handle_file_information(file: &File) -> Result<ByHandleFileInformation, DbErr
     use std::os::windows::io::AsRawHandle as _;
     let mut information = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
     let ok = unsafe {
-        GetFileInformationByHandle(
-            file.as_raw_handle().cast(),
-            information.as_mut_ptr(),
-        )
+        GetFileInformationByHandle(file.as_raw_handle().cast(), information.as_mut_ptr())
     };
     if ok == 0 {
         return Err(spill_io(std::io::Error::last_os_error()));

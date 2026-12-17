@@ -1,9 +1,9 @@
 //! Decisive split of the join floor: probe-side scan cost vs outer-side
 //! grouping cost. Same outer cardinality, different distinct-key counts.
 
-use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
+use trixdb_sql::EngineExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
@@ -13,10 +13,24 @@ fn main() {
             let _ = key_fn;
             let engine = Engine::in_memory().unwrap();
             let mut session = engine.session(SessionConfig::oracle());
-            session.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, branch INTEGER, joinkey INTEGER)", &[]).unwrap();
-            session.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, account_id INTEGER, amount INTEGER)", &[]).unwrap();
-            session.execute("CREATE INDEX idx_a_branch ON a(branch)", &[]).unwrap();
-            session.execute("CREATE INDEX idx_t_account ON t(account_id)", &[]).unwrap();
+            session
+                .execute(
+                    "CREATE TABLE a(id INTEGER PRIMARY KEY, branch INTEGER, joinkey INTEGER)",
+                    &[],
+                )
+                .unwrap();
+            session
+                .execute(
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY, account_id INTEGER, amount INTEGER)",
+                    &[],
+                )
+                .unwrap();
+            session
+                .execute("CREATE INDEX idx_a_branch ON a(branch)", &[])
+                .unwrap();
+            session
+                .execute("CREATE INDEX idx_t_account ON t(account_id)", &[])
+                .unwrap();
             let ins_a = session.prepare("INSERT INTO a VALUES(?, ?, ?)").unwrap();
             let unique = label == "unique keys";
             let batch: Vec<Vec<Value>> = (1..=500i64)
@@ -35,7 +49,8 @@ fn main() {
             session.execute_many(&ins_t, &batch).unwrap();
             session.execute("COMMIT", &[]).unwrap();
             // branch 7 -> 50 outer rows.
-            let sql = "SELECT COUNT(*) FROM a JOIN t ON t.account_id = a.joinkey WHERE a.branch = 7";
+            let sql =
+                "SELECT COUNT(*) FROM a JOIN t ON t.account_id = a.joinkey WHERE a.branch = 7";
             let mut times = Vec::new();
             for round in 0..10 {
                 let start = Instant::now();

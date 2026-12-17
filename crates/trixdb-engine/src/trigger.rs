@@ -88,15 +88,14 @@ fn runtime(
     unit: &ProgramUnitDef,
     compiler: &dyn TriggerCompiler,
 ) -> Result<Arc<TriggerRuntime>, DbError> {
-    unit.compiled
-        .get_or_try_init::<TriggerRuntime, _>(|| {
-            #[cfg(feature = "test-support")]
-            stats::header_compiled();
-            compiler
-                .compile_header(unit)
-                .map(TriggerRuntime::new)
-                .map_err(|fault| fault.condition)
-        })
+    unit.compiled.get_or_try_init::<TriggerRuntime, _>(|| {
+        #[cfg(feature = "test-support")]
+        stats::header_compiled();
+        compiler
+            .compile_header(unit)
+            .map(TriggerRuntime::new)
+            .map_err(|fault| fault.condition)
+    })
 }
 
 /// Compile and cache the parser-independent header of a stored trigger.
@@ -118,9 +117,7 @@ pub fn body(
     let compiled = runtime.body.get_or_init(|| {
         #[cfg(feature = "test-support")]
         stats::body_compiled();
-        compiler
-            .compile_body(unit, &cached)
-            .map(Arc::new)
+        compiler.compile_body(unit, &cached).map(Arc::new)
     });
     match compiled {
         Ok(trigger) => Ok(Arc::clone(trigger)),

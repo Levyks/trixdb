@@ -33,4 +33,3 @@ pub use mysql_type::*;
 
 /// MySQL dialect semantics value.
 pub const SEMANTICS: DialectSemantics = trixdb_ir::dialect::MYSQL_SEMANTICS;
-

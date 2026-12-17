@@ -5,16 +5,16 @@
 //! and `g07_compare` (paired runs, comparison, report validation).
 
 pub mod alloc;
-pub mod hist;
-pub mod report;
-pub mod manifest;
-pub mod data;
-pub mod rig;
-pub mod fixture;
-pub mod layers;
-pub mod runner;
-pub mod points;
-pub mod grid;
-pub mod compare;
 #[cfg(test)]
 mod cli_tests;
+pub mod compare;
+pub mod data;
+pub mod fixture;
+pub mod grid;
+pub mod hist;
+pub mod layers;
+pub mod manifest;
+pub mod points;
+pub mod report;
+pub mod rig;
+pub mod runner;

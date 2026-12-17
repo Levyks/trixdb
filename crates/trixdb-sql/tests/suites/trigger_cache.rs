@@ -69,7 +69,10 @@ fn trigger_index_and_bodies_compile_once_per_definition_and_survive_reopen() {
         let reopened = stats::snapshot();
         assert_eq!(reopened.index_builds, 1, "{reopened:?}");
         assert_eq!(reopened.header_compiles, 2, "{reopened:?}");
-        assert_eq!(reopened.body_compiles, 1, "lazy body recompile after reopen");
+        assert_eq!(
+            reopened.body_compiles, 1,
+            "lazy body recompile after reopen"
+        );
         exec(&mut oracle, "INSERT INTO a VALUES (4)").unwrap();
         let cached = stats::snapshot();
         assert_eq!(cached.body_compiles, 1);
@@ -118,6 +121,5 @@ fn invalid_trigger_body_is_scoped_to_its_own_table() {
         .unwrap();
     assert_eq!(rows[0].values[0], trixdb_core::Value::Int64(2));
 }
-
 
 use trixdb_sql::EngineExt as _;

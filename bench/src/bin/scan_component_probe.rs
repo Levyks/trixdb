@@ -1,8 +1,8 @@
 //! Component-level decomposition of per-probe scan cost.
 
-use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
+use trixdb_sql::EngineExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
@@ -11,7 +11,10 @@ fn main() {
         let engine = Engine::in_memory().unwrap();
         let mut session = engine.session(SessionConfig::oracle());
         session
-            .execute("CREATE TABLE t(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)", &[])
+            .execute(
+                "CREATE TABLE t(id NUMBER PRIMARY KEY, account_id NUMBER, amount NUMBER)",
+                &[],
+            )
             .unwrap();
         session
             .execute("CREATE INDEX idx_account ON t(account_id)", &[])
@@ -28,8 +31,14 @@ fn main() {
         for (label, sql) in [
             ("pk point", "SELECT * FROM t WHERE id = 7"),
             ("idx point", "SELECT * FROM t WHERE account_id = 7"),
-            ("idx point empty", "SELECT * FROM t WHERE account_id = 999999"),
-            ("idx count empty", "SELECT COUNT(*) FROM t WHERE account_id = 999999"),
+            (
+                "idx point empty",
+                "SELECT * FROM t WHERE account_id = 999999",
+            ),
+            (
+                "idx count empty",
+                "SELECT COUNT(*) FROM t WHERE account_id = 999999",
+            ),
             ("pk count empty", "SELECT COUNT(*) FROM t WHERE id = 999999"),
         ] {
             let mut times = Vec::new();

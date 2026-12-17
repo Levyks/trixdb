@@ -11,8 +11,8 @@ use trixdb_core::{
     DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, ObjectKind, Phase,
     RangeDomain, Retry, StaleReason, TemporalFault, Vendor,
 };
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 use trixdb_sql::{mysql, oracle};
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
 
 fn oracle_diag(error: &DbError, context: &FaultContext) -> Diagnostic {
     oracle::diagnose(error, context, &Default::default())
@@ -812,6 +812,5 @@ fn mysql_text_for_range_and_length_without_a_column_carries_no_oracle_wording() 
         &context,
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -18,16 +18,31 @@ pub enum AccessRequirement {
         allow_invisible: bool,
     },
     /// `SELECT` on a sequence.
-    Sequence { schema: String, name: String },
+    Sequence {
+        schema: String,
+        name: String,
+    },
     /// `EXECUTE` on a program unit.
-    Execute { owner: String, unit: String },
+    Execute {
+        owner: String,
+        unit: String,
+    },
     /// Any privilege on the object; one the user cannot see does not exist.
-    Visible { schema: String, name: String },
+    Visible {
+        schema: String,
+        name: String,
+    },
     /// `SELECT` on an object that has to exist.
-    Definition { schema: String, name: String },
+    Definition {
+        schema: String,
+        name: String,
+    },
     System(&'static str),
     /// The user owns `schema`, or holds `any`.
-    Owner { schema: String, any: &'static str },
+    Owner {
+        schema: String,
+        any: &'static str,
+    },
     /// Create in `schema`: `own` suffices in the user's schema, `any` anywhere.
     Create {
         schema: String,
@@ -49,7 +64,10 @@ pub enum AccessRequirement {
         table_schema: Option<String>,
     },
     /// Gather statistics on the table.
-    Statistics { schema: String, name: String },
+    Statistics {
+        schema: String,
+        name: String,
+    },
     /// No created user may run this statement form.
     Refused(String),
 }

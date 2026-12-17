@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -283,6 +283,5 @@ fn oracle_implicit_transactions_keep_existing_semantics() {
     };
     assert_eq!(seen, vec![vec![Value::Int64(11)]]);
 }
-
 
 use trixdb_sql::EngineExt as _;

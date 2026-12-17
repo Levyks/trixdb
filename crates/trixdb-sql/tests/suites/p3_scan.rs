@@ -3,8 +3,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture(rows: i64) -> (Engine, trixdb_sql::Session) {
     let engine = Engine::in_memory().unwrap();
@@ -181,6 +181,5 @@ fn limit_independent_of_table_size_correctness() {
         assert_eq!(rows.last().unwrap().values[0], Value::Int64(expect_last));
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -110,5 +110,4 @@ fn first_batch_cost_tracks_requested_size() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

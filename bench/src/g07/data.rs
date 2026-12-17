@@ -12,7 +12,9 @@ use trixdb_core::{Number, Value};
 use crate::report::DatasetEntry;
 
 pub fn hash64(seed: u64, a: u64) -> u64 {
-    let mut z = seed.wrapping_add(a.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = seed
+        .wrapping_add(a.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
@@ -61,11 +63,15 @@ pub fn fold_value(v: &Value) -> u64 {
 
 /// Order-dependent fold of a projected row (column order is part of the result).
 pub fn fold_row(values: &[Value]) -> u64 {
-    values.iter().fold(0x1234_5678u64, |acc, v| acc.rotate_left(7).wrapping_mul(0x0100_0000_01b3) ^ fold_value(v))
+    values.iter().fold(0x1234_5678u64, |acc, v| {
+        acc.rotate_left(7).wrapping_mul(0x0100_0000_01b3) ^ fold_value(v)
+    })
 }
 
 pub fn fold_i64s(values: &[i64]) -> u64 {
-    values.iter().fold(0x1234_5678u64, |acc, v| acc.rotate_left(7).wrapping_mul(0x0100_0000_01b3) ^ (*v as u64))
+    values.iter().fold(0x1234_5678u64, |acc, v| {
+        acc.rotate_left(7).wrapping_mul(0x0100_0000_01b3) ^ (*v as u64)
+    })
 }
 
 // ---------- pk / write dataset ----------
@@ -117,7 +123,11 @@ pub fn pk_dataset(seed: u64, rows: u64) -> DatasetEntry {
         name: "pk".into(),
         rows,
         seed,
-        schema_sql: PK_DDL.iter().chain(WRITE_DDL.iter()).map(|s| s.to_string()).collect(),
+        schema_sql: PK_DDL
+            .iter()
+            .chain(WRITE_DDL.iter())
+            .map(|s| s.to_string())
+            .collect(),
         sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
     }
 }
@@ -125,9 +135,16 @@ pub fn pk_dataset(seed: u64, rows: u64) -> DatasetEntry {
 // ---------- wide tables ----------
 
 pub fn wide_ddl(cols: usize) -> Vec<String> {
-    let mut defs = vec!["c0 INTEGER PRIMARY KEY".to_string(), "c1 INTEGER".to_string()];
+    let mut defs = vec![
+        "c0 INTEGER PRIMARY KEY".to_string(),
+        "c1 INTEGER".to_string(),
+    ];
     for k in 2..cols {
-        defs.push(if k % 3 == 0 { format!("c{k} VARCHAR2(16)") } else { format!("c{k} INTEGER") });
+        defs.push(if k % 3 == 0 {
+            format!("c{k} VARCHAR2(16)")
+        } else {
+            format!("c{k} INTEGER")
+        });
     }
     vec![format!("CREATE TABLE g07_w{cols} ({})", defs.join(", "))]
 }
@@ -139,7 +156,11 @@ pub fn wide_row(seed: u64, cols: usize, id: i64) -> Vec<Value> {
     row.push(Value::Int64((hash64(seed ^ 0x77, id as u64) % 100) as i64));
     for k in 2..cols {
         let h = hash64(seed ^ (k as u64 * 0x101), id as u64);
-        row.push(if k % 3 == 0 { Value::Varchar(format!("t{}", h % 100_000)) } else { Value::Int64((h % 1_000_000) as i64) });
+        row.push(if k % 3 == 0 {
+            Value::Varchar(format!("t{}", h % 100_000))
+        } else {
+            Value::Int64((h % 1_000_000) as i64)
+        });
     }
     row
 }
@@ -151,7 +172,13 @@ pub fn wide_dataset(seed: u64, cols: usize, rows: u64) -> DatasetEntry {
             h.update(fold_value(&v).to_le_bytes());
         }
     }
-    DatasetEntry { name: format!("wide{cols}"), rows, seed, schema_sql: wide_ddl(cols), sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect() }
+    DatasetEntry {
+        name: format!("wide{cols}"),
+        rows,
+        seed,
+        schema_sql: wide_ddl(cols),
+        sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+    }
 }
 
 /// SQL projection list and expected `(rows, fold)` of `SELECT <proj> FROM g07_w<cols> WHERE c1 < pct`.
@@ -184,11 +211,18 @@ pub const NUM_COLUMNS: [(&str, &str); 8] = [
 ];
 
 pub fn num_ddl_oracle() -> String {
-    let cols: Vec<String> = NUM_COLUMNS.iter().map(|(n, t)| format!("{n} {t}")).collect();
-    format!("CREATE TABLE g07_num (id INTEGER PRIMARY KEY, sel INTEGER, {})", cols.join(", "))
+    let cols: Vec<String> = NUM_COLUMNS
+        .iter()
+        .map(|(n, t)| format!("{n} {t}"))
+        .collect();
+    format!(
+        "CREATE TABLE g07_num (id INTEGER PRIMARY KEY, sel INTEGER, {})",
+        cols.join(", ")
+    )
 }
 
-pub const NUM_DDL_UNSIGNED: &str = "CREATE TABLE g07_numu (id BIGINT PRIMARY KEY, sel INT, c_unsigned BIGINT UNSIGNED)";
+pub const NUM_DDL_UNSIGNED: &str =
+    "CREATE TABLE g07_numu (id BIGINT PRIMARY KEY, sel INT, c_unsigned BIGINT UNSIGNED)";
 
 pub fn num_row(seed: u64, id: i64) -> Vec<Value> {
     let h = |k: u64| hash64(seed ^ k, id as u64);
@@ -209,7 +243,11 @@ pub fn num_row(seed: u64, id: i64) -> Vec<Value> {
 /// Large unsigned values exercise the full unsigned range: stored as the bit
 /// pattern's decimal in a MySQL session, folded as text-free u64.
 pub fn numu_row(seed: u64, id: i64) -> (i64, i64, u64) {
-    (id, (hash64(seed ^ 11, id as u64) % 100) as i64, hash64(seed ^ 12, id as u64))
+    (
+        id,
+        (hash64(seed ^ 11, id as u64) % 100) as i64,
+        hash64(seed ^ 12, id as u64),
+    )
 }
 
 pub fn num_dataset(seed: u64, rows: u64) -> DatasetEntry {
@@ -222,7 +260,13 @@ pub fn num_dataset(seed: u64, rows: u64) -> DatasetEntry {
     }
     let mut ddl = vec![num_ddl_oracle(), NUM_DDL_UNSIGNED.to_string()];
     ddl.push("-- unsigned table is created in a MySQL-dialect session".into());
-    DatasetEntry { name: "numeric".into(), rows, seed, schema_sql: ddl, sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect() }
+    DatasetEntry {
+        name: "numeric".into(),
+        rows,
+        seed,
+        schema_sql: ddl,
+        sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+    }
 }
 
 /// `g07_num` only (the unsigned table is loaded in separate points).

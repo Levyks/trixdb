@@ -520,5 +520,4 @@ async fn direct_only_statements_run_and_stale_batches_are_prepared_again() {
     assert!(matches!(reply, Reply::Affected(2)));
 }
 
-
 use trixdb_sql::EngineExt as _;

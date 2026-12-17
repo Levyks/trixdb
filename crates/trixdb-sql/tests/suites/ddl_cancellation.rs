@@ -10,7 +10,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -171,6 +171,5 @@ fn cancelled_drop_table_is_all_or_nothing() {
             .unwrap();
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

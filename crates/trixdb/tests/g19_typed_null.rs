@@ -1,5 +1,5 @@
 //! Typed NULL retention on the prepared execution path, and in-memory commit
-//! durability. Not part of the source-only campaign's executed checks.
+//! durability.
 
 #[allow(unused_imports)]
 use trixdb::{DataType, Database, Domain, OwnedBind, Value};
@@ -94,6 +94,3 @@ fn declared_types_type_expressions_set_operations_and_returning() {
         DataType::Timestamp { .. } | DataType::Date
     ));
 }
-
-
-

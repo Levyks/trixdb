@@ -6,7 +6,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, IsolationLevel, SessionConfig, Outcome};
+use trixdb_sql::{Engine, IsolationLevel, Outcome, SessionConfig};
 
 fn count(session: &mut trixdb_sql::Session, sql: &str) -> i64 {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -136,6 +136,5 @@ fn read_only_transactions_refuse_dml() {
     }
     assert_eq!(session.isolation_level(), IsolationLevel::ReadCommitted);
 }
-
 
 use trixdb_sql::EngineExt as _;

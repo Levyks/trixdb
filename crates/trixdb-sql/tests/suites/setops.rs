@@ -4,7 +4,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -186,6 +186,5 @@ fn union_inside_refcursor_block() {
     // Cursor borrow: collect via a fresh execution Ã¢â‚¬â€ verify row count through schema only.
     assert_eq!(cursor.schema().len(), 1);
 }
-
 
 use trixdb_sql::EngineExt as _;

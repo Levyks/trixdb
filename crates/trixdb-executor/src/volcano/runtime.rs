@@ -81,6 +81,11 @@ pub type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
 pub type FxHashSet<T> = std::collections::HashSet<T, FxBuildHasher>;
 
+/// Bytes of stored rows a scan reads ahead of its consumer, besides the row it
+/// was asked for. Its other limit is a number of rows, which says nothing about
+/// tables of large values.
+pub(crate) const READ_AHEAD_BYTES: usize = 1 << 20;
+
 /// Reusable caller-owned row buffer that preserves allocation capacity across
 /// Volcano operator calls (`Executor::next_into`).
 #[derive(Debug, Clone)]
@@ -137,8 +142,10 @@ impl RowBuf {
         self.row.values.extend_from_slice(slice);
     }
 
-    pub fn to_row(&self) -> Row {
-        self.row.clone()
+    /// The row itself, leaving the buffer empty for the next one. A large value
+    /// is moved, never copied.
+    pub fn take_row(&mut self) -> Row {
+        Row::new(std::mem::take(&mut self.row.values))
     }
 
     pub fn into_row(self) -> Row {
@@ -194,7 +201,7 @@ pub fn collect(
     let mut rows = Vec::new();
     let mut buf = RowBuf::with_capacity(schema.len());
     while executor.next_into(&mut buf)? {
-        rows.push(buf.to_row());
+        rows.push(buf.take_row());
     }
     Ok((schema, rows))
 }
@@ -221,7 +228,7 @@ pub fn estimate_row_bytes(row: &Row) -> u64 {
                 | Value::IntervalDs(_) => 16,
                 Value::Varchar(text) => 24 + text.len() as u64,
                 Value::Uuid(_) => 16,
-        Value::Bytes(bytes) => 24 + bytes.len() as u64,
+                Value::Bytes(bytes) => 24 + bytes.len() as u64,
             })
             .sum::<u64>()
 }

@@ -13,8 +13,8 @@ use trixdb_compiler_port::procedure::{
     OutputBuffer, ProceduralHost, RowImage, StoredCode, TriggerRun, UnitIdentity, resolve_callable,
 };
 use trixdb_compiler_port::{
-    BindInputs, CompiledTrigger, Effects, Program, Source, Statement, StatementAction, TriggerEvent,
-    TriggerTiming,
+    BindInputs, CompiledTrigger, Effects, Program, Source, Statement, StatementAction,
+    TriggerEvent, TriggerTiming,
 };
 use trixdb_core::{ColumnMeta, DbError, DefinitionFrame, Row, Rule, Value};
 use trixdb_executor::seqproj::SequenceCurrval;
@@ -155,7 +155,9 @@ impl TriggerDriver for StatementTriggers<'_, '_> {
         let env = self.env;
         let depth = env.trigger_depth.get();
         if depth >= MAX_TRIGGER_DEPTH {
-            return Err(DbError::Rule(Rule::RecursionDepth(MAX_TRIGGER_DEPTH as u32)));
+            return Err(DbError::Rule(Rule::RecursionDepth(
+                MAX_TRIGGER_DEPTH as u32,
+            )));
         }
         env.trigger_depth.set(depth + 1);
         // A trigger body always runs with the rights of the schema that owns
@@ -269,7 +271,8 @@ impl TriggerHost<'_, '_> {
                 dialect: config.dialect,
             })
             .map_err(|fault| fault.condition)?;
-        if statement.source.as_ref() == sql && !matches!(statement.action, StatementAction::Account(_))
+        if statement.source.as_ref() == sql
+            && !matches!(statement.action, StatementAction::Account(_))
         {
             self.env
                 .statements
@@ -316,12 +319,9 @@ impl TriggerHost<'_, '_> {
             ))));
         }
         let bind = ContextFingerprint::from_config(config).to_bind_key();
-        let known = env
-            .statements
-            .borrow_mut()
-            .program(statement, |validity| {
-                is_valid(env.engine, validity, &bind, env.catalog)
-            });
+        let known = env.statements.borrow_mut().program(statement, |validity| {
+            is_valid(env.engine, validity, &bind, env.catalog)
+        });
         let compiler = env.engine.inner.compiler.as_ref();
         match known {
             Some(program) => {

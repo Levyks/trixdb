@@ -513,7 +513,12 @@ impl MysqlCursor {
                             column,
                             self.ordinal,
                             key,
-                            catalog.column_identity(table.id, &column.name).is_some_and(|id| id.generation == trixdb_catalog::IdentityGeneration::AutoIncrement),
+                            catalog
+                                .column_identity(table.id, &column.name)
+                                .is_some_and(|id| {
+                                    id.generation
+                                        == trixdb_catalog::IdentityGeneration::AutoIncrement
+                                }),
                         ));
                     }
                     self.idx += 1;
@@ -535,7 +540,8 @@ impl MysqlCursor {
                     view.display_spelling(),
                     column,
                     self.ordinal,
-                    "", false,
+                    "",
+                    false,
                 ));
             }
             self.idx += 1;

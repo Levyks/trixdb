@@ -77,7 +77,12 @@ pub(crate) fn lower(
                 &delete.from;
             Arc::new(Matched {
                 query: SqlSourceQuery::new(
-                    matched_rows(&tables[0], delete.selection.as_ref(), Vec::new(), input.config)?,
+                    matched_rows(
+                        &tables[0],
+                        delete.selection.as_ref(),
+                        Vec::new(),
+                        input.config,
+                    )?,
                     input.config,
                 ),
                 view,
@@ -245,10 +250,9 @@ impl Inserted {
             Some(source) if matches!(source.body.as_ref(), SetExpr::Values(_)) => {
                 InsertRows::Values(Arc::clone(parsed))
             }
-            Some(source) => InsertRows::Query(Box::new(SqlSourceQuery::new(
-                (**source).clone(),
-                config,
-            ))),
+            Some(source) => {
+                InsertRows::Query(Box::new(SqlSourceQuery::new((**source).clone(), config)))
+            }
         };
         Ok(Self {
             view,

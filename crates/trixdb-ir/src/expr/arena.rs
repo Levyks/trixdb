@@ -853,7 +853,10 @@ impl BoundExpr {
 
     /// The value of a literal expression, for rewriting it in place.
     pub fn literal_mut(&mut self) -> Option<&mut Value> {
-        match Arc::make_mut(&mut self.0).last_mut().map(|node| &mut node.op) {
+        match Arc::make_mut(&mut self.0)
+            .last_mut()
+            .map(|node| &mut node.op)
+        {
             Some(Op::Literal(value)) => Some(value),
             _ => None,
         }
@@ -861,7 +864,10 @@ impl BoundExpr {
 
     /// The declared type of a bind placeholder, for retyping it in place.
     pub fn bind_slot_type_mut(&mut self) -> Option<&mut DataType> {
-        match Arc::make_mut(&mut self.0).last_mut().map(|node| &mut node.op) {
+        match Arc::make_mut(&mut self.0)
+            .last_mut()
+            .map(|node| &mut node.op)
+        {
             Some(Op::BindSlot { data_type, .. }) => Some(data_type),
             _ => None,
         }

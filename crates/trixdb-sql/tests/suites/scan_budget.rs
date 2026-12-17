@@ -110,5 +110,4 @@ fn range_scan_single_partition_scans_once() {
     println!("range scan visits: {scans}");
 }
 
-
 use trixdb_sql::EngineExt as _;

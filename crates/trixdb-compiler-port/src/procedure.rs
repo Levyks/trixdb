@@ -315,11 +315,7 @@ pub trait ProceduralHost {
     /// via [`ProceduralHost::query_rows`] and wrapping in a
     /// [`MaterializedCursor`]; real sessions may override to return a
     /// streaming cursor.
-    fn open_cursor(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<Box<dyn HostCursor>, DbError> {
+    fn open_cursor(&mut self, sql: &str, binds: &[Value]) -> Result<Box<dyn HostCursor>, DbError> {
         let (schema, rows) = self.query_rows(sql, binds)?;
         Ok(Box::new(MaterializedCursor::new(schema, rows)))
     }

@@ -215,8 +215,7 @@ impl Plan<'_> {
             Statement::Delete(delete) => {
                 let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
                     &delete.from;
-                if let Some(name) = self.write_target(tables.first().map(|table| &table.relation))
-                {
+                if let Some(name) = self.write_target(tables.first().map(|table| &table.relation)) {
                     self.write(statement, name, Action::Delete, delete.returning.is_some())?;
                 }
             }

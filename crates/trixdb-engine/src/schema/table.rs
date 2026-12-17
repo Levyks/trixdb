@@ -406,7 +406,10 @@ fn define_table(
         definition_version: 0,
         dependencies: Vec::new(),
     };
-    for sql in declared.iter().filter_map(|column| column.generated.as_ref()) {
+    for sql in declared
+        .iter()
+        .filter_map(|column| column.generated.as_ref())
+    {
         check_generated(env, &table, &extras, sql, &creation)?;
     }
     for (slot, column) in declared.iter().enumerate() {
@@ -906,7 +909,13 @@ pub(super) fn define_foreign_key(
             parent
                 .physical_indexes()
                 .filter(|index| index.unique && index.constraint.is_some() && index.state.enabled)
-                .map(|index| index.columns.iter().map(|column| column.column_idx).collect()),
+                .map(|index| {
+                    index
+                        .columns
+                        .iter()
+                        .map(|column| column.column_idx)
+                        .collect()
+                }),
         )
         .find(|slots: &Vec<usize>| {
             slots.len() == referenced.len() && slots.iter().all(|slot| referenced.contains(slot))
@@ -914,7 +923,12 @@ pub(super) fn define_foreign_key(
         .ok_or(DbError::Rule(Rule::ForeignKeyNoMatchingKey))?;
     let columns: Vec<usize> = key
         .iter()
-        .map(|slot| columns[referenced.iter().position(|r| r == slot).expect("matched above")])
+        .map(|slot| {
+            columns[referenced
+                .iter()
+                .position(|r| r == slot)
+                .expect("matched above")]
+        })
         .collect();
     for (child, parent_slot) in columns.iter().zip(&key) {
         if type_family(&table.columns[*child].data_type)

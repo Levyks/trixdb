@@ -9,16 +9,16 @@ use sqlparser::ast::{
     TableWithJoins, Update, visit_expressions,
 };
 use trixdb_catalog::{CatalogState, TableDef};
-use trixdb_core::DbError;
-use trixdb_frontend_support::CatalogScope;
+use trixdb_compiler_port::BindConfig;
 use trixdb_compiler_port::dml::{
     BoundInsertAllLowered, BoundInsertAllPlan, BoundInsertAllTarget, BoundInsertInputs,
     BoundInsertTarget, BoundMergeBody, BoundMergeClause, BoundMergeSource, BoundReturning,
     BoundTable, BoundUpsert, BoundWritePlan, DeletePlanSource, InsertAllPlanSource,
-    InsertPlanSource, LowerContext, MergePlanSource, Mutation, SourceQuery, UpdatePlanSource, ValuesCell, WriteExprs,
-    insert_arity_error, resolve_dml_sequence_refs,
+    InsertPlanSource, LowerContext, MergePlanSource, Mutation, SourceQuery, UpdatePlanSource,
+    ValuesCell, WriteExprs, insert_arity_error, resolve_dml_sequence_refs,
 };
-use trixdb_compiler_port::BindConfig;
+use trixdb_core::DbError;
+use trixdb_frontend_support::CatalogScope;
 use trixdb_frontend_support::expr_bind::{Binder, bind_order_limit};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::BoundExpr;
@@ -644,9 +644,10 @@ impl InsertPlanSource for InsertLowering {
                 let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
                 Ok(BoundInsertInputs::Values { rows, captures })
             }
-            _ => Ok(BoundInsertInputs::Query(Box::new(
-                source_query((**source).clone(), config),
-            ))),
+            _ => Ok(BoundInsertInputs::Query(Box::new(source_query(
+                (**source).clone(),
+                config,
+            )))),
         }
     }
 

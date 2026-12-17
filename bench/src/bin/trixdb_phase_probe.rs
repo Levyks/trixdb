@@ -5,7 +5,7 @@ use anyhow::Result;
 
 fn main() -> Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "memory".into());
-        let options = trixdb::EngineOptions {
+    let options = trixdb::EngineOptions {
         retention_janitor_interval: None,
         unique_build_budget: 1_000_000,
         redb_durability: if mode == "file-volatile" {
@@ -13,7 +13,7 @@ fn main() -> Result<()> {
         } else {
             trixdb_storage::RedbDurability::Immediate
         },
-            ..Default::default()
+        ..Default::default()
     };
     let _tempdir;
     let db = if mode == "file" || mode == "file-volatile" {
@@ -31,17 +31,20 @@ fn main() -> Result<()> {
 
     timeit("parse point select", 20_000, |_| {
         black_box(
-            trixdb_sql::planner::ParsedText::parse(point_sql, trixdb_core::Dialect::Oracle).unwrap(),
+            trixdb_sql::planner::ParsedText::parse(point_sql, trixdb_core::Dialect::Oracle)
+                .unwrap(),
         );
     });
     timeit("parse insert", 20_000, |_| {
         black_box(
-            trixdb_sql::planner::ParsedText::parse(insert_sql, trixdb_core::Dialect::Oracle).unwrap(),
+            trixdb_sql::planner::ParsedText::parse(insert_sql, trixdb_core::Dialect::Oracle)
+                .unwrap(),
         );
     });
     timeit("parse update", 20_000, |_| {
         black_box(
-            trixdb_sql::planner::ParsedText::parse(update_sql, trixdb_core::Dialect::Oracle).unwrap(),
+            trixdb_sql::planner::ParsedText::parse(update_sql, trixdb_core::Dialect::Oracle)
+                .unwrap(),
         );
     });
 
@@ -64,7 +67,12 @@ fn main() -> Result<()> {
             "CREATE TABLE bench_accounts (id INTEGER PRIMARY KEY, branch INTEGER NOT NULL, balance_cents INTEGER NOT NULL, name TEXT NOT NULL)",
             &[],
         ).unwrap();
-        session.execute("CREATE INDEX idx_accounts_branch ON bench_accounts(branch)", &[]).unwrap();
+        session
+            .execute(
+                "CREATE INDEX idx_accounts_branch ON bench_accounts(branch)",
+                &[],
+            )
+            .unwrap();
         session.execute("COMMIT", &[]).unwrap();
     }
 
@@ -93,15 +101,16 @@ fn main() -> Result<()> {
         session.execute("COMMIT", &[]).unwrap();
     });
     timeit("SELECT 1 FROM DUAL", 10_000, |_| {
-        session.execute("SELECT 1 FROM DUAL", &[])
-            .unwrap();
+        session.execute("SELECT 1 FROM DUAL", &[]).unwrap();
     });
     timeit("point select execute", 10_000, |_| {
-        session.execute(point_sql, &[trixdb::Value::Int64(2500)])
+        session
+            .execute(point_sql, &[trixdb::Value::Int64(2500)])
             .unwrap();
     });
     timeit("EXPLAIN point select plan-only", 10_000, |_| {
-        session.execute(
+        session
+            .execute(
                 "EXPLAIN SELECT id, branch, balance_cents, name FROM bench_accounts WHERE id = $1",
                 &[trixdb::Value::Int64(2500)],
             )
@@ -124,7 +133,8 @@ fn main() -> Result<()> {
     timeit("insert one row inside one large txn", 2_000, |_| {
         uncommitted_id += 1;
         let id = uncommitted_id;
-        session.execute(
+        session
+            .execute(
                 insert_sql,
                 &[
                     trixdb::Value::Int64(id),
@@ -140,7 +150,8 @@ fn main() -> Result<()> {
     let mut commit_id = 20_000i64;
     timeit("single-row insert + commit", 1_000, |_| {
         commit_id += 1;
-        session.execute(
+        session
+            .execute(
                 insert_sql,
                 &[
                     trixdb::Value::Int64(commit_id),
@@ -155,7 +166,8 @@ fn main() -> Result<()> {
 
     timeit("point update + commit", 1_000, |iteration| {
         let id = (iteration % 5_000 + 1) as i64;
-        session.execute(
+        session
+            .execute(
                 update_sql,
                 &[trixdb::Value::Int64(1), trixdb::Value::Int64(id)],
             )

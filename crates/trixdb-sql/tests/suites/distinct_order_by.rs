@@ -6,8 +6,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -138,6 +138,5 @@ fn non_distinct_order_by_source_column_still_works() {
     let rows = rows(result);
     assert_eq!(rows[0][0], Value::Varchar("b-asset".into()));
 }
-
 
 use trixdb_sql::EngineExt as _;

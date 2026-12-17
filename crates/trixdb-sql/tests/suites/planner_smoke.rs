@@ -100,14 +100,11 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
     let txn = storage.begin().unwrap();
     let cfg = trixdb_sql::LanguageState::from_config(&config());
     let state = catalog.pin();
-    let query = sqlparser::parser::Parser::parse_sql(
-        trixdb_dialect_oracle::grammar_dialect(),
-        sql,
-    )
-    .unwrap()
-    .into_iter()
-    .next()
-    .unwrap();
+    let query = sqlparser::parser::Parser::parse_sql(trixdb_dialect_oracle::grammar_dialect(), sql)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     let Statement::Query(query) = query else {
         panic!("not a query");
     };

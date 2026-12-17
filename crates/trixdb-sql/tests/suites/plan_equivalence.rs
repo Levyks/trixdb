@@ -552,5 +552,4 @@ fn using_key_in_group_by() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

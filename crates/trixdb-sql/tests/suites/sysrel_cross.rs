@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut cursor) = session
@@ -986,6 +986,5 @@ fn show_tables_and_views_follow_principal_visibility_like_information_schema() {
         .unwrap();
     assert!(rows(&mut bob, "SHOW TABLES").is_empty());
 }
-
 
 use trixdb_sql::EngineExt as _;

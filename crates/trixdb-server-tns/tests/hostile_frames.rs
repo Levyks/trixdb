@@ -64,8 +64,7 @@ fn build_connect_packet(descriptor: &str) -> Vec<u8> {
 #[test]
 fn malformed_execute_counts_are_rejected_at_the_decoding_boundary() {
     let hostile = thin_execute_payload(u32::MAX);
-    let error = wire::parse_execute_request(&hostile)
-        .expect_err("oversized bind count must fail");
+    let error = wire::parse_execute_request(&hostile).expect_err("oversized bind count must fail");
     assert!(
         matches!(error, tnswire::error::Error::InvalidCount { .. }),
         "expected typed InvalidCount, got {error}"
@@ -78,17 +77,17 @@ fn malformed_execute_counts_are_rejected_at_the_decoding_boundary() {
 
     // The error response is an error message, never a row-header/row-data
     // completion that could be mistaken for a completed result.
-    let error_frame = wire::build_error_response_at(
-        false,
-        false,
-        false,
-        1008,
-        "malformed execute request",
-        0,
-        1,
+    let error_frame =
+        wire::build_error_response_at(false, false, false, 1008, "malformed execute request", 0, 1);
+    assert_eq!(
+        &error_frame[..2],
+        &[0, 0],
+        "no END_OF_RESPONSE completion flag"
     );
-    assert_eq!(&error_frame[..2], &[0, 0], "no END_OF_RESPONSE completion flag");
-    assert_eq!(error_frame[2], 0x04, "TTC Error message, not RowHeader/RowData");
+    assert_eq!(
+        error_frame[2], 0x04,
+        "TTC Error message, not RowHeader/RowData"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -123,9 +122,7 @@ async fn hostile_frame_closes_only_its_connection_and_listener_keeps_serving() {
 
     // A second connection is accepted and receives the normal TNS ACCEPT.
     let mut healthy = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let connect = build_connect_packet(
-        "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=TRIXDB)))",
-    );
+    let connect = build_connect_packet("(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=TRIXDB)))");
     healthy.write_all(&connect).await.unwrap();
     healthy.flush().await.unwrap();
     let mut header = [0u8; 8];
@@ -141,6 +138,5 @@ async fn hostile_frame_closes_only_its_connection_and_listener_keeps_serving() {
 
     handle.stop().await;
 }
-
 
 use trixdb_sql::EngineExt as _;

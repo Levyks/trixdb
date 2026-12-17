@@ -15,7 +15,10 @@ async fn main() {
         txn.put(0, key, val);
     }
     let el = start.elapsed();
-    println!("raw txn.put:         {:.3}us/op", el.as_micros() as f64 / n as f64);
+    println!(
+        "raw txn.put:         {:.3}us/op",
+        el.as_micros() as f64 / n as f64
+    );
     let start = Instant::now();
     txn.commit().unwrap();
     println!("commit 5000 pending: {:?}", start.elapsed());
@@ -29,16 +32,23 @@ async fn main() {
         txn.put(0, key, b"x".to_vec());
         txn.commit_statement_frame(token).unwrap();
     }
-    println!("framed put:          {:.3}us/op", start.elapsed().as_micros() as f64 / n as f64);
+    println!(
+        "framed put:          {:.3}us/op",
+        start.elapsed().as_micros() as f64 / n as f64
+    );
     drop(txn);
 
     // Key encoding cost.
     let start = Instant::now();
     for i in 0..n {
-        let key = trixdb_storage::key_codec::encode_row(&[trixdb_core::Value::Int64(i as i64)]).unwrap();
+        let key =
+            trixdb_storage::key_codec::encode_row(&[trixdb_core::Value::Int64(i as i64)]).unwrap();
         std::hint::black_box(&key);
     }
-    println!("encode_key 1col:     {:.3}us/op", start.elapsed().as_micros() as f64 / n as f64);
+    println!(
+        "encode_key 1col:     {:.3}us/op",
+        start.elapsed().as_micros() as f64 / n as f64
+    );
 
     // Row encoding cost.
     let row = vec![
@@ -52,5 +62,8 @@ async fn main() {
         let enc = trixdb_storage::key_codec::encode_row(&row).unwrap();
         std::hint::black_box(&enc);
     }
-    println!("encode_row 4col:     {:.3}us/op", start.elapsed().as_micros() as f64 / n as f64);
+    println!(
+        "encode_row 4col:     {:.3}us/op",
+        start.elapsed().as_micros() as f64 / n as f64
+    );
 }

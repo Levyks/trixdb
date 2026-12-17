@@ -49,6 +49,3 @@ fn repeated_child_creation_leaves_no_threads_or_files() -> Result<(), DbError> {
     );
     Ok(())
 }
-
-
-

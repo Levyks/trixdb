@@ -32,7 +32,10 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
-use trixdb_catalog::{DefinitionLanguage, Action, CatalogState, CreationContext, ObjectClass, ObjectRef, PrincipalKind};
+use trixdb_catalog::{
+    Action, CatalogState, CreationContext, DefinitionLanguage, ObjectClass, ObjectRef,
+    PrincipalKind,
+};
 use trixdb_compiler_port::procedure::{OutputBuffer, UnitIdentity};
 use trixdb_compiler_port::{
     AccessPlan, AccessRequirement, BindConfig, Compiler, DefinitionNotes, Effects,
@@ -138,11 +141,7 @@ pub struct EffectiveRights {
 
 impl EffectiveRights {
     /// The rights of the session's own user.
-    pub fn caller(
-        principal: Option<RightsSubject>,
-        read_only: bool,
-        txn_read_only: bool,
-    ) -> Self {
+    pub fn caller(principal: Option<RightsSubject>, read_only: bool, txn_read_only: bool) -> Self {
         Self {
             principal,
             basis: RightsBasis::Caller,
@@ -246,7 +245,8 @@ impl EffectiveRights {
         self.principal
             .as_ref()
             .map(|who| {
-                Access::of_subject(security, who.as_subject()).ok_or_else(|| principal_gone(&who.name))
+                Access::of_subject(security, who.as_subject())
+                    .ok_or_else(|| principal_gone(&who.name))
             })
             .transpose()
     }

@@ -5,15 +5,23 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Instant;
 
-use crate::report::{DatasetEntry, HarnessSourceInfo, HostInfo, Manifest, Opt, SourceInfo, WireSourceInfo};
+use crate::report::{
+    DatasetEntry, HarnessSourceInfo, HostInfo, Manifest, Opt, SourceInfo, WireSourceInfo,
+};
 
 fn run(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn powershell(script: &str) -> Option<String> {
-    run("powershell", &["-NoProfile", "-NonInteractive", "-Command", script])
+    run(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    )
 }
 
 fn opt_text(value: Option<String>, reason: &str) -> Opt<String> {
@@ -38,13 +46,19 @@ fn linux_os_release() -> Option<String> {
     let text = std::fs::read_to_string("/etc/os-release").ok()?;
     text.lines()
         .find(|l| l.starts_with("PRETTY_NAME="))
-        .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
+        .map(|l| {
+            l.trim_start_matches("PRETTY_NAME=")
+                .trim_matches('"')
+                .to_string()
+        })
 }
 
 fn background_info() -> BTreeMap<String, String> {
     let mut info = BTreeMap::new();
     if cfg!(windows) {
-        if let Some(out) = powershell("$c=(Get-Process).Count; $l=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; Write-Output \"$c|$l\"") {
+        if let Some(out) = powershell(
+            "$c=(Get-Process).Count; $l=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; Write-Output \"$c|$l\"",
+        ) {
             let mut parts = out.split('|');
             if let Some(count) = parts.next().filter(|s| !s.is_empty()) {
                 info.insert("process_count".into(), count.to_string());
@@ -55,7 +69,15 @@ fn background_info() -> BTreeMap<String, String> {
         }
     } else {
         if let Ok(entries) = std::fs::read_dir("/proc") {
-            let count = entries.flatten().filter(|e| e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit())).count();
+            let count = entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+                })
+                .count();
             info.insert("process_count".into(), count.to_string());
         }
         if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
@@ -66,37 +88,71 @@ fn background_info() -> BTreeMap<String, String> {
     }
     match std::env::var("TRIXDB_TIMING_WINDOW") {
         Ok(v) if !v.trim().is_empty() => {
-            info.insert("timing_window".into(), v.lines().collect::<Vec<_>>().join("; "));
+            info.insert(
+                "timing_window".into(),
+                v.lines().collect::<Vec<_>>().join("; "),
+            );
         }
         _ => {
-            info.insert("timing_window".into(), "unavailable: TRIXDB_TIMING_WINDOW was not set for this run".into());
+            info.insert(
+                "timing_window".into(),
+                "unavailable: TRIXDB_TIMING_WINDOW was not set for this run".into(),
+            );
         }
     }
     info
 }
 
 pub fn host() -> HostInfo {
-    let logical = std::thread::available_parallelism().map(|n| n.get() as u64).ok();
-    let (cpu, ram, os_version, os_build, machine_model, filesystem, device, power_policy, available_ram) = if cfg!(windows) {
-        let free_ram = powershell("(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory").and_then(|s| s.parse::<u64>().ok()).map(|kb| kb * 1024);
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .ok();
+    let (
+        cpu,
+        ram,
+        os_version,
+        os_build,
+        machine_model,
+        filesystem,
+        device,
+        power_policy,
+        available_ram,
+    ) = if cfg!(windows) {
+        let free_ram = powershell("(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory")
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|kb| kb * 1024);
         (
             powershell("(Get-CimInstance Win32_Processor | Select-Object -First 1).Name"),
-            powershell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory").and_then(|s| s.parse::<u64>().ok()),
+            powershell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory")
+                .and_then(|s| s.parse::<u64>().ok()),
             powershell("(Get-CimInstance Win32_OperatingSystem).Caption"),
-            powershell("$o=Get-CimInstance Win32_OperatingSystem; Write-Output \"$($o.Version) build $($o.BuildNumber)\""),
-            powershell("$s=Get-CimInstance Win32_ComputerSystem; Write-Output \"$($s.Manufacturer) $($s.Model)\""),
-            powershell("$d=(Get-Item .).PSDrive.Name; $v=Get-Volume -DriveLetter $d; Write-Output \"$($v.FileSystemType) $($v.DriveType)\""),
-            powershell("try { (Get-PhysicalDisk | Sort-Object DeviceId | Select-Object -First 1 -ExpandProperty FriendlyName) } catch { Write-Output '' }"),
+            powershell(
+                "$o=Get-CimInstance Win32_OperatingSystem; Write-Output \"$($o.Version) build $($o.BuildNumber)\"",
+            ),
+            powershell(
+                "$s=Get-CimInstance Win32_ComputerSystem; Write-Output \"$($s.Manufacturer) $($s.Model)\"",
+            ),
+            powershell(
+                "$d=(Get-Item .).PSDrive.Name; $v=Get-Volume -DriveLetter $d; Write-Output \"$($v.FileSystemType) $($v.DriveType)\"",
+            ),
+            powershell(
+                "try { (Get-PhysicalDisk | Sort-Object DeviceId | Select-Object -First 1 -ExpandProperty FriendlyName) } catch { Write-Output '' }",
+            ),
             run("powercfg", &["/getactivescheme"]),
             free_ram,
         )
     } else {
         let cpu = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| {
-            t.lines().find(|l| l.starts_with("model name")).and_then(|l| l.split(':').nth(1)).map(|s| s.trim().to_string())
+            t.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split(':').nth(1))
+                .map(|s| s.trim().to_string())
         });
         let os_version = linux_os_release();
         let os_build = run("uname", &["-r"]);
-        let machine_model = std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name").ok().map(|s| s.trim().to_string());
+        let machine_model = std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name")
+            .ok()
+            .map(|s| s.trim().to_string());
         let filesystem = run("df", &["-T", "-P", "."]).and_then(|out| {
             let line = out.lines().nth(1)?;
             let mut fields = line.split_whitespace();
@@ -107,7 +163,9 @@ pub fn host() -> HostInfo {
             let line = out.lines().nth(1)?;
             line.split_whitespace().next().map(|s| s.to_string())
         });
-        let power_policy = std::fs::read_to_string("/sys/firmware/acpi/platform_profile").ok().map(|s| s.trim().to_string());
+        let power_policy = std::fs::read_to_string("/sys/firmware/acpi/platform_profile")
+            .ok()
+            .map(|s| s.trim().to_string());
         (
             cpu,
             meminfo_kib("MemTotal:"),
@@ -125,15 +183,21 @@ pub fn host() -> HostInfo {
         arch: std::env::consts::ARCH.into(),
         family: std::env::consts::FAMILY.into(),
         cpu_model: opt_text(cpu, "cpu model query failed"),
-        logical_cpus: logical.map(Opt::some).unwrap_or_else(|| Opt::none("available_parallelism failed")),
-        ram_bytes: ram.map(Opt::some).unwrap_or_else(|| Opt::none("total memory query failed")),
+        logical_cpus: logical
+            .map(Opt::some)
+            .unwrap_or_else(|| Opt::none("available_parallelism failed")),
+        ram_bytes: ram
+            .map(Opt::some)
+            .unwrap_or_else(|| Opt::none("total memory query failed")),
         os_version: opt_text(os_version, "os version query failed"),
         os_build: opt_text(os_build, "os build query failed"),
         machine_model: opt_text(machine_model, "machine model query failed"),
         filesystem: opt_text(filesystem, "filesystem query failed"),
         device: opt_text(device, "device query failed"),
         power_policy: opt_text(power_policy, "active power policy query failed"),
-        available_ram_bytes: available_ram.map(Opt::some).unwrap_or_else(|| Opt::none("available memory query failed")),
+        available_ram_bytes: available_ram
+            .map(Opt::some)
+            .unwrap_or_else(|| Opt::none("available memory query failed")),
         background: background_info(),
     }
 }
@@ -161,7 +225,9 @@ fn nonempty_static(s: &'static str) -> String {
 }
 
 pub fn source() -> SourceInfo {
-    let overlay = option_env!("G07_OVERLAY").filter(|s| !s.is_empty()).and_then(|s| serde_json::from_str(s).ok());
+    let overlay = option_env!("G07_OVERLAY")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str(s).ok());
     SourceInfo {
         revision: nonempty(env!("G07_SRC_REV")),
         dirty: nonempty(env!("G07_SRC_DIRTY")),
@@ -206,20 +272,56 @@ pub fn build_manifest(
     comparable.insert("allocator".into(), allocator.clone());
     comparable.insert("os".into(), host.os.clone());
     comparable.insert("arch".into(), host.arch.clone());
-    comparable.insert("os_version".into(), host.os_version.value.clone().unwrap_or_default());
-    comparable.insert("os_build".into(), host.os_build.value.clone().unwrap_or_default());
-    comparable.insert("machine_model".into(), host.machine_model.value.clone().unwrap_or_default());
-    comparable.insert("filesystem".into(), host.filesystem.value.clone().unwrap_or_default());
-    comparable.insert("device".into(), host.device.value.clone().unwrap_or_default());
-    comparable.insert("power_policy".into(), host.power_policy.value.clone().unwrap_or_default());
-    comparable.insert("cpu_model".into(), host.cpu_model.value.clone().unwrap_or_default());
-    comparable.insert("logical_cpus".into(), host.logical_cpus.value.map(|v| v.to_string()).unwrap_or_default());
-    comparable.insert("ram_bytes".into(), host.ram_bytes.value.map(|v| v.to_string()).unwrap_or_default());
+    comparable.insert(
+        "os_version".into(),
+        host.os_version.value.clone().unwrap_or_default(),
+    );
+    comparable.insert(
+        "os_build".into(),
+        host.os_build.value.clone().unwrap_or_default(),
+    );
+    comparable.insert(
+        "machine_model".into(),
+        host.machine_model.value.clone().unwrap_or_default(),
+    );
+    comparable.insert(
+        "filesystem".into(),
+        host.filesystem.value.clone().unwrap_or_default(),
+    );
+    comparable.insert(
+        "device".into(),
+        host.device.value.clone().unwrap_or_default(),
+    );
+    comparable.insert(
+        "power_policy".into(),
+        host.power_policy.value.clone().unwrap_or_default(),
+    );
+    comparable.insert(
+        "cpu_model".into(),
+        host.cpu_model.value.clone().unwrap_or_default(),
+    );
+    comparable.insert(
+        "logical_cpus".into(),
+        host.logical_cpus
+            .value
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+    );
+    comparable.insert(
+        "ram_bytes".into(),
+        host.ram_bytes
+            .value
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+    );
     comparable.insert("seed".into(), seed.to_string());
     comparable.insert("quick".into(), quick.to_string());
     comparable.insert("tnswire_revision".into(), env!("G07_WIRE_REV").into());
     comparable.insert("tnswire_dirty".into(), env!("G07_WIRE_DIRTY").into());
-    comparable.insert("tnswire_patch_sha256".into(), env!("G07_WIRE_DIFF_SHA256").into());
+    comparable.insert(
+        "tnswire_patch_sha256".into(),
+        env!("G07_WIRE_DIFF_SHA256").into(),
+    );
     comparable.insert("harness_dirty".into(), env!("G07_BENCH_DIRTY").into());
     for d in &datasets {
         comparable.insert(format!("dataset:{}", d.name), d.sha256.clone());

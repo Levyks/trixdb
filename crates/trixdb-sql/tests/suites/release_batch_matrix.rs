@@ -119,5 +119,3 @@ fn batch_success_commits_once_under_autocommit() {
         );
     }
 }
-
-

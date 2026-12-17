@@ -1,5 +1,4 @@
 //! Referential actions, compiled writes, RETURNING and stored definitions.
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, DbError, Outcome, Session, SessionConfig, Value};
@@ -185,6 +184,3 @@ fn a_mysql_session_calls_stored_oracle_units() {
     run(&mut mysql, "CALL put(21)");
     assert_eq!(column(&mut mysql, "SELECT twice(v) FROM t"), ints(&[42]));
 }
-
-
-

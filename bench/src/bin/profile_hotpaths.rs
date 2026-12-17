@@ -13,7 +13,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow};
 use trixdb_core::Value;
 use trixdb_core::stage;
-use trixdb_sql::{Engine, EngineExt as _, EngineOptions, Outcome, Prepared, Session, SessionConfig};
+use trixdb_sql::{
+    Engine, EngineExt as _, EngineOptions, Outcome, Prepared, Session, SessionConfig,
+};
 use trixdb_storage::{RedbDurability, profile};
 
 // ---------- Exact allocation counter (disabled during wall timing) ----------
@@ -220,7 +222,9 @@ fn seed_engine(engine: &Engine) -> Result<Session> {
     let p_o = session.prepare(INSERT_ORDER).map_err(trix_err)?;
     session.execute_many(&p_o, &orders).map_err(trix_err)?;
     let p_w = session
-        .prepare("INSERT INTO wide_12col VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12)")
+        .prepare(
+            "INSERT INTO wide_12col VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12)",
+        )
         .map_err(trix_err)?;
     session.execute_many(&p_w, &wide).map_err(trix_err)?;
     Ok(session)
@@ -245,7 +249,11 @@ fn run_op(
                 prepared.insert(sql, session.prepare(sql).map_err(trix_err)?);
             }
             let stmt = &prepared[sql];
-            let Outcome::Rows(mut cursor) = session.execute_prepared(stmt, binds).map_err(trix_err)?.outcome else {
+            let Outcome::Rows(mut cursor) = session
+                .execute_prepared(stmt, binds)
+                .map_err(trix_err)?
+                .outcome
+            else {
                 anyhow::bail!("expected rows");
             };
             let mut rows = 0usize;
@@ -267,7 +275,11 @@ fn run_op(
                 prepared.insert(sql, session.prepare(sql).map_err(trix_err)?);
             }
             let stmt = &prepared[sql];
-            let Outcome::Mutation(m) = session.execute_prepared(stmt, binds).map_err(trix_err)?.outcome else {
+            let Outcome::Mutation(m) = session
+                .execute_prepared(stmt, binds)
+                .map_err(trix_err)?
+                .outcome
+            else {
                 anyhow::bail!("expected mutation");
             };
             Ok(m.affected as usize)
@@ -314,7 +326,10 @@ fn build_cases() -> Vec<Case> {
         let ops = (0..1100)
             .map(|_| {
                 CallOp::QueryText(
-                    format!("SELECT customer_id, total, status FROM orders WHERE id = {}", rng.range(1, ORDERS)),
+                    format!(
+                        "SELECT customer_id, total, status FROM orders WHERE id = {}",
+                        rng.range(1, ORDERS)
+                    ),
                     Vec::new(),
                 )
             })
@@ -332,7 +347,15 @@ fn build_cases() -> Vec<Case> {
         let sql = "SELECT id, name, tier, credit_limit FROM customers WHERE email = :1";
         let mut rng = Rng::new(&[12]);
         let ops = (0..1100)
-            .map(|_| CallOp::QueryPrepared(sql, vec![text(format!("user{}@example.test", rng.range(1, CUSTOMERS)))]))
+            .map(|_| {
+                CallOp::QueryPrepared(
+                    sql,
+                    vec![text(format!(
+                        "user{}@example.test",
+                        rng.range(1, CUSTOMERS)
+                    ))],
+                )
+            })
             .collect();
         cases.push(Case {
             name: "secondary_unique_lookup",
@@ -442,7 +465,12 @@ fn build_cases() -> Vec<Case> {
         let sql = "UPDATE orders SET total = :1 WHERE id = :2";
         let mut rng = Rng::new(&[17]);
         let ops = (0..110)
-            .map(|_| CallOp::ExecPrepared(sql, vec![int(rng.range(100, 1_000_000)), int(rng.range(1, ORDERS))]))
+            .map(|_| {
+                CallOp::ExecPrepared(
+                    sql,
+                    vec![int(rng.range(100, 1_000_000)), int(rng.range(1, ORDERS))],
+                )
+            })
             .collect();
         cases.push(Case {
             name: "update_nonindexed",
@@ -460,7 +488,10 @@ fn build_cases() -> Vec<Case> {
             .map(|_| {
                 CallOp::ExecPrepared(
                     sql,
-                    vec![int(rng.range(1, ORDERING_CUSTOMERS as i64)), int(rng.range(1, ORDERS))],
+                    vec![
+                        int(rng.range(1, ORDERING_CUSTOMERS as i64)),
+                        int(rng.range(1, ORDERS)),
+                    ],
                 )
             })
             .collect();
@@ -691,18 +722,16 @@ fn main() -> Result<()> {
     let cases = build_cases();
 
     let mem = Engine::in_memory().map_err(trix_err)?;
-    profile_backend("TRIXDB-MEMORY (InMemoryKv)", &mem, &cases)
-        .context("profile memory")?;
+    profile_backend("TRIXDB-MEMORY (InMemoryKv)", &mem, &cases).context("profile memory")?;
 
     let dir = tempfile::tempdir()?;
     let file_opts = EngineOptions {
         redb_durability: RedbDurability::Immediate,
         ..EngineOptions::default()
     };
-    let file = Engine::open_with_options(dir.path().join("prof.redb"), file_opts)
-        .map_err(trix_err)?;
-    profile_backend("TRIXDB-FILE (redb Immediate)", &file, &cases)
-        .context("profile file")?;
+    let file =
+        Engine::open_with_options(dir.path().join("prof.redb"), file_opts).map_err(trix_err)?;
+    profile_backend("TRIXDB-FILE (redb Immediate)", &file, &cases).context("profile file")?;
 
     Ok(())
 }

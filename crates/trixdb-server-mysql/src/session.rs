@@ -1208,8 +1208,8 @@ mod tests {
     //! The handshake (`authenticate`) and the lazy open (`session`) are the
     //! two real steps of a login; the races between them run through both.
 
-    use trixdb_sql::EngineExt as _;
     use sha1::{Digest, Sha1};
+    use trixdb_sql::EngineExt as _;
     use trixdb_sql::{DevCredentials, ListenerAuth};
 
     use super::*;
@@ -1469,6 +1469,3 @@ mod tests {
         assert!(!gate.take(&token));
     }
 }
-
-
-

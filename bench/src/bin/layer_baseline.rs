@@ -55,13 +55,28 @@ struct Args {
 
 fn parse() -> Result<Args, String> {
     let mut a = Args {
-        out: None, quick: false, seed: 0x5452_4958_4442_2026, rows: None, ops: None, warmup: None, file: true,
-        layers: ALL_LAYERS.to_vec(), txn_rows: 1, workers: 4, pace: None, streamed: false,
-        selection: Selection::default(), no_matrix: false, list_grid: false, pair: None,
+        out: None,
+        quick: false,
+        seed: 0x5452_4958_4442_2026,
+        rows: None,
+        ops: None,
+        warmup: None,
+        file: true,
+        layers: ALL_LAYERS.to_vec(),
+        txn_rows: 1,
+        workers: 4,
+        pace: None,
+        streamed: false,
+        selection: Selection::default(),
+        no_matrix: false,
+        list_grid: false,
+        pair: None,
     };
     let (mut pair_index, mut role, mut order) = (None, None, None);
     let mut it = std::env::args().skip(1);
-    let need = |it: &mut std::iter::Skip<std::env::Args>, flag: &str| it.next().ok_or(format!("{flag} needs a value"));
+    let need = |it: &mut std::iter::Skip<std::env::Args>, flag: &str| {
+        it.next().ok_or(format!("{flag} needs a value"))
+    };
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--out" => a.out = Some(need(&mut it, &arg)?),
@@ -69,7 +84,9 @@ fn parse() -> Result<Args, String> {
             "--seed" => a.seed = need(&mut it, &arg)?.parse().map_err(|_| "bad --seed")?,
             "--rows" => a.rows = Some(need(&mut it, &arg)?.parse().map_err(|_| "bad --rows")?),
             "--ops" => a.ops = Some(need(&mut it, &arg)?.parse().map_err(|_| "bad --ops")?),
-            "--warmup" => a.warmup = Some(need(&mut it, &arg)?.parse().map_err(|_| "bad --warmup")?),
+            "--warmup" => {
+                a.warmup = Some(need(&mut it, &arg)?.parse().map_err(|_| "bad --warmup")?)
+            }
             "--backend" => {
                 a.file = match need(&mut it, &arg)?.as_str() {
                     "file" => true,
@@ -83,24 +100,47 @@ fn parse() -> Result<Args, String> {
                     .map(|n| Layer::parse(n).ok_or(format!("unknown layer {n}")))
                     .collect::<Result<_, _>>()?
             }
-            "--txn-rows" => a.txn_rows = need(&mut it, &arg)?.parse().map_err(|_| "bad --txn-rows")?,
+            "--txn-rows" => {
+                a.txn_rows = need(&mut it, &arg)?.parse().map_err(|_| "bad --txn-rows")?
+            }
             "--workers" => a.workers = need(&mut it, &arg)?.parse().map_err(|_| "bad --workers")?,
             "--pace" => {
                 let v: f64 = need(&mut it, &arg)?.parse().map_err(|_| "bad --pace")?;
                 if !(v.is_finite() && v > 0.0) {
-                    return Err("--pace must be a finite rate greater than 0 (operations per second)".into());
+                    return Err(
+                        "--pace must be a finite rate greater than 0 (operations per second)"
+                            .into(),
+                    );
                 }
                 a.pace = Some(v)
             }
             "--streamed" => a.streamed = true,
-            "--axis" => a.selection.axes.extend(need(&mut it, &arg)?.split(',').map(str::to_string)),
-            "--point" => a.selection.points.extend(need(&mut it, &arg)?.split(',').map(str::to_string)),
+            "--axis" => a
+                .selection
+                .axes
+                .extend(need(&mut it, &arg)?.split(',').map(str::to_string)),
+            "--point" => a
+                .selection
+                .points
+                .extend(need(&mut it, &arg)?.split(',').map(str::to_string)),
             "--grid-all" => a.selection.all = true,
             "--no-matrix" => a.no_matrix = true,
             "--list-grid" => a.list_grid = true,
-            "--pair-index" => pair_index = Some(need(&mut it, &arg)?.parse::<u32>().map_err(|_| "bad --pair-index")?),
+            "--pair-index" => {
+                pair_index = Some(
+                    need(&mut it, &arg)?
+                        .parse::<u32>()
+                        .map_err(|_| "bad --pair-index")?,
+                )
+            }
             "--role" => role = Some(need(&mut it, &arg)?),
-            "--order" => order = Some(need(&mut it, &arg)?.parse::<u8>().map_err(|_| "bad --order")?),
+            "--order" => {
+                order = Some(
+                    need(&mut it, &arg)?
+                        .parse::<u8>()
+                        .map_err(|_| "bad --order")?,
+                )
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -136,10 +176,15 @@ fn main() -> ExitCode {
         print!("{}", grid::list(&points));
         return ExitCode::SUCCESS;
     }
-    let Some(out) = args.out.clone() else { return fail("--out PATH is required") };
+    let Some(out) = args.out.clone() else {
+        return fail("--out PATH is required");
+    };
     let out = std::path::PathBuf::from(out);
     if out.exists() {
-        return fail(&format!("{} exists; refusing to overwrite results", out.display()));
+        return fail(&format!(
+            "{} exists; refusing to overwrite results",
+            out.display()
+        ));
     }
     g07::alloc::set_role(g07::alloc::Role::Harness);
 
@@ -161,14 +206,24 @@ fn main() -> ExitCode {
     let rows = args.rows.unwrap_or_else(|| rows_default(&ctx));
 
     // ---- layer matrix
-    let explicit_grid = args.selection.all || !args.selection.axes.is_empty() || !args.selection.points.is_empty();
+    let explicit_grid =
+        args.selection.all || !args.selection.axes.is_empty() || !args.selection.points.is_empty();
     if !args.no_matrix && (!explicit_grid || quick) {
         eprintln!("layer matrix: PK read over {} rows", rows);
         let extra = BTreeMap::new();
-        if let Err(e) = pk_matrix(&mut ctx, rows, &args.layers, &[Variant::Close, Variant::EndToEnd], &extra) {
+        if let Err(e) = pk_matrix(
+            &mut ctx,
+            rows,
+            &args.layers,
+            &[Variant::Close, Variant::EndToEnd],
+            &extra,
+        ) {
             ctx.fail("layer matrix: pk_read", &e);
         }
-        eprintln!("layer matrix: write chain, {} row(s) per transaction", args.txn_rows);
+        eprintln!(
+            "layer matrix: write chain, {} row(s) per transaction",
+            args.txn_rows
+        );
         if let Err(e) = g07::runner::write_layers(&mut ctx, &args.layers, args.txn_rows, &extra) {
             ctx.fail("layer matrix: write_chain", &e);
         }
@@ -180,19 +235,44 @@ fn main() -> ExitCode {
     // ---- report
     let datasets: Vec<DatasetEntry> = ctx.datasets.values().cloned().collect();
     let mut comparable = BTreeMap::new();
-    comparable.insert("backend".to_string(), if args.file { "file" } else { "memory" }.to_string());
+    comparable.insert(
+        "backend".to_string(),
+        if args.file { "file" } else { "memory" }.to_string(),
+    );
     comparable.insert("ops".into(), ctx.env.ops.to_string());
     comparable.insert("warmup".into(), ctx.env.warmup.to_string());
     comparable.insert("rows".into(), rows.to_string());
     comparable.insert("txn_rows".into(), args.txn_rows.to_string());
     comparable.insert("workers".into(), args.workers.to_string());
-    comparable.insert("pace".into(), args.pace.map(|p| p.to_string()).unwrap_or_else(|| "closed_loop".into()));
+    comparable.insert(
+        "pace".into(),
+        args.pace
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "closed_loop".into()),
+    );
     comparable.insert("streamed".into(), args.streamed.to_string());
-    comparable.insert("layers".into(), args.layers.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(","));
-    comparable.insert("grid_selection".into(), format!("axes={:?};points={:?};all={};quick={};matrix={}", args.selection.axes, args.selection.points, args.selection.all, quick, !args.no_matrix));
+    comparable.insert(
+        "layers".into(),
+        args.layers
+            .iter()
+            .map(|l| format!("{l:?}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    comparable.insert(
+        "grid_selection".into(),
+        format!(
+            "axes={:?};points={:?};all={};quick={};matrix={}",
+            args.selection.axes, args.selection.points, args.selection.all, quick, !args.no_matrix
+        ),
+    );
     let mut manifest = build_manifest("layer_baseline", args.seed, datasets, quick, comparable);
     if let Some((i, role, order)) = args.pair.clone() {
-        manifest.pair = Some(PairInfo { pair_index: i, role, order });
+        manifest.pair = Some(PairInfo {
+            pair_index: i,
+            role,
+            order,
+        });
     }
     let mut report = Report {
         schema_version: SCHEMA_VERSION,
@@ -210,17 +290,31 @@ fn main() -> ExitCode {
     if let Err(e) = std::fs::write(&out, report.to_json()) {
         return fail(&format!("cannot write {}: {e}", out.display()));
     }
-    println!("{:<12} {:<34} {:<10} {:>7} {:>10} {:>10} {:>10} {:>12}", "layer", "workload", "variant", "ops", "p50_ns", "p99_ns", "ops/s", "checksum");
+    println!(
+        "{:<12} {:<34} {:<10} {:>7} {:>10} {:>10} {:>10} {:>12}",
+        "layer", "workload", "variant", "ops", "p50_ns", "p99_ns", "ops/s", "checksum"
+    );
     for s in &report.samples {
         println!(
             "{:<12} {:<34} {:<10} {:>7} {:>10} {:>10} {:>10.0} {:>12}",
-            format!("{:?}", s.layer), s.workload, format!("{:?}", s.variant), s.ops, s.latency.p50_ns, s.latency.p99_ns, s.achieved_ops_per_s,
+            format!("{:?}", s.layer),
+            s.workload,
+            format!("{:?}", s.variant),
+            s.ops,
+            s.latency.p50_ns,
+            s.latency.p99_ns,
+            s.achieved_ops_per_s,
             if s.checksum.ok { "ok" } else { "MISMATCH" }
         );
     }
     // The tool must be able to read what it wrote.
     match g07::compare::load_report(&out) {
-        Ok(r) => eprintln!("wrote and re-validated {} ({} samples, {} unavailable records)", out.display(), r.samples.len(), r.unavailable.len()),
+        Ok(r) => eprintln!(
+            "wrote and re-validated {} ({} samples, {} unavailable records)",
+            out.display(),
+            r.samples.len(),
+            r.unavailable.len()
+        ),
         Err(e) => {
             eprintln!("error: written report fails validation: {e}");
             return ExitCode::from(2);

@@ -77,15 +77,24 @@ pub enum SessionChange {
     SetCurrentSchema(String),
     SetDateFormat(Option<String>),
     SetTimestampFormat(Option<String>),
-    SetDisplayParameter { name: String, value: String },
+    SetDisplayParameter {
+        name: String,
+        value: String,
+    },
     SetTimeZone {
         minutes: i16,
         region: Option<String>,
     },
     SetIsolation(IsolationLevel),
     SetAutocommit(bool),
-    SetUserVariable { name: String, value: Value },
-    SetSystemVariable { name: String, value: Value },
+    SetUserVariable {
+        name: String,
+        value: Value,
+    },
+    SetSystemVariable {
+        name: String,
+        value: Value,
+    },
     SetNames,
     UseSchema(String),
     CreateDatabase {

@@ -111,5 +111,4 @@ fn policy_applies_to_updates_and_backfill() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;

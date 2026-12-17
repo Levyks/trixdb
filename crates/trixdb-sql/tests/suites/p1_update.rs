@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 /// Count physical row+index entries across partition zero (guards) and the
 /// data partition for a table, split by key kind. Returns (rows, secondary,
@@ -213,6 +213,5 @@ fn repeated_updates_and_rollback_preserve_shape() {
     );
     assert_eq!(physical_counts(&engine, 0), (1, 1, 1));
 }
-
 
 use trixdb_sql::EngineExt as _;

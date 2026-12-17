@@ -1,5 +1,4 @@
 //! Write pipeline and pool reset regression cases.
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, DbError, Outcome, Session, SessionConfig, Value};
@@ -186,7 +185,7 @@ fn reset_keeps_a_host_read_only_restriction() {
     assert!(s.execute("INSERT INTO t VALUES (1)", &[]).is_err());
 }
 
-/// INSERT and MERGE report matched and changed rows too (unrun, G20.C).
+/// INSERT and MERGE report matched and changed rows too (G20.C).
 #[test]
 fn insert_and_merge_report_matched_and_changed_rows() {
     let db = trixdb::Database::in_memory().unwrap();
@@ -211,6 +210,3 @@ fn insert_and_merge_report_matched_and_changed_rows() {
     };
     assert_eq!((merged.matched, merged.changed), (Some(1), Some(0)));
 }
-
-
-

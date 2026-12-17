@@ -118,8 +118,7 @@ class B3SpringHibernateTest {
             assertEquals(6L, afterRollback.getId());
             assertEquals(6L, orders.count());
 
-            // Literal dialect syntax only; genuine Spring Data Pageable is tracked as Engine Request #3
-            // and is exercised by the disabled reproducer in B3BlockedRequirementsTest.
+            // Literal dialect syntax; B3PaginationAndIdentityTest covers Spring Data's Pageable.
             try (var conn = ds.getConnection();
                  var st = conn.createStatement()) {
                 String pageSql = dialect.equals("mysql")

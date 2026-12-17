@@ -1,5 +1,4 @@
 //! Source fidelity of stored and re-executed text (G14.C).
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use trixdb::{Database, Session, Value};
@@ -84,6 +83,3 @@ fn reserved_markers_and_parser_positions_name_the_client_text() {
         .to_string();
     assert!(error.contains("Line: 2, Column: 7"), "{error}");
 }
-
-
-

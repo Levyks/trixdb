@@ -142,5 +142,4 @@ fn plain_select_type_baseline() {
     println!("plain: {:?}", rows);
 }
 
-
 use trixdb_sql::EngineExt as _;

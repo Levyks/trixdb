@@ -3,8 +3,8 @@
 //! The parser-free defaults live in `trixdb-compiler-port`; this module keeps
 //! the dialect-facing names and diagnostic mapping.
 
-use trixdb_core::{DbError, Value};
 use trixdb_compiler_port::policy::MysqlSessionValues;
+use trixdb_core::{DbError, Value};
 
 /// The session values system variables read.
 pub type SessionValues<'a> = MysqlSessionValues<'a>;

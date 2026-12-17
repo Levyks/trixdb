@@ -1,5 +1,4 @@
 //! READ COMMITTED restart and statement count regression cases (G17.C).
-//! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
 use std::time::Duration;
@@ -75,6 +74,3 @@ fn inserts_and_merges_report_matched_and_changed() {
         (Some(1), Some(0))
     );
 }
-
-
-

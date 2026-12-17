@@ -39,5 +39,4 @@ fn retention_drops_expired_partition_metadata() {
     txn.rollback();
 }
 
-
 use trixdb_sql::EngineExt as _;

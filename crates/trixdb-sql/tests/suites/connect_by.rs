@@ -6,8 +6,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -312,6 +312,5 @@ fn budget_bounded_level_generator_streams_all_rows() {
         Err(e) => panic!("unexpected error class: {e}"),
     }
 }
-
 
 use trixdb_sql::EngineExt as _;

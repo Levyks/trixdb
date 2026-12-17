@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {
@@ -206,6 +206,5 @@ fn oracle_to_date_is_dialect_scoped() {
         "mysql must reject oracle TO_DATE: {message}"
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

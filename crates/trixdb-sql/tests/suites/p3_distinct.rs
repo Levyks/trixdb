@@ -4,8 +4,8 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_engine::result::Execution;
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -133,6 +133,5 @@ fn distinct_exact_decimal_sum() {
     // Sum of 1..100 with scale 2 arithmetic must equal 5050 exactly.
     assert_eq!(row.values[1], Value::Int64(5050));
 }
-
 
 use trixdb_sql::EngineExt as _;

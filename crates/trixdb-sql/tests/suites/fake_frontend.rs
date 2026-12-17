@@ -10,7 +10,7 @@
 #[allow(unused_imports)]
 use trixdb_core::DbError;
 use trixdb_core::Dialect;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 use trixdb_storage::Storage;
 
 fn new_session() -> trixdb_sql::Session {
@@ -156,6 +156,5 @@ fn frontend_mysql_profile_session_drives_same_contract() {
     };
     assert_eq!(rows.into_rows().unwrap().len(), 1);
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -10,7 +10,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, Session, SessionConfig};
 
 fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     let execution = session
@@ -315,6 +315,5 @@ fn mysql_coalesce_untyped_null_keeps_numeric_type() {
         trixdb_core::DataType::Int64
     ));
 }
-
 
 use trixdb_sql::EngineExt as _;

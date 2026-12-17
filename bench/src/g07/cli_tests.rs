@@ -12,16 +12,35 @@ fn binary() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("G07_COMPARE_BIN") {
         return p.into();
     }
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-    let exe = if cfg!(windows) { "g07_compare.exe" } else { "g07_compare" };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(profile).join(exe);
-    assert!(path.exists(), "build {} first: cargo build --bin g07_compare", path.display());
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let exe = if cfg!(windows) {
+        "g07_compare.exe"
+    } else {
+        "g07_compare"
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(profile)
+        .join(exe);
+    assert!(
+        path.exists(),
+        "build {} first: cargo build --bin g07_compare",
+        path.display()
+    );
     path
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
     let out = Command::new(binary()).args(args).output().unwrap();
-    (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into(),
+        String::from_utf8_lossy(&out.stderr).into(),
+    )
 }
 
 #[test]
@@ -37,7 +56,12 @@ fn good_directory_compares_with_exit_zero() {
 fn regression_is_reported_and_can_fail_the_run() {
     let d = tempfile::tempdir().unwrap();
     write_pairs(d.path(), 5, 1.3, 2_000);
-    let (code, out, _) = run(&["compare", "--dir", d.path().to_str().unwrap(), "--fail-on-regression"]);
+    let (code, out, _) = run(&[
+        "compare",
+        "--dir",
+        d.path().to_str().unwrap(),
+        "--fail-on-regression",
+    ]);
     assert_eq!(code, 10);
     assert!(out.contains("CREDIBLE REGRESSIONS"), "{out}");
 }
@@ -45,7 +69,11 @@ fn regression_is_reported_and_can_fail_the_run() {
 #[test]
 fn missing_corrupt_and_short_inputs_exit_nonzero_with_a_clear_error() {
     let d = tempfile::tempdir().unwrap();
-    let (code, _, err) = run(&["compare", "--dir", d.path().join("absent").to_str().unwrap()]);
+    let (code, _, err) = run(&[
+        "compare",
+        "--dir",
+        d.path().join("absent").to_str().unwrap(),
+    ]);
     assert_eq!(code, 2);
     assert!(err.contains("missing result"), "{err}");
 
@@ -55,7 +83,12 @@ fn missing_corrupt_and_short_inputs_exit_nonzero_with_a_clear_error() {
     assert!(err.contains("at least 5 alternating pairs"), "{err}");
 
     std::fs::write(d.path().join("pair-00-baseline.json"), "{ not json").unwrap();
-    let (code, _, err) = run(&["compare", "--dir", d.path().to_str().unwrap(), "--exploratory"]);
+    let (code, _, err) = run(&[
+        "compare",
+        "--dir",
+        d.path().to_str().unwrap(),
+        "--exploratory",
+    ]);
     assert_eq!(code, 2);
     assert!(err.contains("corrupt result"), "{err}");
 }

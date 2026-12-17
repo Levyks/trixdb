@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn count_guard_keys(engine: &Engine) -> usize {
     let txn = engine.storage().begin().unwrap();
@@ -303,6 +303,5 @@ fn replacement_inside_sweep_window_never_deleted() {
         "replacement guard still enforces uniqueness"
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

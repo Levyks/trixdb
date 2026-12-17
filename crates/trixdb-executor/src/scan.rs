@@ -17,7 +17,7 @@ use trixdb_rowstore::partition_runtime::{
 use trixdb_storage::key_codec;
 use trixdb_storage::{FrozenReadView, Transaction};
 
-use crate::volcano::{Executor, RowBuf};
+use crate::volcano::{Executor, READ_AHEAD_BYTES, RowBuf};
 
 #[derive(Debug, Clone)]
 pub struct LocatedRow {
@@ -1655,6 +1655,7 @@ impl LazyScan {
         let tracked = self.last_row_loc.is_some();
         let mut last = std::mem::take(&mut self.key_scratch);
         let mut stopped = false;
+        let mut read_ahead = 0usize;
         let filter = &mut self.filter;
         let needed = self.needed_columns.as_deref();
         let instr = self.instr.as_deref();
@@ -1668,7 +1669,8 @@ impl LazyScan {
                     bytes: if tracked { bytes.to_vec() } else { Vec::new() },
                     values: std::mem::replace(&mut values, spare.pop().unwrap_or_default()),
                 });
-                if chunk.len() >= limit {
+                read_ahead = read_ahead.saturating_add(bytes.len());
+                if chunk.len() >= limit || read_ahead >= READ_AHEAD_BYTES {
                     last.clear();
                     last.extend_from_slice(key);
                     stopped = true;

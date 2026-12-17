@@ -28,20 +28,22 @@
 //! a sample is the wall time of all threads finishing a fixed set of
 //! operations, divided by the number of operations.
 
-use trixdb_sql::EngineExt as _;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
+use trixdb_sql::EngineExt as _;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 use rusqlite::types::{ToSql, ToSqlOutput, Value as LiteValue, ValueRef};
 use serde_json::json;
 use trixdb_core::{Row, Value};
-use trixdb_sql::{Engine, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig, Prepared};
+use trixdb_sql::{
+    Engine, EngineOptions, IsolationLevel, Outcome, Prepared, Session, SessionConfig,
+};
 use trixdb_storage::RedbDurability;
 
 const SEED: u64 = 0x5452_4958_4442_2026;
@@ -290,12 +292,17 @@ impl Db {
     fn set_isolation(&mut self, level: IsolationLevel) -> Result<()> {
         if let Db::Trix { session, .. } = self {
             let sql = match level {
-                IsolationLevel::ReadCommitted => "ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED",
+                IsolationLevel::ReadCommitted => {
+                    "ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED"
+                }
                 IsolationLevel::Snapshot => "ALTER SESSION SET ISOLATION_LEVEL = SERIALIZABLE",
             };
             session.execute(sql, &[]).map_err(trix_err)?;
             if session.isolation_level() != level {
-                bail!("isolation read back {:?}, expected {level:?}", session.isolation_level());
+                bail!(
+                    "isolation read back {:?}, expected {level:?}",
+                    session.isolation_level()
+                );
             }
             if !session.config().autocommit {
                 bail!("autocommit read back false, expected true");
@@ -1052,12 +1059,16 @@ fn run_workload(
                 Shape::Mixed { threads } => {
                     threads_dbs[index] = workers(index, loaded, *threads)?;
                 }
-                Shape::Serial { snapshot: true, .. } => {
-                    loaded.db.lock().unwrap().set_isolation(IsolationLevel::Snapshot)?
-                }
-                Shape::Serial { .. } if workload.name == "insert_single_read_committed" => {
-                    loaded.db.lock().unwrap().set_isolation(IsolationLevel::ReadCommitted)?
-                }
+                Shape::Serial { snapshot: true, .. } => loaded
+                    .db
+                    .lock()
+                    .unwrap()
+                    .set_isolation(IsolationLevel::Snapshot)?,
+                Shape::Serial { .. } if workload.name == "insert_single_read_committed" => loaded
+                    .db
+                    .lock()
+                    .unwrap()
+                    .set_isolation(IsolationLevel::ReadCommitted)?,
                 Shape::Serial { .. } => {}
             }
             Ok(())
@@ -1313,7 +1324,11 @@ fn settings(name: &str) -> serde_json::Value {
         n if n.contains("literal") => "literal_sql_parsed_each_call",
         _ => "prepared_handle",
     };
-    let txn_rows = if name == "insert_batch_1000" { json!(1000) } else { json!("1 statement per transaction (autocommit)") };
+    let txn_rows = if name == "insert_batch_1000" {
+        json!(1000)
+    } else {
+        json!("1 statement per transaction (autocommit)")
+    };
     json!({
         "isolation": {
             "trixdb": if snapshot { "snapshot" } else { "read_committed" },
@@ -1366,9 +1381,16 @@ fn to_json(reports: &[Report], quick: bool) -> serde_json::Value {
         })
         .collect();
     let mut comparable = std::collections::BTreeMap::new();
-    comparable.insert("sqlite_version".to_string(), rusqlite::version().to_string());
-    comparable.insert("data".to_string(), format!("customers={CUSTOMERS} orders={ORDERS} wide={WIDE}"));
-    let manifest = g07::manifest::build_manifest("sqlite_vs_trixdb", SEED, Vec::new(), quick, comparable);
+    comparable.insert(
+        "sqlite_version".to_string(),
+        rusqlite::version().to_string(),
+    );
+    comparable.insert(
+        "data".to_string(),
+        format!("customers={CUSTOMERS} orders={ORDERS} wide={WIDE}"),
+    );
+    let manifest =
+        g07::manifest::build_manifest("sqlite_vs_trixdb", SEED, Vec::new(), quick, comparable);
     json!({
         "schema_version": 2,
         "kind": "trixdb.g07.sqlite-vs-trixdb",

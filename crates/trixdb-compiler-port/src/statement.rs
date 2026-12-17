@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use trixdb_core::{DataType, DbError, Value};
 
+use crate::access::AccessPlan;
 use crate::account::AccountStatement;
 use crate::bind::BindLayout;
 use crate::compiler::{CompileInput, Program};
-use crate::access::AccessPlan;
 use crate::effects::Effects;
 use crate::profile::{SessionChange, TxnAction};
 
@@ -116,7 +116,8 @@ impl Statement {
     /// Bytes a cached or prepared copy of this statement keeps alive.
     pub fn retained_bytes(&self) -> usize {
         const TREE_BYTES_PER_TEXT_BYTE: usize = 16;
-        512 + self.source.len() * (1 + TREE_BYTES_PER_TEXT_BYTE) + self.layout.occurrences.len() * 64
+        512 + self.source.len() * (1 + TREE_BYTES_PER_TEXT_BYTE)
+            + self.layout.occurrences.len() * 64
     }
 }
 

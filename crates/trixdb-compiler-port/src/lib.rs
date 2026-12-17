@@ -32,7 +32,8 @@ pub use access::{AccessPlan, AccessRequirement, ViewAccess};
 pub use bind::{BindInputs, BindLabel, BindLayout, MAX_BIND_SLOTS, Occurrence};
 pub use bind_config::BindConfig;
 pub use compiler::{
-    ColumnDefault, CompileInput, Compiler, DefinitionExpr, DefinitionRole, Program, ScriptAnalysis, Source,
+    ColumnDefault, CompileInput, Compiler, DefinitionExpr, DefinitionRole, Program, ScriptAnalysis,
+    Source,
 };
 pub use cursor::HostCursor;
 pub use dml::Mutation;
@@ -55,6 +56,4 @@ pub use statement::{
     NormalizedText, ProceduralEntry, SessionStatement, Statement, StatementAction, StatementClass,
     StatementSource,
 };
-pub use trigger::{
-    CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming,
-};
+pub use trigger::{CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming};

@@ -176,7 +176,7 @@ impl<'a> ValueRef<'a> {
                 Value::Varchar((*s).to_string()),
                 Some(DataType::Varchar { max_len: None }),
             ),
-            Self::Uuid(id) => (Value::Uuid(id.into_bytes()),Some(DataType::Uuid)),
+            Self::Uuid(id) => (Value::Uuid(id.into_bytes()), Some(DataType::Uuid)),
             Self::Bytes(b) => (Value::Bytes((*b).to_vec()), Some(DataType::Bytes)),
             Self::Date(micros) => (Value::Timestamp(*micros), Some(DataType::Date)),
             Self::DateOnly(micros) => (Value::Timestamp(*micros), Some(DataType::DateOnly)),
@@ -378,7 +378,10 @@ impl<'r> FromCell<'r> for trixdb_core::Uuid {
     fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
         match value {
             ValueRef::Uuid(id) => Ok(id),
-            _ => Err(DbError::TypeMismatch(format!("expected UUID for {}", desc.name))),
+            _ => Err(DbError::TypeMismatch(format!(
+                "expected UUID for {}",
+                desc.name
+            ))),
         }
     }
 }

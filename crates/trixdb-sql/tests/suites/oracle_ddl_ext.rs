@@ -9,8 +9,8 @@ use trixdb_core::{DataType, DbError, Value};
 use trixdb_dialect_oracle::ddl::{
     OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl,
 };
-use trixdb_sql::catalog::{IdentityGeneration, TempTableScope};
 use trixdb_sql::Outcome;
+use trixdb_sql::catalog::{IdentityGeneration, TempTableScope};
 use trixdb_sql::{Engine, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
@@ -191,8 +191,7 @@ fn virtual_column_and_oracle_types_and_ora_12899() {
         .execute("INSERT INTO ddl_len (label) VALUES ('toolong')", &[])
         .unwrap_err();
     assert!(
-        matches!(err, DbError::ValueTooLong { .. })
-            && trixdb_sql::oracle::code(&err) == 12899,
+        matches!(err, DbError::ValueTooLong { .. }) && trixdb_sql::oracle::code(&err) == 12899,
         "got {err:?}"
     );
 }
@@ -205,7 +204,10 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
     .unwrap()
     .unwrap();
     assert_eq!(pre.hints.default_on_null_columns, vec!["V"]);
-    assert!(sqlparser::parser::Parser::parse_sql(trixdb_dialect_oracle::grammar_dialect(), &pre.sql).is_ok());
+    assert!(
+        sqlparser::parser::Parser::parse_sql(trixdb_dialect_oracle::grammar_dialect(), &pre.sql)
+            .is_ok()
+    );
 
     assert!(matches!(
         parse_oracle_ddl_statement("COMMENT ON TABLE people IS 'staff'").unwrap(),
@@ -267,7 +269,6 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
     );
 }
 
-
 use trixdb_sql::EngineExt as _;
 
 #[test]
@@ -327,7 +328,10 @@ fn alter_table_operations_add_modify_drop_unused_rename_constraints() {
     }
     // The row keeps the default it was filled with; a new one takes the
     // current default.
-    run(&mut session, "INSERT INTO alt_t (id, code) VALUES (2, 'cd')");
+    run(
+        &mut session,
+        "INSERT INTO alt_t (id, code) VALUES (2, 'cd')",
+    );
     assert_eq!(
         rows(&mut session, "SELECT id, code, tag FROM alt_t ORDER BY id"),
         vec![
@@ -396,7 +400,10 @@ fn alter_sequence_comments_and_synonyms() {
     run(&mut session, "DROP SYNONYM p_syn");
     assert!(catalog.synonym("DEFAULT", "P_SYN").is_none());
 
-    run(&mut session, "CREATE SEQUENCE s1 START WITH 1 INCREMENT BY 1");
+    run(
+        &mut session,
+        "CREATE SEQUENCE s1 START WITH 1 INCREMENT BY 1",
+    );
     run(
         &mut session,
         "ALTER SEQUENCE s1 INCREMENT BY 5 MAXVALUE 100 MINVALUE 1 CACHE 10 CYCLE",

@@ -1,8 +1,8 @@
 //! E7c evidence: file-backend point-read cost per fresh snapshot.
 
-use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
+use trixdb_sql::EngineExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
@@ -24,7 +24,10 @@ fn main() {
         // warm
         for i in 0..200i64 {
             let _ = session
-                .execute("SELECT v FROM pt WHERE id = ?", &[Value::Int64(i % 1000 + 1)])
+                .execute(
+                    "SELECT v FROM pt WHERE id = ?",
+                    &[Value::Int64(i % 1000 + 1)],
+                )
                 .unwrap();
         }
         let mut times = Vec::new();
@@ -32,7 +35,10 @@ fn main() {
             let start = Instant::now();
             for i in 0..500i64 {
                 let _ = session
-                    .execute("SELECT v FROM pt WHERE id = ?", &[Value::Int64((i + round) % 1000 + 1)])
+                    .execute(
+                        "SELECT v FROM pt WHERE id = ?",
+                        &[Value::Int64((i + round) % 1000 + 1)],
+                    )
                     .unwrap();
             }
             times.push(start.elapsed().as_secs_f64() * 1e6 / 500.0);

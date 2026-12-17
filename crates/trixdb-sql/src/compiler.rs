@@ -4,12 +4,14 @@
 
 use std::sync::Arc;
 
-use trixdb_catalog::{CatalogState, CreationContext, DefinitionKey, ProgramUnitDef, TableDef, ViewDef};
+use trixdb_catalog::{
+    CatalogState, CreationContext, DefinitionKey, ProgramUnitDef, TableDef, ViewDef,
+};
 use trixdb_compiler_port::schema::DefinitionTables;
 use trixdb_compiler_port::{
-    BindConfig, BindLayout, ColumnDefault, Compiler, DefinitionExpr, DefinitionRole,
-    DialectPolicy, DialectPolicyOp, DialectPolicyResult, NormalizedText, ProceduralEntry,
-    ProceduralRuntime, ScriptAnalysis, Source, Statement, TriggerCompiler, ViewAccess,
+    BindConfig, BindLayout, ColumnDefault, Compiler, DefinitionExpr, DefinitionRole, DialectPolicy,
+    DialectPolicyOp, DialectPolicyResult, NormalizedText, ProceduralEntry, ProceduralRuntime,
+    ScriptAnalysis, Source, Statement, TriggerCompiler, ViewAccess,
 };
 use trixdb_core::{DbError, Dialect, Fault, FaultContext, Phase, Span};
 use trixdb_frontend_support::CatalogScope as _;
@@ -50,11 +52,7 @@ impl Compiler for SqlCompiler {
         )
     }
 
-    fn normalize(
-        &self,
-        source: &Source<'_>,
-        empty_string_as_null: bool,
-    ) -> Option<NormalizedText> {
+    fn normalize(&self, source: &Source<'_>, empty_string_as_null: bool) -> Option<NormalizedText> {
         crate::normalize::literals(source.text, source.dialect, empty_string_as_null)
             .map(|(text, binds)| NormalizedText { text, binds })
     }
@@ -180,8 +178,7 @@ fn bind_row(
     creation: &CreationContext,
 ) -> Result<BoundExpr, DbError> {
     let config = creation_binding(creation);
-    Binder::new(&[], &config, config.frontend(), BindLayout::empty())
-        .bind(expr, &table.scope(None))
+    Binder::new(&[], &config, config.frontend(), BindLayout::empty()).bind(expr, &table.scope(None))
 }
 
 /// The binding of a column default: the definition's language and schema with
@@ -245,8 +242,8 @@ fn looks_mutating(sql: &str) -> bool {
     match first.as_str() {
         "ALTER" => words.next().as_deref() != Some("SESSION"),
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "DROP" | "TRUNCATE" | "GRANT"
-        | "REVOKE" | "RENAME" | "REPLACE" | "CALL" | "LOCK" | "COMMENT" | "FLASHBACK"
-        | "PURGE" | "ANALYZE" => true,
+        | "REVOKE" | "RENAME" | "REPLACE" | "CALL" | "LOCK" | "COMMENT" | "FLASHBACK" | "PURGE"
+        | "ANALYZE" => true,
         _ => false,
     }
 }

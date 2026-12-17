@@ -7,7 +7,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, SessionConfig, Outcome};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()
@@ -269,6 +269,5 @@ fn concurrent_ddl_statements_serialize_cleanly() {
         vec![2]
     );
 }
-
 
 use trixdb_sql::EngineExt as _;

@@ -164,11 +164,7 @@ pub(crate) fn object_versions(
         if catalog.resolve_synonym(&schema, &name).is_some() {
             // A synonym has no numeric id; zero keeps it apart from a name
             // that resolved to nothing.
-            record(
-                ObjectKind::Synonym,
-                (schema.clone(), name.clone()),
-                Some(0),
-            );
+            record(ObjectKind::Synonym, (schema.clone(), name.clone()), Some(0));
         }
         let target = catalog.resolve_object_name(&schema, &name);
         if let Some(table) = catalog.table(&target.0, &target.1) {
@@ -221,6 +217,9 @@ mod tests {
             ),
             ["secret", "dual"]
         );
-        assert_eq!(named("WITH a AS (SELECT 1 x FROM dual) SELECT * FROM s.a"), ["dual", "s.a"]);
+        assert_eq!(
+            named("WITH a AS (SELECT 1 x FROM dual) SELECT * FROM s.a"),
+            ["dual", "s.a"]
+        );
     }
 }

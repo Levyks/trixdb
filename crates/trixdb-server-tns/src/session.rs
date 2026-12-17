@@ -449,17 +449,16 @@ impl<R: AsyncRuntime> BackendSession for TrixdbBackend<R> {
                 .render_with(&request.statement.sql, |slot, _| format!(":{}", slot + 1))
                 .map_err(|e| Error::DataConversionError(e.to_string()))?
         };
-        let analysis = if raw_analysis.needs_raw_binds || sql.as_str() == request.statement.sql.as_ref() {
-            raw_analysis
-        } else {
-            self.engine
-                .analyze_source(&sql, trixdb_core::Dialect::Oracle)
-                .map_err(db_error)?
-        };
+        let analysis =
+            if raw_analysis.needs_raw_binds || sql.as_str() == request.statement.sql.as_ref() {
+                raw_analysis
+            } else {
+                self.engine
+                    .analyze_source(&sql, trixdb_core::Dialect::Oracle)
+                    .map_err(db_error)?
+            };
 
-        if self.read_only
-            && (matches!(request.input, Input::Batch(_)) || !analysis.read_only)
-        {
+        if self.read_only && (matches!(request.input, Input::Batch(_)) || !analysis.read_only) {
             return Err(read_only_error());
         }
 
