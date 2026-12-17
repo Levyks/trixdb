@@ -704,7 +704,7 @@ pub fn validate_bound_params(
             if let Some(expected) = &meta.data_type {
                 let expected_domain = trixdb_core::Domain::from_data_type(expected)?;
                 let given_domain = trixdb_core::Domain::from_data_type(given_type)?;
-                // ENUM, JSON and UUID cells are written as text.
+                // ENUM, JSON and UUID accept text parameters.
                 let textual = matches!(given_type, trixdb_core::DataType::Varchar { .. })
                     && matches!(
                         expected,
@@ -860,7 +860,8 @@ pub(super) fn value_matches_declared_type(value: &Value, data_type: &trixdb_core
                 Value::Varchar(_),
                 DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. }
             )
-            | (Value::Bytes(_), DataType::Bytes | DataType::Blob)
+            | (Value::Uuid(_), DataType::Uuid)
+            | (Value::Bytes(_), DataType::Bytes | DataType::Blob | DataType::Uuid)
             | (
                 Value::Timestamp(_),
                 DataType::Date

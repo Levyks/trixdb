@@ -98,6 +98,7 @@ pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
         Value::Float64(v) => Cell::Float(v),
         Value::Decimal(n) => Cell::Text(n.to_string()),
         Value::Varchar(s) => Cell::Text(s),
+        Value::Uuid(id) => Cell::Text(trixdb_core::Uuid::from_bytes(id).to_string()),
         Value::Bytes(b) => Cell::Bytes(b),
         Value::Timestamp(micros) => match data_type {
             DataType::DateOnly => datetime(micros).map_or(Cell::Null, |dt| Cell::Date(dt.date())),

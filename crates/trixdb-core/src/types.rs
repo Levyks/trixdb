@@ -52,8 +52,7 @@ pub enum DataType {
     },
     /// A JSON document, held as validated compact text.
     Json,
-    /// A UUID, held as its lower-case hyphenated text (which orders like the
-    /// sixteen bytes).
+    /// A 128-bit UUID in network byte order.
     Uuid,
     /// MySQL `UNSIGNED` integer of `bits` width.
     Unsigned { bits: u8 },
@@ -133,6 +132,7 @@ pub enum Value {
     IntervalYm(i32),
     /// Signed microseconds.
     IntervalDs(i64),
+    Uuid([u8; 16]),
 }
 
 impl Value {
@@ -176,6 +176,7 @@ impl Value {
             // session default zone.
             (Self::TimestampTz { utc_micros: a, .. }, Self::Timestamp(b)) => Some(a.cmp(b)),
             (Self::Timestamp(a), Self::TimestampTz { utc_micros: b, .. }) => Some(a.cmp(b)),
+            (Self::Uuid(a), Self::Uuid(b)) => Some(a.cmp(b)),
             (Self::Bytes(a), Self::Bytes(b)) => Some(a.cmp(b)),
             (Self::Time(a), Self::Time(b)) => Some(a.cmp(b)),
             (Self::IntervalYm(a), Self::IntervalYm(b)) => Some(a.cmp(b)),
@@ -382,6 +383,7 @@ fn type_rank(v: &Value) -> u8 {
         Value::Int64(_) | Value::Decimal(_) | Value::Float64(_) => 2,
         Value::Varchar(_) => 3,
         Value::Timestamp(_) | Value::TimestampTz { .. } => 4,
+        Value::Uuid(_) => 9,
         Value::Bytes(_) => 5,
         Value::Time(_) => 6,
         Value::IntervalYm(_) => 7,

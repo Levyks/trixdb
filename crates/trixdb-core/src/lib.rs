@@ -38,3 +38,5 @@ pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, Value};
 pub use number::{MAX_DIGITS, Number, NumberError, RoundingStrategy};
 /// The exact decimal carried by `Value::Decimal`.
 pub type Decimal = Number;
+
+pub use uuid::Uuid;

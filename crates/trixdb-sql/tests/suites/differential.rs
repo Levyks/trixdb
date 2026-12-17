@@ -39,6 +39,7 @@ fn canonical_value(value: &Value) -> String {
         Value::Int64(v) => format!("I{v};"),
         Value::Decimal(v) => format!("D{v};"),
         Value::Float64(v) => format!("F{:e};", v),
+        Value::Uuid(id) => format!("U{id:?};"),
         Value::Varchar(v) => format!("S{}:{};", v.len(), v),
         Value::Bytes(v) => format!("R{}:{:x?};", v.len(), v),
         Value::Timestamp(v) => format!("T{v};"),

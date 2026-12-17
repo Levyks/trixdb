@@ -75,6 +75,7 @@ pub fn value_cost(value: &Value) -> usize {
         Value::TimestampTz { .. } => 10,
         Value::Decimal(d) => d.to_string().len().max(16),
         Value::Varchar(text) => text.len(),
+        Value::Uuid(_) => 16,
         Value::Bytes(bytes) => bytes.len(),
     }
 }

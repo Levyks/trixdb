@@ -550,7 +550,8 @@ impl Domain {
                 };
                 Value::Int64(normalized)
             }
-            (Self::Uuid, Value::Varchar(text)) => Value::Varchar(text.to_ascii_lowercase()),
+            (Self::Uuid, Value::Varchar(text)) => Value::Uuid(crate::Uuid::try_parse(&text).map_err(|_| DbError::TypeMismatch(format!("invalid UUID for {column}")))?.into_bytes()),
+            (Self::Uuid, Value::Bytes(bytes)) => Value::Uuid(bytes.try_into().map_err(|_| DbError::TypeMismatch(format!("invalid UUID for {column}")))?),
             (Self::Enum(members), Value::Varchar(text)) => {
                 match members
                     .iter()
@@ -720,7 +721,7 @@ impl Domain {
             | (Self::Interval(IntervalSpec::DayToSecond { .. }), Value::IntervalDs(_))
             | (Self::Json, Value::Varchar(_))
             | (Self::Bool, Value::Bool(_)) => Ok(value),
-            (Self::Uuid, Value::Varchar(text)) if is_uuid_text(text) => Ok(value),
+            (Self::Uuid, Value::Uuid(_)) => Ok(value),
             (Self::Enum(members), Value::Varchar(text))
                 if members.iter().any(|member| member == text) =>
             {
@@ -810,7 +811,8 @@ impl Domain {
                 Ok(Value::Decimal(Decimal::from(*n)))
             }
             (Self::Decimal { .. } | Self::Unsigned { .. }, Value::Decimal(_))
-            | (Self::Uuid | Self::Enum(_), Value::Varchar(_))
+            | (Self::Uuid, Value::Uuid(_))
+            | (Self::Enum(_), Value::Varchar(_))
             | (Self::Signed { .. } | Self::Year { .. }, Value::Int64(_))
             | (Self::Bool, Value::Bool(_))
             | (Self::Binary { .. }, Value::Bytes(_))
@@ -935,7 +937,8 @@ impl Domain {
                 value,
                 Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
             ),
-            Self::Text { .. } | Self::Uuid => matches!(value, Value::Varchar(_)),
+            Self::Uuid => matches!(value, Value::Uuid(_)),
+            Self::Text { .. } => matches!(value, Value::Varchar(_)),
             Self::Binary { .. } => matches!(value, Value::Bytes(_)),
             Self::CalendarDate | Self::DateTime { .. } => {
                 matches!(value, Value::Timestamp(_) | Value::TimestampTz { .. })
@@ -1083,14 +1086,6 @@ fn parse_declared_decimal(lower: &str) -> (Option<u8>, Option<i16>) {
         .next()
         .and_then(|text| text.trim().parse::<i16>().ok());
     (precision, scale)
-}
-
-fn is_uuid_text(text: &str) -> bool {
-    text.len() == 36
-        && text.char_indices().all(|(index, ch)| match index {
-            8 | 13 | 18 | 23 => ch == '-',
-            _ => ch.is_ascii_hexdigit(),
-        })
 }
 
 fn collation_key(collation: CollationId, text: &str) -> Cow<'_, str> {
@@ -1249,7 +1244,7 @@ impl<'a> CoercionPlan<'a> {
 fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
     match column_type {
         DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
-        DataType::Uuid => matches!(probe, Value::Varchar(_)),
+        DataType::Uuid => matches!(probe, Value::Uuid(_)),
         // Compared through their text forms, never probed.
         DataType::Json | DataType::Enum { .. } | DataType::TimestampLtz { .. } => false,
         DataType::Int64 | DataType::Decimal { .. } => {

@@ -10,6 +10,9 @@ use trixdb_core::{DbError, Dialect, Value};
 /// of this contract.
 pub trait BindConfig: std::fmt::Debug + Send + Sync {
     fn dialect(&self) -> Dialect;
+    fn strict_vendor(&self) -> bool {
+        false
+    }
     fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics;
     fn offset_at(&self, utc_micros: i64) -> i16;
     fn time_zone_minutes(&self) -> i16;

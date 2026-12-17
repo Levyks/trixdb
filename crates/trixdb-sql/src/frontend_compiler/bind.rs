@@ -201,7 +201,7 @@ fn bind_query_typed<'t>(
             "only SELECT and set-operation query bodies are supported".into(),
         ));
     }
-    let mut binder = Binder::new(ctx.binds, ctx.config, crate::dialect::frontend_ops_static(ctx.config.dialect()), ctx.layout);
+    let mut binder = Binder::new(ctx.binds, ctx.config, ctx.config.frontend(), ctx.layout);
     binder.defer_binds = defer_binds;
     binder.capture_bind_slots = defer_binds;
     if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {

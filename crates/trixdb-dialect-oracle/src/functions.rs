@@ -99,6 +99,8 @@ fn oracle_only(name: &str) -> Option<BuiltinDef> {
             2,
             2,
         )),
+        "UUID_V4" => Some(scalar(ScalarFunc::UuidV4, 0, 0)),
+        "UUID_V7" => Some(scalar(ScalarFunc::UuidV7, 0, 0)),
         "SYS_GUID" => Some(scalar(ScalarFunc::Oracle(OracleFunc::SysGuid), 0, 0)),
         "TO_CLOB" => Some(scalar(ScalarFunc::Oracle(OracleFunc::ToClob), 1, 1)),
         "TO_DATE" => Some(scalar(ScalarFunc::ToDate, 1, 2)),

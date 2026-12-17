@@ -161,6 +161,7 @@ impl WriteProgramSlot {
             config.dialect(),
             config.schema().to_string(),
             config.empty_string_as_null(),
+            config.strict_vendor(),
             config.date_format().map(str::to_string),
             config.timestamp_format().map(str::to_string),
             config.time_zone_minutes(),

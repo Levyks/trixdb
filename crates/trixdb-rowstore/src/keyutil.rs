@@ -215,6 +215,7 @@ fn skip_key_component(
     }
 
     match data_type {
+        DataType::Uuid => take_fixed(key, pos, 16),
         DataType::Bool => take_fixed(key, pos, 1),
         DataType::Int64
         | DataType::Timestamp { .. }
@@ -259,7 +260,6 @@ fn skip_key_component(
         | DataType::Bytes
         | DataType::Blob
         | DataType::Json
-        | DataType::Uuid
         | DataType::Enum { .. } => skip_terminated(key, pos, desc),
     }
 }
@@ -372,7 +372,8 @@ pub fn decode_exact_key_component(
                 _ => Value::Timestamp(value),
             }
         }
-        DataType::Varchar { .. } | DataType::Uuid | DataType::Enum { .. } => Value::Varchar(
+        DataType::Uuid => Value::Uuid(payload.try_into().map_err(|_| DbError::Storage("invalid UUID key".into()))?),
+        DataType::Varchar { .. } | DataType::Enum { .. } => Value::Varchar(
             String::from_utf8(decode_terminated_key_bytes(payload)?)
                 .map_err(|_| DbError::Storage("varchar key payload is not valid UTF-8".into()))?,
         ),
@@ -598,6 +599,7 @@ mod tests {
                 desc,
             );
             roundtrip(Value::Bytes(vec![0, 1, 0, 255, 0]), DataType::Bytes, desc);
+            roundtrip(Value::Uuid([0; 16]), DataType::Uuid, desc);
             roundtrip(Value::Null, DataType::Int64, desc);
         }
     }

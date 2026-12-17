@@ -1,5 +1,6 @@
 //! Direct and prepared statement execution paths.
 
+use crate::dialect::BindConfigExt;
 use crate::security::AccessRequire as _;
 use crate::dialect::BindConfig as _;
 use std::sync::Arc;
@@ -690,6 +691,7 @@ pub(super) fn literal_data_type(value: &Value) -> Option<DataType> {
             day_precision: 9,
             fraction_precision: 6,
         },
+        Value::Uuid(_) => DataType::Uuid,
         Value::Bytes(_) => DataType::Bytes,
     })
 }
@@ -1031,7 +1033,7 @@ pub(super) fn compile_batch_insert_cells(
     }
     let mut compiled = Vec::with_capacity(ast_row.content.len());
     let empty_binds: [Value; 0] = [];
-    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(&empty_binds, config, crate::dialect::frontend_ops_static(config.dialect()), layout);
+    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(&empty_binds, config, config.frontend(), layout);
     let empty_scope = trixdb_ir::Scope::default();
     let empty_row = Row::new(Vec::new());
     for expr in &ast_row.content {
@@ -1327,7 +1329,7 @@ pub(super) fn instead_of_update(
     };
     let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
     let inputs = trixdb_frontend_support::bind::BindInputs::new(binds, layout);
-    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(inputs.values, env.config, crate::dialect::frontend_ops_static(env.config.dialect()), inputs.layout);
+    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(inputs.values, env.config, env.config.frontend(), inputs.layout);
     binder.allow_scalar_subqueries = true;
     let predicate = update
         .selection
@@ -1433,7 +1435,7 @@ pub(super) fn instead_of_delete(
         _ => None,
     };
     let scope = trixdb_frontend_support::CatalogScope::scope(&*view, qualifier);
-    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(binds, env.config, crate::dialect::frontend_ops_static(env.config.dialect()), layout);
+    let mut binder = trixdb_frontend_support::expr_bind::Binder::new(binds, env.config, env.config.frontend(), layout);
     binder.allow_scalar_subqueries = true;
     let predicate = delete
         .selection
@@ -1524,7 +1526,7 @@ pub(super) fn instead_of_insert(
     };
     let source_rows: Vec<Vec<Value>> = match source.body.as_ref() {
         sqlparser::ast::SetExpr::Values(values) => {
-            let mut binder = trixdb_frontend_support::expr_bind::Binder::new(binds, env.config, crate::dialect::frontend_ops_static(env.config.dialect()), layout);
+            let mut binder = trixdb_frontend_support::expr_bind::Binder::new(binds, env.config, env.config.frontend(), layout);
             let scope = trixdb_ir::Scope::default();
             let empty = Row::new(Vec::new());
             values

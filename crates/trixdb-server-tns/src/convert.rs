@@ -279,7 +279,7 @@ impl ColumnEncoder {
             DataType::Bytes | DataType::Blob => {
                 matches!(value, Value::Bytes(_) | Value::Varchar(_))
             }
-            DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. } => {
+            DataType::Varchar { .. } | DataType::Json | DataType::Enum { .. } => {
                 matches!(value, Value::Varchar(_))
             }
             DataType::Date
@@ -291,6 +291,7 @@ impl ColumnEncoder {
             }
             DataType::Time { .. } => matches!(value, Value::Time(_)),
             DataType::IntervalYm { .. } => matches!(value, Value::IntervalYm(_)),
+            DataType::Uuid => matches!(value, Value::Uuid(_)),
             DataType::IntervalDs { .. } => matches!(value, Value::IntervalDs(_)),
             DataType::Int64
             | DataType::Unsigned { .. }
@@ -317,6 +318,7 @@ pub(crate) fn encode_value(value: &Value, oracle_type: u8, oci: bool) -> Result<
     }
     let bytes = match (value, oracle_type) {
         (Value::Varchar(v), _) => v.clone().into_bytes(),
+        (Value::Uuid(id), _) => trixdb_core::Uuid::from_bytes(*id).to_string().into_bytes(),
         (Value::Bytes(v), _) => v.clone(),
         (Value::Bool(v), _) => wire::encode_oracle_number_i64(i64::from(*v)),
         (Value::Int64(v), _) => wire::encode_oracle_number_i64(*v),

@@ -176,6 +176,7 @@ fn display_value(value: &Value) -> String {
         Value::Time(v) => trixdb_core::datetime::time_to_string(*v),
         Value::IntervalYm(v) => trixdb_core::datetime::interval_ym_to_string(*v),
         Value::IntervalDs(v) => trixdb_core::datetime::interval_ds_to_string(*v),
+        Value::Uuid(id) => trixdb_core::Uuid::from_bytes(*id).to_string(),
         Value::Bytes(bytes) => bytes.iter().map(|b| format!("{b:02X}")).collect(),
     }
 }

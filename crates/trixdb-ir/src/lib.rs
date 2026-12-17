@@ -417,6 +417,10 @@ pub struct ObjectVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct ModeBits(pub u64);
 
+impl ModeBits {
+    pub const STRICT_VENDOR: u32 = 1;
+}
+
 /// Immutable binding environment key shared by prepared handles and plan caches (G05.B).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindKey {

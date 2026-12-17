@@ -268,6 +268,7 @@ pub fn opaque_key_hash(value: &Value) -> u64 {
             6u8.hash(&mut hasher);
             v.hash(&mut hasher);
         }
+        Value::Uuid(v) => { 12u8.hash(&mut hasher); v.hash(&mut hasher); }
         Value::Bytes(v) => {
             7u8.hash(&mut hasher);
             v.hash(&mut hasher);
@@ -312,6 +313,7 @@ pub fn opaque_key_eq(a: &Value, b: &Value) -> bool {
         (Value::Time(x), Value::Time(y)) => x == y,
         (Value::IntervalYm(x), Value::IntervalYm(y)) => x == y,
         (Value::IntervalDs(x), Value::IntervalDs(y)) => x == y,
+        (Value::Uuid(x), Value::Uuid(y)) => x == y,
         (Value::Bytes(x), Value::Bytes(y)) => x == y,
         _ => false,
     }

@@ -78,6 +78,7 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         ScalarFunc::ToTimestamp => DataType::timestamp(),
         ScalarFunc::LocalTimestamp(_) => DataType::timestamp(),
         ScalarFunc::EnumOrdinal => DataType::Int64,
+        ScalarFunc::UuidV4 | ScalarFunc::UuidV7 => DataType::Uuid,
         ScalarFunc::Json(func) => match func {
             JsonFunc::Exists => DataType::Bool,
             JsonFunc::Valid => DataType::Int64,
@@ -397,6 +398,8 @@ pub(super) fn eval_scalar(
         ScalarFunc::Round => eval_round(args, row, ctx),
         ScalarFunc::Oracle(func) => oracle::eval(func, args, row, ctx),
         ScalarFunc::MySql(func) => super::mysql::eval(func, args, row, ctx),
+        ScalarFunc::UuidV4 => Ok(Value::Uuid(trixdb_core::Uuid::new_v4().into_bytes())),
+        ScalarFunc::UuidV7 => Ok(Value::Uuid(trixdb_core::Uuid::now_v7().into_bytes())),
         ScalarFunc::Json(func) => super::json::eval(func, args, row, ctx),
         ScalarFunc::EnumOrdinal => {
             let value = args.at(0).eval_ctx(row, ctx)?;
@@ -652,6 +655,7 @@ fn eval_to_char(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Resu
         Value::Int64(n) => n.to_string(),
         Value::Decimal(d) => d.normalize().to_string(),
         Value::Float64(f) => f.to_string(),
+        Value::Uuid(id) => trixdb_core::Uuid::from_bytes(id).to_string(),
         Value::Varchar(s) => s,
         Value::Bool(b) => {
             return Err(DbError::TypeMismatch(format!(

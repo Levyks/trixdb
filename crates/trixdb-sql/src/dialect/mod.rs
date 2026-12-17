@@ -19,28 +19,47 @@ use trixdb_core::{DbError, Dialect};
 /// Closed dispatch over the supported SQL frontends (G14.B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frontend {
-    Oracle(trixdb_dialect_oracle::OracleProfile),
-    MySql(trixdb_dialect_mysql::MysqlProfile),
+    Oracle(bool),
+    MySql(bool),
 }
 
 impl Frontend {
     pub fn for_dialect(dialect: Dialect) -> Self {
+        Self::configured(dialect, false)
+    }
+
+    fn configured(dialect: Dialect, strict_vendor: bool) -> Self {
         match dialect {
-            Dialect::Oracle => Self::Oracle(trixdb_dialect_oracle::OracleProfile::default()),
-            Dialect::MySql => Self::MySql(trixdb_dialect_mysql::MysqlProfile::default()),
+            Dialect::Oracle => Self::Oracle(strict_vendor),
+            Dialect::MySql => Self::MySql(strict_vendor),
+        }
+    }
+
+    pub fn strict_vendor(&self) -> bool {
+        match self {
+            Self::Oracle(strict) | Self::MySql(strict) => *strict,
         }
     }
 }
 
 /// Static parser-aware frontend operations for a dialect.
-pub fn frontend_ops_static(dialect: Dialect) -> &'static dyn FrontendOps {
+pub(crate) fn configured_ops(dialect: Dialect, strict_vendor: bool) -> &'static dyn FrontendOps {
     use std::sync::OnceLock;
     static ORACLE: OnceLock<Frontend> = OnceLock::new();
     static MYSQL: OnceLock<Frontend> = OnceLock::new();
-    match dialect {
-        Dialect::Oracle => ORACLE.get_or_init(|| Frontend::for_dialect(Dialect::Oracle)),
-        Dialect::MySql => MYSQL.get_or_init(|| Frontend::for_dialect(Dialect::MySql)),
-    }
+    static STRICT_ORACLE: OnceLock<Frontend> = OnceLock::new();
+    static STRICT_MYSQL: OnceLock<Frontend> = OnceLock::new();
+    let profile = match (dialect, strict_vendor) {
+        (Dialect::Oracle, false) => &ORACLE,
+        (Dialect::MySql, false) => &MYSQL,
+        (Dialect::Oracle, true) => &STRICT_ORACLE,
+        (Dialect::MySql, true) => &STRICT_MYSQL,
+    };
+    profile.get_or_init(|| Frontend::configured(dialect, strict_vendor))
+}
+
+pub fn frontend_ops_static(dialect: Dialect) -> &'static dyn FrontendOps {
+    configured_ops(dialect, false)
 }
 
 /// Parser-aware frontend operations for a dialect.
@@ -58,7 +77,7 @@ pub fn source_span(sql: &str, dialect: Dialect, error: &DbError) -> trixdb_core:
 /// config values need no parser dependency.
 pub trait BindConfigExt: BindConfig {
     fn frontend(&self) -> &'static dyn FrontendOps {
-        frontend_ops_static(self.dialect())
+        configured_ops(self.dialect(), self.strict_vendor())
     }
 
     fn normalize_ident(&self, ident: &sqlparser::ast::Ident) -> String {

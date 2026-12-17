@@ -247,12 +247,19 @@ impl CompileBindConfig {
     fn new(context: &ResolutionContext) -> Self {
         Self {
             context: context.clone(),
-            frontend: crate::dialect::frontend_ops_static(context.dialect),
+            frontend: crate::dialect::configured_ops(
+                context.dialect,
+                context.modes & trixdb_ir::ModeBits::STRICT_VENDOR != 0,
+            ),
         }
     }
 }
 
 impl BindConfig for CompileBindConfig {
+    fn strict_vendor(&self) -> bool {
+        self.context.modes & trixdb_ir::ModeBits::STRICT_VENDOR != 0
+    }
+
     fn dialect(&self) -> Dialect {
         self.context.dialect
     }

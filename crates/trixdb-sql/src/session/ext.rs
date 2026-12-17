@@ -3381,7 +3381,7 @@ impl SessionRuntime for Session {
         // the row boundary. Sequence identities resolve once per row here â€”
         // binding rebuilds the tree per row â€” and allocation still happens
         // exactly once per row in first-use order (Q2.2).
-        let mut binder = trixdb_frontend_support::expr_bind::Binder::new(args, &self.core.language, crate::dialect::frontend_ops_static(self.core.language.dialect), layout);
+        let mut binder = trixdb_frontend_support::expr_bind::Binder::new(args, &self.core.language, self.core.language.frontend(), layout);
         binder.allow_sequence_refs = true;
         let empty_scope = trixdb_ir::Scope::default();
         let mut cells: Vec<Option<trixdb_ir::expr::BoundExpr>> =
@@ -4580,7 +4580,11 @@ impl SessionRuntime for Session {
             routine_package: self.core.language.routine_package.clone(),
             semantics_version: crate::dialect::SEMANTICS_VERSION,
             collation_version: 0,
-            modes: 0,
+            modes: if self.core.language.strict_vendor {
+                trixdb_ir::ModeBits::STRICT_VENDOR
+            } else {
+                0
+            },
             user: self.core.language.user.clone(),
             user_id: self.core.language.user_id,
             operator_budget_bytes: self.core.language.operator_budget_bytes,

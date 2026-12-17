@@ -27,6 +27,7 @@ pub enum ValueRef<'a> {
     Decimal(&'a Decimal),
     Text(&'a str),
     Bytes(&'a [u8]),
+    Uuid(trixdb_core::Uuid),
     /// Oracle DATE (microseconds since Unix epoch, whole-second precision).
     Date(i64),
     /// MySQL DATE (midnight-aligned microsecond representation).
@@ -71,6 +72,7 @@ impl<'a> ValueRef<'a> {
             Value::Float64(f) => Self::Float64(*f),
             Value::Decimal(d) => Self::Decimal(d),
             Value::Varchar(s) => Self::Text(s.as_str()),
+            Value::Uuid(id) => Self::Uuid(trixdb_core::Uuid::from_bytes(*id)),
             Value::Bytes(b) => Self::Bytes(b.as_slice()),
             // A canonical zone-less timestamp is never inferred to be an
             // Oracle DATE, even when its time-of-day is exactly midnight.
@@ -175,6 +177,7 @@ impl<'a> ValueRef<'a> {
                 Value::Varchar((*s).to_string()),
                 Some(DataType::Varchar { max_len: None }),
             ),
+            Self::Uuid(id) => (Value::Uuid(id.into_bytes()),Some(DataType::Uuid)),
             Self::Bytes(b) => (Value::Bytes((*b).to_vec()), Some(DataType::Bytes)),
             Self::Date(micros) => (Value::Timestamp(*micros), Some(DataType::Date)),
             Self::DateOnly(micros) => (Value::Timestamp(*micros), Some(DataType::DateOnly)),
@@ -365,6 +368,19 @@ impl ToParam for &str {
 impl ToParam for String {
     fn to_param(&self) -> Param<'_> {
         Param::Text(self.as_str())
+    }
+}
+impl ToParam for trixdb_core::Uuid {
+    fn to_param(&self) -> Param<'_> {
+        Param::Value(ValueRef::Uuid(*self))
+    }
+}
+impl<'r> FromCell<'r> for trixdb_core::Uuid {
+    fn from_cell(value: ValueRef<'r>, desc: &ColumnMeta) -> Result<Self, DbError> {
+        match value {
+            ValueRef::Uuid(id) => Ok(id),
+            _ => Err(DbError::TypeMismatch(format!("expected UUID for {}", desc.name))),
+        }
     }
 }
 impl ToParam for &[u8] {
