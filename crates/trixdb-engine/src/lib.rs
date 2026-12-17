@@ -23,6 +23,7 @@ pub mod db_upgrade;
 pub mod dialect;
 pub mod dml;
 pub mod engine;
+pub mod events;
 mod execution;
 mod login;
 pub mod password;

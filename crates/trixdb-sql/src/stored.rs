@@ -233,7 +233,11 @@ fn mysql_trigger_header(unit: &ProgramUnitDef) -> Result<TriggerHeader, DbError>
         when: None,
         body: definition.body,
         order: unit.attributes.action_order,
-        reads_own_table: true,
+        rules: trixdb_compiler_port::TriggerRules {
+            reads_own_table: true,
+            fires_on_cascade: false,
+            sees_generated_key: false,
+        },
     })
 }
 

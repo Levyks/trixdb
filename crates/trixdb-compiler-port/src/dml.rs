@@ -298,9 +298,7 @@ pub trait DmlTableTriggers {
         &self,
         txn: &mut Transaction,
         table: &TableDef,
-        timing: TriggerTiming,
-        event: TriggerEvent,
-        changed: &[usize],
+        fire: crate::trigger::RowFire<'_>,
         old: Option<&[Value]>,
         new: Option<&mut Vec<Value>>,
     ) -> Result<(), DbError>;

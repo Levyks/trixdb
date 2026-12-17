@@ -1276,6 +1276,9 @@ impl Alteration<'_> {
                 persist_table(txn, &updated)?;
             }
         }
+        super::objects::move_triggers(txn, catalog, |table| {
+            (table.0 == schema && table.1 == from).then(|| (schema.clone(), to.name.clone()))
+        })?;
         if let Some(comment) = catalog.table_comment(&schema, &from) {
             delete_table_comment(txn, &schema, &from);
             persist_table_comment(txn, &schema, &to.name, comment)?;

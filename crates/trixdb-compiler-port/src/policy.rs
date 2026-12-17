@@ -64,7 +64,8 @@ pub struct MysqlSessionValues<'a> {
 /// MySQL's reported server version for this profile.
 pub const MYSQL_SERVER_VERSION: &str = "8.4.0-trixdb";
 
-const MYSQL_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
+/// The `sql_mode` a session starts with.
+pub const MYSQL_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 
 fn text(value: &str) -> Value {
     Value::Varchar(value.to_string())

@@ -3532,7 +3532,11 @@ mod staged {
             when,
             body: source[start..].trim().to_string(),
             order: 0,
-            reads_own_table: false,
+            rules: trixdb_compiler_port::TriggerRules {
+                reads_own_table: false,
+                fires_on_cascade: true,
+                sees_generated_key: true,
+            },
         })
     }
 

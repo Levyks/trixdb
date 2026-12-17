@@ -113,6 +113,10 @@ pub enum TableSource {
         query: SourceQuery,
         /// Fold the headings the query inferred.
         fold_names: bool,
+        /// A declared column is the one of the query's columns that has its
+        /// name; the others stand before them. Otherwise the declared list
+        /// names the query's columns one by one.
+        merge_by_name: bool,
         /// Stored query text of a materialized view.
         materialized: Option<String>,
     },

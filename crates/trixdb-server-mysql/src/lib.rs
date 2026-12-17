@@ -61,6 +61,9 @@ pub struct MysqlOptions {
     pub auth: trixdb_sql::ListenerAuth,
     /// The version string clients see in the handshake.
     pub server_version: String,
+    /// Run scheduled events while the listener serves. A read-only listener
+    /// never does.
+    pub event_scheduler: bool,
     /// Reject statements that change data or schema with error 1290.
     pub read_only: bool,
     /// Serve MySQL without TrixDB's extensions (`UUID` columns, `UUID_V7()`).
@@ -103,6 +106,7 @@ impl Default for MysqlOptions {
         Self {
             auth: trixdb_sql::ListenerAuth::CatalogOnly,
             server_version: "8.4.0-trixdb".into(),
+            event_scheduler: true,
             read_only: false,
             strict_vendor: false,
             max_sessions: Some(256),
@@ -467,6 +471,8 @@ pub async fn serve_with_listener(
     let handshake_timeout = options.handshake_timeout;
     let max_inbound_bytes = options.max_inbound_bytes.max(1024);
     let options = Arc::new(options);
+    let scheduler = (options.event_scheduler && !options.read_only)
+        .then(|| AbortOnDrop(tokio::spawn(run_events(engine.clone()))));
     let accept_stop = Arc::clone(&stop);
     let accept_force = Arc::clone(&force);
     let accept_accounting = Arc::clone(&accounting);
@@ -548,6 +554,8 @@ pub async fn serve_with_listener(
                 }
             }
         }
+        // An event body that is running finishes on its worker thread.
+        drop(scheduler);
         // Admission has stopped. In-flight connections finish on their own
         // unless shutdown's grace expires and signals `force`.
         tokio::select! {
@@ -572,6 +580,48 @@ pub async fn serve_with_listener(
         accounting,
         task: Some(task),
     })
+}
+
+/// How often the schedule is read again. Definitions change through other
+/// sessions, so this bounds how late an event created meanwhile starts.
+const EVENT_POLL: Duration = Duration::from_secs(1);
+
+/// Drive the events of one database until the listener stops.
+async fn run_events(engine: Engine) {
+    loop {
+        let now = trixdb_core::datetime::now_micros();
+        let wait = match engine.next_event() {
+            Some(at) if at <= now => {
+                let worker = engine.clone();
+                let runs = tokio::task::spawn_blocking(move || worker.run_due_events(now)).await;
+                match runs {
+                    Ok(Ok(runs)) => {
+                        for run in runs {
+                            if let Err(error) = run.result {
+                                tracing::warn!(schema = run.schema, event = run.name, %error, "event failed");
+                            }
+                        }
+                        Duration::ZERO
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "events could not run");
+                        EVENT_POLL
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "an event panicked");
+                        EVENT_POLL
+                    }
+                }
+            }
+            Some(at) => EVENT_POLL.min(Duration::from_micros(u64::try_from(at - now).unwrap_or(0))),
+            None => EVENT_POLL,
+        };
+        if engine.is_shutdown() {
+            return;
+        }
+        // Never spin, also when an event stays due because it cannot be claimed.
+        tokio::time::sleep(wait.max(Duration::from_millis(1))).await;
+    }
 }
 
 #[cfg(test)]

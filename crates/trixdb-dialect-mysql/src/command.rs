@@ -22,20 +22,31 @@ pub enum MysqlCommand {
         if_exists: bool,
         name: Vec<String>,
     },
+    /// `SHOW CREATE PROCEDURE | FUNCTION | TRIGGER | EVENT`.
+    ShowCreateUnit {
+        kind: ProgramUnitKind,
+        name: Vec<String>,
+    },
 }
 
 impl MysqlCommand {
+    /// Whether it returns rows and changes nothing.
+    pub fn is_query(&self) -> bool {
+        matches!(self, Self::ShowCreateUnit { .. })
+    }
+
     /// The statement family, for refusals that name it.
     pub fn family(&self) -> &'static str {
         match self {
             Self::CreateUnit(_) => "CREATE",
             Self::AlterEvent(_) | Self::AlterRoutine { .. } => "ALTER",
             Self::DropUnit { .. } => "DROP",
+            Self::ShowCreateUnit { .. } => "SHOW",
         }
     }
 }
 
-fn unit_kind(word: Option<&str>) -> Option<ProgramUnitKind> {
+pub(crate) fn unit_kind(word: Option<&str>) -> Option<ProgramUnitKind> {
     Some(match word? {
         "PROCEDURE" => ProgramUnitKind::Procedure,
         "FUNCTION" => ProgramUnitKind::Function,

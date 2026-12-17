@@ -77,6 +77,10 @@ impl RelationHost for Host<'_, '_> {
         self.ctx.session.timestamp_format()
     }
 
+    fn time_zone_minutes(&self) -> i16 {
+        self.ctx.session.time_zone_minutes()
+    }
+
     fn display_parameter(&self, name: &str) -> Option<&str> {
         self.ctx.session.display_parameter(name)
     }

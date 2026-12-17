@@ -14,6 +14,7 @@ use trixdb_compiler_port::{
 };
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_core::{DbError, Dialect, IsolationLevel};
+use trixdb_dialect_mysql::command::MysqlCommand;
 use trixdb_dialect_mysql::session::{SessionCommand, session_command, value_query};
 use trixdb_dialect_oracle::ddl::OracleDdlCommand;
 use trixdb_engine::result::ContextFingerprint;
@@ -94,16 +95,20 @@ fn described(parsed: &ParsedStatement, family: &'static str, action: StatementAc
             session_state: parsed.is_session_state(),
             dml: parsed.is_dml(),
             returning: parsed.has_returning(),
-            query: parsed.extension.is_none()
-                && parsed.command.is_none()
-                && matches!(
-                    parsed.statement,
-                    Ast::Query(_)
-                        | Ast::Explain { .. }
-                        | Ast::ShowTables { .. }
-                        | Ast::ShowColumns { .. }
-                        | Ast::ShowCreate { .. }
-                ),
+            query: match &parsed.command {
+                Some(command) => command.is_query(),
+                None => {
+                    parsed.extension.is_none()
+                        && matches!(
+                            parsed.statement,
+                            Ast::Query(_)
+                                | Ast::Explain { .. }
+                                | Ast::ShowTables { .. }
+                                | Ast::ShowColumns { .. }
+                                | Ast::ShowCreate { .. }
+                        )
+                }
+            },
         },
         family,
         preparable: false,
@@ -316,6 +321,13 @@ impl SqlStatement {
     fn command(&self, input: &CompileInput<'_>) -> Result<Command, DbError> {
         let config = input.config;
         let parsed = &self.parsed;
+        if let Some(MysqlCommand::ShowCreateUnit { kind, name }) = parsed.command.as_deref() {
+            return Ok(Command::Query(Arc::new(query::ShowCreateUnit::new(
+                *kind,
+                name.clone(),
+                config,
+            ))));
+        }
         if let Some(StatementExtension::InsertAll(insert)) = parsed.extension.as_deref() {
             return Ok(Command::Mutation(Mutation::InsertAll(Arc::new(
                 dml::InsertAllLowering::new(insert.clone(), config),

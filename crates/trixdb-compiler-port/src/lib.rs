@@ -57,4 +57,7 @@ pub use statement::{
     NormalizedText, ProceduralEntry, SessionStatement, Statement, StatementAction, StatementClass,
     StatementSource,
 };
-pub use trigger::{CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming};
+pub use trigger::{
+    CompiledTrigger, RowFire, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerRules,
+    TriggerTiming,
+};

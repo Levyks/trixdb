@@ -312,6 +312,22 @@ pub(super) fn create_program_unit(
     )
 }
 
+/// Triggers stay with their table when it gets another name.
+pub(crate) fn move_triggers(
+    txn: &mut Transaction,
+    catalog: &CatalogState,
+    moved: impl Fn(&(String, String)) -> Option<(String, String)>,
+) -> Result<(), DbError> {
+    for unit in catalog.program_units() {
+        if let Some(target) = unit.attributes.table.as_ref().and_then(&moved) {
+            let mut unit = (**unit).clone();
+            unit.attributes.table = Some(target);
+            persist_program_unit(txn, &unit)?;
+        }
+    }
+    Ok(())
+}
+
 /// Store new attributes for units that keep their text.
 pub(super) fn reorder_units(
     txn: &mut Transaction,

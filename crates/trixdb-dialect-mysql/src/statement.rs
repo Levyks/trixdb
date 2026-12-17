@@ -7,6 +7,7 @@ use sqlparser::parser::Parser;
 use trixdb_core::DbError;
 
 use crate::command::MysqlCommand;
+use crate::stored::show::Show;
 use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_statement};
 use trixdb_frontend_support::classify::Classification;
 use trixdb_frontend_support::origin::relocate_message;
@@ -21,6 +22,28 @@ pub struct MysqlStatement {
     /// Set for a statement `sqlparser` cannot represent; the tree is then a
     /// placeholder that nothing executes.
     pub command: Option<Box<MysqlCommand>>,
+}
+
+impl MysqlStatement {
+    /// A statement whose tree nothing executes.
+    fn of_command(command: MysqlCommand) -> Self {
+        Self {
+            statement: Statement::Discard {
+                object_type: sqlparser::ast::DiscardObject::ALL,
+            },
+            bind_layout: BindLayout::default(),
+            class: if command.is_query() {
+                Classification::default()
+            } else {
+                Classification {
+                    effects: trixdb_compiler_port::Effects::schema(),
+                    ddl: true,
+                    ..Classification::default()
+                }
+            },
+            command: Some(Box::new(command)),
+        }
+    }
 }
 
 /// Parse `sql` as a single query statement.
@@ -61,18 +84,30 @@ pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
 pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
     reject_reserved_markers(sql, &MySqlDialect {})?;
     if let Some(command) = crate::command::parse(sql)? {
-        return Ok(MysqlStatement {
-            statement: Statement::Discard {
-                object_type: sqlparser::ast::DiscardObject::ALL,
-            },
-            bind_layout: BindLayout::default(),
-            class: Classification {
-                effects: trixdb_compiler_port::Effects::schema(),
-                ddl: true,
-                ..Classification::default()
-            },
-            command: Some(Box::new(command)),
-        });
+        return Ok(MysqlStatement::of_command(command));
+    }
+    if sql
+        .get(..4)
+        .is_some_and(|word| word.eq_ignore_ascii_case("SHOW"))
+    {
+        match crate::stored::show::parse(sql)? {
+            Some(Show::Listing(query)) => {
+                let statement = Statement::Query(query);
+                return Ok(MysqlStatement {
+                    class: Classification::of(&statement),
+                    statement,
+                    bind_layout: BindLayout::default(),
+                    command: None,
+                });
+            }
+            Some(Show::Create { kind, name }) => {
+                return Ok(MysqlStatement::of_command(MysqlCommand::ShowCreateUnit {
+                    kind,
+                    name,
+                }));
+            }
+            None => {}
+        }
     }
     let (mut statements, bind_layout) = crate::grammar::parse_statements(sql, |text| {
         let scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;

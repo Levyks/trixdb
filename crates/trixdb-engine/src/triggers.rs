@@ -182,7 +182,7 @@ impl TriggerDriver for StatementTriggers<'_, '_> {
             .flatten()
             .map(|(schema, table)| MutatingTable {
                 table: env.catalog.resolve_object_name(&schema, &table),
-                readable: header.reads_own_table,
+                readable: header.rules.reads_own_table,
             });
         let (output, sequences) = {
             let mut nested = env.nested.borrow_mut();

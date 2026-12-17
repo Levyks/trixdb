@@ -8,11 +8,13 @@
 //! names to slots and parses each SQL statement once; running it is
 //! [`run::Machine`].
 
+pub mod dictionary;
 pub mod lex;
 mod parse;
 pub mod program;
 pub mod raise;
 pub mod run;
+pub mod show;
 mod sql;
 #[cfg(test)]
 mod tests;

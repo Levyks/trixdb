@@ -1,0 +1,130 @@
+# MySQL 8.4 corpus: what the server reports about routines, triggers and events.
+
+-- case: routines_relation
+-- setup: CREATE PROCEDURE ms_p(IN x INT, OUT y VARCHAR(5), INOUT `odd name` DECIMAL(10,2)) MODIFIES SQL DATA SQL SECURITY INVOKER COMMENT 'it''s' BEGIN END
+-- setup: CREATE FUNCTION ms_f(a BIGINT UNSIGNED, b TEXT) RETURNS DATETIME(3) DETERMINISTIC RETURN NOW(3)
+SELECT SPECIFIC_NAME, ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, CHARACTER_OCTET_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, CHARACTER_SET_NAME, COLLATION_NAME, DTD_IDENTIFIER, ROUTINE_BODY, ROUTINE_DEFINITION, EXTERNAL_LANGUAGE, PARAMETER_STYLE, IS_DETERMINISTIC, SQL_DATA_ACCESS, SECURITY_TYPE, SQL_MODE, ROUTINE_COMMENT FROM information_schema.routines WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY ROUTINE_NAME
+-- differential
+-- end
+
+-- case: parameters_relation
+-- setup: CREATE PROCEDURE ms_p(IN x INT, OUT y VARCHAR(5), INOUT `odd name` DECIMAL(10,2)) MODIFIES SQL DATA SQL SECURITY INVOKER COMMENT 'it''s' BEGIN END
+-- setup: CREATE FUNCTION ms_f(a BIGINT UNSIGNED, b TEXT) RETURNS DATETIME(3) DETERMINISTIC RETURN NOW(3)
+SELECT SPECIFIC_SCHEMA, SPECIFIC_NAME, ORDINAL_POSITION, PARAMETER_MODE, PARAMETER_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, CHARACTER_OCTET_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, CHARACTER_SET_NAME, DTD_IDENTIFIER, ROUTINE_TYPE FROM information_schema.parameters WHERE SPECIFIC_SCHEMA = DATABASE() ORDER BY SPECIFIC_NAME, ORDINAL_POSITION
+-- differential
+-- end
+
+-- case: triggers_relation
+-- setup: CREATE TABLE ms_t (id INT, v VARCHAR(10))
+-- setup: CREATE TRIGGER ms_g BEFORE INSERT ON ms_t FOR EACH ROW SET NEW.v = 'x'
+-- setup: CREATE TRIGGER ms_h BEFORE INSERT ON ms_t FOR EACH ROW PRECEDES ms_g SET NEW.v = 'x'
+SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE, ACTION_ORDER, ACTION_CONDITION, ACTION_STATEMENT, ACTION_ORIENTATION, ACTION_TIMING, ACTION_REFERENCE_OLD_ROW, ACTION_REFERENCE_NEW_ROW FROM information_schema.triggers WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY ACTION_ORDER
+-- differential
+-- end
+
+-- case: events_relation
+-- setup: CREATE TABLE ms_t (id INT, v VARCHAR(10))
+-- setup: CREATE EVENT ms_e ON SCHEDULE EVERY '1:30' HOUR_MINUTE STARTS '2030-01-01 00:00:00' ENDS '2031-01-01 00:00:00' ON COMPLETION PRESERVE DISABLE COMMENT 'c' DO INSERT INTO ms_t VALUES (1, 'e')
+-- setup: CREATE EVENT ms_a ON SCHEDULE AT '2035-06-01 12:00:00' DO SELECT 1
+SELECT EVENT_SCHEMA, EVENT_NAME, EVENT_BODY, EVENT_DEFINITION, EVENT_TYPE, EXECUTE_AT, INTERVAL_VALUE, INTERVAL_FIELD, STARTS, ENDS, STATUS, ON_COMPLETION, LAST_EXECUTED, EVENT_COMMENT FROM information_schema.events WHERE EVENT_SCHEMA = DATABASE() ORDER BY EVENT_NAME
+-- differential
+-- end
+
+-- case: altered_event
+-- setup: CREATE TABLE ms_t (id INT, v VARCHAR(10))
+-- setup: CREATE EVENT ms_e ON SCHEDULE EVERY '1:30' HOUR_MINUTE STARTS '2030-01-01 00:00:00' ENDS '2031-01-01 00:00:00' ON COMPLETION PRESERVE DISABLE COMMENT 'c' DO INSERT INTO ms_t VALUES (1, 'e')
+-- setup: ALTER EVENT ms_e ON SCHEDULE EVERY 2 DAY STARTS '2032-01-01' ENABLE COMMENT 'new' DO SELECT 2
+-- setup: ALTER EVENT ms_e RENAME TO ms_r
+SELECT EVENT_NAME, EVENT_DEFINITION, INTERVAL_VALUE, INTERVAL_FIELD, STARTS, ENDS, STATUS, ON_COMPLETION, EVENT_COMMENT FROM information_schema.events WHERE EVENT_SCHEMA = DATABASE()
+-- differential
+-- end
+
+-- case: altered_procedure
+-- setup: CREATE PROCEDURE ms_p(IN x INT, OUT y VARCHAR(5), INOUT `odd name` DECIMAL(10,2)) MODIFIES SQL DATA SQL SECURITY INVOKER COMMENT 'it''s' BEGIN END
+-- setup: ALTER PROCEDURE ms_p COMMENT 'new' SQL SECURITY DEFINER READS SQL DATA
+SELECT SQL_DATA_ACCESS, SECURITY_TYPE, ROUTINE_COMMENT FROM information_schema.routines WHERE ROUTINE_NAME = 'ms_p'
+-- differential
+-- end
+
+-- case: show_triggers_where
+-- setup: CREATE TABLE ms_t (id INT, v VARCHAR(10))
+-- setup: CREATE TRIGGER ms_g BEFORE INSERT ON ms_t FOR EACH ROW SET NEW.v = 'x'
+SHOW TRIGGERS WHERE `Trigger` = 'nope'
+-- differential
+-- end
+
+-- case: show_triggers_like_no_table
+-- setup: CREATE TABLE ms_t (id INT, v VARCHAR(10))
+-- setup: CREATE TRIGGER ms_g BEFORE INSERT ON ms_t FOR EACH ROW SET NEW.v = 'x'
+SHOW TRIGGERS LIKE 'nope%'
+-- differential
+-- end
+
+-- case: show_events_from_other
+-- setup: CREATE EVENT ms_e ON SCHEDULE EVERY '1:30' HOUR_MINUTE STARTS '2030-01-01 00:00:00' ENDS '2031-01-01 00:00:00' ON COMPLETION PRESERVE DISABLE COMMENT 'c' DO SELECT 1
+SHOW EVENTS FROM information_schema
+-- differential
+-- end
+
+-- case: show_create_procedure_missing
+SHOW CREATE PROCEDURE nope
+-- differential
+-- end
+
+-- case: show_create_function_missing
+SHOW CREATE FUNCTION nope
+-- differential
+-- end
+
+-- case: show_create_trigger_missing
+SHOW CREATE TRIGGER nope
+-- differential
+-- end
+
+-- case: show_create_event_missing
+SHOW CREATE EVENT nope
+-- differential
+-- end
+
+-- case: event_exists
+-- setup: CREATE EVENT ms_a ON SCHEDULE AT '2035-06-01 12:00:00' DO SELECT 1
+CREATE EVENT ms_a ON SCHEDULE AT '2035-06-01 12:00:00' DO SELECT 1
+-- differential
+-- end
+
+-- case: event_interval_zero
+CREATE EVENT ms_z ON SCHEDULE EVERY 0 DAY DO SELECT 1
+-- differential
+-- end
+
+-- case: event_ends_before_starts
+CREATE EVENT ms_z ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01' ENDS '2029-01-01' DO SELECT 1
+-- differential
+-- end
+
+-- case: event_in_past_is_not_kept
+-- setup: CREATE EVENT ms_z ON SCHEDULE AT '2000-01-01 00:00:00' DO SELECT 1
+SELECT COUNT(*) FROM information_schema.events WHERE EVENT_NAME = 'ms_z'
+-- differential
+-- end
+
+-- case: event_in_past_preserved
+-- setup: CREATE EVENT ms_z ON SCHEDULE AT '2000-01-01 00:00:00' ON COMPLETION PRESERVE DO SELECT 1
+SELECT STATUS FROM information_schema.events WHERE EVENT_NAME = 'ms_z'
+-- differential
+-- end
+
+-- case: event_alter_missing
+ALTER EVENT nope ENABLE
+-- differential
+-- end
+
+-- case: event_drop_missing
+DROP EVENT nope
+-- differential
+-- end
+
+-- case: alter_procedure_missing
+ALTER PROCEDURE nope COMMENT 'x'
+-- differential
+-- end

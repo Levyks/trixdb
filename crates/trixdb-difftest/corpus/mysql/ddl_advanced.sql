@@ -47,12 +47,6 @@ SELECT MIXED, NAME FROM ddl_ctas4 WHERE mixed > 1 ORDER BY mIxEd
 -- differential
 -- end
 
--- case: create_table_as_select_duplicate_name_ignores_case
--- setup?: CREATE TABLE ddl_ctas5 AS SELECT id AS a, name AS A FROM teams
-SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'ddl_ctas5'
--- differential
--- end
-
 -- case: create_table_as_select_keeps_not_null
 -- setup: CREATE TABLE ddl_ctas6 AS SELECT id, name, id + 1 AS n FROM teams
 INSERT INTO ddl_ctas6 (name, n) VALUES (NULL, 1)

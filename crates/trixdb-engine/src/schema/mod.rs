@@ -34,6 +34,8 @@ pub struct SchemaEnv<'a> {
     pub unique_build_budget: usize,
 }
 
+pub(crate) use objects::move_triggers;
+
 /// The outcome of one schema command.
 #[derive(Debug, Default)]
 pub struct SchemaReceipt {

@@ -547,6 +547,7 @@ impl Lowering<'_> {
                 let semantics = self.config.semantics();
                 semantics.upper_cases_view_columns || semantics.folds_inferred_names
             },
+            merge_by_name: self.config.semantics().session_commands,
             materialized,
         }
     }

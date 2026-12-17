@@ -15,6 +15,7 @@ use trixdb_compiler_port::schema::{
     CreateTable, IdentityColumn, ObjectTarget, Partitioning, TableColumn, TableConstraint,
     TableSource,
 };
+use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
 use trixdb_core::{
     ColumnMeta, ConstraintState, DataType, DbError, PartitionMeta, PartitionSpec, Row, Rule, Value,
 };
@@ -56,10 +57,15 @@ pub(super) fn create_table(
         TableSource::Query {
             query,
             fold_names,
+            merge_by_name,
             materialized,
         } => {
             let (headings, rows) = source_rows(txn, env, query)?;
-            let columns = derived_columns(create, &headings, *fold_names)?;
+            let (columns, leading) = if *merge_by_name {
+                merged_columns(create, &headings, *fold_names)?
+            } else {
+                (derived_columns(create, &headings, *fold_names)?, 0)
+            };
             if create
                 .constraints
                 .iter()
@@ -71,7 +77,7 @@ pub(super) fn create_table(
             }
             let (table, partitions) =
                 define_table(txn, env, create, &columns, materialized.clone())?;
-            load_rows(txn, env, &table, partitions, rows)?;
+            load_rows(txn, env, &table, partitions, leading, rows)?;
             Ok(Some(table))
         }
     }
@@ -164,6 +170,42 @@ fn derived_columns(
             })
         })
         .collect()
+}
+
+/// The declared columns the query does not supply, then the query's columns,
+/// each under its declaration when it has one. Returns how many come first.
+fn merged_columns(
+    create: &CreateTable,
+    headings: &[ColumnMeta],
+    fold_names: bool,
+) -> Result<(Vec<TableColumn>, usize), DbError> {
+    let undeclared = CreateTable {
+        columns: Vec::new(),
+        ..create.clone()
+    };
+    let derived = derived_columns(&undeclared, headings, fold_names)?;
+    let supplied = |column: &TableColumn| derived.iter().any(|other| other.name == column.name);
+    let mut columns = Vec::with_capacity(create.columns.len() + derived.len());
+    for column in &create.columns {
+        if column.generated.is_some() || column.identity.is_some() {
+            return Err(DbError::Unsupported(
+                "generated columns are not supported in CREATE TABLE ... AS".into(),
+            ));
+        }
+        if !supplied(column) {
+            columns.push(column.clone());
+        }
+    }
+    let leading = columns.len();
+    columns.extend(derived.iter().map(|column| {
+        create
+            .columns
+            .iter()
+            .find(|declared| declared.name == column.name)
+            .unwrap_or(column)
+            .clone()
+    }));
+    Ok((columns, leading))
 }
 
 /// The stored form of a declared column. Identity and generated columns are
@@ -601,6 +643,7 @@ fn load_rows(
     env: &SchemaEnv<'_>,
     table: &TableDef,
     mut partitions: Vec<PartitionMeta>,
+    leading: usize,
     rows: Vec<Row>,
 ) -> Result<(), DbError> {
     if rows.is_empty() {
@@ -613,6 +656,28 @@ fn load_rows(
     } else {
         None
     };
+    // The columns the query does not supply hold their default.
+    let clock = trixdb_core::datetime::now_micros();
+    let defaults = table.columns[..leading]
+        .iter()
+        .map(|column| match &column.default_sql {
+            None => Ok(Value::Null),
+            Some(sql) => env
+                .compiler
+                .bind_definition(DefinitionExpr {
+                    table,
+                    sql,
+                    creation: column.default_creation.as_ref().unwrap_or(&table.creation),
+                    role: DefinitionRole::Default {
+                        caller: env.config,
+                        clock,
+                        identity: false,
+                    },
+                })
+                .map_err(|fault| fault.condition)?
+                .eval(&Row::new(Vec::new())),
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
     let mut constraints = crate::constraints::Statement::new(
         env.catalog,
         table,
@@ -623,7 +688,7 @@ fn load_rows(
         if index % 256 == 0 {
             env.cancel.check()?;
         }
-        let mut cells = source.values.into_iter();
+        let mut cells = defaults.iter().cloned().chain(source.values);
         let row = table
             .columns
             .iter()

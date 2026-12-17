@@ -413,7 +413,8 @@ impl Plan<'_> {
                 }
             }
             MysqlCommand::AlterRoutine { kind, name, .. }
-            | MysqlCommand::DropUnit { kind, name, .. } => AccessRequirement::Owner {
+            | MysqlCommand::DropUnit { kind, name, .. }
+            | MysqlCommand::ShowCreateUnit { kind, name } => AccessRequirement::Owner {
                 schema: schema_of(name),
                 any: unit_privileges(*kind).2,
             },

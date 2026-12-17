@@ -116,6 +116,10 @@ mod lock_table;
 mod long_statements;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
+#[path = "suites/mysql_ddl.rs"]
+mod mysql_ddl;
+#[path = "suites/mysql_events.rs"]
+mod mysql_events;
 #[path = "suites/oracle_ddl_ext.rs"]
 mod oracle_ddl_ext;
 #[path = "suites/oracle_functions.rs"]
