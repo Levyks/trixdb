@@ -5,7 +5,10 @@ use sqlparser::ast::{Expr, Ident, ObjectName, Statement};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::parser::Parser;
 use trixdb_core::DbError;
-use trixdb_core::sqltext::{INTERVAL_DS_TYPE, INTERVAL_YM_TYPE, LOCAL_TIMESTAMP_TYPE};
+use trixdb_core::sqltext::{
+    INTERVAL_DS_TYPE, INTERVAL_YM_TYPE, LOCAL_TIMESTAMP_TYPE, LONG_RAW_TYPE, NEGATIVE_SCALE_TYPE,
+    STAR_NUMBER_TYPE,
+};
 
 use crate::json_clause;
 use crate::partition::{PartitionClause, extract_partition_clause, skip_ws, word_at};
@@ -43,7 +46,7 @@ pub fn parse_statements<L>(
     let mut attempt = parse_with(&base_sql);
     let mut interval_text = None;
     if attempt.is_err()
-        && let Some(rewritten) = rewrite_interval_types(&base_sql)
+        && let Some(rewritten) = rewrite_type_spellings(&base_sql)
     {
         attempt = parse_with(&rewritten);
         interval_text = Some(rewritten);
@@ -607,9 +610,10 @@ fn rewrite_keep_clauses(sql: &str) -> Option<String> {
 /// with Oracle's precisions (`INTERVAL DAY(2) TO SECOND(6)`). Rewrite each
 /// such type to an internal custom type of the same byte length, which
 /// the engine's type conversion understands. An interval literal has a
-/// string between `INTERVAL` and its qualifier, so it never matches. Returns
-/// `None` when there is no interval type.
-fn rewrite_interval_types(sql: &str) -> Option<String> {
+/// string between `INTERVAL` and its qualifier, so it never matches. The same
+/// goes for `LONG RAW` and for a `NUMBER` with `*` or a negative scale. Returns
+/// `None` when there is no such type.
+fn rewrite_type_spellings(sql: &str) -> Option<String> {
     let words = lex_ddl_words(sql);
     let is = |index: usize, word: &str| {
         words
@@ -648,6 +652,22 @@ fn rewrite_interval_types(sql: &str) -> Option<String> {
             }
             continue;
         }
+        if is(index, "LONG") && is(index + 1, "RAW") {
+            let span = &mut bytes[words[index].start..words[index + 1].end];
+            span.fill(b' ');
+            span[..LONG_RAW_TYPE.len()].copy_from_slice(LONG_RAW_TYPE.as_bytes());
+            rewritten = true;
+            continue;
+        }
+        if is(index, "NUMBER")
+            && let Some((name, end)) = respelled_number(sql, &words, index)
+        {
+            let span = &mut bytes[words[index].start..end];
+            span.fill(b' ');
+            span[..name.len()].copy_from_slice(name.as_bytes());
+            rewritten = true;
+            continue;
+        }
         if !is(index, "INTERVAL") {
             continue;
         }
@@ -679,6 +699,33 @@ fn rewrite_interval_types(sql: &str) -> Option<String> {
         return None;
     }
     String::from_utf8(bytes).ok()
+}
+
+/// The marker type of a `NUMBER` whose modifiers sqlparser cannot read, and
+/// where the written type ends.
+fn respelled_number(sql: &str, words: &[DdlWord], index: usize) -> Option<(String, usize)> {
+    let open = words.get(index + 1).filter(|word| word.lparen)?;
+    let close = words[index + 2..].iter().find(|word| word.rparen)?;
+    let inner: String = sql[open.end..close.start]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let (precision, scale) = inner.split_once(',').unwrap_or((&inner, "0"));
+    let number = |text: &str| {
+        (!text.is_empty() && text.len() <= 3 && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.to_string())
+    };
+    let star = precision == "*";
+    let precision = if star { "0".into() } else { number(precision)? };
+    let (name, scale) = match scale.strip_prefix('-') {
+        Some(magnitude) => (NEGATIVE_SCALE_TYPE, number(magnitude)?),
+        // `NUMBER(*)` has no scale either.
+        None if star && !inner.contains(',') => return Some(("NUMBER".into(), close.end)),
+        None if star => (STAR_NUMBER_TYPE, number(scale)?),
+        None => return None,
+    };
+    let name = format!("{name}({precision},{scale})");
+    (name.len() <= close.end - words[index].start).then_some((name, close.end))
 }
 
 /// sqlparser accepts SQLite/Postgres-style `EXPLAIN SELECT ...` but not

@@ -173,8 +173,15 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
     match data_type {
         DataType::Int64 => "bigint",
         DataType::Float64 => "double",
-        DataType::Decimal { .. } => "decimal",
-        DataType::Varchar { .. } => "varchar",
+        DataType::Float32 => "float",
+        DataType::Decimal { .. } | DataType::BinaryDecimal { .. } => "decimal",
+        DataType::Varchar { .. } | DataType::RowId { .. } => "varchar",
+        // The Oracle character types under their nearest MySQL names.
+        DataType::Text(text) => match text.kind {
+            trixdb_core::TextKind::Char | trixdb_core::TextKind::Nchar => "char",
+            trixdb_core::TextKind::Long | trixdb_core::TextKind::Nclob => "longtext",
+            _ => "varchar",
+        },
         // Canonical Timestamp covers MySQL DATETIME(fsp) exactly; Oracle
         // DATE has no MySQL analogue and renders as its closest cousin
         // under cross-dialect inspection — never the reverse mapping.
@@ -184,8 +191,8 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
         // MySQL has no interval columns; a cross-dialect view shows text.
         DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => "varchar",
         DataType::DateOnly => "date",
-        DataType::Bytes => "varbinary",
-        DataType::Blob => "longblob",
+        DataType::Bytes | DataType::Raw { .. } => "varbinary",
+        DataType::Blob | DataType::LongRaw => "longblob",
         DataType::Bool => "tinyint",
         DataType::Json => "json",
         DataType::Uuid => "uuid",

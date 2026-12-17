@@ -247,6 +247,9 @@ mod tests {
             spec.identity.map(|i| i.kind),
             Some(IdentityKind::AutoIncrement)
         );
-        assert!(!spec.nullable);
+        assert!(matches!(
+            spec.constraints.as_slice(),
+            [trixdb_frontend_support::ddl::ConstraintSpec::PrimaryKey { .. }]
+        ));
     }
 }

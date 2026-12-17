@@ -394,7 +394,7 @@ fn define_table(
     let primary_key = match &primary {
         Some((_, key, state)) if state.enabled => {
             for slot in key {
-                columns[*slot].nullable = false;
+                columns[*slot].require_for_key();
             }
             key.clone()
         }
@@ -895,9 +895,14 @@ pub(super) fn define_check(
 /// column may change to without losing its values.
 pub(super) fn type_family(data_type: &DataType) -> u8 {
     match data_type {
-        DataType::Decimal { .. } | DataType::Int64 | DataType::Unsigned { .. } => 0,
+        DataType::Decimal { .. }
+        | DataType::BinaryDecimal { .. }
+        | DataType::Int64
+        | DataType::Unsigned { .. } => 0,
         DataType::Float64 | DataType::Float32 => 1,
         DataType::Varchar { .. }
+        | DataType::Text(_)
+        | DataType::RowId { .. }
         | DataType::Collated { .. }
         | DataType::Enum { .. }
         | DataType::Set { .. } => 2,
@@ -909,7 +914,7 @@ pub(super) fn type_family(data_type: &DataType) -> u8 {
         | DataType::TimestampLtz { .. }
         | DataType::Date
         | DataType::DateOnly => 3,
-        DataType::Bytes | DataType::Blob => 4,
+        DataType::Bytes | DataType::Blob | DataType::Raw { .. } | DataType::LongRaw => 4,
         DataType::Bool => 5,
         DataType::Time { .. } => 6,
         DataType::IntervalYm { .. } => 7,

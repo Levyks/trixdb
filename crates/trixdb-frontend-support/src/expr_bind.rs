@@ -1371,16 +1371,16 @@ impl<'a> Binder<'a> {
     ) -> Result<BoundExpr, DbError> {
         let value = match &value.value {
             AstValue::Number(text, _) => {
-                if !text.contains(['.', 'e', 'E']) {
-                    if let Ok(v) = text.parse::<i64>() {
-                        Value::Int64(v)
-                    } else {
-                        Value::Decimal(trixdb_core::numeric::parse_exact_decimal(text)?)
-                    }
+                if !text.contains(['.', 'e', 'E'])
+                    && let Ok(v) = text.parse::<i64>()
+                {
+                    Value::Int64(v)
+                } else if self.config.semantics().rounds_long_literals {
+                    Value::Decimal(trixdb_core::numeric::parse_rounded_decimal(text)?)
                 } else {
                     // Exact conversion only: plain parsing rounds input with
                     // too many significant digits, which can silently make
-                    // unequal literals compare equal — including in keys and
+                    // unequal literals compare equal, including in keys and
                     // index bounds (finding D). Scientific notation is
                     // normalized by exact decimal-point movement, never by
                     // arithmetic that could round.
@@ -1657,10 +1657,9 @@ impl<'a> Binder<'a> {
         };
         let key_type = self.bind(&key.expr, scope)?.data_type();
         if !(key_type.is_temporal()
-            || matches!(
-                key_type,
-                DataType::Int64 | DataType::Float64 | DataType::Decimal { .. }
-            ))
+            || key_type == DataType::Int64
+            || key_type.is_float()
+            || key_type.is_decimal())
         {
             return Err(invalid(WindowFrameFault::OrderKeyType));
         }

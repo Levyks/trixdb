@@ -281,7 +281,7 @@ impl Description {
             }
             if let Some(expected) = &meta.data_type {
                 // ENUM, JSON and UUID accept text parameters.
-                let textual = matches!(given, DataType::Varchar { .. })
+                let textual = given.is_text()
                     && matches!(
                         expected,
                         DataType::Enum { .. } | DataType::Json | DataType::Uuid
@@ -434,21 +434,35 @@ fn matches_declared_type(value: &Value, data_type: &DataType) -> bool {
             | (Value::Bool(_), DataType::Bool)
             | (
                 Value::Int64(_),
-                DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. }
+                DataType::Int64
+                    | DataType::Unsigned { .. }
+                    | DataType::Decimal { .. }
+                    | DataType::BinaryDecimal { .. }
             )
             | (
                 Value::Decimal(_),
-                DataType::Decimal { .. } | DataType::Unsigned { .. }
+                DataType::Decimal { .. }
+                    | DataType::BinaryDecimal { .. }
+                    | DataType::Unsigned { .. }
             )
-            | (Value::Float64(_), DataType::Float64)
+            | (Value::Float64(_), DataType::Float64 | DataType::Float32)
             | (
                 Value::Varchar(_),
-                DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. }
+                DataType::Varchar { .. }
+                    | DataType::Text(_)
+                    | DataType::RowId { .. }
+                    | DataType::Json
+                    | DataType::Uuid
+                    | DataType::Enum { .. }
             )
             | (Value::Uuid(_), DataType::Uuid)
             | (
                 Value::Bytes(_),
-                DataType::Bytes | DataType::Blob | DataType::Uuid
+                DataType::Bytes
+                    | DataType::Blob
+                    | DataType::Raw { .. }
+                    | DataType::LongRaw
+                    | DataType::Uuid
             )
             | (
                 Value::Timestamp(_),

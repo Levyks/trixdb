@@ -5,7 +5,7 @@
 //! the `ddl` grammar entry points.
 
 #[allow(unused_imports)]
-use trixdb_core::{DataType, DbError, Value};
+use trixdb_core::{DataType, DbError, TextKind, TextType, Value};
 use trixdb_dialect_oracle::ddl::{
     OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl,
 };
@@ -171,18 +171,18 @@ fn virtual_column_and_oracle_types_and_ora_12899() {
         .unwrap();
     let at = engine.catalog().table("DEFAULT", "ALL_TYPES").unwrap();
     assert_eq!(at.columns[0].data_type, DataType::CLOB);
-    assert_eq!(at.columns[1].data_type, DataType::Bytes);
-    assert_eq!(
-        at.columns[2].data_type,
-        DataType::Varchar { max_len: Some(20) }
-    );
-    assert_eq!(
-        at.columns[3].data_type,
-        DataType::Varchar { max_len: Some(5) }
-    );
-    assert_eq!(at.columns[4].data_type, DataType::Float64);
+    // Each declaration keeps its own identity, as `USER_TAB_COLUMNS` of the
+    // reference shows.
+    let text = |kind, max_len| DataType::Text(TextType::new(kind, max_len, false));
+    assert_eq!(at.columns[1].data_type, DataType::Raw { max_len: 16 });
+    assert_eq!(at.columns[2].data_type, text(TextKind::Nvarchar2, Some(20)));
+    assert_eq!(at.columns[3].data_type, text(TextKind::Nchar, Some(5)));
+    assert_eq!(at.columns[4].data_type, DataType::Float32);
     assert_eq!(at.columns[5].data_type, DataType::Float64);
-    assert_eq!(at.columns[6].data_type, DataType::Varchar { max_len: None });
+    assert_eq!(
+        at.columns[6].data_type,
+        DataType::Text(TextType::new(TextKind::Long, None, true))
+    );
 
     session
         .execute("CREATE TABLE ddl_len (label VARCHAR2(4))", &[])

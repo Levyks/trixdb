@@ -191,7 +191,7 @@ pub fn row_key_for_pk_suffix(table_id: u32, suffix: &[u8]) -> Vec<u8> {
 }
 
 /// 38 significant digits.
-const MAX_DECIMAL_PAIRS: usize = 19;
+const MAX_DECIMAL_PAIRS: usize = 20;
 
 fn skip_key_component(
     key: &[u8],
@@ -230,6 +230,7 @@ fn skip_key_component(
         | DataType::Float64 => take_fixed(key, pos, 8),
         DataType::TimestampLtz { .. } => take_fixed(key, pos, 8),
         DataType::Decimal { .. }
+        | DataType::BinaryDecimal { .. }
         | DataType::Unsigned { .. }
         | DataType::Bit { .. }
         | DataType::Enum { .. }
@@ -263,8 +264,12 @@ fn skip_key_component(
                 .ok_or_else(|| DbError::Storage("unterminated decimal key".into()))
         }
         DataType::Varchar { .. }
+        | DataType::Text(_)
+        | DataType::RowId { .. }
         | DataType::Bytes
         | DataType::Blob
+        | DataType::Raw { .. }
+        | DataType::LongRaw
         | DataType::Json
         | DataType::Collated { .. }
         | DataType::Geometry { .. } => skip_terminated(key, pos, desc),
@@ -385,12 +390,16 @@ pub fn decode_exact_key_component(
                 .try_into()
                 .map_err(|_| DbError::Storage("invalid UUID key".into()))?,
         ),
-        DataType::Varchar { .. } => Value::Varchar(
+        DataType::Varchar { .. }
+        | DataType::Text(_)
+        | DataType::RowId { .. } => Value::Varchar(
             String::from_utf8(decode_terminated_key_bytes(payload)?)
                 .map_err(|_| DbError::Storage("varchar key payload is not valid UTF-8".into()))?,
         ),
-        DataType::Bytes | DataType::Blob => Value::Bytes(decode_terminated_key_bytes(payload)?),
-        DataType::Decimal { .. } | DataType::Unsigned { .. } | DataType::Bit { .. } => {
+        DataType::Bytes | DataType::Blob | DataType::Raw { .. } | DataType::LongRaw => {
+            Value::Bytes(decode_terminated_key_bytes(payload)?)
+        }
+        DataType::Decimal { .. } | DataType::BinaryDecimal { .. } | DataType::Unsigned { .. } | DataType::Bit { .. } => {
             return decode_canonical_key_component(key, pos, data_type, desc);
         }
         // Collated text and members are keyed by what they compare as.
@@ -428,7 +437,9 @@ pub fn decode_canonical_key_component(
     match data_type {
         DataType::Decimal { .. }
         | DataType::Unsigned { .. }
+        | DataType::BinaryDecimal { .. }
         | DataType::Float64
+        | DataType::Float32
         | DataType::TimestampTz { .. } => {
             let end = skip_key_component(key, pos, data_type, desc)?;
             let mut component = key[pos..end].to_vec();
@@ -513,17 +524,15 @@ fn decode_decimal_order(payload: &[u8]) -> Result<Decimal, DbError> {
     if byte(payload.len() - 1) != 0 {
         return Err(corrupt("terminator"));
     }
-    let mut coefficient = 0u128;
+    let mut coefficient = trixdb_core::Wide::from(0);
     let mut digits = 0i32;
     for index in 3..payload.len() - 1 {
         let pair = byte(index);
         if pair == 0 || pair > 100 {
             return Err(corrupt("digit byte"));
         }
-        coefficient = coefficient
-            .checked_mul(100)
-            .and_then(|c| c.checked_add(u128::from(pair - 1)))
-            .ok_or_else(|| corrupt("mantissa"))?;
+        coefficient.mul_pow10(2);
+        coefficient.add(&trixdb_core::Wide::from(u128::from(pair - 1)));
         digits += 2;
     }
     Decimal::try_from_parts(negative, coefficient, exponent - digits).map_err(|_| corrupt("range"))

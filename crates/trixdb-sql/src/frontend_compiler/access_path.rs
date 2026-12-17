@@ -825,7 +825,11 @@ pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> b
     fn numeric(data_type: &DataType) -> bool {
         matches!(
             data_type,
-            DataType::Decimal { .. } | DataType::Int64 | DataType::Float64
+            DataType::Decimal { .. }
+                | DataType::BinaryDecimal { .. }
+                | DataType::Int64
+                | DataType::Float64
+                | DataType::Float32
         )
     }
     if numeric(left) && numeric(right) {
@@ -833,14 +837,16 @@ pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> b
     }
     matches!(
         (left, right),
-        (DataType::Varchar { .. }, DataType::Varchar { .. })
-            | (DataType::Timestamp { .. }, DataType::Timestamp { .. })
+        (
+            DataType::Varchar { .. } | DataType::Text(_),
+            DataType::Varchar { .. } | DataType::Text(_)
+        ) | (DataType::Timestamp { .. }, DataType::Timestamp { .. })
             | (DataType::Date, DataType::Date)
             | (DataType::Timestamp { .. }, DataType::Date)
             | (DataType::Date, DataType::Timestamp { .. })
             | (
-                DataType::Bytes | DataType::Blob,
-                DataType::Bytes | DataType::Blob
+                DataType::Bytes | DataType::Blob | DataType::Raw { .. },
+                DataType::Bytes | DataType::Blob | DataType::Raw { .. }
             )
             | (DataType::Bool, DataType::Bool)
     )

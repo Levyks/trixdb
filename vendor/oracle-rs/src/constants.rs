@@ -376,6 +376,8 @@ pub mod charset {
     pub const AL16UTF8: u16 = 208;
     pub const UTF8: u16 = 873;
     pub const UTF16: u16 = 2000;
+    /// Character set form of the national character set.
+    pub const FORM_NCHAR: u8 = 2;
 }
 
 // =============================================================================

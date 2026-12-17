@@ -116,30 +116,20 @@ fn oracle_integer_holds_two_pow_63_exactly() {
     assert_eq!(text, ["1152921504606846976", "9223372036854775808"]);
 }
 
-/// A decimal literal one final nonzero digit beyond exact representation
-/// must be rejected rather than rounded into equality with another value.
+/// A `NUMBER` holds 39 or 40 significant digits. A literal with more is
+/// rounded to them, as `DUMP` shows on Oracle 23 Free.
 #[test]
-fn lossy_decimal_literal_is_rejected() {
+fn long_decimal_literals_keep_the_digits_a_number_holds() {
     let fixture = Fixture::new(Backend::Memory);
     let mut s = fixture.engine.session(SessionConfig::oracle());
-    let outcome = s.execute(
-        "SELECT 1 FROM dual WHERE 1.00000000000000000000000000000000000001 = 1",
-        &[],
-    );
-    assert!(
-        outcome.is_err(),
-        "lossy decimal literal must be rejected, got {outcome:?}"
-    );
-    // 38 significant digits are kept: a value differing in the last one is
-    // not equal.
-    let distinct = rows(
-        s.execute(
-            "SELECT 1 FROM dual WHERE 1.0000000000000000000000000000000000001 = 1",
-            &[],
-        )
-        .unwrap(),
-    );
-    assert!(distinct.is_empty());
+    let mut equal_to_one = |literal: &str| {
+        let sql = format!("SELECT 1 FROM dual WHERE {literal} = 1");
+        !rows(s.execute(&sql, &[]).unwrap()).is_empty()
+    };
+    assert!(!equal_to_one("1.00000000000000000000000000000000000001"));
+    assert!(equal_to_one(
+        "1.0000000000000000000000000000000000000000000001"
+    ));
     // Exact decimals still compare correctly.
     let exact = rows(
         s.execute(
@@ -156,28 +146,17 @@ fn lossy_decimal_literal_is_rejected() {
     );
 }
 
-/// Decimal input with nonzero digits outside the exact domain must be
-/// rejected in string casts as well.
+/// A string cast keeps every digit a `NUMBER` holds.
 #[test]
-fn lossy_decimal_string_cast_is_rejected() {
+fn long_decimal_string_casts_keep_the_digits_a_number_holds() {
     let fixture = Fixture::new(Backend::Memory);
     let mut s = fixture.engine.session(SessionConfig::oracle());
-    // Lazy execution (E4): cast evaluation happens at row production, so
-    // the rejection surfaces from the cursor Ã¢â‚¬â€ never swallowed.
-    let execution = s
-        .execute(
-            "SELECT CAST('1.00000000000000000000000000000000000001' AS NUMBER) FROM dual",
-            &[],
-        )
-        .unwrap();
-    let trixdb_sql::Outcome::Rows(rows) = execution.outcome else {
-        panic!("expected rows")
-    };
-    let outcome = rows.into_rows();
-    assert!(
-        outcome.is_err(),
-        "lossy decimal cast input must be rejected, got {outcome:?}"
+    let text = "1.00000000000000000000000000000000000001";
+    let cast = rows(
+        s.execute(&format!("SELECT CAST('{text}' AS NUMBER) FROM dual"), &[])
+            .unwrap(),
     );
+    assert_eq!(cast, vec![vec![Value::Decimal(text.parse().unwrap())]]);
 }
 
 /// Scientific notation parses exactly when the value is representable.

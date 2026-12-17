@@ -19,11 +19,23 @@ use std::hash::{Hash, Hasher};
 use crate::{DataType, DbError, Decimal, NumberError, Value};
 
 /// Parse a decimal input exactly, including scientific notation. Nothing is
-/// ever rounded: input with more than 38 significant digits, or outside the
-/// `NUMBER` range, is an error (finding D).
+/// ever rounded: input with more significant digits than a [`Decimal`] holds,
+/// or outside the `NUMBER` range, is an error (finding D).
 pub fn parse_exact_decimal(text: &str) -> Result<Decimal, DbError> {
-    let text = text.trim();
-    text.parse::<Decimal>().map_err(|error| match error {
+    decimal_or_fault(text.trim(), str::parse)
+}
+
+/// Parse a decimal literal as Oracle does: digits beyond the ones `NUMBER`
+/// holds are rounded off.
+pub fn parse_rounded_decimal(text: &str) -> Result<Decimal, DbError> {
+    decimal_or_fault(text.trim(), Decimal::parse_rounding)
+}
+
+fn decimal_or_fault(
+    text: &str,
+    parse: impl Fn(&str) -> Result<Decimal, NumberError>,
+) -> Result<Decimal, DbError> {
+    parse(text).map_err(|error| match error {
         NumberError::Invalid => DbError::InvalidNumber {
             text: text.to_string(),
         },
@@ -49,8 +61,8 @@ impl NumericDomain {
     pub fn for_type(data_type: &DataType) -> Option<Self> {
         match data_type {
             DataType::Int64 => Some(Self::Int),
-            DataType::Decimal { .. } => Some(Self::Decimal),
-            DataType::Float64 => Some(Self::Float),
+            DataType::Decimal { .. } | DataType::BinaryDecimal { .. } => Some(Self::Decimal),
+            DataType::Float64 | DataType::Float32 => Some(Self::Float),
             _ => None,
         }
     }

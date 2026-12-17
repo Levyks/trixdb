@@ -122,10 +122,8 @@ impl NullabilityInput<'_> {
             }
             ExprKind::Like { expr, pattern, .. } => self.operands(expr) || self.operands(pattern),
             ExprKind::Cast { expr, data_type } => {
-                !matches!(
-                    data_type,
-                    DataType::Int64 | DataType::Float64 | DataType::Decimal { .. }
-                ) || self.operands(expr)
+                !(*data_type == DataType::Int64 || data_type.is_float() || data_type.is_decimal())
+                    || self.operands(expr)
             }
             ExprKind::Case {
                 conditions,

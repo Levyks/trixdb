@@ -372,8 +372,12 @@ pub fn implicit_default(data_type: &DataType) -> Value {
         DataType::Json => Value::Varchar("null".into()),
         DataType::Enum { members } => Value::Varchar(members.first().cloned().unwrap_or_default()),
         DataType::Uuid => Value::Uuid([0; 16]),
+        DataType::BinaryDecimal { .. } => Value::Decimal(Decimal::ZERO),
+        DataType::Raw { .. } | DataType::LongRaw => Value::Bytes(Vec::new()),
         DataType::Varchar { .. }
         | DataType::Collated { .. }
+        | DataType::Text(_)
+        | DataType::RowId { .. }
         | DataType::Set { .. }
         | DataType::IntervalYm { .. }
         | DataType::IntervalDs { .. } => Value::Varchar(String::new()),
@@ -391,6 +395,12 @@ pub fn assign(value: Value, target: &Target<'_>, env: &Env) -> Result<Value> {
     let from = type_of(&value);
     let column = Ty::of_column(target.data_type, target.declared);
     Ok(match target.data_type {
+        // These belong to another dialect, whose rules store them.
+        DataType::Text(_)
+        | DataType::RowId { .. }
+        | DataType::BinaryDecimal { .. }
+        | DataType::Raw { .. }
+        | DataType::LongRaw => value,
         DataType::Int64 | DataType::Unsigned { .. } | DataType::Bool => {
             store_integer(&value, &from, target, env)?
         }

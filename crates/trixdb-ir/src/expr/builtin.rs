@@ -25,13 +25,12 @@ impl ParamClass {
     pub fn admits(self, data_type: &DataType) -> bool {
         match self {
             Self::Any => true,
-            Self::Text => matches!(data_type, DataType::Varchar { .. }),
-            Self::Numeric => matches!(
-                data_type,
-                DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
-            ),
+            Self::Text => data_type.is_text(),
+            Self::Numeric => {
+                !matches!(data_type, DataType::Unsigned { .. }) && data_type.is_numeric()
+            }
             Self::Temporal => data_type.is_temporal(),
-            Self::Binary => matches!(data_type, DataType::Bytes),
+            Self::Binary => matches!(data_type, DataType::Bytes | DataType::Raw { .. }),
         }
     }
 }

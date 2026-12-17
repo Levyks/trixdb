@@ -1,22 +1,18 @@
 //! Exact decimal numbers with Oracle `NUMBER` semantics.
 //!
-//! A [`Number`] is `coefficient * 10^exponent` with at most
-//! [`MAX_DIGITS`] (38) significant digits and a magnitude in
-//! `1E-130 <= |x| < 1E126`, Oracle's `NUMBER` domain. The value is always
-//! canonical (no trailing zeros in the coefficient; zero has exponent zero),
-//! so equality and hashing are representation equality. Like Oracle, the value
-//! carries no scale: `1.50` and `1.5` are the same number, and fixed-scale
-//! rendering is a property of the column, not of the value.
+//! A [`Number`] is `coefficient * 10^exponent` with at most [`MAX_DIGITS`]
+//! (40) significant digits and a magnitude in `1E-130 <= |x| < 1E126`, Oracle's
+//! `NUMBER` domain. The value is always canonical (no trailing zeros in the
+//! coefficient; zero has exponent zero), so equality and hashing are
+//! representation equality. Like Oracle, the value carries no scale: `1.50` and
+//! `1.5` are the same number, and fixed-scale rendering is a property of the
+//! column, not of the value.
 //!
-//! Arithmetic is exact up to 38 significant digits and rounds half away from
-//! zero beyond that. Parsing never rounds: input carrying more than 38
-//! significant digits is rejected. Oracle itself keeps up to 40 digits in
-//! some positions; that difference is a documented boundary.
-//!
-//! The representation is private on purpose. Everything up to 38 digits,
-//! including the whole `u64`/`i64` range and MySQL `DECIMAL(38, s)`, fits in
-//! the inline 24-byte form; a wider MySQL `DECIMAL(65, s)` would need a second
-//! private representation and no API change.
+//! Oracle holds twenty base-100 digits aligned to the decimal point, so a value
+//! whose integer part has an odd number of digits keeps 39 significant digits
+//! and any other keeps 40. Arithmetic is exact up to that and rounds half away
+//! from zero beyond it. [`FromStr`] never rounds: input carrying more digits is
+//! rejected. [`Number::parse_rounding`] rounds as an Oracle literal does.
 //!
 //! The method names follow `rust_decimal::Decimal`, which this type replaced.
 
@@ -26,7 +22,11 @@ use std::ops::{Add, Div, Mul, MulAssign, Neg, Rem, Sub};
 use std::str::FromStr;
 
 /// Significant decimal digits a [`Number`] holds.
-pub const MAX_DIGITS: u32 = 38;
+pub const MAX_DIGITS: u32 = 40;
+/// The widest precision a decimal column may declare.
+pub const MAX_PRECISION: u32 = 38;
+/// Digits a `u128` coefficient holds without a further check.
+const NATIVE_DIGITS: u32 = 38;
 /// `|x| < 10^MAX_ADJUSTED`.
 const MAX_ADJUSTED: i32 = 126;
 /// `|x| >= 10^(MIN_ADJUSTED - 1)`, i.e. `1E-130`.
@@ -38,6 +38,8 @@ pub struct Number {
     lo: u64,
     hi: u64,
     exp: i16,
+    /// The bits of the coefficient above `hi`.
+    top: u8,
     neg: bool,
 }
 
@@ -68,7 +70,7 @@ impl fmt::Display for NumberError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Invalid => "invalid number",
-            Self::Precision => "number has more than 38 significant digits",
+            Self::Precision => "number has more significant digits than NUMBER holds",
             Self::Range => "numeric overflow",
         })
     }
@@ -94,19 +96,38 @@ impl Number {
             lo: coefficient as u64,
             hi: (coefficient >> 64) as u64,
             exp,
+            top: 0,
             neg,
         }
     }
 
-    fn coefficient(&self) -> u128 {
-        (u128::from(self.hi) << 64) | u128::from(self.lo)
+    /// The coefficient when it fits the native width.
+    fn native(&self) -> Option<u128> {
+        (self.top == 0).then_some((u128::from(self.hi) << 64) | u128::from(self.lo))
+    }
+
+    fn coefficient(&self) -> Wide {
+        Wide([self.lo, self.hi, u64::from(self.top), 0, 0])
+    }
+
+    /// Significant digits of the coefficient.
+    fn digits(&self) -> u32 {
+        match self.native() {
+            Some(value) => digit_count(value),
+            None => self.coefficient().digit_count(),
+        }
+    }
+
+    /// Significant digits kept for a value below `10^adjusted`.
+    const fn kept_digits(adjusted: i32) -> u32 {
+        MAX_DIGITS - (adjusted.rem_euclid(2)) as u32
     }
 
     /// Power-of-ten position just above a nonzero value:
     /// `10^(adjusted-1) <= |x| < 10^adjusted`.
     #[must_use]
     pub fn adjusted(&self) -> i32 {
-        digit_count(self.coefficient()) as i32 + i32::from(self.exp)
+        self.digits() as i32 + i32::from(self.exp)
     }
 
     /// Canonicalize a coefficient that already fits `MAX_DIGITS`.
@@ -131,24 +152,51 @@ impl Number {
         Some(Self::raw(neg, coefficient, exp as i16))
     }
 
-    /// Canonicalize a wide intermediate, rounding half away from zero to
-    /// `MAX_DIGITS`.
-    fn from_wide(neg: bool, mut wide: U256, mut exp: i32) -> Option<Self> {
-        let limit = U256::from_u128(pow10(MAX_DIGITS));
-        let mut last_dropped = 0;
-        while wide >= limit {
-            last_dropped = wide.div_rem_small(10);
-            exp = exp.checked_add(1)?;
+    /// Canonicalize a wide intermediate, rounding half away from zero to the
+    /// digits `NUMBER` keeps.
+    fn from_wide(neg: bool, mut wide: Wide, mut exp: i32) -> Option<Self> {
+        if let Some(native) = wide.native()
+            && native < pow10(NATIVE_DIGITS)
+        {
+            return Self::canonical(neg, native, exp);
         }
-        let mut coefficient = wide.low_u128();
-        if last_dropped >= 5 {
-            coefficient += 1;
-            if coefficient == pow10(MAX_DIGITS) {
-                coefficient /= 10;
-                exp = exp.checked_add(1)?;
+        let digits = wide.digit_count();
+        let kept = Self::kept_digits(digits as i32 + exp);
+        if digits > kept {
+            let mut last_dropped = 0;
+            for _ in kept..digits {
+                last_dropped = wide.div_rem_small(10);
+            }
+            exp = exp.checked_add((digits - kept) as i32)?;
+            if last_dropped >= 5 {
+                wide.add(&Wide::from_u128(1));
             }
         }
-        Self::canonical(neg, coefficient, exp)
+        while !wide.is_zero() {
+            let mut next = wide;
+            if next.div_rem_small(10) != 0 {
+                break;
+            }
+            wide = next;
+            exp = exp.checked_add(1)?;
+        }
+        if let Some(native) = wide.native() {
+            return Self::canonical(neg, native, exp);
+        }
+        let adjusted = i32::try_from(wide.digit_count()).ok()?.checked_add(exp)?;
+        if adjusted > MAX_ADJUSTED {
+            return None;
+        }
+        if adjusted < MIN_ADJUSTED {
+            return Some(Self::ZERO);
+        }
+        Some(Self {
+            lo: wide.0[0],
+            hi: wide.0[1],
+            exp: exp as i16,
+            top: wide.0[2] as u8,
+            neg,
+        })
     }
 
     /// `mantissa * 10^-scale`.
@@ -170,31 +218,36 @@ impl Number {
             .expect("number outside the NUMBER domain")
     }
 
-    /// Exact `(-1)^neg * coefficient * 10^exp`, without rounding.
+    /// `±coefficient * 10^exp`, rejecting what `NUMBER` cannot hold exactly.
     pub fn try_from_parts(
         neg: bool,
-        mut coefficient: u128,
+        coefficient: impl Into<Wide>,
         mut exp: i32,
     ) -> Result<Self, NumberError> {
-        while coefficient != 0 && coefficient.is_multiple_of(10) {
-            coefficient /= 10;
+        let mut coefficient = coefficient.into();
+        while !coefficient.is_zero() {
+            let mut next = coefficient;
+            if next.div_rem_small(10) != 0 {
+                break;
+            }
+            coefficient = next;
             exp += 1;
         }
-        if digit_count(coefficient) > MAX_DIGITS {
+        let digits = coefficient.digit_count();
+        if digits > MAX_PRECISION && digits > Self::kept_digits(digits as i32 + exp) {
             return Err(NumberError::Precision);
         }
-        Self::canonical(neg, coefficient, exp).ok_or(NumberError::Range)
+        Self::from_wide(neg, coefficient, exp).ok_or(NumberError::Range)
     }
 
-    /// Sign, coefficient and power of ten in canonical form.
     #[must_use]
-    pub fn parts(&self) -> (bool, u128, i32) {
+    pub fn parts(&self) -> (bool, Wide, i32) {
         (self.neg, self.coefficient(), i32::from(self.exp))
     }
 
     #[must_use]
     pub fn is_zero(&self) -> bool {
-        self.lo == 0 && self.hi == 0
+        self.lo == 0 && self.hi == 0 && self.top == 0
     }
 
     #[must_use]
@@ -236,7 +289,7 @@ impl Number {
     #[must_use]
     pub fn to_i128(&self) -> Option<i128> {
         let exp = u32::try_from(self.exp).ok()?;
-        let magnitude = self.coefficient().checked_mul(10u128.checked_pow(exp)?)?;
+        let magnitude = self.native()?.checked_mul(10u128.checked_pow(exp)?)?;
         let magnitude = i128::try_from(magnitude).ok()?;
         Some(if self.neg { -magnitude } else { magnitude })
     }
@@ -244,7 +297,7 @@ impl Number {
     /// Nearest `f64`.
     #[must_use]
     pub fn to_f64(&self) -> f64 {
-        let coefficient = self.coefficient();
+        let coefficient = self.native().unwrap_or(u128::MAX);
         let magnitude = if coefficient < (1 << 53) && self.exp.unsigned_abs() <= 22 {
             // Both operands are exact, so one operation rounds correctly.
             let power = 10f64.powi(i32::from(self.exp.unsigned_abs()));
@@ -254,7 +307,7 @@ impl Number {
                 coefficient as f64 * power
             }
         } else {
-            format!("{coefficient}e{}", self.exp)
+            format!("{}e{}", self.coefficient(), self.exp)
                 .parse()
                 .unwrap_or(f64::INFINITY)
         };
@@ -271,16 +324,18 @@ impl Number {
             return Some(*self);
         }
         let drop = (i64::from(target) - i64::from(exp)).min(i64::from(MAX_DIGITS) + 1) as u32;
-        let coefficient = self.coefficient();
-        // `drop > MAX_DIGITS` means every digit is below the target position
-        // and the discarded fraction is below one half.
-        let (mut kept, up_half) = if drop > MAX_DIGITS {
-            (0, false)
+        // Dropping more digits than there can be leaves a fraction below one
+        // half.
+        let mut kept = self.coefficient();
+        let mut last_dropped = 0;
+        if drop > MAX_DIGITS {
+            kept = Wide::from_u128(0);
         } else {
-            let divisor = pow10(drop);
-            let remainder = coefficient % divisor;
-            (coefficient / divisor, remainder >= divisor / 2)
-        };
+            for _ in 0..drop {
+                last_dropped = kept.div_rem_small(10);
+            }
+        }
+        let up_half = last_dropped >= 5;
         // Canonical form: `exp < target` implies a nonzero discarded part.
         let away = match strategy {
             RoundingStrategy::MidpointAwayFromZero => up_half,
@@ -289,9 +344,9 @@ impl Number {
             RoundingStrategy::ToPositiveInfinity => !self.neg,
         };
         if away {
-            kept += 1;
+            kept.add(&Wide::from_u128(1));
         }
-        Self::from_wide(self.neg, U256::from_u128(kept), target)
+        Self::from_wide(self.neg, kept, target)
     }
 
     /// [`Self::round_to_scale`] for fraction digits.
@@ -353,15 +408,20 @@ impl Number {
             return Some(other);
         }
         // Small form: equal exponents add as machine integers.
-        if self.exp == other.exp && self.hi < (1 << 62) && other.hi < (1 << 62) {
+        if self.exp == other.exp
+            && self.top == 0
+            && other.top == 0
+            && self.hi < (1 << 62)
+            && other.hi < (1 << 62)
+        {
             let signed = |n: &Self| {
-                let magnitude = n.coefficient() as i128;
+                let magnitude = ((u128::from(n.hi) << 64) | u128::from(n.lo)) as i128;
                 if n.neg { -magnitude } else { magnitude }
             };
             if let Some(sum) = signed(&self).checked_add(signed(&other)) {
                 return Self::from_wide(
                     sum < 0,
-                    U256::from_u128(sum.unsigned_abs()),
+                    Wide::from_u128(sum.unsigned_abs()),
                     i32::from(self.exp),
                 );
             }
@@ -376,9 +436,9 @@ impl Number {
             return Some(big);
         }
         let exp = big.exp.min(small.exp);
-        let mut a = U256::from_u128(big.coefficient());
+        let mut a = big.coefficient();
         a.mul_pow10(u32::from((big.exp - exp).unsigned_abs()));
-        let mut b = U256::from_u128(small.coefficient());
+        let mut b = small.coefficient();
         b.mul_pow10(u32::from((small.exp - exp).unsigned_abs()));
         let (neg, magnitude) = if big.neg == small.neg {
             a.add(&b);
@@ -402,7 +462,7 @@ impl Number {
     pub fn checked_mul(self, other: Self) -> Option<Self> {
         Self::from_wide(
             self.neg != other.neg,
-            U256::product(self.coefficient(), other.coefficient()),
+            Wide::product(&self.coefficient(), &other.coefficient()),
             i32::from(self.exp) + i32::from(other.exp),
         )
     }
@@ -416,13 +476,11 @@ impl Number {
         if self.is_zero() {
             return Some(Self::ZERO);
         }
-        let dividend = self.coefficient();
-        let divisor = other.coefficient();
-        // At least one guard digit beyond the 38 kept.
-        let shift = MAX_DIGITS + 1 + digit_count(divisor) - digit_count(dividend);
-        let mut wide = U256::from_u128(dividend);
+        // At least one guard digit beyond the ones kept.
+        let shift = MAX_DIGITS + 1 + other.digits() - self.digits();
+        let mut wide = self.coefficient();
         wide.mul_pow10(shift);
-        wide.div_rem(divisor);
+        wide.div_rem(&other.coefficient());
         Self::from_wide(
             self.neg != other.neg,
             wide,
@@ -436,25 +494,73 @@ impl Number {
         if other.is_zero() {
             return None;
         }
-        let (a, b) = (self.coefficient(), other.coefficient());
+        let (mut remainder, mut divisor) = (self.coefficient(), other.coefficient());
         let shift = i32::from(self.exp) - i32::from(other.exp);
         if shift >= 0 {
-            let mut remainder = a % b;
+            remainder = remainder.div_rem(&divisor);
             for _ in 0..shift {
-                let mut wide = U256::product(remainder, 10);
-                remainder = wide.div_rem(b);
+                remainder.mul_pow10(1);
+                remainder = remainder.div_rem(&divisor);
             }
-            return Self::canonical(self.neg, remainder, i32::from(other.exp));
+            return Self::from_wide(self.neg, remainder, i32::from(other.exp));
         }
         let shift = shift.unsigned_abs();
-        match 10u128
-            .checked_pow(shift)
-            .and_then(|power| b.checked_mul(power))
-        {
-            Some(divisor) => Self::canonical(self.neg, a % divisor, i32::from(self.exp)),
-            // The divisor exceeds every 38-digit dividend.
-            None => Some(self),
+        if shift > MAX_DIGITS {
+            // The divisor exceeds every dividend of `MAX_DIGITS` digits.
+            return Some(self);
         }
+        divisor.mul_pow10(shift);
+        Self::from_wide(self.neg, remainder.div_rem(&divisor), i32::from(self.exp))
+    }
+
+    /// The value of `text` as an Oracle numeric literal: digits beyond the
+    /// ones `NUMBER` holds are rounded off.
+    pub fn parse_rounding(text: &str) -> Result<Self, NumberError> {
+        match text.parse() {
+            Err(NumberError::Precision) => {}
+            other => return other,
+        }
+        let (mantissa, exponent) = match text.find(['e', 'E']) {
+            Some(at) => (
+                &text[..at],
+                text[at + 1..]
+                    .parse::<i32>()
+                    .map_err(|_| NumberError::Invalid)?,
+            ),
+            None => (text, 0),
+        };
+        let neg = mantissa.starts_with('-');
+        let point = mantissa.find('.');
+        let digits: Vec<u8> = mantissa.bytes().filter(u8::is_ascii_digit).collect();
+        let first = digits
+            .iter()
+            .position(|digit| *digit != b'0')
+            .unwrap_or(digits.len());
+        let integer = mantissa[..point.unwrap_or(mantissa.len())]
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .count() as i32;
+        // One digit beyond the kept ones decides the rounding.
+        let used = &digits[first..digits.len().min(first + MAX_DIGITS as usize + 1)];
+        let mut wide = Wide::from_u128(0);
+        for digit in used {
+            wide.mul_pow10(1);
+            wide.add(&Wide::from_u128(u128::from(digit - b'0')));
+        }
+        let exp = integer - first as i32 - used.len() as i32;
+        Self::from_wide(neg, wide, exp.saturating_add(exponent)).ok_or(NumberError::Range)
+    }
+
+    /// The value rounded to `bits` significant binary digits, as `FLOAT(bits)`
+    /// stores it: to the decimal digits that many bits are worth.
+    #[must_use]
+    pub fn round_to_binary_precision(&self, bits: u8) -> Self {
+        let digits = (f64::from(bits) * std::f64::consts::LOG10_2).ceil() as i32;
+        self.round_to_scale(
+            digits - self.adjusted(),
+            RoundingStrategy::MidpointAwayFromZero,
+        )
+        .unwrap_or(*self)
     }
 }
 
@@ -476,12 +582,16 @@ impl Ord for Number {
             return a.cmp(&b);
         }
         let magnitude = self.adjusted().cmp(&other.adjusted()).then_with(|| {
-            // Same leading position: align both coefficients to 38 digits.
+            // Same leading position: align both coefficients.
             let align = |n: &Self| {
-                let c = n.coefficient();
-                c * pow10(MAX_DIGITS - digit_count(c))
+                let mut wide = n.coefficient();
+                wide.mul_pow10(MAX_DIGITS - n.digits());
+                wide
             };
-            align(self).cmp(&align(other))
+            match (self.native(), other.native()) {
+                (Some(x), Some(y)) if self.exp == other.exp => x.cmp(&y),
+                _ => align(self).cmp(&align(other)),
+            }
         });
         if a < 0 {
             magnitude.reverse()
@@ -537,7 +647,7 @@ impl FromStr for Number {
         let bytes = text.as_bytes();
         let neg = bytes.first() == Some(&b'-');
         let mut pos = usize::from(neg || bytes.first() == Some(&b'+'));
-        let mut coefficient = 0u128;
+        let mut coefficient = Wide::from_u128(0);
         let mut digits = 0u32;
         // Zeros seen since the last nonzero digit, not yet in `coefficient`.
         let mut zeros = 0i64;
@@ -552,15 +662,16 @@ impl FromStr for Number {
                     fraction += i64::from(seen_point);
                     if byte == b'0' {
                         zeros += 1;
-                    } else if coefficient == 0 {
-                        coefficient = u128::from(byte - b'0');
+                    } else if digits == 0 {
+                        coefficient = Wide::from_u128(u128::from(byte - b'0'));
                         digits = 1;
                         zeros = 0;
                     } else if i64::from(digits) + zeros + 1 > i64::from(MAX_DIGITS) {
                         too_precise = true;
                     } else {
                         let step = zeros as u32 + 1;
-                        coefficient = coefficient * pow10(step) + u128::from(byte - b'0');
+                        coefficient.mul_pow10(step);
+                        coefficient.add(&Wide::from_u128(u128::from(byte - b'0')));
                         digits += step;
                         zeros = 0;
                     }
@@ -586,11 +697,14 @@ impl FromStr for Number {
         if too_precise {
             return Err(NumberError::Precision);
         }
-        if coefficient == 0 {
+        if digits == 0 {
             return Ok(Self::ZERO);
         }
         let exp = i32::try_from(zeros - fraction + exponent).map_err(|_| NumberError::Range)?;
-        Self::canonical(neg, coefficient, exp).ok_or(NumberError::Range)
+        if digits > MAX_PRECISION && digits > Self::kept_digits(digits as i32 + exp) {
+            return Err(NumberError::Precision);
+        }
+        Self::from_wide(neg, coefficient, exp).ok_or(NumberError::Range)
     }
 }
 
@@ -676,37 +790,73 @@ impl MulAssign for Number {
     }
 }
 
-/// Just enough unsigned 256-bit arithmetic for exact intermediates.
-/// Limbs are little-endian.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct U256([u64; 4]);
+/// An unsigned integer wide enough for the product of two coefficients, or a
+/// coefficient aligned to another's exponent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wide([u64; 5]);
 
-impl U256 {
-    fn from_u128(value: u128) -> Self {
-        Self([value as u64, (value >> 64) as u64, 0, 0])
+impl From<u128> for Wide {
+    fn from(value: u128) -> Self {
+        Self::from_u128(value)
+    }
+}
+
+impl fmt::Display for Wide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(native) = self.native() {
+            return write!(f, "{native}");
+        }
+        let mut rest = *self;
+        let low = rest.div_rem_small(10_000_000_000_000_000_000);
+        write!(f, "{rest}{low:019}")
+    }
+}
+
+impl Wide {
+    const fn from_u128(value: u128) -> Self {
+        Self([value as u64, (value >> 64) as u64, 0, 0, 0])
     }
 
-    fn low_u128(&self) -> u128 {
-        (u128::from(self.0[1]) << 64) | u128::from(self.0[0])
+    /// The value when a `u128` holds it.
+    #[must_use]
+    pub fn native(&self) -> Option<u128> {
+        (self.0[2] == 0 && self.0[3] == 0 && self.0[4] == 0)
+            .then(|| (u128::from(self.0[1]) << 64) | u128::from(self.0[0]))
     }
 
-    fn product(a: u128, b: u128) -> Self {
-        let a = [a as u64, (a >> 64) as u64];
-        let b = [b as u64, (b >> 64) as u64];
-        let mut out = [0u64; 4];
-        for (i, &x) in a.iter().enumerate() {
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0; 5]
+    }
+
+    fn digit_count(&self) -> u32 {
+        let mut count = 0;
+        let mut rest = *self;
+        loop {
+            if let Some(native) = rest.native() {
+                return count + digit_count(native);
+            }
+            rest.div_rem_small(10_000_000_000_000_000_000);
+            count += 19;
+        }
+    }
+
+    fn product(a: &Self, b: &Self) -> Self {
+        let mut out = [0u64; 5];
+        for (i, &x) in a.0.iter().enumerate().filter(|(_, x)| **x != 0) {
             let mut carry = 0u128;
-            for (j, &y) in b.iter().enumerate() {
+            for (j, &y) in b.0.iter().enumerate().take(5 - i) {
                 let current = u128::from(x) * u128::from(y) + u128::from(out[i + j]) + carry;
                 out[i + j] = current as u64;
                 carry = current >> 64;
             }
-            out[i + 2] = carry as u64;
+            debug_assert_eq!(carry, 0, "product exceeds the wide form");
         }
         Self(out)
     }
 
-    fn mul_pow10(&mut self, mut exp: u32) {
+    /// Multiply by `10^exp`.
+    pub fn mul_pow10(&mut self, mut exp: u32) {
         while exp > 0 {
             let step = exp.min(19);
             let factor = u128::from(10u64.pow(step));
@@ -716,12 +866,12 @@ impl U256 {
                 *limb = current as u64;
                 carry = current >> 64;
             }
-            debug_assert_eq!(carry, 0, "intermediate exceeds 256 bits");
+            debug_assert_eq!(carry, 0, "intermediate exceeds the wide form");
             exp -= step;
         }
     }
 
-    fn add(&mut self, other: &Self) {
+    pub fn add(&mut self, other: &Self) {
         let mut carry = false;
         for (limb, &rhs) in self.0.iter_mut().zip(&other.0) {
             let (sum, first) = limb.overflowing_add(rhs);
@@ -742,7 +892,8 @@ impl U256 {
         }
     }
 
-    fn div_rem_small(&mut self, divisor: u64) -> u64 {
+    /// Divide in place; returns the remainder.
+    pub fn div_rem_small(&mut self, divisor: u64) -> u64 {
         let mut remainder = 0u128;
         for limb in self.0.iter_mut().rev() {
             let current = (remainder << 64) | u128::from(*limb);
@@ -752,18 +903,24 @@ impl U256 {
         remainder as u64
     }
 
-    /// Divide in place by a divisor below `2^127`; returns the remainder.
-    fn div_rem(&mut self, divisor: u128) -> u128 {
-        debug_assert!(divisor != 0 && divisor < (1 << 127));
-        if let Ok(small) = u64::try_from(divisor) {
-            return u128::from(self.div_rem_small(small));
+    /// Divide in place by a nonzero divisor; returns the remainder.
+    fn div_rem(&mut self, divisor: &Self) -> Self {
+        if let Some(divisor) = divisor.native()
+            && let Ok(small) = u64::try_from(divisor)
+        {
+            return Self::from_u128(u128::from(self.div_rem_small(small)));
         }
-        let mut remainder = 0u128;
-        let mut quotient = [0u64; 4];
-        for bit in (0..256).rev() {
-            remainder = (remainder << 1) | u128::from((self.0[bit / 64] >> (bit % 64)) & 1);
-            if remainder >= divisor {
-                remainder -= divisor;
+        let mut remainder = Self::from_u128(0);
+        let mut quotient = [0u64; 5];
+        for bit in (0..320).rev() {
+            let mut carry = (self.0[bit / 64] >> (bit % 64)) & 1;
+            for limb in &mut remainder.0 {
+                let next = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = next;
+            }
+            if remainder >= *divisor {
+                remainder.sub(divisor);
                 quotient[bit / 64] |= 1 << (bit % 64);
             }
         }
@@ -772,13 +929,13 @@ impl U256 {
     }
 }
 
-impl Ord for U256 {
+impl Ord for Wide {
     fn cmp(&self, other: &Self) -> Ordering {
         self.0.iter().rev().cmp(other.0.iter().rev())
     }
 }
 
-impl PartialOrd for U256 {
+impl PartialOrd for Wide {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -819,8 +976,17 @@ mod tests {
 
     #[test]
     fn parsing_never_rounds() {
+        // One digit before the point leaves 39 significant digits, two leave 40.
         let thirty_nine = "1.23456789012345678901234567890123456789";
-        assert_eq!(thirty_nine.parse::<Number>(), Err(NumberError::Precision));
+        assert_eq!(n(thirty_nine).to_string(), thirty_nine);
+        assert_eq!(
+            format!("{thirty_nine}1").parse::<Number>(),
+            Err(NumberError::Precision)
+        );
+        assert_eq!(
+            Number::parse_rounding(&format!("{thirty_nine}6")),
+            Ok(n("1.2345678901234567890123456789012345679"))
+        );
         assert_eq!("1E126".parse::<Number>(), Err(NumberError::Range));
         for bad in ["", "-", ".", "1.2.3", "1e", "abc", " 1", "1 ", "NaN"] {
             assert_eq!(bad.parse::<Number>(), Err(NumberError::Invalid), "{bad:?}");
@@ -838,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn arithmetic_is_exact_within_38_digits() {
+    fn arithmetic_is_exact_within_the_kept_digits() {
         assert_eq!(n(NINES) + Number::ONE, n("1E38"));
         assert_eq!(n(NINES) - n(NINES), Number::ZERO);
         assert_eq!(
@@ -858,24 +1024,23 @@ mod tests {
         assert_eq!(n("-5") + n("3.25"), n("-1.75"));
     }
 
+    // Digits from `DUMP` on Oracle 23 Free: twenty base-100 digits aligned to
+    // the decimal point.
     #[test]
-    fn rounding_beyond_38_digits_is_half_away_from_zero() {
-        // 39-digit intermediates.
-        assert_eq!(n(NINES) + n("0.5"), n("1E38"));
-        assert_eq!(n(NINES) + n("0.4"), n(NINES));
-        assert_eq!(-n(NINES) - n("0.5"), n("-1E38"));
-        assert_eq!(
-            n("1") / n("3"),
-            n("0.33333333333333333333333333333333333333")
-        );
-        assert_eq!(
-            n("2") / n("3"),
-            n("0.66666666666666666666666666666666666667")
-        );
+    fn rounding_beyond_the_kept_digits_is_half_away_from_zero() {
+        assert_eq!(n(NINES) + n("0.99"), n(&format!("{NINES}.99")));
+        assert_eq!(n(NINES) + n("0.995"), n("1E38"));
+        assert_eq!(n(NINES) + n("0.994"), n(&format!("{NINES}.99")));
+        assert_eq!(-n(NINES) - n("0.995"), n("-1E38"));
+        let repeated = |digit: &str, count| digit.repeat(count);
+        assert_eq!(n("1") / n("3"), n(&format!("0.{}", repeated("3", 40))));
+        assert_eq!(n("2") / n("3"), n(&format!("0.{}7", repeated("6", 39))));
+        // One digit in the leading pair leaves 39.
+        assert_eq!(n("20") / n("3"), n(&format!("6.{}7", repeated("6", 37))));
         assert_eq!(n("1") / n("8"), n("0.125"));
         assert_eq!(
-            n(NINES) / n("99999999999999999999999999999999999998"),
-            n("1.0000000000000000000000000000000000000")
+            n("12345678901234567890") * n("12345678901234567891"),
+            n("152415787532388367514250878776253619990")
         );
     }
 

@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::collation::CollationId;
 use crate::error::DbError;
-use crate::number::{MAX_DIGITS, Number};
+use crate::number::{MAX_PRECISION, Number};
 
 /// Canonical internal type system. Protocol adapters convert only at the edge.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -71,8 +71,6 @@ pub enum DataType {
         max_len: Option<u32>,
         collation: CollationId,
     },
-    /// 32-bit IEEE-754 float, held widened in [`Value::Float64`].
-    Float32,
     /// MySQL `YEAR`.
     Year,
     /// MySQL `BIT(bits)`, held as an unsigned integer.
@@ -85,6 +83,18 @@ pub enum DataType {
         shape: GeometryShape,
         srid: Option<u32>,
     },
+    /// An Oracle character type that [`Self::Varchar`] does not describe.
+    Text(TextType),
+    /// 32-bit IEEE-754 float. Values are held as the `f64` of equal value.
+    Float32,
+    /// Oracle `FLOAT(p)`: an exact decimal rounded to `bits` binary digits.
+    BinaryDecimal { bits: u8 },
+    /// Oracle `RAW(n)`.
+    Raw { max_len: u32 },
+    /// Oracle `LONG RAW`.
+    LongRaw,
+    /// Oracle `ROWID` and, when `universal`, `UROWID`, held as text.
+    RowId { universal: bool },
 }
 
 /// The geometry types a MySQL column can be declared with.
@@ -141,6 +151,71 @@ impl GeometryShape {
     }
 }
 
+/// The character types whose declaration changes padding, length counting or
+/// the description a client receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum TextKind {
+    Varchar2,
+    /// Blank-padded to the declared length.
+    Char,
+    Nvarchar2,
+    /// Blank-padded, in the national character set.
+    Nchar,
+    Long,
+    Nclob,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct TextType {
+    pub kind: TextKind,
+    pub max_len: Option<u32>,
+    /// `max_len` counts UTF-8 bytes rather than characters.
+    pub bytes: bool,
+}
+
+impl TextType {
+    pub const fn new(kind: TextKind, max_len: Option<u32>, bytes: bool) -> Self {
+        Self {
+            kind,
+            max_len,
+            bytes,
+        }
+    }
+
+    /// Whether values are blank-padded to the declared length.
+    pub const fn is_fixed(self) -> bool {
+        matches!(self.kind, TextKind::Char | TextKind::Nchar)
+    }
+
+    /// Whether the type belongs to the national character set.
+    pub const fn is_national(self) -> bool {
+        matches!(
+            self.kind,
+            TextKind::Nvarchar2 | TextKind::Nchar | TextKind::Nclob
+        )
+    }
+
+    /// The length of `text` in the unit `max_len` counts.
+    pub fn measure(self, text: &str) -> usize {
+        if self.bytes {
+            text.len()
+        } else {
+            text.chars().count()
+        }
+    }
+
+    /// `text` with the blanks its declaration adds.
+    pub fn pad(self, mut text: String) -> String {
+        if self.is_fixed()
+            && let Some(max_len) = self.max_len
+        {
+            let missing = (max_len as usize).saturating_sub(self.measure(&text));
+            text.extend(std::iter::repeat_n(' ', missing));
+        }
+        text
+    }
+}
+
 impl DataType {
     /// The declared length that marks Oracle `CLOB`: text like any other
     /// `Varchar`, delivered to clients through a LOB locator. Carrying it in
@@ -165,16 +240,66 @@ impl DataType {
         )
     }
 
+    /// Any character type, large objects included.
+    pub fn is_text(&self) -> bool {
+        matches!(self, Self::Varchar { .. } | Self::Collated { .. } | Self::Text(_))
+    }
+
+    /// The declared maximum length of a character type, in its own unit.
+    pub fn max_text_len(&self) -> Option<u32> {
+        match self {
+            Self::Varchar { max_len } | Self::Collated { max_len, .. } => *max_len,
+            Self::Text(text) => text.max_len,
+            _ => None,
+        }
+    }
+
+    /// Blank-padded text.
+    pub fn is_fixed_text(&self) -> bool {
+        matches!(self, Self::Text(text) if text.is_fixed())
+    }
+
+    /// A character large object.
+    pub fn is_character_lob(&self) -> bool {
+        *self == Self::CLOB || matches!(self, Self::Text(text) if text.kind == TextKind::Nclob)
+    }
+
+    /// Any binary type.
+    pub fn is_binary(&self) -> bool {
+        matches!(
+            self,
+            Self::Bytes | Self::Blob | Self::Raw { .. } | Self::LongRaw
+        )
+    }
+
+    /// A binary floating-point type.
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::Float64 | Self::Float32)
+    }
+
+    /// An exact decimal type.
+    pub fn is_decimal(&self) -> bool {
+        matches!(self, Self::Decimal { .. } | Self::BinaryDecimal { .. })
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_float() || self.is_decimal() || matches!(self, Self::Int64 | Self::Unsigned { .. })
+    }
+
+    pub fn is_interval(&self) -> bool {
+        matches!(self, Self::IntervalYm { .. } | Self::IntervalDs { .. })
+    }
+
+    /// Oracle `CHAR(len)` counted in bytes.
+    pub fn char(len: u32) -> Self {
+        Self::Text(TextType::new(TextKind::Char, Some(len), true))
+    }
+
     /// `TIMESTAMP` with Oracle's default fraction precision.
     pub fn timestamp() -> Self {
         Self::Timestamp {
             precision: DEFAULT_TIMESTAMP_PRECISION,
         }
-    }
-
-    /// Whether values are character strings with an order of their own.
-    pub fn is_text(&self) -> bool {
-        matches!(self, Self::Varchar { .. } | Self::Collated { .. })
     }
 
     pub fn number() -> Self {
@@ -478,10 +603,10 @@ impl DataType {
             .map(|p| {
                 u8::try_from(p)
                     .ok()
-                    .filter(|p| (1..=MAX_DIGITS as u8).contains(p))
+                    .filter(|p| (1..=MAX_PRECISION as u8).contains(p))
                     .ok_or_else(|| {
                         DbError::TypeMismatch(format!(
-                            "numeric precision {p} is out of range (1 to {MAX_DIGITS})"
+                            "numeric precision {p} is out of range (1 to {MAX_PRECISION})"
                         ))
                     })
             })

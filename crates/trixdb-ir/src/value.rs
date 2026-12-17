@@ -178,6 +178,63 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             }
             Value::Varchar(s)
         }
+        DataType::Text(text) => {
+            let converted = coerce_value(value, &DataType::Varchar { max_len: None })?;
+            let Value::Varchar(s) = converted else {
+                return Ok(converted);
+            };
+            if let Some(max_len) = text.max_len
+                && text.measure(&s) > max_len as usize
+            {
+                return Err(DbError::ValueTooLong {
+                    column: None,
+                    actual: text.measure(&s) as u64,
+                    limit: u64::from(max_len),
+                    unit: if text.bytes {
+                        LengthUnit::Bytes
+                    } else {
+                        LengthUnit::Characters
+                    },
+                });
+            }
+            Value::Varchar(text.pad(s))
+        }
+        DataType::RowId { .. } => coerce_value(value, &DataType::Varchar { max_len: None })?,
+        DataType::Float32 => {
+            let wide = coerce_value(value, &DataType::Float64)?;
+            let Value::Float64(v) = wide else {
+                return Ok(wide);
+            };
+            let narrow = v as f32;
+            if v.is_finite() && !narrow.is_finite() {
+                return Err(DbError::NumericOverflow {
+                    operation: "BINARY_FLOAT conversion".into(),
+                });
+            }
+            Value::Float64(f64::from(narrow))
+        }
+        DataType::BinaryDecimal { bits } => {
+            let exact = coerce_value(value, &DataType::number())?;
+            match exact {
+                Value::Int64(v) => number_value(Decimal::from(v).round_to_binary_precision(*bits)),
+                Value::Decimal(v) => number_value(v.round_to_binary_precision(*bits)),
+                other => other,
+            }
+        }
+        DataType::Raw { max_len } => {
+            let raw = coerce_value(value, &DataType::Bytes)?;
+            if let Value::Bytes(bytes) = &raw
+                && bytes.len() > *max_len as usize
+            {
+                return Err(DbError::ValueTooLong {
+                    column: None,
+                    actual: bytes.len() as u64,
+                    limit: u64::from(*max_len),
+                    unit: LengthUnit::Bytes,
+                });
+            }
+            raw
+        }
         DataType::Timestamp { precision } => {
             let micros = local_datetime(value, target)?;
             Value::Timestamp(round_to_precision(micros, *precision)?)
@@ -286,7 +343,7 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             };
             Value::Timestamp(round_to_precision(utc, *precision)?)
         }
-        DataType::Bytes | DataType::Blob => match value {
+        DataType::Bytes | DataType::Blob | DataType::LongRaw => match value {
             Value::Uuid(id) => Value::Bytes(id.to_vec()),
             Value::Bytes(v) => Value::Bytes(v),
             Value::Varchar(s) => Value::Bytes(s.into_bytes()),

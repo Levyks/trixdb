@@ -4,7 +4,11 @@ use tnswire::backend::DescribeCaps;
 use tnswire::encode;
 use tnswire::error::{Error, Result};
 use tnswire::wire::{self, BindValue};
-use trixdb_core::{DataType, Decimal, Value};
+use trixdb_core::{DataType, Decimal, TextKind, Value};
+
+/// The character-set form of national text, which travels as UTF-16 whatever
+/// the database character set is.
+const NATIONAL_FORM: u8 = 2;
 
 pub(crate) fn bind_to_value(bind: &BindValue) -> Result<Value> {
     match bind {
@@ -67,14 +71,57 @@ pub(crate) fn column_meta(
             scale.unwrap_or(0),
         ),
         DataType::Int64 => tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 0),
-        DataType::Float64 | DataType::Float32 if caps.native_binary_floats => {
+        DataType::Float64 if caps.native_binary_floats => {
             let mut m = tnswire::wire::ColumnMeta::raw(column.name.clone(), 8);
             m.oracle_type = 101;
+            m
+        }
+        DataType::Float32 if caps.native_binary_floats => {
+            let mut m = tnswire::wire::ColumnMeta::raw(column.name.clone(), 4);
+            m.oracle_type = 100;
             m
         }
         DataType::Float64 | DataType::Float32 => {
             tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 15)
         }
+        // A binary precision is announced with the scale `-127`.
+        DataType::BinaryDecimal { bits } => {
+            tnswire::wire::ColumnMeta::number(column.name.clone(), *bits as i8, -127)
+        }
+        // The LOB transport serves UTF-8, so a national large object is
+        // announced in the database character set its bytes are in.
+        DataType::Text(text) if text.kind == TextKind::Nclob && caps.lob_locators => {
+            tnswire::wire::ColumnMeta::clob(column.name.clone())
+        }
+        DataType::Text(text) => {
+            let mut m = tnswire::wire::ColumnMeta::varchar(
+                column.name.clone(),
+                text.max_len
+                    .map_or(4000, |len| {
+                        // A UTF-16 unit takes two bytes.
+                        len.saturating_mul(if text.is_national() { 2 } else { 1 })
+                    })
+                    .clamp(1, 32767),
+            );
+            m.oracle_type = match text.kind {
+                TextKind::Char | TextKind::Nchar => 96,
+                TextKind::Long => 8,
+                _ => 1,
+            };
+            if text.is_national() {
+                m.charset_form = NATIONAL_FORM;
+            }
+            m
+        }
+        DataType::Raw { max_len } => {
+            tnswire::wire::ColumnMeta::raw(column.name.clone(), (*max_len).max(1))
+        }
+        DataType::LongRaw => {
+            let mut m = tnswire::wire::ColumnMeta::raw(column.name.clone(), 2000);
+            m.oracle_type = 24;
+            m
+        }
+        DataType::RowId { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } if caps.lob_locators => tnswire::wire::ColumnMeta::clob(column.name.clone()),
@@ -178,6 +225,8 @@ fn interval_meta(
 pub(crate) struct ColumnEncoder {
     oracle_type: u8,
     oci: bool,
+    /// Text goes out as UTF-16, as the descriptor announces it.
+    national: bool,
     data_type: DataType,
     heading: String,
 }
@@ -197,8 +246,18 @@ impl ColumnEncoder {
             | DataType::Year
             | DataType::Bit { .. }
             | DataType::Unsigned { .. } => 2,
-            DataType::Float64 | DataType::Float32 if caps.native_binary_floats => 101,
-            DataType::Float64 | DataType::Float32 => 2,
+            DataType::Float64 if caps.native_binary_floats => 101,
+            DataType::Float32 if caps.native_binary_floats => 100,
+            DataType::Float64 | DataType::Float32 | DataType::BinaryDecimal { .. } => 2,
+            DataType::Text(text) => match text.kind {
+                TextKind::Nclob if caps.lob_locators => 112,
+                TextKind::Char | TextKind::Nchar => 96,
+                TextKind::Long => 8,
+                _ => 1,
+            },
+            DataType::RowId { .. } => 1,
+            DataType::Raw { .. } => 23,
+            DataType::LongRaw => 24,
             DataType::Varchar {
                 max_len: Some(DataType::CLOB_LENGTH),
             } if caps.lob_locators => 112,
@@ -236,6 +295,7 @@ impl ColumnEncoder {
         Ok(Self {
             oracle_type: expected,
             oci: caps.oci,
+            national: descriptor.charset_form == NATIONAL_FORM,
             data_type: column.data_type.clone(),
             heading: descriptor.name,
         })
@@ -252,13 +312,31 @@ impl ColumnEncoder {
     }
 
     pub(crate) fn encode(&self, value: &Value) -> Result<Option<Vec<u8>>> {
+        let bytes = self.encode_in_database_charset(value)?;
+        if !self.national {
+            return Ok(bytes);
+        }
+        bytes
+            .map(|bytes| {
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Error::DataConversionError(format!(
+                        "national column {} holds text that is not UTF-8",
+                        self.heading
+                    ))
+                })?;
+                Ok(text.encode_utf16().flat_map(u16::to_be_bytes).collect())
+            })
+            .transpose()
+    }
+
+    fn encode_in_database_charset(&self, value: &Value) -> Result<Option<Vec<u8>>> {
         if value.is_null() {
             return Ok(None);
         }
         // Schema inference is not exact for every expression. Character
         // columns carry a number or interval as its text, and a BINARY_DOUBLE
         // slot takes any number as a double.
-        if self.oracle_type == 1 {
+        if matches!(self.oracle_type, 1 | 8 | 96) {
             let text = match value {
                 Value::Bool(v) => Some(i64::from(*v).to_string()),
                 Value::Int64(v) => Some(v.to_string()),
@@ -279,23 +357,25 @@ impl ColumnEncoder {
                 return Ok(Some(text.into_bytes()));
             }
         }
-        if self.oracle_type == 101 {
+        if let 100 | 101 = self.oracle_type {
             let number = match value {
                 Value::Int64(v) => Some(*v as f64),
                 Value::Decimal(v) => Some(v.to_f64()),
                 _ => None,
             };
             if let Some(number) = number {
-                return encode_value(&Value::Float64(number), 101, self.oci);
+                return encode_value(&Value::Float64(number), self.oracle_type, self.oci);
             }
         }
         let agrees = match &self.data_type {
-            DataType::Bytes | DataType::Blob | DataType::Geometry { .. } => {
+            DataType::Bytes | DataType::Blob | DataType::Raw { .. } | DataType::LongRaw | DataType::Geometry { .. } => {
                 matches!(value, Value::Bytes(_) | Value::Varchar(_))
             }
             DataType::Varchar { .. }
-            | DataType::Collated { .. }
+            | DataType::Text(_)
+            | DataType::RowId { .. }
             | DataType::Json
+            | DataType::Collated { .. }
             | DataType::Enum { .. }
             | DataType::Set { .. } => {
                 matches!(value, Value::Varchar(_))
@@ -314,6 +394,7 @@ impl ColumnEncoder {
             DataType::Int64
             | DataType::Unsigned { .. }
             | DataType::Decimal { .. }
+            | DataType::BinaryDecimal { .. }
             | DataType::Float64
             | DataType::Float32
             | DataType::Year
@@ -345,6 +426,7 @@ pub(crate) fn encode_value(value: &Value, oracle_type: u8, oci: bool) -> Result<
         (Value::Int64(v), _) => wire::encode_oracle_number_i64(*v),
         (Value::Decimal(v), _) => wire::encode_oracle_number_decimal(&v.to_string())?,
         (Value::Float64(v), 101) => encode::encode_binary_double(*v).to_vec(),
+        (Value::Float64(v), 100) => encode::encode_binary_float(*v as f32).to_vec(),
         (Value::Float64(v), _) => encode_f64_as_number(*v)?,
         (Value::Timestamp(v), 12) => encode::encode_oracle_date(timestamp_naive(*v)?),
         (Value::Timestamp(v), 181) => {
@@ -485,8 +567,38 @@ mod tests {
         assert_eq!(wire, [119, 170, 1, 1, 1, 1, 2, 0, 0, 0, 0, 17, 30]);
     }
 
+    // A client decodes a column by the character-set form of its descriptor.
     #[test]
-    fn number_binds_keep_38_digits() {
+    fn national_text_is_sent_in_the_charset_it_is_described_with() {
+        use trixdb_core::TextType;
+        let caps = DescribeCaps {
+            lob_locators: true,
+            ..DescribeCaps::LENIENT
+        };
+        let column = |kind| {
+            let data_type = DataType::Text(TextType::new(kind, Some(3), false));
+            trixdb_core::ColumnMeta::new("c", data_type, true)
+        };
+        let text = Value::Varchar("a\u{e9}".into());
+        for kind in [TextKind::Nvarchar2, TextKind::Nchar] {
+            let column = column(kind);
+            let described = column_meta(&column, 1, caps);
+            assert_eq!(described.charset_form, 2);
+            assert_eq!(described.max_size, 6);
+            let encoder = ColumnEncoder::new(&column, caps).unwrap();
+            assert_eq!(encoder.encode(&text).unwrap().unwrap(), [0, b'a', 0, 0xe9]);
+        }
+        for kind in [TextKind::Varchar2, TextKind::Char, TextKind::Nclob] {
+            let column = column(kind);
+            assert_eq!(column_meta(&column, 1, caps).charset_form, 1, "{kind:?}");
+            let encoder = ColumnEncoder::new(&column, caps).unwrap();
+            let sent = encoder.encode(&text).unwrap().unwrap();
+            assert_eq!(sent, "a\u{e9}".as_bytes(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn number_binds_keep_every_digit() {
         let text = "-12345678901234567890.123456789012345678";
         let value = bind_to_value(&BindValue::Number(text.into())).unwrap();
         let wire = encode_value(&value, 2, false).unwrap().unwrap();
@@ -494,7 +606,7 @@ mod tests {
         assert!(matches!(value, Value::Decimal(d) if d.to_string() == text));
         assert!(
             bind_to_value(&BindValue::Number(
-                "1.00000000000000000000000000000000000001".into()
+                "1.0000000000000000000000000000000000000001".into()
             ))
             .is_err()
         );

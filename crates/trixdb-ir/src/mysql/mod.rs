@@ -327,6 +327,20 @@ impl Ty {
                 ))
             },
             DataType::Geometry { .. } => Self::GEOMETRY,
+            // Columns another dialect declared.
+            DataType::Text(text) => implicit(Self::text(
+                text.max_len.unwrap_or(u32::MAX),
+                CollationId::UTF8MB4_0900_AI_CI,
+                coercibility::IMPLICIT,
+            )),
+            DataType::RowId { .. } => implicit(Self::text(
+                4000,
+                CollationId::UTF8MB4_0900_AI_CI,
+                coercibility::IMPLICIT,
+            )),
+            DataType::BinaryDecimal { .. } => Self::decimal(38, 30),
+            DataType::Raw { max_len } => Self::binary(*max_len),
+            DataType::LongRaw => Self::binary(u32::MAX),
             DataType::Uuid | DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => implicit(
                 Self::text(36, CollationId::UTF8MB4_0900_AI_CI, coercibility::IMPLICIT),
             ),

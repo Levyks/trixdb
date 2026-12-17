@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::collation::CollationId;
 use crate::{
-    DataType, DbError, Decimal, LengthUnit, MAX_DIGITS, RangeDomain, RoundingStrategy, Value,
+    DataType, DbError, Decimal, LengthUnit, MAX_PRECISION, RangeDomain, RoundingStrategy, Value,
 };
 
 /// Binary floating-point width.
@@ -148,10 +148,10 @@ impl Domain {
     /// Checked constructor for exact decimal precision and scale.
     pub fn decimal(precision: Option<u8>, scale: Option<i16>) -> Result<Self, DbError> {
         if let Some(p) = precision
-            && (p == 0 || p > MAX_DIGITS as u8)
+            && (p == 0 || p > MAX_PRECISION as u8)
         {
             return Err(DbError::TypeMismatch(format!(
-                "decimal precision {p} out of range (1..={MAX_DIGITS})"
+                "decimal precision {p} out of range (1..={MAX_PRECISION})"
             )));
         }
         if let Some(s) = scale
@@ -371,6 +371,26 @@ impl Domain {
     pub fn from_data_type(data_type: &DataType) -> Result<Self, DbError> {
         match data_type {
             DataType::Int64 => Self::signed(64),
+            DataType::Text(text) => Self::text(
+                text.max_len,
+                if text.bytes {
+                    LengthUnit::Bytes
+                } else {
+                    LengthUnit::Characters
+                },
+                Pad::None,
+                CollationId::CODE_POINT,
+            ),
+            DataType::Float32 => Ok(Self::binary_float(
+                FloatWidth::F32,
+                SpecialPolicy::AllowIeee,
+            )),
+            DataType::BinaryDecimal { .. } => Self::decimal(None, None),
+            DataType::Raw { max_len } => Self::binary(Some(*max_len), Pad::None),
+            DataType::LongRaw => Self::binary(None, Pad::None),
+            DataType::RowId { .. } => {
+                Self::text(None, LengthUnit::Characters, Pad::None, CollationId::CODE_POINT)
+            }
             DataType::Float64 => Ok(Self::binary_float(
                 FloatWidth::F64,
                 SpecialPolicy::AllowIeee,
@@ -1339,14 +1359,16 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
         DataType::Year | DataType::Bit { .. } => {
             matches!(probe, Value::Int64(_) | Value::Decimal(_))
         }
-        DataType::Int64 | DataType::Decimal { .. } => {
+        DataType::Int64 | DataType::Decimal { .. } | DataType::BinaryDecimal { .. } => {
             matches!(probe, Value::Int64(_) | Value::Decimal(_))
         }
         DataType::Float64 | DataType::Float32 => matches!(
             probe,
             Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
         ),
-        DataType::Varchar { .. } => matches!(probe, Value::Varchar(_)),
+        DataType::Varchar { .. } | DataType::Text(_) | DataType::RowId { .. } => {
+            matches!(probe, Value::Varchar(_))
+        }
         DataType::Timestamp { .. } | DataType::Date | DataType::DateOnly => {
             matches!(probe, Value::Timestamp(_))
         }
@@ -1355,7 +1377,9 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
         DataType::IntervalYm { .. } => matches!(probe, Value::IntervalYm(_)),
         DataType::IntervalDs { .. } => matches!(probe, Value::IntervalDs(_)),
         DataType::Bool => matches!(probe, Value::Bool(_)),
-        DataType::Bytes | DataType::Blob => matches!(probe, Value::Bytes(_)),
+        DataType::Bytes | DataType::Blob | DataType::Raw { .. } | DataType::LongRaw => {
+            matches!(probe, Value::Bytes(_))
+        }
     }
 }
 
