@@ -80,6 +80,16 @@ pub struct DialectSemantics {
     pub extended_windows: bool,
     /// A named window may build on one defined after it.
     pub windows_refer_ahead: bool,
+    /// `FOR UPDATE OF` names columns, only table rows can be locked, and the
+    /// rows of an inline view count as those of its tables. Otherwise it names
+    /// tables, any query may lock what it reads, and an inline view keeps its
+    /// rows unlocked.
+    pub locks_by_column: bool,
+    /// Set operations convert columns of unrelated types to text.
+    pub set_operations_convert: bool,
+    /// Recursive `WITH` may drop duplicates and stop at a row limit, and runs
+    /// to a depth the session sets.
+    pub bounded_recursion: bool,
 }
 
 impl DialectSemantics {
@@ -132,6 +142,9 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     windows_need_order: true,
     extended_windows: true,
     windows_refer_ahead: false,
+    locks_by_column: true,
+    set_operations_convert: false,
+    bounded_recursion: false,
 };
 
 /// MySQL compile-time semantics, shared by the parser-free engine and the
@@ -172,6 +185,9 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     windows_need_order: false,
     extended_windows: false,
     windows_refer_ahead: true,
+    locks_by_column: false,
+    set_operations_convert: true,
+    bounded_recursion: true,
 };
 
 /// Semantics for `dialect`, without parser or frontend dispatch.

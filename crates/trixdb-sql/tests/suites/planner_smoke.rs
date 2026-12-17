@@ -127,6 +127,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         catalog_pin: None,
         pending_stat_churn: None,
         for_update: None,
+        row_locks: &[],
         cte_rows: &[],
         rights: trixdb_sql::rights::RightsContext::trusted(state.clone()),
         virtual_relation: trixdb_sql::sysrel::open_relation,

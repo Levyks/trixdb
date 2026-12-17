@@ -23,6 +23,7 @@ pub mod raise;
 pub mod relations;
 pub mod rowid;
 pub mod script;
+pub mod set_order;
 pub mod statement;
 pub mod table;
 pub mod types;

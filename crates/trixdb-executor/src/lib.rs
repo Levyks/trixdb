@@ -26,8 +26,8 @@ pub use physical::{
     PhysicalScanSpec, PlannedQuery, build_query_executor,
 };
 pub use scan::{
-    LazyScan, LocatedRow, RawEvalResult, RowLocation, ScanExec, UniqueKey, UniqueProbe,
-    partitions_for_scan, scan_table_rows,
+    LazyScan, LocatedRow, RawEvalResult, ScanExec, UniqueKey, UniqueProbe, partitions_for_scan,
+    scan_table_rows,
 };
 
 pub use spill::{SpillPolicy, SpillScope};

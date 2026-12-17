@@ -201,7 +201,6 @@ impl DirectPlan {
 
     fn recognize(logical: &LogicalQuery, catalog_generation: u64, subquery: bool) -> Option<Self> {
         if !logical.recursion.is_empty()
-            || logical.locks.is_some()
             || logical.deferred_projection.is_some()
             || logical
                 .row_limit

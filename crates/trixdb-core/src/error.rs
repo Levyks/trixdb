@@ -494,6 +494,8 @@ pub enum Rule {
     DuplicateWithName,
     /// A recursive `WITH` query reached a row it had already expanded.
     RecursiveCycle,
+    /// A recursion that ran longer than the session allows.
+    RecursionTooDeep(u64),
     RecursiveWithoutUnionAll,
     RecursiveWithoutAnchor,
     RecursiveColumnCount,
@@ -510,6 +512,15 @@ pub enum Rule {
     DropUserNeedsCascade(String),
     SysConnectByPathArguments,
     SysConnectByPathSeparator,
+    /// `FOR UPDATE` over rows that are not table rows, in the statement itself
+    /// or in a view it reads.
+    LockingRead {
+        in_view: bool,
+    },
+    /// A table named by `FOR UPDATE OF` that the query does not read.
+    LockTableUnknown(String),
+    /// A table two locking clauses name.
+    LockTableRepeated(String),
     SelectNotGrouped,
     /// A column beside an aggregate in a query without `GROUP BY`.
     SelectNotSingleGroup,
@@ -646,6 +657,9 @@ impl std::fmt::Display for Rule {
                 write!(f, "CASCADE must be specified to drop user {user}")
             }
             Self::DuplicateWithName => f.write_str("duplicate name in WITH clause"),
+            Self::RecursionTooDeep(depth) => {
+                write!(f, "recursive query aborted after {depth} iterations")
+            }
             Self::RecursiveCycle => {
                 f.write_str("cycle detected while executing recursive WITH query")
             }
@@ -663,6 +677,18 @@ impl std::fmt::Display for Rule {
             }
             Self::SysConnectByPathSeparator => {
                 f.write_str("the SYS_CONNECT_BY_PATH separator must be a literal")
+            }
+            Self::LockingRead { in_view: false } => {
+                f.write_str("FOR UPDATE cannot lock grouped, distinct or combined rows")
+            }
+            Self::LockingRead { in_view: true } => {
+                f.write_str("FOR UPDATE cannot lock the rows of this view")
+            }
+            Self::LockTableUnknown(name) => {
+                write!(f, "unresolved table name `{name}` in locking clause")
+            }
+            Self::LockTableRepeated(name) => {
+                write!(f, "table `{name}` appears in multiple locking clauses")
             }
             Self::SelectNotGrouped | Self::SelectNotSingleGroup => {
                 f.write_str("SELECT expression must be grouped or wrapped in an aggregate function")

@@ -361,6 +361,22 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                 ),
                 NamedWindowFault::Duplicate => (3591, format!("Window '{name}' is defined twice.")),
             },
+            // ER_CTE_MAX_RECURSION_DEPTH.
+            Rule::RecursionTooDeep(depth) => (
+                3636,
+                format!(
+                    "Recursive query aborted after {depth} iterations. Try increasing @@cte_max_recursion_depth to a larger value."
+                ),
+            ),
+            // ER_UNRESOLVED_TABLE_LOCK, ER_DUPLICATE_TABLE_LOCK.
+            Rule::LockTableUnknown(name) => (
+                3568,
+                format!("Unresolved table name `{name}` in locking clause."),
+            ),
+            Rule::LockTableRepeated(name) => (
+                3569,
+                format!("Table `{name}` appears in multiple locking clauses."),
+            ),
             // ER_WRONG_FIELD_WITH_GROUP.
             Rule::SelectNotGrouped | Rule::SelectNotSingleGroup => (
                 1055,

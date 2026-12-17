@@ -1,0 +1,277 @@
+//! Which rows `SELECT ... FOR UPDATE` holds when the query is more than one
+//! table. A second session asks with `NOWAIT`, so nothing here waits.
+
+use trixdb_core::{DbError, Dialect, Rule, Value};
+use trixdb_sql::{Engine, EngineExt as _, Outcome, Session, SessionConfig};
+
+fn is_mysql(config: fn() -> SessionConfig) -> bool {
+    config().dialect == Dialect::MySql
+}
+
+fn run(session: &mut Session, sql: &str) {
+    session
+        .execute(sql, &[])
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+fn ids(session: &mut Session, sql: &str) -> Vec<i64> {
+    let Outcome::Rows(cursor) = session
+        .execute(sql, &[])
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        .outcome
+    else {
+        panic!("{sql}: expected rows");
+    };
+    cursor
+        .into_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row.values[0].as_i64_lossless().unwrap())
+        .collect()
+}
+
+/// The ids of `table` another session cannot lock now.
+fn held(other: &mut Session, table: &str) -> Vec<i64> {
+    (1..=3)
+        .filter(|id| {
+            let sql = format!("SELECT id FROM {table} WHERE id = {id} FOR UPDATE NOWAIT");
+            match other.execute(&sql, &[]) {
+                Ok(_) => false,
+                Err(DbError::ResourceBusy(_)) => true,
+                Err(error) => panic!("{sql}: {error:?}"),
+            }
+        })
+        .collect()
+}
+
+/// `a` and `b` with three rows each, `b.a_id` pointing at `a`, and two
+/// sessions in a transaction.
+fn world(config: fn() -> SessionConfig) -> (Engine, Session, Session) {
+    let engine = Engine::in_memory().unwrap();
+    let mut one = engine.session(config());
+    run(&mut one, "CREATE TABLE a (id INT PRIMARY KEY, x INT)");
+    run(
+        &mut one,
+        "CREATE TABLE b (id INT PRIMARY KEY, a_id INT, y INT)",
+    );
+    for id in 1..=3 {
+        run(&mut one, &format!("INSERT INTO a VALUES ({id}, {id})"));
+    }
+    run(&mut one, "INSERT INTO b VALUES (1, 1, 1)");
+    run(&mut one, "INSERT INTO b VALUES (2, 1, 2)");
+    run(&mut one, "INSERT INTO b VALUES (3, 2, 3)");
+    run(&mut one, "COMMIT");
+    let two = engine.session(config());
+    (engine, one, two)
+}
+
+/// Run `sql` in a transaction and return what it holds of `a` and of `b`.
+fn holds(config: fn() -> SessionConfig, sql: &str) -> (Vec<i64>, Vec<i64>) {
+    let (_engine, mut one, mut two) = world(config);
+    if is_mysql(config) {
+        run(&mut one, "START TRANSACTION");
+        run(&mut two, "START TRANSACTION");
+    }
+    run(&mut one, sql);
+    let held_rows = (held(&mut two, "a"), held(&mut two, "b"));
+    run(&mut two, "ROLLBACK");
+    run(&mut one, "ROLLBACK");
+    assert_eq!(
+        (held(&mut two, "a"), held(&mut two, "b")),
+        (vec![], vec![]),
+        "{sql}: released at the end of the transaction"
+    );
+    held_rows
+}
+
+#[test]
+fn a_join_holds_the_joined_rows_of_every_table() {
+    for config in [SessionConfig::oracle, SessionConfig::mysql] {
+        assert_eq!(
+            holds(
+                config,
+                "SELECT a.id FROM a JOIN b ON b.a_id = a.id WHERE b.id = 2 FOR UPDATE"
+            ),
+            (vec![1], vec![2])
+        );
+        assert_eq!(
+            holds(
+                config,
+                "SELECT a.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE a.id = 3 FOR UPDATE"
+            ),
+            (vec![3], vec![]),
+            "an unmatched side has no row to hold"
+        );
+        assert_eq!(
+            holds(
+                config,
+                "SELECT x.id FROM a x JOIN a y ON y.id = x.id + 1 WHERE x.id = 1 FOR UPDATE"
+            ),
+            (vec![1, 2], vec![]),
+            "both readings of one table count"
+        );
+        assert_eq!(
+            holds(
+                config,
+                "SELECT id FROM a WHERE id IN (SELECT a_id FROM b WHERE id = 3) FOR UPDATE"
+            ),
+            (vec![2], vec![]),
+            "a subquery's rows stay free"
+        );
+    }
+}
+
+#[test]
+fn of_chooses_tables_in_mysql_and_columns_in_oracle() {
+    let join = "SELECT a.id FROM a JOIN b ON b.a_id = a.id WHERE b.id = 3";
+    let of = |config, of: &str| holds(config, &format!("{join} FOR UPDATE OF {of}"));
+    assert_eq!(of(SessionConfig::mysql, "a"), (vec![2], vec![]));
+    assert_eq!(of(SessionConfig::mysql, "a, b"), (vec![2], vec![3]));
+    assert_eq!(of(SessionConfig::oracle, "b.y"), (vec![], vec![3]));
+    assert_eq!(of(SessionConfig::oracle, "y"), (vec![], vec![3]));
+    assert_eq!(of(SessionConfig::oracle, "a.x, b.y"), (vec![2], vec![3]));
+
+    let (_engine, mut mysql, _) = world(SessionConfig::mysql);
+    for (clause, rule) in [
+        ("FOR UPDATE OF zz", Rule::LockTableUnknown("ZZ".into())),
+        (
+            "FOR UPDATE OF a FOR SHARE OF a",
+            Rule::LockTableRepeated("A".into()),
+        ),
+    ] {
+        let error = mysql.execute(&format!("{join} {clause}"), &[]).unwrap_err();
+        assert!(
+            matches!(&error, DbError::Rule(found) if *found == rule),
+            "{clause}: {error:?}"
+        );
+    }
+    let (_engine, mut oracle, _) = world(SessionConfig::oracle);
+    let error = oracle
+        .execute(&format!("{join} FOR UPDATE OF a"), &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::oracle::code(&error), 904, "{error:?}");
+}
+
+#[test]
+fn a_view_locks_its_tables_and_an_inline_view_only_in_oracle() {
+    for (config, inline) in [
+        (SessionConfig::oracle as fn() -> SessionConfig, vec![2]),
+        (SessionConfig::mysql, vec![]),
+    ] {
+        let (_engine, mut one, mut two) = world(config);
+        run(
+            &mut one,
+            "CREATE VIEW v AS SELECT id, x FROM a WHERE id < 3",
+        );
+        if is_mysql(config) {
+            run(&mut one, "START TRANSACTION");
+            run(&mut two, "START TRANSACTION");
+        }
+        run(&mut one, "SELECT id FROM v WHERE x > 0 FOR UPDATE");
+        assert_eq!(held(&mut two, "a"), [1, 2]);
+        run(&mut one, "ROLLBACK");
+        run(&mut two, "ROLLBACK");
+        assert_eq!(
+            holds(
+                config,
+                "SELECT id FROM (SELECT id, x FROM a WHERE id = 2) d FOR UPDATE"
+            )
+            .0,
+            inline
+        );
+    }
+}
+
+#[test]
+fn rows_that_are_not_table_rows() {
+    let (_engine, mut oracle, _) = world(SessionConfig::oracle);
+    run(
+        &mut oracle,
+        "CREATE VIEW g AS SELECT x, COUNT(*) AS c FROM a GROUP BY x",
+    );
+    for (sql, code) in [
+        ("SELECT DISTINCT x FROM a FOR UPDATE", 1786),
+        ("SELECT COUNT(*) FROM a FOR UPDATE", 1786),
+        ("SELECT x FROM a GROUP BY x FOR UPDATE", 1786),
+        ("SELECT id FROM a UNION SELECT id FROM b FOR UPDATE", 1786),
+        ("SELECT * FROM g FOR UPDATE", 2014),
+    ] {
+        let error = oracle.execute(sql, &[]).unwrap_err();
+        assert_eq!(trixdb_sql::oracle::code(&error), code, "{sql}: {error:?}");
+    }
+    // MySQL holds what such a query reads, and after a set operation what its
+    // last branch reads.
+    assert_eq!(
+        holds(SessionConfig::mysql, "SELECT COUNT(*) FROM a FOR UPDATE"),
+        (vec![1, 2, 3], vec![])
+    );
+    assert_eq!(
+        holds(
+            SessionConfig::mysql,
+            "SELECT id FROM a UNION SELECT id FROM b FOR UPDATE"
+        ),
+        (vec![], vec![1, 2, 3])
+    );
+}
+
+#[test]
+fn skip_locked_takes_the_next_row_of_a_queue() {
+    for config in [SessionConfig::oracle, SessionConfig::mysql] {
+        let (_engine, mut one, mut two) = world(config);
+        if is_mysql(config) {
+            run(&mut one, "START TRANSACTION");
+            run(&mut two, "START TRANSACTION");
+        }
+        let next = if is_mysql(config) {
+            "SELECT id FROM a ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
+        } else {
+            "SELECT id FROM a WHERE ROWNUM <= 1 FOR UPDATE SKIP LOCKED"
+        };
+        assert_eq!(ids(&mut one, next), [1]);
+        let joined = "SELECT a.id FROM a JOIN b ON b.a_id = a.id ORDER BY b.id \
+                      FOR UPDATE SKIP LOCKED";
+        assert_eq!(
+            ids(&mut two, joined),
+            [2],
+            "a joined row goes when any of its rows is held"
+        );
+        if is_mysql(config) {
+            run(&mut two, "ROLLBACK");
+            assert_eq!(ids(&mut two, next), [2]);
+        }
+    }
+}
+
+#[test]
+fn a_table_without_a_key_and_a_changed_row() {
+    let (_engine, mut one, mut two) = world(SessionConfig::oracle);
+    run(&mut one, "CREATE TABLE k (id INT, x INT)");
+    run(&mut one, "INSERT INTO k VALUES (1, 1)");
+    run(&mut one, "INSERT INTO k VALUES (2, 1)");
+    run(&mut one, "COMMIT");
+    run(
+        &mut one,
+        "SELECT k.id FROM k JOIN a ON a.id = k.id WHERE k.id = 2 FOR UPDATE",
+    );
+    assert_eq!(held(&mut two, "k"), [2]);
+    run(&mut two, "ROLLBACK");
+    run(&mut one, "UPDATE k SET x = 5 WHERE id = 2");
+    run(&mut one, "COMMIT");
+    let Outcome::Rows(cursor) = two
+        .execute(
+            "SELECT k.x FROM k JOIN a ON a.id = k.id ORDER BY k.id FOR UPDATE",
+            &[],
+        )
+        .unwrap()
+        .outcome
+    else {
+        panic!("expected rows");
+    };
+    let seen: Vec<Value> = cursor
+        .into_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values[0].clone())
+        .collect();
+    assert_eq!(seen, [Value::Int64(1), Value::Int64(5)]);
+}

@@ -1182,10 +1182,49 @@ pub struct CaseReport {
     pub differential: bool,
     /// A reference target executed the case.
     pub reference_ran: bool,
+    /// What the reference answered, one line per column, row or error.
+    pub reference: Vec<String>,
     /// Variant claims judged for this case: `(target, claim, verdict)`.
     pub paths: Vec<(String, Claim, Verdict)>,
     /// Index probes: `(target, view, report)`.
     pub probes: Vec<(String, &'static str, ProbeReport)>,
+}
+
+/// An outcome as typed text, nothing rounded or trimmed.
+fn transcript(outcome: &Outcome) -> Vec<String> {
+    match outcome {
+        Outcome::Rows { columns, rows } => columns
+            .iter()
+            .map(|column| {
+                let number = |part: Option<i32>| part.map_or("-".to_string(), |n| n.to_string());
+                format!(
+                    "column {:?} {} {} {} {}",
+                    column.name,
+                    column.native,
+                    number(column.precision),
+                    number(column.scale),
+                    match column.nullable {
+                        Some(true) => "nullable",
+                        Some(false) => "required",
+                        None => "unknown",
+                    }
+                )
+            })
+            .chain(rows.iter().map(|row| {
+                let cells: Vec<String> = row.iter().map(ToString::to_string).collect();
+                format!("row {}", cells.join(" | "))
+            }))
+            .collect(),
+        Outcome::Affected(count) => vec![format!("affected {count}")],
+        Outcome::Done => vec!["done".to_string()],
+        Outcome::Error {
+            code,
+            message,
+            stage,
+            ..
+        } => vec![format!("error {code} at {}: {message}", stage.label())],
+        Outcome::Fault { stage, message } => vec![format!("fault at {}: {message}", stage.label())],
+    }
 }
 
 /// Stages a pass actually observed, given what its driver exposes.
@@ -1333,6 +1372,9 @@ pub async fn run_group(
             let mut found = own_checks(&seen, case);
             let mut used = BTreeSet::new();
             report.reference_ran |= reference;
+            if reference {
+                report.reference = transcript(&seen.rollback.outcome);
+            }
             for (view, probe) in &seen.rollback.probes {
                 report.probes.push((name.clone(), view, probe.clone()));
             }
