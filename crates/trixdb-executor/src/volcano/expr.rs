@@ -21,6 +21,8 @@ pub trait VolcanoExpr: Clone + Send + 'static {
     /// Type-directed probe conversion used by indexed joins and semi-joins.
     fn convert_probe(value: &Value, data_type: &DataType) -> Option<Value>;
     fn expr_type(&self) -> DataType;
+    /// The statement a MySQL expression is evaluated for.
+    fn env(&self) -> Option<std::sync::Arc<trixdb_ir::mysql::Env>>;
     /// The borrowed view the structural accessors walk.
     type Shape<'a>: VolcanoShape<'a>
     where

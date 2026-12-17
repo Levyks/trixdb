@@ -53,6 +53,14 @@ pub struct Cancel {
     flag: Option<Arc<CancelFlag>>,
 }
 
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cancel")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
 impl Cancel {
     /// A token that is never cancelled — used by internal statements that
     /// must run to completion regardless of client state.

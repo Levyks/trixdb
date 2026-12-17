@@ -13,7 +13,7 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::Token;
 use trixdb_compiler_port::bind::{BindLabel, BindLayout, Occurrence};
-use trixdb_core::{DataType, DbError};
+use trixdb_core::{DataType, DbError, SqlModes};
 
 use super::program::Read;
 use crate::statement::MysqlStatement;
@@ -134,13 +134,13 @@ fn substitute(
 }
 
 /// Parse the statement `text` of a body.
-pub fn statement(text: &str, names: &dyn Names) -> Result<(MysqlStatement, Vec<Read>), DbError> {
-    substitute(crate::statement::parse(text)?, names)
+pub fn statement(text: &str, modes: SqlModes, names: &dyn Names) -> Result<(MysqlStatement, Vec<Read>), DbError> {
+    substitute(crate::statement::parse(text, modes)?, names)
 }
 
 /// Parse the expression `text` as the one cell of a query.
-pub fn expression(text: &str, names: &dyn Names) -> Result<(MysqlStatement, Vec<Read>), DbError> {
-    let mut parsed = crate::statement::parse(&format!("SELECT ({text})"))?;
+pub fn expression(text: &str, modes: SqlModes, names: &dyn Names) -> Result<(MysqlStatement, Vec<Read>), DbError> {
+    let mut parsed = crate::statement::parse(&format!("SELECT ({text})"), modes)?;
     let expr = single_item(&mut parsed.statement)
         .ok_or_else(|| super::lex::syntax_error(text, text.len()))?;
     if let Ast::Nested(inner) = expr {

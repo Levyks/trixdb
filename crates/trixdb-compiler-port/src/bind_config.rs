@@ -13,6 +13,12 @@ pub trait BindConfig: std::fmt::Debug + Send + Sync {
     /// Whether TrixDB's extensions to the vendor language are hidden.
     fn strict_vendor(&self) -> bool;
     fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics;
+    /// The settings of a MySQL session.
+    fn mysql(&self) -> &trixdb_ir::mysql::Settings;
+    /// The session's user variables (`@name`).
+    fn user_variables(&self) -> &Arc<trixdb_ir::mysql::UserVariables>;
+    /// The conditions of the statement `SHOW WARNINGS` reports on.
+    fn diagnostics(&self) -> &Arc<trixdb_ir::mysql::Diagnostics>;
     fn offset_at(&self, utc_micros: i64) -> i16;
     fn time_zone_minutes(&self) -> i16;
     fn time_zone_region(&self) -> Option<&str>;
@@ -29,11 +35,8 @@ pub trait BindConfig: std::fmt::Debug + Send + Sync {
     fn routine_package(&self) -> Option<&str>;
     fn spill(&self) -> Option<trixdb_ir::SpillPolicy>;
     fn system_variable(&self, name: &str) -> Result<Value, DbError>;
-    fn user_variable(&self, name: &str) -> Value;
-
-    /// Assign a user variable, which later statements of the session read.
-    fn set_user_variable(&self, name: &str, value: Value);
-    fn system_variables(&self) -> &BTreeMap<String, Value>;
+    /// The names and values `SHOW VARIABLES` lists.
+    fn system_variables(&self, global: bool) -> Vec<(String, String)>;
     fn display_params(&self) -> &BTreeMap<String, String>;
     fn display_parameter(&self, name: &str) -> Option<&str>;
     fn date_format(&self) -> Option<&str>;

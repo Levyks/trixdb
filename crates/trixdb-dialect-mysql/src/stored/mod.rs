@@ -23,7 +23,7 @@ use sqlparser::tokenizer::Token;
 use trixdb_catalog::{EventSchedule, EventTimes, IntervalField, ProgramUnitKind};
 use trixdb_compiler_port::procedure::StoredCode;
 use trixdb_compiler_port::{TriggerEvent, TriggerTiming};
-use trixdb_core::DbError;
+use trixdb_core::{DbError, SqlModes};
 
 use lex::{Cursor, lex};
 use parse::BodyParser;
@@ -201,7 +201,7 @@ pub fn account(cursor: &mut Cursor<'_>) -> Result<Option<Account>, DbError> {
 /// Whether `text` defines a routine, trigger or event, so that semicolons in
 /// its body do not end the statement.
 pub fn is_definition(text: &str) -> bool {
-    let Ok(lexemes) = lex(text) else {
+    let Ok(lexemes) = lex(text, SqlModes::DEFAULT) else {
         return false;
     };
     let mut cursor = Cursor::new(text, &lexemes);
@@ -218,7 +218,7 @@ pub fn is_definition(text: &str) -> bool {
 /// Where the definition `text` starts with ends: after the statement its body
 /// is, whose blocks hold semicolons of their own.
 pub fn definition_end(text: &str) -> Result<usize, DbError> {
-    let lexemes = lex(text)?;
+    let lexemes = lex(text, SqlModes::DEFAULT)?;
     let mut blocks = 0usize;
     for (at, lexeme) in lexemes.iter().enumerate() {
         let word = |at: usize| match lexemes.get(at).map(|lexeme| &lexeme.token) {
@@ -271,8 +271,8 @@ fn take_definer(cursor: &mut Cursor<'_>) -> Result<Option<Account>, DbError> {
 
 /// Read the header of `CREATE ... PROCEDURE | FUNCTION | TRIGGER | EVENT` or of
 /// `ALTER ... EVENT`. `None` when the statement is another one.
-pub fn definition(text: &str) -> Result<Option<Definition>, DbError> {
-    let lexemes = lex(text)?;
+pub fn definition(text: &str, modes: SqlModes) -> Result<Option<Definition>, DbError> {
+    let lexemes = lex(text, modes)?;
     let mut cursor = Cursor::new(text, &lexemes);
     let alter = !cursor.take_word("CREATE");
     if alter && !cursor.take_word("ALTER") {
@@ -296,7 +296,7 @@ pub fn definition(text: &str) -> Result<Option<Definition>, DbError> {
             (Header::Event(event), body)
         }
         kind => (
-            routine_header(&mut cursor, kind == ProgramUnitKind::Function)?,
+            routine_header(&mut cursor, kind == ProgramUnitKind::Function, modes)?,
             true,
         ),
     };
@@ -327,7 +327,11 @@ pub fn definition(text: &str) -> Result<Option<Definition>, DbError> {
     }))
 }
 
-fn routine_header(cursor: &mut Cursor<'_>, function: bool) -> Result<Header, DbError> {
+fn routine_header(
+    cursor: &mut Cursor<'_>,
+    function: bool,
+    modes: SqlModes,
+) -> Result<Header, DbError> {
     cursor.expect(&Token::LParen)?;
     let from = cursor.offset();
     cursor.skip_until(|_| false);
@@ -335,7 +339,8 @@ fn routine_header(cursor: &mut Cursor<'_>, function: bool) -> Result<Header, DbE
     cursor.expect(&Token::RParen)?;
     let returns = if function {
         cursor.expect_word("RETURNS")?;
-        let mut types = BodyParser::new(cursor.clone(), &NoStatements, Kind::Function);
+        let compiler = NoStatements(modes);
+        let mut types = BodyParser::new(cursor.clone(), &compiler, Kind::Function);
         let local = types.declared_type("")?;
         cursor.at = types.cursor.at;
         Some(Box::new(local))
@@ -524,9 +529,13 @@ fn event_header(cursor: &mut Cursor<'_>, alter: bool) -> Result<(EventHeader, bo
 }
 
 /// A compiler for text that holds no statement.
-struct NoStatements;
+struct NoStatements(SqlModes);
 
 impl StatementCompiler for NoStatements {
+    fn modes(&self) -> SqlModes {
+        self.0
+    }
+
     fn text(&self, _sql: &str) -> Result<std::sync::Arc<trixdb_compiler_port::Statement>, DbError> {
         Err(DbError::Internal("a declaration holds no statement".into()))
     }
@@ -672,9 +681,10 @@ pub fn event_text(
 }
 
 /// The parameters of a routine, in order, with their mode.
-pub fn parameters(text: &str) -> Result<Vec<(Mode, Local)>, DbError> {
-    let lexemes = lex(text)?;
-    let mut parser = BodyParser::new(Cursor::new(text, &lexemes), &NoStatements, Kind::Procedure);
+pub fn parameters(text: &str, modes: SqlModes) -> Result<Vec<(Mode, Local)>, DbError> {
+    let lexemes = lex(text, modes)?;
+    let compiler = NoStatements(modes);
+    let mut parser = BodyParser::new(Cursor::new(text, &lexemes), &compiler, Kind::Procedure);
     let mut found = Vec::new();
     while !parser.cursor.done() {
         let (mode, name) = parameter(&mut parser.cursor, true)?;
@@ -733,7 +743,7 @@ pub fn compile(
         ..
     } = &definition.header
     {
-        let lexemes = lex(text)?;
+        let lexemes = lex(text, compiler.modes())?;
         let mut parser = BodyParser::new(Cursor::new(text, &lexemes), compiler, kind);
         while !parser.cursor.done() {
             let (mode, name) = parameter(&mut parser.cursor, kind == Kind::Procedure)?;
@@ -747,7 +757,7 @@ pub fn compile(
         }
         returns = returned.as_deref().cloned();
     }
-    let lexemes = lex(&definition.body)?;
+    let lexemes = lex(&definition.body, compiler.modes())?;
     let mut parser = BodyParser::new(Cursor::new(&definition.body, &lexemes), compiler, kind);
     let parameters = declared
         .into_iter()
@@ -797,7 +807,7 @@ pub fn client_statement(
     if !candidate {
         return Ok(None);
     }
-    let lexemes = lex(text)?;
+    let lexemes = lex(text, compiler.modes())?;
     let cursor = Cursor::new(text, &lexemes);
     if word == "DROP" && !cursor.is_word(1, "PREPARE") {
         return Ok(None);

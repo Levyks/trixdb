@@ -9,7 +9,7 @@ use crate::value::{
     NumericOp, coerce_value, negate_numeric, numeric_binary, value_to_display_string,
 };
 
-use super::coerce::{column_domain, compare_in_domain};
+use super::coerce::{Comparer, compare_sql_values};
 use super::functions::{eval_scalar, scalar_data_type};
 use super::{AggregateFunc, AggregateSpec, BoundExpr, ExprKind, ExprRef, SequenceOp};
 
@@ -88,12 +88,13 @@ impl<'a> ExprRef<'a> {
                     _ => {}
                 }
                 let b = right.eval_ref_ctx(row, ctx)?;
-                let domain = if op.is_comparison() {
-                    column_domain(left).or_else(|| column_domain(right))
-                } else {
-                    None
-                };
-                eval_binary_in(domain.as_ref(), &a, op, &b)
+                if op.is_comparison() {
+                    let ordering = Comparer::between(left, right).compare(&a, right, &b)?;
+                    return Ok(ordering.map_or(Value::Null, |ordering| {
+                        Value::Bool(op.comparison().is_some_and(|op| op.holds(ordering)))
+                    }));
+                }
+                eval_binary(&a, op, &b)
             }
             ExprKind::IsNull { expr, negated } => {
                 let is_null = expr.eval_ref_ctx(row, ctx)?.is_null();
@@ -117,13 +118,16 @@ impl<'a> ExprRef<'a> {
                 low,
                 high,
             } => {
-                let domain = column_domain(expr);
+                let comparer = Comparer::of(expr);
                 let value = expr.eval_ref_ctx(row, ctx)?;
+                let (from, to) = (low, high);
                 let low = low.eval_ref_ctx(row, ctx)?;
                 let high = high.eval_ref_ctx(row, ctx)?;
-                let lower = compare_in_domain(domain.as_ref(), &value, &low)?
+                let lower = comparer
+                    .compare(&value, from, &low)?
                     .map(|ordering| ordering != std::cmp::Ordering::Less);
-                let upper = compare_in_domain(domain.as_ref(), &value, &high)?
+                let upper = comparer
+                    .compare(&value, to, &high)?
                     .map(|ordering| ordering != std::cmp::Ordering::Greater);
                 // BETWEEN is the SQL AND of its two comparisons: FALSE
                 // dominates UNKNOWN, so a false bound still decides the
@@ -143,13 +147,13 @@ impl<'a> ExprRef<'a> {
                 list,
                 negated,
             } => {
-                let domain = column_domain(expr);
+                let comparer = Comparer::of(expr);
                 let needle = expr.eval_ref_ctx(row, ctx)?;
                 let mut saw_null = needle.is_null();
                 let mut found = false;
                 for item in list {
                     let candidate = item.eval_ref_ctx(row, ctx)?;
-                    match compare_in_domain(domain.as_ref(), &needle, &candidate)? {
+                    match comparer.compare(&needle, item, &candidate)? {
                         Some(std::cmp::Ordering::Equal) => found = true,
                         None => saw_null = true,
                         _ => {}
@@ -181,11 +185,11 @@ impl<'a> ExprRef<'a> {
                 } else {
                     expr.eval_ctx(row, ctx)?
                 };
-                let domain = column_domain(expr);
+                let comparer = Comparer::of(expr);
                 let holds = test.holds(
                     candidates
                         .iter()
-                        .map(|candidate| compare_in_domain(domain.as_ref(), &needle, candidate)),
+                        .map(|candidate| comparer.compare(&needle, list, candidate)),
                 )?;
                 Ok(holds.map_or(Value::Null, |holds| Value::Bool(holds != *negated)))
             }
@@ -228,15 +232,17 @@ impl<'a> ExprRef<'a> {
                 conditions,
                 else_result,
             } => {
-                let domain = operand.and_then(column_domain);
+                let comparer = operand.map(Comparer::of);
                 let operand_value = operand
                     .as_ref()
                     .map(|expr| expr.eval_ctx(row, ctx))
                     .transpose()?;
                 for (condition, result) in conditions.iter() {
-                    let matched = if let Some(operand_value) = &operand_value {
-                        let condition = condition.eval_ctx(row, ctx)?;
-                        compare_in_domain(domain.as_ref(), operand_value, &condition)?
+                    let matched = if let (Some(operand_value), Some(comparer)) =
+                        (&operand_value, &comparer)
+                    {
+                        let value = condition.eval_ctx(row, ctx)?;
+                        comparer.compare(operand_value, condition, &value)?
                             == Some(std::cmp::Ordering::Equal)
                     } else {
                         condition.eval_ctx(row, ctx)?.truthy() == Some(true)
@@ -365,6 +371,7 @@ impl<'a> ExprRef<'a> {
                 .unwrap_or(DataType::Varchar { max_len: None }),
             ExprKind::Aggregate(spec) => match spec.func {
                 AggregateFunc::Count => DataType::Int64,
+                AggregateFunc::MySql(_, ty) => ty.data_type(),
                 AggregateFunc::ListAgg => DataType::Varchar { max_len: None },
                 AggregateFunc::Keep { inner, .. } => match inner {
                     super::KeepInner::Count => DataType::Int64,
@@ -442,30 +449,20 @@ pub fn eval_unary(op: UnaryOp, value: &Value) -> Result<Value, DbError> {
 /// The binary operator rules shared by bound expressions and program nodes:
 /// comparison, three-valued logic, arithmetic and concatenation.
 pub fn eval_binary(left: &Value, op: &BinaryOp, right: &Value) -> Result<Value, DbError> {
-    eval_binary_in(None, left, op, right)
-}
-
-/// [`eval_binary`] with the comparison domain of a column operand.
-fn eval_binary_in(
-    domain: Option<&trixdb_core::Domain>,
-    left: &Value,
-    op: &BinaryOp,
-    right: &Value,
-) -> Result<Value, DbError> {
     use std::cmp::Ordering;
     match op {
-        BinaryOp::Eq => Ok(match compare_in_domain(domain, left, right)? {
+        BinaryOp::Eq => Ok(match compare_sql_values(left, right)? {
             Some(Ordering::Equal) => Value::Bool(true),
             Some(_) => Value::Bool(false),
             None => Value::Null,
         }),
-        BinaryOp::NotEq => Ok(match compare_in_domain(domain, left, right)? {
+        BinaryOp::NotEq => Ok(match compare_sql_values(left, right)? {
             Some(Ordering::Equal) => Value::Bool(false),
             Some(_) => Value::Bool(true),
             None => Value::Null,
         }),
         BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Lt | BinaryOp::LtEq => {
-            let Some(ordering) = compare_in_domain(domain, left, right)? else {
+            let Some(ordering) = compare_sql_values(left, right)? else {
                 return Ok(Value::Null);
             };
             let result = match op {

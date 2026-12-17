@@ -125,7 +125,10 @@ impl StatementTriggers<'_, '_> {
                 .iter()
                 .zip(values)
                 .map(|(column, value)| {
-                    Ok((column.name.to_uppercase(), coerce_column(value, column)?))
+                    Ok((
+                        column.name.to_uppercase(),
+                        coerce_column(value, column, env.slots.env.as_deref())?,
+                    ))
                 })
                 .collect()
         };
@@ -146,6 +149,10 @@ impl StatementTriggers<'_, '_> {
 }
 
 impl TriggerDriver for StatementTriggers<'_, '_> {
+    fn mysql(&self) -> Option<&trixdb_ir::mysql::Env> {
+        self.env.slots.env.as_deref()
+    }
+
     fn observe_sequences(&self, allocated: HashMap<u32, i64>) {
         let mut nested = self.env.nested.borrow_mut();
         for (sequence, value) in allocated {
@@ -294,6 +301,7 @@ impl TriggerHost<'_, '_> {
             .parse(&Source {
                 text: sql,
                 dialect: config.dialect,
+                modes: config.variables.settings().modes,
             })
             .map_err(|fault| fault.condition)?;
         if statement.source.as_ref() == sql
@@ -476,15 +484,16 @@ impl ProceduralHost for TriggerHost<'_, '_> {
         value: Value,
         column: &trixdb_catalog::ColumnDef,
     ) -> Result<Value, DbError> {
-        coerce_column(value, column)
+        coerce_column(value, column, self.env.slots.env.as_deref())
     }
 
     fn user_variable(&mut self, name: &str) -> Value {
-        self.env.config.user_variables.get(name)
+        self.env.config.user_variables.get(name).0
     }
 
     fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
-        self.env.config.user_variables.set(name, value);
+        let ty = trixdb_ir::mysql::Ty::of_value(&value);
+        self.env.config.user_variables.set(name, value, ty);
         Ok(())
     }
 

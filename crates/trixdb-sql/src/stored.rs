@@ -11,7 +11,7 @@ use trixdb_compiler_port::{
     CompiledTrigger, Effects, PlsqlOutBind, ProceduralRuntime, Statement, StatementAction,
     StatementClass, TriggerCompiler, TriggerHeader, TriggerRun, VarValue,
 };
-use trixdb_core::{DataType, DbError, Dialect, Fault, FaultContext, Phase, Value};
+use trixdb_core::{DataType, DbError, Dialect, Fault, FaultContext, Phase, SqlModes, Value};
 use trixdb_dialect_mysql::statement::MysqlStatement;
 use trixdb_dialect_mysql::stored::program::Program;
 use trixdb_dialect_mysql::stored::run::{Machine, Routines};
@@ -27,11 +27,15 @@ fn prepare_fault(condition: DbError) -> Fault {
 }
 
 /// The SQL inside MySQL stored code, compiled like any other statement.
-pub(crate) struct BodySql;
+pub(crate) struct BodySql(pub SqlModes);
 
 impl StatementCompiler for BodySql {
+    fn modes(&self) -> SqlModes {
+        self.0
+    }
+
     fn text(&self, sql: &str) -> Result<Arc<Statement>, DbError> {
-        crate::statement::parse(sql, Dialect::MySql)
+        crate::statement::parse(sql, Dialect::MySql, self.0)
     }
 
     fn tree(&self, parsed: MysqlStatement, source: &str) -> Result<Arc<Statement>, DbError> {
@@ -40,12 +44,15 @@ impl StatementCompiler for BodySql {
 }
 
 /// The statement of the stored language `sql` is, if it is one.
-pub(crate) fn client_statement(sql: &str) -> Result<Option<Statement>, DbError> {
-    let Some(program) = mysql::client_statement(sql, &BodySql)? else {
+pub(crate) fn client_statement(
+    sql: &str,
+    modes: SqlModes,
+) -> Result<Option<Statement>, DbError> {
+    let Some(program) = mysql::client_statement(sql, &BodySql(modes))? else {
         return Ok(None);
     };
     let call = matches!(program.body.as_slice(), [mysql::program::Stmt::Call(_)]);
-    let arity = mysql::lex::lex(sql)?
+    let arity = mysql::lex::lex(sql, modes)?
         .iter()
         .filter(|lexeme| matches!(lexeme.token, sqlparser::tokenizer::Token::Placeholder(_)))
         .count();
@@ -68,7 +75,7 @@ pub(crate) fn client_statement(sql: &str) -> Result<Option<Statement>, DbError> 
 
 /// The definition a MySQL unit's text holds.
 pub(crate) fn definition(unit: &ProgramUnitDef) -> Result<Definition, DbError> {
-    mysql::definition(&unit.source)?
+    mysql::definition(&unit.source, unit.creation.mysql.modes)?
         .ok_or_else(|| DbError::Internal("stored text is not a definition".into()))
 }
 
@@ -79,7 +86,7 @@ fn compile(unit: &ProgramUnitDef) -> Result<Arc<CompiledRoutine>, DbError> {
             unit.schema.to_lowercase(),
             unit.name.to_lowercase()
         );
-        mysql::compile(&definition(unit)?, &qualified, &BodySql)
+        mysql::compile(&definition(unit)?, &qualified, &BodySql(unit.creation.mysql.modes))
     })
 }
 
@@ -264,7 +271,7 @@ impl TriggerCompiler for SqlTriggerCompiler {
     ) -> Result<CompiledTrigger, Fault> {
         let program: Arc<dyn Any + Send + Sync> = if unit.creation.dialect == Dialect::MySql {
             let compiled = definition(unit)
-                .and_then(|definition| mysql::compile(&definition, &unit.name, &BodySql))
+                .and_then(|definition| mysql::compile(&definition, &unit.name, &BodySql(unit.creation.mysql.modes)))
                 .map_err(prepare_fault)?;
             Arc::new(compiled)
         } else {

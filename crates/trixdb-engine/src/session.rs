@@ -11,7 +11,7 @@ use trixdb_catalog::{
 };
 use trixdb_compiler_port::procedure::OutputBuffer;
 use trixdb_compiler_port::{
-    ProceduralEntry, SessionChange, SessionStatement, SettingScope, Source, Statement,
+    Assigned, ProceduralEntry, SessionChange, SessionStatement, SettingScope, Source, Statement,
     StatementAction, TxnAction,
 };
 use trixdb_core::cancel::{Cancel, CancelHandle};
@@ -22,6 +22,7 @@ use trixdb_core::{
 use trixdb_executor::seqproj::SequenceCurrval;
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::mysql::Ty;
 use trixdb_storage::{ConflictKey, Transaction, WriteOp};
 
 use crate::admission::AdmissionEvent;
@@ -76,7 +77,6 @@ pub struct Session {
     pub(crate) function_output: Arc<FunctionOutput>,
     pub(crate) batch_counts: Option<Vec<u64>>,
     /// The diagnostics area of the last statement.
-    pub(crate) conditions: Vec<trixdb_compiler_port::diagnostics::Condition>,
     /// Result sets the running call has sent so far.
     pub(crate) results: Vec<QueryCursor>,
     /// Statements prepared by name.
@@ -417,7 +417,10 @@ impl SessionCore {
         txn_manager.guard_scope = None;
         self.rollback(engine, txn_manager)?;
         txn_manager.txn_scope.apply_event(TxnEvent::Reset)?;
+        let connection_id = self.language.connection_id;
         self.language = LanguageState::from_config(config);
+        self.language.connection_id = connection_id;
+        let isolation = self.language.inherit(&engine.inner.globals);
         self.refresh_user_id(engine);
         self.block_cancel = None;
         self.last_fault_row = None;
@@ -430,7 +433,8 @@ impl SessionCore {
         txn_manager.pending_stat_churn.clear();
         txn_manager.saved_stat_churn = None;
         txn_manager.stat_savepoints.clear();
-        txn_manager.session_isolation = self.language.semantics().default_isolation;
+        txn_manager.session_isolation =
+            isolation.unwrap_or_else(|| self.language.semantics().default_isolation);
         txn_manager.txn_isolation = None;
         txn_manager.txn_read_only = None;
         txn_manager.session_read_only = false;
@@ -708,8 +712,8 @@ impl SessionCore {
                 }
                 if let Some(isolation) = isolation {
                     txn_manager.session_isolation = isolation;
-                    self.language.set_system_variable(
-                        "TRANSACTION_ISOLATION",
+                    self.language.variables.record(
+                        "transaction_isolation",
                         Value::Varchar(
                             match isolation {
                                 IsolationLevel::ReadCommitted => "READ-COMMITTED",
@@ -721,10 +725,9 @@ impl SessionCore {
                 }
                 if let Some(read_only) = read_only {
                     txn_manager.session_read_only = read_only;
-                    self.language.set_system_variable(
-                        "TRANSACTION_READ_ONLY",
-                        Value::Int64(i64::from(read_only)),
-                    );
+                    self.language
+                        .variables
+                        .record("transaction_read_only", Value::Int64(i64::from(read_only)));
                 }
                 Ok(())
             }
@@ -1051,8 +1054,13 @@ impl Session {
         closed: bool,
     ) -> Self {
         engine.register_session();
-        let language = LanguageState::from_config(&config);
-        let isolation = language.semantics().default_isolation;
+        let mut language = LanguageState::from_config(&config);
+        let isolation = language.inherit(&engine.inner.globals);
+        language.connection_id = engine
+            .inner
+            .connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let isolation = isolation.unwrap_or_else(|| language.semantics().default_isolation);
         let mut core = SessionCore::new(
             language,
             CursorRegistry::new(),
@@ -1073,7 +1081,6 @@ impl Session {
             returning: None,
             output: OutputBuffer::new(),
             batch_counts: None,
-            conditions: Vec::new(),
             results: Vec::new(),
             named: Default::default(),
             #[cfg(feature = "test-support")]
@@ -1087,6 +1094,21 @@ impl Session {
 
     pub fn config(&self) -> &LanguageState {
         &self.core.language
+    }
+
+    /// What a MySQL connection brings: its number and the collation its client
+    /// named, which counts as `SET NAMES`.
+    pub fn set_connection(&mut self, id: u64, collation: Option<trixdb_core::CollationId>) {
+        let language = &mut self.core.language;
+        language.connection_id = id;
+        if let Some(collation) = collation {
+            // An unknown one leaves the server's default, as MySQL does.
+            let _ = language.variables.set_names(
+                Some(collation.charset().name()),
+                Some(collation.name()),
+                &language.diagnostics,
+            );
+        }
     }
 
     pub fn identity(&self) -> SessionIdentity {
@@ -1271,7 +1293,6 @@ impl Session {
         self.output = OutputBuffer::new();
         self.function_output = FunctionOutput::new(Arc::clone(&self.engine.inner.compiler));
         self.batch_counts = None;
-        self.conditions.clear();
         self.results.clear();
         self.named.clear();
         Ok(())
@@ -1287,6 +1308,51 @@ impl Session {
         self.core.begin_call();
         if self.core.block_cancel.is_none() {
             self.function_output.clear_origin();
+        }
+    }
+
+    /// Begin a diagnostics area, unless `sql` only asks for the last one.
+    fn parse_clears_diagnostics(&mut self, sql: &str) {
+        let mut words = trixdb_core::sqltext::skip_leading_comments(sql)
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty());
+        let first = words.next().unwrap_or_default();
+        // `GET DIAGNOSTICS` reads the area, `RESIGNAL` adds to it.
+        let reads = ["GET", "RESIGNAL"]
+            .iter()
+            .any(|word| first.eq_ignore_ascii_case(word))
+            || first.eq_ignore_ascii_case("SHOW")
+                && words.take(2).any(|word| {
+                    ["WARNINGS", "ERRORS"]
+                        .iter()
+                        .any(|w| word.eq_ignore_ascii_case(w))
+                });
+        if !reads {
+            self.start_diagnostics();
+        }
+    }
+
+    pub(crate) fn start_diagnostics(&mut self) {
+        // The statements of a block or trigger add to their caller's.
+        if self.core.block_cancel.is_none() {
+            self.core.language.clear_diagnostics();
+        }
+    }
+
+    /// List a MySQL statement's failure among its conditions.
+    pub(crate) fn note_failure<T>(&self, result: &Result<T, DbError>) {
+        let language = &self.core.language;
+        if let Err(error) = result
+            && language.dialect == trixdb_core::Dialect::MySql
+        {
+            let condition = trixdb_ir::mysql::Condition {
+                level: trixdb_ir::mysql::Level::Error,
+                error: error.clone(),
+            };
+            // A stored program has listed what ended it itself.
+            if language.diagnostics.entries().last() != Some(&condition) {
+                language.diagnostics.push(condition);
+            }
         }
     }
 
@@ -1394,6 +1460,7 @@ impl Session {
             .parse(&Source {
                 text: sql,
                 dialect: self.core.language.dialect,
+                modes: self.core.language.variables.settings().modes,
             })
             .map_err(|fault| fault.condition)
     }
@@ -1415,6 +1482,7 @@ impl Session {
                     &Source {
                         text: sql,
                         dialect: self.core.language.dialect,
+                        modes: self.core.language.variables.settings().modes,
                     },
                     self.core.language.empty_string_as_null,
                 )
@@ -1444,13 +1512,21 @@ impl Session {
 impl Session {
     pub fn execute(&mut self, sql: &str, binds: &[Value]) -> Result<Execution, DbError> {
         self.begin_request();
+        let result = self.execute_text(sql, binds);
+        self.note_failure(&result);
+        result
+    }
+
+    fn execute_text(&mut self, sql: &str, binds: &[Value]) -> Result<Execution, DbError> {
         // Blocks and calls leave for the procedural runtime before any SQL
         // parsing; the detection is the frontend's and lexical. A stored unit
         // keeps its own language: a caller of another one only names it.
         let entry = self.engine.inner.compiler.procedural_entry(&Source {
             text: sql,
             dialect: self.core.language.dialect,
+            modes: self.core.language.variables.settings().modes,
         });
+        self.parse_clears_diagnostics(sql);
         if let Some(ProceduralEntry { block, callee }) = entry {
             return self.execute_block(&block, binds, callee.as_deref());
         }
@@ -1458,13 +1534,7 @@ impl Session {
             statement,
             literals,
         } = self.resolve_text(sql, binds)?;
-        let executed = self.execute_statement(&statement, literals.as_deref(), binds);
-        if let Err(error) = &executed
-            && !matches!(statement.action, StatementAction::Program(_))
-        {
-            self.report_failure(error);
-        }
-        executed
+        self.execute_statement(&statement, literals.as_deref(), binds)
     }
 
     /// Execute one row-producing statement and return its cursor directly. The
@@ -1473,6 +1543,13 @@ impl Session {
     /// transaction. The cursor is lazy exactly as `execute` cursors are.
     pub fn query(&mut self, sql: &str, binds: &[Value]) -> Result<QueryCursor, DbError> {
         self.begin_request();
+        let result = self.query_text(sql, binds);
+        self.note_failure(&result);
+        result
+    }
+
+    fn query_text(&mut self, sql: &str, binds: &[Value]) -> Result<QueryCursor, DbError> {
+        self.parse_clears_diagnostics(sql);
         let Resolved {
             statement,
             literals,
@@ -1524,6 +1601,71 @@ impl Session {
         Ok(self.execution_of(statement, output))
     }
 
+    /// The rows of `SHOW WARNINGS` and `SHOW ERRORS`.
+    fn show_conditions(
+        &self,
+        errors: bool,
+        count: bool,
+        skip: u64,
+        limit: Option<u64>,
+    ) -> (Vec<ColumnMeta>, Vec<Row>) {
+        use trixdb_core::CollationId;
+        use trixdb_ir::mysql::Level;
+        let diagnostics = &self.core.language.diagnostics;
+        if count {
+            let (name, total) = if errors {
+                ("@@session.error_count", diagnostics.errors())
+            } else {
+                ("@@session.warning_count", diagnostics.total())
+            };
+            return (
+                vec![ColumnMeta::new(name, DataType::Int64, false)],
+                vec![Row::new(vec![Value::Int64(total as i64)])],
+            );
+        }
+        let text = |len| DataType::Collated {
+            max_len: Some(len),
+            collation: CollationId::UTF8MB4_0900_AI_CI,
+        };
+        let schema = vec![
+            ColumnMeta::new("Level", text(7), false),
+            ColumnMeta::new("Code", DataType::Unsigned { bits: 32 }, false),
+            ColumnMeta::new("Message", text(512), false),
+        ];
+        let rows = diagnostics
+            .entries()
+            .into_iter()
+            .filter(|condition| !errors || condition.level == Level::Error)
+            .skip(skip as usize)
+            .take(limit.map_or(usize::MAX, |limit| limit as usize))
+            .map(|condition| {
+                let (code, message) = self.engine.inner.compiler.mysql_condition(&condition.error);
+                Row::new(vec![
+                    Value::Varchar(condition.level.name().to_string()),
+                    Value::Int64(i64::from(code)),
+                    Value::Varchar(message),
+                ])
+            })
+            .collect();
+        (schema, rows)
+    }
+
+    /// The value and type of the one cell `query` returns.
+    fn only_cell(&mut self, query: &Arc<Statement>) -> Result<(Value, Ty), DbError> {
+        let Outcome::Rows(mut cursor) = self.execute_statement(query, None, &[])?.outcome else {
+            return Err(DbError::Internal("a SET value returned no rows".into()));
+        };
+        let ty = cursor
+            .columns()
+            .first()
+            .map_or(Ty::NULL, |column| Ty::of_column(&column.data_type, ""));
+        let value = cursor
+            .next_row()?
+            .and_then(|row| row.values.into_iter().next())
+            .unwrap_or(Value::Null);
+        Ok((value, ty))
+    }
+
     /// Statements that read or change session state rather than data.
     fn execute_session_statement(
         &mut self,
@@ -1533,22 +1675,30 @@ impl Session {
         self.require_live_identity()?;
         match statement {
             SessionStatement::Change(change) => self.change_session(change.clone())?,
-            SessionStatement::Assign { name, value } => {
-                let cell = match self.execute_statement(value, None, &[])?.outcome {
-                    Outcome::Rows(mut cursor) => cursor
-                        .next_row()?
-                        .and_then(|row| row.values.into_iter().next()),
-                    _ => None,
-                };
-                let (name, value) = (name.clone(), cell.unwrap_or(Value::Null));
-                let is_user_variable = name
-                    .strip_prefix('@')
-                    .is_some_and(|rest| !rest.starts_with('@'));
-                self.change_session(if is_user_variable {
-                    SessionChange::SetUserVariable { name, value }
-                } else {
-                    SessionChange::SetSystemVariable { name, value }
-                })?;
+            SessionStatement::Assign(assignments) => {
+                // Every value is computed before the first is assigned.
+                let mut values = Vec::with_capacity(assignments.len());
+                for (target, assigned) in assignments {
+                    let value = match assigned {
+                        Assigned::Default => None,
+                        Assigned::Literal(value) => Some((value.clone(), Ty::of_value(value))),
+                        Assigned::Query(query) => Some(self.only_cell(query)?),
+                    };
+                    values.push((target.clone(), value));
+                }
+                self.change_session(SessionChange::Assign(values))?;
+            }
+            SessionStatement::ShowConditions {
+                errors,
+                count,
+                skip,
+                limit,
+            } => {
+                let (schema, rows) = self.show_conditions(*errors, *count, *skip, *limit);
+                return Ok(Execution {
+                    outcome: Outcome::Rows(QueryCursor::from_parts(schema, rows)),
+                    status: self.status(),
+                });
             }
             SessionStatement::ShowDatabases { pattern } => {
                 let matches = pattern.as_ref().map(|pattern| {

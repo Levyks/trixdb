@@ -21,17 +21,18 @@ pub enum GuardSqlClass {
 
 /// Classify a SQL statement before executing it inside a guarded transaction (G18.C).
 pub fn classify_for_guard(sql: &str, dialect: Dialect) -> Result<GuardSqlClass, DbError> {
+    let modes = trixdb_core::SqlModes::DEFAULT;
     if dialect == Dialect::MySql {
         let text = trixdb_core::sqltext::skip_leading_comments(sql);
         if trixdb_dialect_mysql::transaction::parse(text)?.is_some() {
             return Ok(GuardSqlClass::TxControl);
         }
         // What a called procedure commits is refused while it runs.
-        if crate::stored::client_statement(text)?.is_some() {
+        if crate::stored::client_statement(text, modes)?.is_some() {
             return Ok(GuardSqlClass::Ordinary);
         }
     }
-    let parsed = crate::parser::parse_statement(sql, dialect)?;
+    let parsed = crate::parser::parse_statement(sql, dialect, modes)?;
     if parsed.is_tx_control() {
         return Ok(GuardSqlClass::TxControl);
     }

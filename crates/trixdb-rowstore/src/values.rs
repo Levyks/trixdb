@@ -24,8 +24,31 @@ pub fn localize(value: Value, target: &DataType, offset_minutes: i16) -> Result<
 /// [`trixdb_core::Domain`] through [`trixdb_core::CoercionPlan`]. The
 /// declaration string supplies diagnostics only and is never re-parsed here
 /// (G10.B).
-pub fn coerce_column(value: Value, column: &trixdb_catalog::ColumnDef) -> Result<Value, DbError> {
+///
+/// A statement of a MySQL session converts by MySQL's rules, which need its
+/// environment: what does not fit is a warning or an error there.
+pub fn coerce_column(
+    value: Value,
+    column: &trixdb_catalog::ColumnDef,
+    mysql: Option<&trixdb_ir::mysql::Env>,
+) -> Result<Value, DbError> {
     let name = column.display_spelling();
+    let foreign = matches!(
+        column.data_type,
+        DataType::Text(_)
+            | DataType::RowId { .. }
+            | DataType::BinaryDecimal { .. }
+            | DataType::Raw { .. }
+            | DataType::LongRaw
+    );
+    if let Some(env) = mysql.filter(|_| !foreign) {
+        let target = trixdb_ir::mysql::Target {
+            name,
+            data_type: &column.data_type,
+            declared: &column.declared,
+        };
+        return trixdb_ir::mysql::assign(value, &target, env);
+    }
     let converted =
         coerce_value(value, &column.data_type).map_err(|error| error.with_column(name))?;
     trixdb_core::CoercionPlan::new(name, &column.domain, &column.declared, false)
@@ -46,7 +69,7 @@ pub fn type_name(data_type: &DataType) -> String {
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } => "CLOB".into(),
-        DataType::Varchar { max_len } => {
+        DataType::Varchar { max_len } | DataType::Collated { max_len, .. } => {
             max_len.map_or_else(|| "VARCHAR2".into(), |len| format!("VARCHAR2({len})"))
         }
         DataType::Text(text) => {
@@ -86,6 +109,11 @@ pub fn type_name(data_type: &DataType) -> String {
         DataType::Uuid => "UUID".into(),
         DataType::Unsigned { bits } => format!("UNSIGNED({bits})"),
         DataType::Enum { .. } => "ENUM".into(),
+        DataType::Set { .. } => "SET".into(),
+        DataType::Float32 => "FLOAT".into(),
+        DataType::Year => "YEAR".into(),
+        DataType::Bit { bits } => format!("BIT({bits})"),
+        DataType::Geometry { shape, .. } => shape.name().to_uppercase(),
         DataType::TimestampLtz { precision } => {
             format!("TIMESTAMP({precision}) WITH LOCAL TIME ZONE")
         }

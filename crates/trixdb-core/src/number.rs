@@ -279,6 +279,12 @@ impl Number {
         self.to_i128().and_then(|v| i64::try_from(v).ok())
     }
 
+    /// The value as `u64` when it is a whole number in its range.
+    #[must_use]
+    pub fn to_u64(&self) -> Option<u64> {
+        self.to_i128().and_then(|value| u64::try_from(value).ok())
+    }
+
     /// The signed integer value when integral and within `i128`.
     #[must_use]
     pub fn to_i128(&self) -> Option<i128> {

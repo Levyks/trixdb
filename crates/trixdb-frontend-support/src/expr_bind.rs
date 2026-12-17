@@ -168,7 +168,7 @@ fn variable_values(
                 Err(error) => return ControlFlow::Break(error),
             }
         } else if let Some(variable) = name.strip_prefix('@') {
-            config.user_variable(variable)
+            config.user_variables().get(variable).0
         } else {
             return ControlFlow::Continue(());
         };
@@ -1809,7 +1809,7 @@ impl<'a> Binder<'a> {
         };
 
         if let Some(aggregate) = ordered {
-            if !order.is_empty() || frame.is_some() {
+            if aggregate.ordered.is_some() && (!order.is_empty() || frame.is_some()) {
                 return Err(DbError::Rule(trixdb_core::Rule::WindowOrderNotAllowed));
             }
             let data_type = BoundExpr::aggregate(aggregate.clone()).data_type();
@@ -2004,6 +2004,8 @@ impl LowerHost for Binder<'_> {
             SessionValue::SessionZonedClock => self.zoned_timestamp(true),
             SessionValue::LastInsertId => self.last_insert_id(),
             SessionValue::RowCount => self.previous_row_count(),
+            SessionValue::FoundRows => slot(RuntimeSlot::FoundRows, DataType::Int64),
+            SessionValue::ConnectionId => slot(RuntimeSlot::ConnectionId, DataType::Int64),
             SessionValue::UserName if self.capture_bind_slots => slot(RuntimeSlot::User, text),
             SessionValue::UserName => literal(self.config.user().to_string()),
             SessionValue::UserId if self.capture_bind_slots => {
@@ -2056,15 +2058,28 @@ impl LowerHost for Binder<'_> {
         self.template_uncacheable = true;
     }
 
-    fn variable(&mut self, name: &str, system: bool) -> Result<BoundExpr, DbError> {
+    fn system_variable(&mut self, name: &str) -> Result<Value, DbError> {
         // The session's value is read now, so the plan is not reusable; a
         // column default keys its cache by the value instead.
         self.template_uncacheable |= !self.slot_definition_values;
-        Ok(BoundExpr::literal(if system {
-            self.config.system_variable(name)?
-        } else {
-            self.config.user_variable(name)
-        }))
+        self.config.system_variable(name)
+    }
+
+    fn mysql(&self) -> &trixdb_ir::mysql::Settings {
+        self.config.mysql()
+    }
+
+    fn user_variables(&self) -> &trixdb_ir::mysql::UserVariables {
+        self.config.user_variables()
+    }
+
+    fn full_text(
+        &mut self,
+        _mode: trixdb_ir::mysql::MatchMode,
+        _args: Vec<BoundExpr>,
+        _scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        Err(DbError::Unsupported("MATCH ... AGAINST".into()))
     }
 
     fn prior(&mut self, inner: &Expr) -> Result<BoundExpr, DbError> {

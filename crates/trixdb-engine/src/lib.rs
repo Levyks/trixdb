@@ -41,6 +41,7 @@ pub mod transaction;
 pub mod trigger;
 mod triggers;
 pub mod upsert;
+pub mod variables;
 mod write_program;
 
 pub use auth::{

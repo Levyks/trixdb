@@ -663,7 +663,7 @@ impl InsertPlanSource for InsertLowering {
         context: &LowerContext<'_>,
         table: &TableDef,
     ) -> Result<Option<BoundUpsert>, DbError> {
-        let syntax = trixdb_dialect_mysql::lower::upsert_syntax(
+        let syntax = trixdb_dialect_mysql::upsert::upsert_syntax(
             self.insert()?,
             context.config.semantics().upsert_syntax,
         )?;
@@ -671,13 +671,13 @@ impl InsertPlanSource for InsertLowering {
             return Ok(None);
         };
         let (row_alias, assignments) = match syntax {
-            trixdb_dialect_mysql::lower::UpsertSyntax::Ignore => {
+            trixdb_dialect_mysql::upsert::UpsertSyntax::Ignore => {
                 return Ok(Some(BoundUpsert::Ignore));
             }
-            trixdb_dialect_mysql::lower::UpsertSyntax::Replace => {
+            trixdb_dialect_mysql::upsert::UpsertSyntax::Replace => {
                 return Ok(Some(BoundUpsert::Replace));
             }
-            trixdb_dialect_mysql::lower::UpsertSyntax::Update {
+            trixdb_dialect_mysql::upsert::UpsertSyntax::Update {
                 row_alias,
                 assignments,
             } => (row_alias, assignments),
@@ -696,7 +696,8 @@ impl InsertPlanSource for InsertLowering {
                 .column_index(&assignment.column)
                 .filter(|index| !table.columns[*index].hidden)
                 .ok_or_else(|| DbError::ColumnNotFound(assignment.column.clone()))?;
-            let value = trixdb_dialect_mysql::lower::rejected_row_values(assignment.value, NEW_ROW);
+            let value =
+                trixdb_dialect_mysql::upsert::rejected_row_values(assignment.value, NEW_ROW);
             bound.push((column, binder.bind(&value, &scope)?));
         }
         settle(context, &binder);

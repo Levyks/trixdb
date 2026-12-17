@@ -6,8 +6,6 @@
 //! nullable, MySQL follows the operands.
 
 use super::arena::{ExprKind, ExprRef};
-use super::mysql::MySqlFunc;
-use super::mysql_basic::Basic;
 use super::{BoundExpr, ScalarFunc};
 use crate::spec::{AggregateFunc, AggregateSpec, KeepInner, WindowFunc, WindowSpec};
 use crate::{BinaryOp, RuntimeSlot};
@@ -105,13 +103,9 @@ impl NullabilityInput<'_> {
         match expr.node() {
             ExprKind::Literal(value) => matches!(value, Value::Null),
             ExprKind::Column { index, .. } => (self.column)(*index),
-            ExprKind::RuntimeSlot { slot, .. } => matches!(
-                slot,
-                RuntimeSlot::User
-                    | RuntimeSlot::CurrentSchema
-                    | RuntimeSlot::UserVariable(_)
-                    | RuntimeSlot::SystemVariable(_)
-            ),
+            ExprKind::RuntimeSlot { slot, .. } => {
+                matches!(slot, RuntimeSlot::User | RuntimeSlot::CurrentSchema)
+            }
             ExprKind::Unary { expr, .. } => self.operands(expr),
             ExprKind::Binary { left, op, right } => match op {
                 // Division by zero is NULL; a string result may outgrow the
@@ -160,7 +154,9 @@ impl NullabilityInput<'_> {
     }
 }
 
-enum Produces {
+/// Where the NULL of a call can come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Produces {
     NeverNull,
     NullFromAny,
     NullFromAll,
@@ -184,18 +180,7 @@ fn result_of(func: &ScalarFunc) -> Produces {
         | ScalarFunc::Greatest(_)
         | ScalarFunc::Least(_)
         | ScalarFunc::EnumOrdinal => Produces::NullFromAny,
-        ScalarFunc::MySql(MySqlFunc::Basic(basic)) => match basic {
-            Basic::Pi => Produces::NeverNull,
-            Basic::CharLength
-            | Basic::Ord
-            | Basic::Locate
-            | Basic::Strcmp
-            | Basic::Field
-            | Basic::FindInSet
-            | Basic::Truncate => Produces::NullFromAny,
-            _ => Produces::Nullable,
-        },
-        ScalarFunc::MySql(MySqlFunc::UnixTimestamp) => Produces::NullFromAny,
+        ScalarFunc::MySql(call) => call.func.produces(),
         _ => Produces::Nullable,
     }
 }

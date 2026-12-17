@@ -10,23 +10,70 @@ use super::{ExprKind, ExprList, ExprRef};
 /// resolves none (and building its domain would copy the member list per row).
 pub(super) fn column_domain(expr: ExprRef<'_>) -> Option<Domain> {
     match expr.node() {
-        ExprKind::Column { data_type, .. } if !matches!(data_type, DataType::Enum { .. }) => {
+        ExprKind::Column { data_type, .. }
+            if !matches!(data_type, DataType::Enum { .. } | DataType::Set { .. }) =>
+        {
             Domain::from_data_type(data_type).ok()
+        }
+        // MySQL text compares by the collation its expression settled on.
+        ExprKind::Scalar {
+            func: super::ScalarFunc::MySql(call),
+            ..
+        } if call.ty.class == crate::mysql::Class::Str && !call.ty.is_binary_text() => {
+            Domain::from_data_type(&call.ty.data_type()).ok()
         }
         _ => None,
     }
 }
 
-/// Three-valued comparison in a column's domain when both values belong to it,
-/// else under the SQL conversion rules of [`compare_sql_values`].
-pub(super) fn compare_in_domain(
-    domain: Option<&Domain>,
-    left: &Value,
-    right: &Value,
-) -> Result<Option<std::cmp::Ordering>, DbError> {
-    match domain {
-        Some(domain) if domain.orders(left, right) => domain.compare_sql(left, right),
-        _ => compare_sql_values(left, right),
+/// Three-valued comparison of the values of one operand with others.
+pub(super) struct Comparer<'a> {
+    /// The domain of a column operand, which orders values that belong to it.
+    domain: Option<Domain>,
+    left: ExprRef<'a>,
+}
+
+impl<'a> Comparer<'a> {
+    pub(super) fn of(left: ExprRef<'a>) -> Self {
+        Self {
+            domain: column_domain(left),
+            left,
+        }
+    }
+
+    /// For `left` against `right` alone, where either may be the column.
+    pub(super) fn between(left: ExprRef<'a>, right: ExprRef<'a>) -> Self {
+        Self {
+            domain: column_domain(left).or_else(|| column_domain(right)),
+            left,
+        }
+    }
+
+    /// Order the value `a` of the operand and the value `b` of `right`. Values
+    /// of unlike types are converted by the rules of the statement's language.
+    pub(super) fn compare(
+        &self,
+        a: &Value,
+        right: ExprRef<'_>,
+        b: &Value,
+    ) -> Result<Option<std::cmp::Ordering>, DbError> {
+        if let (Value::Int64(a), Value::Int64(b)) = (a, b) {
+            return Ok(Some(a.cmp(b)));
+        }
+        if let Some(domain) = &self.domain
+            && domain.orders(a, b)
+        {
+            return domain.compare_sql(a, b);
+        }
+        match self.left.env().or_else(|| right.env()) {
+            Some(env) => crate::mysql::compare(
+                crate::mysql::CompareMode::Dynamic,
+                (a, &crate::mysql::Ty::of(self.left)),
+                (b, &crate::mysql::Ty::of(right)),
+                env,
+            ),
+            None => compare_sql_values(a, b),
+        }
     }
 }
 

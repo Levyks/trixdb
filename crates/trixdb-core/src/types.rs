@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use crate::collation::CollationId;
 use crate::error::DbError;
 use crate::number::{MAX_PRECISION, Number};
 
@@ -64,6 +65,24 @@ pub enum DataType {
     /// Oracle `BLOB`: binary like [`Self::Bytes`], but delivered to clients
     /// through a LOB locator. Appended last (serialization index).
     Blob,
+    /// Text of a MySQL character set, ordered by its collation. A length is in
+    /// characters.
+    Collated {
+        max_len: Option<u32>,
+        collation: CollationId,
+    },
+    /// MySQL `YEAR`.
+    Year,
+    /// MySQL `BIT(bits)`, held as an unsigned integer.
+    Bit { bits: u8 },
+    /// MySQL `SET`, held as the text of its chosen members in declared order.
+    Set { members: Vec<String> },
+    /// MySQL geometry: a little-endian SRID followed by WKB. `srid` is the one
+    /// the column is restricted to.
+    Geometry {
+        shape: GeometryShape,
+        srid: Option<u32>,
+    },
     /// An Oracle character type that [`Self::Varchar`] does not describe.
     Text(TextType),
     /// 32-bit IEEE-754 float. Values are held as the `f64` of equal value.
@@ -76,6 +95,60 @@ pub enum DataType {
     LongRaw,
     /// Oracle `ROWID` and, when `universal`, `UROWID`, held as text.
     RowId { universal: bool },
+}
+
+/// The geometry types a MySQL column can be declared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum GeometryShape {
+    Any,
+    Point,
+    LineString,
+    Polygon,
+    MultiPoint,
+    MultiLineString,
+    MultiPolygon,
+    Collection,
+}
+
+impl GeometryShape {
+    const NAMES: [(Self, &'static str); 8] = [
+        (Self::Any, "geometry"),
+        (Self::Point, "point"),
+        (Self::LineString, "linestring"),
+        (Self::Polygon, "polygon"),
+        (Self::MultiPoint, "multipoint"),
+        (Self::MultiLineString, "multilinestring"),
+        (Self::MultiPolygon, "multipolygon"),
+        (Self::Collection, "geomcollection"),
+    ];
+
+    /// The type name as `information_schema` spells it.
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize].1
+    }
+
+    /// The shape of a type name, which is matched in any case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("geometrycollection") {
+            return Some(Self::Collection);
+        }
+        Self::NAMES
+            .iter()
+            .find(|(_, known)| known.eq_ignore_ascii_case(name))
+            .map(|(shape, _)| *shape)
+    }
+
+    /// The shape numbered `kind`, see [`Self::wkb_type`].
+    pub fn from_wkb_type(kind: u32) -> Option<Self> {
+        Self::NAMES
+            .get(usize::try_from(kind).ok()?)
+            .map(|(shape, _)| *shape)
+    }
+
+    /// The WKB type number; zero for [`Self::Any`].
+    pub fn wkb_type(self) -> u32 {
+        self as u32
+    }
 }
 
 /// The character types whose declaration changes padding, length counting or
@@ -169,13 +242,13 @@ impl DataType {
 
     /// Any character type, large objects included.
     pub fn is_text(&self) -> bool {
-        matches!(self, Self::Varchar { .. } | Self::Text(_))
+        matches!(self, Self::Varchar { .. } | Self::Collated { .. } | Self::Text(_))
     }
 
     /// The declared maximum length of a character type, in its own unit.
     pub fn max_text_len(&self) -> Option<u32> {
         match self {
-            Self::Varchar { max_len } => *max_len,
+            Self::Varchar { max_len } | Self::Collated { max_len, .. } => *max_len,
             Self::Text(text) => text.max_len,
             _ => None,
         }

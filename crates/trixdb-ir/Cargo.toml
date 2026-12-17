@@ -16,7 +16,10 @@ trixdb-core.workspace = true
 serde = { workspace = true, features = ["rc"] }
 chrono.workspace = true
 chrono-tz.workspace = true
-# STANDARD_HASH.
+regex = "1"
+# Digests, ciphers and zlib behind the MySQL functions and Oracle STANDARD_HASH.
+aes = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 md-5.workspace = true
 sha1.workspace = true
 sha2.workspace = true

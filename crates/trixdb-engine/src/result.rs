@@ -196,6 +196,8 @@ pub struct ContextFingerprint {
     pub time_zone_region: Option<String>,
     pub routine_package: Option<String>,
     pub semantics_version: u32,
+    /// `sql_mode` and the collation of literals.
+    pub mysql: (trixdb_core::SqlModes, trixdb_core::CollationId),
 }
 
 impl ContextFingerprint {
@@ -214,6 +216,7 @@ impl ContextFingerprint {
             config.time_zone_minutes,
             config.time_zone_region.clone(),
             config.routine_package.clone(),
+            config.variables.settings(),
         )
     }
 
@@ -231,6 +234,7 @@ impl ContextFingerprint {
         time_zone_minutes: i16,
         time_zone_region: Option<String>,
         routine_package: Option<String>,
+        mysql: &trixdb_ir::mysql::Settings,
     ) -> Self {
         Self {
             dialect,
@@ -245,6 +249,7 @@ impl ContextFingerprint {
             time_zone_region,
             routine_package,
             semantics_version: trixdb_ir::dialect::SEMANTICS_VERSION,
+            mysql: (mysql.modes, mysql.connection_collation),
         }
     }
 
@@ -263,6 +268,7 @@ impl ContextFingerprint {
             config.time_zone_minutes(),
             config.time_zone_region().map(str::to_string),
             config.routine_package().map(str::to_string),
+            config.mysql(),
         )
     }
 
@@ -290,7 +296,8 @@ impl ContextFingerprint {
                 .filter(|(set, _)| *set)
                 .fold(0, |modes, (_, bit)| modes | u64::from(bit)),
             ),
-            collation: 0,
+            sql_mode: self.mysql.0,
+            collation: self.mysql.1,
             bind_types: Vec::new(),
         }
     }

@@ -6,7 +6,6 @@ use trixdb_core::{DataType, DbError, Decimal, RoundingStrategy, Row, Value};
 use crate::value::{NumericOp, numeric_binary, value_to_display_string};
 
 use super::JsonFunc;
-use super::MySqlFunc;
 use super::coerce::{
     common_extremum_type, compare_sql_values, trunc_digit_count, value_to_f64, value_to_i64,
     value_to_timestamp_micros, widened_numeric_type,
@@ -59,19 +58,7 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
                 max_len: Some(4000),
             },
         },
-        ScalarFunc::MySql(func) => match func {
-            MySqlFunc::DateAdd { .. } | MySqlFunc::StrToDate | MySqlFunc::FromUnixtime => {
-                DataType::timestamp()
-            }
-            MySqlFunc::DateDiff | MySqlFunc::TimestampDiff(_) | MySqlFunc::UnixTimestamp => {
-                DataType::Int64
-            }
-            MySqlFunc::DateFormat | MySqlFunc::Uuid | MySqlFunc::BinToUuid => {
-                DataType::Varchar { max_len: None }
-            }
-            MySqlFunc::UuidToBin => DataType::Bytes,
-            MySqlFunc::Basic(basic) => super::mysql_basic::basic_data_type(basic),
-        },
+        ScalarFunc::MySql(call) => call.ty.data_type(),
         ScalarFunc::LastDay { strip_time } => {
             if strip_time {
                 DataType::DateOnly
@@ -336,7 +323,7 @@ pub(super) fn eval_scalar(
         ScalarFunc::Instr => eval_instr(args, row, ctx),
         ScalarFunc::Round => eval_round(args, row, ctx),
         ScalarFunc::Oracle(func) => oracle::eval(func, args, row, ctx),
-        ScalarFunc::MySql(func) => super::mysql::eval(func, args, row, ctx),
+        ScalarFunc::MySql(call) => crate::mysql::eval(call, args, row, ctx),
         ScalarFunc::UuidV4 => Ok(Value::Uuid(trixdb_core::Uuid::new_v4().into_bytes())),
         ScalarFunc::UuidV7 => Ok(Value::Uuid(trixdb_core::Uuid::now_v7().into_bytes())),
         ScalarFunc::Json(func) => super::json::eval(func, args, row, ctx),

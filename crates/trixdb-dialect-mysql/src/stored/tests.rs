@@ -1,7 +1,7 @@
 use super::*;
 
 fn round_trip(sql: &str) -> Definition {
-    let written = definition(sql).unwrap().unwrap();
+    let written = definition(sql, SqlModes::DEFAULT).unwrap().unwrap();
     let definer = written.definer.clone().unwrap_or(Account {
         user: "app".into(),
         host: "%".into(),
@@ -13,7 +13,7 @@ fn round_trip(sql: &str) -> Definition {
         panic!("expected a routine");
     };
     let text = written.routine_text(&definer, characteristics);
-    let read = definition(&text)
+    let read = definition(&text, SqlModes::DEFAULT)
         .unwrap()
         .unwrap_or_else(|| panic!("{text}"));
     assert_eq!(read.definer, Some(definer), "{text}");
@@ -39,7 +39,7 @@ fn other_statements_are_not_definitions() {
         "CREATE TRIGGERS",
         "ALTER TABLE t ADD b INT",
     ] {
-        assert!(definition(sql).unwrap().is_none(), "{sql}");
+        assert!(definition(sql, SqlModes::DEFAULT).unwrap().is_none(), "{sql}");
         assert!(!is_definition(sql), "{sql}");
     }
 }

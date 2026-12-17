@@ -430,15 +430,16 @@ impl ProceduralHost for ReadOnlyHost<'_> {
         value: Value,
         column: &trixdb_catalog::ColumnDef,
     ) -> Result<Value, DbError> {
-        trixdb_rowstore::values::coerce_column(value, column)
+        trixdb_rowstore::values::coerce_column(value, column, self.runtime.slots.env.as_deref())
     }
 
     fn user_variable(&mut self, name: &str) -> Value {
-        self.runtime.config.user_variable(name)
+        self.runtime.config.user_variables().get(name).0
     }
 
     fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
-        self.runtime.config.set_user_variable(name, value);
+        let ty = trixdb_ir::mysql::Ty::of_value(&value);
+        self.runtime.config.user_variables().set(name, value, ty);
         Ok(())
     }
 
@@ -483,7 +484,7 @@ impl ProceduralHost for ReadOnlyHost<'_> {
         // dialect (G13.B/C).
         let frame = Arc::clone(self.frames.current());
         let config = self.frames.config_dyn(self.runtime.config.as_ref());
-        let parsed = crate::parser::parse_statement(sql, config.dialect())?;
+        let parsed = crate::parser::parse_statement(sql, config.dialect(), config.mysql().modes)?;
         let sqlparser::ast::Statement::Query(query) = &parsed.statement else {
             return Err(DbError::DmlInQuery);
         };

@@ -52,6 +52,8 @@ pub trait RelationHost {
     fn time_zone_minutes(&self) -> i16;
     /// A recorded display-only session parameter.
     fn display_parameter(&self, name: &str) -> Option<&str>;
+    /// The names and values of the MySQL system variables.
+    fn system_variables(&self, global: bool) -> Vec<(String, String)>;
     /// `None` for the unrestricted embedded owner.
     fn subject(&self) -> Option<RelationSubject<'_>>;
     /// Whether the statement's rights make `object` visible.

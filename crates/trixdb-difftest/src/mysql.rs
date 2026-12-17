@@ -39,14 +39,18 @@ pub fn embedded_family(data_type: &DataType) -> Family {
         DataType::Decimal { .. }
         | DataType::Int64
         | DataType::Float64
+        | DataType::Float32
+        | DataType::Year
+        | DataType::Bit { .. }
         | DataType::Unsigned { .. }
         | DataType::Bool => Family::Number,
         DataType::DateOnly => Family::Date,
-        DataType::Date | DataType::Timestamp { .. } | DataType::TimestampTz { .. } => {
-            Family::Datetime
-        }
+        DataType::Date
+        | DataType::Timestamp { .. }
+        | DataType::TimestampLtz { .. }
+        | DataType::TimestampTz { .. } => Family::Datetime,
         DataType::Time { .. } => Family::Time,
-        DataType::Bytes | DataType::Blob => Family::Raw,
+        DataType::Bytes | DataType::Blob | DataType::Geometry { .. } => Family::Raw,
         _ => Family::Char,
     }
 }

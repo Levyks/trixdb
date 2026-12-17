@@ -5,7 +5,7 @@ use std::sync::Arc;
 use trixdb_catalog::{
     CatalogState, CheckDef, CompiledSlot, CreationContext, ProgramUnitDef, TableDef, ViewDef,
 };
-use trixdb_core::{ColumnMeta, DataType, Dialect, Fault, Span};
+use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Fault, Span};
 use trixdb_ir::Validity;
 use trixdb_ir::expr::BoundExpr;
 
@@ -24,6 +24,8 @@ use crate::trigger::TriggerCompiler;
 pub struct Source<'a> {
     pub text: &'a str,
     pub dialect: Dialect,
+    /// The SQL mode a MySQL text is read under.
+    pub modes: trixdb_core::SqlModes,
 }
 
 /// One compilation against one catalog cut. Every borrow lives only for the
@@ -115,6 +117,11 @@ pub struct DefinitionExpr<'a> {
 /// Parser-independent compiler port. The SQL frontend implements this trait;
 /// the facade or listener composition root injects it into the engine.
 pub trait Compiler: Send + Sync {
+    /// The number and text `SHOW ERRORS` lists `error` under.
+    fn mysql_condition(&self, error: &DbError) -> (u16, String) {
+        (1105, error.to_string())
+    }
+
     /// Parse exactly one statement.
     fn parse(&self, source: &Source<'_>) -> Result<Arc<Statement>, Fault>;
 

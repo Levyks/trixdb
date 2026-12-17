@@ -431,6 +431,7 @@ impl Alteration<'_> {
         };
         let mut currval = SequenceCurrval::new();
         let empty = Row::new(Vec::new());
+        let mysql = env.mysql();
         for (partition, key, mut values) in stored_rows(txn, &self.table)? {
             let value = match &bound {
                 Some(DefaultSource::Expression(expr)) => {
@@ -443,7 +444,7 @@ impl Alteration<'_> {
                 None if !column.nullable => zero_value(&column.data_type).unwrap_or(Value::Null),
                 None => Value::Null,
             };
-            values.insert(slot, coerce_column(value, column)?);
+            values.insert(slot, coerce_column(value, column, mysql.as_deref())?);
             rewrite_visible_payload(txn, &self.table, partition, key, &values)?;
         }
         Ok(())
@@ -1410,8 +1411,9 @@ impl Alteration<'_> {
         target.declared = declared;
         target.set_data_type(data_type)?;
         let mut changed = false;
+        let mysql = self.env.mysql();
         for (_, _, values) in &mut rows {
-            let value = coerce_column(values[slot].clone(), &target)?;
+            let value = coerce_column(values[slot].clone(), &target, mysql.as_deref())?;
             changed |= value != values[slot];
             values[slot] = value;
         }
@@ -1539,16 +1541,8 @@ enum DefaultSource {
 /// What MySQL stores in old rows for a mandatory column without a default.
 /// `None` for a type whose zero value strict mode refuses.
 fn zero_value(data_type: &trixdb_core::DataType) -> Option<Value> {
-    use trixdb_core::DataType;
-    Some(match data_type {
-        DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. } | DataType::Bool => {
-            Value::Int64(0)
-        }
-        DataType::Float64 => Value::Float64(0.0),
-        DataType::Varchar { .. } => Value::Varchar(String::new()),
-        DataType::Bytes | DataType::Blob => Value::Bytes(Vec::new()),
-        _ => return None,
-    })
+    let value = trixdb_ir::mysql::implicit_default(data_type);
+    (!matches!(value, Value::Timestamp(_))).then_some(value)
 }
 
 fn remove_rows(txn: &mut Transaction, table: &TableDef, rows: &[RawRow]) -> Result<(), DbError> {

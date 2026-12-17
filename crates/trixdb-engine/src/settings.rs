@@ -5,13 +5,15 @@ use std::sync::Arc;
 use trixdb_catalog::{
     commit_metadata_mutation, delete_namespace_in_txn, ensure_namespace_registered,
 };
-use trixdb_compiler_port::{Effects, SessionChange, SettingScope, TxnAction};
-use trixdb_core::{DbError, IsolationLevel, Rule, Value};
+use trixdb_compiler_port::{Effects, SessionChange, SettingScope, Target, TxnAction, VariableScope};
+use trixdb_core::{DbError, Value};
+use trixdb_ir::mysql::Ty;
 
 use crate::admission::AdmissionEvent;
 use crate::engine::Engine;
 use crate::session::{Session, SessionCore};
 use crate::transaction::TransactionManager;
+use crate::variables::Consequence;
 
 impl SessionCore {
     /// Refresh a READ COMMITTED statement snapshot and pinned catalog cut.
@@ -90,79 +92,7 @@ impl SessionCore {
             SessionChange::SetAutocommit(enabled) => {
                 self.apply_txn_action(engine, txn_manager, TxnAction::SetAutocommit(enabled))
             }
-            SessionChange::SetUserVariable { name, value } => {
-                self.language.set_user_variable(&name, value);
-                Ok(())
-            }
-            SessionChange::SetSystemVariable { name, value } => {
-                let key = name
-                    .trim_start_matches("@@")
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(&name)
-                    .to_uppercase();
-                let wrong = || {
-                    DbError::Rule(Rule::WrongVariableValue {
-                        name: key.to_lowercase(),
-                        value: match &value {
-                            Value::Null => "NULL".into(),
-                            Value::Varchar(text) => text.clone(),
-                            Value::Int64(number) => number.to_string(),
-                            other => format!("{other:?}"),
-                        },
-                    })
-                };
-                // These steer the transaction, so the assignment is the change
-                // itself and not a value to be read back.
-                let switch = || match &value {
-                    Value::Int64(0) | Value::Bool(false) => Some(false),
-                    Value::Int64(1) | Value::Bool(true) => Some(true),
-                    Value::Varchar(text) if text.eq_ignore_ascii_case("off") => Some(false),
-                    Value::Varchar(text) if text.eq_ignore_ascii_case("on") => Some(true),
-                    _ => None,
-                };
-                let action = match key.as_str() {
-                    "AUTOCOMMIT" => TxnAction::SetAutocommit(switch().ok_or_else(wrong)?),
-                    "TRANSACTION_READ_ONLY" => TxnAction::SetTransaction {
-                        scope: SettingScope::Session,
-                        read_only: Some(switch().ok_or_else(wrong)?),
-                        isolation: None,
-                    },
-                    "TRANSACTION_ISOLATION" => TxnAction::SetTransaction {
-                        scope: SettingScope::Session,
-                        read_only: None,
-                        isolation: Some(match &value {
-                            Value::Varchar(text) => match text.to_ascii_uppercase().as_str() {
-                                "REPEATABLE-READ" => IsolationLevel::RepeatableRead,
-                                "READ-COMMITTED" => IsolationLevel::ReadCommitted,
-                                level @ ("READ-UNCOMMITTED" | "SERIALIZABLE") => {
-                                    return Err(DbError::Unsupported(format!(
-                                        "transaction isolation {level}"
-                                    )));
-                                }
-                                _ => return Err(wrong()),
-                            },
-                            _ => return Err(wrong()),
-                        }),
-                    },
-                    _ => {
-                        self.language.set_system_variable(&name, value);
-                        return Ok(());
-                    }
-                };
-                self.apply_txn_action(engine, txn_manager, action)
-            }
-            SessionChange::SetNames => {
-                for name in [
-                    "CHARACTER_SET_CLIENT",
-                    "CHARACTER_SET_CONNECTION",
-                    "CHARACTER_SET_RESULTS",
-                ] {
-                    self.language
-                        .set_system_variable(name, Value::Varchar("utf8mb4".into()));
-                }
-                Ok(())
-            }
+            SessionChange::Assign(assignments) => self.assign(engine, txn_manager, assignments),
             SessionChange::UseSchema(schema) => {
                 if !self.mysql_database_exists(engine, &schema) {
                     return Err(DbError::UnknownSchema(schema));
@@ -176,6 +106,89 @@ impl SessionCore {
                 DbError::Internal("database commands are not session settings".into()),
             ),
         }
+    }
+
+    /// Run a `SET`: nothing changes unless every assignment is accepted.
+    fn assign(
+        &mut self,
+        engine: &Engine,
+        txn_manager: &mut TransactionManager,
+        assignments: Vec<(Target, Option<(Value, Ty)>)>,
+    ) -> Result<(), DbError> {
+        let mut variables = self.language.variables.clone();
+        let diagnostics = Arc::clone(&self.language.diagnostics);
+        let mut consequences = Vec::new();
+        let mut assigned = Vec::new();
+        let text = |value: &Option<(Value, Ty)>| match value {
+            Some((Value::Varchar(text), _)) => Some(text.clone()),
+            _ => None,
+        };
+        // A global value is stored at once, so those wait until the session's
+        // own are known to be good.
+        let (global, session): (Vec<_>, Vec<_>) =
+            assignments.into_iter().partition(|(target, _)| {
+                matches!(
+                    target,
+                    Target::System {
+                        scope: VariableScope::Global,
+                        ..
+                    }
+                )
+            });
+        for (target, value) in session.into_iter().chain(global) {
+            match target {
+                Target::User(name) => {
+                    assigned.push((name, value.unwrap_or((Value::Null, Ty::NULL))));
+                }
+                Target::System { scope, name } => {
+                    let value = value.as_ref().map(|(value, _)| value);
+                    consequences.push(variables.assign(scope, &name, value, &diagnostics)?);
+                }
+                Target::Names(collation) => {
+                    variables.set_names(
+                        text(&value).as_deref(),
+                        collation.as_deref(),
+                        &diagnostics,
+                    )?;
+                }
+                Target::CharacterSet => {
+                    variables.set_character_set(text(&value).as_deref(), &diagnostics)?;
+                }
+            }
+        }
+        self.language.variables = variables;
+        for (name, (value, ty)) in assigned {
+            self.language.user_variables.set(&name, value, ty);
+        }
+        for consequence in consequences {
+            match consequence {
+                Consequence::None => {}
+                Consequence::Autocommit(enabled) => {
+                    self.apply_txn_action(engine, txn_manager, TxnAction::SetAutocommit(enabled))?;
+                }
+                Consequence::Isolation(isolation) => self.apply_txn_action(
+                    engine,
+                    txn_manager,
+                    TxnAction::SetTransaction {
+                        scope: SettingScope::Session,
+                        read_only: None,
+                        isolation: Some(isolation),
+                    },
+                )?,
+                Consequence::ReadOnly(read_only) => self.apply_txn_action(
+                    engine,
+                    txn_manager,
+                    TxnAction::SetTransaction {
+                        scope: SettingScope::Session,
+                        read_only: Some(read_only),
+                        isolation: None,
+                    },
+                )?,
+                Consequence::TimeZone(zone) => self.language.set_zone(zone),
+                Consequence::InsertId(id) => self.language.last_insert_id = id,
+            }
+        }
+        Ok(())
     }
 
     /// MySQL database names as `SHOW DATABASES` reports them.

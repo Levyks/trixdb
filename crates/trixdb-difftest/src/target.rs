@@ -256,6 +256,23 @@ pub(crate) fn split_micros(micros: i64) -> (DateParts, u32) {
     )
 }
 
+/// As [`split_micros`], for the dates MySQL has beyond the calendar.
+fn mysql_parts(micros: i64) -> (DateParts, u32) {
+    use trixdb_ir::mysql::temporal::{Fields, Kind};
+    let fields = Fields::from_micros(micros, Kind::DateTime);
+    (
+        DateParts {
+            year: fields.year as i32,
+            month: fields.month as u8,
+            day: fields.day as u8,
+            hour: fields.hour as u8,
+            minute: fields.minute as u8,
+            second: fields.second as u8,
+        },
+        fields.micros as u32 * 1000,
+    )
+}
+
 fn embedded_decimal(n: &trixdb_core::Number, data_type: &DataType, dialect: Dialect) -> Decimal {
     let (negative, coefficient, exp) = n.parts();
     let (mut digits, mut scale) = (coefficient.to_string(), -exp);
@@ -288,7 +305,11 @@ fn embedded_cell(value: &Value, data_type: &DataType, dialect: Dialect) -> Cell 
         Value::Varchar(s) => Cell::Text(s.clone()),
         Value::Bytes(b) => Cell::Bytes(b.clone()),
         Value::Timestamp(micros) => {
-            let (date, nanos) = split_micros(*micros);
+            let (date, nanos) = if mysql {
+                mysql_parts(*micros)
+            } else {
+                split_micros(*micros)
+            };
             match data_type {
                 DataType::DateOnly => Cell::Date(date),
                 DataType::Date if !mysql && nanos == 0 => Cell::Date(date),

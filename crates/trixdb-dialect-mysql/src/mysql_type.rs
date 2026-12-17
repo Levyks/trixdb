@@ -8,6 +8,8 @@
 //! type. The catalog resolves that text into the column's typed domain once,
 //! and assignments are checked against the domain.
 
+use trixdb_core::GeometryShape;
+
 use sqlparser::ast::{CharacterLength, DataType as Ast, ExactNumberInfo, TimezoneInfo};
 fn len(length: Option<CharacterLength>, default: u64) -> u64 {
     match length {
@@ -46,8 +48,16 @@ pub fn declared_type(ast: &Ast) -> Option<String> {
         {
             "double".into()
         }
+        Float(ExactNumberInfo::PrecisionAndScale(p, s)) => format!("float({p},{s})"),
+        Double(ExactNumberInfo::PrecisionAndScale(p, s)) => format!("double({p},{s})"),
         Float(_) | Float4 | Float32 => "float".into(),
         Real | Float64 | Float8 | Double(_) | DoublePrecision => "double".into(),
+        FloatUnsigned(info) => format!("{} unsigned", declared_type(&Float(*info))?),
+        DoubleUnsigned(info) => format!("{} unsigned", declared_type(&Double(*info))?),
+        RealUnsigned | DoublePrecisionUnsigned => "double unsigned".into(),
+        DecimalUnsigned(info) | DecUnsigned(info) => {
+            format!("{} unsigned", declared_type(&Decimal(*info))?)
+        }
         Numeric(info) | Decimal(info) | Dec(info) => match info {
             ExactNumberInfo::None => "decimal(10,0)".into(),
             ExactNumberInfo::Precision(p) => format!("decimal({p},0)"),
@@ -99,7 +109,7 @@ pub fn declared_type(ast: &Ast) -> Option<String> {
             "set({})",
             members
                 .iter()
-                .map(|m| quote(m))
+                .map(|m| quote(m.trim_end_matches(' ')))
                 .collect::<Vec<_>>()
                 .join(",")
         ),
@@ -112,6 +122,14 @@ pub fn declared_type(ast: &Ast) -> Option<String> {
                 ("tinyint" | "smallint" | "mediumint", _) => name,
                 ("bit", [n]) => format!("bit({n})"),
                 ("bit", []) => "bit(1)".into(),
+                ("nchar", [n]) => format!("char({n})"),
+                ("nchar", []) => "char(1)".into(),
+                (
+                    "tinytext" | "mediumtext" | "longtext" | "tinyblob" | "mediumblob" | "longblob",
+                    _,
+                ) => name,
+                ("geometrycollection", _) => "geomcollection".into(),
+                _ if GeometryShape::from_name(&name).is_some() => name,
                 _ => return None,
             }
         }

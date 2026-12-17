@@ -1,5 +1,4 @@
-//! MySQL result column headings, `FROM DUAL` and the infix `MOD` spelling
-//! (G14.B).
+//! MySQL result column headings and `FROM DUAL`.
 
 use sqlparser::ast::{Expr, Statement};
 use trixdb_core::sqltext::select_item_sources;
@@ -142,55 +141,6 @@ fn strip_trailing_comment(item: &str) -> String {
         }
     }
     item.trim().to_string()
-}
-
-/// `MOD` used as an infix operator (not the `MOD(a, b)` call) respelled `%`.
-pub fn respell_mod(sql: &str) -> Option<String> {
-    let bytes = sql.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut changed = false;
-    let mut i = 0;
-    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
-    while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += if bytes[i] == b'\\' && quote != b'`' {
-                        2
-                    } else {
-                        1
-                    };
-                }
-                i += 1;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b if word(b) => {
-                let start = i;
-                while i < bytes.len() && word(bytes[i]) {
-                    i += 1;
-                }
-                if sql[start..i].eq_ignore_ascii_case("MOD") && start > 0 {
-                    let next = sql[i..].trim_start().bytes().next();
-                    let previous = sql[..start].trim_end().bytes().last();
-                    // An operator sits between two operands.
-                    if next.is_some_and(|n| n != b'(' && n != b',' && n != b')')
-                        && previous
-                            .is_some_and(|p| word(p) || matches!(p, b')' | b'\'' | b'"' | b'`'))
-                    {
-                        out[start..i].copy_from_slice(b"%  ");
-                        changed = true;
-                    }
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    changed.then(|| String::from_utf8(out).ok()).flatten()
 }
 
 /// MySQL accepts `FROM DUAL` as the absence of a table, but only where a

@@ -34,6 +34,15 @@ pub struct SchemaEnv<'a> {
     pub unique_build_budget: usize,
 }
 
+impl SchemaEnv<'_> {
+    /// What conversions of stored rows read in a MySQL session, which refuses
+    /// to lose data under a strict mode.
+    pub(crate) fn mysql(&self) -> Option<Arc<trixdb_ir::mysql::Env>> {
+        let env = self.config.capture_runtime_frame().env?;
+        env.set_strict_write(env.modes.strict());
+        Some(env)
+    }
+}
 pub(crate) use objects::move_triggers;
 
 /// The outcome of one schema command.

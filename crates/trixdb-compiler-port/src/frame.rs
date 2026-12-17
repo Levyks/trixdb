@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
-use trixdb_core::{DataType, DbError, Value};
+use trixdb_core::{DataType, DbError, Dialect, Value};
 use trixdb_ir::expr::{
     AggregateSpec, BoundExpr, ExprKind, HierarchyExtras, HierarchyPath, SlotValues, SortKey,
     WindowFunc, WindowSpec, bind_literal, normalize_literal,
@@ -68,15 +68,28 @@ impl<'a> Frame<'a> {
 
     /// The expression an operator of this execution owns.
     pub fn expr(&self, expr: &BoundExpr) -> Result<BoundExpr, DbError> {
-        expr.fill_slots(&mut &*self)
+        if self.unchanged(expr) {
+            return Ok(expr.clone());
+        }
+        if self.config.dialect() != Dialect::MySql {
+            return expr.fill_slots(&mut &*self);
+        }
+        expr.clone()
+            .with_env(self.slots().env.clone())
+            .fill_slots(&mut &*self)
+    }
+
+    /// Whether [`Self::expr`] returns `expr` as it is.
+    fn unchanged(&self, expr: &BoundExpr) -> bool {
+        !expr.has_slots() && (self.config.dialect() != Dialect::MySql || !expr.needs_env())
     }
 
     /// [`Self::expr`] without a copy when nothing has to be filled in.
     pub fn expr_cow<'e>(&self, expr: &'e BoundExpr) -> Result<Cow<'e, BoundExpr>, DbError> {
-        if expr.has_slots() {
-            self.expr(expr).map(Cow::Owned)
-        } else {
+        if self.unchanged(expr) {
             Ok(Cow::Borrowed(expr))
+        } else {
+            self.expr(expr).map(Cow::Owned)
         }
     }
 
@@ -186,11 +199,6 @@ impl SlotValues for &Frame<'_> {
 
     fn runtime(&mut self, slot: &RuntimeSlot) -> Result<Value, DbError> {
         let slots = self.slots();
-        match slot {
-            RuntimeSlot::SystemVariable(name) if !slots.system_variables.contains_key(name) => {
-                self.config.system_variable(name)
-            }
-            _ => EvalCtx::EMPTY.with_slots(slots).slot(slot),
-        }
+        EvalCtx::EMPTY.with_slots(slots).slot(slot)
     }
 }

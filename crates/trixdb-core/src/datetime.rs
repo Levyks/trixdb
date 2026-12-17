@@ -5,6 +5,10 @@ use crate::DbError;
 use chrono::Utc;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
 
+/// The stored form of MySQL's `0000-00-00`. The dates no calendar has, with a
+/// zero month or day, follow it in order and stay far below any real instant.
+pub const ZERO_DATETIME: i64 = -(1 << 62);
+
 pub fn now_micros() -> i64 {
     #[cfg(target_arch = "wasm32")]
     {

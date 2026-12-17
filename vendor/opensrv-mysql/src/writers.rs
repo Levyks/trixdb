@@ -143,7 +143,6 @@ where
     W: AsyncWrite + Unpin,
 {
     for c in i {
-        use crate::myc::constants::UTF8_GENERAL_CI;
         w.write_lenenc_str(b"def")?;
         w.write_lenenc_str(b"")?;
         w.write_lenenc_str(c.table.as_bytes())?;
@@ -151,18 +150,8 @@ where
         w.write_lenenc_str(c.column.as_bytes())?;
         w.write_lenenc_str(b"")?;
         w.write_lenenc_int(0xC)?;
-        // Binary-flagged columns use the binary character set (63), not the
-        // connection's UTF-8 collation.
-        let charset = if c
-            .colflags
-            .contains(crate::myc::constants::ColumnFlags::BINARY_FLAG)
-        {
-            63
-        } else {
-            UTF8_GENERAL_CI
-        };
-        w.write_u16::<LittleEndian>(charset)?;
-        w.write_u32::<LittleEndian>(1024)?;
+        w.write_u16::<LittleEndian>(c.collation)?;
+        w.write_u32::<LittleEndian>(c.length)?;
         w.write_u8(c.coltype as u8)?;
         w.write_u16::<LittleEndian>(c.colflags.bits())?;
         w.write_all(&[c.decimals])?;

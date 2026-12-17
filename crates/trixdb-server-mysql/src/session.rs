@@ -29,6 +29,7 @@ use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_engine::cursor::FetchLimits;
 use trixdb_engine::result::{CallResult, Execution, MutationResult, Outcome, SessionStatus};
+use trixdb_ir::mysql::Diagnostics;
 use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 
 use crate::convert::{Cell, ResultMode, RowEncoder, param_value, wire_error, wire_fault};
@@ -64,6 +65,8 @@ pub struct TrixdbShim {
     established: Arc<AtomicBool>,
     /// `CLIENT_FOUND_ROWS`: report matched rather than changed rows.
     found_rows: bool,
+    /// What the client named in its handshake.
+    collation: Option<trixdb_core::CollationId>,
     /// Status after the last statement, for the replies that run none.
     last_status: SessionStatus,
 }
@@ -347,6 +350,7 @@ enum Reply {
         credits: CreditConsumer,
         /// Sent with the result terminator.
         status: SessionStatus,
+        diagnostics: Arc<Diagnostics>,
     },
     Ok(OkResponse),
     /// The result sets of a call, then how it ended.
@@ -365,6 +369,10 @@ struct ResultSet {
 struct Executed {
     outcome: Outcome,
     status: SessionStatus,
+    /// The character set results are sent in.
+    results: Option<trixdb_core::CharsetId>,
+    /// Conditions are still added while the rows are read.
+    diagnostics: Arc<Diagnostics>,
     /// The failure of a call that had sent result sets before it.
     failure: Option<Fault>,
     /// The client gave its connection up with the transaction.
@@ -374,26 +382,33 @@ struct Executed {
 /// Keep the result sets a call sent before it failed: the client has to see
 /// them before the error.
 fn executed(session: &mut Session, ran: Result<Execution, DbError>) -> Result<Executed, DbError> {
+    let language = session.config();
+    let results = language.variables.settings().results;
+    let diagnostics = Arc::clone(&language.diagnostics);
     match ran {
         Ok(execution) => Ok(Executed {
             outcome: execution.outcome,
             status: execution.status,
+            results,
+            diagnostics,
             failure: None,
             release: session.release_requested(),
         }),
         Err(error) => {
-            let results = session.take_partial_results();
-            if results.is_empty() {
+            let sent = session.take_partial_results();
+            if sent.is_empty() {
                 return Err(error);
             }
             let context = session.last_fault_context();
             Ok(Executed {
                 outcome: Outcome::Call(CallResult {
-                    results,
+                    results: sent,
                     affected: 0,
                     binds: Vec::new(),
                 }),
                 status: session.session_status(),
+                results,
+                diagnostics,
                 failure: Some(Fault::new(error, context)),
                 release: false,
             })
@@ -406,10 +421,11 @@ fn encode_sets(
     call: CallResult,
     mode: ResultMode,
     max_packet: usize,
+    results: Option<trixdb_core::CharsetId>,
 ) -> Result<Vec<ResultSet>, DbError> {
     let mut sets = Vec::with_capacity(call.results.len());
     for cursor in call.results {
-        let encoder = RowEncoder::new(cursor.schema())?;
+        let encoder = RowEncoder::new(cursor.schema())?.with_results(results);
         let mut rows = Vec::new();
         for row in cursor.into_rows()? {
             let cells = encoder.encode_row(row.values)?;
@@ -461,6 +477,7 @@ impl TrixdbShim {
             next_statement: 0,
             established: Arc::default(),
             found_rows: false,
+            collation: None,
             last_status: SessionStatus {
                 in_transaction: false,
                 autocommit: true,
@@ -497,6 +514,7 @@ impl TrixdbShim {
         // identity is refused once its name is a principal.
         let mut session = self.engine.open_session(identity, config)?;
         session.set_read_only(self.options.read_only);
+        session.set_connection(u64::from(self.connection_id), self.collation);
         let session = Arc::new(Mutex::new(session));
         self.session = Some(Arc::clone(&session));
         Ok(session)
@@ -707,9 +725,7 @@ fn collect_params(
 /// the only cursor and sends owned batches, never borrowed storage pages.
 #[allow(clippy::too_many_arguments)]
 async fn stream_outcome(
-    outcome: Outcome,
-    failure: Option<Fault>,
-    status: SessionStatus,
+    executed: Executed,
     fetch_rows: usize,
     max_batch_bytes: usize,
     max_single_row_bytes: usize,
@@ -721,11 +737,19 @@ async fn stream_outcome(
     mut claim: Claim,
     found_rows: bool,
 ) -> Result<Reply, Fault> {
+    let Executed {
+        outcome,
+        status,
+        results,
+        diagnostics,
+        failure,
+        release: _,
+    } = executed;
     match outcome {
         Outcome::Rows(mut cursor) => {
             let schema = cursor.schema().to_vec();
             let encoder = match RowEncoder::new(&schema) {
-                Ok(encoder) => encoder,
+                Ok(encoder) => encoder.with_results(results),
                 Err(error) => {
                     claim.finish();
                     let _ = cursor.close();
@@ -840,6 +864,7 @@ async fn stream_outcome(
                 claim,
                 credits: consumer,
                 status,
+                diagnostics,
             })
         }
         Outcome::Mutation(mutation) => {
@@ -849,7 +874,7 @@ async fn stream_outcome(
         }
         Outcome::Call(call) => {
             let affected = call.affected;
-            let sets = encode_sets(call, mode, max_packet_bytes);
+            let sets = encode_sets(call, mode, max_packet_bytes, results);
             claim.finish();
             Ok(Reply::Many {
                 sets: sets
@@ -908,6 +933,7 @@ async fn send<W: AsyncWrite + Send + Unpin>(
             mut claim,
             credits,
             status,
+            diagnostics,
         }) => {
             let mut writer = match results
                 .start_with_status(&columns, status_flags(status), warning_count(status))
@@ -963,7 +989,10 @@ async fn send<W: AsyncWrite + Send + Unpin>(
                     .await;
             }
             writer
-                .finish_with(status_flags(status), warning_count(status))
+                .finish_with(
+                    status_flags(status),
+                    u16::try_from(diagnostics.total()).unwrap_or(u16::MAX),
+                )
                 .await
         }
         Err(fault) => {
@@ -1032,7 +1061,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         accepted
     }
 
-    fn on_capabilities(&mut self, capabilities: CapabilityFlags) {
+    fn on_handshake(&mut self, capabilities: CapabilityFlags, collation: u16) {
+        self.collation = trixdb_core::CollationId::from_id(collation);
         self.found_rows = capabilities.contains(CapabilityFlags::CLIENT_FOUND_ROWS);
     }
 
@@ -1180,9 +1210,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         let max_single_row_bytes = self.options.max_single_row_bytes;
                         let max_packet_bytes = self.options.max_packet_bytes;
                         stream_outcome(
-                            executed.outcome,
-                            executed.failure,
-                            executed.status,
+                            executed,
                             fetch_rows,
                             max_batch_bytes,
                             max_single_row_bytes,
@@ -1251,9 +1279,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 let max_single_row_bytes = self.options.max_single_row_bytes;
                 let max_packet_bytes = self.options.max_packet_bytes;
                 stream_outcome(
-                    executed.outcome,
-                    executed.failure,
-                    executed.status,
+                    executed,
                     fetch_rows,
                     max_batch_bytes,
                     max_single_row_bytes,

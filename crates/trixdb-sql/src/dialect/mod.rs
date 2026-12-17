@@ -12,52 +12,64 @@ pub use trixdb_engine::dialect::{
 pub use trixdb_frontend_support::expr_bind::FrontendOps;
 pub use trixdb_frontend_support::script::ProceduralEntry;
 
-use trixdb_core::{DbError, Dialect};
+use trixdb_core::{DbError, Dialect, SqlModes};
 
-/// Closed dispatch over the supported SQL frontends (G14.B).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Closed dispatch over the supported SQL frontends (G14.B). The flag hides
+/// TrixDB's extensions; a MySQL text is read under its session's SQL mode.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Frontend {
     Oracle(bool),
-    MySql(bool),
+    MySql(bool, SqlModes),
 }
 
 impl Frontend {
     pub fn for_dialect(dialect: Dialect) -> Self {
-        Self::configured(dialect, false)
+        Self::configured(dialect, false, SqlModes::DEFAULT)
     }
 
-    fn configured(dialect: Dialect, strict_vendor: bool) -> Self {
+    pub fn configured(dialect: Dialect, strict_vendor: bool, modes: SqlModes) -> Self {
         match dialect {
             Dialect::Oracle => Self::Oracle(strict_vendor),
-            Dialect::MySql => Self::MySql(strict_vendor),
+            Dialect::MySql => Self::MySql(strict_vendor, modes),
         }
     }
 
     pub fn strict_vendor(&self) -> bool {
         match self {
-            Self::Oracle(strict) | Self::MySql(strict) => *strict,
+            Self::Oracle(strict) | Self::MySql(strict, _) => *strict,
         }
     }
 }
 
 /// Static parser-aware frontend operations for a dialect.
-pub(crate) fn configured_ops(dialect: Dialect, strict_vendor: bool) -> &'static dyn FrontendOps {
-    use std::sync::OnceLock;
-    static ORACLE: OnceLock<Frontend> = OnceLock::new();
-    static MYSQL: OnceLock<Frontend> = OnceLock::new();
-    static STRICT_ORACLE: OnceLock<Frontend> = OnceLock::new();
-    static STRICT_MYSQL: OnceLock<Frontend> = OnceLock::new();
-    let profile = match (dialect, strict_vendor) {
-        (Dialect::Oracle, false) => &ORACLE,
-        (Dialect::MySql, false) => &MYSQL,
-        (Dialect::Oracle, true) => &STRICT_ORACLE,
-        (Dialect::MySql, true) => &STRICT_MYSQL,
-    };
-    profile.get_or_init(|| Frontend::configured(dialect, strict_vendor))
+pub(crate) fn configured_ops(
+    dialect: Dialect,
+    strict_vendor: bool,
+    modes: SqlModes,
+) -> &'static dyn FrontendOps {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static KNOWN: OnceLock<Mutex<HashMap<Frontend, &'static Frontend>>> = OnceLock::new();
+    let wanted = Frontend::configured(dialect, strict_vendor, modes.lexical());
+    let mut known = KNOWN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // One for each combination of the few lexical modes, so never freed.
+    *known
+        .entry(wanted.clone())
+        .or_insert_with(|| Box::leak(Box::new(wanted)))
 }
 
 pub fn frontend_ops_static(dialect: Dialect) -> &'static dyn FrontendOps {
-    configured_ops(dialect, false)
+    configured_ops(dialect, false, SqlModes::DEFAULT)
+}
+
+/// The frontend that reads the text of a stored definition.
+pub(crate) fn definition_ops(
+    creation: &trixdb_catalog::CreationContext,
+) -> &'static dyn FrontendOps {
+    configured_ops(creation.dialect, false, creation.mysql.modes)
 }
 
 /// Parser-aware frontend operations for a dialect.
@@ -75,7 +87,7 @@ pub fn source_span(sql: &str, dialect: Dialect, error: &DbError) -> trixdb_core:
 /// config values need no parser dependency.
 pub trait BindConfigExt: BindConfig {
     fn frontend(&self) -> &'static dyn FrontendOps {
-        configured_ops(self.dialect(), self.strict_vendor())
+        configured_ops(self.dialect(), self.strict_vendor(), self.mysql().modes)
     }
 
     fn normalize_ident(&self, ident: &sqlparser::ast::Ident) -> String {
@@ -124,6 +136,7 @@ mod stored_text_tests {
         let parsed = crate::parser::parse_statement(
             "CREATE VIEW v (x) AS select   '\u{fffd}',  q'[;]' /* kept */ from dual",
             Dialect::Oracle,
+            SqlModes::DEFAULT,
         )
         .unwrap();
         let sqlparser::ast::Statement::CreateView(view) = &parsed.statement else {

@@ -5,7 +5,7 @@
 use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, Value as AstValue};
 use sqlparser::tokenizer::Token;
 use trixdb_catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind};
-use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
+use trixdb_core::{ColumnMeta, DataType, DbError, Row, SqlModes, Value};
 
 use super::dictionary::{Written, definition_of};
 use super::lex::{Cursor, lex};
@@ -57,8 +57,8 @@ fn set_filter(query: &mut Query, filter: Expr) {
 }
 
 /// The `SHOW` statement `sql` is, if it is one of these.
-pub fn parse(sql: &str) -> Result<Option<Show>, DbError> {
-    let lexemes = lex(sql)?;
+pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<Show>, DbError> {
+    let lexemes = lex(sql, modes)?;
     let mut cursor = Cursor::new(sql, &lexemes);
     if !cursor.take_word("SHOW") {
         return Ok(None);
@@ -83,12 +83,12 @@ pub fn parse(sql: &str) -> Result<Option<Show>, DbError> {
     let Some((inner, like, schema)) = template(&form) else {
         return Ok(None);
     };
-    let mut inner = crate::statement::parse_select_query(&inner)?;
+    let mut inner = crate::statement::parse_select_query(&inner, SqlModes::DEFAULT)?;
     if let Some(column) = schema {
         let database = if cursor.take_word("FROM") || cursor.take_word("IN") {
             Expr::value(AstValue::SingleQuotedString(cursor.name()?.to_lowercase()))
         } else {
-            crate::statement::parse_scalar_expression("DATABASE()")?
+            crate::statement::parse_scalar_expression("DATABASE()", SqlModes::DEFAULT)?
         };
         set_filter(
             &mut inner,
@@ -112,7 +112,10 @@ pub fn parse(sql: &str) -> Result<Option<Show>, DbError> {
         let from = cursor.at;
         cursor.skip_until(|cursor| cursor.peek() == Some(&Token::SemiColon));
         let (start, end) = cursor.span(from);
-        Some(crate::statement::parse_scalar_expression(&sql[start..end])?)
+        Some(crate::statement::parse_scalar_expression(
+            &sql[start..end],
+            modes,
+        )?)
     } else {
         None
     };
@@ -131,7 +134,10 @@ pub fn parse(sql: &str) -> Result<Option<Show>, DbError> {
     };
     // The condition reads the columns under the names the listing shows, which
     // are found like any other name; the headings are then spelled again.
-    let mut outer = crate::statement::parse_select_query("SELECT * FROM (SELECT 1) AS `listing`")?;
+    let mut outer = crate::statement::parse_select_query(
+        "SELECT * FROM (SELECT 1) AS `listing`",
+        SqlModes::DEFAULT,
+    )?;
     if let (SetExpr::Select(select), SetExpr::Select(listed)) =
         (outer.body.as_mut(), inner.body.as_ref())
     {

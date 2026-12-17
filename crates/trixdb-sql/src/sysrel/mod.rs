@@ -85,6 +85,10 @@ impl RelationHost for Host<'_, '_> {
         self.ctx.session.display_parameter(name)
     }
 
+    fn system_variables(&self, global: bool) -> Vec<(String, String)> {
+        self.ctx.session.system_variables(global)
+    }
+
     fn subject(&self) -> Option<RelationSubject<'_>> {
         self.access.as_ref().map(|access| RelationSubject {
             id: access.id(),

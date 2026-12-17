@@ -95,7 +95,7 @@ pub fn parse(sql: &str) -> Result<Option<TxnAction>, DbError> {
     ) {
         return Ok(None);
     }
-    let lexemes = lex(sql)?;
+    let lexemes = lex(sql, trixdb_core::SqlModes::DEFAULT)?;
     let mut cursor = Cursor::new(sql, &lexemes);
     cursor.at += 1;
     let action = match word.as_str() {

@@ -13,14 +13,14 @@ use trixdb_compiler_port::{
     DialectPolicyOp, DialectPolicyResult, NormalizedText, ProceduralEntry, ProceduralRuntime,
     ScriptAnalysis, Source, Statement, TriggerCompiler, ViewAccess,
 };
-use trixdb_core::{DbError, Dialect, Fault, FaultContext, Phase, Span};
+use trixdb_core::{DbError, Dialect, Fault, FaultContext, Phase, Span, SqlModes};
 use trixdb_frontend_support::CatalogScope as _;
 use trixdb_frontend_support::expr_bind::{
     Binder, bind_default, bound_default, instantiate_default,
 };
 use trixdb_ir::expr::BoundExpr;
 
-use crate::dialect::{BindConfigExt as _, Frontend, creation_binding, frontend_ops};
+use crate::dialect::{BindConfigExt as _, Frontend, creation_binding, definition_ops};
 use crate::parser::parse_statement;
 use crate::stored::{SqlProcedures, SqlTriggerCompiler};
 
@@ -33,8 +33,14 @@ fn prepare_fault(condition: DbError) -> Fault {
 pub struct SqlCompiler;
 
 impl Compiler for SqlCompiler {
+    fn mysql_condition(&self, error: &DbError) -> (u16, String) {
+        let fault = Fault::new(error.clone(), FaultContext::in_phase(Phase::Execute));
+        let shown = trixdb_dialect_mysql::render(&fault, &Default::default());
+        (u16::try_from(shown.code).unwrap_or(1105), shown.text)
+    }
+
     fn parse(&self, source: &Source<'_>) -> Result<Arc<Statement>, Fault> {
-        crate::statement::parse(source.text, source.dialect).map_err(prepare_fault)
+        crate::statement::parse(source.text, source.dialect, source.modes).map_err(prepare_fault)
     }
 
     fn procedural_entry(&self, source: &Source<'_>) -> Option<ProceduralEntry> {
@@ -46,12 +52,17 @@ impl Compiler for SqlCompiler {
     }
 
     fn normalize(&self, source: &Source<'_>, empty_string_as_null: bool) -> Option<NormalizedText> {
-        crate::normalize::literals(source.text, source.dialect, empty_string_as_null)
-            .map(|(text, binds)| NormalizedText { text, binds })
+        crate::normalize::literals(
+            source.text,
+            source.dialect,
+            source.modes,
+            empty_string_as_null,
+        )
+        .map(|(text, binds)| NormalizedText { text, binds })
     }
 
     fn analyze_source(&self, source: &Source<'_>) -> Result<ScriptAnalysis, Fault> {
-        Ok(analyze(source.text, source.dialect))
+        Ok(analyze(source.text, source.dialect, source.modes))
     }
 
     fn view_access(&self, catalog: &CatalogState, view: &ViewDef) -> Result<ViewAccess, Fault> {
@@ -79,7 +90,7 @@ impl Compiler for SqlCompiler {
         } = request;
         match role {
             DefinitionRole::Row => {
-                let expr = frontend_ops(creation.dialect)
+                let expr = definition_ops(creation)
                     .parse_scalar_expression(sql)
                     .map_err(prepare_fault)?;
                 bind_row(&expr, table, creation).map_err(prepare_fault)
@@ -113,7 +124,7 @@ impl Compiler for SqlCompiler {
             version: table.definition_version,
             column,
         };
-        let expr = frontend_ops(creation.dialect)
+        let expr = definition_ops(creation)
             .cached_expression(catalog, key, sql)
             .map_err(prepare_fault)?;
         bind_row(&expr, table, creation).map_err(prepare_fault)
@@ -189,7 +200,7 @@ fn default_config(
     }
 }
 
-fn analyze(sql: &str, dialect: Dialect) -> ScriptAnalysis {
+fn analyze(sql: &str, dialect: Dialect, modes: SqlModes) -> ScriptAnalysis {
     let (needs_raw_binds, plsql_block) = match dialect {
         Dialect::Oracle => (
             trixdb_dialect_oracle::script::is_program_unit_ddl(sql),
@@ -200,13 +211,14 @@ fn analyze(sql: &str, dialect: Dialect) -> ScriptAnalysis {
             false,
         ),
     };
-    let read_only = |sql: &str| match crate::statement::parse(sql, dialect) {
+    let read_only = |sql: &str| match crate::statement::parse(sql, dialect, modes) {
         Ok(statement) => !statement.class.effects.refused_by_read_only_session(),
         Err(_) => !looks_mutating(sql),
     };
     ScriptAnalysis {
         needs_raw_binds,
-        has_returning: parse_statement(sql, dialect).is_ok_and(|parsed| parsed.has_returning()),
+        has_returning: parse_statement(sql, dialect, modes)
+            .is_ok_and(|parsed| parsed.has_returning()),
         read_only: plsql_block
             || match Frontend::for_dialect(dialect).split_statements(sql) {
                 Err(_) => !looks_mutating(sql),
@@ -279,6 +291,7 @@ mod tests {
             .parse(&Source {
                 text: "SELECT 1 FROM dual",
                 dialect: Dialect::Oracle,
+                modes: SqlModes::DEFAULT,
             })
             .unwrap();
         assert!(statement.class.query && statement.preparable);

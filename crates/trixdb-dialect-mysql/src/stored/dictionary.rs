@@ -96,18 +96,11 @@ pub struct Written {
 
 impl Written {
     pub fn of(unit: &ProgramUnitDef) -> Self {
-        let settings = &unit.creation.settings;
-        let (charset, collation) = settings
-            .client_encoding
-            .clone()
-            .unwrap_or_else(|| ("utf8mb4".into(), DATABASE_COLLATION.into()));
+        let language = &unit.creation.mysql;
         Self {
-            sql_mode: settings
-                .sql_mode
-                .clone()
-                .unwrap_or_else(|| trixdb_compiler_port::policy::MYSQL_SQL_MODE.into()),
-            charset,
-            collation,
+            sql_mode: language.modes.to_string(),
+            charset: language.client.charset().name().into(),
+            collation: language.collation.name().into(),
         }
     }
 
@@ -178,7 +171,7 @@ pub(crate) fn type_columns(local: &Local) -> [Value; 9] {
 /// The definition of a MySQL unit; `None` for one written in another language.
 pub fn definition_of(unit: &ProgramUnitDef) -> Option<Definition> {
     (unit.creation.dialect == Dialect::MySql)
-        .then(|| super::definition(&unit.source).ok().flatten())
+        .then(|| super::definition(&unit.source, unit.creation.mysql.modes).ok().flatten())
         .flatten()
 }
 
@@ -277,7 +270,7 @@ impl UnitRelation {
                 if let Some(returns) = returns {
                     add(0, Value::Null, Value::Null, returns);
                 }
-                for (at, (mode, local)) in super::parameters(parameters)
+                for (at, (mode, local)) in super::parameters(parameters, unit.creation.mysql.modes)
                     .unwrap_or_default()
                     .iter()
                     .enumerate()

@@ -8,8 +8,6 @@ mod eval;
 mod fold;
 mod functions;
 pub(crate) mod json;
-mod mysql;
-mod mysql_basic;
 mod nullability;
 mod oracle;
 mod transform;
@@ -21,9 +19,7 @@ pub use eval::*;
 pub use fold::{fold_constants, normalize_literal, typed_bind};
 pub use functions::scalar_data_type;
 pub use json::JsonFunc;
-pub use mysql::{MySqlFunc, TimeUnit};
-pub use mysql_basic::Basic as MySqlBasic;
-pub use nullability::{NullabilityInput, NullabilityRule};
+pub use nullability::{NullabilityInput, NullabilityRule, Produces};
 pub use oracle::{
     IntervalField, Language, MathFunc, OracleFunc, Territory, check_datetime_model,
     datetime_literal, interval_literal, language, numeric_characters, territory,
@@ -80,7 +76,8 @@ pub type HierarchyExtras = crate::spec::HierarchyExtras<BoundExpr>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarFunc {
-    MySql(MySqlFunc),
+    /// A MySQL operator or function, with the type of its result.
+    MySql(crate::mysql::Call),
     Json(JsonFunc),
     /// A `WITH LOCAL TIME ZONE` instant read `minutes` east of UTC.
     LocalTimestamp(i16),

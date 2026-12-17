@@ -8,9 +8,12 @@ use trixdb_compiler_port::diagnostics::Condition;
 use trixdb_compiler_port::procedure::{
     HostOutcome, OutputBuffer, ProceduralHost, StoredCode, UnitIdentity, resolve_callable,
 };
-use trixdb_compiler_port::{Effects, HostCursor, PlsqlOutBind, SessionChange, Statement, VarValue};
+use trixdb_compiler_port::{
+    Effects, HostCursor, PlsqlOutBind, SessionChange, Statement, Target, VarValue,
+};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{ColumnMeta, DbError, DefinitionFrame, ObjectKind, Row, Value};
+use trixdb_ir::mysql::Ty;
 
 use crate::admission::AdmissionEvent;
 use crate::cursor::{CursorCancelGuard, QueryCursor};
@@ -222,14 +225,18 @@ impl<'a> SessionHost<'a> {
 
 impl ProceduralHost for SessionHost<'_> {
     fn run(&mut self, statement: &Arc<Statement>, binds: &[Value]) -> Result<HostOutcome, DbError> {
+        self.session.core.language.clear_diagnostics();
         let executed = self.session.execute_statement(statement, None, binds);
         executed.map(Self::outcome)
     }
 
     fn evaluate(&mut self, query: &Arc<Statement>, binds: &[Value]) -> Result<Value, DbError> {
         let language = &self.session.core.language;
-        let (row_count, warnings) = (language.row_count, language.warning_count);
-        let conditions = std::mem::take(&mut self.session.conditions);
+        let row_count = language.row_count;
+        // The value belongs to the statement that asked: what it reports is
+        // not a statement's own.
+        let diagnostics = Arc::clone(&language.diagnostics);
+        self.session.core.language.clear_diagnostics();
         let value = match self.session.execute_statement(query, None, binds) {
             Ok(Execution {
                 outcome: Outcome::Rows(mut cursor),
@@ -242,8 +249,7 @@ impl ProceduralHost for SessionHost<'_> {
             Err(error) => Err(error),
         };
         self.session.core.language.row_count = row_count;
-        self.session.core.language.warning_count = warnings;
-        self.session.conditions = conditions;
+        self.session.core.language.diagnostics = diagnostics;
         value
     }
 
@@ -259,11 +265,15 @@ impl ProceduralHost for SessionHost<'_> {
         value: Value,
         column: &trixdb_catalog::ColumnDef,
     ) -> Result<Value, DbError> {
-        trixdb_rowstore::values::coerce_column(value, column)
+        let env = self.session.core.language.capture_runtime_frame().env;
+        if let Some(env) = &env {
+            env.set_strict_write(env.modes.strict());
+        }
+        trixdb_rowstore::values::coerce_column(value, column, env.as_deref())
     }
 
     fn user_variable(&mut self, name: &str) -> Value {
-        self.session.core.language.user_variable(name)
+        self.session.core.language.user_variables.get(name).0
     }
 
     fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
@@ -276,15 +286,15 @@ impl ProceduralHost for SessionHost<'_> {
     }
 
     fn set_system_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
-        self.session
-            .change_session(SessionChange::SetSystemVariable {
-                name: name.to_string(),
-                value,
-            })
+        let ty = Ty::of_value(&value);
+        self.session.change_session(SessionChange::Assign(vec![(
+            Target::system(name),
+            Some((value, ty)),
+        )]))
     }
 
     fn conditions(&self) -> Vec<Condition> {
-        self.session.conditions.clone()
+        self.session.conditions()
     }
 
     fn set_conditions(&mut self, conditions: Vec<Condition>) {

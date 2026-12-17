@@ -378,7 +378,7 @@ fn typed_domain_codec_roundtrips_every_variant_and_rejects_unknown_tag() {
             limit: Some(12),
             unit: LengthUnit::Bytes,
             padding: Pad::SpaceRight,
-            collation: CollationId::Utf8mb4GeneralCi,
+            collation: CollationId::UTF8MB4_GENERAL_CI,
         },
         Domain::Binary {
             limit: Some(16),
@@ -475,7 +475,7 @@ fn case_insensitive_column_collation_is_refused_on_decode() {
         Some(100),
         LengthUnit::Characters,
         Pad::None,
-        CollationId::Utf8mb4GeneralCi,
+        CollationId::UTF8MB4_GENERAL_CI,
     )
     .unwrap();
     table.columns[1].domain_provenance = DomainProvenance::LegacyUnknown;

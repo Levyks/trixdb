@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use sqlparser::ast::{ColumnDef as AstColumn, Ident};
-use sqlparser::dialect::MySqlDialect;
 use sqlparser::tokenizer::Token;
 use trixdb_catalog::ColumnDef;
 use trixdb_compiler_port::{Statement, TriggerEvent};
@@ -18,6 +17,8 @@ use crate::statement::MysqlStatement;
 
 /// Turns the SQL of a body into statements the engine runs.
 pub trait StatementCompiler {
+    /// The SQL mode the body was written under.
+    fn modes(&self) -> trixdb_core::SqlModes;
     /// A statement that reads no name of the body.
     fn text(&self, sql: &str) -> Result<Arc<Statement>, DbError>;
     /// A parsed statement whose placeholders are the body's names.
@@ -276,7 +277,7 @@ impl<'a> BodyParser<'a> {
             .take(1024)
             .map(|lexeme| lexeme.token.clone())
             .collect();
-        let mut parser = sqlparser::parser::Parser::new(&MySqlDialect {}).with_tokens(tokens);
+        let mut parser = sqlparser::parser::Parser::new(crate::lexical::grammar(self.compiler.modes())).with_tokens(tokens);
         let data_type = parser.parse_data_type().map_err(|_| self.cursor.error())?;
         self.cursor.at += parser.index();
         loop {
@@ -379,7 +380,7 @@ impl BodyParser<'_> {
             _ => {}
         }
         let text = self.text(from, to);
-        self.embedded(sql::expression(text, self)?, text)
+        self.embedded(sql::expression(text, self.compiler.modes(), self)?, text)
             .map(Expr::Query)
     }
 
@@ -405,7 +406,7 @@ impl BodyParser<'_> {
         let parsed = if starts_query
             || matches!(first.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE")
         {
-            self.embedded(sql::statement(text, self)?, text)?
+            self.embedded(sql::statement(text, self.compiler.modes(), self)?, text)?
         } else {
             Sql {
                 statement: self.compiler.text(text)?,
@@ -467,7 +468,7 @@ impl BodyParser<'_> {
             self.cursor.lexemes[cursor.at - 1].end - start,
         );
         Ok(Some(Stmt::SelectInto {
-            query: self.embedded(sql::statement(&text, self)?, &text)?,
+            query: self.embedded(sql::statement(&text, self.compiler.modes(), self)?, &text)?,
             targets,
         }))
     }
@@ -695,7 +696,11 @@ impl BodyParser<'_> {
                         return Err(self.cursor.error());
                     }
                     let text = format!("`{OPERAND}` = ({value})");
-                    self.embedded(sql::expression(&text, &WithOperand(self, *slot))?, &text)
+                    self.embedded(sql::expression(
+                        &text,
+                        self.compiler.modes(),
+                        &WithOperand(self, *slot),
+                    )?, &text)
                         .map(Expr::Query)?
                 }
             };
@@ -870,7 +875,7 @@ impl BodyParser<'_> {
         let from = self.cursor.at;
         self.cursor.skip_until(at_semicolon);
         let text = self.text(from, self.cursor.at);
-        let query = self.embedded(sql::statement(text, self)?, text)?;
+        let query = self.embedded(sql::statement(text, self.compiler.modes(), self)?, text)?;
         if !query.statement.class.query {
             return Err(raise::cursor_not_select());
         }

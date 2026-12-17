@@ -687,6 +687,7 @@ fn load_rows(
         env.rights.output.as_ref(),
         env.compiler,
     )?;
+    let mysql = env.mysql();
     for (index, source) in rows.into_iter().enumerate() {
         if index % 256 == 0 {
             env.cancel.check()?;
@@ -702,7 +703,11 @@ fn load_rows(
                         .map(Value::Int64)
                         .ok_or_else(|| DbError::Internal("row id overflow".into()));
                 }
-                let value = coerce_column(cells.next().unwrap_or(Value::Null), column)?;
+                let value = coerce_column(
+                    cells.next().unwrap_or(Value::Null),
+                    column,
+                    mysql.as_deref(),
+                )?;
                 if !column.nullable && value.is_null() {
                     return Err(DbError::NotNullViolation(
                         format!("{}.{}", table.qualified_name(), column.name).into(),
@@ -901,7 +906,12 @@ pub(super) fn type_family(data_type: &DataType) -> u8 {
         DataType::Varchar { .. }
         | DataType::Text(_)
         | DataType::RowId { .. }
-        | DataType::Enum { .. } => 2,
+        | DataType::Collated { .. }
+        | DataType::Enum { .. }
+        | DataType::Set { .. } => 2,
+        DataType::Year => 11,
+        DataType::Bit { .. } => 12,
+        DataType::Geometry { .. } => 13,
         DataType::Timestamp { .. }
         | DataType::TimestampTz { .. }
         | DataType::TimestampLtz { .. }

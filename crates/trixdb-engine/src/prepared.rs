@@ -354,6 +354,14 @@ fn domain_data_type(domain: &Domain) -> DataType {
         Domain::Time { precision } => DataType::Time {
             precision: *precision,
         },
+        Domain::Bit { bits } => DataType::Bit { bits: *bits },
+        Domain::Set(members) => DataType::Set {
+            members: members.clone(),
+        },
+        Domain::Geometry => DataType::Geometry {
+            shape: trixdb_core::GeometryShape::Any,
+            srid: None,
+        },
         Domain::Enum(members) => DataType::Enum {
             members: members.clone(),
         },
@@ -493,6 +501,7 @@ impl Session {
         let source = Source {
             text: sql,
             dialect: self.core.language.dialect,
+            modes: self.core.language.variables.settings().modes,
         };
         if compiler
             .procedural_entry(&source)
@@ -589,6 +598,13 @@ impl Session {
         args: &[Value],
     ) -> Result<Execution, DbError> {
         self.begin_request();
+        self.start_diagnostics();
+        let result = self.run_prepared(stmt, args);
+        self.note_failure(&result);
+        result
+    }
+
+    fn run_prepared(&mut self, stmt: &Prepared, args: &[Value]) -> Result<Execution, DbError> {
         self.txn_manager.repair_pending_statement()?;
         self.validate_handle(stmt)?;
         validate_bind_arguments(stmt.bind_layout().arity, args)?;

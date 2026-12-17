@@ -5,11 +5,11 @@
 //! display strings so hot write paths enforce typed domain constraints without
 //! re-parsing `COLUMN_TYPE` strings.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::collation::CollationId;
 use crate::{
     DataType, DbError, Decimal, LengthUnit, MAX_PRECISION, RangeDomain, RoundingStrategy, Value,
 };
@@ -36,14 +36,6 @@ pub enum Pad {
     None,
     SpaceRight,
     ZeroRight,
-}
-
-/// Collation identifier shared by equality, sorting, grouping, and indexes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CollationId {
-    Binary,
-    Utf8mb4GeneralCi,
-    Utf8mb4Bin,
 }
 
 /// Temporal zone policy separating Oracle DATE, MySQL DATE, local timestamps,
@@ -112,6 +104,12 @@ pub enum Domain {
     Uuid,
     Bool,
     Interval(IntervalSpec),
+    /// An unsigned integer of `bits` binary digits.
+    Bit {
+        bits: u8,
+    },
+    Set(Vec<String>),
+    Geometry,
 }
 
 /// How a column's resolved domain was obtained from legacy persisted metadata.
@@ -258,6 +256,47 @@ impl Domain {
         Ok(Self::Enum(members))
     }
 
+    /// Checked constructor for a SET member list.
+    pub fn set_domain(members: Vec<String>) -> Result<Self, DbError> {
+        if members.len() > 64 {
+            return Err(DbError::TypeMismatch("a SET has at most 64 members".into()));
+        }
+        match Self::enum_domain(members)? {
+            Self::Enum(members) => Ok(Self::Set(members)),
+            other => Ok(other),
+        }
+    }
+
+    /// Checked constructor for a bit-field domain.
+    pub fn bit(bits: u8) -> Result<Self, DbError> {
+        if (1..=64).contains(&bits) {
+            Ok(Self::Bit { bits })
+        } else {
+            Err(DbError::TypeMismatch(format!(
+                "BIT width {bits} is out of range (1 to 64)"
+            )))
+        }
+    }
+
+    /// The number a SET or ENUM value stands for: the bits of its members, or
+    /// the position of its member from one. Unknown text is zero.
+    pub fn member_number(&self, value: &Value) -> Option<u64> {
+        let Value::Varchar(text) = value else {
+            return None;
+        };
+        Some(match self {
+            Self::Enum(members) => members
+                .iter()
+                .position(|member| member == text)
+                .map_or(0, |at| at as u64 + 1),
+            Self::Set(members) => text
+                .split(',')
+                .filter_map(|name| members.iter().position(|member| member == name))
+                .fold(0, |bits, at| bits | 1 << at),
+            _ => return None,
+        })
+    }
+
     /// Checked constructor for an interval domain.
     pub fn interval(spec: IntervalSpec) -> Result<Self, DbError> {
         match spec {
@@ -295,6 +334,9 @@ impl Domain {
             Self::Time { precision } => Self::time(*precision).map(|_| ()),
             Self::Year { min, max, zero } => Self::year(*min, *max, *zero).map(|_| ()),
             Self::Enum(members) => Self::enum_domain(members.clone()).map(|_| ()),
+            Self::Set(members) => Self::set_domain(members.clone()).map(|_| ()),
+            Self::Bit { bits } => Self::bit(*bits).map(|_| ()),
+            Self::Geometry => Ok(()),
             Self::Interval(spec) => Self::interval(*spec).map(|_| ()),
         }
     }
@@ -337,7 +379,7 @@ impl Domain {
                     LengthUnit::Characters
                 },
                 Pad::None,
-                CollationId::Binary,
+                CollationId::CODE_POINT,
             ),
             DataType::Float32 => Ok(Self::binary_float(
                 FloatWidth::F32,
@@ -347,7 +389,7 @@ impl Domain {
             DataType::Raw { max_len } => Self::binary(Some(*max_len), Pad::None),
             DataType::LongRaw => Self::binary(None, Pad::None),
             DataType::RowId { .. } => {
-                Self::text(None, LengthUnit::Characters, Pad::None, CollationId::Binary)
+                Self::text(None, LengthUnit::Characters, Pad::None, CollationId::CODE_POINT)
             }
             DataType::Float64 => Ok(Self::binary_float(
                 FloatWidth::F64,
@@ -360,7 +402,7 @@ impl Domain {
                 *max_len,
                 LengthUnit::Characters,
                 Pad::None,
-                CollationId::Binary,
+                CollationId::CODE_POINT,
             ),
             DataType::Bytes | DataType::Blob => Self::binary(None, Pad::None),
             DataType::Bool => Ok(Self::Bool),
@@ -391,6 +433,14 @@ impl Domain {
             DataType::Enum { members } => Self::enum_domain(members.clone()),
             DataType::Json => Ok(Self::Json),
             DataType::Uuid => Ok(Self::Uuid),
+            DataType::Collated { max_len, collation } => {
+                Self::text(*max_len, LengthUnit::Characters, Pad::None, *collation)
+            }
+            DataType::Float32 => Ok(Self::binary_float(FloatWidth::F32, SpecialPolicy::Reject)),
+            DataType::Year => Self::year(1901, 2155, true),
+            DataType::Bit { bits } => Self::bit(*bits),
+            DataType::Set { members } => Self::set_domain(members.clone()),
+            DataType::Geometry { .. } => Ok(Self::Geometry),
         }
     }
 
@@ -403,6 +453,18 @@ impl Domain {
     ) -> Result<Self, DbError> {
         let trimmed = declared.trim();
         if trimmed.is_empty() {
+            return Self::from_data_type(data_type);
+        }
+        // These carry everything their declaration says.
+        if matches!(
+            data_type,
+            DataType::Enum { .. }
+                | DataType::Set { .. }
+                | DataType::Bit { .. }
+                | DataType::Year
+                | DataType::Float32
+                | DataType::Geometry { .. }
+        ) {
             return Self::from_data_type(data_type);
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -447,14 +509,16 @@ impl Domain {
                 }
             }
             // The TEXT and BLOB families cap the stored byte length.
-            "tinytext" | "text" | "mediumtext" | "longtext"
-                if matches!(data_type, DataType::Varchar { .. }) =>
-            {
+            "tinytext" | "text" | "mediumtext" | "longtext" if data_type.is_text() => {
+                let collation = match data_type {
+                    DataType::Collated { collation, .. } => *collation,
+                    _ => CollationId::CODE_POINT,
+                };
                 Self::text(
                     lob_family_limit(base),
                     LengthUnit::Bytes,
                     Pad::None,
-                    CollationId::Binary,
+                    collation,
                 )
             }
             "tinyblob" | "blob" | "mediumblob" | "longblob" if *data_type == DataType::Bytes => {
@@ -465,15 +529,16 @@ impl Domain {
                     *max_len,
                     LengthUnit::Characters,
                     Pad::None,
-                    CollationId::Binary,
+                    CollationId::CODE_POINT,
                 ),
+                DataType::Collated { .. } => Self::from_data_type(data_type),
                 _ => {
                     let limit = parse_declared_u32(&lower).or(Some(1));
                     Self::text(
                         limit,
                         LengthUnit::Characters,
                         Pad::None,
-                        CollationId::Binary,
+                        CollationId::CODE_POINT,
                     )
                 }
             },
@@ -534,7 +599,9 @@ impl Domain {
             Self::CalendarDate => NullFamily::Calendar,
             Self::DateTime { .. } | Self::Time { .. } | Self::Year { .. } => NullFamily::DateTime,
             Self::Interval(_) => NullFamily::Interval,
-            Self::Enum(_) => NullFamily::Enum,
+            Self::Enum(_) | Self::Set(_) => NullFamily::Enum,
+            Self::Bit { .. } => NullFamily::Numeric,
+            Self::Geometry => NullFamily::Binary,
             Self::Json => NullFamily::Json,
             Self::Uuid => NullFamily::Uuid,
         }
@@ -693,12 +760,13 @@ impl Domain {
                 Self::Text {
                     limit: Some(limit),
                     unit,
+                    collation,
                     ..
                 },
                 Value::Varchar(s),
             ) => {
                 let actual = match unit {
-                    LengthUnit::Bytes => s.len(),
+                    LengthUnit::Bytes => collation.charset().byte_len(s),
                     LengthUnit::Characters => s.chars().count(),
                 };
                 if actual > *limit as usize {
@@ -750,11 +818,34 @@ impl Domain {
             | (Self::Json, Value::Varchar(_))
             | (Self::Bool, Value::Bool(_)) => Ok(value),
             (Self::Uuid, Value::Uuid(_)) => Ok(value),
+            // The empty string is the error value of both.
             (Self::Enum(members), Value::Varchar(text))
-                if members.iter().any(|member| member == text) =>
+                if text.is_empty() || members.iter().any(|member| member == text) =>
             {
                 Ok(value)
             }
+            (Self::Set(members), Value::Varchar(text))
+                if text.is_empty()
+                    || text
+                        .split(',')
+                        .all(|name| members.iter().any(|member| member == name)) =>
+            {
+                Ok(value)
+            }
+            (Self::Bit { bits }, Value::Int64(v))
+                if *v >= 0 && (*bits >= 63 || *v >> bits == 0) =>
+            {
+                Ok(value)
+            }
+            (Self::Bit { bits: 64 }, Value::Decimal(v))
+                if v.is_integer() && !v.is_sign_negative() && *v <= Decimal::from(u64::MAX) =>
+            {
+                Ok(value)
+            }
+            (Self::Bit { .. }, Value::Int64(_) | Value::Decimal(_)) => {
+                Err(self.out_of_range(column))
+            }
+            (Self::Geometry, Value::Bytes(_)) => Ok(value),
             _ => Err(DbError::TypeMismatch(format!(
                 "value {value:?} does not belong to stored domain {self:?}"
             ))),
@@ -835,15 +926,20 @@ impl Domain {
         let value = self.enforce("", value.clone())?;
         match (self, &value) {
             (_, Value::Null) => Ok(Value::Null),
-            (Self::Decimal { .. } | Self::Unsigned { .. }, Value::Int64(n)) => {
+            (Self::Decimal { .. } | Self::Unsigned { .. } | Self::Bit { .. }, Value::Int64(n)) => {
                 Ok(Value::Decimal(Decimal::from(*n)))
             }
-            (Self::Decimal { .. } | Self::Unsigned { .. }, Value::Decimal(_))
+            (Self::Enum(_) | Self::Set(_), Value::Varchar(_)) => Ok(Value::Decimal(Decimal::from(
+                self.member_number(&value).unwrap_or(0),
+            ))),
+            (
+                Self::Decimal { .. } | Self::Unsigned { .. } | Self::Bit { .. },
+                Value::Decimal(_),
+            )
             | (Self::Uuid, Value::Uuid(_))
-            | (Self::Enum(_), Value::Varchar(_))
             | (Self::Signed { .. } | Self::Year { .. }, Value::Int64(_))
             | (Self::Bool, Value::Bool(_))
-            | (Self::Binary { .. }, Value::Bytes(_))
+            | (Self::Binary { .. } | Self::Geometry, Value::Bytes(_))
             | (
                 Self::DateTime {
                     zone: ZonePolicy::Local | ZonePolicy::Instant,
@@ -863,15 +959,11 @@ impl Domain {
             | (Self::Interval(IntervalSpec::YearToMonth { .. }), Value::IntervalYm(_))
             | (Self::Interval(IntervalSpec::DayToSecond { .. }), Value::IntervalDs(_)) => Ok(value),
             (Self::Json, Value::Varchar(_)) => Ok(value),
-            (
-                Self::Text {
-                    collation: CollationId::Utf8mb4GeneralCi,
-                    ..
-                },
-                Value::Varchar(text),
-            ) => Ok(Value::Varchar(
-                collation_key(CollationId::Utf8mb4GeneralCi, text).into_owned(),
-            )),
+            // Weights take the place of the text, so an index key of such a
+            // column cannot give the value back.
+            (Self::Text { collation, .. }, Value::Varchar(text)) if !collation.key_is_text() => {
+                Ok(Value::Bytes(collation.sort_key(text)))
+            }
             (Self::Text { .. }, Value::Varchar(_)) => Ok(value),
             (Self::BinaryFloat { .. }, Value::Float64(x)) if x.is_finite() => Ok(value),
             _ => Err(DbError::TypeMismatch(format!(
@@ -890,7 +982,7 @@ impl Domain {
         }
         match (self, left, right) {
             (Self::Text { collation, .. }, Value::Varchar(a), Value::Varchar(b)) => {
-                Ok(Some(collation_cmp(*collation, a, b)))
+                Ok(Some(collation.compare(a, b)))
             }
             (
                 Self::Signed { .. }
@@ -945,9 +1037,15 @@ impl Domain {
                 _ => left.cmp_sort(right, nulls_first),
             },
             Self::Text { collation, .. } => match (left, right) {
-                (Value::Varchar(a), Value::Varchar(b)) => collation_cmp(*collation, a, b),
+                (Value::Varchar(a), Value::Varchar(b)) => collation.compare(a, b),
                 _ => left.cmp_sort(right, nulls_first),
             },
+            Self::Enum(_) | Self::Set(_) => {
+                match (self.member_number(left), self.member_number(right)) {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    _ => left.cmp_sort(right, nulls_first),
+                }
+            }
             _ => left.cmp_sort(right, nulls_first),
         }
     }
@@ -961,13 +1059,14 @@ impl Domain {
             | Self::Unsigned { .. }
             | Self::Decimal { .. }
             | Self::BinaryFloat { .. }
+            | Self::Bit { .. }
             | Self::Year { .. } => matches!(
                 value,
                 Value::Int64(_) | Value::Decimal(_) | Value::Float64(_)
             ),
             Self::Uuid => matches!(value, Value::Uuid(_)),
             Self::Text { .. } => matches!(value, Value::Varchar(_)),
-            Self::Binary { .. } => matches!(value, Value::Bytes(_)),
+            Self::Binary { .. } | Self::Geometry => matches!(value, Value::Bytes(_)),
             Self::CalendarDate | Self::DateTime { .. } => {
                 matches!(value, Value::Timestamp(_) | Value::TimestampTz { .. })
             }
@@ -980,7 +1079,7 @@ impl Domain {
             }
             Self::Bool => matches!(value, Value::Bool(_)),
             // Declaration order and document text are not value order.
-            Self::Enum(_) | Self::Json => false,
+            Self::Enum(_) | Self::Set(_) | Self::Json => false,
         };
         member(left) && member(right)
     }
@@ -997,7 +1096,9 @@ impl Domain {
             // Bool stays opaque. Coercing it into the integer domain would
             // reject `Value::Bool`, which `coerce_numeric` does not accept.
             Self::Signed { .. } | Self::Year { .. } => Some(NumericDomain::Int),
-            Self::Unsigned { .. } | Self::Decimal { .. } => Some(NumericDomain::Decimal),
+            Self::Unsigned { .. } | Self::Decimal { .. } | Self::Bit { .. } => {
+                Some(NumericDomain::Decimal)
+            }
             Self::BinaryFloat { .. } => Some(NumericDomain::Float),
             _ => None,
         }
@@ -1051,7 +1152,7 @@ impl Domain {
         {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             12u8.hash(&mut hasher);
-            collation_key(*collation, text).hash(&mut hasher);
+            collation.group_key(text).hash(&mut hasher);
             return hasher.finish();
         }
         crate::numeric::opaque_key_hash(value)
@@ -1076,7 +1177,7 @@ impl Domain {
         if let Self::Text { collation, .. } = self
             && let (Value::Varchar(a), Value::Varchar(b)) = (left, right)
         {
-            return collation_cmp(*collation, a, b) == Ordering::Equal;
+            return collation.compare(a, b) == Ordering::Equal;
         }
         crate::numeric::opaque_key_eq(left, right)
     }
@@ -1114,31 +1215,6 @@ fn parse_declared_decimal(lower: &str) -> (Option<u8>, Option<i16>) {
         .next()
         .and_then(|text| text.trim().parse::<i16>().ok());
     (precision, scale)
-}
-
-fn collation_key(collation: CollationId, text: &str) -> Cow<'_, str> {
-    match collation {
-        CollationId::Utf8mb4GeneralCi => {
-            let trimmed = text.trim_end_matches(' ');
-            if trimmed.chars().all(|ch| !ch.is_uppercase()) && trimmed.len() == text.len() {
-                Cow::Borrowed(text)
-            } else {
-                Cow::Owned(
-                    trimmed
-                        .chars()
-                        .flat_map(|ch| ch.to_lowercase())
-                        .collect::<String>(),
-                )
-            }
-        }
-        CollationId::Binary | CollationId::Utf8mb4Bin => Cow::Borrowed(text),
-    }
-}
-
-fn collation_cmp(collation: CollationId, left: &str, right: &str) -> Ordering {
-    let a = collation_key(collation, left);
-    let b = collation_key(collation, right);
-    a.as_bytes().cmp(b.as_bytes())
 }
 
 fn total_float_cmp(a: f64, b: f64) -> Ordering {
@@ -1274,7 +1350,15 @@ fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
         DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
         DataType::Uuid => matches!(probe, Value::Uuid(_)),
         // Compared through their text forms, never probed.
-        DataType::Json | DataType::Enum { .. } | DataType::TimestampLtz { .. } => false,
+        DataType::Json
+        | DataType::Enum { .. }
+        | DataType::Set { .. }
+        | DataType::Geometry { .. }
+        | DataType::TimestampLtz { .. } => false,
+        DataType::Collated { .. } => matches!(probe, Value::Varchar(_)),
+        DataType::Year | DataType::Bit { .. } => {
+            matches!(probe, Value::Int64(_) | Value::Decimal(_))
+        }
         DataType::Int64 | DataType::Decimal { .. } | DataType::BinaryDecimal { .. } => {
             matches!(probe, Value::Int64(_) | Value::Decimal(_))
         }
@@ -1538,7 +1622,7 @@ mod domain_tests {
             limit: None,
             unit: LengthUnit::Characters,
             padding: Pad::None,
-            collation: CollationId::Utf8mb4GeneralCi,
+            collation: CollationId::UTF8MB4_GENERAL_CI,
         };
         let a = Value::Varchar("Alpha".into());
         let b = Value::Varchar("alpha   ".into());

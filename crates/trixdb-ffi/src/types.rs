@@ -102,11 +102,13 @@ impl SqlTypeTag {
     pub fn from_data_type(dt: &DataType) -> Self {
         match dt {
             DataType::Decimal { .. } => Self::Decimal,
-            DataType::Int64 => Self::Int64,
-            DataType::Float64 => Self::Float64,
-            DataType::Varchar { .. } => Self::Varchar,
+            DataType::Int64 | DataType::Year => Self::Int64,
+            DataType::Float64 | DataType::Float32 => Self::Float64,
+            DataType::Varchar { .. } | DataType::Collated { .. } | DataType::Set { .. } => {
+                Self::Varchar
+            }
             DataType::Timestamp { .. } => Self::Timestamp,
-            DataType::Bytes => Self::Bytes,
+            DataType::Bytes | DataType::Geometry { .. } => Self::Bytes,
             DataType::Bool => Self::Bool,
             DataType::Date => Self::Date,
             DataType::DateOnly => Self::DateOnly,
@@ -116,7 +118,7 @@ impl SqlTypeTag {
             DataType::IntervalDs { .. } => Self::IntervalDs,
             DataType::Json => Self::Json,
             DataType::Uuid => Self::Uuid,
-            DataType::Unsigned { .. } => Self::Unsigned,
+            DataType::Unsigned { .. } | DataType::Bit { .. } => Self::Unsigned,
             DataType::Enum { .. } => Self::Enum,
             DataType::TimestampLtz { .. } => Self::TimestampLtz,
             DataType::Blob => Self::Blob,

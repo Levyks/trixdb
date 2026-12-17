@@ -81,6 +81,11 @@ pub struct WriteEnv<'a> {
 }
 
 impl<'a> WriteEnv<'a> {
+    /// What a MySQL statement's conversions read and report to.
+    pub fn mysql(&self) -> Option<&trixdb_ir::mysql::Env> {
+        self.slots.env.as_deref()
+    }
+
     /// What lowering the running command binds against.
     fn lowering<'e>(&'e self, config: &'e dyn BindConfig, inputs: BindInputs<'e>) -> Lowering<'e> {
         Lowering {
@@ -517,7 +522,9 @@ impl<'a> TableWriter<'a> {
                 None,
                 Some(&mut *row),
             )?;
-            self.target.virtuals.apply(&self.table, row)?;
+            self.target
+                .virtuals
+                .apply(&self.table, row, triggers.mysql())?;
         }
         validate_not_null(&self.table, row)
     }
@@ -631,7 +638,9 @@ impl<'a> TableWriter<'a> {
                 Some(&mut new),
             )?;
         }
-        self.target.virtuals.apply(&self.table, &mut new)?;
+        self.target
+            .virtuals
+            .apply(&self.table, &mut new, env.mysql())?;
         // A BEFORE trigger may rewrite any column, so a triggered table never
         // takes the in-place path.
         let in_place = self.triggers.is_none()
@@ -1079,7 +1088,14 @@ pub fn insert_tracked(
                 &mut value_subq_eval,
             )?,
         };
-        let mut row = program.prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
+        let mut row = program.prepare_row(
+            storage,
+            catalog,
+            &input,
+            rowid,
+            sequence_currval,
+            env.mysql(),
+        )?;
         writer.observe_sequences(sequence_currval);
         writer.before_insert(txn, &mut row, sequence_currval.generated_column())?;
         if let Some(upsert) = &upsert {
@@ -1103,7 +1119,9 @@ pub fn insert_tracked(
                 // INSERT IGNORE skipping a conflicting row is a warning.
                 if changed == 0 {
                     if matches!(upsert, BoundUpsert::Ignore) {
-                        sequence_currval.warnings = sequence_currval.warnings.saturating_add(1);
+                        if let Some(mysql) = env.mysql() {
+                            mysql.note(trixdb_ir::mysql::Level::Warning, 1062, "Duplicate entry");
+                        }
                     } else {
                         unchanged += 1;
                     }
@@ -1236,7 +1254,12 @@ impl VirtualColumns {
     }
 
     /// Recompute every virtual column of `values` from its other columns.
-    fn apply(&self, table: &TableDef, values: &mut Vec<Value>) -> Result<(), DbError> {
+    fn apply(
+        &self,
+        table: &TableDef,
+        values: &mut Vec<Value>,
+        mysql: Option<&trixdb_ir::mysql::Env>,
+    ) -> Result<(), DbError> {
         if self.0.is_empty() {
             return Ok(());
         }
@@ -1246,7 +1269,7 @@ impl VirtualColumns {
             .iter()
             .map(|(index, expr)| {
                 let value = expr.eval(&row)?;
-                Ok((*index, coerce_column(value, &table.columns[*index])?))
+                Ok((*index, coerce_column(value, &table.columns[*index], mysql)?))
             })
             .collect();
         *values = row.values;
@@ -1290,6 +1313,7 @@ impl InsertProgram {
         input: &[InputCell],
         rowid: Option<i64>,
         sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
+        mysql: Option<&trixdb_ir::mysql::Env>,
     ) -> Result<Vec<Value>, DbError> {
         let mut assign_buf = Vec::new();
         let mut row = Vec::new();
@@ -1301,6 +1325,7 @@ impl InsertProgram {
             sequence_currval,
             &mut assign_buf,
             &mut row,
+            mysql,
         )?;
         Ok(row)
     }
@@ -1315,6 +1340,7 @@ impl InsertProgram {
         sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
         assignments: &mut Vec<InputCell>,
         row: &mut Vec<Value>,
+        mysql: Option<&trixdb_ir::mysql::Env>,
     ) -> Result<(), DbError> {
         let table = &self.table;
         if input.len() != self.target_columns.len() {
@@ -1361,7 +1387,7 @@ impl InsertProgram {
             match supplied.filter(|value| !generates(value)) {
                 Some(value) => {
                     let value = localize(value.clone(), &column.data_type, self.offset_minutes)?;
-                    row[index] = coerce_column(value, column)?;
+                    row[index] = coerce_column(value, column, mysql)?;
                     if let Some((_, sequence)) = auto
                         && let Some(explicit) = counter_past(&row[index])
                     {
@@ -1387,7 +1413,7 @@ impl InsertProgram {
                             .first()
                             .expect("one in one out")
                             .eval(&Row::new(Vec::new()))?;
-                        row[index] = coerce_column(value, column)?;
+                        row[index] = coerce_column(value, column, mysql)?;
                         if self.identity == Some(index) {
                             sequence_currval.generated(index);
                         }
@@ -1402,7 +1428,7 @@ impl InsertProgram {
                 })?);
             }
         }
-        self.virtuals.apply(table, row)
+        self.virtuals.apply(table, row, mysql)
     }
 
     /// The prepared row was stored as `row`: report its keys.
@@ -1598,7 +1624,7 @@ pub fn update_tracked(
             };
             let data_type = &table.columns[*column_idx].data_type;
             let value = localize(value, data_type, config.time_zone_minutes())?;
-            let coerced = coerce_column(value, &table.columns[*column_idx])?;
+            let coerced = coerce_column(value, &table.columns[*column_idx], env.mysql())?;
             new_values[*column_idx] = coerced.clone();
             if config.semantics().sequential_assignment {
                 eval_row.values[*column_idx] = coerced;
@@ -2158,10 +2184,14 @@ pub fn merge_tracked(
                                 &table.columns[*col_idx].data_type,
                                 config.time_zone_minutes(),
                             )?;
-                            new_values[*col_idx] = coerce_column(val, &table.columns[*col_idx])?;
+                            new_values[*col_idx] =
+                                coerce_column(val, &table.columns[*col_idx], env.mysql())?;
                         }
 
-                        writer.target.virtuals.apply(&table, &mut new_values)?;
+                        writer
+                            .target
+                            .virtuals
+                            .apply(&table, &mut new_values, env.mysql())?;
 
                         // Check Oracle's UPDATE ... DELETE WHERE <pred> against updated target values.
                         let should_delete = delete.is_some() && {
@@ -2276,6 +2306,7 @@ pub fn merge_tracked(
                     &input,
                     rowid,
                     sequence_currval,
+                    env.mysql(),
                 )?;
                 writer.observe_sequences(sequence_currval);
                 writer.before_insert(txn, &mut new_row, sequence_currval.generated_column())?;
@@ -2464,10 +2495,14 @@ fn emit_multi_into_row<'a>(
     } else {
         None
     };
-    let mut new_row =
-        target
-            .program
-            .prepare_row(env.storage, env.catalog, &input, rowid, sequence_currval)?;
+    let mut new_row = target.program.prepare_row(
+        env.storage,
+        env.catalog,
+        &input,
+        rowid,
+        sequence_currval,
+        env.mysql(),
+    )?;
     let writer = writers
         .get_mut(&table.id)
         .expect("opened before the first row");

@@ -7,8 +7,8 @@ use sqlparser::ast::Statement;
 use trixdb_core::DbError;
 
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
-use trixdb_core::Dialect;
 use trixdb_core::sqltext::skip_leading_comments;
+use trixdb_core::{Dialect, SqlModes};
 use trixdb_dialect_oracle::partition::PartitionClause;
 pub(crate) use trixdb_dialect_oracle::statement::StatementExtension;
 use trixdb_frontend_support::bind::BindLayout;
@@ -64,7 +64,11 @@ pub(crate) fn view_statement(
         version: view.definition_version,
     };
     catalog.definitions().get_or_try_init(key, || {
-        parse_statement(&view.query_sql, view.creation.dialect)
+        parse_statement(
+            &view.query_sql,
+            view.creation.dialect,
+            view.creation.mysql.modes,
+        )
     })
 }
 
@@ -122,13 +126,17 @@ impl ParsedStatement {
 
 /// Compile one statement's text with the frontend of `dialect` (G14.B). The
 /// closed dispatch happens once, here.
-pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
+pub fn parse_statement(
+    sql: &str,
+    dialect: Dialect,
+    modes: SqlModes,
+) -> Result<ParsedStatement, DbError> {
     #[cfg(feature = "test-support")]
     trixdb_ir::expr::work::parsed();
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Parse);
     let sql = skip_leading_comments(sql);
     let original_sql: Arc<str> = Arc::from(sql);
-    Ok(match crate::dialect::Frontend::for_dialect(dialect) {
+    Ok(match Frontend::configured(dialect, false, modes) {
         crate::dialect::Frontend::Oracle(_) => {
             let parsed = trixdb_dialect_oracle::statement::parse(sql)?;
             ParsedStatement {
@@ -144,9 +152,10 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
                 class: parsed.class,
             }
         }
-        crate::dialect::Frontend::MySql(_) => {
-            ParsedStatement::of_mysql(trixdb_dialect_mysql::statement::parse(sql)?, original_sql)
-        }
+        crate::dialect::Frontend::MySql(_, modes) => ParsedStatement::of_mysql(
+            trixdb_dialect_mysql::statement::parse(sql, modes)?,
+            original_sql,
+        ),
     })
 }
 
@@ -155,21 +164,21 @@ impl Frontend {
     pub fn grammar(&self) -> &'static dyn sqlparser::dialect::Dialect {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::grammar_dialect(),
-            Self::MySql(_) => trixdb_dialect_mysql::grammar_dialect(),
+            Self::MySql(_, modes) => trixdb_dialect_mysql::grammar_dialect(*modes),
         }
     }
 
     pub fn semantics(&self) -> DialectSemantics {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::SEMANTICS,
-            Self::MySql(_) => trixdb_dialect_mysql::SEMANTICS,
+            Self::MySql(..) => trixdb_dialect_mysql::SEMANTICS,
         }
     }
 
     pub fn diagnose(&self, fault: &trixdb_core::Fault) -> trixdb_core::Diagnostic {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::render(fault, &Default::default()),
-            Self::MySql(_) => trixdb_dialect_mysql::render(fault, &Default::default()),
+            Self::MySql(..) => trixdb_dialect_mysql::render(fault, &Default::default()),
         }
     }
 
@@ -177,7 +186,7 @@ impl Frontend {
     pub fn normalize_ident(&self, ident: &Ident) -> String {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::naming::normalize_ident(ident),
-            Self::MySql(_) => trixdb_dialect_mysql::naming::normalize_ident(ident),
+            Self::MySql(..) => trixdb_dialect_mysql::naming::normalize_ident(ident),
         }
     }
 
@@ -185,7 +194,7 @@ impl Frontend {
     pub fn fold_unquoted(&self, name: &str) -> String {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::naming::fold_unquoted(name),
-            Self::MySql(_) => trixdb_dialect_mysql::naming::fold_unquoted(name),
+            Self::MySql(..) => trixdb_dialect_mysql::naming::fold_unquoted(name),
         }
     }
 
@@ -222,7 +231,9 @@ impl Frontend {
     pub fn parse_select_query(&self, sql: &str) -> Result<Query, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::statement::parse_select_query(sql),
-            Self::MySql(_) => trixdb_dialect_mysql::statement::parse_select_query(sql),
+            Self::MySql(_, modes) => {
+                trixdb_dialect_mysql::statement::parse_select_query(sql, *modes)
+            }
         }
     }
 
@@ -230,7 +241,9 @@ impl Frontend {
     pub fn parse_scalar_expression(&self, sql: &str) -> Result<Expr, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::statement::parse_scalar_expression(sql),
-            Self::MySql(_) => trixdb_dialect_mysql::statement::parse_scalar_expression(sql),
+            Self::MySql(_, modes) => {
+                trixdb_dialect_mysql::statement::parse_scalar_expression(sql, *modes)
+            }
         }
     }
 
@@ -241,7 +254,7 @@ impl Frontend {
         }
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::functions::lookup(name),
-            Self::MySql(_) => trixdb_dialect_mysql::functions::lookup(name),
+            Self::MySql(..) => trixdb_dialect_mysql::functions::lookup(name),
         }
     }
 
@@ -250,7 +263,7 @@ impl Frontend {
     pub fn is_system_value(&self, name: &str) -> bool {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::functions::is_system_value(name),
-            Self::MySql(_) => trixdb_dialect_mysql::functions::is_system_value(name),
+            Self::MySql(..) => trixdb_dialect_mysql::functions::is_system_value(name),
         }
     }
 
@@ -264,7 +277,7 @@ impl Frontend {
     ) -> Result<Option<BoundExpr>, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => Ok(trixdb_dialect_oracle::lower::identifier(host, name, scope)),
-            Self::MySql(_) => trixdb_dialect_mysql::lower::identifier(host, name),
+            Self::MySql(..) => trixdb_dialect_mysql::expression::identifier(host, name),
         }
     }
 
@@ -278,7 +291,7 @@ impl Frontend {
     ) -> Result<Option<BoundExpr>, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::lower::expression(host, expr, scope),
-            Self::MySql(_) => trixdb_dialect_mysql::lower::expression(host, expr, scope),
+            Self::MySql(..) => trixdb_dialect_mysql::expression::expression(host, expr, scope),
         }
     }
 
@@ -295,9 +308,7 @@ impl Frontend {
             Self::Oracle(_) => {
                 trixdb_dialect_oracle::lower::ordered_aggregate(host, function, name, scope)
             }
-            Self::MySql(_) => {
-                trixdb_dialect_mysql::lower::ordered_aggregate(host, function, name, scope)
-            }
+            Self::MySql(..) => trixdb_dialect_mysql::aggregates::lower(host, function, name, scope),
         }
     }
 
@@ -305,7 +316,7 @@ impl Frontend {
     pub fn complete(&self, host: &dyn LowerHost, expr: BoundExpr) -> Result<BoundExpr, DbError> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::typing::complete(host, expr),
-            Self::MySql(_) => Ok(expr),
+            Self::MySql(..) => Ok(expr),
         }
     }
 
@@ -326,7 +337,7 @@ impl Frontend {
                     )),
                 }
             }
-            Self::MySql(_) => Ok(Cow::Borrowed(query)),
+            Self::MySql(..) => Ok(Cow::Borrowed(query)),
         }
     }
 
@@ -338,7 +349,7 @@ impl Frontend {
     ) -> Result<Option<TableFactor>, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::pivot::lower(factor, shapes),
-            Self::MySql(_) => Ok(None),
+            Self::MySql(..) => Ok(None),
         }
     }
 
@@ -350,7 +361,7 @@ impl Frontend {
     ) -> Result<ColumnSpec, trixdb_core::DbError> {
         let spec = match self {
             Self::Oracle(_) => trixdb_dialect_oracle::table::column(column, hints),
-            Self::MySql(_) => trixdb_dialect_mysql::table::column(column),
+            Self::MySql(..) => trixdb_dialect_mysql::table::column(column),
         }?;
         self.check_declared_type(spec.data_type.as_ref())?;
         Ok(spec)
@@ -363,7 +374,7 @@ impl Frontend {
     ) -> Result<ConstraintSpec, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::table::constraint(constraint),
-            Self::MySql(_) => trixdb_dialect_mysql::table::constraint(constraint),
+            Self::MySql(..) => trixdb_dialect_mysql::table::constraint(constraint),
         }
     }
 
@@ -382,7 +393,7 @@ impl Frontend {
                 options.iter().copied(),
                 default_on_null,
             ),
-            Self::MySql(_) => trixdb_dialect_mysql::table::change(
+            Self::MySql(..) => trixdb_dialect_mysql::table::change(
                 column,
                 data_type,
                 options.iter().copied(),
@@ -406,7 +417,7 @@ impl Frontend {
             Self::Oracle(_) => {
                 trixdb_dialect_oracle::lower::temporal_arithmetic(written, op, left, right)
             }
-            Self::MySql(_) => Err((left, right)),
+            Self::MySql(..) => Err((left, right)),
         }
     }
 
@@ -414,7 +425,7 @@ impl Frontend {
     pub fn is_ordered_aggregate(&self, name: &str) -> bool {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::functions::is_ordered_aggregate(name),
-            Self::MySql(_) => trixdb_dialect_mysql::functions::is_ordered_aggregate(name),
+            Self::MySql(..) => trixdb_dialect_mysql::functions::is_ordered_aggregate(name),
         }
     }
 
@@ -427,7 +438,7 @@ impl Frontend {
     ) -> String {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::headings::heading(text, layout),
-            Self::MySql(_) => trixdb_dialect_mysql::naming::fold_unquoted(text),
+            Self::MySql(..) => trixdb_dialect_mysql::naming::fold_unquoted(text),
         }
     }
 
@@ -435,7 +446,7 @@ impl Frontend {
     pub fn is_nondeterministic_call(&self, name: &str) -> bool {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::functions::is_nondeterministic_call(name),
-            Self::MySql(_) => trixdb_dialect_mysql::functions::is_nondeterministic_call(name),
+            Self::MySql(..) => trixdb_dialect_mysql::functions::is_nondeterministic_call(name),
         }
     }
 
@@ -447,7 +458,7 @@ impl Frontend {
     ) -> Option<Box<dyn trixdb_catalog::VirtualRelation>> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::dictionary::relation(parts),
-            Self::MySql(_) => trixdb_dialect_mysql::dictionary::relation(parts),
+            Self::MySql(..) => trixdb_dialect_mysql::dictionary::relation(parts),
         }
     }
 
@@ -458,7 +469,7 @@ impl Frontend {
     ) -> Result<trixdb_core::DataType, trixdb_core::DbError> {
         let data_type = match self {
             Self::Oracle(_) => trixdb_dialect_oracle::types::convert_data_type(ast),
-            Self::MySql(_) => trixdb_dialect_mysql::types::convert_data_type(ast),
+            Self::MySql(..) => trixdb_dialect_mysql::types::convert_data_type(ast),
         }?;
         self.check_declared_type(Some(&data_type))?;
         Ok(data_type)
@@ -480,7 +491,7 @@ impl Frontend {
     pub fn split_statements(&self, sql: &str) -> Result<Vec<String>, trixdb_core::DbError> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::script::split_statements(sql),
-            Self::MySql(_) => trixdb_dialect_mysql::script::split_statements(sql),
+            Self::MySql(..) => trixdb_dialect_mysql::script::split_statements(sql),
         }
     }
 
@@ -488,7 +499,7 @@ impl Frontend {
     pub fn procedural_entry<'a>(&self, sql: &'a str) -> Option<ProceduralEntry<'a>> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::script::procedural_entry(sql),
-            Self::MySql(_) => None,
+            Self::MySql(..) => None,
         }
     }
 
@@ -763,7 +774,11 @@ pub fn raw_object_spelling(name: &ObjectName) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trixdb_core::Dialect;
+    use trixdb_core::{Dialect, SqlModes};
+
+    fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
+        super::parse_statement(sql, dialect, SqlModes::DEFAULT)
+    }
 
     #[test]
     fn client_text_cannot_spell_a_grammar_marker() {

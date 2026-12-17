@@ -9,7 +9,7 @@ use crate::account::AccountStatement;
 use crate::bind::BindLayout;
 use crate::compiler::{CompileInput, Program};
 use crate::effects::Effects;
-use crate::profile::{SessionChange, TxnAction};
+use crate::profile::{SessionChange, Target, TxnAction};
 
 /// What a statement is, computed once by the frontend that parsed it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,15 +34,29 @@ pub struct StatementClass {
 #[derive(Debug, Clone)]
 pub enum SessionStatement {
     Change(SessionChange),
-    /// `SET name = expression`: the value is the one cell `value` returns.
-    Assign {
-        name: String,
-        value: Arc<Statement>,
+    /// `SET`: each value is the one cell its statement returns.
+    Assign(Vec<(Target, Assigned)>),
+    /// `SHOW WARNINGS` or, with `errors`, `SHOW ERRORS`; `count` asks for the
+    /// number alone.
+    ShowConditions {
+        errors: bool,
+        count: bool,
+        skip: u64,
+        limit: Option<u64>,
     },
     ShowDatabases {
         /// Keeps a name when it matches the `LIKE` pattern.
         pattern: Option<String>,
     },
+}
+
+/// The right side of one `SET` assignment.
+#[derive(Debug, Clone)]
+pub enum Assigned {
+    Default,
+    /// A value written out.
+    Literal(trixdb_core::Value),
+    Query(Arc<Statement>),
 }
 
 /// What running a statement means.

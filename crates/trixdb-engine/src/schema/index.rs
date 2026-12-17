@@ -289,11 +289,12 @@ pub(super) fn fill_generated(
     if rows.is_empty() {
         return Ok(());
     }
-    let bound = env.bind_row(table, sql, creation)?;
+    let mysql = env.mysql();
+    let bound = env.bind_row(table, sql, creation)?.with_env(mysql.clone());
     for (partition, key, mut values) in rows {
         values.insert(slot, Value::Null);
         let row = Row::new(values);
-        let computed = coerce_column(bound.eval(&row)?, &table.columns[slot])?;
+        let computed = coerce_column(bound.eval(&row)?, &table.columns[slot], mysql.as_deref())?;
         let mut values = row.values;
         values[slot] = computed;
         rewrite_visible_payload(txn, table, partition, key, &values)?;

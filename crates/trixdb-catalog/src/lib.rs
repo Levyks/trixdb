@@ -13,7 +13,7 @@ pub mod upgrade;
 pub use catalog::*;
 pub use creation::{
     BindSettings, CompiledSlot, CreationContext, DefinitionCache, DefinitionKey,
-    DefinitionLanguage, RightsPolicy, bound_table_expressions,
+    DefinitionLanguage, MySqlLanguage, RightsPolicy, bound_table_expressions,
 };
 pub use principal::{
     Action, BUILTIN_ROLES, CONNECT_ID, DBA_ID, GrantKey, META_GRANT, META_PRINCIPAL, ObjectClass,

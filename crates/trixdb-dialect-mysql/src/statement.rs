@@ -2,17 +2,18 @@
 //! classification (G14.B).
 
 use sqlparser::ast::{AssignmentTarget, Expr, Insert, Query, SelectItem, SetExpr, Statement};
-use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 use trixdb_core::DbError;
 
 use crate::command::MysqlCommand;
+use crate::lexical::loose_call;
 use crate::stored::show::Show;
 use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_statement};
 use trixdb_frontend_support::classify::Classification;
 use trixdb_frontend_support::origin::relocate_message;
 use trixdb_frontend_support::shape;
+use trixdb_ir::mysql::SqlModes;
 
 /// A parsed MySQL statement.
 #[derive(Debug)]
@@ -48,8 +49,8 @@ impl MysqlStatement {
 }
 
 /// Parse `sql` as a single query statement.
-pub fn parse_select_query(sql: &str) -> Result<Query, DbError> {
-    let statement = parse(sql)?.statement;
+pub fn parse_select_query(sql: &str, modes: SqlModes) -> Result<Query, DbError> {
+    let statement = parse(sql, modes)?.statement;
     let Statement::Query(query) = statement else {
         return Err(DbError::Internal("expected a query statement".into()));
     };
@@ -58,8 +59,8 @@ pub fn parse_select_query(sql: &str) -> Result<Query, DbError> {
 
 /// Parse one scalar SQL expression by wrapping it in a single-item select,
 /// rejecting trailing clause tokens that would parse as an alias.
-pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
-    let query = parse_select_query(&format!("SELECT ({sql})"))?;
+pub fn parse_scalar_expression(sql: &str, modes: SqlModes) -> Result<Expr, DbError> {
+    let query = parse_select_query(&format!("SELECT ({sql})"), modes)?;
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(DbError::Internal("default did not parse as SELECT".into()));
     };
@@ -82,7 +83,7 @@ pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
 }
 
 /// `INSERT ... SET a = 1, b = 2` names its columns and values in pairs.
-fn assignments_as_values(insert: &mut Insert) -> Result<(), DbError> {
+fn assignments_as_values(insert: &mut Insert, modes: SqlModes) -> Result<(), DbError> {
     if insert.assignments.is_empty() {
         return Ok(());
     }
@@ -96,7 +97,7 @@ fn assignments_as_values(insert: &mut Insert) -> Result<(), DbError> {
         insert.columns.push(name);
         row.push(assignment.value);
     }
-    let mut source = parse_select_query("VALUES ROW(1)")?;
+    let mut source = parse_select_query("VALUES ROW(1)", modes)?;
     if let SetExpr::Values(values) = source.body.as_mut() {
         values.explicit_row = false;
         if let Some(first) = values.rows.first_mut() {
@@ -137,16 +138,17 @@ fn respell_drops(tokens: &mut [TokenWithSpan]) {
 }
 
 /// Parse the one statement `sql` holds, without leading comments.
-pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
-    reject_reserved_markers(sql, &MySqlDialect {})?;
-    if let Some(command) = crate::command::parse(sql)? {
+pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
+    let dialect = crate::lexical::grammar(modes);
+    reject_reserved_markers(sql, dialect)?;
+    if let Some(command) = crate::command::parse(sql, modes)? {
         return Ok(MysqlStatement::of_command(command));
     }
     if sql
         .get(..4)
         .is_some_and(|word| word.eq_ignore_ascii_case("SHOW"))
     {
-        match crate::stored::show::parse(sql)? {
+        match crate::stored::show::parse(sql, modes)? {
             Some(Show::Listing(query)) => {
                 let statement = Statement::Query(query);
                 return Ok(MysqlStatement {
@@ -165,11 +167,26 @@ pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
             None => {}
         }
     }
-    let (mut statements, bind_layout) = crate::grammar::parse_statements(sql, |text| {
-        let mut scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;
+    let (mut statements, layout) = crate::grammar::parse_statements(sql, |text| {
+        let mut scanned = scan_statement(text, dialect, &crate::binds::RULES)?;
+        if !modes.has(SqlModes::IGNORE_SPACE)
+            && let Some((name, star)) = loose_call(scanned.tokens.iter().map(|token| &token.token))
+        {
+            return Err(if star {
+                DbError::Syntax(format!("`{name}` must touch its parenthesis"))
+            } else {
+                DbError::Mysql {
+                    code: 1630,
+                    message: format!(
+                        "FUNCTION {name} does not exist. Check the 'Function Name Parsing and \
+                         Resolution' section in the Reference Manual"
+                    ),
+                }
+            });
+        }
         respell_drops(&mut scanned.tokens);
         let statements = shape::parse_with(scanned.tokens, |tokens| {
-            Parser::new(&MySqlDialect {})
+            Parser::new(dialect)
                 .with_tokens_with_locations(tokens)
                 .parse_statements()
                 // Positions name the text the client sent, not the rewritten one.
@@ -185,13 +202,15 @@ pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
     }
     let mut statement = statements.remove(0);
     if let Statement::Insert(insert) = &mut statement {
-        assignments_as_values(insert)?;
+        assignments_as_values(insert, modes)?;
     }
+    crate::grammar::adjust(&mut statement, modes);
+    crate::table::resolve_charsets(&mut statement);
     crate::headings::pin_headings(&mut statement, sql);
     let class = Classification::of(&statement);
     Ok(MysqlStatement {
         statement,
-        bind_layout,
+        bind_layout: layout,
         class,
         command: None,
     })

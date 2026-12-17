@@ -126,7 +126,13 @@ fn negative_epochs_unicode_embedded_nul_and_prefixes() {
         .collect();
     assert_keys_follow_domain(&Domain::date_time(6, ZonePolicy::Local).unwrap(), &instants);
 
-    let text = Domain::text(None, LengthUnit::Characters, Pad::None, CollationId::Binary).unwrap();
+    let text = Domain::text(
+        None,
+        LengthUnit::Characters,
+        Pad::None,
+        CollationId::CODE_POINT,
+    )
+    .unwrap();
     let strings: Vec<Value> = [
         "",
         "\0",

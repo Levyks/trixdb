@@ -3,16 +3,20 @@
 #[allow(unused_imports)]
 use std::io::{self, Write};
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use opensrv_mysql::{
     Column, ColumnFlags, ColumnType, ErrorCode, ErrorKind, ParamValue, ToMysqlValue, ValueInner,
 };
-use trixdb_core::{ColumnMeta, DataType, DbError, FaultContext, Phase, Value};
+use trixdb_core::{
+    CharsetId, CollationId, ColumnMeta, DataType, DbError, FaultContext, Phase, Value,
+};
+use trixdb_ir::mysql::temporal::{Fields, Kind};
+use trixdb_ir::mysql::{Class, NOT_FIXED, Ty, convert};
 
 /// The protocol type and flags a column of `data_type` is described with.
 pub(crate) fn column_type(data_type: &DataType) -> (ColumnType, ColumnFlags) {
     use ColumnType::*;
     let none = ColumnFlags::empty();
+    let binary = ColumnFlags::BINARY_FLAG;
     match data_type {
         DataType::Int64 => (MYSQL_TYPE_LONGLONG, none),
         DataType::Unsigned { bits } => (
@@ -26,17 +30,33 @@ pub(crate) fn column_type(data_type: &DataType) -> (ColumnType, ColumnFlags) {
         ),
         DataType::Decimal { .. } => (MYSQL_TYPE_NEWDECIMAL, none),
         DataType::Float64 => (MYSQL_TYPE_DOUBLE, none),
+        DataType::Float32 => (MYSQL_TYPE_FLOAT, none),
+        DataType::Year => (
+            MYSQL_TYPE_YEAR,
+            ColumnFlags::UNSIGNED_FLAG | ColumnFlags::ZEROFILL_FLAG,
+        ),
+        DataType::Bit { .. } => (MYSQL_TYPE_BIT, ColumnFlags::UNSIGNED_FLAG),
         DataType::Bool => (MYSQL_TYPE_TINY, none),
-        DataType::Bytes | DataType::Blob => (MYSQL_TYPE_BLOB, ColumnFlags::BINARY_FLAG),
-        DataType::Timestamp { .. }
-        | DataType::Date
-        | DataType::TimestampTz { .. }
-        | DataType::TimestampLtz { .. } => (MYSQL_TYPE_DATETIME, none),
-        DataType::DateOnly => (MYSQL_TYPE_DATE, none),
-        DataType::Time { .. } => (MYSQL_TYPE_TIME, none),
-        DataType::Json => (MYSQL_TYPE_JSON, none),
+        DataType::Bytes | DataType::Blob => (MYSQL_TYPE_BLOB, binary | ColumnFlags::BLOB_FLAG),
+        DataType::Geometry { .. } => (MYSQL_TYPE_GEOMETRY, binary | ColumnFlags::BLOB_FLAG),
+        DataType::Timestamp { .. } | DataType::Date | DataType::TimestampTz { .. } => {
+            (MYSQL_TYPE_DATETIME, binary)
+        }
+        DataType::TimestampLtz { .. } => (MYSQL_TYPE_TIMESTAMP, binary),
+        DataType::DateOnly => (MYSQL_TYPE_DATE, binary),
+        DataType::Time { .. } => (MYSQL_TYPE_TIME, binary),
+        DataType::Json => (MYSQL_TYPE_JSON, binary | ColumnFlags::BLOB_FLAG),
+        DataType::Enum { .. } => (MYSQL_TYPE_STRING, ColumnFlags::ENUM_FLAG),
+        DataType::Set { .. } => (MYSQL_TYPE_STRING, ColumnFlags::SET_FLAG),
+        // TEXT columns have no declared length.
+        DataType::Collated { max_len: None, .. } => (MYSQL_TYPE_BLOB, ColumnFlags::BLOB_FLAG),
         _ => (MYSQL_TYPE_VAR_STRING, none),
     }
+}
+
+/// The type MySQL's conversions give the values of `data_type`.
+fn value_type(data_type: &DataType) -> Ty {
+    Ty::of_column(data_type, "")
 }
 
 pub(crate) fn column(meta: &ColumnMeta) -> Column {
@@ -44,18 +64,36 @@ pub(crate) fn column(meta: &ColumnMeta) -> Column {
     if !meta.nullable {
         colflags |= ColumnFlags::NOT_NULL_FLAG;
     }
-    let decimals = match &meta.data_type {
-        DataType::Decimal {
-            scale: Some(scale), ..
-        } => u8::try_from(*scale).unwrap_or(0),
-        _ => 0,
+    let ty = value_type(&meta.data_type);
+    let text = ty.is_textual() && !ty.is_binary_text()
+        || matches!(
+            meta.data_type,
+            DataType::Varchar { .. } | DataType::Enum { .. } | DataType::Set { .. }
+        );
+    let (collation, length) = if text {
+        let collation = match &meta.data_type {
+            DataType::Collated { collation, .. }
+                if collation.charset() == CollationId::UTF8MB4_0900_AI_CI.charset() =>
+            {
+                *collation
+            }
+            _ => CollationId::UTF8MB4_0900_AI_CI,
+        };
+        (collation.id(), ty.len.saturating_mul(4))
+    } else {
+        (CollationId::BINARY.id(), ty.len)
     };
     Column {
         table: String::new(),
         column: meta.name.clone(),
         coltype,
         colflags,
-        decimals,
+        decimals: match ty.class {
+            Class::Str | Class::Enum | Class::Set | Class::Json | Class::Geometry => 0,
+            _ => ty.dec.min(NOT_FIXED),
+        },
+        collation,
+        length,
     }
 }
 
@@ -74,39 +112,46 @@ pub(crate) enum Cell {
     Int(i64),
     UInt(u64),
     Float(f64),
+    /// A `FLOAT`, whose text shows fewer digits.
+    Single(f64),
     Text(String),
     Bytes(Vec<u8>),
-    DateTime(NaiveDateTime),
-    Date(NaiveDate),
-    /// Signed microseconds of a `TIME`.
-    Time(i64),
-}
-
-fn datetime(micros: i64) -> Option<NaiveDateTime> {
-    DateTime::from_timestamp_micros(micros).map(|dt| dt.naive_utc())
+    /// A date, or a date and time with that many decimals shown.
+    DateTime(Fields, u8),
+    /// Signed microseconds of a `TIME` and the decimals shown.
+    Time(i64, u8),
 }
 
 pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
+    let ty = value_type(data_type);
     match value {
         Value::Null => Cell::Null,
         Value::Bool(b) => Cell::Int(i64::from(b)),
         Value::Int64(v) if matches!(data_type, DataType::Unsigned { .. }) && v < 0 => {
             Cell::UInt(v as u64)
         }
+        Value::Int64(_) | Value::Decimal(_) if ty.class == Class::Bit => {
+            Cell::Bytes(convert::to_bytes(&value, &ty).unwrap_or_default())
+        }
         Value::Int64(v) => Cell::Int(v),
+        Value::Float64(v) if ty.class == Class::Float => Cell::Single(v),
         Value::Float64(v) => Cell::Float(v),
-        Value::Decimal(n) => Cell::Text(n.to_string()),
+        Value::Decimal(_) => Cell::Text(convert::to_text(&value, &ty).unwrap_or_default()),
         Value::Varchar(s) => Cell::Text(s),
         Value::Uuid(id) => Cell::Text(trixdb_core::Uuid::from_bytes(id).to_string()),
         Value::Bytes(b) => Cell::Bytes(b),
-        Value::Timestamp(micros) => match data_type {
-            DataType::DateOnly => datetime(micros).map_or(Cell::Null, |dt| Cell::Date(dt.date())),
-            _ => datetime(micros).map_or(Cell::Null, Cell::DateTime),
-        },
-        Value::TimestampTz { utc_micros, .. } => {
-            datetime(utc_micros).map_or(Cell::Null, Cell::DateTime)
+        Value::Timestamp(micros) => {
+            let kind = match data_type {
+                DataType::DateOnly => Kind::Date,
+                _ => Kind::DateTime,
+            };
+            Cell::DateTime(Fields::from_micros(micros, kind), ty.dec.min(6))
         }
-        Value::Time(micros) => Cell::Time(micros),
+        Value::TimestampTz { utc_micros, .. } => Cell::DateTime(
+            Fields::from_micros(utc_micros, Kind::DateTime),
+            ty.dec.min(6),
+        ),
+        Value::Time(micros) => Cell::Time(micros, ty.dec.min(6)),
         Value::IntervalYm(months) => {
             Cell::Text(trixdb_core::datetime::interval_ym_to_string(months))
         }
@@ -116,20 +161,19 @@ pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
     }
 }
 
-fn time_text(micros: i64) -> String {
-    let sign = if micros < 0 { "-" } else { "" };
-    let micros = micros.unsigned_abs();
-    let (seconds, fraction) = (micros / 1_000_000, micros % 1_000_000);
-    let text = format!(
-        "{sign}{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds % 3600 / 60,
-        seconds % 60
-    );
-    if fraction == 0 {
-        text
-    } else {
-        format!("{text}.{fraction:06}")
+impl Cell {
+    /// The value as the text protocol sends it.
+    fn text(&self) -> Option<String> {
+        Some(match self {
+            Cell::Null | Cell::Bytes(_) => return None,
+            Cell::Int(v) => v.to_string(),
+            Cell::UInt(v) => v.to_string(),
+            Cell::Float(v) => trixdb_ir::mysql::double_text(*v),
+            Cell::Single(v) => trixdb_ir::mysql::float_text(*v),
+            Cell::Text(s) => s.clone(),
+            Cell::DateTime(fields, decimals) => fields.text(*decimals),
+            Cell::Time(micros, decimals) => Fields::from_time(*micros).text(*decimals),
+        })
     }
 }
 
@@ -161,14 +205,9 @@ impl ToMysqlValue for Cell {
     fn to_mysql_text<W: Write>(&self, w: &mut W) -> io::Result<()> {
         match self {
             Cell::Null => w.write_all(&[0xFB]),
-            Cell::Int(v) => write_lenenc(w, v.to_string().as_bytes()),
-            Cell::UInt(v) => write_lenenc(w, v.to_string().as_bytes()),
-            Cell::Float(v) => write_lenenc(w, v.to_string().as_bytes()),
             Cell::Text(s) => write_lenenc(w, s.as_bytes()),
             Cell::Bytes(b) => write_lenenc(w, b),
-            Cell::DateTime(dt) => dt.to_mysql_text(w),
-            Cell::Date(d) => d.to_mysql_text(w),
-            Cell::Time(micros) => write_lenenc(w, time_text(*micros).as_bytes()),
+            other => write_lenenc(w, other.text().unwrap_or_default().as_bytes()),
         }
     }
 
@@ -197,21 +236,44 @@ impl ToMysqlValue for Cell {
                 ColumnType::MYSQL_TYPE_TINY => w.write_all(&(*v as u8).to_le_bytes()),
                 _ => write_lenenc(w, v.to_string().as_bytes()),
             },
-            Cell::Float(v) => match c.coltype {
+            Cell::Float(v) | Cell::Single(v) => match c.coltype {
                 ColumnType::MYSQL_TYPE_DOUBLE => w.write_all(&v.to_le_bytes()),
                 ColumnType::MYSQL_TYPE_FLOAT => w.write_all(&(*v as f32).to_le_bytes()),
                 _ => write_lenenc(w, v.to_string().as_bytes()),
             },
             Cell::Text(s) => write_lenenc(w, s.as_bytes()),
             Cell::Bytes(b) => write_lenenc(w, b),
-            Cell::DateTime(dt) => match c.coltype {
-                ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_TIMESTAMP => {
-                    dt.to_mysql_bin(w, c)
+            Cell::DateTime(fields, _) => match c.coltype {
+                ColumnType::MYSQL_TYPE_DATETIME
+                | ColumnType::MYSQL_TYPE_TIMESTAMP
+                | ColumnType::MYSQL_TYPE_DATE => {
+                    let time = [fields.hour, fields.minute, fields.second].map(|part| part as u8);
+                    // Trailing zero parts are left out.
+                    let len = if fields.micros != 0 {
+                        11
+                    } else if time != [0; 3] {
+                        7
+                    } else if fields.is_zero_date() {
+                        0
+                    } else {
+                        4
+                    };
+                    w.write_all(&[len])?;
+                    if len >= 4 {
+                        w.write_all(&(fields.year as u16).to_le_bytes())?;
+                        w.write_all(&[fields.month as u8, fields.day as u8])?;
+                    }
+                    if len >= 7 {
+                        w.write_all(&time)?;
+                    }
+                    if len == 11 {
+                        w.write_all(&(fields.micros as u32).to_le_bytes())?;
+                    }
+                    Ok(())
                 }
                 _ => Err(bad("a datetime", c)),
             },
-            Cell::Date(d) => d.to_mysql_bin(w, c),
-            Cell::Time(micros) => match c.coltype {
+            Cell::Time(micros, _) => match c.coltype {
                 ColumnType::MYSQL_TYPE_TIME => {
                     let negative = *micros < 0;
                     let micros = micros.unsigned_abs();
@@ -247,6 +309,8 @@ pub(crate) struct ColumnEncoder {
     pub(crate) column: Column,
     data_type: DataType,
     nullable: bool,
+    /// The character set text is sent in, when it is not UTF-8.
+    results: Option<CharsetId>,
 }
 
 impl ColumnEncoder {
@@ -273,6 +337,7 @@ impl ColumnEncoder {
             column,
             data_type: meta.data_type.clone(),
             nullable: meta.nullable,
+            results: None,
         })
     }
 
@@ -301,50 +366,58 @@ impl ColumnEncoder {
 
     fn conform(&self, value: Value) -> Option<Cell> {
         use ColumnType::*;
+        let ty = value_type(&self.data_type);
         Some(match self.column.coltype {
-            MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_LONG | MYSQL_TYPE_LONGLONG => {
-                self.integer(value)?
-            }
+            MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_LONG | MYSQL_TYPE_LONGLONG
+            | MYSQL_TYPE_YEAR => self.integer(value)?,
             MYSQL_TYPE_NEWDECIMAL => Cell::Text(match value {
-                Value::Decimal(n) => n.to_string(),
-                Value::Int64(v) => v.to_string(),
-                Value::Bool(v) => i64::from(v).to_string(),
-                Value::Float64(v) if v.is_finite() => v.to_string(),
+                Value::Decimal(_) | Value::Int64(_) | Value::Bool(_) => {
+                    convert::to_text(&value, &ty)?
+                }
+                Value::Float64(v) if v.is_finite() => trixdb_ir::mysql::double_text(v),
                 _ => return None,
             }),
-            MYSQL_TYPE_DOUBLE => Cell::Float(match value {
-                Value::Float64(v) => v,
-                Value::Int64(v) => v as f64,
-                Value::Decimal(n) => n.to_f64(),
-                _ => return None,
-            }),
-            MYSQL_TYPE_BLOB => Cell::Bytes(match value {
-                Value::Bytes(b) => b,
-                Value::Varchar(s) => s.into_bytes(),
-                _ => return None,
-            }),
-            MYSQL_TYPE_DATETIME => match cell(value, &self.data_type) {
-                Cell::DateTime(dt) => Cell::DateTime(dt),
-                Cell::Date(d) => Cell::DateTime(d.and_hms_opt(0, 0, 0)?),
+            MYSQL_TYPE_DOUBLE | MYSQL_TYPE_FLOAT => {
+                let number = match value {
+                    Value::Float64(v) => v,
+                    Value::Int64(v) => v as f64,
+                    Value::Bool(v) => f64::from(u8::from(v)),
+                    Value::Decimal(n) => n.to_f64(),
+                    _ => return None,
+                };
+                if self.column.coltype == MYSQL_TYPE_FLOAT {
+                    Cell::Single(number)
+                } else {
+                    Cell::Float(number)
+                }
+            }
+            MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY => match cell(value, &self.data_type) {
+                bytes @ Cell::Bytes(_) => bytes,
                 _ => return None,
             },
-            MYSQL_TYPE_DATE => match cell(value, &self.data_type) {
-                Cell::Date(d) => Cell::Date(d),
-                _ => return None,
-            },
+            MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_DATE => {
+                match cell(value, &self.data_type) {
+                    date @ Cell::DateTime(..) => date,
+                    _ => return None,
+                }
+            }
             MYSQL_TYPE_TIME => match value {
-                Value::Time(micros) => Cell::Time(micros),
+                Value::Time(_) => cell(value, &self.data_type),
                 _ => return None,
             },
-            // Character columns carry any value as its text.
+            // Character columns carry any value as its text, in the character
+            // set the client asked for.
             _ => match cell(value, &self.data_type) {
-                Cell::Int(v) => Cell::Text(v.to_string()),
-                Cell::UInt(v) => Cell::Text(v.to_string()),
-                Cell::Float(v) => Cell::Text(v.to_string()),
-                Cell::DateTime(dt) => Cell::Text(dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()),
-                Cell::Date(d) => Cell::Text(d.format("%Y-%m-%d").to_string()),
-                Cell::Time(micros) => Cell::Text(time_text(micros)),
-                other => other,
+                Cell::Bytes(bytes) => Cell::Bytes(bytes),
+                other => {
+                    let text = other.text()?;
+                    match self.results {
+                        Some(charset) if !charset.is_unicode() || charset.max_bytes() < 3 => {
+                            Cell::Bytes(charset.encode(&text).0)
+                        }
+                        _ => Cell::Text(text),
+                    }
+                }
             },
         })
     }
@@ -399,6 +472,23 @@ impl RowEncoder {
             encoders.push(encoder);
         }
         Ok(Self { columns, encoders })
+    }
+
+    /// Send text in `results`, the session's `character_set_results`.
+    pub(crate) fn with_results(mut self, results: Option<CharsetId>) -> Self {
+        let results = results.filter(|charset| !charset.name().starts_with("utf8"));
+        for encoder in &mut self.encoders {
+            encoder.results = results;
+            if let Some(charset) = results
+                && encoder.column.collation != CollationId::BINARY.id()
+            {
+                encoder.column.collation = charset.default_collation().id();
+            }
+        }
+        for (column, encoder) in self.columns.iter_mut().zip(&self.encoders) {
+            column.clone_from(&encoder.column);
+        }
+        self
     }
 
     pub(crate) fn columns(&self) -> &[Column] {
@@ -490,34 +580,34 @@ pub(crate) fn param_value(param: ParamValue<'_>) -> Result<Value, DbError> {
 }
 
 fn parse_datetime(bytes: &[u8]) -> Result<i64, DbError> {
-    let bad = || DbError::TypeMismatch("malformed date parameter".into());
-    if bytes.is_empty() {
-        return Err(DbError::TypeMismatch("zero date parameter".into()));
+    // MySQL binary DATE/DATETIME payloads are the fixed 0, 4, 7 or 11 byte
+    // forms.
+    if !matches!(bytes.len(), 0 | 4 | 7 | 11) {
+        return Err(DbError::TypeMismatch("malformed date parameter".into()));
     }
-    // MySQL binary DATE/DATETIME payloads are the fixed 4, 7 or 11 byte forms.
-    if !matches!(bytes.len(), 4 | 7 | 11) {
-        return Err(bad());
+    let byte = |at: usize| i64::from(bytes.get(at).copied().unwrap_or(0));
+    let micros = byte(7) | byte(8) << 8 | byte(9) << 16 | byte(10) << 24;
+    let fields = Fields {
+        kind: Kind::DateTime,
+        year: byte(0) | byte(1) << 8,
+        month: byte(2),
+        day: byte(3),
+        hour: byte(4),
+        minute: byte(5),
+        second: byte(6),
+        micros,
+        negative: false,
+    };
+    if fields.month > 12
+        || fields.day > 31
+        || fields.hour > 23
+        || fields.minute > 59
+        || fields.second > 59
+        || fields.micros > 999_999
+    {
+        return Err(DbError::TypeMismatch("malformed date parameter".into()));
     }
-    let year = i32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-    let (month, day) = (u32::from(bytes[2]), u32::from(bytes[3]));
-    let (hour, minute, second) = if bytes.len() >= 7 {
-        (
-            u32::from(bytes[4]),
-            u32::from(bytes[5]),
-            u32::from(bytes[6]),
-        )
-    } else {
-        (0, 0, 0)
-    };
-    let micros = if bytes.len() == 11 {
-        u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]])
-    } else {
-        0
-    };
-    let dt = NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|d| d.and_hms_micro_opt(hour, minute, second, micros))
-        .ok_or_else(bad)?;
-    Ok(dt.and_utc().timestamp_micros())
+    Ok(fields.to_micros())
 }
 
 fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {

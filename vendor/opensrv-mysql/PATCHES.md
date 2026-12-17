@@ -9,7 +9,11 @@ The unit tests, examples and integration tests are not copied.
   warning count into the legacy column-definition EOF packet.
 - `InitWriter::ok_with` answers `USE` with the caller's OK packet.
 - The server advertises `CLIENT_FOUND_ROWS`.
-- `AsyncMysqlShim::on_capabilities` reports the negotiated client flags.
+- `AsyncMysqlShim::on_handshake` reports the negotiated client flags and the
+  collation the client asked for.
+- Errors are sent as an `ErrorCode`, a number with its SQLSTATE, because
+  `ErrorKind` lists the numbers of older servers only.
+- `Column` carries the collation and length its definition packet reports.
 - `AsyncMysqlShim::status_response` supplies the OK packet for login, ping,
   `COM_FIELD_LIST` and unparsed commands.
 - `flate2/rust_backend` is enabled directly so the vendored crate's

@@ -3,11 +3,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use trixdb_core::numeric::{NumericDomain, coerce_key_value};
 use trixdb_core::{ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 use super::{
-    Executor, FxHashMap, FxHasher, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
+    Executor, FxHashMap, FxHasher, KeyDomain, OperatorLimits, RowBuf, VolcanoExpr, coerce_key_row,
     compare_keys_for_sort, estimate_row_bytes, hash_key_position, hash_key_row, key_position_eq,
     key_rows_equal, sort_domain,
 };
@@ -16,13 +15,14 @@ use crate::operators::{
 };
 use crate::spill::SpillScope;
 use trixdb_ir::expr::{BoundExpr, SortKey};
+use trixdb_ir::mysql::{Accumulator, AggregateKind};
 use trixdb_ir::spec::{AggregateFunc, AggregateSpec, OrderedAggregate};
 
 pub struct HashAggregateExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
     input_width: usize,
     group_exprs: Vec<E>,
-    key_domains: Vec<Option<NumericDomain>>,
+    key_domains: Vec<KeyDomain>,
     aggregates: Vec<AggregateSpec<E>>,
     output_exprs: Vec<E>,
     having: Option<E>,
@@ -59,11 +59,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
     ) -> Self {
         let key_domains = group_exprs
             .iter()
-            .map(|expr| {
-                Domain::from_data_type(&expr.expr_type())
-                    .ok()
-                    .and_then(|domain| domain.comparison_numeric())
-            })
+            .map(|expr| KeyDomain::of(&expr.expr_type()))
             .collect();
         Self {
             input: Some(input),
@@ -245,11 +241,10 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
         // Single exact-integer / exact-string key specializations: typed map
         // plus a separate NULL slot, no per-row key vector, coercion or Value
         // hashing on hot GROUP BY paths (P3.2 / Goal 3).
-        let single_int_key =
-            self.group_exprs.len() == 1 && self.key_domains[0] == Some(NumericDomain::Int);
+        let single_int_key = self.group_exprs.len() == 1 && self.key_domains[0] == KeyDomain::INT;
         let single_str_key = !single_int_key
             && self.group_exprs.len() == 1
-            && self.key_domains[0].is_none()
+            && self.key_domains[0] == KeyDomain::Opaque
             && matches!(self.group_exprs[0].expr_type(), DataType::Varchar { .. });
         let single_key_col = if single_int_key || single_str_key {
             self.group_exprs[0].column_index()
@@ -292,6 +287,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 let int_key = if let Some(col_idx) = single_key_col {
                     match &row.values[col_idx] {
                         Value::Int64(key) => Some(*key),
+                        Value::Bool(key) => Some(i64::from(*key)),
                         Value::Null => None,
                         other => {
                             return Err(DbError::TypeMismatch(format!(
@@ -302,6 +298,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 } else {
                     match group_exprs[0].eval_row(row)? {
                         Value::Int64(key) => Some(key),
+                        Value::Bool(key) => Some(i64::from(key)),
                         Value::Null => None,
                         other => {
                             return Err(DbError::TypeMismatch(format!(
@@ -863,6 +860,8 @@ pub struct AggState<E: VolcanoExpr> {
     /// `KEEP (DENSE_RANK FIRST|LAST ...)`: the aggregate runs over only the
     /// rows that rank first (or last).
     keep: Option<Box<KeepState<E>>>,
+    /// MySQL's own aggregates keep their own state.
+    mysql: Option<Box<Accumulator>>,
 }
 
 #[derive(Debug)]
@@ -1010,8 +1009,16 @@ impl<E: VolcanoExpr> AggState<E> {
             }
             _ => None,
         };
+        let mysql = match spec.func {
+            AggregateFunc::MySql(kind, ty) => {
+                let env = spec.arg.as_ref().and_then(|arg| arg.env());
+                Some(Box::new(Accumulator::new(kind, ty, env)))
+            }
+            _ => None,
+        };
         Self {
             keep,
+            mysql,
             func: spec.func,
             count: 0,
             sum: Value::Null,
@@ -1052,12 +1059,11 @@ impl<E: VolcanoExpr> AggState<E> {
             (_, None) => Value::Int64(1),
         };
         if spec.distinct && spec.arg.is_some() {
-            let domain = spec.arg.as_ref().and_then(|arg| {
-                Domain::from_data_type(&arg.expr_type())
-                    .ok()
-                    .and_then(|domain| domain.comparison_numeric())
-            });
-            let identity = coerce_key_value(value.clone(), domain)?;
+            let domain = spec
+                .arg
+                .as_ref()
+                .map_or(KeyDomain::Opaque, |arg| KeyDomain::of(&arg.expr_type()));
+            let identity = domain.coerce(&value)?;
             use std::hash::Hasher;
             let mut hasher = FxHasher::default();
             hash_key_position(&identity, domain, &mut hasher);
@@ -1074,12 +1080,21 @@ impl<E: VolcanoExpr> AggState<E> {
         }
         match self.func {
             AggregateFunc::Keep { .. } => {}
-            AggregateFunc::ListAgg | AggregateFunc::Percentile { .. } => {
+            AggregateFunc::MySql(kind, _) if kind != AggregateKind::GroupConcat => {
+                if let Some(state) = self.mysql.as_mut()
+                    && (!value.is_null() || Accumulator::counts_null(kind))
+                {
+                    state.update(&value)?;
+                }
+            }
+            AggregateFunc::ListAgg
+            | AggregateFunc::MySql(..)
+            | AggregateFunc::Percentile { .. } => {
                 if !value.is_null()
                     && let Some(state) = self.ordered.as_mut()
                 {
                     let keys = match self.func {
-                        AggregateFunc::ListAgg => state
+                        AggregateFunc::ListAgg | AggregateFunc::MySql(..) => state
                             .spec
                             .keys
                             .iter()
@@ -1158,6 +1173,18 @@ impl<E: VolcanoExpr> AggState<E> {
             AggregateFunc::Keep { .. } => match &self.keep {
                 Some(keep) => keep.inner.finish()?,
                 None => Value::Null,
+            },
+            AggregateFunc::MySql(..) => match (&self.mysql, &self.ordered) {
+                (Some(state), Some(ordered)) => {
+                    let parts: Vec<&Value> = ordered
+                        .sorted()
+                        .into_iter()
+                        .map(|(_, value)| value)
+                        .collect();
+                    state.joined(&parts, &ordered.spec.separator)?
+                }
+                (Some(state), None) => state.finish()?,
+                _ => Value::Null,
             },
             AggregateFunc::ListAgg => match &self.ordered {
                 Some(state) => state.list()?,

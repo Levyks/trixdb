@@ -9,7 +9,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use trixdb_compiler_port::diagnostics::{Condition, ConditionLevel};
+use trixdb_compiler_port::diagnostics::Condition;
 use trixdb_compiler_port::{Effects, Source, Statement, StatementAction, TxnAction};
 use trixdb_core::{DbError, Value};
 
@@ -79,8 +79,8 @@ impl Session {
     }
 
     /// What the last statement reported beside its result.
-    pub fn conditions(&self) -> &[Condition] {
-        &self.conditions
+    pub fn conditions(&self) -> Vec<Condition> {
+        self.core.language.diagnostics.entries()
     }
 
     /// `COMMIT RELEASE` ran: the connection ends once it was answered.
@@ -94,16 +94,7 @@ impl Session {
     }
 
     pub(crate) fn set_conditions(&mut self, conditions: Vec<Condition>) {
-        self.core.language.warning_count = u32::try_from(conditions.len()).unwrap_or(u32::MAX);
-        self.conditions = conditions;
-    }
-
-    /// A statement failed: its error is all the diagnostics area holds.
-    pub(crate) fn report_failure(&mut self, error: &DbError) {
-        self.conditions = vec![Condition {
-            level: ConditionLevel::Error,
-            error: error.clone(),
-        }];
+        self.core.language.diagnostics.replace(conditions);
     }
 
     /// `PREPARE name FROM text`. An earlier statement of the name is gone even
@@ -118,6 +109,7 @@ impl Session {
             .parse(&Source {
                 text,
                 dialect: self.core.language.dialect,
+                modes: self.core.language.variables.settings().modes,
             })
             .map_err(|fault| fault.condition)?;
         let allowed = match &statement.action {

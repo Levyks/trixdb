@@ -2,7 +2,7 @@
 
 use sqlparser::tokenizer::Token;
 use trixdb_catalog::ProgramUnitKind;
-use trixdb_core::DbError;
+use trixdb_core::{DbError, SqlModes};
 
 use crate::stored::lex::{Cursor, lex};
 use crate::stored::{self, Characteristics, Definition};
@@ -57,7 +57,7 @@ pub(crate) fn unit_kind(word: Option<&str>) -> Option<ProgramUnitKind> {
 }
 
 /// The command `sql` is, if it is one of these.
-pub fn parse(sql: &str) -> Result<Option<MysqlCommand>, DbError> {
+pub fn parse(sql: &str, modes: SqlModes) -> Result<Option<MysqlCommand>, DbError> {
     let word: String = sql
         .chars()
         .take_while(char::is_ascii_alphabetic)
@@ -66,7 +66,7 @@ pub fn parse(sql: &str) -> Result<Option<MysqlCommand>, DbError> {
     if !matches!(word.as_str(), "CREATE" | "ALTER" | "DROP") {
         return Ok(None);
     }
-    let lexemes = lex(sql)?;
+    let lexemes = lex(sql, modes)?;
     let mut cursor = Cursor::new(sql, &lexemes);
     cursor.at += 1;
     let finished = |cursor: &mut Cursor<'_>| {
@@ -102,10 +102,10 @@ pub fn parse(sql: &str) -> Result<Option<MysqlCommand>, DbError> {
                 finished(&mut cursor)?;
                 return Ok(Some(MysqlCommand::AlterRoutine { kind, name, change }));
             }
-            Ok(stored::definition(sql)?
+            Ok(stored::definition(sql, modes)?
                 .map(|definition| MysqlCommand::AlterEvent(std::sync::Arc::new(definition))))
         }
-        _ => Ok(stored::definition(sql)?
+        _ => Ok(stored::definition(sql, modes)?
             .map(|definition| MysqlCommand::CreateUnit(std::sync::Arc::new(definition)))),
     }
 }

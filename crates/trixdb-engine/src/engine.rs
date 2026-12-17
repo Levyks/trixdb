@@ -28,6 +28,9 @@ pub struct EngineInner {
     pub schema_admission: Arc<SchemaAdmissionGate>,
     /// Monotonic destructive schema generation.
     pub schema_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// What `SET GLOBAL` changed, which later MySQL sessions start with.
+    pub globals: Arc<crate::variables::Globals>,
+    pub connections: std::sync::atomic::AtomicU64,
     janitor: StdMutex<Option<JanitorHandle>>,
     lifecycle: EngineLifecycle,
     pub unique_build_budget: usize,
@@ -229,6 +232,8 @@ impl Engine {
             retention_lock: Arc::new(StdMutex::new(())),
             schema_admission: Arc::new(SchemaAdmissionGate::new()),
             schema_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            globals: Arc::default(),
+            connections: std::sync::atomic::AtomicU64::new(1),
             janitor: StdMutex::new(None),
             lifecycle: EngineLifecycle {
                 closed: std::sync::atomic::AtomicBool::new(false),
@@ -418,6 +423,7 @@ impl Engine {
             .analyze_source(&Source {
                 text: source,
                 dialect,
+                modes: trixdb_core::SqlModes::DEFAULT,
             })
             .map_err(|fault| fault.condition)
     }

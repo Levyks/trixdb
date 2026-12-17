@@ -270,6 +270,10 @@ fn base_type_name(data_type: &DataType) -> String {
         DataType::Bool => "BOOLEAN".into(),
         DataType::Json => "JSON".into(),
         DataType::Uuid => "UUID".into(),
+        DataType::Collated { max_len: None, .. } => "CLOB".into(),
+        DataType::Set { .. } | DataType::Collated { .. } => "VARCHAR2".into(),
+        DataType::Year | DataType::Bit { .. } => "NUMBER".into(),
+        DataType::Geometry { .. } => "BLOB".into(),
         DataType::RowId { universal } => if *universal { "UROWID" } else { "ROWID" }.into(),
     }
 }
@@ -312,7 +316,14 @@ fn oracle_data_length(data_type: &DataType) -> i64 {
         DataType::Bool => 1,
         DataType::Json => 8200,
         DataType::Uuid => 36,
-        DataType::Enum { .. } => 4000,
+        DataType::Collated {
+            max_len: Some(len), ..
+        } => i64::from(*len).saturating_mul(4).min(4000),
+        DataType::Enum { .. }
+        | DataType::Set { .. }
+        | DataType::Collated { .. }
+        | DataType::Geometry { .. } => 4000,
+        DataType::Year | DataType::Bit { .. } => 22,
         DataType::RowId { universal } => {
             if *universal {
                 4000

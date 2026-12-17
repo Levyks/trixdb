@@ -72,8 +72,12 @@ pub struct Column {
     ///
     /// Of particular interest are `ColumnFlags::UNSIGNED_FLAG` and `ColumnFlags::NOT_NULL_FLAG`.
     pub colflags: ColumnFlags,
-    /// Fractional digits for fixed-point columns; zero elsewhere.
+    /// Fractional digits, or 31 where their number varies.
     pub decimals: u8,
+    /// The collation of the text sent, 63 for anything that is not text.
+    pub collation: u16,
+    /// The most bytes a value takes as text.
+    pub length: u32,
 }
 
 /// QueryStatusInfo represents the status of a query.
@@ -213,9 +217,9 @@ pub trait AsyncMysqlShim<W: Send> {
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error>;
 
-    /// The client's negotiated capability flags, once the handshake response
-    /// is read.
-    fn on_capabilities(&mut self, _capabilities: CapabilityFlags) {}
+    /// The client's negotiated capability flags and the number of the collation
+    /// it asked for, once the handshake response is read.
+    fn on_handshake(&mut self, _capabilities: CapabilityFlags, _collation: u16) {}
 
     /// The OK packet for replies the library writes itself (login, ping,
     /// `COM_FIELD_LIST`, unparsed commands), so they carry the session's
@@ -495,7 +499,8 @@ where
             }
 
             self.client_capabilities = handshake.capabilities;
-            self.shim.on_capabilities(handshake.capabilities);
+            self.shim
+                .on_handshake(handshake.capabilities, handshake.collation);
             let mut auth_response = handshake.auth_response.clone();
             if let Some(username) = &handshake.username {
                 let auth_plugin_expect = self.shim.auth_plugin_for_username(username).await;
@@ -611,6 +616,8 @@ where
                                     coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                                     colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
                                     decimals: 0,
+                                    collation: 33,
+                                    length: 1024,
                                 }];
 
                                 match var {

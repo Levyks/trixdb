@@ -1,9 +1,8 @@
 //! The tokens of stored code with their place in the text, and the cursor the
 //! block parser reads them through.
 
-use sqlparser::dialect::MySqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
-use trixdb_core::DbError;
+use trixdb_core::{DbError, SqlModes};
 use trixdb_frontend_support::bind::LineIndex;
 
 #[derive(Debug, Clone)]
@@ -13,9 +12,9 @@ pub struct Lexeme {
     pub end: usize,
 }
 
-/// The significant tokens of `text`.
-pub fn lex(text: &str) -> Result<Vec<Lexeme>, DbError> {
-    let tokens = Tokenizer::new(&MySqlDialect {}, text)
+/// The significant tokens of `text`, written under `modes`.
+pub fn lex(text: &str, modes: SqlModes) -> Result<Vec<Lexeme>, DbError> {
+    let tokens = Tokenizer::new(crate::lexical::grammar(modes), text)
         .tokenize_with_location()
         .map_err(|error| DbError::Syntax(error.to_string()))?;
     let index = LineIndex::new(text);
