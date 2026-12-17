@@ -675,8 +675,8 @@ impl<'a, E: VolcanoExpr> Frames<'a, E> {
         let (spec, domains, group) = (self.spec, &self.domains, self.group);
         let units = frame.units;
         let at = |bound: &FrameBound<E>,
-                      edge: &mut Option<FrameEdge<'a>>,
-                      is_start: bool|
+                  edge: &mut Option<FrameEdge<'a>>,
+                  is_start: bool|
          -> Result<usize, DbError> {
             let groups = |away: i64, edge: &mut Option<FrameEdge<'a>>| {
                 let edge = edge

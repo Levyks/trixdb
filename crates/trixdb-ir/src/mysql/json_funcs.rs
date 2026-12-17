@@ -75,9 +75,7 @@ fn wants_all(args: &Args<'_>, at: usize, function: &str) -> Result<Option<bool>>
     } else {
         Err(error(
             3154,
-            format!(
-                "The oneOrAll argument to {function} may take these values: 'one' or 'all'."
-            ),
+            format!("The oneOrAll argument to {function} may take these values: 'one' or 'all'."),
         ))
     }
 }
@@ -209,7 +207,13 @@ fn stored_size(json: &Json, root: bool) -> usize {
         Json::Array(items) => {
             4 + items
                 .iter()
-                .map(|item| 3 + if inlined(item) { 0 } else { stored_size(item, false) })
+                .map(|item| {
+                    3 + if inlined(item) {
+                        0
+                    } else {
+                        stored_size(item, false)
+                    }
+                })
                 .sum::<usize>()
         }
         Json::Object(members) => {
@@ -245,7 +249,10 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             let mut members = Vec::new();
             for at in (0..args.len()).step_by(2) {
                 let Some(name) = args.text(at)? else {
-                    return Err(error(3158, "JSON documents may not contain NULL member names."));
+                    return Err(error(
+                        3158,
+                        "JSON documents may not contain NULL member names.",
+                    ));
                 };
                 members.push((name, scalar(args, at + 1)?));
             }
@@ -265,10 +272,12 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             let ty = args.ty(0);
             match (&value, ty.class) {
                 (Value::Null, _) => Value::Null,
-                (Value::Varchar(_), Class::Json) => match parse_document(&value, &ty, 1, "json_unquote")? {
-                    Some(json) => Value::Varchar(json.into_text()),
-                    None => Value::Null,
-                },
+                (Value::Varchar(_), Class::Json) => {
+                    match parse_document(&value, &ty, 1, "json_unquote")? {
+                        Some(json) => Value::Varchar(json.into_text()),
+                        None => Value::Null,
+                    }
+                }
                 (Value::Varchar(text), _) => {
                     if text.len() > 1 && text.starts_with('"') && text.ends_with('"') {
                         match Json::read(text) {
@@ -320,7 +329,11 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             None => Value::Null,
         },
         JsonLength | JsonKeys => {
-            let name = if func == JsonLength { "json_length" } else { "json_keys" };
+            let name = if func == JsonLength {
+                "json_length"
+            } else {
+                "json_keys"
+            };
             let Some(json) = document(args, 0, name)? else {
                 return Ok(Value::Null);
             };
@@ -335,7 +348,10 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             match (func, place) {
                 (JsonLength, Some(json)) => Value::Int64(json.length() as i64),
                 (_, Some(Json::Object(members))) => text_value(&Json::Array(
-                    members.into_iter().map(|(name, _)| Json::Str(name)).collect(),
+                    members
+                        .into_iter()
+                        .map(|(name, _)| Json::Str(name))
+                        .collect(),
                 )),
                 _ => Value::Null,
             }
@@ -350,7 +366,10 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             if args.len() < 3 {
                 return flag(target.contains(&candidate));
             }
-            match plain_path(args, 2)?.as_ref().and_then(|path| path.find_one(&target)) {
+            match plain_path(args, 2)?
+                .as_ref()
+                .and_then(|path| path.find_one(&target))
+            {
                 Some(place) => Value::Bool(place.contains(&candidate)),
                 None => Value::Null,
             }
@@ -388,7 +407,9 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             let wanted = scalar(args, 0)?;
             match document(args, 1, "member of")? {
                 Some(Json::Array(items)) => Value::Bool(
-                    items.iter().any(|item| item.order(&wanted) == Ordering::Equal),
+                    items
+                        .iter()
+                        .any(|item| item.order(&wanted) == Ordering::Equal),
                 ),
                 Some(other) => Value::Bool(other.order(&wanted) == Ordering::Equal),
                 None => Value::Null,
@@ -426,9 +447,8 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
                     expand(&document, &path.0, &mut Vec::new(), &mut places);
                 }
             }
-            let accept = |text: &str| {
-                compare::like(text, &pattern, Some(escape), CollationId::UTF8MB4_BIN)
-            };
+            let accept =
+                |text: &str| compare::like(text, &pattern, Some(escape), CollationId::UTF8MB4_BIN);
             let mut found = Vec::new();
             for (place, mut legs) in places {
                 search(place, &mut legs, all, &accept, &mut found);
@@ -457,7 +477,13 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
                 return Ok(Value::Null);
             };
             for (path, value) in changes {
-                modify(&mut document, &path, value, func != JsonReplace, func != JsonInsert);
+                modify(
+                    &mut document,
+                    &path,
+                    value,
+                    func != JsonReplace,
+                    func != JsonInsert,
+                );
             }
             text_value(&document)
         }
@@ -486,7 +512,11 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
         }
         JsonArrayAppend | JsonArrayInsert => {
             let append = func == JsonArrayAppend;
-            let name = if append { "json_array_append" } else { "json_array_insert" };
+            let name = if append {
+                "json_array_append"
+            } else {
+                "json_array_insert"
+            };
             let document = document(args, 0, name)?;
             let mut changes = Vec::new();
             for at in (1..args.len()).step_by(2) {
@@ -515,14 +545,25 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
                 {
                     let (at, within) = index.resolve(items.len());
                     // A place from the end is before the element it names.
-                    items.insert(if within || index.from_end { at } else { items.len() }, value);
+                    items.insert(
+                        if within || index.from_end {
+                            at
+                        } else {
+                            items.len()
+                        },
+                        value,
+                    );
                 }
             }
             text_value(&document)
         }
         JsonMergePreserve | JsonMergePatch => {
             let patch = func == JsonMergePatch;
-            let name = if patch { "json_merge_patch" } else { "json_merge_preserve" };
+            let name = if patch {
+                "json_merge_patch"
+            } else {
+                "json_merge_preserve"
+            };
             if args.call().name_flag() {
                 args.env().warn(
                     1287,
@@ -595,7 +636,10 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
                     ),
                     ("schema-location".into(), Json::Str(failure.schema)),
                     ("document-location".into(), Json::Str(failure.document)),
-                    ("schema-failed-keyword".into(), Json::Str(failure.keyword.into())),
+                    (
+                        "schema-failed-keyword".into(),
+                        Json::Str(failure.keyword.into()),
+                    ),
                 ]),
             })
         }
@@ -1157,16 +1201,18 @@ impl JsonTableColumn {
             Fallback::Null => Ok(Value::Null),
             Fallback::Error => Err(failure),
             Fallback::Default(text) => match Json::read(text) {
-                Ok(json) => cast_json(&json, ty, "json_table", env).map_err(|_| {
-                    error(1067, format!("Invalid default value for '{name}'"))
-                }),
+                Ok(json) => cast_json(&json, ty, "json_table", env)
+                    .map_err(|_| error(1067, format!("Invalid default value for '{name}'"))),
                 Err(_) => Err(error(1067, format!("Invalid default value for '{name}'"))),
             },
         };
         match found.as_slice() {
             [] => fall_back(
                 on_empty,
-                error(3665, format!("Missing value for JSON_TABLE column '{name}'")),
+                error(
+                    3665,
+                    format!("Missing value for JSON_TABLE column '{name}'"),
+                ),
             ),
             [one] => {
                 if !one.is_scalar() && ty.class != Class::Json {
@@ -1174,7 +1220,9 @@ impl JsonTableColumn {
                         on_error,
                         error(
                             3666,
-                            format!("Can't store an array or an object in the scalar column '{name}' of JSON_TABLE function"),
+                            format!(
+                                "Can't store an array or an object in the scalar column '{name}' of JSON_TABLE function"
+                            ),
                         ),
                     );
                 }
@@ -1198,7 +1246,9 @@ impl JsonTableColumn {
                 on_error,
                 error(
                     3666,
-                    format!("Can't store an array or an object in the scalar column '{name}' of JSON_TABLE function"),
+                    format!(
+                        "Can't store an array or an object in the scalar column '{name}' of JSON_TABLE function"
+                    ),
                 ),
             ),
         }

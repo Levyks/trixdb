@@ -10,9 +10,9 @@ use trixdb_ir::spec::JoinType;
 use trixdb_storage::profile::{Phase, timed};
 
 use super::{
-    Executor, FxHashMap, InlAccess, OperatorLimits, RowBuf, RowProbe, UniqueLookup, VolcanoExpr,
-    VolcanoShape, coerce_key_row, estimate_row_bytes, hash_key_row, key_domains_for_types,
-    key_rows_equal, KeyDomain,
+    Executor, FxHashMap, InlAccess, KeyDomain, OperatorLimits, RowBuf, RowProbe, UniqueLookup,
+    VolcanoExpr, VolcanoShape, coerce_key_row, estimate_row_bytes, hash_key_row,
+    key_domains_for_types, key_rows_equal,
 };
 use crate::operators::{SpillRun, SpillRunReader, SpillRunWriter};
 use crate::spill::{SpillFile, SpillFileReader};
@@ -426,8 +426,7 @@ impl<E: VolcanoExpr> IndexedNestedLoopExec<E> {
             // grouped aggregate): a typed map replaces per-row key vectors,
             // coercion passes and Value hashing — grouping cost collapses to
             // one integer lookup per outer row.
-            let single_int_key =
-                self.left_keys.len() == 1 && self.key_domains[0] == KeyDomain::INT;
+            let single_int_key = self.left_keys.len() == 1 && self.key_domains[0] == KeyDomain::INT;
             if single_int_key {
                 let key_index = self.left_keys[0];
                 let mut int_map: FxHashMap<i64, usize> = FxHashMap::default();

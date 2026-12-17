@@ -192,9 +192,8 @@ impl Accumulator {
             JsonArray | JsonObject => {
                 self.count += 1;
                 let json = match value {
-                    Value::Varchar(text) => {
-                        Json::parse(text).map_err(|e| super::json::invalid_document(1, "json", &e))?
-                    }
+                    Value::Varchar(text) => Json::parse(text)
+                        .map_err(|e| super::json::invalid_document(1, "json", &e))?,
                     _ => Json::Null,
                 };
                 match json {
@@ -332,8 +331,14 @@ mod tests {
 
     #[test]
     fn spreads() {
-        assert_eq!(run(AggregateKind::VarPop, &[1, 2, 3, 4]), Value::Float64(1.25));
-        assert_eq!(run(AggregateKind::StdPop, &[2, 4, 4, 4, 5, 5, 7, 9]), Value::Float64(2.0));
+        assert_eq!(
+            run(AggregateKind::VarPop, &[1, 2, 3, 4]),
+            Value::Float64(1.25)
+        );
+        assert_eq!(
+            run(AggregateKind::StdPop, &[2, 4, 4, 4, 5, 5, 7, 9]),
+            Value::Float64(2.0)
+        );
         assert_eq!(
             run(AggregateKind::Avg, &[1, 2]),
             Value::Decimal("1.5".parse().unwrap())

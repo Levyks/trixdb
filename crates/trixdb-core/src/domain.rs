@@ -259,9 +259,7 @@ impl Domain {
     /// Checked constructor for a SET member list.
     pub fn set_domain(members: Vec<String>) -> Result<Self, DbError> {
         if members.len() > 64 {
-            return Err(DbError::TypeMismatch(
-                "a SET has at most 64 members".into(),
-            ));
+            return Err(DbError::TypeMismatch("a SET has at most 64 members".into()));
         }
         match Self::enum_domain(members)? {
             Self::Enum(members) => Ok(Self::Set(members)),
@@ -491,9 +489,7 @@ impl Domain {
                 }
             }
             // The TEXT and BLOB families cap the stored byte length.
-            "tinytext" | "text" | "mediumtext" | "longtext"
-                if data_type.is_text() =>
-            {
+            "tinytext" | "text" | "mediumtext" | "longtext" if data_type.is_text() => {
                 let collation = match data_type {
                     DataType::Text { collation, .. } => *collation,
                     _ => CollationId::CODE_POINT,
@@ -816,7 +812,9 @@ impl Domain {
             {
                 Ok(value)
             }
-            (Self::Bit { bits }, Value::Int64(v)) if *v >= 0 && (*bits >= 63 || *v >> bits == 0) => {
+            (Self::Bit { bits }, Value::Int64(v))
+                if *v >= 0 && (*bits >= 63 || *v >> bits == 0) =>
+            {
                 Ok(value)
             }
             (Self::Bit { bits: 64 }, Value::Decimal(v))
@@ -824,7 +822,9 @@ impl Domain {
             {
                 Ok(value)
             }
-            (Self::Bit { .. }, Value::Int64(_) | Value::Decimal(_)) => Err(self.out_of_range(column)),
+            (Self::Bit { .. }, Value::Int64(_) | Value::Decimal(_)) => {
+                Err(self.out_of_range(column))
+            }
             (Self::Geometry, Value::Bytes(_)) => Ok(value),
             _ => Err(DbError::TypeMismatch(format!(
                 "value {value:?} does not belong to stored domain {self:?}"
@@ -909,9 +909,9 @@ impl Domain {
             (Self::Decimal { .. } | Self::Unsigned { .. } | Self::Bit { .. }, Value::Int64(n)) => {
                 Ok(Value::Decimal(Decimal::from(*n)))
             }
-            (Self::Enum(_) | Self::Set(_), Value::Varchar(_)) => Ok(Value::Decimal(
-                Decimal::from(self.member_number(&value).unwrap_or(0)),
-            )),
+            (Self::Enum(_) | Self::Set(_), Value::Varchar(_)) => Ok(Value::Decimal(Decimal::from(
+                self.member_number(&value).unwrap_or(0),
+            ))),
             (
                 Self::Decimal { .. } | Self::Unsigned { .. } | Self::Bit { .. },
                 Value::Decimal(_),
@@ -1078,7 +1078,7 @@ impl Domain {
             Self::Signed { .. } | Self::Year { .. } => Some(NumericDomain::Int),
             Self::Unsigned { .. } | Self::Decimal { .. } | Self::Bit { .. } => {
                 Some(NumericDomain::Decimal)
-            },
+            }
             Self::BinaryFloat { .. } => Some(NumericDomain::Float),
             _ => None,
         }

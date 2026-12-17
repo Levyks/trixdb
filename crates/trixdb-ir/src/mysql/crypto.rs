@@ -169,7 +169,11 @@ fn derived_key(args: &Args<'_>, password: &[u8], len: usize) -> Result<Vec<u8>> 
 
 fn aes(args: &Args<'_>, encrypt: bool) -> Result<Value> {
     let env = args.env();
-    let name = if encrypt { "aes_encrypt" } else { "aes_decrypt" };
+    let name = if encrypt {
+        "aes_encrypt"
+    } else {
+        "aes_decrypt"
+    };
     let mode = env.block_mode;
     let (Some(text), Some(password)) = (args.bytes(0)?, args.bytes(1)?) else {
         return Ok(Value::Null);
@@ -377,7 +381,10 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
         env.note(
             Level::Warning,
             1411,
-            format!("Incorrect {kind} value: '{}' for function {name}", shown(text)),
+            format!(
+                "Incorrect {kind} value: '{}' for function {name}",
+                shown(text)
+            ),
         );
         Ok(Value::Null)
     };
@@ -482,9 +489,9 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             let id = if swap { swapped(id, false) } else { id };
             args.out(trixdb_core::Uuid::from_bytes(id).to_string())
         }
-        IsUuid => args.text(0)?.map_or(Value::Null, |text| {
-            Value::Bool(uuid_bytes(&text).is_some())
-        }),
+        IsUuid => args
+            .text(0)?
+            .map_or(Value::Null, |text| Value::Bool(uuid_bytes(&text).is_some())),
         InetAton => match args.text(0)? {
             None => Value::Null,
             Some(text) => match inet_aton(&text) {

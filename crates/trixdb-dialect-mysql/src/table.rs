@@ -45,8 +45,8 @@ impl DdlRules for Rules {
 }
 
 pub fn column(column: &ColumnDef) -> Result<ColumnSpec, DbError> {
-    let mut spec = lower_column(&Rules, column)
-        .map_err(|error| named(error, &column.name.value))?;
+    let mut spec =
+        lower_column(&Rules, column).map_err(|error| named(error, &column.name.value))?;
     let options = column.options.iter().map(|option| &option.option);
     if let Some(data_type) = &mut spec.data_type {
         apply_charset(data_type, options, &mut spec.declared_type)?;
@@ -75,9 +75,15 @@ fn named(error: DbError, column: &str) -> DbError {
             code,
             message: message
                 .replace("for column 'bit'", &format!("for column '{column}'"))
-                .replace("specifier for column", &format!("specifier for column '{column}'"))
+                .replace(
+                    "specifier for column",
+                    &format!("specifier for column '{column}'"),
+                )
                 .replace("big for column", &format!("big for column '{column}'"))
-                .replace("strings for column", &format!("strings for column {column}")),
+                .replace(
+                    "strings for column",
+                    &format!("strings for column {column}"),
+                ),
         },
         other => other,
     }
@@ -186,12 +192,12 @@ pub fn resolve_charsets(statement: &mut Statement) {
             )
         });
         if !names_one {
-            column
-                .options
-                .extend(defaults.iter().cloned().map(|option| ColumnOptionDef {
-                    name: None,
-                    option,
-                }));
+            column.options.extend(
+                defaults
+                    .iter()
+                    .cloned()
+                    .map(|option| ColumnOptionDef { name: None, option }),
+            );
         }
     }
 }

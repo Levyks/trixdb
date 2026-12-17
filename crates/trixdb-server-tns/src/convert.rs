@@ -72,15 +72,19 @@ pub(crate) fn column_meta(
             m.oracle_type = 101;
             m
         }
-        DataType::Float64 | DataType::Float32 => tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 15),
+        DataType::Float64 | DataType::Float32 => {
+            tnswire::wire::ColumnMeta::number(column.name.clone(), 38, 15)
+        }
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } if caps.lob_locators => tnswire::wire::ColumnMeta::clob(column.name.clone()),
         DataType::Blob if caps.lob_locators => tnswire::wire::ColumnMeta::blob(column.name.clone()),
-        DataType::Varchar { max_len } | DataType::Text { max_len, .. } => tnswire::wire::ColumnMeta::varchar(
-            column.name.clone(),
-            max_len.unwrap_or(4000).clamp(1, 4000),
-        ),
+        DataType::Varchar { max_len } | DataType::Text { max_len, .. } => {
+            tnswire::wire::ColumnMeta::varchar(
+                column.name.clone(),
+                max_len.unwrap_or(4000).clamp(1, 4000),
+            )
+        }
         // Oracle DATE columns describe as type 12 (the 7-byte date form) on
         // every driver generation — that is what ojdbc materializes as
         // java.sql.Timestamp in getObject; type 180 would surface as
@@ -135,8 +139,12 @@ pub(crate) fn column_meta(
         DataType::Bool => tnswire::wire::ColumnMeta::number(column.name.clone(), 1, 0),
         DataType::Json => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
         DataType::Uuid => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 36),
-        DataType::Unsigned { .. } | DataType::Bit { .. } | DataType::Year => tnswire::wire::ColumnMeta::number(column.name.clone(), 20, 0),
-        DataType::Enum { .. } | DataType::Set { .. } => tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000),
+        DataType::Unsigned { .. } | DataType::Bit { .. } | DataType::Year => {
+            tnswire::wire::ColumnMeta::number(column.name.clone(), 20, 0)
+        }
+        DataType::Enum { .. } | DataType::Set { .. } => {
+            tnswire::wire::ColumnMeta::varchar(column.name.clone(), 4000)
+        }
         // Already converted to the session zone; described as a plain
         // timestamp.
         DataType::TimestampLtz { precision } => {

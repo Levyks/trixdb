@@ -201,11 +201,7 @@ pub(super) fn function(name: &str) -> Option<(Geo, usize, usize)> {
                 "COVEREDBY" if mbr => Relation::CoveredBy,
                 _ => return None,
             };
-            (
-                if mbr { Mbr(relation) } else { Relate(relation) },
-                2,
-                2,
-            )
+            (if mbr { Mbr(relation) } else { Relate(relation) }, 2, 2)
         }
     })
 }
@@ -713,7 +709,10 @@ fn swaps(args: &Args<'_>, at: usize, srid: u32, name: &str) -> Result<Option<boo
         )
     };
     let mut swap = is_geographic(srid);
-    for option in options.split(',').filter(|option| !option.trim().is_empty()) {
+    for option in options
+        .split(',')
+        .filter(|option| !option.trim().is_empty())
+    {
         let (key, value) = option.split_once('=').ok_or_else(invalid)?;
         if !key.trim().eq_ignore_ascii_case("axis-order") {
             return Err(error(
@@ -728,7 +727,9 @@ fn swaps(args: &Args<'_>, at: usize, srid: u32, name: &str) -> Result<Option<boo
             other => {
                 return Err(error(
                     3561,
-                    format!("Invalid value '{other}' for option 'axis-order' in function '{name}'."),
+                    format!(
+                        "Invalid value '{other}' for option 'axis-order' in function '{name}'."
+                    ),
                 ));
             }
         };
@@ -1108,10 +1109,7 @@ fn centroid(shape: &Shape) -> Option<Point> {
                     let length = (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1);
                     add(
                         length,
-                        (
-                            f64::midpoint(s[0].0, s[1].0),
-                            f64::midpoint(s[0].1, s[1].1),
-                        ),
+                        (f64::midpoint(s[0].0, s[1].0), f64::midpoint(s[0].1, s[1].1)),
                     );
                 }
             }
@@ -1212,7 +1210,10 @@ fn simplify(line: &[Point], limit: f64) -> Vec<Point> {
         .iter()
         .enumerate()
         .map(|(at, p)| (at + 1, segment_distance(*p, ends)))
-        .fold((0, -1.0), |best, next| if next.1 > best.1 { next } else { best });
+        .fold(
+            (0, -1.0),
+            |best, next| if next.1 > best.1 { next } else { best },
+        );
     if far <= limit {
         return vec![ends.0, ends.1];
     }
@@ -1251,10 +1252,7 @@ fn is_simple(shape: &Shape) -> bool {
             }
             true
         }
-        Shape::Lines(_) | Shape::Collection(_) => shape
-            .parts()
-            .iter()
-            .all(is_simple),
+        Shape::Lines(_) | Shape::Collection(_) => shape.parts().iter().all(is_simple),
         _ => true,
     }
 }
@@ -1263,7 +1261,9 @@ fn is_valid(shape: &Shape) -> bool {
     match shape {
         Shape::Line(line) => line.iter().any(|p| *p != line[0]),
         Shape::Polygon(rings) => {
-            rings.iter().all(|ring| is_simple(&Shape::Line(ring.clone())) && ring_area(ring) != 0.0)
+            rings
+                .iter()
+                .all(|ring| is_simple(&Shape::Line(ring.clone())) && ring_area(ring) != 0.0)
                 && rings[1..].iter().all(|hole| {
                     hole.iter().all(|p| place_in_ring(*p, &rings[0]) >= 0)
                         && !hole.iter().all(|p| place_in_ring(*p, &rings[0]) == 0)
@@ -1309,8 +1309,16 @@ fn geodesic(a: Point, b: Point) -> f64 {
     let sin_d = d.sin();
     let k = (lat1.sin() - lat2.sin()).powi(2);
     let l = (lat1.sin() + lat2.sin()).powi(2);
-    let h = if cos_d >= 1.0 { 0.0 } else { (d + 3.0 * sin_d) / (1.0 - cos_d) };
-    let g = if cos_d <= -1.0 { 0.0 } else { (d - 3.0 * sin_d) / (1.0 + cos_d) };
+    let h = if cos_d >= 1.0 {
+        0.0
+    } else {
+        (d + 3.0 * sin_d) / (1.0 - cos_d)
+    };
+    let g = if cos_d <= -1.0 {
+        0.0
+    } else {
+        (d - 3.0 * sin_d) / (1.0 + cos_d)
+    };
     let dd = -(WGS84_F / 4.0) * (h * k + g * l);
     WGS84_A * (d + dd)
 }
@@ -1424,9 +1432,7 @@ fn from_geojson(json: &Json) -> Option<Shape> {
             Shape::Collection(many(member(members, "geometries")?, from_geojson)?)
         }
         "feature" => from_geojson(member(members, "geometry")?)?,
-        "featurecollection" => {
-            Shape::Collection(many(member(members, "features")?, from_geojson)?)
-        }
+        "featurecollection" => Shape::Collection(many(member(members, "features")?, from_geojson)?),
         _ => return None,
     };
     shape.is_well_formed().then_some(shape)
@@ -1662,9 +1668,8 @@ pub(super) fn call(geo: Geo, args: &Args<'_>) -> Result<Value> {
             let Some(text) = args.text(0)? else {
                 return Ok(Value::Null);
             };
-            let (longitude, latitude) = geohash_cell(&text).ok_or_else(|| {
-                super::incorrect_value("geohash", &shown(&text), name)
-            })?;
+            let (longitude, latitude) = geohash_cell(&text)
+                .ok_or_else(|| super::incorrect_value("geohash", &shown(&text), name))?;
             let (longitude, latitude) = (rounded_into(longitude), rounded_into(latitude));
             return match geo {
                 LatFromGeoHash => float(latitude),
@@ -1673,7 +1678,10 @@ pub(super) fn call(geo: Geo, args: &Args<'_>) -> Result<Value> {
                     let Some(srid) = args.int(1)? else {
                         return Ok(Value::Null);
                     };
-                    Ok(shape_value(known_srid(srid)?, Shape::Point((longitude, latitude))))
+                    Ok(shape_value(
+                        known_srid(srid)?,
+                        Shape::Point((longitude, latitude)),
+                    ))
                 }
             };
         }
@@ -1913,8 +1921,7 @@ pub(super) fn call(geo: Geo, args: &Args<'_>) -> Result<Value> {
         GeometryN => match &first.shape {
             Shape::Points(_) | Shape::Lines(_) | Shape::Polygons(_) | Shape::Collection(_) => {
                 let mut parts = first.shape.parts();
-                nth(parts.len())?
-                    .map_or(Value::Null, |at| shape_value(srid, parts.swap_remove(at)))
+                nth(parts.len())?.map_or(Value::Null, |at| shape_value(srid, parts.swap_remove(at)))
             }
             _ => Value::Null,
         },
@@ -1968,12 +1975,18 @@ pub(super) fn call(geo: Geo, args: &Args<'_>) -> Result<Value> {
             let total = line_length(line, srid);
             let mut rest = if geo == LineInterpolatePoint {
                 if !(0.0..=1.0).contains(&wanted) {
-                    return Err(error(1690, format!("fraction value is out of range in '{name}'")));
+                    return Err(error(
+                        1690,
+                        format!("fraction value is out of range in '{name}'"),
+                    ));
                 }
                 wanted * total
             } else {
                 if !(0.0..=total).contains(&wanted) {
-                    return Err(error(1690, format!("distance value is out of range in '{name}'")));
+                    return Err(error(
+                        1690,
+                        format!("distance value is out of range in '{name}'"),
+                    ));
                 }
                 wanted
             };
@@ -1982,7 +1995,10 @@ pub(super) fn call(geo: Geo, args: &Args<'_>) -> Result<Value> {
                 let length = line_length(s, srid);
                 if rest <= length {
                     let t = if length == 0.0 { 0.0 } else { rest / length };
-                    found = (s[0].0 + t * (s[1].0 - s[0].0), s[0].1 + t * (s[1].1 - s[0].1));
+                    found = (
+                        s[0].0 + t * (s[1].0 - s[0].0),
+                        s[0].1 + t * (s[1].1 - s[0].1),
+                    );
                     break;
                 }
                 rest -= length;
@@ -2098,10 +2114,16 @@ fn hash_of((longitude, latitude): Point, len: i128, args: &Args<'_>, name: &str)
         ));
     }
     if !(-180.0..=180.0).contains(&longitude) {
-        return Err(error(1690, format!("longitude value is out of range in '{name}'")));
+        return Err(error(
+            1690,
+            format!("longitude value is out of range in '{name}'"),
+        ));
     }
     if !(-90.0..=90.0).contains(&latitude) {
-        return Err(error(1690, format!("latitude value is out of range in '{name}'")));
+        return Err(error(
+            1690,
+            format!("latitude value is out of range in '{name}'"),
+        ));
     }
     Ok(args.out(geohash(longitude, latitude, len as usize)))
 }
@@ -2132,7 +2154,12 @@ fn unit(args: &Args<'_>, at: usize, srid: u32, name: &str) -> Result<f64> {
         "us survey mile" => 1_609.347_218_694_437_5,
         "nautical mile" => 1852.0,
         "fathom" => 1.8288,
-        _ => return Err(error(3902, format!("There's no unit of measure named '{text}'."))),
+        _ => {
+            return Err(error(
+                3902,
+                format!("There's no unit of measure named '{text}'."),
+            ));
+        }
     })
 }
 
@@ -2214,7 +2241,11 @@ mod tests {
         assert!(is(Relation::Equals, &square, &square));
         assert!(is(Relation::Contains, &square, &read("POINT(1 1)")));
         assert!(!is(Relation::Contains, &square, &read("POINT(0 0)")));
-        assert!(is(Relation::Crosses, &read("LINESTRING(-1 1,5 1)"), &square));
+        assert!(is(
+            Relation::Crosses,
+            &read("LINESTRING(-1 1,5 1)"),
+            &square
+        ));
         assert!(is(
             Relation::Crosses,
             &read("LINESTRING(0 0,2 2)"),

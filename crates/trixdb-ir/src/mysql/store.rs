@@ -25,7 +25,14 @@ fn fit_decimal(value: Decimal, digits: u32, scale: u8) -> (Decimal, bool) {
         .unwrap_or(value);
     if !rounded.is_zero() && rounded.adjusted() > digits as i32 - i32::from(scale) {
         let bound = decimal_bound(digits, scale);
-        return (if value.is_sign_negative() { -bound } else { bound }, false);
+        return (
+            if value.is_sign_negative() {
+                -bound
+            } else {
+                bound
+            },
+            false,
+        );
     }
     (rounded, true)
 }
@@ -95,10 +102,7 @@ pub fn cast(value: &Value, from: &Ty, to: &Ty, env: &Env) -> Result<Value> {
             match year_of(number, from.is_textual()) {
                 Some(year) => Value::Int64(year),
                 None => {
-                    env.warn(
-                        1292,
-                        format!("Truncated incorrect YEAR value: '{number}'"),
-                    )?;
+                    env.warn(1292, format!("Truncated incorrect YEAR value: '{number}'"))?;
                     Value::Null
                 }
             }
@@ -190,10 +194,7 @@ fn decode(bytes: &[u8], to: &Ty, env: &Env) -> Result<Option<String>> {
                 .collect();
             env.warn(
                 1300,
-                format!(
-                    "Invalid {} character string: '{rest}'",
-                    to.charset().name()
-                ),
+                format!("Invalid {} character string: '{rest}'", to.charset().name()),
             )?;
             Ok(None)
         }
@@ -244,7 +245,9 @@ pub fn adapt(value: &Value, from: &Ty, to: &Ty, env: &Env) -> Result<Value> {
         Class::Double | Class::Float => {
             convert::to_double(value, from, env)?.map_or(Value::Null, Value::Float64)
         }
-        Class::Decimal => convert::to_decimal(value, from, env)?.map_or(Value::Null, Value::Decimal),
+        Class::Decimal => {
+            convert::to_decimal(value, from, env)?.map_or(Value::Null, Value::Decimal)
+        }
         Class::DateTime => convert::to_datetime(value, from, DateRules::fuzzy(), env)?
             .map_or(Value::Null, |f| f.as_datetime(env.today()).to_value()),
         Class::Json => Value::Varchar(Json::of(value, from)?.to_string()),
@@ -763,7 +766,11 @@ fn store_member(
             let text = text.trim_end_matches(' ');
             members
                 .iter()
-                .find(|member| CollationId::UTF8MB4_0900_AI_CI.compare(member, text).is_eq())
+                .find(|member| {
+                    CollationId::UTF8MB4_0900_AI_CI
+                        .compare(member, text)
+                        .is_eq()
+                })
                 .or_else(|| by_number(text.parse().ok()?))
         }
         _ => by_number(convert::to_int(value, from, env)?.unwrap_or(0)),
@@ -796,10 +803,11 @@ fn store_set(
             let text = convert::to_text(value, from).unwrap_or_default();
             for name in text.split(',').filter(|_| !text.is_empty()) {
                 let name = name.trim_end_matches(' ');
-                match members
-                    .iter()
-                    .position(|member| CollationId::UTF8MB4_0900_AI_CI.compare(member, name).is_eq())
-                {
+                match members.iter().position(|member| {
+                    CollationId::UTF8MB4_0900_AI_CI
+                        .compare(member, name)
+                        .is_eq()
+                }) {
                     Some(at) => bits |= 1 << at,
                     None => lost = true,
                 }
@@ -892,7 +900,12 @@ mod tests {
     use super::*;
     use crate::mysql::{Diagnostics, Zone};
 
-    fn store(value: Value, data_type: DataType, declared: &str, strict: bool) -> (Result<Value>, u64) {
+    fn store(
+        value: Value,
+        data_type: DataType,
+        declared: &str,
+        strict: bool,
+    ) -> (Result<Value>, u64) {
         let diagnostics = Arc::new(Diagnostics::default());
         let env = Env::new(Arc::default(), Zone::Offset(0), 0, Arc::clone(&diagnostics));
         env.set_strict_write(strict);
@@ -919,7 +932,10 @@ mod tests {
     fn strict_writes_refuse_what_others_adjust() {
         let tiny = || (DataType::Int64, "tinyint");
         let (data_type, declared) = tiny();
-        assert_eq!(code(store(Value::Int64(300), data_type, declared, true).0), 1264);
+        assert_eq!(
+            code(store(Value::Int64(300), data_type, declared, true).0),
+            1264
+        );
         let (data_type, declared) = tiny();
         let (value, warnings) = store(Value::Int64(300), data_type, declared, false);
         assert_eq!((value.unwrap(), warnings), (Value::Int64(127), 1));
@@ -939,7 +955,10 @@ mod tests {
             max_len: Some(2),
             collation: CollationId::UTF8MB4_0900_AI_CI,
         };
-        assert_eq!(code(store(text("abc"), words.clone(), "varchar(2)", true).0), 1406);
+        assert_eq!(
+            code(store(text("abc"), words.clone(), "varchar(2)", true).0),
+            1406
+        );
         assert_eq!(
             store(text("abc"), words, "varchar(2)", false).0.unwrap(),
             text("ab")
@@ -952,8 +971,14 @@ mod tests {
         let kind = || DataType::Enum {
             members: members.clone(),
         };
-        assert_eq!(store(text("LARGE"), kind(), "", true).0.unwrap(), text("large"));
-        assert_eq!(store(Value::Int64(1), kind(), "", true).0.unwrap(), text("small"));
+        assert_eq!(
+            store(text("LARGE"), kind(), "", true).0.unwrap(),
+            text("large")
+        );
+        assert_eq!(
+            store(Value::Int64(1), kind(), "", true).0.unwrap(),
+            text("small")
+        );
         assert_eq!(code(store(text("huge"), kind(), "", true).0), 1265);
         let set = || DataType::Set {
             members: members.clone(),
@@ -962,6 +987,9 @@ mod tests {
             store(text("large,small,large"), set(), "", true).0.unwrap(),
             text("small,large")
         );
-        assert_eq!(store(Value::Int64(3), set(), "", true).0.unwrap(), text("small,large"));
+        assert_eq!(
+            store(Value::Int64(3), set(), "", true).0.unwrap(),
+            text("small,large")
+        );
     }
 }

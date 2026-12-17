@@ -103,13 +103,7 @@ impl BlockMode {
     }
 
     /// Encrypt or decrypt; `None` when the padding of a decrypted text is bad.
-    pub(super) fn run(
-        self,
-        text: &[u8],
-        key: &[u8],
-        iv: &[u8],
-        encrypt: bool,
-    ) -> Option<Vec<u8>> {
+    pub(super) fn run(self, text: &[u8], key: &[u8], iv: &[u8], encrypt: bool) -> Option<Vec<u8>> {
         let cipher = Cipher::new(key)?;
         let chain = iv
             .get(..16)

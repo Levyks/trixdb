@@ -620,7 +620,9 @@ impl<'a> TableWriter<'a> {
                 Some(&mut new),
             )?;
         }
-        self.target.virtuals.apply(&self.table, &mut new, env.mysql())?;
+        self.target
+            .virtuals
+            .apply(&self.table, &mut new, env.mysql())?;
         // A BEFORE trigger may rewrite any column, so a triggered table never
         // takes the in-place path.
         let in_place = self.triggers.is_none()
@@ -2143,7 +2145,8 @@ pub fn merge_tracked(
                                 &table.columns[*col_idx].data_type,
                                 config.time_zone_minutes(),
                             )?;
-                            new_values[*col_idx] = coerce_column(val, &table.columns[*col_idx], env.mysql())?;
+                            new_values[*col_idx] =
+                                coerce_column(val, &table.columns[*col_idx], env.mysql())?;
                         }
 
                         writer
@@ -2453,17 +2456,14 @@ fn emit_multi_into_row<'a>(
     } else {
         None
     };
-    let mut new_row =
-        target
-            .program
-            .prepare_row(
-                env.storage,
-                env.catalog,
-                &input,
-                rowid,
-                sequence_currval,
-                env.mysql(),
-            )?;
+    let mut new_row = target.program.prepare_row(
+        env.storage,
+        env.catalog,
+        &input,
+        rowid,
+        sequence_currval,
+        env.mysql(),
+    )?;
     let writer = writers
         .get_mut(&table.id)
         .expect("opened before the first row");

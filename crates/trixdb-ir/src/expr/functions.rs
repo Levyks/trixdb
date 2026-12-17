@@ -7,6 +7,7 @@ use crate::value::{NumericOp, numeric_binary, value_to_display_string};
 use trixdb_core::datetime::parse_timestamp_with_format;
 
 use super::JsonFunc;
+use super::OracleFunc;
 use super::coerce::{
     common_extremum_type, compare_sql_values, parse_oracle_number, trunc_digit_count, value_to_f64,
     value_to_i64, value_to_timestamp_micros, widened_numeric_type,
@@ -16,7 +17,6 @@ use super::{
     ConcatMode, ExprList, ExprRef, ExtractField, ExtremumNullMode, ModZeroMode, ReplaceMode,
     ScalarFunc, SqrtNegativeMode, TrimSide,
 };
-use super::OracleFunc;
 
 const MICROS_PER_DAY: i128 = 86_400_000_000;
 

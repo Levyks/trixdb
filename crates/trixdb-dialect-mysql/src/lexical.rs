@@ -228,7 +228,10 @@ fn special_call(name: &str, parser: &mut Parser) -> Result<Option<Expr>, ParserE
                 parser.expect_keyword_is(Keyword::AS)?;
                 let data_type = cast_type(parser)?;
                 close(parser)?;
-                return Ok(Some(cast(form("AT_TIME_ZONE", vec![expr, zone]), data_type)));
+                return Ok(Some(cast(
+                    form("AT_TIME_ZONE", vec![expr, zone]),
+                    data_type,
+                )));
             }
             parser.expect_keyword_is(Keyword::AS)?;
             let data_type = cast_type(parser)?;
@@ -806,12 +809,14 @@ const TIGHT: [&str; 35] = [
 /// it be: the name, and whether a `*` follows.
 pub fn loose_call<'t>(tokens: impl Iterator<Item = &'t Token>) -> Option<(String, bool)> {
     let tokens: Vec<&Token> = tokens
-        .filter(|token| !matches!(token, Token::Whitespace(space) if !matches!(
-            space,
-            sqlparser::tokenizer::Whitespace::Space
-                | sqlparser::tokenizer::Whitespace::Newline
-                | sqlparser::tokenizer::Whitespace::Tab
-        )))
+        .filter(|token| {
+            !matches!(token, Token::Whitespace(space) if !matches!(
+                space,
+                sqlparser::tokenizer::Whitespace::Space
+                    | sqlparser::tokenizer::Whitespace::Newline
+                    | sqlparser::tokenizer::Whitespace::Tab
+            ))
+        })
         .collect();
     for (at, token) in tokens.iter().enumerate() {
         let Token::Word(word) = token else { continue };
@@ -868,7 +873,10 @@ mod tests {
     fn operators_bind_as_in_mysql() {
         assert_eq!(parsed("1 + 2 * 3 ^ 4", 0), "(1 + (2 * (3 ^ 4)))");
         assert_eq!(parsed("a OR b XOR c AND d", 0), "(a OR (b XOR (c AND d)))");
-        assert_eq!(parsed("1 | 2 & 3 << 1 + 1", 0), "(1 | (2 & (3 << (1 + 1))))");
+        assert_eq!(
+            parsed("1 | 2 & 3 << 1 + 1", 0),
+            "(1 | (2 & (3 << (1 + 1))))"
+        );
         assert_eq!(parsed("7 DIV 2 + 1", 0), "((7 DIV 2) + 1)");
         assert_eq!(parsed("7 MOD 2 + 1", 0), "((7 % 2) + 1)");
         assert_eq!(parsed("a->'$.b' = 1", 0), "((a -> '$.b') = 1)");
@@ -907,7 +915,10 @@ mod tests {
             ("EXTRACT(YEAR_MONTH FROM d)", "#EXTRACT('YEAR_MONTH', d)"),
             ("CONVERT(a USING latin1)", "#CONVERT_USING(a, 'latin1')"),
             ("_latin1'x'", "#INTRODUCED('latin1', 'x')"),
-            ("MATCH (a, b) AGAINST ('x' IN BOOLEAN MODE)", "#MATCH('BOOLEAN', 'x', a, b)"),
+            (
+                "MATCH (a, b) AGAINST ('x' IN BOOLEAN MODE)",
+                "#MATCH('BOOLEAN', 'x', a, b)",
+            ),
             ("1 MEMBER OF (a)", "#MEMBER_OF(1, a)"),
         ] {
             assert_eq!(parsed(sql, 0), expected, "{sql}");

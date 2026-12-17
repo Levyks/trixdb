@@ -32,8 +32,8 @@ use trixdb_core::{CharsetId, CollationId, DataType, DbError, Value};
 use crate::expr::{AggregateFunc, ExprKind, ExprRef, KeepInner, ScalarFunc};
 
 pub use aggregate::{Accumulator, AggregateKind, result_type as aggregate_type};
-pub use compare::{CompareMode, aggregate_collation, common_mode, compare, compare_mode};
 pub use cipher::BlockMode;
+pub use compare::{CompareMode, aggregate_collation, common_mode, compare, compare_mode};
 pub use convert::{decimal_text, double_text, float_text};
 pub use eval::eval;
 pub use func::{
@@ -135,21 +135,25 @@ impl Ty {
     }
 
     pub const fn datetime(dec: u8) -> Self {
-        Self::new(Class::DateTime, if dec == 0 { 19 } else { 20 + dec as u32 }, dec)
+        Self::new(
+            Class::DateTime,
+            if dec == 0 { 19 } else { 20 + dec as u32 },
+            dec,
+        )
     }
 
     pub const fn time(dec: u8) -> Self {
-        Self::new(Class::Time, if dec == 0 { 10 } else { 11 + dec as u32 }, dec)
+        Self::new(
+            Class::Time,
+            if dec == 0 { 10 } else { 11 + dec as u32 },
+            dec,
+        )
     }
 
     /// A decimal of `digits` digits, `dec` of them after the point.
     pub fn decimal(digits: u32, dec: u8) -> Self {
         let digits = digits.clamp(1, 65);
-        Self::new(
-            Class::Decimal,
-            digits + 1 + u32::from(dec > 0),
-            dec.min(30),
-        )
+        Self::new(Class::Decimal, digits + 1 + u32::from(dec > 0), dec.min(30))
     }
 
     pub const fn text(len: u32, collation: CollationId, coercibility: u8) -> Self {
@@ -323,13 +327,9 @@ impl Ty {
                 ))
             },
             DataType::Geometry { .. } => Self::GEOMETRY,
-            DataType::Uuid | DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => {
-                implicit(Self::text(
-                    36,
-                    CollationId::UTF8MB4_0900_AI_CI,
-                    coercibility::IMPLICIT,
-                ))
-            }
+            DataType::Uuid | DataType::IntervalYm { .. } | DataType::IntervalDs { .. } => implicit(
+                Self::text(36, CollationId::UTF8MB4_0900_AI_CI, coercibility::IMPLICIT),
+            ),
         }
     }
 
@@ -356,22 +356,18 @@ impl Ty {
                 CollationId::UTF8MB4_0900_AI_CI,
                 coercibility::LITERAL,
             ),
-            Value::Timestamp(micros) => Self::datetime(if micros % temporal::SECOND == 0 {
-                0
-            } else {
-                6
-            }),
+            Value::Timestamp(micros) => {
+                Self::datetime(if micros % temporal::SECOND == 0 { 0 } else { 6 })
+            }
             Value::TimestampTz { .. } => Self::datetime(6),
             Value::Bytes(bytes) => Self {
                 coercibility: coercibility::LITERAL,
                 ..Self::binary(bytes.len() as u32)
             },
             Value::Time(micros) => Self::time(if micros % temporal::SECOND == 0 { 0 } else { 6 }),
-            Value::IntervalYm(_) | Value::IntervalDs(_) | Value::Uuid(_) => Self::text(
-                36,
-                CollationId::UTF8MB4_0900_AI_CI,
-                coercibility::LITERAL,
-            ),
+            Value::IntervalYm(_) | Value::IntervalDs(_) | Value::Uuid(_) => {
+                Self::text(36, CollationId::UTF8MB4_0900_AI_CI, coercibility::LITERAL)
+            }
         }
     }
 
@@ -840,12 +836,7 @@ mod tests {
     #[test]
     fn a_strict_write_turns_a_lossy_conversion_into_an_error() {
         let diagnostics = Arc::new(Diagnostics::default());
-        let env = Env::new(
-            Arc::default(),
-            Zone::Offset(0),
-            0,
-            Arc::clone(&diagnostics),
-        );
+        let env = Env::new(Arc::default(), Zone::Offset(0), 0, Arc::clone(&diagnostics));
         env.warn(1292, "kept").unwrap();
         env.set_strict_write(true);
         assert!(env.warn(1292, "raised").is_err());

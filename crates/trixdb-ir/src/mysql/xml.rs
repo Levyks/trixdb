@@ -109,9 +109,7 @@ impl Document {
                         .next()
                         .filter(|c| matches!(c, '"' | '\''))
                         .ok_or_else(|| place(source.len() - rest.len()))?;
-                    let end = rest[1..]
-                        .find(quote)
-                        .ok_or_else(|| place(source.len()))?;
+                    let end = rest[1..].find(quote).ok_or_else(|| place(source.len()))?;
                     element
                         .attributes
                         .push((name.trim().to_string(), unescape(&rest[1..=end])));
@@ -198,7 +196,9 @@ fn select(document: &Document, path: &str, from: &[usize]) -> Result<Vec<Found>>
             rest = after;
         }
         let end = rest
-            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '*' | '@' | ':' | '(' | ')')))
+            .find(|c: char| {
+                !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '*' | '@' | ':' | '(' | ')'))
+            })
             .unwrap_or(rest.len());
         let step = &rest[..end];
         if step.is_empty() {
@@ -281,7 +281,9 @@ fn filter(document: &Document, nodes: Vec<usize>, test: &str) -> Result<Vec<usiz
     };
     let wanted = wanted.map(|(text, equal)| {
         (
-            text.trim().trim_matches(|c| matches!(c, '"' | '\'')).to_string(),
+            text.trim()
+                .trim_matches(|c| matches!(c, '"' | '\''))
+                .to_string(),
             equal,
         )
     });

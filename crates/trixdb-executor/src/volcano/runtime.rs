@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use trixdb_core::numeric::{NumericDomain, coerce_numeric};
 
-use trixdb_core::{ColumnMeta, CollationId, DataType, DbError, Domain, Row, Value};
+use trixdb_core::{CollationId, ColumnMeta, DataType, DbError, Domain, Row, Value};
 
 use crate::spill::SpillScope;
 

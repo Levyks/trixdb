@@ -11,17 +11,18 @@ use trixdb_catalog::{
 };
 use trixdb_compiler_port::procedure::OutputBuffer;
 use trixdb_compiler_port::{
-    Assigned, ProceduralEntry, SessionChange, SessionStatement, Source, Statement, StatementAction, TxnAction,
+    Assigned, ProceduralEntry, SessionChange, SessionStatement, Source, Statement, StatementAction,
+    TxnAction,
 };
 use trixdb_core::cancel::{Cancel, CancelHandle};
 use trixdb_core::{
     ColumnMeta, DataType, DbError, FaultContext, IdentityFault, IsolationLevel, Phase, Row, Rule,
     ScopeId, TxnEvent, TxnState, Value,
 };
-use trixdb_ir::mysql::Ty;
 use trixdb_executor::seqproj::SequenceCurrval;
 use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::mysql::Ty;
 use trixdb_storage::{ConflictKey, Transaction, WriteOp};
 
 use crate::admission::AdmissionEvent;
@@ -1237,9 +1238,11 @@ impl Session {
         let reads = words
             .next()
             .is_some_and(|word| word.eq_ignore_ascii_case("SHOW"))
-            && words
-                .take(2)
-                .any(|word| ["WARNINGS", "ERRORS"].iter().any(|w| word.eq_ignore_ascii_case(w)));
+            && words.take(2).any(|word| {
+                ["WARNINGS", "ERRORS"]
+                    .iter()
+                    .any(|w| word.eq_ignore_ascii_case(w))
+            });
         if !reads {
             self.start_diagnostics();
         }
@@ -1359,7 +1362,7 @@ impl Session {
             .parse(&Source {
                 text: sql,
                 dialect: self.core.language.dialect,
- modes: self.core.language.variables.settings().modes,
+                modes: self.core.language.variables.settings().modes,
             })
             .map_err(|fault| fault.condition)
     }
@@ -1381,7 +1384,7 @@ impl Session {
                     &Source {
                         text: sql,
                         dialect: self.core.language.dialect,
- modes: self.core.language.variables.settings().modes,
+                        modes: self.core.language.variables.settings().modes,
                     },
                     self.core.language.empty_string_as_null,
                 )
@@ -1423,7 +1426,7 @@ impl Session {
         let entry = self.engine.inner.compiler.procedural_entry(&Source {
             text: sql,
             dialect: self.core.language.dialect,
- modes: self.core.language.variables.settings().modes,
+            modes: self.core.language.variables.settings().modes,
         });
         self.parse_clears_diagnostics(sql);
         match entry {

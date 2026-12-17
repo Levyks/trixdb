@@ -319,7 +319,9 @@ impl Json {
                 };
                 let start = *at + start;
                 let end = text[start..]
-                    .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+                    .find(|c: char| {
+                        !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+                    })
                     .map_or(text.len(), |p| start + p);
                 *at = end;
                 let written = &text[start..end];
@@ -475,7 +477,9 @@ impl Json {
             Value::Bytes(bytes) if ty.class == Class::Geometry => {
                 Self::Str(convert::bytes_text(bytes))
             }
-            Value::Bytes(bytes) => Self::Opaque(if ty.len > 65_535 { 252 } else { 253 }, bytes.clone()),
+            Value::Bytes(bytes) => {
+                Self::Opaque(if ty.len > 65_535 { 252 } else { 253 }, bytes.clone())
+            }
             Value::Int64(v) if ty.class == Class::Bit => {
                 Self::Opaque(16, convert::bit_bytes(*v as u64, ty))
             }
@@ -1078,7 +1082,11 @@ fn step<'a>(json: &'a Json, leg: &Leg, out: &mut Vec<&'a Json>) {
                 if last.from_end && !to_within {
                     return;
                 }
-                let from = if first.from_end && !from_within { 0 } else { from };
+                let from = if first.from_end && !from_within {
+                    0
+                } else {
+                    from
+                };
                 let to = if to_within { to + 1 } else { items.len() };
                 if from < to {
                     out.extend(&items[from..to]);
@@ -1100,9 +1108,9 @@ fn step<'a>(json: &'a Json, leg: &Leg, out: &mut Vec<&'a Json>) {
             out.push(json);
             match json {
                 Json::Array(items) => items.iter().for_each(|item| step(item, leg, out)),
-                Json::Object(members) => members
-                    .iter()
-                    .for_each(|(_, value)| step(value, leg, out)),
+                Json::Object(members) => {
+                    members.iter().for_each(|(_, value)| step(value, leg, out))
+                }
                 _ => {}
             }
         }

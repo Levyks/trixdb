@@ -3,8 +3,12 @@
 #[allow(unused_imports)]
 use std::io::{self, Write};
 
-use opensrv_mysql::{Column, ColumnFlags, ColumnType, ErrorCode, ParamValue, ToMysqlValue, ValueInner};
-use trixdb_core::{CharsetId, CollationId, ColumnMeta, DataType, DbError, FaultContext, Phase, Value};
+use opensrv_mysql::{
+    Column, ColumnFlags, ColumnType, ErrorCode, ParamValue, ToMysqlValue, ValueInner,
+};
+use trixdb_core::{
+    CharsetId, CollationId, ColumnMeta, DataType, DbError, FaultContext, Phase, Value,
+};
 use trixdb_ir::mysql::temporal::{Fields, Kind};
 use trixdb_ir::mysql::{Class, NOT_FIXED, Ty, convert};
 

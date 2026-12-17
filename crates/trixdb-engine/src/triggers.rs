@@ -115,7 +115,10 @@ impl StatementTriggers<'_, '_> {
                 .iter()
                 .zip(values)
                 .map(|(column, value)| {
-                    Ok((column.name.to_uppercase(), coerce_column(value, column, env.slots.env.as_deref())?))
+                    Ok((
+                        column.name.to_uppercase(),
+                        coerce_column(value, column, env.slots.env.as_deref())?,
+                    ))
                 })
                 .collect()
         };

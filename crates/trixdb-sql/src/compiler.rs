@@ -59,8 +59,13 @@ impl Compiler for SqlCompiler {
     }
 
     fn normalize(&self, source: &Source<'_>, empty_string_as_null: bool) -> Option<NormalizedText> {
-        crate::normalize::literals(source.text, source.dialect, source.modes, empty_string_as_null)
-            .map(|(text, binds)| NormalizedText { text, binds })
+        crate::normalize::literals(
+            source.text,
+            source.dialect,
+            source.modes,
+            empty_string_as_null,
+        )
+        .map(|(text, binds)| NormalizedText { text, binds })
     }
 
     fn analyze_source(&self, source: &Source<'_>) -> Result<ScriptAnalysis, Fault> {
@@ -219,7 +224,8 @@ fn analyze(sql: &str, dialect: Dialect, modes: SqlModes) -> ScriptAnalysis {
     };
     ScriptAnalysis {
         needs_raw_binds,
-        has_returning: parse_statement(sql, dialect, modes).is_ok_and(|parsed| parsed.has_returning()),
+        has_returning: parse_statement(sql, dialect, modes)
+            .is_ok_and(|parsed| parsed.has_returning()),
         read_only: plsql_block
             || match Frontend::for_dialect(dialect).split_statements(sql) {
                 Err(_) => !looks_mutating(sql),

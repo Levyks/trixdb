@@ -965,8 +965,7 @@ impl Session {
         let keys = self.sequences.key_mark();
         self.sequences.rewind_keys(keys);
         // A batch row adds to its batch's count; a statement starts its own.
-        if call.batch.is_none() {
-        }
+        if call.batch.is_none() {}
         let warnings_before = self.core.language.diagnostics.total();
         let mut attempt = 0;
         loop {

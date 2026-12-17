@@ -65,11 +65,7 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (
-        yoe + era * 400 + i64::from(month <= 2),
-        month,
-        day,
-    )
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
 /// `TO_DAYS`: days since the day before year zero.
@@ -345,7 +341,8 @@ pub fn parse_datetime(text: &str) -> Option<Parsed> {
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     let next = bytes.get(digits).copied();
     // Digits alone, or digits with a fraction or a `T`: fixed-width fields.
-    let internal = matches!(next, None | Some(b'.')) && digits != 4 || digits >= 8
+    let internal = matches!(next, None | Some(b'.')) && digits != 4
+        || digits >= 8
         || next == Some(b'T') && digits >= 6;
     let mut at = 0;
     let mut parts = [0i64; 7];
@@ -354,7 +351,11 @@ pub fn parse_datetime(text: &str) -> Option<Parsed> {
     let mut has_time = false;
     let mut decimals = 0;
     if internal {
-        let year_len = if matches!(digits, 4 | 8) || digits >= 14 { 4 } else { 2 };
+        let year_len = if matches!(digits, 4 | 8) || digits >= 14 {
+            4
+        } else {
+            2
+        };
         let mut field = |at: &mut usize, len: usize| -> Option<i64> {
             let end = (*at + len).min(digits);
             if *at >= end {
@@ -523,7 +524,10 @@ pub fn parse_time(text: &str) -> Option<Parsed> {
     if !negative && s.len() >= 12 {
         // A full datetime is read as one.
         let lead = s.bytes().take_while(u8::is_ascii_digit).count();
-        let separated = s.as_bytes().get(lead).is_some_and(|b| matches!(b, b'-' | b'/'));
+        let separated = s
+            .as_bytes()
+            .get(lead)
+            .is_some_and(|b| matches!(b, b'-' | b'/'));
         if (separated || lead >= 12)
             && let Some(parsed) = parse_datetime(s)
             && parsed.fields.kind == Kind::DateTime
@@ -855,9 +859,7 @@ pub fn add_span(fields: &Fields, span: Span) -> Option<Fields> {
 
 /// Whole `unit`s from `from` to `to`, truncated toward zero.
 pub fn difference(unit: Unit, from: &Fields, to: &Fields) -> i64 {
-    let micros = |fields: &Fields| {
-        fields.day_number() * DAY + fields.time_of_day()
-    };
+    let micros = |fields: &Fields| fields.day_number() * DAY + fields.time_of_day();
     let delta = micros(to) - micros(from);
     let (early, late) = if delta < 0 { (to, from) } else { (from, to) };
     let months = |size: i64| {
@@ -900,13 +902,16 @@ pub fn week(fields: &Fields, mode: i64, with_year: bool) -> (i64, i64) {
     let start = |year: i64| day_number(year, 1, 1);
     let weekday_of = |number: i64| {
         let monday = weekday(number - 719_528);
-        if monday_first { monday } else { (monday + 1) % 7 }
+        if monday_first {
+            monday
+        } else {
+            (monday + 1) % 7
+        }
     };
     let mut first = start(year);
     let mut weekday = weekday_of(first);
-    let first_is_partial = |weekday: i64| {
-        first_weekday && weekday != 0 || !first_weekday && weekday >= 4
-    };
+    let first_is_partial =
+        |weekday: i64| first_weekday && weekday != 0 || !first_weekday && weekday >= 4;
     if fields.month == 1 && fields.day <= 7 - weekday {
         if !week_year && first_is_partial(weekday) {
             return (0, year);

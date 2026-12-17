@@ -92,7 +92,10 @@ fn translated(pattern: &str) -> String {
 fn syntax_error(pattern: &str, failure: &regex::Error) -> DbError {
     let text = failure.to_string();
     let (code, message) = if text.contains("unclosed group") || text.contains("unopened group") {
-        (3691, "Mismatched parenthesis in regular expression.".to_string())
+        (
+            3691,
+            "Mismatched parenthesis in regular expression.".to_string(),
+        )
     } else if text.contains("unclosed character class") {
         (
             3696,
@@ -101,16 +104,25 @@ fn syntax_error(pattern: &str, failure: &regex::Error) -> DbError {
     } else if text.contains("unclosed counted repetition")
         || text.contains("repetition quantifier expects a valid decimal")
     {
-        (3692, "Incorrect description of a {min,max} interval.".to_string())
+        (
+            3692,
+            "Incorrect description of a {min,max} interval.".to_string(),
+        )
     } else if text.contains("invalid repetition count range") {
-        (3693, "The maximum is less than the minumum in a {min,max} interval.".to_string())
+        (
+            3693,
+            "The maximum is less than the minumum in a {min,max} interval.".to_string(),
+        )
     } else if text.contains("unrecognized escape") || text.contains("incomplete escape") {
         (
             3687,
             "Unrecognized escape sequence in regular expression.".to_string(),
         )
     } else if matches!(failure, regex::Error::CompiledTooBig(_)) {
-        (3699, "Timeout exceeded in regular expression match.".to_string())
+        (
+            3699,
+            "Timeout exceeded in regular expression match.".to_string(),
+        )
     } else {
         // ICU counts the character after the one that fails.
         let at = text
@@ -142,8 +154,7 @@ fn prepare(args: &Args<'_>, flags_at: usize, name: &str) -> Result<Option<(Strin
             ),
         ));
     }
-    let (collation, _) =
-        aggregate_collation(name, &[a, b], args.env().connection_collation, true)?;
+    let (collation, _) = aggregate_collation(name, &[a, b], args.env().connection_collation, true)?;
     let (Some(text), Some(pattern)) = (args.text(0)?, args.text(1)?) else {
         return Ok(None);
     };
@@ -166,7 +177,9 @@ fn optional(args: &Args<'_>, at: usize, default: i64) -> Result<Option<i64>> {
     if args.len() <= at {
         return Ok(Some(default));
     }
-    Ok(args.int(at)?.map(|v| v.clamp(i64::MIN.into(), i64::MAX.into()) as i64))
+    Ok(args
+        .int(at)?
+        .map(|v| v.clamp(i64::MIN.into(), i64::MAX.into()) as i64))
 }
 
 pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
@@ -178,7 +191,11 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
         },
         Func::RegexpInstr | Func::RegexpSubstr => {
             let instr = func == Func::RegexpInstr;
-            let name = if instr { "regexp_instr" } else { "regexp_substr" };
+            let name = if instr {
+                "regexp_instr"
+            } else {
+                "regexp_substr"
+            };
             let prepared = prepare(args, if instr { 5 } else { 4 }, name)?;
             let (Some((text, regex)), Some(position), Some(occurrence)) =
                 (prepared, optional(args, 2, 1)?, optional(args, 3, 1)?)
@@ -189,7 +206,11 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
                 match optional(args, 4, 0)? {
                     Some(0) => false,
                     Some(1) => true,
-                    Some(_) => return Err(super::wrong_arguments("regexp_instr: return_option must be 1 or 0.")),
+                    Some(_) => {
+                        return Err(super::wrong_arguments(
+                            "regexp_instr: return_option must be 1 or 0.",
+                        ));
+                    }
                     None => return Ok(Value::Null),
                 }
             } else {
@@ -276,13 +297,13 @@ fn expand(replacement: &str, found: &regex::Captures<'_>, out: &mut String) -> R
                         out.push_str(found.get(group).map_or("", |m| m.as_str()));
                     }
                     Some(_) => {
-                        return Err(error(3686, "Index out of bounds in regular expression search."));
+                        return Err(error(
+                            3686,
+                            "Index out of bounds in regular expression search.",
+                        ));
                     }
                     None => {
-                        return Err(error(
-                            3887,
-                            "A capture group has an invalid name.",
-                        ));
+                        return Err(error(3887, "A capture group has an invalid name."));
                     }
                 }
             }

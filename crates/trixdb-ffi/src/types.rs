@@ -104,7 +104,9 @@ impl SqlTypeTag {
             DataType::Decimal { .. } => Self::Decimal,
             DataType::Int64 | DataType::Year => Self::Int64,
             DataType::Float64 | DataType::Float32 => Self::Float64,
-            DataType::Varchar { .. } | DataType::Text { .. } | DataType::Set { .. } => Self::Varchar,
+            DataType::Varchar { .. } | DataType::Text { .. } | DataType::Set { .. } => {
+                Self::Varchar
+            }
             DataType::Timestamp { .. } => Self::Timestamp,
             DataType::Bytes | DataType::Geometry { .. } => Self::Bytes,
             DataType::Bool => Self::Bool,

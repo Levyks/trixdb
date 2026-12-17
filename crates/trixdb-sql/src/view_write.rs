@@ -197,10 +197,10 @@ impl ViewRowSource for Matched {
                     let mut new = old.clone();
                     for (column, value) in assigned.iter().zip(values) {
                         new[*column] = coerce_column(
-                        value,
-                        &self.view.columns[*column],
-                        ctx.slots.and_then(|slots| slots.env.as_deref()),
-                    )?;
+                            value,
+                            &self.view.columns[*column],
+                            ctx.slots.and_then(|slots| slots.env.as_deref()),
+                        )?;
                     }
                     Some(new)
                 } else {

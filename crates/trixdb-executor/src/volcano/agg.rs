@@ -241,8 +241,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
         // Single exact-integer / exact-string key specializations: typed map
         // plus a separate NULL slot, no per-row key vector, coercion or Value
         // hashing on hot GROUP BY paths (P3.2 / Goal 3).
-        let single_int_key =
-            self.group_exprs.len() == 1 && self.key_domains[0] == KeyDomain::INT;
+        let single_int_key = self.group_exprs.len() == 1 && self.key_domains[0] == KeyDomain::INT;
         let single_str_key = !single_int_key
             && self.group_exprs.len() == 1
             && self.key_domains[0] == KeyDomain::Opaque
@@ -1177,8 +1176,11 @@ impl<E: VolcanoExpr> AggState<E> {
             },
             AggregateFunc::MySql(..) => match (&self.mysql, &self.ordered) {
                 (Some(state), Some(ordered)) => {
-                    let parts: Vec<&Value> =
-                        ordered.sorted().into_iter().map(|(_, value)| value).collect();
+                    let parts: Vec<&Value> = ordered
+                        .sorted()
+                        .into_iter()
+                        .map(|(_, value)| value)
+                        .collect();
                     state.joined(&parts, &ordered.spec.separator)?
                 }
                 (Some(state), None) => state.finish()?,

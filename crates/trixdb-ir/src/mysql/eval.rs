@@ -12,8 +12,8 @@ use super::func::{Call, Func};
 use super::json::Json;
 use super::temporal::Fields;
 use super::{Class, Env, SqlModes, Ty, error, store};
-use crate::expr::{ExprList, ExprRef};
 use crate::EvalCtx;
+use crate::expr::{ExprList, ExprRef};
 
 type Result<T> = std::result::Result<T, DbError>;
 
@@ -138,7 +138,10 @@ impl<'a> Args<'a> {
     fn numbered(&self, mode: CompareMode, at: usize) -> Result<(Value, Ty)> {
         let ty = self.ty(at);
         if matches!(ty.class, Class::Enum | Class::Set)
-            && matches!(mode, CompareMode::Int | CompareMode::Decimal | CompareMode::Real)
+            && matches!(
+                mode,
+                CompareMode::Int | CompareMode::Decimal | CompareMode::Real
+            )
         {
             let number = self.member_number(at)?;
             return Ok((
@@ -196,17 +199,18 @@ pub(super) fn out_of_range(kind: &str, shown: &str) -> DbError {
 /// How an expression reads in a message.
 fn shown(args: &Args<'_>, operator: &str) -> String {
     let one = |at: usize| {
-        args.expr(at).map_or(String::new(), |expr| match expr.node() {
-            crate::expr::ExprKind::Literal(value) => {
-                let text = convert::to_text(value, &Ty::of_value(value));
-                match (value, text) {
-                    (Value::Varchar(_), Some(text)) => format!("'{text}'"),
-                    (_, Some(text)) => text,
-                    (_, None) => "NULL".to_string(),
+        args.expr(at)
+            .map_or(String::new(), |expr| match expr.node() {
+                crate::expr::ExprKind::Literal(value) => {
+                    let text = convert::to_text(value, &Ty::of_value(value));
+                    match (value, text) {
+                        (Value::Varchar(_), Some(text)) => format!("'{text}'"),
+                        (_, Some(text)) => text,
+                        (_, None) => "NULL".to_string(),
+                    }
                 }
-            }
-            _ => "?".to_string(),
-        })
+                _ => "?".to_string(),
+            })
     };
     if args.len() == 1 {
         format!("{operator}({})", one(0))
@@ -226,7 +230,11 @@ fn checked_int(args: &Args<'_>, value: Option<Int>, operator: &str) -> Result<Va
     match value.filter(|value| range.contains(value)) {
         Some(value) => Ok(int_value(value)),
         None => Err(out_of_range(
-            if unsigned { "BIGINT UNSIGNED" } else { "BIGINT" },
+            if unsigned {
+                "BIGINT UNSIGNED"
+            } else {
+                "BIGINT"
+            },
             &shown(args, operator),
         )),
     }
@@ -455,7 +463,11 @@ fn round(func: Func, args: &Args<'_>) -> Result<Value> {
                 return Ok(Value::Null);
             };
             let unit = 10f64.powi(places.abs());
-            let scaled = if places < 0 { value / unit } else { value * unit };
+            let scaled = if places < 0 {
+                value / unit
+            } else {
+                value * unit
+            };
             if !scaled.is_finite() {
                 return Ok(Value::Float64(value));
             }
@@ -464,7 +476,11 @@ fn round(func: Func, args: &Args<'_>) -> Result<Value> {
             } else {
                 scaled.round_ties_even()
             };
-            Value::Float64(if places < 0 { whole * unit } else { whole / unit })
+            Value::Float64(if places < 0 {
+                whole * unit
+            } else {
+                whole / unit
+            })
         }
     })
 }
@@ -566,10 +582,15 @@ fn conv(args: &Args<'_>) -> Result<Value> {
     }
     let value = if from < 0 {
         let limit = value.min(1 << 63) as i128;
-        let signed = if negative { -limit } else { limit.min(i64::MAX.into()) };
+        let signed = if negative {
+            -limit
+        } else {
+            limit.min(i64::MAX.into())
+        };
         signed as i64 as u64
     } else if value > u128::from(u64::MAX) {
-        args.env.warn(1292, format!("Truncated incorrect DECIMAL value: '{text}'"))?;
+        args.env
+            .warn(1292, format!("Truncated incorrect DECIMAL value: '{text}'"))?;
         u64::MAX
     } else if negative {
         (value as u64).wrapping_neg()
@@ -696,7 +717,11 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
                     _ => {}
                 }
             }
-            if unknown { Value::Null } else { Value::Bool(negated) }
+            if unknown {
+                Value::Null
+            } else {
+                Value::Bool(negated)
+            }
         }
         Like {
             negated,
@@ -797,7 +822,10 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
                 return Ok(Value::Int64(0));
             }
             let types: Vec<Ty> = (0..args.len()).map(|at| args.ty(at)).collect();
-            let mode = if types.iter().all(|ty| ty.is_textual() || ty.class == Class::Null) {
+            let mode = if types
+                .iter()
+                .all(|ty| ty.is_textual() || ty.class == Class::Null)
+            {
                 let (collation, _) = super::compare::aggregate_collation(
                     "field",
                     &types,
@@ -901,9 +929,9 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
         Rand if args.len() == 0 => Value::Float64(super::crypto::random_unit()),
         Rand => {
             let seed = args.int(0)?.unwrap_or(0) as i64;
-            let constant = args.expr(0).is_some_and(|expr| {
-                matches!(expr.node(), crate::expr::ExprKind::Literal(_))
-            });
+            let constant = args
+                .expr(0)
+                .is_some_and(|expr| matches!(expr.node(), crate::expr::ExprKind::Literal(_)));
             if !constant {
                 return Ok(Value::Float64(SeededRandom::new(seed).next()));
             }
@@ -926,7 +954,9 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
                 .map_or(Value::Null, |value| args.out(in_base(value as u64, base)))
         }
         BitCount => {
-            if args.ty(0).is_binary_text() && !convert::is_number_like_bytes(&args.value(0)?, &args.ty(0)) {
+            if args.ty(0).is_binary_text()
+                && !convert::is_number_like_bytes(&args.value(0)?, &args.ty(0))
+            {
                 args.bytes(0)?.map_or(Value::Null, |bytes| {
                     Value::Int64(bytes.iter().map(|byte| i64::from(byte.count_ones())).sum())
                 })
@@ -1002,14 +1032,41 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             id.map_or(Value::Null, int_value)
         }
         Match(_) => {
-            return Err(error(1191, "Can't find FULLTEXT index matching the column list"));
+            return Err(error(
+                1191,
+                "Can't find FULLTEXT index matching the column list",
+            ));
         }
-        JsonArray | JsonObject | JsonQuote | JsonUnquote | JsonExtract | JsonValid | JsonType
-        | JsonDepth | JsonLength | JsonKeys | JsonContains | JsonContainsPath | JsonOverlaps
-        | JsonSearch | JsonSet | JsonInsert | JsonReplace | JsonRemove | JsonArrayAppend
-        | JsonArrayInsert | JsonMergePreserve | JsonMergePatch | JsonPretty | JsonStorageSize
-        | JsonStorageFree | JsonSchemaValid | JsonSchemaValidationReport | JsonValue
-        | MemberOf | CastJson => super::json_funcs::call(func, args)?,
+        JsonArray
+        | JsonObject
+        | JsonQuote
+        | JsonUnquote
+        | JsonExtract
+        | JsonValid
+        | JsonType
+        | JsonDepth
+        | JsonLength
+        | JsonKeys
+        | JsonContains
+        | JsonContainsPath
+        | JsonOverlaps
+        | JsonSearch
+        | JsonSet
+        | JsonInsert
+        | JsonReplace
+        | JsonRemove
+        | JsonArrayAppend
+        | JsonArrayInsert
+        | JsonMergePreserve
+        | JsonMergePatch
+        | JsonPretty
+        | JsonStorageSize
+        | JsonStorageFree
+        | JsonSchemaValid
+        | JsonSchemaValidationReport
+        | JsonValue
+        | MemberOf
+        | CastJson => super::json_funcs::call(func, args)?,
         RegexpLike(_) | RegexpInstr | RegexpReplace | RegexpSubstr => {
             super::regex::call(func, args)?
         }
@@ -1020,13 +1077,55 @@ fn evaluate(func: Func, args: &Args<'_>) -> Result<Value> {
             super::crypto::call(func, args)?
         }
         Geo(geo) => super::geometry::call(geo, args)?,
-        Now | UtcNow | SysDate | CurDate | UtcDate | CurTime | UtcTime | DateAdd { .. }
-        | DateDiff | TimestampDiff(_) | Extract(_) | Date | Time | Timestamp | Year | Month
-        | Day | Hour | Minute | Second | Microsecond | Quarter | DayName | MonthName
-        | DayOfWeek | WeekDay | DayOfYear | Week | WeekOfYear | YearWeek | LastDay | ToDays
-        | ToSeconds | FromDays | MakeDate | MakeTime | SecToTime | TimeToSec | AddTime { .. }
-        | TimeDiff | PeriodAdd | PeriodDiff | UnixTimestamp | FromUnixtime | ConvertTz
-        | DateFormat | TimeFormat | StrToDate | GetFormat => super::times::call(func, args)?,
+        Now
+        | UtcNow
+        | SysDate
+        | CurDate
+        | UtcDate
+        | CurTime
+        | UtcTime
+        | DateAdd { .. }
+        | DateDiff
+        | TimestampDiff(_)
+        | Extract(_)
+        | Date
+        | Time
+        | Timestamp
+        | Year
+        | Month
+        | Day
+        | Hour
+        | Minute
+        | Second
+        | Microsecond
+        | Quarter
+        | DayName
+        | MonthName
+        | DayOfWeek
+        | WeekDay
+        | DayOfYear
+        | Week
+        | WeekOfYear
+        | YearWeek
+        | LastDay
+        | ToDays
+        | ToSeconds
+        | FromDays
+        | MakeDate
+        | MakeTime
+        | SecToTime
+        | TimeToSec
+        | AddTime { .. }
+        | TimeDiff
+        | PeriodAdd
+        | PeriodDiff
+        | UnixTimestamp
+        | FromUnixtime
+        | ConvertTz
+        | DateFormat
+        | TimeFormat
+        | StrToDate
+        | GetFormat => super::times::call(func, args)?,
         _ => super::strings::call(func, args)?,
     })
 }

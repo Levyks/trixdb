@@ -78,10 +78,7 @@ fn is_constant(expr: &BoundExpr) -> bool {
 }
 
 /// `@name` and `@@name`. MySQL reads no other bare name as a session value.
-pub fn identifier<H: LowerHost + ?Sized>(
-    host: &mut H,
-    name: &str,
-) -> Result<Option<BoundExpr>> {
+pub fn identifier<H: LowerHost + ?Sized>(host: &mut H, name: &str) -> Result<Option<BoundExpr>> {
     if let Some(variable) = name.strip_prefix("@@") {
         return host.system_variable(variable).map(|value| {
             let literal = BoundExpr::literal(value);
@@ -451,7 +448,9 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             Op::Spaceship => return self.compare(left, None, right),
             Op::Assignment => {
                 let Some(name) = variable_name(left) else {
-                    return Err(DbError::Syntax("only a user variable can be assigned".into()));
+                    return Err(DbError::Syntax(
+                        "only a user variable can be assigned".into(),
+                    ));
                 };
                 let value = self.bind(right)?;
                 let target = BoundExpr::literal(Value::Varchar(name.to_lowercase()));
@@ -546,12 +545,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
     }
 
     /// Rows compare column by column, the first difference deciding.
-    fn compare_rows(
-        &mut self,
-        a: &[Expr],
-        op: Option<CompareOp>,
-        b: &[Expr],
-    ) -> Result<BoundExpr> {
+    fn compare_rows(&mut self, a: &[Expr], op: Option<CompareOp>, b: &[Expr]) -> Result<BoundExpr> {
         let pairs = a.iter().zip(b);
         let join = |parts: Vec<BoundExpr>, by: BinaryOp| {
             parts
@@ -647,8 +641,10 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             } else {
                 (&*a, &mut *b)
             };
-            if matches!(column.node(), ExprKind::Column { .. } | ExprKind::Outer { .. })
-                && matches!(slot.node(), ExprKind::BindSlot { .. })
+            if matches!(
+                column.node(),
+                ExprKind::Column { .. } | ExprKind::Outer { .. }
+            ) && matches!(slot.node(), ExprKind::BindSlot { .. })
                 && !matches!(
                     ty(column).class,
                     Class::Enum | Class::Set | Class::Json | Class::Geometry | Class::Bit
@@ -673,9 +669,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         }
         let same = x.class == y.class;
         Ok(match x.class {
-            Class::Double | Class::Float => {
-                same || exact(b, &y) && constant(b).is_some()
-            }
+            Class::Double | Class::Float => same || exact(b, &y) && constant(b).is_some(),
             Class::Date | Class::DateTime => {
                 matches!(y.class, Class::Date | Class::DateTime)
                     && a.data_type().is_temporal()
@@ -694,8 +688,7 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 if x.is_binary_text() || y.is_binary_text() {
                     return Ok(x.is_binary_text() && y.is_binary_text());
                 }
-                let (collation, _) =
-                    aggregate_collation(name, &[x, y], self.connection(), true)?;
+                let (collation, _) = aggregate_collation(name, &[x, y], self.connection(), true)?;
                 x.collation == collation && y.collation == collation
             }
             _ => false,
@@ -730,11 +723,10 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 Class::Int | Class::Year | Class::Decimal,
                 Value::Int64(_) | Value::Decimal(_) | Value::Float64(_),
             ) => Some(value),
-            (Class::Double | Class::Float, Value::Int64(_) | Value::Decimal(_) | Value::Float64(_))
-                if of.class == Class::Double || with.class != Class::Decimal =>
-            {
-                Some(value)
-            }
+            (
+                Class::Double | Class::Float,
+                Value::Int64(_) | Value::Decimal(_) | Value::Float64(_),
+            ) if of.class == Class::Double || with.class != Class::Decimal => Some(value),
             (Class::Int | Class::Decimal, Value::Varchar(text)) => {
                 // A clean number in quotes means the number.
                 let plain = !text.is_empty()
@@ -751,7 +743,11 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             (Class::Date | Class::DateTime, Value::Varchar(text))
                 if column.data_type().is_temporal() =>
             {
-                let kind = if of.class == Class::Date { "DATE" } else { "DATETIME" };
+                let kind = if of.class == Class::Date {
+                    "DATE"
+                } else {
+                    "DATETIME"
+                };
                 let refused = || my(1525, format!("Incorrect {kind} value: '{text}'"));
                 let parsed = temporal::parse_datetime(text).ok_or_else(refused)?;
                 let fields = parsed.fields;
@@ -897,12 +893,8 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         negated: bool,
     ) -> Result<BoundExpr> {
         let (text, pattern) = (self.bind(expr)?, self.bind(pattern)?);
-        let (collation, _) = aggregate_collation(
-            "like",
-            &[ty(&text), ty(&pattern)],
-            self.connection(),
-            true,
-        )?;
+        let (collation, _) =
+            aggregate_collation("like", &[ty(&text), ty(&pattern)], self.connection(), true)?;
         let default = !self.settings().modes.has(SqlModes::NO_BACKSLASH_ESCAPES);
         let escape = match escape {
             None => default.then_some('\\'),
@@ -1025,7 +1017,13 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         }
         // `CAST(x AS BINARY)` without a length keeps the bytes.
         if target.is_binary_text() && from.is_binary_text() && target.len == u32::MAX {
-            return Ok(typed(expr, Ty { len: from.len, ..target }));
+            return Ok(typed(
+                expr,
+                Ty {
+                    len: from.len,
+                    ..target
+                },
+            ));
         }
         Ok(call(Func::Cast, target, vec![expr]))
     }
@@ -1038,18 +1036,12 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 digits @ 0..=6 => Ok(digits as u8),
                 digits => Err(my(
                     1426,
-                    format!(
-                        "Too-big precision {digits} specified for 'CAST'. Maximum is 6."
-                    ),
+                    format!("Too-big precision {digits} specified for 'CAST'. Maximum is 6."),
                 )),
             }
         };
         let text = |collation: CollationId, len: Option<u32>| {
-            Ty::text(
-                len.unwrap_or(from.len),
-                collation,
-                coercibility::IMPLICIT,
-            )
+            Ty::text(len.unwrap_or(from.len), collation, coercibility::IMPLICIT)
         };
         Ok(match data_type {
             AstDataType::Signed | AstDataType::SignedInteger => Ty::INT,
@@ -1064,15 +1056,15 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 if scale > 30 {
                     return Err(my(
                         1425,
-                        format!("Too big scale {scale} specified for column 'cast'. Maximum is 30."),
+                        format!(
+                            "Too big scale {scale} specified for column 'cast'. Maximum is 30."
+                        ),
                     ));
                 }
                 if digits > 65 {
                     return Err(my(
                         1426,
-                        format!(
-                            "Too-big precision {digits} specified for 'cast'. Maximum is 65."
-                        ),
+                        format!("Too-big precision {digits} specified for 'cast'. Maximum is 65."),
                     ));
                 }
                 if scale < 0 || scale as u64 > digits {
@@ -1085,7 +1077,10 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             }
             AstDataType::Float(info) => match info {
                 Info::Precision(digits) if *digits > 53 => {
-                    return Err(my(1426, format!("Too-big precision {digits} specified for 'CAST'. Maximum is 53.")));
+                    return Err(my(
+                        1426,
+                        format!("Too-big precision {digits} specified for 'CAST'. Maximum is 53."),
+                    ));
                 }
                 Info::Precision(digits) if *digits > 24 => Ty::DOUBLE,
                 _ => Ty {
@@ -1296,7 +1291,9 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         {
             let decimals = text
                 .split_once('.')
-                .map_or(0, |(_, rest)| rest.bytes().take_while(u8::is_ascii_digit).count())
+                .map_or(0, |(_, rest)| {
+                    rest.bytes().take_while(u8::is_ascii_digit).count()
+                })
                 .min(6) as u8;
             let narrowed = match resolved.ty.class {
                 Class::Time => Ty::time(decimals),
@@ -1316,7 +1313,9 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 | "SYSDATE" | "CURTIME" | "CURRENT_TIME" | "UTC_TIME",
                 0 | 1,
             ) => {
-                let digits = args.first().map_or(Ok(0), |digits| clock_digits(digits, name))?;
+                let digits = args
+                    .first()
+                    .map_or(Ok(0), |digits| clock_digits(digits, name))?;
                 let (func, ty) = match name {
                     "UTC_TIMESTAMP" => (Func::UtcNow, Ty::datetime(digits)),
                     "SYSDATE" => (Func::SysDate, Ty::datetime(digits)),
@@ -1634,7 +1633,11 @@ fn number(text: &str) -> Result<BoundExpr> {
     let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
     let value = match trixdb_core::numeric::parse_exact_decimal(text.trim_end_matches('.')) {
         Ok(value) => value,
-        Err(_) => return Ok(BoundExpr::literal(Value::Float64(text.parse().unwrap_or(0.0)))),
+        Err(_) => {
+            return Ok(BoundExpr::literal(Value::Float64(
+                text.parse().unwrap_or(0.0),
+            )));
+        }
     };
     let scale = fraction.len().min(30) as u8;
     let whole = whole.trim_start_matches('0').len() as u32;

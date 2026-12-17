@@ -233,8 +233,7 @@ fn assignment(parser: &mut Parser) -> Result<(Target, Option<Expr>), ParserError
             ))),
         }
     };
-    let text =
-        |text: String| Expr::value(sqlparser::ast::Value::SingleQuotedString(text));
+    let text = |text: String| Expr::value(sqlparser::ast::Value::SingleQuotedString(text));
     let follows_name = |parser: &Parser| {
         !matches!(
             parser.peek_nth_token_ref(1).token,
@@ -251,8 +250,10 @@ fn assignment(parser: &mut Parser) -> Result<(Target, Option<Expr>), ParserError
         };
         return Ok((Target::Names(collation), charset.map(text)));
     }
-    if matches!(word(parser).as_deref(), Some("CHARSET" | "CHARACTER" | "CHAR"))
-        && follows_name(parser)
+    if matches!(
+        word(parser).as_deref(),
+        Some("CHARSET" | "CHARACTER" | "CHAR")
+    ) && follows_name(parser)
     {
         if !eat(parser, "CHARSET") {
             parser.next_token();

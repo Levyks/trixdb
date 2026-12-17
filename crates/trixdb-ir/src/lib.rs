@@ -286,9 +286,9 @@ impl RuntimeSlot {
     /// Return the SQL data type produced by evaluating this slot.
     pub fn data_type(&self) -> DataType {
         match self {
-            Self::User
-            | Self::CurrentSchema
-            | Self::SessionTimeZone => DataType::Varchar { max_len: None },
+            Self::User | Self::CurrentSchema | Self::SessionTimeZone => {
+                DataType::Varchar { max_len: None }
+            }
             Self::UserId
             | Self::TimeZoneMinutes
             | Self::LastInsertId

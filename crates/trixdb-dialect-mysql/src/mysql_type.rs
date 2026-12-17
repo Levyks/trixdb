@@ -124,8 +124,10 @@ pub fn declared_type(ast: &Ast) -> Option<String> {
                 ("bit", []) => "bit(1)".into(),
                 ("nchar", [n]) => format!("char({n})"),
                 ("nchar", []) => "char(1)".into(),
-                ("tinytext" | "mediumtext" | "longtext" | "tinyblob" | "mediumblob"
-                | "longblob", _) => name,
+                (
+                    "tinytext" | "mediumtext" | "longtext" | "tinyblob" | "mediumblob" | "longblob",
+                    _,
+                ) => name,
                 ("geometrycollection", _) => "geomcollection".into(),
                 _ if GeometryShape::from_name(&name).is_some() => name,
                 _ => return None,

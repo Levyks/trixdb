@@ -138,7 +138,9 @@ pub fn bytes_text(bytes: &[u8]) -> String {
 }
 
 fn bits_value(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0, |value, byte| value << 8 | u64::from(*byte))
+    bytes
+        .iter()
+        .fold(0, |value, byte| value << 8 | u64::from(*byte))
 }
 
 /// Whether a binary literal stands for a number: hexadecimal and bit literals
@@ -342,9 +344,7 @@ pub fn to_decimal(value: &Value, ty: &Ty, env: &Env) -> Result<Option<Decimal>> 
             None => Decimal::ZERO,
         },
         Value::Varchar(text) => return text_to_decimal(text, env).map(Some),
-        Value::Bytes(bytes) if is_number_like_bytes(value, ty) => {
-            Decimal::from(bits_value(bytes))
-        }
+        Value::Bytes(bytes) if is_number_like_bytes(value, ty) => Decimal::from(bits_value(bytes)),
         Value::Bytes(bytes) => return text_to_decimal(&bytes_text(bytes), env).map(Some),
         _ => match fields(value, ty) {
             Some(f) => {
@@ -466,12 +466,7 @@ impl DateRules {
 }
 
 /// A value read as a date or datetime; `None` with a warning when it is none.
-pub fn to_datetime(
-    value: &Value,
-    ty: &Ty,
-    rules: DateRules,
-    env: &Env,
-) -> Result<Option<Fields>> {
+pub fn to_datetime(value: &Value, ty: &Ty, rules: DateRules, env: &Env) -> Result<Option<Fields>> {
     let incorrect = |text: &str| -> Result<Option<Fields>> {
         env.warn(1292, format!("Incorrect datetime value: '{}'", shown(text)))?;
         Ok(None)
@@ -561,15 +556,13 @@ pub fn to_time(value: &Value, ty: &Ty, env: &Env) -> Result<Option<Fields>> {
     match value {
         Value::Null => Ok(None),
         Value::Time(_) => Ok(fields(value, ty)),
-        Value::Timestamp(_) | Value::TimestampTz { .. } => {
-            Ok(fields(value, ty).map(|f| Fields {
-                kind: Kind::Time,
-                year: 0,
-                month: 0,
-                day: 0,
-                ..f
-            }))
-        }
+        Value::Timestamp(_) | Value::TimestampTz { .. } => Ok(fields(value, ty).map(|f| Fields {
+            kind: Kind::Time,
+            year: 0,
+            month: 0,
+            day: 0,
+            ..f
+        })),
         Value::Varchar(text) if ty.class == Class::Json => {
             match Json::parse(text).ok().map(Json::into_text) {
                 Some(text) => from_text(&text),

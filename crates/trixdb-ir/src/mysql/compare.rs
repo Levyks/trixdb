@@ -173,8 +173,7 @@ fn number_mode<'a>(types: impl Iterator<Item = &'a Ty>) -> CompareMode {
             Class::Decimal if mode == CompareMode::Int => mode = CompareMode::Decimal,
             Class::Decimal => {}
             // A hexadecimal literal is a number beside one.
-            Class::Str
-                if ty.is_binary_text() && ty.coercibility == coercibility::LITERAL => {}
+            Class::Str if ty.is_binary_text() && ty.coercibility == coercibility::LITERAL => {}
             _ => return CompareMode::Real,
         }
     }
@@ -229,7 +228,10 @@ pub fn compare(
     };
     Ok(match mode {
         CompareMode::Int => {
-            let (a, b) = (convert::to_int(a, a_ty, env)?, convert::to_int(b, b_ty, env)?);
+            let (a, b) = (
+                convert::to_int(a, a_ty, env)?,
+                convert::to_int(b, b_ty, env)?,
+            );
             a.zip(b).map(|(a, b)| a.cmp(&b))
         }
         CompareMode::Decimal => {
@@ -278,12 +280,16 @@ fn instant(value: &Value, ty: &Ty, other: &Ty, env: &Env) -> Result<Option<Field
         };
         if parsed.offset.is_none() {
             if parsed.truncated {
-                env.warn(1292, format!("Truncated incorrect datetime value: '{text}'"))?;
+                env.warn(
+                    1292,
+                    format!("Truncated incorrect datetime value: '{text}'"),
+                )?;
             }
             return Ok(Some(parsed.fields));
         }
     }
-    Ok(convert::to_datetime(value, ty, DateRules::fuzzy(), env)?.map(|f| f.as_datetime(env.today())))
+    Ok(convert::to_datetime(value, ty, DateRules::fuzzy(), env)?
+        .map(|f| f.as_datetime(env.today())))
 }
 
 pub fn compare_texts(
@@ -377,9 +383,8 @@ mod tests {
 
     #[test]
     fn the_stronger_collation_wins() {
-        let text = |name: &str, strength| {
-            Ty::text(1, CollationId::from_name(name).unwrap(), strength)
-        };
+        let text =
+            |name: &str, strength| Ty::text(1, CollationId::from_name(name).unwrap(), strength);
         let choose = |a: Ty, b: Ty| aggregate_collation("=", &[a, b], DEFAULT, true);
         let column = text("utf8mb4_general_ci", 2);
         assert_eq!(

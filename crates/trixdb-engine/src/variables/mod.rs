@@ -176,9 +176,7 @@ impl Variable {
     /// The text `SHOW VARIABLES` prints for `value`.
     fn print(&self, value: &Value) -> String {
         match (self.kind, value) {
-            (Kind::Bool, Value::Int64(flag)) => {
-                if *flag == 0 { "OFF" } else { "ON" }.to_string()
-            }
+            (Kind::Bool, Value::Int64(flag)) => if *flag == 0 { "OFF" } else { "ON" }.to_string(),
             (_, Value::Null) => String::new(),
             (_, other) => shown(other),
         }
@@ -382,9 +380,7 @@ impl Variables {
                 .results
                 .map_or(Value::Null, |charset| text(charset.name())),
             "timestamp" => {
-                let micros = self
-                    .clock
-                    .unwrap_or_else(trixdb_core::datetime::now_micros);
+                let micros = self.clock.unwrap_or_else(trixdb_core::datetime::now_micros);
                 trixdb_core::numeric::parse_exact_decimal(&format!(
                     "{}.{:06}",
                     micros.div_euclid(1_000_000),
@@ -413,9 +409,7 @@ impl Variables {
         match (scope, variable.scope) {
             (Some(VariableScope::Session), Scope::Global) => Err(misplaced("GLOBAL")),
             (Some(VariableScope::Global), Scope::Session) => Err(misplaced("SESSION")),
-            (Some(VariableScope::Global), _) | (_, Scope::Global) => {
-                Ok(self.globals.get(variable))
-            }
+            (Some(VariableScope::Global), _) | (_, Scope::Global) => Ok(self.globals.get(variable)),
             _ => Ok(self.session_value(variable)),
         }
     }
@@ -672,8 +666,9 @@ impl Variables {
 
 fn sql_modes(variable: &Variable, value: &Value, diagnostics: &Diagnostics) -> Result<SqlModes> {
     let modes = match value {
-        Value::Varchar(text) => SqlModes::parse(text)
-            .map_err(|part| variable.refused(&Value::Varchar(part)))?,
+        Value::Varchar(text) => {
+            SqlModes::parse(text).map_err(|part| variable.refused(&Value::Varchar(part)))?
+        }
         Value::Int64(bits) => {
             SqlModes::from_bits(*bits as u64).ok_or_else(|| variable.refused(value))?
         }
@@ -822,7 +817,10 @@ mod tests {
             1621
         );
         assert_eq!(code(set(&mut v, "autocommit", Value::Int64(2))), 1231);
-        assert_eq!(code(set(&mut v, "div_precision_increment", text("a"))), 1232);
+        assert_eq!(
+            code(set(&mut v, "div_precision_increment", text("a"))),
+            1232
+        );
         assert_eq!(code(set(&mut v, "sql_mode", text("bogus"))), 1231);
         assert_eq!(
             set(&mut v, "div_precision_increment", Value::Int64(50)).unwrap(),

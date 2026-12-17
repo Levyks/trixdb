@@ -59,8 +59,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
     reject_reserved_markers(sql, dialect)?;
     let scanned = scan_statement(sql, dialect, &crate::binds::RULES)?;
     if !modes.has(SqlModes::IGNORE_SPACE)
-        && let Some((name, star)) =
-            loose_call(scanned.tokens.iter().map(|token| &token.token))
+        && let Some((name, star)) = loose_call(scanned.tokens.iter().map(|token| &token.token))
     {
         return Err(if star {
             DbError::Syntax(format!("`{name}` must touch its parenthesis"))

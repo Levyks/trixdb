@@ -358,14 +358,63 @@ impl Func {
                 Produces::NeverNull
             }
             Coalesce | IfNull => Produces::NullFromAll,
-            Typed | LocalTime | Add | Sub | Mul | Neg | BitAnd | BitOr | BitXor | BitNot | ShiftLeft
-            | ShiftRight | Truth | Not | Xor | Compare(..) | Between { .. } | In { .. }
-            | Like { .. } | LikeEscape { .. } | RegexpLike(_) | RegexpInstr | If
-            | Greatest(_) | Least(_) | Abs | Ceil | Floor | Round | Truncate | Sign | Degrees
-            | Radians | Crc32 | BitCount | Ascii | Ord | CharLength | Length | BitLength
-            | Locate | Strcmp(_) | FindInSet | MakeSet | UncompressedLength | IsIpv4 | IsIpv6
-            | IsIpv4Compat | IsIpv4Mapped | FromDays | PeriodAdd | PeriodDiff | UnixTimestamp
-            | JsonOverlaps | MemberOf | AnyValue | SetInsertId => Produces::NullFromAny,
+            Typed
+            | LocalTime
+            | Add
+            | Sub
+            | Mul
+            | Neg
+            | BitAnd
+            | BitOr
+            | BitXor
+            | BitNot
+            | ShiftLeft
+            | ShiftRight
+            | Truth
+            | Not
+            | Xor
+            | Compare(..)
+            | Between { .. }
+            | In { .. }
+            | Like { .. }
+            | LikeEscape { .. }
+            | RegexpLike(_)
+            | RegexpInstr
+            | If
+            | Greatest(_)
+            | Least(_)
+            | Abs
+            | Ceil
+            | Floor
+            | Round
+            | Truncate
+            | Sign
+            | Degrees
+            | Radians
+            | Crc32
+            | BitCount
+            | Ascii
+            | Ord
+            | CharLength
+            | Length
+            | BitLength
+            | Locate
+            | Strcmp(_)
+            | FindInSet
+            | MakeSet
+            | UncompressedLength
+            | IsIpv4
+            | IsIpv6
+            | IsIpv4Compat
+            | IsIpv4Mapped
+            | FromDays
+            | PeriodAdd
+            | PeriodDiff
+            | UnixTimestamp
+            | JsonOverlaps
+            | MemberOf
+            | AnyValue
+            | SetInsertId => Produces::NullFromAny,
             _ => Produces::Nullable,
         }
     }
@@ -835,10 +884,28 @@ pub fn result_type(
                 }
             }
         }
-        Truth | Not | Xor | Compare(..) | NullSafeEqual(_) | Between { .. } | In { .. }
-        | Like { .. } | LikeEscape { .. } | IsNull | RegexpLike(_) | JsonValid | JsonContains
-        | JsonContainsPath | JsonOverlaps | JsonSchemaValid | MemberOf | IsUuid | IsIpv4
-        | IsIpv6 | IsIpv4Compat | IsIpv4Mapped => Ty::BOOL,
+        Truth
+        | Not
+        | Xor
+        | Compare(..)
+        | NullSafeEqual(_)
+        | Between { .. }
+        | In { .. }
+        | Like { .. }
+        | LikeEscape { .. }
+        | IsNull
+        | RegexpLike(_)
+        | JsonValid
+        | JsonContains
+        | JsonContainsPath
+        | JsonOverlaps
+        | JsonSchemaValid
+        | MemberOf
+        | IsUuid
+        | IsIpv4
+        | IsIpv6
+        | IsIpv4Compat
+        | IsIpv4Mapped => Ty::BOOL,
         If => common_type(&types[1..], connection, "if")?,
         IfNull | Coalesce => common_type(types, connection, &name.to_ascii_lowercase())?,
         NullIf(_) => match arg(0) {
@@ -851,18 +918,23 @@ pub fn result_type(
         | PasswordStrength | DateDiff | TimestampDiff(_) | Extract(_) | Month | Day | Hour
         | Minute | Second | Microsecond | Quarter | DayOfWeek | WeekDay | DayOfYear | Week
         | WeekOfYear | YearWeek | ToDays | TimeToSec | PeriodAdd | PeriodDiff | JsonDepth
-        | JsonLength | JsonStorageSize | JsonStorageFree | Sleep | Benchmark => Ty::int(match func {
-            TimestampDiff(_) | PeriodAdd | PeriodDiff | ToSeconds | Microsecond => 21,
-            JsonDepth | JsonLength | JsonStorageSize | JsonStorageFree | RegexpInstr => 21,
-            _ => 10,
-        }),
+        | JsonLength | JsonStorageSize | JsonStorageFree | Sleep | Benchmark => {
+            Ty::int(match func {
+                TimestampDiff(_) | PeriodAdd | PeriodDiff | ToSeconds | Microsecond => 21,
+                JsonDepth | JsonLength | JsonStorageSize | JsonStorageFree | RegexpInstr => 21,
+                _ => 10,
+            })
+        }
         ToSeconds | Sign => Ty::INT,
         Year => Ty {
             unsigned: true,
             class: Class::Year,
             ..Ty::int(4)
         },
-        Elt => combined(&types[1..], types[1..].iter().map(text_width).max().unwrap_or(0))?,
+        Elt => combined(
+            &types[1..],
+            types[1..].iter().map(text_width).max().unwrap_or(0),
+        )?,
         Abs => {
             let ty = arg(0);
             match ty.class {
@@ -896,7 +968,11 @@ pub fn result_type(
         }
         Round | Truncate => {
             let ty = arg(0);
-            let places = if types.len() > 1 { constant(1) } else { Some(0) };
+            let places = if types.len() > 1 {
+                constant(1)
+            } else {
+                Some(0)
+            };
             match ty.class {
                 Class::Int | Class::Year | Class::Bit => Ty {
                     class: Class::Int,
@@ -988,10 +1064,7 @@ pub fn result_type(
             };
             combined(types, arg(0).len.max(grown))?
         }
-        Insert => combined(
-            &[arg(0), arg(3)],
-            arg(0).len.saturating_add(arg(3).len),
-        )?,
+        Insert => combined(&[arg(0), arg(3)], arg(0).len.saturating_add(arg(3).len))?,
         Hex => fresh(
             arg(0)
                 .len
@@ -1014,7 +1087,13 @@ pub fn result_type(
             })
         }
         Quote => like(0, arg(0).len.saturating_mul(2).saturating_add(2))?,
-        ExportSet => fresh(arg(1).len.max(arg(2).len).saturating_mul(64).saturating_add(63)),
+        ExportSet => fresh(
+            arg(1)
+                .len
+                .max(arg(2).len)
+                .saturating_mul(64)
+                .saturating_add(63),
+        ),
         MakeSet => combined(
             &types[1..],
             types[1..]
@@ -1023,11 +1102,7 @@ pub fn result_type(
                 .fold(types.len() as u32 - 2, u32::saturating_add),
         )?,
         ToBase64 => fresh(arg(0).len.saturating_mul(4) / 3 + 4),
-        Charset | Collation => Ty::text(
-            64,
-            CollationId::UTF8MB3_GENERAL_CI,
-            coercibility::LITERAL,
-        ),
+        Charset | Collation => Ty::text(64, CollationId::UTF8MB3_GENERAL_CI, coercibility::LITERAL),
         RegexpReplace | RegexpSubstr => {
             let first = arg(0);
             if first.is_binary_text() || arg(1).is_binary_text() {
@@ -1041,7 +1116,11 @@ pub fn result_type(
                     ),
                 ));
             }
-            let len = if func == RegexpSubstr { first.len } else { u32::MAX };
+            let len = if func == RegexpSubstr {
+                first.len
+            } else {
+                u32::MAX
+            };
             combined(&types[..2], len)?
         }
         Md5 => fresh(32),
@@ -1081,13 +1160,7 @@ pub fn result_type(
             }
         }
         Time => Ty::time(ty_fraction(&arg(0))),
-        Timestamp => Ty::datetime(
-            types
-                .iter()
-                .map(ty_fraction)
-                .max()
-                .unwrap_or(0),
-        ),
+        Timestamp => Ty::datetime(types.iter().map(ty_fraction).max().unwrap_or(0)),
         MakeTime => Ty::time(ty_fraction(&arg(2))),
         SecToTime => Ty::time(ty_fraction(&arg(0))),
         AddTime { .. } => match arg(0).class {
@@ -1097,7 +1170,11 @@ pub fn result_type(
         },
         TimeDiff => Ty::time(ty_fraction(&arg(0)).max(ty_fraction(&arg(1)))),
         UnixTimestamp => {
-            let dec = if types.is_empty() { 0 } else { ty_fraction(&arg(0)) };
+            let dec = if types.is_empty() {
+                0
+            } else {
+                ty_fraction(&arg(0))
+            };
             if dec == 0 {
                 Ty::INT
             } else {
@@ -1111,12 +1188,27 @@ pub fn result_type(
         StrToDate => Ty::datetime(6),
         GetFormat => fresh(17),
         DayName | MonthName => fresh(9),
-        JsonArray | JsonObject | JsonExtract | JsonKeys | JsonSearch | JsonSet | JsonInsert
-        | JsonReplace | JsonRemove | JsonArrayAppend | JsonArrayInsert | JsonMergePreserve
-        | JsonMergePatch | JsonSchemaValidationReport | CastJson | JsonItem => Ty::JSON,
+        JsonArray
+        | JsonObject
+        | JsonExtract
+        | JsonKeys
+        | JsonSearch
+        | JsonSet
+        | JsonInsert
+        | JsonReplace
+        | JsonRemove
+        | JsonArrayAppend
+        | JsonArrayInsert
+        | JsonMergePreserve
+        | JsonMergePatch
+        | JsonSchemaValidationReport
+        | CastJson
+        | JsonItem => Ty::JSON,
         JsonQuote | JsonUnquote | JsonPretty => Ty::text(
             u32::MAX,
-            CharsetId::UTF8MB4.default_collation().max(CollationId::UTF8MB4_BIN),
+            CharsetId::UTF8MB4
+                .default_collation()
+                .max(CollationId::UTF8MB4_BIN),
             coercibility::IMPLICIT,
         ),
         JsonType => Ty::text(17, CollationId::UTF8MB4_0900_AI_CI, coercibility::LITERAL),

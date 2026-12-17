@@ -107,7 +107,11 @@ pub fn lower<H: LowerHost + ?Sized>(
             };
             call(Func::Typed, text, vec![arg])
         } else if ty == Ty::BOOL {
-            call(Func::Add, Ty::INT, vec![arg, BoundExpr::literal(Value::Int64(0))])
+            call(
+                Func::Add,
+                Ty::INT,
+                vec![arg, BoundExpr::literal(Value::Int64(0))],
+            )
         } else {
             arg
         };

@@ -66,7 +66,9 @@ pub fn frontend_ops_static(dialect: Dialect) -> &'static dyn FrontendOps {
 }
 
 /// The frontend that reads the text of a stored definition.
-pub(crate) fn definition_ops(creation: &trixdb_catalog::CreationContext) -> &'static dyn FrontendOps {
+pub(crate) fn definition_ops(
+    creation: &trixdb_catalog::CreationContext,
+) -> &'static dyn FrontendOps {
     configured_ops(creation.dialect, false, creation.mysql.modes)
 }
 

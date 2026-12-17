@@ -689,7 +689,8 @@ impl InsertPlanSource for InsertLowering {
                 .column_index(&assignment.column)
                 .filter(|index| !table.columns[*index].hidden)
                 .ok_or_else(|| DbError::ColumnNotFound(assignment.column.clone()))?;
-            let value = trixdb_dialect_mysql::upsert::rejected_row_values(assignment.value, NEW_ROW);
+            let value =
+                trixdb_dialect_mysql::upsert::rejected_row_values(assignment.value, NEW_ROW);
             bound.push((column, binder.bind(&value, &scope)?));
         }
         settle(context, &binder);

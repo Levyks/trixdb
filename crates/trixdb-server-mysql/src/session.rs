@@ -24,12 +24,12 @@ use opensrv_mysql::{
 use rand::RngCore;
 use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use trixdb_ir::mysql::Diagnostics;
 use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_engine::cursor::FetchLimits;
 use trixdb_engine::result::{MutationResult, Outcome, SessionStatus};
+use trixdb_ir::mysql::Diagnostics;
 use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 
 use crate::convert::{ResultMode, RowEncoder, param_value, wire_error, wire_fault};

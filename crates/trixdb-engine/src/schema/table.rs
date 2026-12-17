@@ -635,7 +635,11 @@ fn load_rows(
                         .map(Value::Int64)
                         .ok_or_else(|| DbError::Internal("row id overflow".into()));
                 }
-                let value = coerce_column(cells.next().unwrap_or(Value::Null), column, mysql.as_deref())?;
+                let value = coerce_column(
+                    cells.next().unwrap_or(Value::Null),
+                    column,
+                    mysql.as_deref(),
+                )?;
                 if !column.nullable && value.is_null() {
                     return Err(DbError::NotNullViolation(
                         format!("{}.{}", table.qualified_name(), column.name).into(),

@@ -16,15 +16,20 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
         | Integer(_) | BigInt(_) | Signed | SignedInteger => DataType::Int64,
         DecimalUnsigned(info) | DecUnsigned(info) => decimal(*info)?,
         // A single precision up to 24 digits is a FLOAT.
-        Float(ExactNumberInfo::Precision(digits)) | FloatUnsigned(ExactNumberInfo::Precision(digits)) => {
-            match digits {
-                0..=24 => DataType::Float32,
-                25..=53 => DataType::Float64,
-                _ => return Err(incorrect_specifier()),
-            }
-        }
+        Float(ExactNumberInfo::Precision(digits))
+        | FloatUnsigned(ExactNumberInfo::Precision(digits)) => match digits {
+            0..=24 => DataType::Float32,
+            25..=53 => DataType::Float64,
+            _ => return Err(incorrect_specifier()),
+        },
         Float(_) | FloatUnsigned(_) | Float4 | Float32 => DataType::Float32,
-        Real | RealUnsigned | Float64 | Float8 | Double(_) | DoubleUnsigned(_) | DoublePrecision
+        Real
+        | RealUnsigned
+        | Float64
+        | Float8
+        | Double(_)
+        | DoubleUnsigned(_)
+        | DoublePrecision
         | DoublePrecisionUnsigned => DataType::Float64,
         Character(length) | Char(length) => {
             let len = character_len(*length).unwrap_or(1);
@@ -45,12 +50,23 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
             max_len: character_len(*length),
             collation: CollationId::UTF8MB3_GENERAL_CI,
         },
-        Clob(_) | CharacterLargeObject(_) | CharLargeObject(_) | Text | TinyText | MediumText
-        | LongText | String(_) => text(None),
+        Clob(_)
+        | CharacterLargeObject(_)
+        | CharLargeObject(_)
+        | Text
+        | TinyText
+        | MediumText
+        | LongText
+        | String(_) => text(None),
         Bit(bits) => match bits.unwrap_or(1) {
             bits @ 1..=64 => DataType::Bit { bits: bits as u8 },
             0 => return Err(my(3013, "Invalid size for column 'bit'.")),
-            _ => return Err(my(1439, "Display width out of range for column 'bit' (max = 64)")),
+            _ => {
+                return Err(my(
+                    1439,
+                    "Display width out of range for column 'bit' (max = 64)",
+                ));
+            }
         },
         Set(members) => {
             if members.len() > 64 {

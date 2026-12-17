@@ -103,10 +103,9 @@ impl NullabilityInput<'_> {
         match expr.node() {
             ExprKind::Literal(value) => matches!(value, Value::Null),
             ExprKind::Column { index, .. } => (self.column)(*index),
-            ExprKind::RuntimeSlot { slot, .. } => matches!(
-                slot,
-                RuntimeSlot::User | RuntimeSlot::CurrentSchema
-            ),
+            ExprKind::RuntimeSlot { slot, .. } => {
+                matches!(slot, RuntimeSlot::User | RuntimeSlot::CurrentSchema)
+            }
             ExprKind::Unary { expr, .. } => self.operands(expr),
             ExprKind::Binary { left, op, right } => match op {
                 // Division by zero is NULL; a string result may outgrow the

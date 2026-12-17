@@ -6,8 +6,8 @@
 use trixdb_core::DataType;
 
 use super::{
-    AggregateFunc, ConcatMode, ExprKind, ExprRef, ExtremumNullMode, OracleFunc,
-    ScalarFunc, TrimSide, WindowFunc,
+    AggregateFunc, ConcatMode, ExprKind, ExprRef, ExtremumNullMode, OracleFunc, ScalarFunc,
+    TrimSide, WindowFunc,
 };
 
 /// The values a parameter takes without a conversion that can fail. NULL is
@@ -132,9 +132,7 @@ impl ScalarFunc {
     pub fn effects(self) -> Effects {
         let draws_entropy = matches!(
             self,
-            Self::Oracle(OracleFunc::SysGuid)
-                | Self::UuidV4
-                | Self::UuidV7
+            Self::Oracle(OracleFunc::SysGuid) | Self::UuidV4 | Self::UuidV7
         ) || matches!(self, Self::MySql(call) if call.is_volatile());
         let can_fail = !matches!(
             self,

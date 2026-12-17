@@ -185,10 +185,7 @@ fn condition(expr: &mut Expr) {
         | Expr::AnyOp { .. }
         | Expr::AllOp { .. } => {}
         other => {
-            let value = std::mem::replace(
-                other,
-                Expr::value(sqlparser::ast::Value::Null),
-            );
+            let value = std::mem::replace(other, Expr::value(sqlparser::ast::Value::Null));
             *other = form("TRUTH", vec![value]);
         }
     }

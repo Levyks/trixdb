@@ -7,8 +7,8 @@ use sqlparser::ast::Statement;
 use trixdb_core::DbError;
 
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
-use trixdb_core::{Dialect, SqlModes};
 use trixdb_core::sqltext::skip_leading_comments;
+use trixdb_core::{Dialect, SqlModes};
 use trixdb_dialect_oracle::partition::PartitionClause;
 pub(crate) use trixdb_dialect_oracle::statement::StatementExtension;
 use trixdb_frontend_support::bind::BindLayout;
@@ -296,9 +296,7 @@ impl Frontend {
             Self::Oracle(_) => {
                 trixdb_dialect_oracle::lower::ordered_aggregate(host, function, name, scope)
             }
-            Self::MySql(..) => {
-                trixdb_dialect_mysql::aggregates::lower(host, function, name, scope)
-            }
+            Self::MySql(..) => trixdb_dialect_mysql::aggregates::lower(host, function, name, scope),
         }
     }
 

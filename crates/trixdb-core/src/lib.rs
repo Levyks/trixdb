@@ -33,11 +33,11 @@ pub use error::{
 };
 pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 pub use password::Password;
+pub use sql_mode::SqlModes;
 pub use txn_state::{
     ActiveCut, EventKind, IsolationLevel, Scope, ScopeId, StateKind, TransitionEffect,
     TransitionRow, TxnEvent, TxnState, transition_table,
 };
-pub use sql_mode::SqlModes;
 pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, GeometryShape, Row, Value};
 
 pub use number::{MAX_DIGITS, Number, NumberError, RoundingStrategy};

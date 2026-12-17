@@ -87,7 +87,11 @@ fn interval(args: &Args<'_>, at: usize, unit: Unit, negative: bool) -> Result<Op
         Some(rest) => (-sign, rest),
         None => (sign, trimmed),
     };
-    let count = if unit == Unit::YearMonth { 2 } else { parts.len() };
+    let count = if unit == Unit::YearMonth {
+        2
+    } else {
+        parts.len()
+    };
     let mut values: Vec<(i64, usize)> = Vec::new();
     let mut rest = digits.trim_start_matches(|c: char| !c.is_ascii_digit());
     while !rest.is_empty() && values.len() < count {
@@ -99,7 +103,10 @@ fn interval(args: &Args<'_>, at: usize, unit: Unit, negative: bool) -> Result<Op
         rest = rest[len..].trim_start_matches(|c: char| !c.is_ascii_digit());
     }
     if !rest.is_empty() {
-        env.warn(1292, format!("Truncated incorrect INTERVAL value: '{}'", shown(&text)))?;
+        env.warn(
+            1292,
+            format!("Truncated incorrect INTERVAL value: '{}'", shown(&text)),
+        )?;
     }
     // The last microseconds are a fraction: `1.5` is half a second.
     if unit.has_micros()
@@ -215,9 +222,7 @@ fn extract(args: &Args<'_>, unit: Unit) -> Result<Value> {
         Unit::Hour => f.hour,
         Unit::HourMinute => f.hour * 100 + f.minute,
         Unit::HourSecond => (f.hour * 100 + f.minute) * 100 + f.second,
-        Unit::HourMicrosecond => {
-            ((f.hour * 100 + f.minute) * 100 + f.second) * SECOND + f.micros
-        }
+        Unit::HourMicrosecond => ((f.hour * 100 + f.minute) * 100 + f.second) * SECOND + f.micros,
         Unit::Minute => f.minute,
         Unit::MinuteSecond => f.minute * 100 + f.second,
         Unit::MinuteMicrosecond => (f.minute * 100 + f.second) * SECOND + f.micros,
@@ -378,7 +383,10 @@ fn parse_with<'t>(text: &'t str, format: &str) -> Option<(Fields, &'t str)> {
         let exact = list
             .split('|')
             .position(|known| known.eq_ignore_ascii_case(written));
-        let mut near = list.split('|').enumerate().filter(|(_, known)| matches(known));
+        let mut near = list
+            .split('|')
+            .enumerate()
+            .filter(|(_, known)| matches(known));
         let at = exact.or_else(|| match (near.next(), near.next()) {
             (Some((at, _)), None) => Some(at),
             _ => None,
@@ -457,7 +465,11 @@ fn parse_with<'t>(text: &'t str, format: &str) -> Option<(Fields, &'t str)> {
                 if value > 53 || value == 0 && matches!(element, 'V' | 'v') {
                     return None;
                 }
-                week = Some((value, matches!(element, 'U' | 'V'), matches!(element, 'V' | 'v')));
+                week = Some((
+                    value,
+                    matches!(element, 'U' | 'V'),
+                    matches!(element, 'V' | 'v'),
+                ));
             }
             element @ ('X' | 'x') => {
                 week_year = Some((number(&mut rest, 4)?, element == 'X'));
@@ -610,7 +622,11 @@ fn add_time(args: &Args<'_>, negative: bool) -> Result<Value> {
     if args.value(0)?.is_null() {
         return Ok(Value::Null);
     }
-    let delta = if negative { -delta.to_time() } else { delta.to_time() };
+    let delta = if negative {
+        -delta.to_time()
+    } else {
+        delta.to_time()
+    };
     let dated = match args.ty(0).class {
         Class::Date | Class::DateTime => true,
         Class::Time => false,
@@ -812,9 +828,7 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             None => Value::Null,
         },
         MonthName => match args.datetime(0, parts_rules(args, 0))? {
-            Some(f) if f.month > 0 => {
-                args.out(name(locale_names(env)[0], f.month - 1).to_string())
-            }
+            Some(f) if f.month > 0 => args.out(name(locale_names(env)[0], f.month - 1).to_string()),
             _ => Value::Null,
         },
         DayOfWeek => whole(&|f| (temporal::weekday(f.day_number() - 719_528) + 1) % 7 + 1)?,
@@ -833,14 +847,14 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             })?
         }
         LastDay => match args.datetime(0, parts_rules(args, 0))? {
-            Some(f) if f.month > 0 => Fields::date(
-                f.year,
-                f.month,
-                temporal::days_in_month(f.year, f.month),
-            )
-            .to_value(),
+            Some(f) if f.month > 0 => {
+                Fields::date(f.year, f.month, temporal::days_in_month(f.year, f.month)).to_value()
+            }
             Some(f) => {
-                env.warn(1292, format!("Incorrect datetime value: '{}'", plain_text(&f)))?;
+                env.warn(
+                    1292,
+                    format!("Incorrect datetime value: '{}'", plain_text(&f)),
+                )?;
                 Value::Null
             }
             None => Value::Null,
@@ -878,9 +892,7 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             if !(0..60).contains(&minute) || !(0..60 * SECOND).contains(&second) {
                 return Ok(Value::Null);
             }
-            let total = hour
-                .unsigned_abs()
-                .min(1 << 30) as i64 * 3600 * SECOND
+            let total = hour.unsigned_abs().min(1 << 30) as i64 * 3600 * SECOND
                 + minute as i64 * 60 * SECOND
                 + second;
             Value::Time(limited_time(env, if hour < 0 { -total } else { total })?)
@@ -916,7 +928,11 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             let (Some(a), Some(b)) = (args.int(0)?, args.int(1)?) else {
                 return Ok(Value::Null);
             };
-            let name = if func == PeriodAdd { "period_add" } else { "period_diff" };
+            let name = if func == PeriodAdd {
+                "period_add"
+            } else {
+                "period_diff"
+            };
             let Some(months) = period_months(a) else {
                 return Err(super::wrong_arguments(name));
             };
@@ -1030,7 +1046,9 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             FORMATS
                 .iter()
                 .find(|(known, _)| known.eq_ignore_ascii_case(&style))
-                .map_or(Value::Null, |(_, formats)| args.out(formats[at].to_string()))
+                .map_or(Value::Null, |(_, formats)| {
+                    args.out(formats[at].to_string())
+                })
         }
         _ => return Err(error(1105, format!("{func:?} has no evaluation"))),
     })

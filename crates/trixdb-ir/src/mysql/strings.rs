@@ -71,7 +71,9 @@ impl Units {
         if args.ty(at).is_binary_text() || args.call().ty.is_binary_text() {
             return Ok(args.bytes(at)?.map(Self::Bytes));
         }
-        Ok(args.text(at)?.map(|text| Self::Chars(text.chars().collect())))
+        Ok(args
+            .text(at)?
+            .map(|text| Self::Chars(text.chars().collect())))
     }
 
     fn len(&self) -> usize {
@@ -112,12 +114,8 @@ fn find(text: &[char], needle: &[char], from: usize, collation: CollationId) -> 
 
 fn locate(args: &Args<'_>, needle_at: usize, text_at: usize, start: Option<i64>) -> Result<Value> {
     let types = [args.ty(needle_at), args.ty(text_at)];
-    let (collation, _) = compare::aggregate_collation(
-        "locate",
-        &types,
-        args.env().connection_collation,
-        true,
-    )?;
+    let (collation, _) =
+        compare::aggregate_collation("locate", &types, args.env().connection_collation, true)?;
     let (Some(needle), Some(text)) = (args.text(needle_at)?, args.text(text_at)?) else {
         return Ok(Value::Null);
     };
@@ -268,8 +266,7 @@ fn format_number(args: &Args<'_>) -> Result<Value> {
         {
             Some((_, point, separator, group, _)) => (*point, *separator, *group),
             None => {
-                args.env()
-                    .warn(1649, format!("Unknown locale: '{name}'"))?;
+                args.env().warn(1649, format!("Unknown locale: '{name}'"))?;
                 ('.', ",", 3)
             }
         }
@@ -291,7 +288,11 @@ fn format_number(args: &Args<'_>) -> Result<Value> {
             Some(value) => {
                 let unit = 10f64.powi(i32::from(decimals));
                 let scaled = (value * unit).round_ties_even() / unit;
-                format!("{:.*}", usize::from(decimals), if scaled.is_finite() { scaled } else { value })
+                format!(
+                    "{:.*}",
+                    usize::from(decimals),
+                    if scaled.is_finite() { scaled } else { value }
+                )
             }
             None => return Ok(Value::Null),
         }
@@ -357,18 +358,18 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
     let ty = args.call().ty;
     let length = |len: usize| Value::Int64(len as i64);
     Ok(match func {
-        Ascii => args
-            .bytes(0)?
-            .map_or(Value::Null, |b| Value::Int64(b.first().map_or(0, |b| i64::from(*b)))),
+        Ascii => args.bytes(0)?.map_or(Value::Null, |b| {
+            Value::Int64(b.first().map_or(0, |b| i64::from(*b)))
+        }),
         Ord => match args.value(0)? {
             Value::Varchar(text) => {
                 let first: String = text.chars().take(1).collect();
                 let bytes = args.ty(0).charset().encode(&first).0;
                 Value::Int64(bytes.iter().fold(0, |n, b| n << 8 | i64::from(*b)))
             }
-            _ => args
-                .bytes(0)?
-                .map_or(Value::Null, |b| Value::Int64(b.first().map_or(0, |b| i64::from(*b)))),
+            _ => args.bytes(0)?.map_or(Value::Null, |b| {
+                Value::Int64(b.first().map_or(0, |b| i64::from(*b)))
+            }),
         },
         CharFn => {
             let mut bytes = Vec::new();
@@ -549,7 +550,11 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             }
             let start = (position - 1) as usize;
             let rest = units.len() - start;
-            let removed = if count < 0 { rest } else { (count as usize).min(rest) };
+            let removed = if count < 0 {
+                rest
+            } else {
+                (count as usize).min(rest)
+            };
             let text = |value: Value| convert::to_text(&value, &ty).unwrap_or_default();
             args.out(format!(
                 "{}{new}{}",
@@ -559,9 +564,11 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
         }
         Strcmp(collation) => match (args.value(0)?, args.value(1)?) {
             (Value::Null, _) | (_, Value::Null) => Value::Null,
-            (a, b) => Value::Int64(
-                compare::compare_texts(collation, (&a, &args.ty(0)), (&b, &args.ty(1))) as i64,
-            ),
+            (a, b) => {
+                Value::Int64(
+                    compare::compare_texts(collation, (&a, &args.ty(0)), (&b, &args.ty(1))) as i64,
+                )
+            }
         },
         FindInSet => {
             let (collation, _) = compare::aggregate_collation(
@@ -600,14 +607,22 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             let Some(mut digits) = digits else {
                 env.warn(
                     1411,
-                    format!("Incorrect string value: '{}' for function unhex", shown(&text)),
+                    format!(
+                        "Incorrect string value: '{}' for function unhex",
+                        shown(&text)
+                    ),
                 )?;
                 return Ok(Value::Null);
             };
             if digits.len() % 2 == 1 {
                 digits.insert(0, 0);
             }
-            Value::Bytes(digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect())
+            Value::Bytes(
+                digits
+                    .chunks(2)
+                    .map(|pair| pair[0] << 4 | pair[1])
+                    .collect(),
+            )
         }
         Quote => match args.text(0)? {
             None => args.out("NULL".to_string()),
@@ -647,10 +662,20 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
             let (Some(separator), Some(count)) = (separator, count) else {
                 return Ok(Value::Null);
             };
-            let count = if (0..=64).contains(&count) { count as usize } else { 64 };
+            let count = if (0..=64).contains(&count) {
+                count as usize
+            } else {
+                64
+            };
             let bits = bits as u64;
             let parts: Vec<&str> = (0..count)
-                .map(|at| if bits >> at & 1 == 1 { on.as_str() } else { off.as_str() })
+                .map(|at| {
+                    if bits >> at & 1 == 1 {
+                        on.as_str()
+                    } else {
+                        off.as_str()
+                    }
+                })
                 .collect();
             args.out(parts.join(&separator))
         }
@@ -728,8 +753,9 @@ pub(super) fn call(func: Func, args: &Args<'_>) -> Result<Value> {
                 (1e6, "us"),
                 (1e3, "ns"),
             ];
-            args.double(0)?
-                .map_or(Value::Null, |v| args.out(format!("{:>3}", scaled(v, &UNITS, "ps").trim_start())))
+            args.double(0)?.map_or(Value::Null, |v| {
+                args.out(format!("{:>3}", scaled(v, &UNITS, "ps").trim_start()))
+            })
         }
         // No file is readable through SQL.
         LoadFile => Value::Null,

@@ -127,7 +127,13 @@ impl SessionCore {
         // own are known to be good.
         let (global, session): (Vec<_>, Vec<_>) =
             assignments.into_iter().partition(|(target, _)| {
-                matches!(target, Target::System { scope: VariableScope::Global, .. })
+                matches!(
+                    target,
+                    Target::System {
+                        scope: VariableScope::Global,
+                        ..
+                    }
+                )
             });
         for (target, value) in session.into_iter().chain(global) {
             match target {
@@ -139,7 +145,11 @@ impl SessionCore {
                     consequences.push(variables.assign(scope, &name, value, &diagnostics)?);
                 }
                 Target::Names(collation) => {
-                    variables.set_names(text(&value).as_deref(), collation.as_deref(), &diagnostics)?;
+                    variables.set_names(
+                        text(&value).as_deref(),
+                        collation.as_deref(),
+                        &diagnostics,
+                    )?;
                 }
                 Target::CharacterSet => {
                     variables.set_character_set(text(&value).as_deref(), &diagnostics)?;
