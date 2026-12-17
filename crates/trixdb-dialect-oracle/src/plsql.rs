@@ -3531,6 +3531,12 @@ mod staged {
             for_each_row,
             when,
             body: source[start..].trim().to_string(),
+            order: 0,
+            rules: trixdb_compiler_port::TriggerRules {
+                reads_own_table: false,
+                fires_on_cascade: true,
+                sees_generated_key: true,
+            },
         })
     }
 

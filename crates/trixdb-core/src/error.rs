@@ -140,6 +140,10 @@ pub enum DbError {
     /// statements and system variables).
     #[error("{message}")]
     Mysql { code: u16, message: String },
+    /// A condition stored code raised itself, with the state, number and text
+    /// its author chose.
+    #[error("{}", .0.message)]
+    Raised(Box<RaisedCondition>),
 
     /// A child row names a parent key that does not exist.
     #[error("foreign key {} violated: parent key not found", .0.constraint)]
@@ -299,6 +303,17 @@ pub enum DbError {
     Function(FunctionFault),
 }
 
+/// What `SIGNAL` and `RESIGNAL` raise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaisedCondition {
+    pub code: u32,
+    /// Five-character SQLSTATE.
+    pub state: String,
+    pub message: String,
+    /// The other condition information items that were set.
+    pub items: Vec<(&'static str, String)>,
+}
+
 /// Why a built-in value function failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionFault {
@@ -443,6 +458,22 @@ pub enum NamedWindowFault {
 /// whether) its language reports the rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
+    /// The statement cannot be prepared by name.
+    NotPreparable,
+    /// `EXECUTE` or `DEALLOCATE` named no prepared statement.
+    UnknownPreparedStatement {
+        name: String,
+        verb: &'static str,
+    },
+    /// A system variable cannot take the value it was given.
+    WrongVariableValue {
+        name: String,
+        value: String,
+    },
+    /// A stored function or trigger called itself.
+    RecursiveFunction,
+    /// `EXECUTE` supplied another number of values than the statement takes.
+    ExecuteArguments,
     CheckSubquery,
     CheckSystemVariable,
     CheckOtherColumn,
@@ -551,6 +582,15 @@ pub enum Rule {
 impl std::fmt::Display for Rule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotPreparable => f.write_str("this statement cannot be prepared"),
+            Self::UnknownPreparedStatement { name, .. } => {
+                write!(f, "unknown prepared statement {name}")
+            }
+            Self::WrongVariableValue { name, value } => {
+                write!(f, "variable {name} cannot take the value {value}")
+            }
+            Self::RecursiveFunction => f.write_str("a stored function called itself"),
+            Self::ExecuteArguments => f.write_str("wrong number of EXECUTE arguments"),
             Self::CheckSubquery => f.write_str("subquery not allowed here"),
             Self::CheckSystemVariable => f.write_str("date or system variable wrongly specified"),
             Self::CheckOtherColumn => {
@@ -780,6 +820,7 @@ pub enum ObjectKind {
     Function,
     Package,
     PackageBody,
+    Event,
 }
 
 impl ObjectKind {
@@ -806,6 +847,7 @@ impl ObjectKind {
             Self::Function => "function",
             Self::Package => "package",
             Self::PackageBody => "package body",
+            Self::Event => "event",
         }
     }
 }
@@ -1225,7 +1267,7 @@ pub struct Diagnostic {
     pub code: u32,
     /// Five-character SQLSTATE; `None` for Oracle, whose wire protocol
     /// carries no SQLSTATE (drivers derive one from the number).
-    pub state: Option<&'static str>,
+    pub state: Option<std::borrow::Cow<'static, str>>,
     pub text: String,
 }
 

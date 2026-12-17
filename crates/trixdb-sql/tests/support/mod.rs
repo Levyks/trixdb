@@ -170,7 +170,7 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::DistinctOrderByNotSelected(_) => "distinct_order_by_not_selected",
         DbError::PlsqlCompile(_) => "plsql_compile",
         DbError::Oracle { .. } => "oracle",
-        DbError::Mysql { .. } => "mysql",
+        DbError::Mysql { .. } | DbError::Raised(_) => "mysql",
         DbError::ForeignKeyParentMissing(_) => "foreign_key_parent_missing",
         DbError::ForeignKeyChildExists(_) => "foreign_key_child_exists",
         DbError::SetNullOnNotNull { .. } => "set_null_on_not_null",

@@ -258,7 +258,7 @@ pub struct TxnContext {
 }
 
 /// How long a writer waits for an explicit table lock to go away.
-pub const WRITE_INTENT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How often a lock wait looks at its statement's cancellation.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1461,6 +1461,7 @@ impl Storage {
                 finished: false,
                 suppress_statement_undo: false,
                 cancel: Cancel::never(),
+                lock_wait: DEFAULT_LOCK_WAIT,
             },
             captured,
         ))
@@ -1633,6 +1634,7 @@ pub struct Transaction {
     suppress_statement_undo: bool,
     /// Ends a lock wait of the statement running in this transaction.
     cancel: Cancel,
+    lock_wait: std::time::Duration,
 }
 
 impl Transaction {
@@ -1780,12 +1782,17 @@ impl Transaction {
 
     /// Announce a write to rows of `table`.
     pub fn intend_write(&mut self, table: u32) -> Result<(), DbError> {
-        self.lock_relation(
-            table,
-            LockMode::WriteIntent,
-            LockWait::Wait(WRITE_INTENT_WAIT),
-        )
-        .map(|_| ())
+        self.lock_relation(table, LockMode::WriteIntent, LockWait::Wait(self.lock_wait))
+            .map(|_| ())
+    }
+
+    /// How long a lock request that names no wait of its own waits.
+    pub fn lock_wait(&self) -> std::time::Duration {
+        self.lock_wait
+    }
+
+    pub fn set_lock_wait(&mut self, wait: std::time::Duration) {
+        self.lock_wait = wait;
     }
 
     /// The cancellation of the statement about to run, which also ends its
@@ -3106,6 +3113,15 @@ impl FrozenReadView {
             snapshot: txn.ctx.snapshot.clone(),
             overlay: Arc::clone(&txn.ctx.write_buf),
             snapshot_seq: txn.ctx.snapshot_seq,
+        }
+    }
+
+    /// These writes over the committed state `view` reads.
+    pub fn over(self, view: &Self) -> Self {
+        Self {
+            snapshot: view.snapshot.clone(),
+            overlay: self.overlay,
+            snapshot_seq: view.snapshot_seq,
         }
     }
 

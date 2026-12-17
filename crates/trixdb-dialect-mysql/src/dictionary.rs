@@ -761,6 +761,9 @@ impl VirtualRelation for IsRelation {
 /// unqualified name is a user object.
 pub fn relation(parts: &[String]) -> Option<Box<dyn VirtualRelation>> {
     let name = crate::relations::resolve_virtual_relation(parts)?;
+    if let Some(units) = crate::stored::dictionary::Units::named(name) {
+        return Some(Box::new(crate::stored::dictionary::UnitRelation(units)));
+    }
     let table = relation_for_name(name)?;
     Some(Box::new(IsRelation { table }))
 }

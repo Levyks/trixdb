@@ -366,6 +366,20 @@ pub enum Outcome {
     /// assignment order. Cursor out binds hold the streaming cursor produced
     /// by the block's `OPEN ... FOR`.
     Plsql(Vec<trixdb_compiler_port::PlsqlOutBind<QueryCursor>>),
+    /// A MySQL `CALL`, or another statement of its stored language that has
+    /// something to return.
+    Call(CallResult),
+}
+
+/// What a called procedure returned.
+#[derive(Debug)]
+pub struct CallResult {
+    /// The result sets in the order they were sent.
+    pub results: Vec<QueryCursor>,
+    /// Rows the last statement affected.
+    pub affected: u64,
+    /// The placeholders an `OUT` or `INOUT` parameter wrote, by slot.
+    pub binds: Vec<(usize, Value)>,
 }
 
 /// An execution result plus the session state after it.

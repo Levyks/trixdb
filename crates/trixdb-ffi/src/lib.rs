@@ -598,7 +598,27 @@ impl TrixSession {
                 cursor: Mutex::new(None),
                 status,
             }),
-            Outcome::Plsql(_) => Ok(TrixExecution {
+            Outcome::Call(mut call) if call.results.len() == 1 => Ok(TrixExecution {
+                kind: OutcomeKind::Rows,
+                mutation: None,
+                cursor: Mutex::new(
+                    call.results
+                        .pop()
+                        .map(|cursor| TrixCursor::from_cursor(cursor, dialect)),
+                ),
+                status,
+            }),
+            // Dropping result sets would report a complete answer that is not.
+            Outcome::Call(call) if !call.results.is_empty() => Err(TrixError::from_db_error(
+                trixdb::DbError::Unsupported(format!(
+                    "the procedure ran and returned {} result sets; this binding delivers one",
+                    call.results.len()
+                )),
+                dialect,
+                None,
+                ErrorPhase::Execute,
+            )),
+            Outcome::Plsql(_) | Outcome::Call(_) => Ok(TrixExecution {
                 kind: OutcomeKind::Command,
                 mutation: None,
                 cursor: Mutex::new(None),

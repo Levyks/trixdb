@@ -546,6 +546,11 @@ pub async fn observe(
             }
             Step::Hold(sql) => {
                 let mut conn = env.connect().await?;
+                // A MySQL session commits each statement, which would release
+                // the locks the step exists to hold.
+                if dialect.is_mysql() {
+                    conn.run("SET autocommit = 0", &[]).await;
+                }
                 if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } =
                     conn.run(sql, &[]).await
                 {
@@ -840,6 +845,7 @@ fn outcome_canon(o: &Outcome) -> String {
         Outcome::Error { code, .. } => format!("error({code})"),
         Outcome::Rows { rows, .. } => format!("rows({})", rows.len()),
         Outcome::Affected(n) => format!("affected({n})"),
+        Outcome::Results { sets, .. } => format!("{} result sets", sets.len()),
         Outcome::Done => "done".into(),
         Outcome::Fault { stage, .. } => format!("fault({})", stage.label()),
     }

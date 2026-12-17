@@ -43,6 +43,34 @@ pub struct TriggerHeader {
     pub new_alias: String,
     pub when: Option<String>,
     pub body: String,
+    /// The place among the triggers of the same table, event and timing.
+    pub order: u32,
+    pub rules: TriggerRules,
+}
+
+/// Where the languages differ in when a row trigger fires and what it sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerRules {
+    /// The body may read the table whose rows fire it.
+    pub reads_own_table: bool,
+    /// Rows a foreign key action changes fire it.
+    pub fires_on_cascade: bool,
+    /// A `BEFORE INSERT` body sees the key that was generated for the row;
+    /// otherwise it sees zero.
+    pub sees_generated_key: bool,
+}
+
+/// The change of one row that fires triggers.
+#[derive(Debug, Clone, Copy)]
+pub struct RowFire<'a> {
+    pub timing: TriggerTiming,
+    pub event: TriggerEvent,
+    /// The columns an `UPDATE` assigns.
+    pub changed: &'a [usize],
+    /// The column whose value was generated for an inserted row.
+    pub generated: Option<usize>,
+    /// A foreign key action makes the change.
+    pub cascaded: bool,
 }
 
 impl TriggerHeader {

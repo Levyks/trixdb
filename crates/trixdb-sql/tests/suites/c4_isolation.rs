@@ -38,7 +38,7 @@ fn sessions_start_at_their_dialects_default_isolation() {
     let oracle = engine.session(SessionConfig::oracle());
     assert_eq!(oracle.isolation_level(), IsolationLevel::ReadCommitted);
     let mysql = engine.session(SessionConfig::mysql());
-    assert_eq!(mysql.isolation_level(), IsolationLevel::Snapshot);
+    assert_eq!(mysql.isolation_level(), IsolationLevel::RepeatableRead);
 }
 
 #[test]

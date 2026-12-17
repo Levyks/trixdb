@@ -5,8 +5,8 @@ use std::sync::Arc;
 use trixdb_catalog::{
     commit_metadata_mutation, delete_namespace_in_txn, ensure_namespace_registered,
 };
-use trixdb_compiler_port::{Effects, SessionChange, TxnAction};
-use trixdb_core::{DbError, Value};
+use trixdb_compiler_port::{Effects, SessionChange, SettingScope, TxnAction};
+use trixdb_core::{DbError, IsolationLevel, Rule, Value};
 
 use crate::admission::AdmissionEvent;
 use crate::engine::Engine;
@@ -95,8 +95,62 @@ impl SessionCore {
                 Ok(())
             }
             SessionChange::SetSystemVariable { name, value } => {
-                self.language.set_system_variable(&name, value);
-                Ok(())
+                let key = name
+                    .trim_start_matches("@@")
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&name)
+                    .to_uppercase();
+                let wrong = || {
+                    DbError::Rule(Rule::WrongVariableValue {
+                        name: key.to_lowercase(),
+                        value: match &value {
+                            Value::Null => "NULL".into(),
+                            Value::Varchar(text) => text.clone(),
+                            Value::Int64(number) => number.to_string(),
+                            other => format!("{other:?}"),
+                        },
+                    })
+                };
+                // These steer the transaction, so the assignment is the change
+                // itself and not a value to be read back.
+                let switch = || match &value {
+                    Value::Int64(0) | Value::Bool(false) => Some(false),
+                    Value::Int64(1) | Value::Bool(true) => Some(true),
+                    Value::Varchar(text) if text.eq_ignore_ascii_case("off") => Some(false),
+                    Value::Varchar(text) if text.eq_ignore_ascii_case("on") => Some(true),
+                    _ => None,
+                };
+                let action = match key.as_str() {
+                    "AUTOCOMMIT" => TxnAction::SetAutocommit(switch().ok_or_else(wrong)?),
+                    "TRANSACTION_READ_ONLY" => TxnAction::SetTransaction {
+                        scope: SettingScope::Session,
+                        read_only: Some(switch().ok_or_else(wrong)?),
+                        isolation: None,
+                    },
+                    "TRANSACTION_ISOLATION" => TxnAction::SetTransaction {
+                        scope: SettingScope::Session,
+                        read_only: None,
+                        isolation: Some(match &value {
+                            Value::Varchar(text) => match text.to_ascii_uppercase().as_str() {
+                                "REPEATABLE-READ" => IsolationLevel::RepeatableRead,
+                                "READ-COMMITTED" => IsolationLevel::ReadCommitted,
+                                level @ ("READ-UNCOMMITTED" | "SERIALIZABLE") => {
+                                    return Err(DbError::Unsupported(format!(
+                                        "transaction isolation {level}"
+                                    )));
+                                }
+                                _ => return Err(wrong()),
+                            },
+                            _ => return Err(wrong()),
+                        }),
+                    },
+                    _ => {
+                        self.language.set_system_variable(&name, value);
+                        return Ok(());
+                    }
+                };
+                self.apply_txn_action(engine, txn_manager, action)
             }
             SessionChange::SetNames => {
                 for name in [

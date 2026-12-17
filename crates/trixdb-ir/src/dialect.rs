@@ -44,6 +44,8 @@ pub struct DialectSemantics {
     pub folds_inferred_names: bool,
     /// `UPDATE` and `DELETE` take `ORDER BY` and `LIMIT`.
     pub ordered_dml: bool,
+    /// The victim of a deadlock loses its whole transaction, not the statement.
+    pub deadlock_ends_transaction: bool,
     /// A row limit clamps negative counts to zero, cuts fractions off and reads
     /// `NULL` as no rows, instead of refusing them.
     pub clamps_row_limit: bool,
@@ -122,6 +124,7 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     upper_cases_view_columns: true,
     folds_inferred_names: false,
     ordered_dml: false,
+    deadlock_ends_transaction: false,
     clamps_row_limit: true,
     sequential_assignment: false,
     counts_changed_rows: false,
@@ -152,7 +155,7 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     null_ordering_descending: NullPlacement::Last,
     unique_nulls: UniqueNulls::ExemptAnyNull,
     empty_string_as_null: false,
-    default_isolation: IsolationLevel::Snapshot,
+    default_isolation: IsolationLevel::RepeatableRead,
     date_values_are_date: false,
     variables: true,
     sequences: false,
@@ -164,6 +167,7 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     upper_cases_view_columns: false,
     folds_inferred_names: true,
     ordered_dml: true,
+    deadlock_ends_transaction: true,
     clamps_row_limit: false,
     sequential_assignment: true,
     counts_changed_rows: true,

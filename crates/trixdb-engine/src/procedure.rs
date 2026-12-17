@@ -4,10 +4,11 @@
 
 use std::sync::Arc;
 
+use trixdb_compiler_port::diagnostics::Condition;
 use trixdb_compiler_port::procedure::{
-    OutputBuffer, ProceduralHost, StoredCode, UnitIdentity, resolve_callable,
+    HostOutcome, OutputBuffer, ProceduralHost, StoredCode, UnitIdentity, resolve_callable,
 };
-use trixdb_compiler_port::{Effects, HostCursor, PlsqlOutBind, VarValue};
+use trixdb_compiler_port::{Effects, HostCursor, PlsqlOutBind, SessionChange, Statement, VarValue};
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{ColumnMeta, DbError, DefinitionFrame, ObjectKind, Row, Value};
 
@@ -20,12 +21,6 @@ use crate::session::{CancelSlotGuard, Session};
 const BLOCK_SAVEPOINT: &str = "TRIXDB$BLOCK";
 
 impl Session {
-    /// Whether `name` is a stored procedure, function or package member as
-    /// this session resolves it.
-    pub(crate) fn names_stored_unit(&self, name: &str) -> bool {
-        resolve_callable(&self.current_cut(), &self.core.language.schema, name).is_some()
-    }
-
     /// A block or `CALL` entered as text, through the same stages as any
     /// statement: pending-work repair, admission, authorization, then the
     /// block. Its effect is only that it may run stored code, so a read-only
@@ -79,10 +74,7 @@ impl Session {
         let frames = self.frames.len();
         let compiler = Arc::clone(&self.engine.inner.compiler);
         let result = compiler.procedures().run_block(
-            &mut SessionHost {
-                session: self,
-                cancel: cancel.clone(),
-            },
+            &mut SessionHost::new(self, cancel.clone()),
             sql,
             binds,
         );
@@ -200,12 +192,24 @@ fn session_bind(bind: PlsqlOutBind) -> Result<PlsqlOutBind<QueryCursor>, DbError
     })
 }
 
-struct SessionHost<'a> {
+pub(crate) struct SessionHost<'a> {
     session: &'a mut Session,
     cancel: Cancel,
 }
 
-impl SessionHost<'_> {
+impl<'a> SessionHost<'a> {
+    pub(crate) fn new(session: &'a mut Session, cancel: Cancel) -> Self {
+        Self { session, cancel }
+    }
+
+    /// What a statement inside the block left for the interpreter.
+    fn outcome(executed: Execution) -> HostOutcome {
+        match executed.outcome {
+            Outcome::Rows(cursor) => HostOutcome::Rows(Box::new(cursor)),
+            _ => HostOutcome::Done,
+        }
+    }
+
     fn cursor(&mut self, sql: &str, binds: &[Value]) -> Result<QueryCursor, DbError> {
         match self.session.execute(sql, binds)?.outcome {
             Outcome::Rows(cursor) => Ok(cursor),
@@ -217,6 +221,137 @@ impl SessionHost<'_> {
 }
 
 impl ProceduralHost for SessionHost<'_> {
+    fn run(&mut self, statement: &Arc<Statement>, binds: &[Value]) -> Result<HostOutcome, DbError> {
+        let executed = self.session.execute_statement(statement, None, binds);
+        executed.map(Self::outcome)
+    }
+
+    fn evaluate(&mut self, query: &Arc<Statement>, binds: &[Value]) -> Result<Value, DbError> {
+        let language = &self.session.core.language;
+        let (row_count, warnings) = (language.row_count, language.warning_count);
+        let conditions = std::mem::take(&mut self.session.conditions);
+        let value = match self.session.execute_statement(query, None, binds) {
+            Ok(Execution {
+                outcome: Outcome::Rows(mut cursor),
+                ..
+            }) => cursor.next_row().map(|row| {
+                row.and_then(|row| row.values.into_iter().next())
+                    .unwrap_or(Value::Null)
+            }),
+            Ok(_) => Err(DbError::Internal("an expression without a value".into())),
+            Err(error) => Err(error),
+        };
+        self.session.core.language.row_count = row_count;
+        self.session.core.language.warning_count = warnings;
+        self.session.conditions = conditions;
+        value
+    }
+
+    fn send_rows(&mut self, schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Result<(), DbError> {
+        self.session
+            .results
+            .push(QueryCursor::from_parts(schema, rows));
+        Ok(())
+    }
+
+    fn store_value(
+        &mut self,
+        value: Value,
+        column: &trixdb_catalog::ColumnDef,
+    ) -> Result<Value, DbError> {
+        trixdb_rowstore::values::coerce_column(value, column)
+    }
+
+    fn user_variable(&mut self, name: &str) -> Value {
+        self.session.core.language.user_variable(name)
+    }
+
+    fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
+        self.session.core.language.set_user_variable(name, value);
+        Ok(())
+    }
+
+    fn system_variable(&mut self, name: &str) -> Result<Value, DbError> {
+        self.session.core.language.system_variable(name)
+    }
+
+    fn set_system_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
+        self.session
+            .change_session(SessionChange::SetSystemVariable {
+                name: name.to_string(),
+                value,
+            })
+    }
+
+    fn conditions(&self) -> Vec<Condition> {
+        self.session.conditions.clone()
+    }
+
+    fn set_conditions(&mut self, conditions: Vec<Condition>) {
+        self.session.set_conditions(conditions);
+    }
+
+    fn row_count(&self) -> i64 {
+        self.session.core.language.row_count
+    }
+
+    fn set_row_count(&mut self, rows: i64) {
+        self.session.core.language.row_count = rows;
+    }
+
+    fn prepare_statement(&mut self, name: &str, text: &str) -> Result<(), DbError> {
+        self.session.prepare_named(name, text)
+    }
+
+    fn execute_prepared(&mut self, name: &str, binds: &[Value]) -> Result<HostOutcome, DbError> {
+        let statement = self.session.named_statement(name)?;
+        if statement.layout.arity != binds.len() {
+            return Err(DbError::Rule(trixdb_core::Rule::ExecuteArguments));
+        }
+        self.run(&statement, binds)
+    }
+
+    fn deallocate_prepared(&mut self, name: &str) -> Result<(), DbError> {
+        self.session.deallocate_named(name)
+    }
+
+    fn routine_depth(&self, unit: &UnitIdentity) -> usize {
+        self.session.unit_depth(&unit.owner, &unit.name)
+    }
+
+    fn run_foreign_block(
+        &mut self,
+        block: &str,
+        binds: &[Value],
+    ) -> Result<Vec<PlsqlOutBind>, DbError> {
+        // The block is one unit of work of its own language; what it leaves
+        // pending is then committed as a statement would be.
+        let commits = std::mem::replace(&mut self.session.core.block_commits, false);
+        let executed = self.session.execute_block(block, binds, None);
+        self.session.core.block_commits = commits;
+        let Outcome::Plsql(returned) = executed?.outcome else {
+            return Err(DbError::Internal("a block without an outcome".into()));
+        };
+        if self
+            .session
+            .core
+            .effective_autocommit(&self.session.txn_manager)
+        {
+            self.session.commit()?;
+        }
+        Ok(returned
+            .into_iter()
+            .map(|bind| PlsqlOutBind {
+                label: bind.label,
+                value: match bind.value {
+                    VarValue::Null => VarValue::Null,
+                    VarValue::Scalar(value) => VarValue::Scalar(value),
+                    VarValue::Cursor(cursor) => VarValue::Cursor(Box::new(cursor) as _),
+                },
+            })
+            .collect())
+    }
+
     fn numbered_binds(&self) -> bool {
         self.session.core.language.semantics().numbered_binds
     }
@@ -235,7 +370,7 @@ impl ProceduralHost for SessionHost<'_> {
         Ok(match self.session.execute(sql, binds)?.outcome {
             Outcome::Mutation(mutation) => mutation.affected,
             Outcome::Rows(cursor) => cursor.into_rows()?.len() as u64,
-            Outcome::Command | Outcome::Plsql(_) => 0,
+            Outcome::Command | Outcome::Plsql(_) | Outcome::Call(_) => 0,
         })
     }
 
@@ -289,7 +424,8 @@ impl ProceduralHost for SessionHost<'_> {
         // USER stays the session's user.
         let cut = self.session.current_cut();
         let next = self.session.rights_on(&cut).enter(unit)?;
-        self.session.push_frame(next.rights.clone());
+        self.session
+            .push_frame(next.rights.clone(), (unit.owner.clone(), unit.name.clone()));
         Ok(())
     }
 

@@ -108,6 +108,9 @@ fn build_typed_reply<R: AsyncRuntime>(
     match outcome {
         Outcome::Mutation(mutation) => Ok(Reply::Affected(mutation.affected)),
         Outcome::Command => Ok(Reply::Affected(0)),
+        Outcome::Call(_) => Err(db_error(trixdb_core::DbError::Internal(
+            "an Oracle session ran a MySQL statement".into(),
+        ))),
         Outcome::Rows(cursor) => {
             let mut columns = Vec::with_capacity(cursor.schema().len());
             let mut encoders = Vec::with_capacity(cursor.schema().len());

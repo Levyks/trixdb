@@ -96,6 +96,23 @@ pub struct OkResponse {
 }
 
 pub use crate::errorcodes::ErrorKind;
+
+/// The number and SQLSTATE of an error packet. Applications choose both freely
+/// with `SIGNAL`, so they are not limited to the numbers [`ErrorKind`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorCode {
+    pub code: u16,
+    pub state: [u8; 5],
+}
+
+impl From<ErrorKind> for ErrorCode {
+    fn from(kind: ErrorKind) -> Self {
+        Self {
+            code: kind as u16,
+            state: *kind.sqlstate(),
+        }
+    }
+}
 pub use crate::params::{ParamParser, ParamValue, Params};
 pub use crate::resultset::{InitWriter, QueryResultWriter, RowWriter, StatementMetaWriter};
 pub use crate::value::{decode::to_naive_datetime, ToMysqlValue, Value, ValueInner};

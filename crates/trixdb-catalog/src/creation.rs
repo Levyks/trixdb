@@ -40,6 +40,13 @@ pub struct BindSettings {
     pub time_zone_minutes: i16,
     /// Named session time zone region, when set.
     pub time_zone_region: Option<String>,
+    /// The MySQL `sql_mode`, when it was not the default one.
+    #[serde(default)]
+    pub sql_mode: Option<String>,
+    /// `character_set_client` and `collation_connection` of the author, when
+    /// not the server's defaults.
+    #[serde(default)]
+    pub client_encoding: Option<(String, String)>,
 }
 
 impl BindSettings {

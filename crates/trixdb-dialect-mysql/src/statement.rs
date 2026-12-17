@@ -4,7 +4,11 @@
 use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 use trixdb_core::DbError;
+
+use crate::command::MysqlCommand;
+use crate::stored::show::Show;
 use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_statement};
 use trixdb_frontend_support::classify::Classification;
 use trixdb_frontend_support::origin::relocate_message;
@@ -16,6 +20,31 @@ pub struct MysqlStatement {
     pub statement: Statement,
     pub bind_layout: BindLayout,
     pub class: Classification,
+    /// Set for a statement `sqlparser` cannot represent; the tree is then a
+    /// placeholder that nothing executes.
+    pub command: Option<Box<MysqlCommand>>,
+}
+
+impl MysqlStatement {
+    /// A statement whose tree nothing executes.
+    fn of_command(command: MysqlCommand) -> Self {
+        Self {
+            statement: Statement::Discard {
+                object_type: sqlparser::ast::DiscardObject::ALL,
+            },
+            bind_layout: BindLayout::default(),
+            class: if command.is_query() {
+                Classification::default()
+            } else {
+                Classification {
+                    effects: trixdb_compiler_port::Effects::schema(),
+                    ddl: true,
+                    ..Classification::default()
+                }
+            },
+            command: Some(Box::new(command)),
+        }
+    }
 }
 
 /// Parse `sql` as a single query statement.
@@ -52,11 +81,67 @@ pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
     })
 }
 
+/// `ALTER TABLE ... DROP CHECK name` and `DROP KEY name` are other spellings of
+/// clauses the parser reads: `DROP CONSTRAINT` and `DROP INDEX`.
+fn respell_drops(tokens: &mut [TokenWithSpan]) {
+    let word = |token: &TokenWithSpan| match &token.token {
+        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
+        _ => None,
+    };
+    let significant: Vec<usize> = (0..tokens.len())
+        .filter(|at| !matches!(tokens[*at].token, Token::Whitespace(_)))
+        .collect();
+    if significant
+        .first()
+        .is_none_or(|at| word(&tokens[*at]).as_deref() != Some("ALTER"))
+    {
+        return;
+    }
+    for pair in significant.windows(2) {
+        if word(&tokens[pair[0]]).as_deref() != Some("DROP") {
+            continue;
+        }
+        let spelled = match word(&tokens[pair[1]]).as_deref() {
+            Some("CHECK") => "CONSTRAINT",
+            Some("KEY") => "INDEX",
+            _ => continue,
+        };
+        tokens[pair[1]].token = Token::make_keyword(spelled);
+    }
+}
+
 /// Parse the one statement `sql` holds, without leading comments.
 pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
     reject_reserved_markers(sql, &MySqlDialect {})?;
+    if let Some(command) = crate::command::parse(sql)? {
+        return Ok(MysqlStatement::of_command(command));
+    }
+    if sql
+        .get(..4)
+        .is_some_and(|word| word.eq_ignore_ascii_case("SHOW"))
+    {
+        match crate::stored::show::parse(sql)? {
+            Some(Show::Listing(query)) => {
+                let statement = Statement::Query(query);
+                return Ok(MysqlStatement {
+                    class: Classification::of(&statement),
+                    statement,
+                    bind_layout: BindLayout::default(),
+                    command: None,
+                });
+            }
+            Some(Show::Create { kind, name }) => {
+                return Ok(MysqlStatement::of_command(MysqlCommand::ShowCreateUnit {
+                    kind,
+                    name,
+                }));
+            }
+            None => {}
+        }
+    }
     let (mut statements, bind_layout) = crate::grammar::parse_statements(sql, |text| {
-        let scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;
+        let mut scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;
+        respell_drops(&mut scanned.tokens);
         let statements = shape::parse_with(scanned.tokens, |tokens| {
             Parser::new(&MySqlDialect {})
                 .with_tokens_with_locations(tokens)
@@ -79,5 +164,6 @@ pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
         statement,
         bind_layout,
         class,
+        command: None,
     })
 }
