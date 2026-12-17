@@ -693,29 +693,6 @@ pub(super) fn literal_data_type(value: &Value) -> Option<DataType> {
     })
 }
 
-/// The one bind-boundary check every entry path runs before any effect (text on
-/// first sight and from the cache, prepared handles, batch rows): the number of
-/// values is exactly the number of placeholders, and no float is non-finite
-/// (it can never enter a comparison domain, a key or an expression).
-pub(crate) fn check_exact_bind_arity(arity: usize, binds: &[Value]) -> Result<(), DbError> {
-    if binds.len() != arity {
-        return Err(DbError::TypeMismatch(format!(
-            "statement requires exactly {} bind values, but {} were supplied",
-            arity,
-            binds.len()
-        )));
-    }
-    if binds
-        .iter()
-        .any(|value| matches!(value, Value::Float64(v) if !v.is_finite()))
-    {
-        return Err(DbError::TypeMismatch(
-            "non-finite FLOAT bind values are not supported".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 /// Human-readable statement family for precise direct-only prepare errors.
 pub(crate) fn statement_kind_name(statement: &Statement) -> &'static str {
     match statement {

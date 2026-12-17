@@ -510,16 +510,12 @@ impl SessionExt for Session {
     ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
         self.begin_call();
         self.forget_origin();
-        use crate::prepared::StatementKind;
-        if !matches!(stmt.describe().kind, StatementKind::Mutation) {
-            return Err(crate::prepared::BatchFailure {
-                row: 0,
-                error: DbError::Unsupported(
-                    "execute_many supports one mutation without RETURNING".into(),
-                ),
-                committed_rows: 0,
-            });
-        }
+        stmt.validate_batch_rows(rows)
+            .map_err(|failure| crate::prepared::BatchFailure {
+                row: failure.row,
+                error: failure.error,
+                committed_rows: failure.committed_rows,
+            })?;
         if rows.is_empty() {
             self.validate_handle(stmt)
                 .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
@@ -530,25 +526,6 @@ impl SessionExt for Session {
                 generated_id: None,
                 outputs: Vec::new(),
             });
-        }
-        // Validate shape up front: every row must satisfy the arity contract
-        // before any row executes.
-        let arity = stmt.inner.layout.arity;
-        for (index, args) in rows.iter().enumerate() {
-            if args.len() != arity {
-                return Err(crate::prepared::BatchFailure {
-                    row: index,
-                    error: DbError::TypeMismatch(format!(
-                        "statement requires exactly {} bind values, but row {} supplies {}",
-                        arity,
-                        index,
-                        args.len()
-                    )),
-                    committed_rows: 0,
-                });
-            }
-            check_exact_bind_arity(arity, args)
-                .map_err(|error| crate::prepared::BatchFailure::new(index, error))?;
         }
         self.repair_pending_statement()
             .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
@@ -2279,7 +2256,7 @@ impl SessionRuntime for Session {
                 } else {
                     parsed.bind_layout.arity
                 };
-                check_exact_bind_arity(sent_arity, binds)?;
+                trixdb_engine::prepared::validate_bind_arguments(sent_arity, binds)?;
                 self.repair_pending_statement()?;
                 return Ok((text, parsed, Cow::Borrowed(binds), write_program));
             }
@@ -2348,7 +2325,7 @@ impl SessionRuntime for Session {
             self.core.instrumentation
                 .stats
                 .count(&self.core.instrumentation.stats.parse_cache_hits, 1);
-            check_exact_bind_arity(parsed.bind_layout.arity, binds)?;
+            trixdb_engine::prepared::validate_bind_arguments(parsed.bind_layout.arity, binds)?;
             self.repair_pending_statement()?;
             return Ok((text, parsed, write_program));
         }
@@ -2379,7 +2356,7 @@ impl SessionRuntime for Session {
         // Non-finite floats cannot participate in any comparison domain and
         // are rejected at the bind boundary rather than leaking into storage,
         // keys or expression evaluation.
-        check_exact_bind_arity(initially_parsed.bind_layout.arity, binds)?;
+        trixdb_engine::prepared::validate_bind_arguments(initially_parsed.bind_layout.arity, binds)?;
         // Sequence pseudocolumn references no longer rewrite the SQL text:
         // they bind as typed references and allocate per row at the async
         // statement boundary (Q2.2).
@@ -3046,7 +3023,7 @@ impl SessionRuntime for Session {
     ) -> Result<crate::prepared::Execution, DbError> {
         self.validate_handle(stmt)?;
         let compiled = &stmt.inner;
-        check_exact_bind_arity(compiled.layout.arity, args)?;
+        trixdb_engine::prepared::validate_bind_arguments(compiled.layout.arity, args)?;
         if let Some(program) = compiled.program.clone() {
             if !declared.is_empty() {
                 let sql = compiled.sql.clone();

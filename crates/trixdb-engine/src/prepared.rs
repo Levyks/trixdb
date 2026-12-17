@@ -8,6 +8,7 @@ use trixdb_core::DbError;
 use trixdb_ir::{BindKey, ObjectKind, ObjectVersion, Validity};
 
 use crate::engine::{Engine, EngineInnerToken};
+use crate::cursor::BatchFailure;
 use crate::result::{BindKind, Description, ParameterMeta, ResultColumn, StatementKind};
 
 pub use trixdb_compiler_port::BindLayout;
@@ -172,6 +173,26 @@ impl<T: PreparedArtifacts> Prepared<T> {
         self.inner.description.validate_arity(supplied)
     }
 
+    /// Validate the mutation batch shape before any row executes: the handle
+    /// must be one mutation without RETURNING and every supplied row must
+    /// match the exact bind arity and finite-FLOAT domain.
+    pub fn validate_batch_rows(&self, rows: &[Vec<trixdb_core::Value>]) -> Result<(), BatchFailure> {
+        if !matches!(self.inner.description.kind, StatementKind::Mutation) {
+            return Err(BatchFailure::new(
+                0,
+                DbError::Unsupported(
+                    "execute_many supports one mutation without RETURNING".into(),
+                ),
+            ));
+        }
+        let arity = self.inner.layout.arity;
+        for (index, args) in rows.iter().enumerate() {
+            validate_bind_arguments(arity, args)
+                .map_err(|error| BatchFailure::new(index, error))?;
+        }
+        Ok(())
+    }
+
     /// Refuse a handle belonging to another engine or compiled under a
     /// different binding context.
     pub fn validate_identity(&self, engine: &Engine, bind: &BindKey) -> Result<(), DbError> {
@@ -275,6 +296,26 @@ impl<'a, T> From<&'a Prepared<T>> for StatementRef<'a, T> {
     fn from(prepared: &'a Prepared<T>) -> Self {
         Self::Prepared(prepared)
     }
+}
+
+/// Validate an exact bind vector against a statement arity, including the
+/// engine's finite-FLOAT bind domain.
+pub fn validate_bind_arguments(arity: usize, binds: &[trixdb_core::Value]) -> Result<(), DbError> {
+    if binds.len() != arity {
+        return Err(DbError::TypeMismatch(format!(
+            "statement requires exactly {arity} bind values, but {} were supplied",
+            binds.len()
+        )));
+    }
+    if binds
+        .iter()
+        .any(|value| matches!(value, trixdb_core::Value::Float64(v) if !v.is_finite()))
+    {
+        return Err(DbError::TypeMismatch(
+            "non-finite FLOAT bind values are not supported".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn object_version_matches(object: &ObjectVersion, catalog: &CatalogState) -> bool {
