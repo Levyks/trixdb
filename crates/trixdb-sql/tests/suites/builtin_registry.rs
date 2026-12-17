@@ -173,7 +173,9 @@ fn concat_null_semantics_follow_the_dialect() {
     let result = rows(&mut mysql, "SELECT 1 || 0, 'a' || 'b'");
     assert_eq!(result, vec![vec![Value::Bool(true), Value::Bool(false)]]);
     // PIPES_AS_CONCAT restores string concatenation for `||`.
-    rows(&mut mysql, "SET SESSION sql_mode = 'PIPES_AS_CONCAT'");
+    mysql
+        .execute("SET SESSION sql_mode = 'PIPES_AS_CONCAT'", &[])
+        .unwrap();
     let result = rows(&mut mysql, "SELECT 'a' || 'b'");
     assert_eq!(result, vec![vec![Value::Varchar("ab".into())]]);
 }
