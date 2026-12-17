@@ -2,10 +2,12 @@
 //! type and convert the others with the session's formats; this decides the
 //! conversions when an expression is bound, so evaluation never guesses.
 
+use sqlparser::ast::Expr;
+use trixdb_compiler_port::BindConfig;
 use trixdb_core::{DataType, DbError, Row, Value};
-use trixdb_frontend_support::lower::{LowerHost, string_literal};
-use trixdb_ir::BinaryOp;
+use trixdb_frontend_support::lower::{LowerHost, SessionValue, string_literal};
 use trixdb_ir::expr::{BoundExpr, ExprKind, OracleFunc, ScalarFunc};
+use trixdb_ir::{BinaryOp, Scope};
 
 /// The families conversion tells apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +328,128 @@ fn arithmetic_operand<H: LowerHost + ?Sized>(
     match kind(&expr) {
         Kind::Raw => Err(inconsistent(Kind::Raw, Kind::Number)),
         _ => Ok(to_number(host, expr)),
+    }
+}
+
+/// Finish conversions on a bound expression after an execution has replaced
+/// its bind placeholders with values. The expression was completed once at
+/// bind time while those placeholders carried unknown types; the values now
+/// decide their families and fixed-length character padding.
+pub fn complete_runtime(config: &dyn BindConfig, expr: BoundExpr) -> Result<BoundExpr, DbError> {
+    complete_tree(&RuntimeHost(config), expr)
+}
+
+fn complete_tree<H: LowerHost + ?Sized>(host: &H, expr: BoundExpr) -> Result<BoundExpr, DbError> {
+    let rebuilt =
+        trixdb_ir::expr::map_bound_children(&expr, |child| complete_tree(host, child.to_expr()))?;
+    complete(host, rebuilt)
+}
+
+/// Session settings read while completing an expression at execution time.
+struct RuntimeHost<'a>(&'a dyn BindConfig);
+
+impl LowerHost for RuntimeHost<'_> {
+    fn bind(&mut self, _expr: &Expr, _scope: &Scope) -> Result<BoundExpr, DbError> {
+        Err(DbError::Internal(
+            "runtime completion cannot bind a new expression".into(),
+        ))
+    }
+
+    fn session_value(&mut self, _value: SessionValue) -> BoundExpr {
+        BoundExpr::literal(Value::Null)
+    }
+
+    fn strict_vendor(&self) -> bool {
+        self.0.strict_vendor()
+    }
+
+    fn user_name(&self) -> &str {
+        self.0.user()
+    }
+
+    fn schema_name(&self) -> &str {
+        self.0.schema()
+    }
+
+    fn selected_schema(&self) -> Option<&str> {
+        self.0.selected_schema()
+    }
+
+    fn defining(&self) -> bool {
+        false
+    }
+
+    fn baked_instant(&mut self) -> i64 {
+        0
+    }
+
+    fn mark_unreusable(&mut self) {}
+
+    fn system_variable(&mut self, name: &str) -> Result<Value, DbError> {
+        self.0.system_variable(name)
+    }
+
+    fn mysql(&self) -> &trixdb_ir::mysql::Settings {
+        self.0.mysql()
+    }
+
+    fn user_variables(&self) -> &trixdb_ir::mysql::UserVariables {
+        self.0.user_variables()
+    }
+
+    fn full_text(
+        &mut self,
+        _mode: trixdb_ir::mysql::MatchMode,
+        _args: Vec<BoundExpr>,
+        _scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        Err(DbError::Internal(
+            "runtime completion does not evaluate full-text calls".into(),
+        ))
+    }
+
+    fn prior(&mut self, _inner: &Expr) -> Result<BoundExpr, DbError> {
+        Err(DbError::Internal(
+            "runtime completion does not bind PRIOR".into(),
+        ))
+    }
+
+    fn hierarchy_column(&self, _written: &Expr, _scope: &Scope) -> Result<BoundExpr, DbError> {
+        Err(DbError::Internal(
+            "runtime completion does not resolve hierarchy columns".into(),
+        ))
+    }
+
+    fn date_format(&self) -> Option<&str> {
+        self.0.date_format()
+    }
+
+    fn timestamp_format(&self) -> Option<&str> {
+        self.0.timestamp_format()
+    }
+
+    fn parameter(&self, name: &str) -> Option<&str> {
+        self.0.display_parameter(name)
+    }
+
+    fn altered_parameter(&self, name: &str) -> Option<&str> {
+        self.0.display_params().get(name).map(String::as_str)
+    }
+
+    fn release(&self) -> trixdb_core::Release {
+        self.0.release()
+    }
+
+    fn time_zone(&self) -> String {
+        match self.0.time_zone_region() {
+            Some(region) => region.to_string(),
+            None => {
+                let minutes = self.0.time_zone_minutes();
+                let sign = if minutes < 0 { '-' } else { '+' };
+                let minutes = minutes.unsigned_abs();
+                format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+            }
+        }
     }
 }
 

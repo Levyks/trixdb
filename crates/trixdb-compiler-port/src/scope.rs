@@ -34,6 +34,7 @@ impl CatalogScope for TableDef {
                     .with_spelling(column.display_spelling())
                     .with_declared(&column.declared)
                     .with_nullable(column.nullable)
+                    .with_not_null_from_key(column.not_null_from_key)
                 })
                 .collect(),
             fulltext_indexes,

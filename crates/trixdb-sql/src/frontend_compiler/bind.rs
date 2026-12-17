@@ -1889,7 +1889,13 @@ fn bind_select<'t>(
             .iter()
             .zip(&output_names)
             .map(|(expr, name)| {
-                ColumnMeta::new(name.clone(), expr.data_type(), nullability.nullable(expr))
+                output_column_meta(
+                    expr,
+                    name.clone(),
+                    expr.data_type(),
+                    nullability.nullable(expr),
+                    &input_scope,
+                )
             })
             .collect();
         return Ok(Some(BoundSelect {
@@ -1945,10 +1951,12 @@ fn bind_select<'t>(
             .iter()
             .zip(&output_names)
             .map(|(expr, name)| {
-                ColumnMeta::new(
+                output_column_meta(
+                    expr,
                     name.clone(),
                     aggregate_aware_type(expr, &specs),
                     nullability.nullable(expr),
+                    &input_scope,
                 )
             })
             .collect();
@@ -1976,13 +1984,20 @@ fn bind_select<'t>(
             .iter()
             .zip(&output_names)
             .map(|(expr, name)| {
-                ColumnMeta::new(name.clone(), expr.data_type(), nullability.nullable(expr))
+                output_column_meta(
+                    expr,
+                    name.clone(),
+                    expr.data_type(),
+                    nullability.nullable(expr),
+                    &input_scope,
+                )
             })
             .collect();
         if mysql_scalar_aggregate_quirk && group_exprs.is_empty() {
             for (column, expr) in output_schema.iter_mut().zip(&output_exprs) {
                 if bound_references_input_column(expr.as_ref()) {
                     column.nullable = true;
+                    column.not_null_from_key = false;
                 }
             }
         }
@@ -2023,6 +2038,24 @@ fn bind_select<'t>(
         deferred_projection: None,
         untyped_null_columns,
     }))
+}
+
+fn output_column_meta(
+    expr: &BoundExpr,
+    name: String,
+    data_type: DataType,
+    nullable: bool,
+    input_scope: &Scope,
+) -> ColumnMeta {
+    let not_null_from_key = matches!(
+        expr.node(),
+        ExprKind::Column { index, .. }
+            if input_scope
+                .columns
+                .get(*index)
+                .is_some_and(|column| column.not_null_from_key)
+    );
+    ColumnMeta::new(name, data_type, nullable).with_not_null_from_key(not_null_from_key)
 }
 
 fn schema_with_input_carry(
@@ -3832,7 +3865,8 @@ fn bind_lateral_join<'t>(
                 column.data_type.clone(),
                 false,
             )
-            .with_nullable(column.nullable || join_type == JoinType::Left),
+            .with_nullable(column.nullable || join_type == JoinType::Left)
+            .with_not_null_from_key(column.not_null_from_key && join_type != JoinType::Left),
         );
     }
     let right_width = right_scope.columns.len();
@@ -4091,7 +4125,8 @@ fn bind_table_factor<'t>(
                     false,
                 )
                 .with_spelling(&column.name)
-                .with_nullable(column.nullable),
+                .with_nullable(column.nullable)
+                .with_not_null_from_key(column.not_null_from_key),
             );
         }
         let output_schema = inner.output_schema.clone();
@@ -4157,7 +4192,8 @@ fn bind_table_factor<'t>(
                     false,
                 )
                 .with_spelling(&column.name)
-                .with_nullable(column.nullable),
+                .with_nullable(column.nullable)
+                .with_not_null_from_key(column.not_null_from_key),
             );
         }
         return Ok(Some(BoundRelation {
@@ -4308,6 +4344,7 @@ fn bind_table_factor<'t>(
         let mut scope = view.scope(Some(qualifier));
         for (column, runtime) in scope.columns.iter_mut().zip(&inner.output_schema) {
             column.nullable = runtime.nullable;
+            column.not_null_from_key = runtime.not_null_from_key;
         }
         if mode.needs_rownum {
             scope
@@ -4705,6 +4742,7 @@ fn scope_from_meta(meta: &[ColumnMeta]) -> Scope {
             .map(|column| {
                 ScopeColumn::new(column.name.clone(), None, column.data_type.clone(), false)
                     .with_nullable(column.nullable)
+                    .with_not_null_from_key(column.not_null_from_key)
             })
             .collect(),
         fulltext_indexes: Vec::new(),

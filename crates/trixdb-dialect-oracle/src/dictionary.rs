@@ -407,6 +407,170 @@ fn date() -> DataType {
 }
 
 fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
+    let mut cols = virtual_schema_raw(table);
+    let not_null = reference_not_null(oracle_view_name(table));
+    for column in &mut cols {
+        column.nullable = !not_null
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&column.name));
+    }
+    cols
+}
+
+fn oracle_view_name(table: VirtualTable) -> &'static str {
+    match table {
+        VirtualTable::Dual => "DUAL",
+        VirtualTable::UserTables => "USER_TABLES",
+        VirtualTable::AllTables => "ALL_TABLES",
+        VirtualTable::DbaTables => "DBA_TABLES",
+        VirtualTable::UserViews => "USER_VIEWS",
+        VirtualTable::AllViews => "ALL_VIEWS",
+        VirtualTable::DbaViews => "DBA_VIEWS",
+        VirtualTable::UserTabColumns => "USER_TAB_COLUMNS",
+        VirtualTable::AllTabColumns => "ALL_TAB_COLUMNS",
+        VirtualTable::DbaTabColumns => "DBA_TAB_COLUMNS",
+        VirtualTable::UserIndexes => "USER_INDEXES",
+        VirtualTable::AllIndexes => "ALL_INDEXES",
+        VirtualTable::DbaIndexes => "DBA_INDEXES",
+        VirtualTable::UserTabPartitions => "USER_TAB_PARTITIONS",
+        VirtualTable::AllTabPartitions => "ALL_TAB_PARTITIONS",
+        VirtualTable::DbaTabPartitions => "DBA_TAB_PARTITIONS",
+        VirtualTable::Version => "V$VERSION",
+        VirtualTable::VSession => "V$SESSION",
+        VirtualTable::VDatabase => "V$DATABASE",
+        VirtualTable::UserUsers => "USER_USERS",
+        VirtualTable::AllUsers => "ALL_USERS",
+        VirtualTable::DbaUsers => "DBA_USERS",
+        VirtualTable::UserObjects => "USER_OBJECTS",
+        VirtualTable::AllObjects => "ALL_OBJECTS",
+        VirtualTable::DbaObjects => "DBA_OBJECTS",
+        VirtualTable::UserSequences => "USER_SEQUENCES",
+        VirtualTable::AllSequences => "ALL_SEQUENCES",
+        VirtualTable::DbaSequences => "DBA_SEQUENCES",
+        VirtualTable::UserIndColumns => "USER_IND_COLUMNS",
+        VirtualTable::AllIndColumns => "ALL_IND_COLUMNS",
+        VirtualTable::DbaIndColumns => "DBA_IND_COLUMNS",
+        VirtualTable::UserConstraints => "USER_CONSTRAINTS",
+        VirtualTable::AllConstraints => "ALL_CONSTRAINTS",
+        VirtualTable::DbaConstraints => "DBA_CONSTRAINTS",
+        VirtualTable::UserConsColumns => "USER_CONS_COLUMNS",
+        VirtualTable::AllConsColumns => "ALL_CONS_COLUMNS",
+        VirtualTable::DbaConsColumns => "DBA_CONS_COLUMNS",
+        VirtualTable::UserTabCols => "USER_TAB_COLS",
+        VirtualTable::AllTabCols => "ALL_TAB_COLS",
+        VirtualTable::DbaTabCols => "DBA_TAB_COLS",
+        VirtualTable::AllTypes => "ALL_TYPES",
+        VirtualTable::AllTriggerCols => "ALL_TRIGGER_COLS",
+        VirtualTable::UserTabPrivs => "USER_TAB_PRIVS",
+        VirtualTable::AllTabPrivs => "ALL_TAB_PRIVS",
+        VirtualTable::DbaTabPrivs => "DBA_TAB_PRIVS",
+        VirtualTable::AllProcedures => "ALL_PROCEDURES",
+        VirtualTable::AllArguments => "ALL_ARGUMENTS",
+        VirtualTable::UserTabComments => "USER_TAB_COMMENTS",
+        VirtualTable::AllTabComments => "ALL_TAB_COMMENTS",
+        VirtualTable::DbaTabComments => "DBA_TAB_COMMENTS",
+        VirtualTable::UserColComments => "USER_COL_COMMENTS",
+        VirtualTable::AllColComments => "ALL_COL_COMMENTS",
+        VirtualTable::DbaColComments => "DBA_COL_COMMENTS",
+        VirtualTable::UserSynonyms => "USER_SYNONYMS",
+        VirtualTable::AllSynonyms => "ALL_SYNONYMS",
+        VirtualTable::DbaSynonyms => "DBA_SYNONYMS",
+        VirtualTable::UserDependencies => "USER_DEPENDENCIES",
+        VirtualTable::AllDependencies => "ALL_DEPENDENCIES",
+        VirtualTable::DbaDependencies => "DBA_DEPENDENCIES",
+        VirtualTable::UserTriggers => "USER_TRIGGERS",
+        VirtualTable::AllTriggers => "ALL_TRIGGERS",
+        VirtualTable::DbaTriggers => "DBA_TRIGGERS",
+        VirtualTable::UserSource => "USER_SOURCE",
+        VirtualTable::AllSource => "ALL_SOURCE",
+        VirtualTable::DbaSource => "DBA_SOURCE",
+        VirtualTable::NlsSessionParameters => "NLS_SESSION_PARAMETERS",
+        VirtualTable::GlobalName => "GLOBAL_NAME",
+    }
+}
+
+/// Columns Oracle reports as NOT NULL in these dictionary relations.
+fn reference_not_null(view: &str) -> &'static [&'static str] {
+    match view {
+        "USER_TABLES" => &["TABLE_NAME"],
+        "ALL_TABLES" => &["OWNER", "TABLE_NAME"],
+        "DBA_TABLES" => &["OWNER", "TABLE_NAME"],
+        "USER_VIEWS" => &["VIEW_NAME"],
+        "ALL_VIEWS" => &["OWNER", "VIEW_NAME"],
+        "DBA_VIEWS" => &["OWNER", "VIEW_NAME"],
+        "USER_TAB_COLUMNS" => &["TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH"],
+        "ALL_TAB_COLUMNS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH"],
+        "DBA_TAB_COLUMNS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME", "DATA_LENGTH"],
+        "USER_INDEXES" => &["INDEX_NAME", "TABLE_OWNER", "TABLE_NAME"],
+        "ALL_INDEXES" => &["OWNER", "INDEX_NAME", "TABLE_OWNER", "TABLE_NAME"],
+        "DBA_INDEXES" => &["OWNER", "INDEX_NAME", "TABLE_OWNER", "TABLE_NAME"],
+        "USER_USERS" => &[
+            "USERNAME",
+            "USER_ID",
+            "ACCOUNT_STATUS",
+            "DEFAULT_TABLESPACE",
+            "TEMPORARY_TABLESPACE",
+            "CREATED",
+        ],
+        "ALL_USERS" => &["USERNAME", "USER_ID", "CREATED"],
+        "DBA_USERS" => &[
+            "USERNAME",
+            "USER_ID",
+            "ACCOUNT_STATUS",
+            "DEFAULT_TABLESPACE",
+            "TEMPORARY_TABLESPACE",
+            "CREATED",
+            "PROFILE",
+        ],
+        "USER_SEQUENCES" => &["SEQUENCE_NAME", "INCREMENT_BY", "CACHE_SIZE", "LAST_NUMBER"],
+        "ALL_SEQUENCES" | "DBA_SEQUENCES" => &[
+            "SEQUENCE_OWNER",
+            "SEQUENCE_NAME",
+            "INCREMENT_BY",
+            "CACHE_SIZE",
+            "LAST_NUMBER",
+        ],
+        "ALL_IND_COLUMNS" | "DBA_IND_COLUMNS" => &[
+            "INDEX_OWNER",
+            "INDEX_NAME",
+            "TABLE_OWNER",
+            "TABLE_NAME",
+            "COLUMN_POSITION",
+            "COLUMN_LENGTH",
+        ],
+        "USER_CONSTRAINTS" | "ALL_CONSTRAINTS" | "DBA_CONSTRAINTS" => {
+            &["CONSTRAINT_NAME", "TABLE_NAME"]
+        }
+        "USER_CONS_COLUMNS" | "ALL_CONS_COLUMNS" | "DBA_CONS_COLUMNS" => {
+            &["OWNER", "CONSTRAINT_NAME", "TABLE_NAME"]
+        }
+        "USER_TAB_COLS" => &[
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "DATA_LENGTH",
+            "INTERNAL_COLUMN_ID",
+        ],
+        "ALL_TAB_COLS" | "DBA_TAB_COLS" => &[
+            "OWNER",
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "DATA_LENGTH",
+            "INTERNAL_COLUMN_ID",
+        ],
+        "ALL_ARGUMENTS" => &["OWNER", "OBJECT_ID", "POSITION", "SEQUENCE", "DATA_LEVEL"],
+        "USER_TAB_COMMENTS" => &["TABLE_NAME"],
+        "ALL_TAB_COMMENTS" | "DBA_TAB_COMMENTS" => &["OWNER", "TABLE_NAME"],
+        "USER_COL_COMMENTS" => &["TABLE_NAME", "COLUMN_NAME"],
+        "ALL_COL_COMMENTS" | "DBA_COL_COMMENTS" => &["OWNER", "TABLE_NAME", "COLUMN_NAME"],
+        "USER_SYNONYMS" => &["SYNONYM_NAME", "TABLE_NAME"],
+        "ALL_SYNONYMS" | "DBA_SYNONYMS" => &["OWNER", "SYNONYM_NAME", "TABLE_NAME"],
+        "USER_DEPENDENCIES" => &["NAME"],
+        "ALL_DEPENDENCIES" | "DBA_DEPENDENCIES" => &["OWNER", "NAME"],
+        _ => &[],
+    }
+}
+
+fn virtual_schema_raw(table: VirtualTable) -> Vec<ColumnMeta> {
     let all = table.includes_owner();
     match table {
         VirtualTable::Dual => vec![meta("DUMMY", varchar())],

@@ -129,14 +129,14 @@ fn rewrite_fetch_quantities(
             i += 1;
             continue;
         }
-        let Some(quantity_start) = (first + 1..tokens.len()).find(|&at| significant(&tokens[at].token))
+        let Some(quantity_start) =
+            (first + 1..tokens.len()).find(|&at| significant(&tokens[at].token))
         else {
             out.push(tokens[i].clone());
             i += 1;
             continue;
         };
-        if word(&tokens[quantity_start].token, "ROW")
-            || word(&tokens[quantity_start].token, "ROWS")
+        if word(&tokens[quantity_start].token, "ROW") || word(&tokens[quantity_start].token, "ROWS")
         {
             out.extend(tokens[i..quantity_start].iter().cloned());
             i = quantity_start;
@@ -168,9 +168,9 @@ fn rewrite_fetch_quantities(
         };
         let mut parser = Parser::new(&OracleDialect {})
             .with_tokens_with_locations(tokens[quantity_start..terminator].to_vec());
-        let quantity = parser.parse_expr().map_err(|error| {
-            DbError::Syntax(error.to_string())
-        })?;
+        let quantity = parser
+            .parse_expr()
+            .map_err(|error| DbError::Syntax(error.to_string()))?;
         quantities.push(quantity);
         out.extend(tokens[i..quantity_start].iter().cloned());
         out.push(sqlparser::tokenizer::TokenWithSpan::new(
@@ -183,6 +183,116 @@ fn rewrite_fetch_quantities(
         i = terminator;
     }
     Ok((out, quantities))
+}
+
+/// sqlparser reads `op ANY (subquery)` but not Oracle's value-list form
+/// `op ANY (1, 3)`: it takes the parentheses as the arithmetic grouping around
+/// one expression. Give the list its own inner parentheses so the parser
+/// produces the tuple the binder already turns into ORed comparisons. Applies
+/// to `ANY`, `SOME` and `ALL` lists on every release.
+fn rewrite_quantified_lists(
+    tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
+) -> Vec<sqlparser::tokenizer::TokenWithSpan> {
+    fn significant(token: &Token) -> bool {
+        !matches!(token, Token::Whitespace(_))
+    }
+    fn comparison(token: &Token) -> bool {
+        matches!(
+            token,
+            Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
+        )
+    }
+    let significant_at: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| significant(&token.token))
+        .map(|(at, _)| at)
+        .collect();
+    let mut open_after = vec![false; tokens.len()];
+    let mut close_before = vec![false; tokens.len()];
+    for position in 1..significant_at.len() {
+        let word_at = significant_at[position];
+        let Token::Word(word) = &tokens[word_at].token else {
+            continue;
+        };
+        if word.quote_style.is_some()
+            || !(word.value.eq_ignore_ascii_case("ANY")
+                || word.value.eq_ignore_ascii_case("SOME")
+                || word.value.eq_ignore_ascii_case("ALL"))
+            || !comparison(&tokens[significant_at[position - 1]].token)
+        {
+            continue;
+        }
+        let Some(&lparen_at) = significant_at.get(position + 1) else {
+            continue;
+        };
+        if !matches!(tokens[lparen_at].token, Token::LParen) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut has_list_comma = false;
+        let mut first_inside = None;
+        let mut rparen_at = None;
+        for &at in &significant_at[position + 1..] {
+            if first_inside.is_none() && at != lparen_at {
+                first_inside = Some(at);
+            }
+            match &tokens[at].token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        rparen_at = Some(at);
+                        break;
+                    }
+                }
+                Token::Comma if depth == 1 && at != lparen_at => has_list_comma = true,
+                _ => {}
+            }
+        }
+        let (Some(rparen_at), true) = (rparen_at, has_list_comma) else {
+            continue;
+        };
+        let Some(first_at) = first_inside else {
+            continue;
+        };
+        match &tokens[first_at].token {
+            // A subquery keeps its own parentheses; an already grouped tuple
+            // needs no extra grouping.
+            Token::LParen => continue,
+            Token::Word(first)
+                if first.quote_style.is_none()
+                    && (first.value.eq_ignore_ascii_case("SELECT")
+                        || first.value.eq_ignore_ascii_case("WITH")) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        open_after[lparen_at] = true;
+        close_before[rparen_at] = true;
+    }
+    if !open_after.iter().any(|flag| *flag) && !close_before.iter().any(|flag| *flag) {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len() + 16);
+    for (at, token) in tokens.into_iter().enumerate() {
+        let span = token.span;
+        if close_before[at] {
+            out.push(sqlparser::tokenizer::TokenWithSpan::new(
+                Token::RParen,
+                span,
+            ));
+        }
+        out.push(token);
+        if open_after[at] {
+            out.push(sqlparser::tokenizer::TokenWithSpan::new(
+                Token::LParen,
+                span,
+            ));
+        }
+    }
+    out
 }
 
 struct FetchQuantities {
@@ -300,6 +410,7 @@ pub fn parse(sql: &str, release: Release) -> Result<OracleStatement, DbError> {
     let parse_with = |text: &str| -> Result<(Vec<Statement>, BindLayout), DbError> {
         let scanned = scan_statement(text, &OracleDialect {}, &crate::binds::RULES)?;
         let (tokens, fetch_quantities) = rewrite_fetch_quantities(scanned.tokens)?;
+        let tokens = rewrite_quantified_lists(tokens);
         let statements = shape::parse_with(tokens, |tokens| {
             let mut statements = Parser::new(&OracleDialect {})
                 .with_tokens_with_locations(tokens)

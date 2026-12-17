@@ -431,6 +431,131 @@ fn collect_conjuncts(
     Some(())
 }
 
+fn bind_value<'a>(value: &'a Value, config: &dyn BindConfig) -> std::borrow::Cow<'a, Value> {
+    use std::borrow::Cow;
+    match value {
+        Value::Varchar(text) if text.is_empty() && config.empty_string_as_null() => {
+            Cow::Owned(Value::Null)
+        }
+        other => Cow::Borrowed(other),
+    }
+}
+
+/// Complete a direct plan's comparisons with the values this execution
+/// supplies. A comparison whose column itself must be converted (text against
+/// a number) cannot keep the direct path; returning `None` sends the execution
+/// to the generic compiled plan.
+fn oracle_prepared_plan(
+    plan: &DirectPlan,
+    binds: &[Value],
+    outer_row: Option<&[Value]>,
+    config: &dyn BindConfig,
+) -> Result<Option<DirectPlan>, DbError> {
+    if config.dialect() != trixdb_core::Dialect::Oracle {
+        return Ok(None);
+    }
+    let operand_expr = |operand: &Operand| -> Result<BoundExpr, DbError> {
+        Ok(match operand {
+            Operand::Column {
+                index,
+                data_type,
+                declared,
+                ..
+            } => BoundExpr::column(*index, data_type.clone(), declared.clone()),
+            Operand::OuterCol { index } => {
+                let value = outer_row
+                    .and_then(|values| values.get(*index))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                BoundExpr::literal(bind_value(&value, config).into_owned())
+            }
+            Operand::Bind { index } => {
+                let Some(value) = binds.get(*index) else {
+                    return Err(DbError::TypeMismatch(format!(
+                        "bind requires value at index {index}, but only {} values were supplied",
+                        binds.len()
+                    )));
+                };
+                BoundExpr::literal(bind_value(value, config).into_owned())
+            }
+            Operand::Literal(value) => BoundExpr::literal(value.clone()),
+        })
+    };
+    let keep_operand = |original: &Operand, completed: ExprRef<'_>| -> Option<Operand> {
+        match original {
+            Operand::Column {
+                index,
+                data_type,
+                declared,
+                ..
+            } => match completed.node() {
+                ExprKind::Column {
+                    index: completed_index,
+                    data_type: completed_type,
+                    declared: completed_declared,
+                } if completed_index == index
+                    && completed_type == data_type
+                    && completed_declared == declared =>
+                {
+                    Some(original.clone())
+                }
+                _ => None,
+            },
+            Operand::Bind { .. } | Operand::OuterCol { .. } | Operand::Literal(_) => {
+                match completed.node() {
+                    ExprKind::Literal(value) => Some(Operand::Literal(value.clone())),
+                    _ => None,
+                }
+            }
+        }
+    };
+    let mut predicate = Vec::with_capacity(plan.predicate.len());
+    for comparison in &plan.predicate {
+        let completed = trixdb_dialect_oracle::typing::complete_runtime(
+            config,
+            BoundExpr::binary(
+                operand_expr(&comparison.left)?,
+                comparison.op.into(),
+                operand_expr(&comparison.right)?,
+            ),
+        )?;
+        let ExprKind::Binary { left, right, .. } = completed.node() else {
+            return Ok(None);
+        };
+        let Some(left) = keep_operand(&comparison.left, left) else {
+            return Ok(None);
+        };
+        let Some(right) = keep_operand(&comparison.right, right) else {
+            return Ok(None);
+        };
+        predicate.push(Conjunct {
+            left,
+            op: comparison.op,
+            right,
+        });
+    }
+    let mut prepared = plan.clone();
+    prepared.predicate = predicate;
+    if plan.direct_point.is_some() {
+        prepared.direct_point = build_point_spec(&prepared.table, &prepared.predicate);
+        if prepared.direct_point.is_none() {
+            return Ok(None);
+        }
+    }
+    if plan.direct_index_range.is_some() {
+        prepared.direct_index_range = build_index_spec(
+            &prepared.table,
+            &prepared.predicate,
+            &prepared.sort_keys,
+            prepared.row_limit,
+        );
+        if prepared.direct_index_range.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(prepared))
+}
+
 /// A `column <op> constant-or-bind` comparison with the column on the left.
 fn column_probe(comparison: &Conjunct) -> Option<(usize, CompareOp, &Operand)> {
     let (column, op, probe) = match (&comparison.left, &comparison.right) {
@@ -656,18 +781,28 @@ pub(crate) fn execute_with_outer(
     outer_row: Option<&[Value]>,
     row_limit: Option<usize>,
     cancel: &trixdb_core::cancel::Cancel,
-) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+) -> Result<Option<(Vec<ColumnMeta>, Vec<Row>)>, DbError> {
     if plan.catalog_generation != catalog.generation() {
         return Err(DbError::Internal(
             "stale direct plan reached execution".into(),
         ));
     }
+    let prepared;
+    let plan = if config.dialect() == trixdb_core::Dialect::Oracle {
+        let Some(rewritten) = oracle_prepared_plan(plan, binds, outer_row, config)? else {
+            return Ok(None);
+        };
+        prepared = rewritten;
+        &prepared
+    } else {
+        plan
+    };
     let effective_limit = match (plan.row_limit, row_limit) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
     if effective_limit == Some(0) {
-        return Ok((plan.output_schema.clone(), Vec::new()));
+        return Ok(Some((plan.output_schema.clone(), Vec::new())));
     }
     let predicate = instantiate_predicate(plan, binds, outer_row, config)?;
     let partition_list = partitions_for_scan(
@@ -719,10 +854,10 @@ pub(crate) fn execute_with_outer(
         } else {
             rows.len() as i64
         };
-        return Ok((
+        return Ok(Some((
             plan.output_schema.clone(),
             vec![Row::new(vec![Value::Int64(count)])],
-        ));
+        )));
     }
 
     let mut filtered = Vec::with_capacity(rows.len());
@@ -819,7 +954,7 @@ pub(crate) fn execute_with_outer(
         }
         out.push(Row::new(values));
     }
-    Ok((plan.output_schema.clone(), out))
+    Ok(Some((plan.output_schema.clone(), out)))
 }
 
 fn compare_rows_for_sort(a: &Row, b: &Row, keys: &[DirectSortKey]) -> std::cmp::Ordering {
@@ -1185,6 +1320,16 @@ pub(crate) fn execute_snapshot(
     if instr_ref.is_some_and(|i| i.controls.force_base_scan || i.controls.generic_only) {
         return Ok(None);
     }
+    let prepared;
+    let plan: &Arc<DirectPlan> = if config.dialect() == trixdb_core::Dialect::Oracle {
+        let Some(rewritten) = oracle_prepared_plan(plan.as_ref(), binds, None, config)? else {
+            return Ok(None);
+        };
+        prepared = Arc::new(rewritten);
+        &prepared
+    } else {
+        plan
+    };
     if plan.row_limit == Some(0) {
         return Ok(Some(DirectOutput::Rows(
             plan.output_schema.clone(),
@@ -1241,6 +1386,16 @@ pub(crate) fn execute_txn(
     if instr_ref.is_some_and(|i| i.controls.force_base_scan || i.controls.generic_only) {
         return Ok(None);
     }
+    let prepared;
+    let plan: &Arc<DirectPlan> = if config.dialect() == trixdb_core::Dialect::Oracle {
+        let Some(rewritten) = oracle_prepared_plan(plan.as_ref(), binds, None, config)? else {
+            return Ok(None);
+        };
+        prepared = Arc::new(rewritten);
+        &prepared
+    } else {
+        plan
+    };
     if plan.row_limit == Some(0) {
         return Ok(Some(DirectOutput::Rows(
             plan.output_schema.clone(),

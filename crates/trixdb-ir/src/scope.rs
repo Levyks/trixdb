@@ -22,6 +22,8 @@ pub struct ScopeColumn {
     /// Whether the rows of this scope can hold NULL here: the column allows
     /// it, or an outer join puts NULL where it has no match.
     pub nullable: bool,
+    /// The column is NOT NULL only through its table's primary key.
+    pub not_null_from_key: bool,
     /// How many query blocks out from the nearest enclosing one this column
     /// is, in the outer scope of a subquery. A nearer block hides the names
     /// of a farther one.
@@ -36,6 +38,11 @@ impl ScopeColumn {
 
     pub fn with_nullable(mut self, nullable: bool) -> Self {
         self.nullable = nullable;
+        self
+    }
+
+    pub fn with_not_null_from_key(mut self, not_null_from_key: bool) -> Self {
+        self.not_null_from_key = not_null_from_key;
         self
     }
 
@@ -59,6 +66,7 @@ impl ScopeColumn {
             spelling: None,
             declared: String::new(),
             nullable: true,
+            not_null_from_key: false,
             depth: 0,
         }
     }
@@ -124,6 +132,7 @@ impl Scope {
     pub fn null_extended(mut self) -> Self {
         for column in &mut self.columns {
             column.nullable = true;
+            column.not_null_from_key = false;
         }
         self
     }
@@ -209,6 +218,7 @@ impl Scope {
                     column.data_type.clone(),
                     column.nullable,
                 )
+                .with_not_null_from_key(column.not_null_from_key)
             })
             .collect()
     }

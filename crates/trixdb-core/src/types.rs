@@ -449,6 +449,12 @@ pub struct ColumnMeta {
     pub name: String,
     pub data_type: DataType,
     pub nullable: bool,
+    /// The source column is mandatory only because it belongs to a primary
+    /// key. A select describes it as NOT NULL, but a dialect whose keys do not
+    /// declare their columns (`key_declares_not_null = false`, Oracle) does not
+    /// copy that requirement into a table made from the query.
+    #[serde(default)]
+    pub not_null_from_key: bool,
 }
 
 impl ColumnMeta {
@@ -457,7 +463,13 @@ impl ColumnMeta {
             name: name.into(),
             data_type,
             nullable,
+            not_null_from_key: false,
         }
+    }
+
+    pub fn with_not_null_from_key(mut self, not_null_from_key: bool) -> Self {
+        self.not_null_from_key = not_null_from_key;
+        self
     }
 }
 

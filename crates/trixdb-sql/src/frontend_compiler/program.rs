@@ -155,7 +155,12 @@ impl QueryProgram {
 
 /// The values of this execution.
 pub(crate) fn frame_of<'a>(ctx: &'a ReadContext<'_, '_>) -> Frame<'a> {
-    Frame::new(ctx.binds, ctx.config, ctx.slots).with_outer(outer_values(ctx))
+    let frame = Frame::new(ctx.binds, ctx.config, ctx.slots).with_outer(outer_values(ctx));
+    if ctx.config.dialect() == trixdb_core::Dialect::Oracle {
+        frame.with_completer(trixdb_dialect_oracle::typing::complete_runtime)
+    } else {
+        frame
+    }
 }
 
 /// The keys a compiled access takes from this execution, or `None` when a key

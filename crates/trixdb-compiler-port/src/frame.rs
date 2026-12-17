@@ -12,6 +12,11 @@ use trixdb_ir::{EvalCtx, RuntimeSlot, RuntimeSlotFrame};
 
 use crate::bind_config::BindConfig;
 
+/// Completes an expression after an execution has filled its bind slots. The
+/// SQL frontend supplies this for dialects whose implicit conversions depend on
+/// the runtime operand values.
+pub type ExprCompleter = fn(&dyn BindConfig, BoundExpr) -> Result<BoundExpr, DbError>;
+
 /// Binds, session values and the enclosing row of one execution. Opening a
 /// compiled plan asks it for the expressions its operators own.
 pub struct Frame<'a> {
@@ -25,6 +30,7 @@ pub struct Frame<'a> {
     /// The plan is opened for its result description only: values that must be
     /// supplied, such as a row limit, are not read.
     describing: bool,
+    completer: Option<ExprCompleter>,
 }
 
 impl<'a> Frame<'a> {
@@ -40,7 +46,15 @@ impl<'a> Frame<'a> {
             slots,
             captured: OnceCell::new(),
             describing: false,
+            completer: None,
         }
+    }
+
+    /// Complete expressions after filling their slots with this frontend's
+    /// implicit conversions.
+    pub fn with_completer(mut self, completer: ExprCompleter) -> Self {
+        self.completer = Some(completer);
+        self
     }
 
     pub fn with_outer(mut self, outer: &'a [Value]) -> Self {
@@ -72,7 +86,11 @@ impl<'a> Frame<'a> {
             return Ok(expr.clone());
         }
         if self.config.dialect() != Dialect::MySql {
-            return expr.fill_slots(&mut &*self);
+            let filled = expr.fill_slots(&mut &*self)?;
+            return match self.completer {
+                Some(complete) => complete(self.config, filled),
+                None => Ok(filled),
+            };
         }
         expr.clone()
             .with_env(self.slots().env.clone())
