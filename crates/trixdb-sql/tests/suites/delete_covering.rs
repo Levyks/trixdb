@@ -11,7 +11,6 @@
 //! indexed DELETE/UPDATE on such tables regardless of column types.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
 

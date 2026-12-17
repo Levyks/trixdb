@@ -3,7 +3,6 @@
 //! not just visible results.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::{DbError, Value};
 use trixdb_rowstore::consistency::check_table_consistency;
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

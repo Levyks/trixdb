@@ -2,7 +2,6 @@
 //! range operator. Source-pass cases, not executed during that campaign.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::{Engine, Session, SessionConfig};
 

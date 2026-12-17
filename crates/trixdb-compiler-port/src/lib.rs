@@ -38,7 +38,7 @@ pub use policy::{
 pub use effects::Effects;
 pub use profile::{
     AccessAction, AccessPlan, AccessTarget, AnalyzeTable, Command, CreateSequence, DialectPolicy, DialectPolicyOp,
-    DialectPolicyResult, SessionChange, TruncateTable, TxnAction,
+    DialectPolicyResult, RenameTable, SessionChange, TruncateTable, TxnAction,
 };
 pub use query::{QueryContext, QueryProgram};
 pub use scope::{CatalogScope, DefinitionNotes};

@@ -1,7 +1,6 @@
 //! Comments before a statement never change what it does.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use crate::support;
 
 use support::rows;

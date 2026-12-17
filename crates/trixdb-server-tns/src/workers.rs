@@ -2,7 +2,6 @@
 //! Runtime neutral, so the Tokio and smol listeners share it.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;

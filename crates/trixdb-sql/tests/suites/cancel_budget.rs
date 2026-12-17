@@ -5,7 +5,7 @@
 //! with `DbError::ResourceExceeded` instead of exhausting memory.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
+use trixdb_sql::SessionTestControl as _;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
 

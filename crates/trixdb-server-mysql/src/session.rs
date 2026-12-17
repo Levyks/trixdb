@@ -10,7 +10,6 @@
 
 #![allow(clippy::result_large_err)]
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_sql::EngineAuthExt as _;
 use std::collections::HashMap;
 use std::io;

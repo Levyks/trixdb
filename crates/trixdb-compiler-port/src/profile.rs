@@ -37,6 +37,15 @@ pub struct CreateSequence {
     pub cycle: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameTable {
+    pub old_schema: String,
+    pub old_name: String,
+    pub new_schema: String,
+    pub new_name: String,
+    pub spelling: String,
+}
+
 pub enum Command {
     Query(Arc<dyn QueryProgram>),
     Analyze(AnalyzeTable),

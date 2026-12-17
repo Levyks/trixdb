@@ -2,7 +2,6 @@
 //! what it observes as typed [`Outcome`]s built from the source values.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

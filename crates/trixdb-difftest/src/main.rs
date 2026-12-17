@@ -5,7 +5,6 @@
 //! harness itself could not run.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 mod case;
 mod compare;
 mod coverage;

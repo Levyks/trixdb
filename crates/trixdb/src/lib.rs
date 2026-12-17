@@ -10,7 +10,7 @@
 //! parent:
 //!
 //! ```rust
-//! use trixdb::{Database, DbError, Outcome, SessionExt, Value};
+//! use trixdb::{Database, DbError, Outcome, Value};
 //!
 //! # fn main() -> Result<(), DbError> {
 //! let db = Database::in_memory()?;
@@ -130,7 +130,6 @@ pub use trixdb_sql::Durability;
 pub use trixdb_sql::LayoutMigrationReport;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 pub use trixdb_sql::ListenerAuth;
-pub use trixdb_sql::SessionExt;
 pub use trixdb_sql::{AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BindLabel, BindLayout, BoundParam, Cancel, CancelHandle, CancelSignal, CatalogHeader, CatalogInspection, DEFAULT_PERSISTENT_LAYOUT, Description, EngineOptions, Execution, FetchLimits, FetchedBatch, LanguageState, MutationResult, Outcome, OwnedRowIter, ParameterMeta, Prepared, PrincipalLease, QueryCursor, ResultColumn, ScopeId, Session, SessionConfig, SessionStatus, SpillPolicy, StatementKind, StatementRef, StorageLayout, SweepReport, TxnState, validate_bound_params, value_cost};
 pub use typed::{
     BindParams, FromCell, LendingCursor, OwnedRow, Param, RowRef, ToParam, TypedBind, ValueRef,

@@ -1,5 +1,4 @@
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::sync::{Arc, Barrier};
 
 use trixdb_core::{DbError, Value};

@@ -9,11 +9,6 @@ use trixdb_dialect_oracle::plsql::{
     DbmsOutputBuffer, HostCursor, PlsqlHost, PlsqlOutBind, VarValue,
 };
 
-/// Savepoint that makes a failing block undo its own work only.
-pub(super) const BLOCK_SAVEPOINT: &str = "TRIXDB$BLOCK";
-
-
-
 /// The block's OUT binds with the cursors this session opened for them.
 pub(super) fn session_binds(binds: Vec<PlsqlOutBind>) -> Result<Vec<PlsqlOutBind<QueryCursor>>, DbError> {
     binds

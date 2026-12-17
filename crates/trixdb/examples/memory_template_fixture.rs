@@ -1,7 +1,6 @@
 //! Memory template fixture example: seed once, fork an isolated database per
 //! test. Run with `cargo run --example memory_template_fixture`.
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb::{Database, DbError, EngineOptions, MemoryTemplate, Outcome, Value};
 
 fn seed() -> Result<MemoryTemplate, DbError> {

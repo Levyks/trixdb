@@ -4,7 +4,6 @@
 //! writes and both backends; counters pin that no inner row is read or decoded.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::controls::PlanControls;
 use trixdb_engine::result::{Outcome};

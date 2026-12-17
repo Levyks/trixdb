@@ -14,7 +14,6 @@
 //!   frontend `raise` constructors.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::path::{Path, PathBuf};
 
 /// Modules that implement Oracle- or MySQL-language statements and may call

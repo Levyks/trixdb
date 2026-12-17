@@ -3,7 +3,6 @@
 //! registrations must never renumber the template's identities.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb::{Database, Value};
 
 fn user_id(db: &Database, username: &str) -> i64 {

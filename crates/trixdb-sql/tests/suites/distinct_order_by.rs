@@ -5,7 +5,6 @@
 //! `SELECT DISTINCT t.a, t.b ... ORDER BY t.b` (Hibernate pagination idiom).
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
 use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};

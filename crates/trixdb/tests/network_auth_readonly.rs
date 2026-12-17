@@ -1,7 +1,6 @@
 #![cfg(feature = "tns")]
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use oracle_rs::{Config as OracleConfig, Connection as OracleConnection, Value as OracleValue};
 use trixdb::{Database, SessionConfig, TnsOptions, Value};
 

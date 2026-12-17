@@ -6,7 +6,6 @@
 #![cfg(feature = "tns")]
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::time::Duration;
 
 #[path = "support/facade.rs"]

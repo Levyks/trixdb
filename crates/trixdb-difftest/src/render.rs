@@ -6,7 +6,6 @@
 //! authored golden, via [`legacy_row_matches`], whose rules are explicit.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use crate::observe::{Cell, Dialect, Family, IntervalParts, hex};
 
 /// Canonical decimal text: no trailing fraction zeros, a leading zero.

@@ -1,5 +1,4 @@
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_sql::catalog::scan_partitions;
 use trixdb_sql::{Engine, SessionConfig};
 

@@ -2,7 +2,6 @@
 #![allow(dead_code)]
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 mod support;
 
 #[path = "suites/accounts.rs"]

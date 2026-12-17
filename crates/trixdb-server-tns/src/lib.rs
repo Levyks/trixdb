@@ -6,7 +6,6 @@
 //! that boundary.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 mod backend;
 mod convert;
 mod guard;

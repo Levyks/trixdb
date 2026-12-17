@@ -15,7 +15,6 @@
 //! (bare `case` / `case@target` lines) are historical files and are refused.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::observe::{CaseKey, Stage};

@@ -8,7 +8,6 @@
 //! second healthy connection.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::time::Duration;
 
 use tnswire::buffer::WriteBuffer;

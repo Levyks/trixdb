@@ -7,7 +7,6 @@
 //! budget.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::collections::HashMap;
 use std::io;
 

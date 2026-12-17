@@ -3,7 +3,6 @@
 //! not executed during the source pass.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb::{Database, DbError, Outcome, SessionConfig, Value};
 
 fn rows(session: &mut trixdb::Session, sql: &str, binds: &[Value]) -> Vec<trixdb::Row> {

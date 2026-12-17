@@ -1,6 +1,5 @@
 //! F1 memory template integration tests.
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::sync::Arc;
 use std::sync::Barrier;
 use trixdb::{Database, DbError, EngineOptions, MemoryTemplate, Outcome, Value};
