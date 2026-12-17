@@ -423,11 +423,35 @@ impl Level {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An entry of the diagnostics area. The frontend that shows it chooses the
+/// number and wording of an error that brings none.
+#[derive(Debug, Clone)]
 pub struct Condition {
     pub level: Level,
-    pub code: u16,
-    pub message: String,
+    pub error: DbError,
+}
+
+impl PartialEq for Condition {
+    fn eq(&self, other: &Self) -> bool {
+        self.level == other.level && self.error.to_string() == other.error.to_string()
+    }
+}
+
+impl Condition {
+    pub fn new(level: Level, code: u16, message: impl Into<String>) -> Self {
+        Self {
+            level,
+            error: error(code, message),
+        }
+    }
+
+    /// The number the error brings.
+    pub fn code(&self) -> Option<u16> {
+        match &self.error {
+            DbError::Mysql { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
 }
 
 impl PartialEq for Diagnostics {
@@ -508,6 +532,14 @@ impl Diagnostics {
 
     pub fn errors(&self) -> u64 {
         self.errors.load(Ordering::Relaxed)
+    }
+
+    /// Hold `conditions` in place of what is there.
+    pub fn replace(&self, conditions: Vec<Condition>) {
+        self.truncate(0);
+        for condition in conditions {
+            self.push(condition);
+        }
     }
 
     /// Forget everything but the first `keep` conditions.
@@ -761,21 +793,14 @@ impl Env {
         if escalates(code) && self.strict_write() {
             return Err(DbError::Mysql { code, message });
         }
-        self.diagnostics.push(Condition {
-            level: Level::Warning,
-            code,
-            message,
-        });
+        self.diagnostics
+            .push(Condition::new(Level::Warning, code, message));
         Ok(())
     }
 
     /// Record a warning that stays one in a strict write.
     pub fn note(&self, level: Level, code: u16, message: impl Into<String>) {
-        self.diagnostics.push(Condition {
-            level,
-            code,
-            message: message.into(),
-        });
+        self.diagnostics.push(Condition::new(level, code, message));
     }
 
     /// The session zone's offset in seconds at an instant.

@@ -563,6 +563,11 @@ pub mod tag_registry {
             name: "collation",
             note: "u32 MySQL collation of literals; present with sql_mode",
         },
+        TagDoc {
+            tag: 9,
+            name: "client",
+            note: "u32 default collation of character_set_client; present with sql_mode",
+        },
     ];
 
     pub const BIND_SETTINGS_FIELDS: &[TagDoc] = &[

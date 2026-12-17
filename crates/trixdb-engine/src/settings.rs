@@ -5,7 +5,7 @@ use std::sync::Arc;
 use trixdb_catalog::{
     commit_metadata_mutation, delete_namespace_in_txn, ensure_namespace_registered,
 };
-use trixdb_compiler_port::{Effects, SessionChange, Target, TxnAction, VariableScope};
+use trixdb_compiler_port::{Effects, SessionChange, SettingScope, Target, TxnAction, VariableScope};
 use trixdb_core::{DbError, Value};
 use trixdb_ir::mysql::Ty;
 
@@ -166,7 +166,24 @@ impl SessionCore {
                 Consequence::Autocommit(enabled) => {
                     self.apply_txn_action(engine, txn_manager, TxnAction::SetAutocommit(enabled))?;
                 }
-                Consequence::Isolation(isolation) => txn_manager.session_isolation = isolation,
+                Consequence::Isolation(isolation) => self.apply_txn_action(
+                    engine,
+                    txn_manager,
+                    TxnAction::SetTransaction {
+                        scope: SettingScope::Session,
+                        read_only: None,
+                        isolation: Some(isolation),
+                    },
+                )?,
+                Consequence::ReadOnly(read_only) => self.apply_txn_action(
+                    engine,
+                    txn_manager,
+                    TxnAction::SetTransaction {
+                        scope: SettingScope::Session,
+                        read_only: Some(read_only),
+                        isolation: None,
+                    },
+                )?,
                 Consequence::TimeZone(zone) => self.language.set_zone(zone),
                 Consequence::InsertId(id) => self.language.last_insert_id = id,
             }

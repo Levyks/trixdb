@@ -61,7 +61,7 @@ pub fn is_plsql_block(sql: &str) -> bool {
 /// block that runs the same call.
 pub fn procedural_entry(sql: &str) -> Option<ProceduralEntry<'_>> {
     if is_plsql_block(sql) {
-        return Some(ProceduralEntry::Block {
+        return Some(ProceduralEntry {
             block: Cow::Borrowed(sql),
             callee: None,
         });
@@ -76,7 +76,7 @@ pub fn procedural_entry(sql: &str) -> Option<ProceduralEntry<'_>> {
         return None;
     }
     let call = rest[word_end..].trim();
-    (!call.is_empty()).then(|| ProceduralEntry::Block {
+    (!call.is_empty()).then(|| ProceduralEntry {
         block: Cow::Owned(format!("BEGIN {call}; END;")),
         callee: call_target(call),
     })
@@ -138,7 +138,7 @@ mod tests {
         assert!(!is_plsql_block("BEGINX"));
         assert_eq!(
             procedural_entry("exec hr.\"p\"(1);"),
-            Some(ProceduralEntry::Block {
+            Some(ProceduralEntry {
                 block: Cow::Borrowed("BEGIN hr.\"p\"(1); END;"),
                 callee: Some("HR.p".into()),
             })

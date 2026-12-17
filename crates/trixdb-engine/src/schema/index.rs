@@ -219,11 +219,12 @@ pub(super) fn clear_index(
 
 /// Make room for a column at `at` in every stored slot number.
 pub(super) fn shift_slots(table: &mut TableDef, at: usize) {
-    let shift = |slot: &mut usize| {
-        if *slot >= at {
-            *slot += 1;
-        }
-    };
+    remap_slots(table, |slot| slot + usize::from(slot >= at));
+}
+
+/// Follow columns that moved, in every slot number the definition stores.
+pub(super) fn remap_slots(table: &mut TableDef, moved: impl Fn(usize) -> usize) {
+    let shift = |slot: &mut usize| *slot = moved(*slot);
     table.primary_key.iter_mut().for_each(shift);
     for index in &mut table.indexes {
         index

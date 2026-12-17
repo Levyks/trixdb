@@ -85,6 +85,28 @@ pub enum Target {
     CharacterSet,
 }
 
+impl Target {
+    /// The system variable `name`, which may carry `@@` and its scope.
+    pub fn system(name: &str) -> Self {
+        let name = name.trim_start_matches("@@");
+        let (scope, name) = match name.split_once('.') {
+            Some((scope, name)) if scope.eq_ignore_ascii_case("global") => {
+                (VariableScope::Global, name)
+            }
+            Some((scope, name))
+                if ["session", "local"].iter().any(|s| scope.eq_ignore_ascii_case(s)) =>
+            {
+                (VariableScope::Session, name)
+            }
+            _ => (VariableScope::Session, name),
+        };
+        Self::System {
+            scope,
+            name: name.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariableScope {
     Session,
@@ -120,6 +142,14 @@ pub enum SessionChange {
     },
 }
 
+/// What a transaction characteristic is set for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingScope {
+    NextTransaction,
+    Session,
+    Global,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxnAction {
     Commit,
@@ -127,12 +157,24 @@ pub enum TxnAction {
     RollbackToSavepoint(String),
     Savepoint(String),
     ReleaseSavepoint(String),
+    /// `COMMIT` or `ROLLBACK AND CHAIN`: the next transaction starts at once
+    /// with the characteristics of this one.
+    Chain {
+        commit: bool,
+    },
+    /// `COMMIT` or `ROLLBACK RELEASE`: the connection ends too.
+    Release {
+        commit: bool,
+    },
     Begin {
-        read_only: bool,
+        read_only: Option<bool>,
         isolation: Option<IsolationLevel>,
+        /// Take the read view now instead of at the first read.
+        consistent_snapshot: bool,
     },
     SetTransaction {
-        read_only: bool,
+        scope: SettingScope,
+        read_only: Option<bool>,
         isolation: Option<IsolationLevel>,
     },
     SetAutocommit(bool),

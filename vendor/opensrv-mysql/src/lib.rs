@@ -101,8 +101,8 @@ pub struct OkResponse {
 
 pub use crate::errorcodes::ErrorKind;
 
-/// An error number with its SQLSTATE. [`ErrorKind`] lists the numbers of older
-/// servers only.
+/// The number and SQLSTATE of an error packet. Applications choose both freely
+/// with `SIGNAL`, so they are not limited to the numbers [`ErrorKind`] lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ErrorCode {
     pub code: u16,

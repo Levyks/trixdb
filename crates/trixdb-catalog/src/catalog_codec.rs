@@ -1333,6 +1333,7 @@ fn encode_creation(creation: &crate::creation::CreationContext) -> Vec<u8> {
     if creation.mysql != crate::creation::MySqlLanguage::default() {
         w.u64f(7, creation.mysql.modes.0);
         w.u32f(8, u32::from(creation.mysql.collation.id()));
+        w.u32f(9, u32::from(creation.mysql.client.id()));
     }
     w.out
 }
@@ -1368,7 +1369,7 @@ fn decode_bind_settings(data: &[u8]) -> Result<crate::creation::BindSettings, Db
 
 fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
     let dialect = match r.required(1)? {
         [1] => trixdb_core::Dialect::Oracle,
         [2] => trixdb_core::Dialect::MySql,
@@ -1393,13 +1394,17 @@ fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbEr
         Some([1]) => true,
         Some(_) => return Err(corrupt("malformed strict vendor byte")),
     };
+    let collation = |tag| {
+        u16::try_from(r.u32f(tag)?)
+            .map_err(|_| corrupt("bad collation number"))
+            .and_then(decode_collation)
+    };
     let mysql = match r.opt_u64f(7)? {
         None => crate::creation::MySqlLanguage::default(),
         Some(bits) => crate::creation::MySqlLanguage {
             modes: trixdb_core::SqlModes(bits),
-            collation: decode_collation(
-                u16::try_from(r.u32f(8)?).map_err(|_| corrupt("bad collation number"))?,
-            )?,
+            collation: collation(8)?,
+            client: collation(9)?,
         },
     };
     Ok(crate::creation::CreationContext {
@@ -1771,6 +1776,90 @@ pub fn decode_sequence(data: &[u8]) -> Result<SequenceDef, DbError> {
 
 const PROGRAM_UNIT_FORMAT_MAGIC: &[u8; 5] = b"TXPU\x01";
 
+fn encode_unit_attributes(attributes: &crate::unit::UnitAttributes) -> Vec<u8> {
+    let mut w = TlvWriter::default();
+    w.i64f(1, attributes.created);
+    w.i64f(2, attributes.altered);
+    w.u64f(3, u64::from(attributes.action_order));
+    if let Some((schema, table)) = &attributes.table {
+        w.strf(4, schema);
+        w.strf(5, table);
+    }
+    if let Some(event) = &attributes.event {
+        w.raw(6, &encode_event(event));
+    }
+    w.out
+}
+
+fn decode_unit_attributes(data: &[u8]) -> Result<crate::unit::UnitAttributes, DbError> {
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    Ok(crate::unit::UnitAttributes {
+        created: r.i64f(1)?,
+        altered: r.i64f(2)?,
+        action_order: u32::try_from(r.u64f(3)?).map_err(|_| corrupt("trigger order"))?,
+        table: r.opt_strf(4)?.zip(r.opt_strf(5)?),
+        event: match r.fields.get(&6) {
+            None => None,
+            Some(payload) => Some(Box::new(decode_event(payload)?)),
+        },
+    })
+}
+
+fn encode_event(event: &crate::unit::EventSchedule) -> Vec<u8> {
+    use crate::unit::EventTimes;
+    let mut w = TlvWriter::default();
+    match &event.times {
+        EventTimes::At(at) => w.i64f(1, *at),
+        EventTimes::Every {
+            count,
+            field,
+            starts,
+            ends,
+        } => {
+            w.strf(2, count);
+            w.strf(3, field.name());
+            if let Some(starts) = starts {
+                w.i64f(4, *starts);
+            }
+            if let Some(ends) = ends {
+                w.i64f(5, *ends);
+            }
+        }
+    }
+    w.raw(6, &[u8::from(event.preserve)]);
+    w.strf(7, &event.status);
+    w.strf(8, &event.comment);
+    w.strf(9, &event.time_zone);
+    if let Some(last) = event.last_executed {
+        w.i64f(10, last);
+    }
+    w.out
+}
+
+fn decode_event(data: &[u8]) -> Result<crate::unit::EventSchedule, DbError> {
+    use crate::unit::{EventTimes, IntervalField};
+    let r = TlvReader::parse(data)?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
+    Ok(crate::unit::EventSchedule {
+        times: match r.opt_i64f(1)? {
+            Some(at) => EventTimes::At(at),
+            None => EventTimes::Every {
+                count: r.strf(2)?,
+                field: IntervalField::parse(&r.strf(3)?)
+                    .ok_or_else(|| corrupt("unknown event interval unit"))?,
+                starts: r.opt_i64f(4)?,
+                ends: r.opt_i64f(5)?,
+            },
+        },
+        preserve: r.boolf(6)?,
+        status: r.strf(7)?,
+        comment: r.strf(8)?,
+        time_zone: r.strf(9)?,
+        last_executed: r.opt_i64f(10)?,
+    })
+}
+
 /// Encode persisted definition metadata for a program unit (G13.A/B).
 /// Legacy stores hold raw UTF-8 source bytes with no magic prefix; the magic
 /// is outside the grammar of any legacy source text.
@@ -1789,6 +1878,9 @@ pub fn encode_program_unit(unit: &crate::catalog::ProgramUnitDef) -> Vec<u8> {
             .collect();
         w.raw(6, &encode_nested_list(&references));
     }
+    if unit.attributes != crate::unit::UnitAttributes::default() {
+        w.raw(7, &encode_unit_attributes(&unit.attributes));
+    }
     let mut out = Vec::with_capacity(PROGRAM_UNIT_FORMAT_MAGIC.len() + w.out.len());
     out.extend_from_slice(PROGRAM_UNIT_FORMAT_MAGIC);
     out.extend_from_slice(&w.out);
@@ -1803,7 +1895,7 @@ pub fn decode_program_unit(
     kind: crate::catalog::ProgramUnitKind,
     name: &str,
 ) -> Result<crate::catalog::ProgramUnitDef, DbError> {
-    let unit = |source, creation, rights, owner_id, definition_version, references| {
+    let unit = |source, creation, rights, owner_id, definition_version, references, attributes| {
         crate::catalog::ProgramUnitDef {
             schema: schema.to_string(),
             name: name.to_string(),
@@ -1814,6 +1906,7 @@ pub fn decode_program_unit(
             owner_id,
             definition_version,
             references,
+            attributes,
             compiled: Default::default(),
         }
     };
@@ -1831,10 +1924,11 @@ pub fn decode_program_unit(
             0,
             0,
             Vec::new(),
+            Default::default(),
         ));
     };
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     let references = match r.fields.get(&6) {
         None => Vec::new(),
         Some(payload) => decode_nested_list(payload)?
@@ -1861,6 +1955,10 @@ pub fn decode_program_unit(
         r.u64f(3)?,
         version,
         references,
+        match r.fields.get(&7) {
+            None => Default::default(),
+            Some(payload) => decode_unit_attributes(payload)?,
+        },
     ))
 }
 

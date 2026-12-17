@@ -77,6 +77,10 @@ impl RelationHost for Host<'_, '_> {
         self.ctx.session.timestamp_format()
     }
 
+    fn time_zone_minutes(&self) -> i16 {
+        self.ctx.session.time_zone_minutes()
+    }
+
     fn display_parameter(&self, name: &str) -> Option<&str> {
         self.ctx.session.display_parameter(name)
     }
@@ -108,8 +112,7 @@ impl RelationHost for Host<'_, '_> {
     }
 
     fn trigger_summary(&self, unit: &ProgramUnitDef) -> Option<TriggerSummary> {
-        let header =
-            crate::trigger::header(unit, &crate::trigger_compiler::SqlTriggerCompiler).ok()?;
+        let header = crate::trigger::header(unit, &crate::stored::SqlTriggerCompiler).ok()?;
         Some(TriggerSummary {
             timing: match header.timing {
                 trixdb_compiler_port::TriggerTiming::Before => "BEFORE",

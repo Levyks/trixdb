@@ -348,6 +348,7 @@ impl LanguageState {
         trixdb_catalog::MySqlLanguage {
             modes: settings.modes,
             collation: settings.connection_collation,
+            client: settings.client.default_collation(),
         }
     }
 
@@ -420,6 +421,20 @@ impl LanguageState {
             "pseudo_thread_id" => Value::Int64(self.connection_id as i64),
             _ => self.variables.read(name)?,
         })
+    }
+
+    /// How long this session's statements wait for a lock: MySQL's
+    /// `innodb_lock_wait_timeout`. `None` keeps the engine's own limit.
+    pub fn lock_wait(&self) -> Option<std::time::Duration> {
+        if !self.semantics().explicit_transactions {
+            return None;
+        }
+        match self.system_variable("INNODB_LOCK_WAIT_TIMEOUT") {
+            Ok(Value::Int64(seconds)) => u64::try_from(seconds)
+                .ok()
+                .map(std::time::Duration::from_secs),
+            _ => None,
+        }
     }
 
     /// The semantics of the frontend this state speaks.
@@ -509,7 +524,7 @@ impl LanguageState {
                 Consequence::TimeZone(zone) => self.set_zone(zone),
                 Consequence::Isolation(level) => isolation = Some(level),
                 Consequence::Autocommit(enabled) => self.autocommit = enabled,
-                Consequence::None | Consequence::InsertId(_) => {}
+                Consequence::None | Consequence::InsertId(_) | Consequence::ReadOnly(_) => {}
             }
         }
         isolation

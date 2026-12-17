@@ -68,6 +68,8 @@ fn classify(error: &DbError) -> (u32, String) {
         DbError::Syntax(_) => plain(900),
         DbError::TableNotFound(_) => plain(942),
         DbError::DropTargetMissing { kind, .. } => plain(match kind {
+            // Oracle has neither events nor the conditions of dynamic SQL by name.
+            ObjectKind::Event => 600,
             ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView => 942,
             ObjectKind::Index => 1418,
             ObjectKind::Sequence => 2289,
@@ -106,6 +108,11 @@ fn classify(error: &DbError) -> (u32, String) {
             SequenceFault::ValueOutOfRange => 4003,
         }),
         DbError::Rule(rule) => plain(match rule {
+            Rule::NotPreparable
+            | Rule::UnknownPreparedStatement { .. }
+            | Rule::RecursiveFunction
+            | Rule::WrongVariableValue { .. }
+            | Rule::ExecuteArguments => 600,
             Rule::CheckSubquery => 2251,
             Rule::CheckSystemVariable => 2436,
             Rule::CheckOtherColumn => 2438,
@@ -131,7 +138,7 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::RenameAcrossSchemas => 14047,
             Rule::DropUserNeedsCascade(_) => 1922,
             Rule::UnusedPrimaryKeyColumn => 12988,
-            Rule::RecursiveCycle => 32044,
+            Rule::RecursiveCycle | Rule::RecursionTooDeep(_) => 32044,
             Rule::RecursiveWithoutUnionAll => 32040,
             Rule::RecursiveWithoutAnchor => 32040,
             Rule::RecursiveColumnCount => 1789,
@@ -139,6 +146,9 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::SysConnectByPathSeparator => 30003,
             Rule::SelectNotGrouped | Rule::HavingNotGrouped => 979,
             Rule::SelectNotSingleGroup => 937,
+            Rule::LockTableUnknown(_) | Rule::LockTableRepeated(_) => 904,
+            Rule::LockingRead { in_view: false } => 1786,
+            Rule::LockingRead { in_view: true } => 2014,
             Rule::AliasColumnCount => 32038,
             Rule::AmbiguousColumn(_) => 918,
             Rule::JoinColumnQualifier { natural: true } => 25155,
@@ -256,7 +266,9 @@ fn classify(error: &DbError) -> (u32, String) {
         // Frontend-owned raw errors.
         DbError::Oracle { code, .. } => plain(*code),
         // A MySQL-language error has no Oracle number; never guess one.
-        DbError::Mysql { .. } => (600, format!("error raised by the MySQL dialect: {error}")),
+        DbError::Mysql { .. } | DbError::Raised(_) => {
+            (600, format!("error raised by the MySQL dialect: {error}"))
+        }
         DbError::DatabaseExists(_) | DbError::DatabaseMissing(_) | DbError::DatabaseNotEmpty(_) => {
             plain(600)
         }

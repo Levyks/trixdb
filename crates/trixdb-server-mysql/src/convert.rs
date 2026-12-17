@@ -4,7 +4,7 @@
 use std::io::{self, Write};
 
 use opensrv_mysql::{
-    Column, ColumnFlags, ColumnType, ErrorCode, ParamValue, ToMysqlValue, ValueInner,
+    Column, ColumnFlags, ColumnType, ErrorCode, ErrorKind, ParamValue, ToMysqlValue, ValueInner,
 };
 use trixdb_core::{
     CharsetId, CollationId, ColumnMeta, DataType, DbError, FaultContext, Phase, Value,
@@ -651,21 +651,52 @@ fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {
 pub(crate) fn wire_error(error: &DbError, phase: Phase) -> (ErrorCode, Vec<u8>) {
     let diagnostic =
         trixdb_sql::mysql::diagnose(error, &FaultContext::in_phase(phase), &Default::default());
-    (kind_for(diagnostic.code), diagnostic.text.into_bytes())
+    (error_code(&diagnostic), diagnostic.text.into_bytes())
 }
 
 /// The protocol error for a fault: the condition rendered with the phase and
 /// failing row it carries.
 pub(crate) fn wire_fault(fault: &trixdb_core::Fault) -> (ErrorCode, Vec<u8>) {
     let diagnostic = trixdb_sql::mysql::render(fault, &Default::default());
-    (kind_for(diagnostic.code), diagnostic.text.into_bytes())
+    (error_code(&diagnostic), diagnostic.text.into_bytes())
 }
 
-fn kind_for(code: u32) -> ErrorCode {
-    let code = u16::try_from(code).unwrap_or(1105);
-    let mut state = *b"HY000";
-    state.copy_from_slice(trixdb_sql::mysql::sqlstate(code).as_bytes());
-    ErrorCode { code, state }
+fn error_code(diagnostic: &trixdb_core::Diagnostic) -> ErrorCode {
+    ErrorCode {
+        code: u16::try_from(diagnostic.code).unwrap_or(ErrorKind::ER_UNKNOWN_ERROR as u16),
+        state: diagnostic
+            .state
+            .as_deref()
+            .and_then(|state| state.as_bytes().try_into().ok())
+            .unwrap_or(*b"HY000"),
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn emitted() -> &'static [u16] {
+        trixdb_sql::mysql::EMITTED_CODES
+    }
+
+    #[test]
+    fn every_emitted_code_is_supported() {
+        for code in emitted() {
+            // `ErrorKind::from` panics on a number the library lacks.
+            let kind = ErrorKind::from(*code);
+            assert_eq!(kind as u16, *code);
+        }
+    }
+
+    #[test]
+    fn library_sqlstate_agrees_with_the_renderer() {
+        for code in emitted() {
+            let ours = trixdb_sql::mysql::sqlstate(*code);
+            let library = std::str::from_utf8(ErrorKind::from(*code).sqlstate()).unwrap();
+            assert_eq!(ours, library, "SQLSTATE for {code}");
+        }
+    }
 }
 
 #[cfg(test)]

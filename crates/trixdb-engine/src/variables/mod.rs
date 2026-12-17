@@ -100,7 +100,6 @@ const WITHOUT_EFFECT: &[&str] = &[
     "sql_quote_show_create",
     "sql_require_primary_key",
     "super_read_only",
-    "transaction_read_only",
     "unique_checks",
     "updatable_views_with_limit",
     "windowing_use_high_precision",
@@ -131,11 +130,7 @@ fn shown(value: &Value) -> String {
 }
 
 fn warning(diagnostics: &Diagnostics, code: u16, message: String) {
-    diagnostics.push(Condition {
-        level: Level::Warning,
-        code,
-        message,
-    });
+    diagnostics.push(Condition::new(Level::Warning, code, message));
 }
 
 /// A whole number in any of the forms a literal takes.
@@ -319,6 +314,7 @@ pub enum Consequence {
     None,
     Autocommit(bool),
     Isolation(IsolationLevel),
+    ReadOnly(bool),
     TimeZone(Zone),
     InsertId(u64),
 }
@@ -648,6 +644,7 @@ impl Variables {
                     consequence = Consequence::Isolation(isolation_named(level)?);
                 }
             }
+            "transaction_read_only" => consequence = Consequence::ReadOnly(unsigned != 0),
             "autocommit" => consequence = Consequence::Autocommit(unsigned != 0),
             "last_insert_id" | "identity" => consequence = Consequence::InsertId(unsigned),
             _ => {}
@@ -696,7 +693,7 @@ fn sql_modes(variable: &Variable, value: &Value, diagnostics: &Diagnostics) -> R
 fn isolation_named(level: &str) -> Result<IsolationLevel> {
     match level {
         "READ-COMMITTED" => Ok(IsolationLevel::ReadCommitted),
-        "REPEATABLE-READ" => Ok(IsolationLevel::Snapshot),
+        "REPEATABLE-READ" => Ok(IsolationLevel::RepeatableRead),
         other => Err(DbError::Unsupported(format!(
             "transaction isolation {other}"
         ))),
@@ -786,7 +783,7 @@ mod tests {
         Ok(diagnostics
             .entries()
             .iter()
-            .map(|entry| entry.code)
+            .filter_map(Condition::code)
             .collect())
     }
 

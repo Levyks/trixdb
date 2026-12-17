@@ -382,56 +382,91 @@ fn run_embedded(
     };
     let execution = match execution {
         Ok(e) => e,
-        Err(e) => return db_error(&e, Stage::Execute, 0, dialect),
-    };
-    match execution.outcome {
-        DbOutcome::Rows(mut cursor) => {
-            let columns: Vec<Descriptor> = cursor
-                .schema()
-                .iter()
-                .map(|c| embedded_descriptor(c, dialect))
-                .collect();
-            let types: Vec<DataType> = cursor
-                .schema()
-                .iter()
-                .map(|c| c.data_type.clone())
-                .collect();
-            let chunk = spec.fetch;
-            let mut rows: Vec<Vec<Cell>> = Vec::new();
-            let mut batches = 0usize;
-            loop {
-                tally.fetch_calls += 1;
-                match cursor.fetch(chunk, usize::MAX) {
-                    Ok(batch) => {
-                        tally.overruns += u64::from(batch.len() > chunk);
-                        let done = batch.len() < chunk;
-                        rows.extend(batch.iter().map(|r| {
-                            r.values
-                                .iter()
-                                .zip(&types)
-                                .map(|(v, t)| embedded_cell(v, t, dialect))
-                                .collect()
-                        }));
-                        batches += 1;
-                        if done {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let stage = if batches == 0 {
-                            Stage::FirstFetch
-                        } else {
-                            Stage::LaterFetch
-                        };
-                        return db_error(&e, stage, rows.len(), dialect);
-                    }
+        Err(e) => {
+            let end = db_error(&e, Stage::Execute, 0, dialect);
+            let sent = session.take_partial_results();
+            return if sent.is_empty() {
+                end
+            } else {
+                Outcome::Results {
+                    sets: sent
+                        .into_iter()
+                        .map(|cursor| fetch_all(cursor, spec, dialect, tally))
+                        .collect(),
+                    end: Box::new(end),
                 }
-            }
-            Outcome::Rows { columns, rows }
+            };
         }
+    };
+    let called = crate::case::first_word(sql) == "CALL" && dialect == Dialect::Mysql;
+    match execution.outcome {
+        DbOutcome::Rows(cursor) => fetch_all(cursor, spec, dialect, tally),
+        DbOutcome::Call(call) if called => Outcome::Results {
+            sets: call
+                .results
+                .into_iter()
+                .map(|cursor| fetch_all(cursor, spec, dialect, tally))
+                .collect(),
+            end: Box::new(Outcome::Affected(call.affected)),
+        },
+        DbOutcome::Command if called => Outcome::Results {
+            sets: Vec::new(),
+            end: Box::new(Outcome::Affected(0)),
+        },
         DbOutcome::Mutation(m) => Outcome::Affected(m.affected),
         _ => Outcome::Done,
     }
+}
+
+/// Read a cursor to its end in the chunks `spec` asks for.
+fn fetch_all(
+    mut cursor: trixdb::QueryCursor,
+    spec: &Spec,
+    dialect: Dialect,
+    tally: &mut Tally,
+) -> Outcome {
+    let columns: Vec<Descriptor> = cursor
+        .schema()
+        .iter()
+        .map(|c| embedded_descriptor(c, dialect))
+        .collect();
+    let types: Vec<DataType> = cursor
+        .schema()
+        .iter()
+        .map(|c| c.data_type.clone())
+        .collect();
+    let chunk = spec.fetch;
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut batches = 0usize;
+    loop {
+        tally.fetch_calls += 1;
+        match cursor.fetch(chunk, usize::MAX) {
+            Ok(batch) => {
+                tally.overruns += u64::from(batch.len() > chunk);
+                let done = batch.len() < chunk;
+                rows.extend(batch.iter().map(|r| {
+                    r.values
+                        .iter()
+                        .zip(&types)
+                        .map(|(v, t)| embedded_cell(v, t, dialect))
+                        .collect()
+                }));
+                batches += 1;
+                if done {
+                    break;
+                }
+            }
+            Err(e) => {
+                let stage = if batches == 0 {
+                    Stage::FirstFetch
+                } else {
+                    Stage::LaterFetch
+                };
+                return db_error(&e, stage, rows.len(), dialect);
+            }
+        }
+    }
+    Outcome::Rows { columns, rows }
 }
 
 #[async_trait]

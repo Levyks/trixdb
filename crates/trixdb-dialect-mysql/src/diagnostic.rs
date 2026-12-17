@@ -26,12 +26,20 @@ pub fn render(fault: &Fault, profile: &MysqlProfile) -> Diagnostic {
 pub fn diagnose(error: &DbError, context: &FaultContext, _profile: &MysqlProfile) -> Diagnostic {
     // MySQL numbers rows from one in message text; the context is zero-based.
     let row = context.row.map_or(1, |row| row.saturating_add(1));
+    if let DbError::Raised(raised) = error {
+        return Diagnostic {
+            vendor: Vendor::Mysql,
+            code: raised.code,
+            state: Some(raised.state.clone().into()),
+            text: raised.message.clone(),
+        };
+    }
     let (code, mut text) = classify(error, row);
     text.push_str(&trixdb_core::definition_suffix(&text, &context.origin));
     Diagnostic {
         vendor: Vendor::Mysql,
         code: u32::from(code),
-        state: Some(sqlstate(code)),
+        state: Some(sqlstate(code).into()),
         text,
     }
 }
@@ -154,6 +162,11 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             1091,
             "Can't DROP 'PRIMARY'; check that column/key exists".to_string(),
         ),
+        // ER_CONSTRAINT_NOT_FOUND.
+        DbError::ConstraintMissing { name: Some(name), .. } => (
+            3940,
+            format!("Constraint '{}' does not exist.", name.to_lowercase()),
+        ),
         DbError::ConstraintMissing { .. } => generic(error.to_string()),
         // MySQL has per-kind duplicate-name numbers (1061, 1826, 3822); the
         // condition does not carry the kind. Needs reference evidence.
@@ -177,6 +190,44 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         // a query; needs reference evidence.
         DbError::DmlInQuery => generic(error.to_string()),
         DbError::Rule(rule) => match rule {
+            // ER_INVALID_USE_OF_NULL.
+            Rule::ConstraintNullValues => (1138, "Invalid use of NULL value".to_string()),
+            // ER_CANT_CHANGE_TX_CHARACTERISTICS.
+            Rule::SetTransactionNotFirst => (
+                1568,
+                "Transaction characteristics can't be changed while a transaction is in progress"
+                    .to_string(),
+            ),
+            // ER_UNSUPPORTED_PS.
+            Rule::NotPreparable => (
+                1295,
+                "This command is not supported in the prepared statement protocol yet".to_string(),
+            ),
+            // ER_UNKNOWN_STMT_HANDLER.
+            Rule::UnknownPreparedStatement { name, verb } => (
+                1243,
+                format!("Unknown prepared statement handler ({name}) given to {verb}"),
+            ),
+            // ER_WRONG_VALUE_FOR_VAR.
+            Rule::WrongVariableValue { name, value } => (
+                1231,
+                format!("Variable '{name}' can't be set to the value of '{value}'"),
+            ),
+            // ER_SP_NO_RECURSION.
+            Rule::RecursiveFunction => (
+                1424,
+                "Recursive stored functions and triggers are not allowed.".to_string(),
+            ),
+            // ER_WRONG_ARGUMENTS.
+            Rule::ExecuteArguments => (1210, "Incorrect arguments to EXECUTE".to_string()),
+            // ER_CANT_UPDATE_USED_TABLE_IN_SF_OR_TRG.
+            Rule::MutatingTable(table) => (
+                1442,
+                format!(
+                    "Can't update table '{}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.",
+                    table.rsplit('.').next().unwrap_or(table).to_lowercase()
+                ),
+            ),
             // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN.
             Rule::VirtualColumnWrite(_) => (
                 3105,
@@ -256,6 +307,22 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                 ),
                 NamedWindowFault::Duplicate => (3591, format!("Window '{name}' is defined twice.")),
             },
+            // ER_CTE_MAX_RECURSION_DEPTH.
+            Rule::RecursionTooDeep(depth) => (
+                3636,
+                format!(
+                    "Recursive query aborted after {depth} iterations. Try increasing @@cte_max_recursion_depth to a larger value."
+                ),
+            ),
+            // ER_UNRESOLVED_TABLE_LOCK, ER_DUPLICATE_TABLE_LOCK.
+            Rule::LockTableUnknown(name) => (
+                3568,
+                format!("Unresolved table name `{name}` in locking clause."),
+            ),
+            Rule::LockTableRepeated(name) => (
+                3569,
+                format!("Table `{name}` appears in multiple locking clauses."),
+            ),
             // ER_WRONG_FIELD_WITH_GROUP.
             Rule::SelectNotGrouped | Rule::SelectNotSingleGroup => (
                 1055,
@@ -317,7 +384,12 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         },
         DbError::TypeMismatch(_) => plain(1366),
         DbError::SerializationConflict => plain(1213),
-        DbError::ResourceBusy(_) => plain(1205),
+        // ER_LOCK_NOWAIT.
+        DbError::ResourceBusy(_) => (
+            3572,
+            "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."
+                .to_string(),
+        ),
         DbError::DeadlockDetected => plain(1213),
         DbError::LockWaitTimeout => plain(1205),
         DbError::Partition(_) => plain(1526),
@@ -381,6 +453,7 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
 
         // Frontend-owned raw errors.
         DbError::Mysql { code, .. } => plain(*code),
+        DbError::Raised(raised) => plain(u16::try_from(raised.code).unwrap_or(u16::MAX)),
         // An Oracle-language error has no MySQL number; never guess one.
         DbError::Oracle { .. } => generic(format!("error raised by the Oracle dialect: {error}")),
 

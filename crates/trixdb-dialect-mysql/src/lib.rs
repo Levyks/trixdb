@@ -4,6 +4,7 @@
 
 pub mod aggregates;
 pub mod binds;
+pub mod command;
 pub mod diagnostic;
 pub mod dictionary;
 pub mod expression;
@@ -19,7 +20,9 @@ pub mod script;
 pub mod session;
 pub mod sqlstate;
 pub mod statement;
+pub mod stored;
 pub mod table;
+pub mod transaction;
 pub mod types;
 pub mod upsert;
 pub mod variables;

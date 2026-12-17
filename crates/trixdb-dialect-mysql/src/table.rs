@@ -45,8 +45,10 @@ impl DdlRules for Rules {
 }
 
 pub fn column(column: &ColumnDef) -> Result<ColumnSpec, DbError> {
+    let mut plain = column.clone();
+    plain.options.retain(|option| !names_charset(&option.option));
     let mut spec =
-        lower_column(&Rules, column).map_err(|error| named(error, &column.name.value))?;
+        lower_column(&Rules, &plain).map_err(|error| named(error, &column.name.value))?;
     let options = column.options.iter().map(|option| &option.option);
     if let Some(data_type) = &mut spec.data_type {
         apply_charset(data_type, options, &mut spec.declared_type)?;
@@ -60,12 +62,29 @@ pub fn change<'a>(
     options: impl IntoIterator<Item = &'a ColumnOption> + Clone,
     default_on_null: bool,
 ) -> Result<ColumnChange, DbError> {
-    let mut change = lower_change(&Rules, column, data_type, options.clone(), default_on_null)
+    let mut change = lower_change(
+        &Rules,
+        column,
+        data_type,
+        options
+            .clone()
+            .into_iter()
+            .filter(|option| !names_charset(option)),
+        default_on_null,
+    )
         .map_err(|error| named(error, &column.value))?;
     if let Some(data_type) = &mut change.data_type {
         apply_charset(data_type, options, &mut change.declared_type)?;
     }
     Ok(change)
+}
+
+/// Whether `option` belongs to the column's type.
+fn names_charset(option: &ColumnOption) -> bool {
+    matches!(
+        option,
+        ColumnOption::CharacterSet(_) | ColumnOption::Collation(_)
+    )
 }
 
 /// Put the column's name into an error about its type.
@@ -185,12 +204,10 @@ pub fn resolve_charsets(statement: &mut Statement) {
         return;
     }
     for column in &mut create.columns {
-        let names_one = column.options.iter().any(|option| {
-            matches!(
-                option.option,
-                ColumnOption::CharacterSet(_) | ColumnOption::Collation(_)
-            )
-        });
+        let names_one = column
+            .options
+            .iter()
+            .any(|option| names_charset(&option.option));
         if !names_one {
             column.options.extend(
                 defaults

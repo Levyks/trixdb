@@ -11,8 +11,8 @@ use trixdb_catalog::{
 };
 use trixdb_compiler_port::procedure::OutputBuffer;
 use trixdb_compiler_port::{
-    Assigned, ProceduralEntry, SessionChange, SessionStatement, Source, Statement, StatementAction,
-    TxnAction,
+    Assigned, ProceduralEntry, SessionChange, SessionStatement, SettingScope, Source, Statement,
+    StatementAction, TxnAction,
 };
 use trixdb_core::cancel::{Cancel, CancelHandle};
 use trixdb_core::{
@@ -49,6 +49,8 @@ pub enum SessionIdentity {
 pub(crate) struct DefinerFrame {
     rights: EffectiveRights,
     outer: NameScope,
+    /// Owner and name of the unit.
+    unit: (String, String),
 }
 
 /// One connection's state. It owns no data: storage, the catalog and the
@@ -74,6 +76,11 @@ pub struct Session {
     /// What functions called from queries wrote, and where a failure came from.
     pub(crate) function_output: Arc<FunctionOutput>,
     pub(crate) batch_counts: Option<Vec<u64>>,
+    /// The diagnostics area of the last statement.
+    /// Result sets the running call has sent so far.
+    pub(crate) results: Vec<QueryCursor>,
+    /// Statements prepared by name.
+    pub(crate) named: std::collections::HashMap<String, Arc<Statement>>,
     #[cfg(feature = "test-support")]
     pub(crate) observers: crate::admission::Observers,
 }
@@ -102,10 +109,15 @@ pub struct SessionCore {
     pub temp_rows: BTreeMap<ConflictKey, Vec<u8>>,
     /// Set while an anonymous block runs: the token all its statements share.
     pub block_cancel: Option<Cancel>,
+    /// The statements of the running block end their own transactions, as they
+    /// would outside it.
+    pub block_commits: bool,
     /// The caller's token for the request being run.
     pub request_cancel: Option<Cancel>,
     /// Refuse every statement that would change data or definitions.
     pub read_only: bool,
+    /// The client asked for its connection to end with the transaction.
+    pub release_requested: bool,
 }
 
 impl SessionCore {
@@ -125,8 +137,10 @@ impl SessionCore {
             instrumentation,
             temp_rows: BTreeMap::new(),
             block_cancel: None,
+            block_commits: false,
             request_cancel: None,
             read_only,
+            release_requested: false,
         }
     }
 }
@@ -422,7 +436,10 @@ impl SessionCore {
         txn_manager.session_isolation =
             isolation.unwrap_or_else(|| self.language.semantics().default_isolation);
         txn_manager.txn_isolation = None;
-        txn_manager.txn_read_only = false;
+        txn_manager.txn_read_only = None;
+        txn_manager.session_read_only = false;
+        txn_manager.read_view = None;
+        self.release_requested = false;
         self.temp_rows.clear();
         txn_manager.txn_generation = 0;
         txn_manager.scope_seq = 0;
@@ -480,7 +497,7 @@ impl SessionCore {
         self.language.autocommit
             && !txn_manager.txn_scope.is_explicit()
             && txn_manager.batch_scope.is_none()
-            && self.block_cancel.is_none()
+            && (self.block_cancel.is_none() || self.block_commits)
     }
 
     pub fn effective_isolation(&self, txn_manager: &TransactionManager) -> IsolationLevel {
@@ -600,58 +617,118 @@ impl SessionCore {
             TxnAction::RollbackToSavepoint(name) => {
                 self.rollback_to_savepoint(engine, txn_manager, &name)
             }
+            // Under autocommit the statement is a transaction of its own, which
+            // ends with the savepoint in it.
+            TxnAction::Savepoint(_)
+                if self.language.semantics().explicit_transactions
+                    && self.language.autocommit
+                    && txn_manager.txn_scope.is_idle() =>
+            {
+                Ok(())
+            }
             TxnAction::Savepoint(name) => self.savepoint(engine, txn_manager, &name),
             TxnAction::ReleaseSavepoint(name) => self.release_savepoint(txn_manager, &name),
+            TxnAction::Chain { commit } => {
+                let (isolation, read_only) = (txn_manager.txn_isolation, txn_manager.txn_read_only);
+                if commit {
+                    self.commit(engine, txn_manager)?;
+                } else {
+                    self.rollback(engine, txn_manager)?;
+                }
+                txn_manager.txn_isolation = isolation;
+                txn_manager.txn_read_only = read_only;
+                self.enter_explicit_scope(txn_manager)
+            }
+            TxnAction::Release { commit } => {
+                if commit {
+                    self.commit(engine, txn_manager)?;
+                } else {
+                    self.rollback(engine, txn_manager)?;
+                }
+                self.release_requested = true;
+                Ok(())
+            }
             TxnAction::Begin {
                 read_only,
                 isolation,
+                consistent_snapshot,
             } => {
-                let semantics = self.language.semantics();
-                if !semantics.explicit_transactions {
+                if !self.language.semantics().explicit_transactions {
                     return Err(DbError::Unsupported(
                         "START TRANSACTION is MySQL syntax; Oracle transactions begin implicitly"
                             .into(),
                     ));
                 }
-                if read_only || isolation.is_some() {
-                    return Err(DbError::Unsupported(
-                        "transaction characteristics are not supported; the engine provides one read-write snapshot transaction model"
-                            .into(),
-                    ));
-                }
                 txn_manager.repair_pending_statement()?;
                 self.refuse_if_guarded(txn_manager)?;
+                // `SET TRANSACTION` before this statement was about the
+                // transaction it starts, not about the one it ends.
+                let chosen = if txn_manager.txn.is_none() && txn_manager.txn_scope.is_idle() {
+                    (txn_manager.txn_isolation, txn_manager.txn_read_only)
+                } else {
+                    (None, None)
+                };
                 self.commit(engine, txn_manager)?;
-                self.enter_explicit_scope(txn_manager)
+                txn_manager.txn_isolation = isolation.or(chosen.0);
+                txn_manager.txn_read_only = read_only.or(chosen.1);
+                self.enter_explicit_scope(txn_manager)?;
+                if consistent_snapshot
+                    && txn_manager.effective_isolation() == IsolationLevel::RepeatableRead
+                {
+                    self.ensure_txn(engine, txn_manager)?;
+                    txn_manager.take_read_view();
+                }
+                Ok(())
             }
             TxnAction::SetTransaction {
+                scope,
                 read_only,
                 isolation,
             } => {
-                if txn_manager.txn.is_some() {
-                    return Err(DbError::Rule(Rule::SetTransactionNotFirst));
-                }
                 let semantics = self.language.semantics();
-                if read_only && !semantics.strict_transaction_modes {
+                if scope == SettingScope::NextTransaction {
+                    // A `START TRANSACTION` that has run nothing is in progress
+                    // too.
+                    if txn_manager.txn.is_some() || txn_manager.txn_scope.is_explicit() {
+                        return Err(DbError::Rule(Rule::SetTransactionNotFirst));
+                    }
+                    if isolation.is_some() {
+                        txn_manager.txn_isolation = isolation;
+                    }
+                    if read_only.is_some() {
+                        txn_manager.txn_read_only = read_only;
+                    }
+                    // Oracle's READ ONLY reads one cut.
+                    if read_only == Some(true) && semantics.strict_transaction_modes {
+                        txn_manager.txn_isolation = Some(IsolationLevel::Snapshot);
+                    }
+                    return Ok(());
+                }
+                if scope == SettingScope::Global {
                     return Err(DbError::Unsupported(
-                        "SET TRANSACTION characteristic is not supported".into(),
+                        "SET GLOBAL TRANSACTION: transaction defaults belong to each session"
+                            .into(),
                     ));
                 }
                 if let Some(isolation) = isolation {
-                    match isolation {
-                        IsolationLevel::ReadCommitted => {}
-                        IsolationLevel::Snapshot if semantics.strict_transaction_modes => {}
-                        other => {
-                            return Err(DbError::Unsupported(format!(
-                                "SET TRANSACTION ISOLATION LEVEL {other:?} is not supported"
-                            )));
-                        }
-                    }
-                    txn_manager.txn_isolation = Some(isolation);
+                    txn_manager.session_isolation = isolation;
+                    self.language.variables.record(
+                        "transaction_isolation",
+                        Value::Varchar(
+                            match isolation {
+                                IsolationLevel::ReadCommitted => "READ-COMMITTED",
+                                _ => "REPEATABLE-READ",
+                            }
+                            .into(),
+                        ),
+                    );
                 }
-                if read_only {
-                    txn_manager.txn_isolation = Some(IsolationLevel::Snapshot);
-                    txn_manager.txn_read_only = true;
+                if let Some(read_only) = read_only {
+                    txn_manager.session_read_only = read_only;
+                    self.language.variables.record(
+                        "transaction_read_only",
+                        Value::Int64(i64::from(read_only)),
+                    );
                 }
                 Ok(())
             }
@@ -662,11 +739,12 @@ impl SessionCore {
                     ));
                 }
                 txn_manager.repair_pending_statement()?;
-                if enabled {
+                // Turning it on ends the open transaction; saying it again does not.
+                if enabled && !self.language.autocommit {
                     self.commit(engine, txn_manager)?;
                     self.language.autocommit = true;
                 } else {
-                    self.language.autocommit = false;
+                    self.language.autocommit = enabled;
                 }
                 Ok(())
             }
@@ -691,7 +769,7 @@ impl SessionCore {
         txn_manager.repair_pending_statement()?;
         self.refuse_if_guarded(txn_manager)?;
         txn_manager.txn_isolation = None;
-        txn_manager.txn_read_only = false;
+        txn_manager.txn_read_only = None;
         let Some(mut txn) = txn_manager.txn.take() else {
             let _ = txn_manager.txn_scope.apply_event(TxnEvent::CommitSettled);
             txn_manager.pinned_catalog = None;
@@ -1004,6 +1082,8 @@ impl Session {
             returning: None,
             output: OutputBuffer::new(),
             batch_counts: None,
+            results: Vec::new(),
+            named: Default::default(),
             #[cfg(feature = "test-support")]
             observers: crate::admission::Observers::default(),
         }
@@ -1214,6 +1294,8 @@ impl Session {
         self.output = OutputBuffer::new();
         self.function_output = FunctionOutput::new(Arc::clone(&self.engine.inner.compiler));
         self.batch_counts = None;
+        self.results.clear();
+        self.named.clear();
         Ok(())
     }
 }
@@ -1235,9 +1317,12 @@ impl Session {
         let mut words = trixdb_core::sqltext::skip_leading_comments(sql)
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|word| !word.is_empty());
-        let reads = words
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("SHOW"))
+        let first = words.next().unwrap_or_default();
+        // `GET DIAGNOSTICS` reads the area, `RESIGNAL` adds to it.
+        let reads = ["GET", "RESIGNAL"]
+            .iter()
+            .any(|word| first.eq_ignore_ascii_case(word))
+            || first.eq_ignore_ascii_case("SHOW")
             && words.take(2).any(|word| {
                 ["WARNINGS", "ERRORS"]
                     .iter()
@@ -1261,12 +1346,14 @@ impl Session {
         if let Err(error) = result
             && language.dialect == trixdb_core::Dialect::MySql
         {
-            let (code, message) = self.engine.inner.compiler.mysql_condition(error);
-            language.diagnostics.push(trixdb_ir::mysql::Condition {
+            let condition = trixdb_ir::mysql::Condition {
                 level: trixdb_ir::mysql::Level::Error,
-                code,
-                message,
-            });
+                error: error.clone(),
+            };
+            // A stored program has listed what ended it itself.
+            if language.diagnostics.entries().last() != Some(&condition) {
+                language.diagnostics.push(condition);
+            }
         }
     }
 
@@ -1279,7 +1366,7 @@ impl Session {
     /// restrictions are always the session's current ones, so no frame can run
     /// without them.
     pub(crate) fn effective_rights(&self) -> EffectiveRights {
-        let (read_only, txn_read_only) = (self.core.read_only, self.txn_manager.txn_read_only);
+        let (read_only, txn_read_only) = (self.core.read_only, self.txn_manager.read_only());
         match self.frames.last() {
             Some(frame) => frame
                 .rights
@@ -1301,12 +1388,24 @@ impl Session {
     /// A stored unit starts running with `rights`: its SQL is checked against
     /// them, parses in the language the unit was created in and resolves names
     /// in the frame's schema.
-    pub(crate) fn push_frame(&mut self, rights: EffectiveRights) {
+    pub(crate) fn push_frame(&mut self, rights: EffectiveRights, unit: (String, String)) {
         let outer = NameScope::of(&self.core.language);
         if let Some(scope) = rights.scope_change(&self.core.language) {
             scope.apply(&mut self.core.language);
         }
-        self.frames.push(DefinerFrame { rights, outer });
+        self.frames.push(DefinerFrame {
+            rights,
+            outer,
+            unit,
+        });
+    }
+
+    /// How many calls of the unit are running.
+    pub(crate) fn unit_depth(&self, owner: &str, name: &str) -> usize {
+        self.frames
+            .iter()
+            .filter(|frame| frame.unit.0 == owner && frame.unit.1 == name)
+            .count()
     }
 
     /// Drop every frame above `depth`, whatever way they were left, and give
@@ -1429,16 +1528,8 @@ impl Session {
             modes: self.core.language.variables.settings().modes,
         });
         self.parse_clears_diagnostics(sql);
-        match entry {
-            Some(ProceduralEntry::Block { block, callee }) => {
-                return self.execute_block(&block, binds, callee.as_deref());
-            }
-            Some(ProceduralEntry::StoredCall { block, callee })
-                if self.names_stored_unit(&callee) =>
-            {
-                return self.execute_block(&block, binds, Some(&callee));
-            }
-            _ => {}
+        if let Some(ProceduralEntry { block, callee }) = entry {
+            return self.execute_block(&block, binds, callee.as_deref());
         }
         let Resolved {
             statement,
@@ -1484,7 +1575,7 @@ impl Session {
         }
     }
 
-    fn execute_statement(
+    pub(crate) fn execute_statement(
         &mut self,
         statement: &Arc<Statement>,
         literals: Option<&[Value]>,
@@ -1499,6 +1590,9 @@ impl Session {
         if let StatementAction::Session(session) = &statement.action {
             return self.execute_session_statement(session);
         }
+        if let StatementAction::Program(program) = &statement.action {
+            return self.execute_program(statement, program, binds);
+        }
         let output = self.run(&Call {
             statement,
             prepared: None,
@@ -1509,7 +1603,7 @@ impl Session {
     }
 
     /// The rows of `SHOW WARNINGS` and `SHOW ERRORS`.
-    fn conditions(
+    fn show_conditions(
         &self,
         errors: bool,
         count: bool,
@@ -1546,10 +1640,12 @@ impl Session {
             .skip(skip as usize)
             .take(limit.map_or(usize::MAX, |limit| limit as usize))
             .map(|condition| {
+                let (code, message) =
+                    self.engine.inner.compiler.mysql_condition(&condition.error);
                 Row::new(vec![
                     Value::Varchar(condition.level.name().to_string()),
-                    Value::Int64(i64::from(condition.code)),
-                    Value::Varchar(condition.message),
+                    Value::Int64(i64::from(code)),
+                    Value::Varchar(message),
                 ])
             })
             .collect();
@@ -1600,7 +1696,7 @@ impl Session {
                 skip,
                 limit,
             } => {
-                let (schema, rows) = self.conditions(*errors, *count, *skip, *limit);
+                let (schema, rows) = self.show_conditions(*errors, *count, *skip, *limit);
                 return Ok(Execution {
                     outcome: Outcome::Rows(QueryCursor::from_parts(schema, rows)),
                     status: self.status(),

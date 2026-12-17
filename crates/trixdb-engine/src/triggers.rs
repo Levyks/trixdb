@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use trixdb_catalog::ProgramUnitDef;
+use trixdb_compiler_port::diagnostics::Condition;
 use trixdb_compiler_port::dml::ViewWrite;
 use trixdb_compiler_port::procedure::{
-    OutputBuffer, ProceduralHost, RowImage, StoredCode, TriggerRun, UnitIdentity, resolve_callable,
+    HostOutcome, MaterializedCursor, OutputBuffer, ProceduralHost, RowImage, StoredCode,
+    TriggerRun, UnitIdentity, resolve_callable,
 };
 use trixdb_compiler_port::{
     BindInputs, CompiledTrigger, Effects, Program, Source, Statement, StatementAction,
@@ -47,7 +49,15 @@ pub(crate) struct NestedState {
     pub returning_schema: Vec<ColumnMeta>,
     /// Tables whose row-level trigger is currently running; a nested body may
     /// not read them (ORA-04091).
-    mutating: Vec<(String, String)>,
+    mutating: Vec<MutatingTable>,
+}
+
+/// A table the statement that fired a running trigger is changing.
+#[derive(Clone)]
+struct MutatingTable {
+    table: (String, String),
+    /// The body may read it and only not write to it.
+    readable: bool,
 }
 
 impl NestedState {
@@ -177,7 +187,10 @@ impl TriggerDriver for StatementTriggers<'_, '_> {
         let mutating = (header.for_each_row && header.timing != TriggerTiming::InsteadOf)
             .then(|| header.target(&unit.creation.schema))
             .flatten()
-            .map(|(schema, table)| env.catalog.resolve_object_name(&schema, &table));
+            .map(|(schema, table)| MutatingTable {
+                table: env.catalog.resolve_object_name(&schema, &table),
+                readable: header.rules.reads_own_table,
+            });
         let (output, sequences) = {
             let mut nested = env.nested.borrow_mut();
             nested.mutating.extend(mutating.clone());
@@ -192,6 +205,8 @@ impl TriggerDriver for StatementTriggers<'_, '_> {
             txn,
             sequences,
             output,
+            conditions: Vec::new(),
+            row_count: -1,
         };
         let result = env.engine.inner.compiler.procedures().run_trigger(
             &mut host,
@@ -230,6 +245,9 @@ struct TriggerHost<'a, 'e> {
     txn: &'a mut Transaction,
     sequences: SequenceCurrval,
     output: OutputBuffer,
+    /// The diagnostics area and row count of the body's last statement.
+    conditions: Vec<Condition>,
+    row_count: i64,
 }
 
 /// Refuse a statement that cannot run inside a trigger: transaction control
@@ -243,14 +261,21 @@ fn refuse_in_trigger(statement: &Statement) -> Result<(), DbError> {
     use trixdb_compiler_port::TxnAction;
     let what = match &statement.action {
         StatementAction::Transaction(action) => match action {
-            TxnAction::Commit => "COMMIT",
-            TxnAction::Rollback | TxnAction::RollbackToSavepoint(_) => "ROLLBACK",
+            TxnAction::Commit
+            | TxnAction::Chain { commit: true }
+            | TxnAction::Release { commit: true } => "COMMIT",
+            TxnAction::Rollback
+            | TxnAction::RollbackToSavepoint(_)
+            | TxnAction::Chain { .. }
+            | TxnAction::Release { .. } => "ROLLBACK",
             TxnAction::Savepoint(_) | TxnAction::ReleaseSavepoint(_) => "SET SAVEPOINT",
             TxnAction::Begin { .. }
             | TxnAction::SetTransaction { .. }
             | TxnAction::SetAutocommit(_) => "SET TRANSACTION",
         },
-        StatementAction::Account(_) | StatementAction::Session(_) => "COMMIT",
+        StatementAction::Account(_) | StatementAction::Session(_) | StatementAction::Program(_) => {
+            "COMMIT"
+        }
         StatementAction::Compiled(_) if statement.class.ddl => "COMMIT",
         StatementAction::Compiled(_) => return Ok(()),
     };
@@ -320,7 +345,15 @@ impl TriggerHost<'_, '_> {
             && let Some((schema, table)) = source
                 .relations(&input)
                 .into_iter()
-                .find(|relation| mutating.contains(relation))
+                .enumerate()
+                .find(|(at, relation)| {
+                    // The first relation a write names is its target.
+                    mutating.iter().any(|mutating| {
+                        mutating.table == *relation
+                            && (!mutating.readable || (statement.class.dml && *at == 0))
+                    })
+                })
+                .map(|(_, relation)| relation)
         {
             return Err(DbError::Rule(Rule::MutatingTable(format!(
                 "{schema}.{table}"
@@ -356,12 +389,21 @@ impl TriggerHost<'_, '_> {
     }
 
     fn run(&mut self, sql: &str, binds: &[Value]) -> Result<Output, DbError> {
-        let env = self.env;
-        let config = self.frames.config(env.config).into_owned();
-        let rights = Arc::clone(self.frames.current());
+        let config = self.frames.config(self.env.config).into_owned();
         let statement = self.statement(sql, &config)?;
+        self.run_statement(&statement, config, binds)
+    }
+
+    fn run_statement(
+        &mut self,
+        statement: &Arc<Statement>,
+        config: LanguageState,
+        binds: &[Value],
+    ) -> Result<Output, DbError> {
+        let env = self.env;
+        let rights = Arc::clone(self.frames.current());
         crate::prepared::validate_bind_arguments(statement.layout.arity, binds)?;
-        let program = self.program(&statement, &config, &rights)?;
+        let program = self.program(statement, &config, &rights)?;
         let slots = config.capture_runtime_frame();
         let nested_env = StatementEnv {
             engine: env.engine,
@@ -379,6 +421,7 @@ impl TriggerHost<'_, '_> {
             nested: env.nested,
             statements: env.statements,
             instr: env.instr,
+            view: None,
         };
         // Triggers this statement fires continue from this body's state.
         let before = {
@@ -407,6 +450,77 @@ impl TriggerHost<'_, '_> {
 }
 
 impl ProceduralHost for TriggerHost<'_, '_> {
+    fn run(&mut self, statement: &Arc<Statement>, binds: &[Value]) -> Result<HostOutcome, DbError> {
+        let config = self.frames.config(self.env.config).into_owned();
+        let output = self
+            .run_statement(statement, config, binds)?
+            .materialize()?;
+        self.row_count = output
+            .affected()
+            .map_or(-1, |rows| i64::try_from(rows).unwrap_or(i64::MAX));
+        self.conditions.clear();
+        Ok(match output {
+            Output::Rows { schema, rows } => {
+                HostOutcome::Rows(Box::new(MaterializedCursor::new(schema, rows)))
+            }
+            _ => HostOutcome::Done,
+        })
+    }
+
+    fn evaluate(&mut self, query: &Arc<Statement>, binds: &[Value]) -> Result<Value, DbError> {
+        let config = self.frames.config(self.env.config).into_owned();
+        match self.run_statement(query, config, binds)?.materialize()? {
+            Output::Rows { rows, .. } => Ok(rows
+                .into_iter()
+                .next()
+                .and_then(|row| row.values.into_iter().next())
+                .unwrap_or(Value::Null)),
+            _ => Err(DbError::Internal("an expression without a value".into())),
+        }
+    }
+
+    fn store_value(
+        &mut self,
+        value: Value,
+        column: &trixdb_catalog::ColumnDef,
+    ) -> Result<Value, DbError> {
+        coerce_column(value, column, self.env.slots.env.as_deref())
+    }
+
+    fn user_variable(&mut self, name: &str) -> Value {
+        self.env.config.user_variables.get(name).0
+    }
+
+    fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
+        let ty = trixdb_ir::mysql::Ty::of_value(&value);
+        self.env.config.user_variables.set(name, value, ty);
+        Ok(())
+    }
+
+    fn system_variable(&mut self, name: &str) -> Result<Value, DbError> {
+        self.env.config.system_variable(name)
+    }
+
+    fn conditions(&self) -> Vec<Condition> {
+        self.conditions.clone()
+    }
+
+    fn set_conditions(&mut self, conditions: Vec<Condition>) {
+        self.conditions = conditions;
+    }
+
+    fn row_count(&self) -> i64 {
+        self.row_count
+    }
+
+    fn set_row_count(&mut self, rows: i64) {
+        self.row_count = rows;
+    }
+
+    fn routine_depth(&self, unit: &UnitIdentity) -> usize {
+        self.frames.depth(unit)
+    }
+
     fn numbered_binds(&self) -> bool {
         self.frames
             .config(self.env.config)

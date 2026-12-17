@@ -10,10 +10,11 @@ use sqlparser::ast::{
 use trixdb_compiler_port::dml::Mutation;
 use trixdb_compiler_port::{
     AccessPlan, Assigned, Command, CompileInput, Program, SessionChange, SessionStatement,
-    Statement, StatementAction, StatementClass, StatementSource, TxnAction,
+    SettingScope, Statement, StatementAction, StatementClass, StatementSource, TxnAction,
 };
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_core::{DbError, Dialect, IsolationLevel, SqlModes, Value};
+use trixdb_dialect_mysql::command::MysqlCommand;
 use trixdb_dialect_mysql::session::{SessionCommand, session_command, value_query};
 use trixdb_dialect_oracle::ddl::OracleDdlCommand;
 use trixdb_engine::result::ContextFingerprint;
@@ -37,7 +38,31 @@ pub(crate) fn parse(
     {
         return session_statement(sql, dialect, modes, command).map(Arc::new);
     }
-    let parsed = parse_statement(sql, dialect, modes)?;
+    if dialect == Dialect::MySql
+        && let Some(action) = trixdb_dialect_mysql::transaction::parse(skip_leading_comments(sql))?
+    {
+        return Ok(Arc::new(Statement {
+            source: Arc::from(skip_leading_comments(sql)),
+            layout: Default::default(),
+            class: StatementClass {
+                tx_control: true,
+                ..StatementClass::default()
+            },
+            family: "transaction control",
+            preparable: false,
+            action: StatementAction::Transaction(action),
+        }));
+    }
+    if dialect == Dialect::MySql
+        && let Some(program) = crate::stored::client_statement(skip_leading_comments(sql), modes)?
+    {
+        return Ok(Arc::new(program));
+    }
+    from_parsed(parse_statement(sql, dialect, modes)?)
+}
+
+/// The engine's form of a statement a frontend read.
+pub(crate) fn from_parsed(parsed: ParsedStatement) -> Result<Arc<Statement>, DbError> {
     if let Some(account) = &parsed.account {
         let action = StatementAction::Account(account.as_ref().clone());
         return Ok(Arc::new(described(&parsed, "account", action)));
@@ -57,7 +82,10 @@ fn compiled(parsed: ParsedStatement) -> Statement {
     let family = match parsed.extension.as_deref() {
         Some(StatementExtension::InsertAll(_)) => "INSERT ALL",
         Some(StatementExtension::Ddl(command)) => command_family(command),
-        None => family(&parsed.statement),
+        None => match &parsed.command {
+            Some(command) => command.family(),
+            None => family(&parsed.statement),
+        },
     };
     let parsed = Arc::new(parsed);
     let source = Arc::new(SqlStatement {
@@ -86,15 +114,20 @@ fn described(parsed: &ParsedStatement, family: &'static str, action: StatementAc
             session_state: parsed.is_session_state(),
             dml: parsed.is_dml(),
             returning: parsed.has_returning(),
-            query: parsed.extension.is_none()
-                && matches!(
-                    parsed.statement,
-                    Ast::Query(_)
-                        | Ast::Explain { .. }
-                        | Ast::ShowTables { .. }
-                        | Ast::ShowColumns { .. }
-                        | Ast::ShowCreate { .. }
-                ),
+            query: match &parsed.command {
+                Some(command) => command.is_query(),
+                None => {
+                    parsed.extension.is_none()
+                        && matches!(
+                            parsed.statement,
+                            Ast::Query(_)
+                                | Ast::Explain { .. }
+                                | Ast::ShowTables { .. }
+                                | Ast::ShowColumns { .. }
+                                | Ast::ShowCreate { .. }
+                        )
+                }
+            },
         },
         family,
         preparable: false,
@@ -249,8 +282,9 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
                 ))
             })?;
             TxnAction::Begin {
-                read_only,
+                read_only: read_only.then_some(true),
                 isolation,
+                consistent_snapshot: false,
             }
         }
         Ast::Set(Set::SetTransaction { modes, .. }) => {
@@ -260,7 +294,8 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
                 ))
             })?;
             TxnAction::SetTransaction {
-                read_only,
+                scope: SettingScope::NextTransaction,
+                read_only: read_only.then_some(true),
                 isolation,
             }
         }
@@ -282,7 +317,10 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
                 AstValue::Number(number, _) if number == "0" => false,
                 AstValue::Boolean(enabled) => *enabled,
                 _ => {
-                    return Err(DbError::Unsupported("autocommit accepts only 0/1".into()));
+                    return Err(DbError::Rule(trixdb_core::Rule::WrongVariableValue {
+                        name: "autocommit".into(),
+                        value: value.value.to_string().trim_matches('\'').to_string(),
+                    }));
                 }
             })
         }
@@ -341,6 +379,13 @@ impl SqlStatement {
     fn command(&self, input: &CompileInput<'_>) -> Result<Command, DbError> {
         let config = input.config;
         let parsed = &self.parsed;
+        if let Some(MysqlCommand::ShowCreateUnit { kind, name }) = parsed.command.as_deref() {
+            return Ok(Command::Query(Arc::new(query::ShowCreateUnit::new(
+                *kind,
+                name.clone(),
+                config,
+            ))));
+        }
         if let Some(StatementExtension::InsertAll(insert)) = parsed.extension.as_deref() {
             return Ok(Command::Mutation(Mutation::InsertAll(Arc::new(
                 dml::InsertAllLowering::new(insert.clone(), config),
@@ -389,6 +434,7 @@ fn used(
             (named, Vec::new())
         }
         Some(StatementExtension::Ddl(_)) => Default::default(),
+        None if parsed.command.is_some() => Default::default(),
         None => (
             names::relations(&parsed.statement, config),
             names::sequences(&parsed.statement, config),
@@ -435,6 +481,7 @@ impl StatementSource for SqlStatement {
                     .map(|column| column.name.len() + 64)
                     .sum::<usize>(),
             output,
+            notes: input.notes.take(),
             command,
             compiled: Default::default(),
         })
@@ -462,6 +509,7 @@ impl ParsedStatement {
             account: None,
             for_update_wait: None,
             extension: None,
+            command: None,
             create_hints: Default::default(),
         }
     }

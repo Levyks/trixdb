@@ -273,6 +273,33 @@ async fn finish<P: mysql_async::prelude::Protocol>(
     mut result: mysql_async::QueryResult<'_, '_, P>,
     sql: &str,
 ) -> Outcome {
+    if crate::case::first_word(sql) == "CALL" {
+        let mut sets = Vec::new();
+        loop {
+            if result.columns_ref().is_empty() {
+                let affected = result.affected_rows();
+                // A failure after the last set surfaces only now.
+                let end = Box::new(match result.drop_result().await {
+                    Ok(()) => Outcome::Affected(affected),
+                    Err(error) => wire_error(&error, Stage::Execute),
+                });
+                return if sets.is_empty() && matches!(*end, Outcome::Error { .. }) {
+                    *end
+                } else {
+                    Outcome::Results { sets, end }
+                };
+            }
+            match read_rows(&mut result).await {
+                Ok(rows) => sets.push(rows),
+                Err(error) => {
+                    return Outcome::Results {
+                        sets,
+                        end: Box::new(error),
+                    };
+                }
+            }
+        }
+    }
     if !is_query(sql) {
         let affected = result.affected_rows();
         let _ = result.drop_result().await;
@@ -283,6 +310,15 @@ async fn finish<P: mysql_async::prelude::Protocol>(
             Outcome::Done
         };
     }
+    read_rows(&mut result)
+        .await
+        .unwrap_or_else(|failure| failure)
+}
+
+/// The rows of the current result set, or the failure that ended it.
+async fn read_rows<P: mysql_async::prelude::Protocol>(
+    result: &mut mysql_async::QueryResult<'_, '_, P>,
+) -> Result<Outcome, Outcome> {
     let meta: Vec<(Descriptor, ColumnType)> = result
         .columns()
         .map(|cols| {
@@ -305,34 +341,34 @@ async fn finish<P: mysql_async::prelude::Protocol>(
         .unwrap_or_default();
     let rows: Vec<mysql_async::Row> = match result.collect().await {
         Ok(rows) => rows,
-        Err(e) => return wire_error(&e, Stage::FirstFetch),
+        Err(e) => return Err(wire_error(&e, Stage::FirstFetch)),
     };
     let mut typed = Vec::with_capacity(rows.len());
     for (n, row) in rows.iter().enumerate() {
         let mut cells = Vec::with_capacity(row.len());
         for i in 0..row.len() {
             let Some((d, kind)) = meta.get(i) else {
-                return Outcome::failure(
+                return Err(Outcome::failure(
                     Stage::FirstFetch,
                     format!("row {n} has no descriptor for column {i}"),
-                );
+                ));
             };
             match wire_cell(&row[i], *kind, d.family) {
                 Ok(c) => cells.push(c),
                 Err(m) => {
-                    return Outcome::failure(
+                    return Err(Outcome::failure(
                         Stage::FirstFetch,
                         format!("row {n} column {}: {m}", d.name),
-                    );
+                    ));
                 }
             }
         }
         typed.push(cells);
     }
-    Outcome::Rows {
+    Ok(Outcome::Rows {
         columns: meta.into_iter().map(|m| m.0).collect(),
         rows: typed,
-    }
+    })
 }
 
 /// ER_UNSUPPORTED_PS: the statement cannot be used in the binary protocol.

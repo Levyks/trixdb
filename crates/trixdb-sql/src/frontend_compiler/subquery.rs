@@ -192,7 +192,7 @@ pub(super) fn describe(
     capture: &ScalarSubqueryCapture,
     ctx: &ReadContext<'_, '_>,
 ) -> Result<(DataType, usize), DbError> {
-    let routine = trixdb_dialect_oracle::routine::split_marker(&capture.query);
+    let routine = crate::routine::split_marker(&capture.query);
     let query = match &routine {
         Some((_, args)) => args,
         None => &*capture.query,
@@ -205,7 +205,7 @@ pub(super) fn describe(
     };
     if let Some((name, _)) = &routine {
         let data_type =
-            trixdb_dialect_oracle::routine::return_type(ctx.catalog, ctx.config.schema(), name)?;
+            crate::routine::return_type(ctx.catalog, ctx.config.schema(), name)?;
         return Ok((data_type, logical.outer_reach));
     }
     if !capture.first_row_only && logical.output_schema.len() != 1 {
@@ -245,7 +245,7 @@ pub(crate) fn build_subquery_specs(
             continue;
         }
         let kept = capture.clone();
-        let routine = trixdb_dialect_oracle::routine::split_marker(&capture.query);
+        let routine = crate::routine::split_marker(&capture.query);
         let synthetic;
         let capture = match routine.as_ref() {
             Some((_, args)) => {
@@ -294,9 +294,7 @@ pub(crate) fn build_subquery_specs(
             });
         }
         let data_type = match &routine {
-            Some((name, _)) => {
-                trixdb_dialect_oracle::routine::return_type(ctx.catalog, ctx.config.schema(), name)?
-            }
+            Some((name, _)) => crate::routine::return_type(ctx.catalog, ctx.config.schema(), name)?,
             None => probe_schema[0].data_type.clone(),
         };
         let correlated = routine.is_some() || outer_read;

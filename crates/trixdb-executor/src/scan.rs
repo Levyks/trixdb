@@ -595,16 +595,10 @@ pub struct LazyScan {
     range_end: Vec<u8>,
     phase: ScanPhase,
     point_done: bool,
-    /// Optional tracker populated with `(partition_id, row_key, raw_bytes)` for
-    /// `SELECT ... FOR UPDATE` row locking without altering row schemas.
-    last_row_loc: Option<std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>>,
 }
-
-pub type RowLocation = (trixdb_core::PartitionId, Vec<u8>, Vec<u8>);
 
 struct ChunkRow {
     key: Vec<u8>,
-    bytes: Vec<u8>,
     values: Vec<Value>,
 }
 
@@ -1227,18 +1221,7 @@ impl LazyScan {
             range_end: Vec::new(),
             phase: ScanPhase::PartitionDone,
             point_done: false,
-            last_row_loc: None,
         }
-    }
-
-    fn with_row_loc_tracker(
-        mut self,
-        tracker: std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>,
-    ) -> Self {
-        // FOR UPDATE needs physical base row keys & raw bytes; disable covering decode.
-        self.covering = None;
-        self.last_row_loc = Some(tracker);
-        self
     }
 
     /// Pull the next row in scan order, or `None` at end of the last
@@ -1303,11 +1286,6 @@ impl LazyScan {
                 std::mem::swap(out, &mut row.values);
                 if self.spare.len() < MAX_CHUNK {
                     self.spare.push(row.values);
-                }
-                if let Some(tracker) = &self.last_row_loc {
-                    let pid = self.current_partition.as_ref().map_or(0, |part| part.id);
-                    *tracker.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((pid, row.key, row.bytes));
                 }
                 return Ok(true);
             }
@@ -1613,14 +1591,12 @@ impl LazyScan {
             self.instr.as_deref(),
             &mut values,
         )? {
-            let tracked = self.last_row_loc.is_some();
             self.row_chunk.push_back(ChunkRow {
-                key: if self.keep_keys || tracked {
+                key: if self.keep_keys {
                     key.to_vec()
                 } else {
                     Vec::new()
                 },
-                bytes: if tracked { bytes.to_vec() } else { Vec::new() },
                 values,
             });
         } else {
@@ -1657,8 +1633,7 @@ impl LazyScan {
         }
         let limit = self.chunk_limit;
         self.chunk_limit = (limit * 4).min(MAX_CHUNK);
-        let keep_keys = self.keep_keys || self.last_row_loc.is_some();
-        let tracked = self.last_row_loc.is_some();
+        let keep_keys = self.keep_keys;
         let mut last = std::mem::take(&mut self.key_scratch);
         let mut stopped = false;
         let mut read_ahead = 0usize;
@@ -1672,7 +1647,6 @@ impl LazyScan {
             if decode_accepted(filter.as_mut(), bytes, needed, instr, &mut values)? {
                 chunk.push_back(ChunkRow {
                     key: if keep_keys { key.to_vec() } else { Vec::new() },
-                    bytes: if tracked { bytes.to_vec() } else { Vec::new() },
                     values: std::mem::replace(&mut values, spare.pop().unwrap_or_default()),
                 });
                 read_ahead = read_ahead.saturating_add(bytes.len());
@@ -2025,16 +1999,6 @@ pub struct ScanExec {
     schema: Vec<trixdb_core::ColumnMeta>,
     cancel: trixdb_core::cancel::Cancel,
     examined: u64,
-}
-
-impl ScanExec {
-    pub fn with_row_loc_tracker(
-        mut self,
-        tracker: std::sync::Arc<std::sync::Mutex<Option<RowLocation>>>,
-    ) -> Self {
-        self.scan = self.scan.with_row_loc_tracker(tracker);
-        self
-    }
 }
 
 impl ScanExec {

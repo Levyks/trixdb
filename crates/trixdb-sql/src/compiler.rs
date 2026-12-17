@@ -22,7 +22,7 @@ use trixdb_ir::expr::BoundExpr;
 
 use crate::dialect::{BindConfigExt as _, Frontend, creation_binding, definition_ops};
 use crate::parser::parse_statement;
-use crate::trigger_compiler::{SqlProcedures, SqlTriggerCompiler};
+use crate::stored::{SqlProcedures, SqlTriggerCompiler};
 
 fn prepare_fault(condition: DbError) -> Fault {
     Fault::new(condition, FaultContext::in_phase(Phase::Prepare))
@@ -44,18 +44,11 @@ impl Compiler for SqlCompiler {
     }
 
     fn procedural_entry(&self, source: &Source<'_>) -> Option<ProceduralEntry> {
-        use trixdb_frontend_support::script::ProceduralEntry as Entry;
-        Some(
-            match Frontend::for_dialect(source.dialect).procedural_entry(source.text)? {
-                Entry::Block { block, callee } => ProceduralEntry::Block {
-                    block: block.into_owned(),
-                    callee,
-                },
-                Entry::StoredCall { block, callee } => {
-                    ProceduralEntry::StoredCall { block, callee }
-                }
-            },
-        )
+        let entry = Frontend::for_dialect(source.dialect).procedural_entry(source.text)?;
+        Some(ProceduralEntry {
+            block: entry.block.into_owned(),
+            callee: entry.callee,
+        })
     }
 
     fn normalize(&self, source: &Source<'_>, empty_string_as_null: bool) -> Option<NormalizedText> {
@@ -313,6 +306,7 @@ mod tests {
             storage: &storage,
             rights: crate::rights::RightsContext::trusted(Arc::clone(&catalog)),
             instr: &Arc::default(),
+            notes: Default::default(),
         };
         let program = source.compile(&input).unwrap();
         assert_eq!(program.output.len(), 1);

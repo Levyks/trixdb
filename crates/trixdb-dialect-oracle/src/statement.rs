@@ -193,6 +193,7 @@ pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
             Parser::new(&OracleDialect {})
                 .with_tokens_with_locations(tokens)
                 .parse_statements()
+                .map(crate::set_order::as_written)
                 .map_err(|error| {
                     // Positions name the text the client sent, not the rewritten one.
                     DbError::Syntax(relocate_message(error.to_string(), text, original))

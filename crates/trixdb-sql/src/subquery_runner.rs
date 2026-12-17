@@ -15,13 +15,19 @@
 
 use std::sync::Arc;
 
+use crate::routine::GET_DDL;
 use trixdb_compiler_port::dml::{
     DmlEvaluatorRequest, DmlSourcePlan, DmlSourceQuery, DmlSourceRows, DmlSubqueryEval,
     DmlSubqueryPlan, SourceQuery,
 };
-use trixdb_compiler_port::procedure::{OutputBuffer, ProceduralHost, StoredCode, UnitIdentity};
+use trixdb_compiler_port::procedure::{
+    HostOutcome, MaterializedCursor, OutputBuffer, ProceduralHost, StoredCode, UnitIdentity,
+    resolve_callable,
+};
+use trixdb_compiler_port::{
+    Command, CompileInput, QueryContext, QueryOutput, Statement, StatementAction,
+};
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
-use trixdb_dialect_oracle::routine::{GET_DDL, resolve_callable};
 use trixdb_engine::dml::contains_subquery_marker;
 
 use crate::dialect::BindConfig;
@@ -219,7 +225,7 @@ impl SubqueryRunner for AstSubqueryRunner {
         let mut exec = planned.exec;
         let first = exec.next_row()?;
         if let Some(routine) = &spec.routine {
-            let args = if trixdb_dialect_oracle::routine::has_no_args(&spec.query) {
+            let args = if crate::routine::has_no_args(&spec.query) {
                 Vec::new()
             } else {
                 first.map(|row| row.values).unwrap_or_default()
@@ -283,6 +289,8 @@ impl ScalarSubqueryRuntime {
             txn,
             output: OutputBuffer::new(),
             frames: crate::rights::Frames::new(runtime.rights.sql_call()?),
+            conditions: Vec::new(),
+            row_count: -1,
         };
         if qualified == GET_DDL {
             let text = |index: usize| -> Option<String> {
@@ -303,8 +311,18 @@ impl ScalarSubqueryRuntime {
             )?;
             return Ok(Value::Varchar(ddl));
         }
-        let result =
-            trixdb_dialect_oracle::plsql::call_function_with_host(&mut host, qualified, args);
+        let code =
+            crate::stored::resolve_function(&runtime.catalog, runtime.config.schema(), qualified);
+        let mysql = code
+            .as_ref()
+            .filter(|code| code.unit().creation.dialect == trixdb_core::Dialect::MySql)
+            .map(|code| code.unit().clone());
+        let result = match mysql {
+            Some(unit) => runtime.rights.output.once(&unit, || {
+                crate::stored::call_function(&mut host, code, qualified, args)
+            }),
+            None => crate::stored::call_function(&mut host, code, qualified, args),
+        };
         // Lines a function wrote stay even when it failed.
         runtime.rights.output.deliver(host.output);
         result
@@ -321,9 +339,134 @@ struct ReadOnlyHost<'a> {
     /// calling statement's. Each unit's SQL is checked against its own, and
     /// its names resolve in the schema of its frame.
     frames: crate::rights::Frames,
+    conditions: Vec<trixdb_compiler_port::diagnostics::Condition>,
+    row_count: i64,
+}
+
+impl ReadOnlyHost<'_> {
+    /// The rows of a query compiled with the function that holds it.
+    fn query(
+        &self,
+        statement: &Arc<Statement>,
+        binds: &[Value],
+    ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
+        let StatementAction::Compiled(source) = &statement.action else {
+            return Err(DbError::DmlInQuery);
+        };
+        let frame = Arc::clone(self.frames.current());
+        let config = self.frames.config_dyn(self.runtime.config.as_ref());
+        let instr = Arc::default();
+        let rights: Arc<dyn trixdb_ir::PlanRights> =
+            crate::rights::as_plan_rights(Arc::clone(&frame));
+        let input = CompileInput {
+            engine_id: 0,
+            catalog: &self.runtime.catalog,
+            config: config.as_ref(),
+            layout: &statement.layout,
+            storage: &self.runtime.storage,
+            rights: Arc::clone(&rights),
+            instr: &instr,
+            notes: Default::default(),
+        };
+        if frame.rights.is_restricted() {
+            frame.rights.check_plan(
+                &frame.security,
+                &crate::compiler::SqlCompiler,
+                &source.access(&input)?,
+            )?;
+        }
+        let Command::Query(program) = source.compile(&input)?.command else {
+            return Err(DbError::DmlInQuery);
+        };
+        let slots = config.capture_runtime_frame();
+        let output = program.open(&QueryContext {
+            txn: self.txn,
+            frozen: &self.runtime.frozen,
+            catalog: &self.runtime.catalog,
+            config: config.as_ref(),
+            binds,
+            layout: &statement.layout,
+            instr: Some(instr),
+            cancel: self.runtime.cancel.clone(),
+            storage: Some(self.runtime.storage.clone()),
+            catalog_pin: Some(Arc::clone(&self.runtime.catalog)),
+            pending_stat_churn: None,
+            for_update: None,
+            rights,
+            slots: Some(&slots),
+        })?;
+        match output {
+            QueryOutput::Rows { schema, rows } => Ok((schema, rows)),
+            QueryOutput::Stream { exec, .. } => trixdb_executor::operators::collect(exec),
+            QueryOutput::Planned(planned) if planned.deferred.is_none() => {
+                trixdb_executor::operators::collect(planned.exec)
+            }
+            QueryOutput::Planned(_) => Err(DbError::DmlInQuery),
+        }
+    }
 }
 
 impl ProceduralHost for ReadOnlyHost<'_> {
+    fn run(&mut self, statement: &Arc<Statement>, binds: &[Value]) -> Result<HostOutcome, DbError> {
+        let (schema, rows) = self.query(statement, binds)?;
+        self.conditions.clear();
+        self.row_count = -1;
+        Ok(HostOutcome::Rows(Box::new(MaterializedCursor::new(
+            schema, rows,
+        ))))
+    }
+
+    fn evaluate(&mut self, query: &Arc<Statement>, binds: &[Value]) -> Result<Value, DbError> {
+        let (_, rows) = self.query(query, binds)?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.values.into_iter().next())
+            .unwrap_or(Value::Null))
+    }
+
+    fn store_value(
+        &mut self,
+        value: Value,
+        column: &trixdb_catalog::ColumnDef,
+    ) -> Result<Value, DbError> {
+        trixdb_rowstore::values::coerce_column(value, column, self.runtime.slots.env.as_deref())
+    }
+
+    fn user_variable(&mut self, name: &str) -> Value {
+        self.runtime.config.user_variables().get(name).0
+    }
+
+    fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
+        let ty = trixdb_ir::mysql::Ty::of_value(&value);
+        self.runtime.config.user_variables().set(name, value, ty);
+        Ok(())
+    }
+
+    fn system_variable(&mut self, name: &str) -> Result<Value, DbError> {
+        self.runtime.config.system_variable(name)
+    }
+
+    fn conditions(&self) -> Vec<trixdb_compiler_port::diagnostics::Condition> {
+        self.conditions.clone()
+    }
+
+    fn set_conditions(&mut self, conditions: Vec<trixdb_compiler_port::diagnostics::Condition>) {
+        self.conditions = conditions;
+    }
+
+    fn row_count(&self) -> i64 {
+        self.row_count
+    }
+
+    fn set_row_count(&mut self, rows: i64) {
+        self.row_count = rows;
+    }
+
+    fn routine_depth(&self, unit: &UnitIdentity) -> usize {
+        self.frames.depth(unit)
+    }
+
     fn numbered_binds(&self) -> bool {
         self.frames
             .config_dyn(self.runtime.config.as_ref())
@@ -512,7 +655,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             let planned = spec.open(&ctx)?;
             let mut exec = planned.exec;
             let first = exec.next_row()?;
-            let args = if trixdb_dialect_oracle::routine::has_no_args(&spec.query) {
+            let args = if crate::routine::has_no_args(&spec.query) {
                 Vec::new()
             } else {
                 first.map(|r| r.values).unwrap_or_default()

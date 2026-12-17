@@ -7,7 +7,7 @@ use trixdb_catalog::{CatalogState, allocate_table_rowids};
 use trixdb_compiler_port::dml::{BoundInsertInputs, InsertPlanSource, Mutation, ValuesCell};
 use trixdb_compiler_port::frame::Frame;
 use trixdb_compiler_port::{BindInputs, Command, Program};
-use trixdb_core::{DbError, IsolationLevel, Row, Value};
+use trixdb_core::{DbError, Row, Value};
 use trixdb_executor::seqproj::KeyColumns;
 use trixdb_ir::expr::ExprKind;
 
@@ -160,8 +160,10 @@ impl Session {
         }
         self.core.refresh_user_id(&self.engine);
         self.require_live_identity().map_err(whole)?;
-        let read_committed =
-            self.core.effective_isolation(&self.txn_manager) == IsolationLevel::ReadCommitted;
+        let read_committed = self
+            .core
+            .effective_isolation(&self.txn_manager)
+            .writes_current_rows();
         let idle = self.txn_manager.txn.is_none();
         self.core
             .ensure_txn(&self.engine, &mut self.txn_manager)

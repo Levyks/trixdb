@@ -7,6 +7,7 @@ pub mod creation;
 pub mod principal;
 pub mod relation;
 pub mod statistics;
+pub mod unit;
 pub mod upgrade;
 
 pub use catalog::*;
@@ -28,6 +29,7 @@ pub use statistics::{
     COMMON_VALUES, ColumnStats, HISTOGRAM_BUCKETS, HistogramBucket, SAMPLE_BYTES, SAMPLE_ROWS,
     StatisticsStore, TableStats,
 };
+pub use unit::{EventSchedule, EventTimes, IntervalField, UnitAttributes};
 pub use upgrade::{
     CATALOG_MAJOR, CATALOG_MINOR, CatalogHeader, CatalogInspection, FeatureBits, UpgradeWriter,
     inspect_catalog, tag_registry, upgrade_catalog_copy,

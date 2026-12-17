@@ -16,16 +16,18 @@ pub mod dialect;
 #[cfg(test)]
 mod expr_tests;
 mod frontend_compiler;
+mod mysql_ddl;
 mod names;
 mod normalize;
 mod parameters;
 mod parser;
 mod query;
+mod routine;
 pub mod security;
 mod statement;
+mod stored;
 pub mod subquery_runner;
 pub mod sysrel;
-mod trigger_compiler;
 mod view_write;
 
 /// Planning entry points for tools that plan a query without a session.

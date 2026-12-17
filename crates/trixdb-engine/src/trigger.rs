@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use trixdb_compiler_port::{
-    CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming,
+    CompiledTrigger, RowFire, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming,
 };
 use trixdb_core::{DbError, Fault, Value};
 use trixdb_storage::Transaction;
@@ -191,7 +191,10 @@ impl TriggerIndex {
                 .map(|(schema, tables)| {
                     let tables = tables
                         .into_iter()
-                        .map(|(name, list)| (name, Arc::new(list)))
+                        .map(|(name, mut list): (String, Triggers)| {
+                            list.sort_by_key(|(header, _)| header.order);
+                            (name, Arc::new(list))
+                        })
                         .collect();
                     (schema, tables)
                 })
@@ -290,50 +293,63 @@ impl<'a> TableTriggers<'a> {
         Ok(())
     }
 
-    /// Fire the row triggers of `timing`. `new` may be rewritten by `BEFORE`
+    /// Fire the row triggers of one change. `new` may be rewritten by `BEFORE`
     /// triggers; `old` and `new` are the full physical rows.
-    #[allow(clippy::too_many_arguments)]
     pub fn row(
         &self,
         txn: &mut Transaction,
         table: &TableDef,
-        timing: TriggerTiming,
-        event: TriggerEvent,
-        changed: &[usize],
+        fire: RowFire<'_>,
         old: Option<&[Value]>,
         mut new: Option<&mut Vec<Value>>,
     ) -> Result<(), DbError> {
+        let before = fire.timing == TriggerTiming::Before;
         for (header, unit) in self.list.iter() {
             if !header.for_each_row
-                || header.timing != timing
-                || !Self::matches(header, table, event, changed)
+                || header.timing != fire.timing
+                || (fire.cascaded && !header.rules.fires_on_cascade)
+                || !Self::matches(header, table, fire.event, fire.changed)
             {
                 continue;
             }
-            let image = |values: &[Value]| -> Vec<(String, Value)> {
+            let hidden = fire
+                .generated
+                .filter(|_| before && !header.rules.sees_generated_key);
+            let image = |values: &[Value], hidden: Option<usize>| -> Vec<(String, Value)> {
                 table
                     .columns
                     .iter()
                     .zip(values)
-                    .filter(|(column, _)| !column.hidden)
-                    .map(|(column, value)| (column.name.to_uppercase(), value.clone()))
+                    .enumerate()
+                    .filter(|(_, (column, _))| !column.hidden)
+                    .map(|(index, (column, value))| {
+                        let value = if hidden == Some(index) {
+                            Value::Int64(0)
+                        } else {
+                            value.clone()
+                        };
+                        (column.name.to_uppercase(), value)
+                    })
                     .collect()
             };
-            let old_image = old.map(image);
-            let new_image = new.as_deref().map(|values| image(values));
+            let old_image = old.map(|values| image(values, None));
+            let new_image = new.as_deref().map(|values| image(values, hidden));
             let trigger = body(unit, self.compiler)?;
             let result = self
                 .driver
-                .run(txn, unit, &trigger, event, old_image, new_image)?;
+                .run(txn, unit, &trigger, fire.event, old_image, new_image)?;
             // Only a BEFORE trigger's edits to NEW reach the row.
-            if timing == TriggerTiming::Before
-                && let (Some(result), Some(values)) = (result, new.as_deref_mut())
-            {
+            if before && let (Some(result), Some(values)) = (result, new.as_deref_mut()) {
                 for (name, value) in result {
                     if let Some(index) = table
                         .columns
                         .iter()
                         .position(|column| !column.hidden && column.name.to_uppercase() == name)
+                        // The generated key stays unless the body chose another.
+                        .filter(|index| {
+                            hidden != Some(*index)
+                                || !matches!(value, Value::Int64(0) | Value::Null)
+                        })
                     {
                         values[index] = coerce_column(value, &table.columns[index], self.mysql())?;
                     }
@@ -412,13 +428,11 @@ impl DmlTableTriggers for TableTriggers<'_> {
         &self,
         txn: &mut Transaction,
         table: &TableDef,
-        timing: TriggerTiming,
-        event: TriggerEvent,
-        changed: &[usize],
+        fire: RowFire<'_>,
         old: Option<&[Value]>,
         new: Option<&mut Vec<Value>>,
     ) -> Result<(), DbError> {
-        TableTriggers::row(self, txn, table, timing, event, changed, old, new)
+        TableTriggers::row(self, txn, table, fire, old, new)
     }
 }
 

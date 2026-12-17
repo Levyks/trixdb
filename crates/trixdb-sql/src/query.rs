@@ -593,3 +593,55 @@ impl QueryPort for Show {
         256
     }
 }
+
+/// `SHOW CREATE` of a MySQL routine, trigger or event.
+pub(crate) struct ShowCreateUnit {
+    kind: trixdb_catalog::ProgramUnitKind,
+    schema: String,
+    name: Vec<String>,
+    columns: Vec<ColumnMeta>,
+}
+
+impl ShowCreateUnit {
+    pub(crate) fn new(
+        kind: trixdb_catalog::ProgramUnitKind,
+        name: Vec<String>,
+        config: &dyn crate::dialect::BindConfig,
+    ) -> Self {
+        Self {
+            kind,
+            schema: match name.as_slice() {
+                [schema, _] => schema.to_uppercase(),
+                _ => config.schema().to_string(),
+            },
+            name,
+            columns: trixdb_dialect_mysql::stored::show::create_columns(kind),
+        }
+    }
+}
+
+impl QueryPort for ShowCreateUnit {
+    fn output_schema(&self) -> &[ColumnMeta] {
+        &self.columns
+    }
+
+    fn open(&self, ctx: &QueryContext<'_>) -> Result<QueryOutput, DbError> {
+        let own = self.name.last().map_or("", String::as_str).to_uppercase();
+        let unit = ctx.catalog.program_unit(&self.schema, self.kind, &own);
+        let row = trixdb_dialect_mysql::stored::show::create_row(
+            ctx.catalog,
+            unit.as_deref(),
+            self.kind,
+            &self.name,
+            ctx.config.time_zone_minutes(),
+        )?;
+        Ok(QueryOutput::Rows {
+            schema: self.columns.clone(),
+            rows: vec![row],
+        })
+    }
+
+    fn retained_bytes(&self) -> usize {
+        512
+    }
+}

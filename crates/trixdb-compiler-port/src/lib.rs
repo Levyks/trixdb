@@ -15,6 +15,7 @@ pub mod bind;
 pub mod bind_config;
 pub mod compiler;
 pub mod cursor;
+pub mod diagnostics;
 pub mod dml;
 pub mod effects;
 pub mod frame;
@@ -44,7 +45,7 @@ pub use policy::{DISPLAY_PARAMETER_DEFAULTS, display_parameter_default, is_displ
 pub use procedure::{ProceduralHost, ProceduralRuntime, TriggerRun};
 pub use profile::{
     AnalyzeTable, Command, CreateSequence, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
-    RenameTable, SessionChange, Target, TruncateTable, TxnAction, VariableScope,
+    RenameTable, SessionChange, SettingScope, Target, TruncateTable, TxnAction, VariableScope,
 };
 pub use query::{QueryContext, QueryOutput, QueryProgram, SnapshotRead};
 pub use schema::{LockTables, SchemaCommand};
@@ -53,4 +54,7 @@ pub use statement::{
     Assigned, NormalizedText, ProceduralEntry, SessionStatement, Statement, StatementAction,
     StatementClass, StatementSource,
 };
-pub use trigger::{CompiledTrigger, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerTiming};
+pub use trigger::{
+    CompiledTrigger, RowFire, TriggerCompiler, TriggerEvent, TriggerHeader, TriggerRules,
+    TriggerTiming,
+};

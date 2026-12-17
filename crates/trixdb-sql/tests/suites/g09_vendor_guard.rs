@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 /// these modules unnoticed.
 const RAISE_USERS: &[(&str, usize)] = &[
     ("trixdb-sql/src/ddl.rs", 3),
+    ("trixdb-sql/src/mysql_ddl.rs", 19),
     ("trixdb-sql/src/account.rs", 1),
     ("trixdb-sql/src/session/admission.rs", 1),
     ("trixdb-sql/src/session/block.rs", 1),

@@ -15,6 +15,10 @@ pub const VIRTUAL_RELATIONS: &[&str] = &[
     "VIEWS",
     "CHARACTER_SETS",
     "COLLATIONS",
+    "ROUTINES",
+    "PARAMETERS",
+    "TRIGGERS",
+    "EVENTS",
 ];
 
 /// The relations of `performance_schema` that hold session settings.

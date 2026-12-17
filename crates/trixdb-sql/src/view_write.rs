@@ -55,7 +55,7 @@ pub(crate) fn lower(
     let Some(view) = input.catalog.view(&schema, &name) else {
         return Ok(None);
     };
-    let triggers = &crate::trigger_compiler::SqlTriggerCompiler;
+    let triggers = &crate::stored::SqlTriggerCompiler;
     let replaced = trixdb_engine::trigger::triggers_on(input.catalog, triggers, &schema, &name)
         .iter()
         .filter_map(|unit| trixdb_engine::trigger::header(unit, triggers).ok())

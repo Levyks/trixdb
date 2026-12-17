@@ -45,6 +45,8 @@ pub struct CompileInput<'a> {
     /// The plan controls the program is compiled under, and where its work is
     /// counted.
     pub instr: &'a Arc<trixdb_ir::controls::PlanInstrumentation>,
+    /// What the compilation reports beside its program; the program keeps it.
+    pub notes: std::cell::RefCell<Vec<crate::diagnostics::Condition>>,
 }
 
 /// Parser-free summary of one SQL source or script, used by adapters to
@@ -75,6 +77,8 @@ pub struct Program {
     pub parameter_types: Vec<Option<DataType>>,
     pub access: AccessPlan,
     pub retained_bytes: usize,
+    /// Conditions every execution of the program reports.
+    pub notes: Vec<crate::diagnostics::Condition>,
     /// What the engine derives from the command and keeps with it.
     pub compiled: CompiledSlot,
 }

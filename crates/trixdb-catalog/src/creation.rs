@@ -42,11 +42,14 @@ pub struct BindSettings {
     pub time_zone_region: Option<String>,
 }
 
-/// The SQL mode and literal collation a MySQL definition was written under.
+/// The session settings a MySQL definition was written under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MySqlLanguage {
     pub modes: trixdb_core::SqlModes,
+    /// `collation_connection`, the collation of literals.
     pub collation: trixdb_core::CollationId,
+    /// The default collation of `character_set_client`.
+    pub client: trixdb_core::CollationId,
 }
 
 impl Default for MySqlLanguage {
@@ -54,6 +57,7 @@ impl Default for MySqlLanguage {
         Self {
             modes: trixdb_core::SqlModes::DEFAULT,
             collation: trixdb_core::CollationId::UTF8MB4_0900_AI_CI,
+            client: trixdb_core::CollationId::UTF8MB4_0900_AI_CI,
         }
     }
 }

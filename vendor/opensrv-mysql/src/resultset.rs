@@ -45,7 +45,7 @@ impl<'a, W: 'a + AsyncWrite + Unpin> InitWriter<'a, W> {
     /// Tell client that there was a problem changing the database context.
     /// Although you can return any valid MySQL error code you probably want
     /// to keep it similar to the MySQL server and issue either a
-    /// `ErrorKind::ER_BAD_DB_ERROR` or a `ErrorKind::ER_DBACCESS_DENIED_ERROR`.
+    /// `ErrorCode::ER_BAD_DB_ERROR` or a `ErrorCode::ER_DBACCESS_DENIED_ERROR`.
     pub async fn error<E>(self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]> + ?Sized,
@@ -146,7 +146,10 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     async fn finalize(&mut self, more_exists: bool) -> io::Result<()> {
         match self.last_end.take() {
             None => Ok(()),
-            Some(Finalizer::Ok(ok_packet)) => {
+            Some(Finalizer::Ok(mut ok_packet)) => {
+                ok_packet
+                    .status_flags
+                    .set(StatusFlags::SERVER_MORE_RESULTS_EXISTS, more_exists);
                 writers::write_ok_packet(self.writer, self.client_capabilities, ok_packet).await
             }
             Some(Finalizer::Eof {
@@ -444,6 +447,16 @@ impl<'a, W: AsyncWrite + Unpin + 'a> RowWriter<'a, W> {
     ) -> io::Result<()> {
         self.finish_inner("", status, warnings, true).await?;
         self.result.take().unwrap().no_more_results().await
+    }
+
+    /// Like [`Self::finish_with`], but more result sets follow.
+    pub async fn finish_one_with(
+        mut self,
+        status: StatusFlags,
+        warnings: u16,
+    ) -> io::Result<QueryResultWriter<'a, W>> {
+        self.finish_inner("", status, warnings, true).await?;
+        Ok(self.result.take().unwrap())
     }
 
     /// End this resultset response, and indicate to the client that no more rows are coming.
