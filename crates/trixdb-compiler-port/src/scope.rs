@@ -23,6 +23,7 @@ impl CatalogScope for TableDef {
                     )
                     .with_spelling(column.display_spelling())
                     .with_declared(&column.declared)
+                    .with_nullable(column.nullable)
                 })
                 .collect(),
         }
@@ -44,6 +45,7 @@ impl CatalogScope for ViewDef {
                     )
                     .with_spelling(column.display_spelling())
                     .with_declared(&column.declared)
+                    .with_nullable(column.nullable)
                 })
                 .collect(),
         }

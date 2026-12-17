@@ -201,14 +201,14 @@ const CASES: &[Case] = &[
         retry: Retry::Never,
     },
     Case {
-        family: "invalid bucket count",
+        family: "window argument",
         setup: &["CREATE TABLE b (id NUMBER)", "INSERT INTO b VALUES (1)"],
         sql: "SELECT NTILE(0) OVER (ORDER BY id) FROM b",
-        oracle_code: 30483,
-        mysql_code: 1105,
+        oracle_code: 1428,
+        mysql_code: 1210,
         mysql_state: "HY000",
-        mysql_text: "window bucket count must be positive",
-        oracle_text: "window bucket count must be positive",
+        mysql_text: "Incorrect arguments to ntile",
+        oracle_text: "argument 0 is out of range",
         retry: Retry::Never,
     },
 ];
@@ -484,7 +484,10 @@ fn distinct_conditions_stay_distinct() {
         },
         DbError::ForeignKeyParentMissing(fk.clone()),
         DbError::ForeignKeyChildExists(fk),
-        DbError::InvalidBucketCount { requested: 0 },
+        DbError::WindowArgument {
+            function: "NTILE",
+            requested: 0,
+        },
         DbError::ValueTooLong {
             column: None,
             actual: 4,

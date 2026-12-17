@@ -125,6 +125,42 @@ impl CompareOp {
     }
 }
 
+/// A comparison of one value with every row of a subquery. `IN` is
+/// `= ANY`, `NOT IN` its negation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Quantified {
+    pub op: CompareOp,
+    /// `ALL` rather than `ANY`.
+    pub all: bool,
+}
+
+impl Quantified {
+    pub const IN: Self = Self {
+        op: CompareOp::Eq,
+        all: false,
+    };
+
+    /// The truth of the comparison, given how the value orders against each
+    /// row; `None` orders against NULL.
+    pub fn holds(
+        self,
+        orderings: impl IntoIterator<Item = Result<Option<std::cmp::Ordering>, trixdb_core::DbError>>,
+    ) -> Result<Option<bool>, trixdb_core::DbError> {
+        let mut unknown = false;
+        for ordering in orderings {
+            match ordering? {
+                // One row settles it: a match for ANY, a mismatch for ALL.
+                Some(ordering) if self.op.holds(ordering) != self.all => {
+                    return Ok(Some(!self.all));
+                }
+                Some(_) => {}
+                None => unknown = true,
+            }
+        }
+        Ok((!unknown).then_some(self.all))
+    }
+}
+
 /// Where NULLs sort relative to non-NULL values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NullPlacement {

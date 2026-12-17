@@ -182,7 +182,7 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::DivisionByZero => "division_by_zero",
         DbError::InvalidNumber { .. } => "invalid_number",
         DbError::InvalidTemporal { .. } => "invalid_temporal",
-        DbError::InvalidBucketCount { .. } => "invalid_bucket_count",
+        DbError::WindowArgument { .. } => "window_argument",
         DbError::ColumnCountMismatch { .. } => "column_count_mismatch",
         DbError::DuplicateColumn(_) => "duplicate_column",
         DbError::DropTargetMissing { .. } => "drop_target_missing",

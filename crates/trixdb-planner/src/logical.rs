@@ -54,7 +54,8 @@ pub struct LogicalQuery<P: PlanPayload> {
     pub projection: Vec<BoundExpr>,
     pub row_limit: Option<trixdb_ir::spec::RowLimit<BoundExpr>>,
     pub deferred_projection: Option<Vec<BoundExpr>>,
-    pub used_outer: bool,
+    /// How many enclosing blocks out the query reads, 0 when it stands alone.
+    pub outer_reach: usize,
     pub locks: Option<LogicalLockSpec>,
 }
 
@@ -201,6 +202,8 @@ pub enum LogicalPlan<P: PlanPayload> {
         right: Box<LogicalPlan<P>>,
         join_type: JoinType,
         predicate: Option<BoundExpr>,
+        /// Subqueries the predicate reads.
+        subqueries: Option<LogicalSubqueryBatch<P>>,
         coalesce_pairs: Vec<(usize, usize)>,
         left_width: usize,
         right_width: usize,
@@ -228,6 +231,8 @@ pub enum LogicalPlan<P: PlanPayload> {
         input_width: usize,
         group_exprs: Vec<BoundExpr>,
         specs: Vec<AggregateSpec>,
+        /// Subqueries the grouping and the aggregated expressions read.
+        subqueries: Option<LogicalSubqueryBatch<P>>,
         output_exprs: Vec<BoundExpr>,
         having: Option<BoundExpr>,
         physical_schema: Vec<ColumnMeta>,

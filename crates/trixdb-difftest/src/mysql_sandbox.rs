@@ -1607,7 +1607,7 @@ mod tests {
 
     // -- Oracle lifecycle, offline: same ownership rules, Oracle vocabulary --
 
-    const ORACLE_IMAGES: [&str; 3] = [
+    const ORACLE_IMAGES: [&str; 5] = [
         "gvenzl/oracle-xe:11",
         "gvenzl/oracle-xe:11-full",
         "gvenzl/oracle-free:23",

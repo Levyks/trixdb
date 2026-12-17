@@ -5,55 +5,13 @@ use trixdb_core::DataType;
 
 /// Whether an AST expression contains a subquery anywhere.
 pub fn expr_has_subquery_syntax(expr: &Expr) -> bool {
-    use sqlparser::ast::Expr as E;
-    match expr {
-        E::Exists { .. } | E::InSubquery { .. } | E::Subquery(_) => true,
-        E::Nested(inner) => expr_has_subquery_syntax(inner),
-        E::UnaryOp { expr, .. } => expr_has_subquery_syntax(expr),
-        E::BinaryOp { left, right, .. } => {
-            expr_has_subquery_syntax(left) || expr_has_subquery_syntax(right)
+    sqlparser::ast::visit_expressions(expr, |expr| match expr {
+        Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::Subquery(_) => {
+            std::ops::ControlFlow::Break(())
         }
-        E::IsNull(expr) | E::IsNotNull(expr) => expr_has_subquery_syntax(expr),
-        E::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_subquery_syntax(expr)
-                || expr_has_subquery_syntax(low)
-                || expr_has_subquery_syntax(high)
-        }
-        E::InList { expr, list, .. } => {
-            expr_has_subquery_syntax(expr) || list.iter().any(expr_has_subquery_syntax)
-        }
-        E::Function(func) => match &func.args {
-            sqlparser::ast::FunctionArguments::List(list) => {
-                list.args.iter().any(|arg| match arg {
-                    sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(e),
-                    ) => expr_has_subquery_syntax(e),
-                    sqlparser::ast::FunctionArg::Named {
-                        arg: sqlparser::ast::FunctionArgExpr::Expr(e),
-                        ..
-                    } => expr_has_subquery_syntax(e),
-                    _ => false,
-                })
-            }
-            _ => false,
-        },
-        E::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_has_subquery_syntax)
-                || conditions.iter().any(|when| {
-                    expr_has_subquery_syntax(&when.condition)
-                        || expr_has_subquery_syntax(&when.result)
-                })
-                || else_result.as_deref().is_some_and(expr_has_subquery_syntax)
-        }
-        _ => false,
-    }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// Whether two scalar types can be compared by exact key lookup without
