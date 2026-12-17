@@ -63,14 +63,32 @@ fn resolve<T: Send + Sync + 'static>(
 
 /// A bound `UPDATE` or `DELETE`.
 pub struct CompiledWrite {
-    pub target: CompiledTarget,
     pub captures: Option<Arc<dyn DmlSubqueryPlan>>,
-    exprs: WriteExprs,
     /// MySQL `IGNORE`: row errors become warnings and the row is skipped.
     pub ignore: bool,
-    /// How candidate rows are read, decided with the template from the
-    /// predicate's subquery-free conjuncts.
-    access: AccessTemplate,
+    pub body: CompiledWriteBody,
+}
+
+pub enum CompiledWriteBody {
+    Single {
+        target: CompiledTarget,
+        exprs: WriteExprs,
+        /// How candidate rows are read, decided with the template from the
+        /// predicate's subquery-free conjuncts.
+        access: AccessTemplate,
+    },
+    Join {
+        source: SourceQuery,
+        targets: Vec<CompiledJoinTarget>,
+    },
+}
+
+/// One target table of a multi-table write with its bound expressions.
+#[derive(Clone)]
+pub struct CompiledJoinTarget {
+    pub target: CompiledTarget,
+    pub columns: Vec<usize>,
+    pub assignments: Vec<(usize, BoundExpr)>,
 }
 
 /// The candidate read of one execution. It narrows the rows visited; the whole
@@ -102,28 +120,72 @@ impl CompiledWrite {
     }
 
     fn compile(lowering: &Lowering<'_>, plan: BoundWritePlan) -> Result<Self, DbError> {
-        let table = plan.table.resolve(lowering.catalog)?;
-        let target =
-            CompiledTarget::compile(lowering.catalog, table, lowering.notes, lowering.compiler)?;
-        // Subquery conjuncts cannot select keys: they run once rows are read.
-        let predicate = plan
-            .exprs
-            .predicate
-            .as_ref()
-            .and_then(strip_subquery_conjuncts);
-        Ok(Self {
-            access: AccessTemplate::compile(&target.table, predicate.as_ref(), false),
-            ignore: plan.ignore,
-            target,
-            captures: plan.captures,
-            exprs: plan.exprs,
-        })
+        match plan {
+            BoundWritePlan::Single(plan) => {
+                let table = plan.table.resolve(lowering.catalog)?;
+                let target = CompiledTarget::compile(
+                    lowering.catalog,
+                    table,
+                    lowering.notes,
+                    lowering.compiler,
+                )?;
+                // Subquery conjuncts cannot select keys: they run once rows are
+                // read.
+                let predicate = plan
+                    .exprs
+                    .predicate
+                    .as_ref()
+                    .and_then(strip_subquery_conjuncts);
+                Ok(Self {
+                    ignore: plan.ignore,
+                    captures: plan.captures,
+                    body: CompiledWriteBody::Single {
+                        access: AccessTemplate::compile(
+                            &target.table,
+                            predicate.as_ref(),
+                            false,
+                        ),
+                        target,
+                        exprs: plan.exprs,
+                    },
+                })
+            }
+            BoundWritePlan::Join(plan) => {
+                let mut targets = Vec::with_capacity(plan.targets.len());
+                for target in plan.targets {
+                    let table = target.table.resolve(lowering.catalog)?;
+                    let compiled = CompiledTarget::compile(
+                        lowering.catalog,
+                        table,
+                        lowering.notes,
+                        lowering.compiler,
+                    )?;
+                    targets.push(CompiledJoinTarget {
+                        target: compiled,
+                        columns: target.columns,
+                        assignments: target.assignments,
+                    });
+                }
+                Ok(Self {
+                    ignore: plan.ignore,
+                    captures: plan.captures,
+                    body: CompiledWriteBody::Join {
+                        source: plan.source,
+                        targets,
+                    },
+                })
+            }
+        }
     }
 
     /// The expressions with this execution's parameters and session values.
     pub fn instantiate(&self, frame: &Frame<'_>) -> Result<Cow<'_, WriteExprs>, DbError> {
         let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
-        let exprs = &self.exprs;
+        let CompiledWriteBody::Single { exprs, .. } = &self.body else {
+            return Err(DbError::Internal(
+                "instantiate a multi-table write as a single-table write".into(),
+            ));
+        };
         let slotted = exprs
             .assignments
             .iter()
@@ -152,17 +214,41 @@ impl CompiledWrite {
         }))
     }
 
+    /// The multi-table targets with this execution's parameters and session
+    /// values.
+    pub fn instantiate_join(
+        &self,
+        frame: &Frame<'_>,
+    ) -> Result<Vec<CompiledJoinTarget>, DbError> {
+        let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Instantiation);
+        let CompiledWriteBody::Join { targets, .. } = &self.body else {
+            return Err(DbError::Internal(
+                "instantiate a single-table write as a multi-table write".into(),
+            ));
+        };
+        targets
+            .iter()
+            .map(|target| {
+                Ok(CompiledJoinTarget {
+                    target: target.target.clone(),
+                    columns: target.columns.clone(),
+                    assignments: fill_assignments(frame, &target.assignments)?,
+                })
+            })
+            .collect()
+    }
+
     /// The compiled access with this execution's keys. When a key guard fails,
     /// the filled predicate decides.
     pub fn access(
         &self,
+        target: &CompiledTarget,
+        access: &AccessTemplate,
         filled: Option<&BoundExpr>,
         frame: &Frame<'_>,
     ) -> Result<CandidateAccess, DbError> {
-        let table = &self.target.table;
-        let bound = self
-            .access
-            .bind(table, |key| frame.key(&key.side, &key.operand))?;
+        let table = &target.table;
+        let bound = access.bind(table, |key| frame.key(&key.side, &key.operand))?;
         Ok(match bound {
             Some(bound) => CandidateAccess {
                 path: bound.path,
