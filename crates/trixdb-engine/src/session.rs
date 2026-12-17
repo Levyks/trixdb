@@ -2,12 +2,13 @@
 //! points every caller uses.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use trixdb_catalog::{
-    BUILTIN_ROLES, CatalogDiff, PrincipalKind, TempTableScope, ensure_namespace_registered,
+    BUILTIN_ROLES, CatalogDiff, CatalogState, PrincipalKind, TableDef, TableExtras,
+    TempTableScope, ensure_namespace_registered,
 };
 use trixdb_compiler_port::procedure::OutputBuffer;
 use trixdb_compiler_port::{
@@ -91,6 +92,110 @@ impl Drop for Session {
     }
 }
 
+/// The temporary tables one session created. Their definitions never enter
+/// the shared catalog; each statement sees them through a cut overlaid with
+/// this state. Table ids are unique across the database so their private rows
+/// and guards can be stripped from every commit by id.
+#[derive(Default)]
+pub(crate) struct SessionTempTables {
+    tables: BTreeMap<(String, String), Arc<TableDef>>,
+    extras: BTreeMap<u32, Arc<TableExtras>>,
+    /// Every id this session ever created, including dropped tables, so a
+    /// commit still strips residual writes of a table dropped mid-transaction.
+    ids: BTreeSet<u32>,
+    epoch: u64,
+    cache: Option<SessionTempCache>,
+}
+
+struct SessionTempCache {
+    base: Arc<CatalogState>,
+    epoch: u64,
+    cut: Arc<CatalogState>,
+}
+
+impl SessionTempTables {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    pub(crate) fn contains(&self, schema: &str, name: &str) -> bool {
+        self.tables
+            .contains_key(&(schema.to_string(), name.to_string()))
+    }
+
+    pub(crate) fn insert(&mut self, table: TableDef, extras: TableExtras) {
+        let id = table.id;
+        self.ids.insert(id);
+        self.tables
+            .insert((table.schema.clone(), table.name.clone()), Arc::new(table));
+        self.extras.insert(id, Arc::new(extras));
+        self.bump();
+    }
+
+    pub(crate) fn remove(&mut self, schema: &str, name: &str) -> Option<Arc<TableDef>> {
+        let key = (schema.to_string(), name.to_string());
+        let table = self.tables.remove(&key)?;
+        self.extras.remove(&table.id);
+        self.bump();
+        Some(table)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.tables.clear();
+        self.extras.clear();
+        self.ids.clear();
+        self.bump();
+    }
+
+    fn bump(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cache = None;
+    }
+
+    fn active_scopes(&self) -> BTreeMap<u32, TempTableScope> {
+        self.extras
+            .iter()
+            .map(|(id, extras)| {
+                (
+                    *id,
+                    extras.temporary.unwrap_or(TempTableScope::PreserveRows),
+                )
+            })
+            .collect()
+    }
+
+    fn all_ids(&self) -> &BTreeSet<u32> {
+        &self.ids
+    }
+
+    pub(crate) fn overlay(
+        &mut self,
+        base: Arc<CatalogState>,
+        generation: impl FnOnce() -> u64,
+    ) -> Arc<CatalogState> {
+        if self.tables.is_empty() {
+            return base;
+        }
+        if let Some(cache) = &self.cache
+            && cache.epoch == self.epoch
+            && Arc::ptr_eq(&cache.base, &base)
+        {
+            return Arc::clone(&cache.cut);
+        }
+        let cut = Arc::new(base.with_session_temporaries(
+            Arc::new(self.tables.clone()),
+            Arc::new(self.extras.clone()),
+            generation(),
+        ));
+        self.cache = Some(SessionTempCache {
+            base,
+            epoch: self.epoch,
+            cut: Arc::clone(&cut),
+        });
+        cut
+    }
+}
+
 /// Parser-free mutable session state. Engine operations, cursors, transactions
 /// and cancellation all read or update this state directly.
 pub struct SessionCore {
@@ -107,6 +212,8 @@ pub struct SessionCore {
     pub instrumentation: Arc<PlanInstrumentation>,
     /// Rows this session holds in `ON COMMIT PRESERVE ROWS` temporary tables.
     pub temp_rows: BTreeMap<ConflictKey, Vec<u8>>,
+    /// Session-local temporary table definitions overlaid on every catalog cut.
+    pub(crate) session_temporaries: RefCell<SessionTempTables>,
     /// Set while an anonymous block runs: the token all its statements share.
     pub block_cancel: Option<Cancel>,
     /// The statements of the running block end their own transactions, as they
@@ -136,6 +243,7 @@ impl SessionCore {
             cursor_registry,
             instrumentation,
             temp_rows: BTreeMap::new(),
+            session_temporaries: RefCell::default(),
             block_cancel: None,
             block_commits: false,
             request_cancel: None,
@@ -316,13 +424,19 @@ impl SessionCore {
         Err(self.dead_identity_error())
     }
 
+    /// Whether this session holds any session-local temporary table.
+    pub(crate) fn has_session_temporary_tables(&self) -> bool {
+        !self.session_temporaries.borrow().is_empty()
+    }
+
     /// Make the rows this session preserved visible to a new transaction.
     pub fn restore_temp_rows(&mut self, engine: &Engine, txn_manager: &mut TransactionManager) {
         if self.temp_rows.is_empty() {
             return;
         }
         let catalog = engine.inner.catalog.pin();
-        let tables: BTreeMap<u32, TempTableScope> = catalog.temporary_tables().collect();
+        let mut tables: BTreeMap<u32, TempTableScope> = catalog.temporary_tables().collect();
+        tables.extend(self.session_temporaries.borrow().active_scopes());
         let table_set: std::collections::BTreeSet<u32> = tables.keys().copied().collect();
         self.temp_rows.retain(|(_, key), _| {
             key.first_chunk::<4>()
@@ -349,6 +463,20 @@ impl SessionCore {
         if let Some(pinned) = &txn_manager.pinned_catalog {
             tables.extend(pinned.temporary_tables());
         }
+        let temporaries = self.session_temporaries.borrow();
+        tables.extend(temporaries.active_scopes());
+        for id in temporaries.all_ids() {
+            tables.entry(*id).or_insert(TempTableScope::DeleteRows);
+        }
+        let preserve_ids: std::collections::BTreeSet<u32> = tables
+            .iter()
+            .filter(|(_, scope)| **scope == TempTableScope::PreserveRows)
+            .map(|(id, _)| *id)
+            .collect();
+        preserved.retain(|(_, key), _| {
+            key.first_chunk::<4>()
+                .is_some_and(|id| preserve_ids.contains(&u32::from_be_bytes(*id)))
+        });
         for (table_id, scope) in tables {
             let start_key = table_id.to_be_bytes().to_vec();
             let end_key = (table_id + 1).to_be_bytes().to_vec();
@@ -441,6 +569,7 @@ impl SessionCore {
         txn_manager.read_view = None;
         self.release_requested = false;
         self.temp_rows.clear();
+        self.session_temporaries.get_mut().clear();
         txn_manager.txn_generation = 0;
         txn_manager.scope_seq = 0;
         txn_manager.ddl_private_txn = false;

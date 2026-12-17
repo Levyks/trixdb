@@ -339,7 +339,10 @@ fn can_see(host: &dyn RelationHost, class: ObjectClass, id: u32, owner: &str, na
 fn visible_tables(catalog: &CatalogState, host: &dyn RelationHost) -> Vec<Arc<TableDef>> {
     catalog
         .tables()
-        .filter(|t| can_see(host, ObjectClass::Table, t.id, &t.schema, &t.name))
+        .filter(|t| {
+            !catalog.is_session_temporary(t.id)
+                && can_see(host, ObjectClass::Table, t.id, &t.schema, &t.name)
+        })
         .cloned()
         .collect()
 }
@@ -359,6 +362,9 @@ fn visible_schemas(
 ) -> Vec<String> {
     let mut schemas: Vec<String> = Vec::new();
     for table in catalog.tables() {
+        if catalog.is_session_temporary(table.id) {
+            continue;
+        }
         if can_see(
             host,
             ObjectClass::Table,
@@ -1460,7 +1466,15 @@ pub fn execute_show(
                 meta("Table", varchar()),
                 meta("Create Table", varchar()),
             ];
-            let mut ddl = format!("CREATE TABLE `{}` (\n", table.display_spelling());
+            let temporary = if catalog.is_session_temporary(table.id) {
+                "TEMPORARY "
+            } else {
+                ""
+            };
+            let mut ddl = format!(
+                "CREATE {temporary}TABLE `{}` (\n",
+                table.display_spelling()
+            );
             let mut lines = Vec::new();
             for (idx, column) in table.columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
                 let mut line = format!(

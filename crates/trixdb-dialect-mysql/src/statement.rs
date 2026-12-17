@@ -350,7 +350,18 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
     crate::grammar::adjust(&mut statement, modes);
     crate::table::resolve_charsets(&mut statement);
     crate::headings::pin_headings(&mut statement, sql);
-    let class = Classification::of(&statement);
+    let mut class = Classification::of(&statement);
+    class.temporary_ddl = matches!(
+        &statement,
+        Statement::CreateTable(create) if create.temporary
+    ) || matches!(
+        &statement,
+        Statement::Drop {
+            object_type: sqlparser::ast::ObjectType::Table,
+            temporary: true,
+            ..
+        }
+    );
     Ok(MysqlStatement {
         statement,
         bind_layout: layout,

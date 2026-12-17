@@ -7,9 +7,9 @@ use std::sync::Arc;
 use trixdb_catalog::{
     CatalogState, CheckDef, ColumnDef, ConstraintProvenance, CreationContext, ForeignKeyDef,
     IdentityDef, IndexColumnDef, IndexDef, IndexKind, Label, MAX_TABLE_ID, TableDef, TableExtras,
-    allocate_counter_range, allocate_table_rowids, ensure_namespace_in_txn, persist_column_comment,
-    persist_partition, persist_sequence, persist_table, persist_table_comment,
-    persist_table_extras, write_partition_bucket_guard,
+    TempTableScope, allocate_counter_range, allocate_table_rowids, ensure_namespace_in_txn,
+    persist_column_comment, persist_partition, persist_sequence, persist_table,
+    persist_table_comment, persist_table_extras, write_partition_bucket_guard,
 };
 use trixdb_compiler_port::dml::{DmlSourceQuery, SourceQuery};
 use trixdb_compiler_port::schema::{
@@ -34,7 +34,7 @@ pub(super) fn create_table(
     create: &CreateTable,
 ) -> Result<Option<TableDef>, DbError> {
     let (schema, name) = (&create.name.schema, &create.name.name);
-    if env.catalog.table(schema, name).is_some() {
+    if env.catalog.persistent_table(schema, name).is_some() {
         if create.if_not_exists {
             return Ok(None);
         }
@@ -52,10 +52,10 @@ pub(super) fn create_table(
             if create.columns.is_empty() {
                 return Err(DbError::Syntax("CREATE TABLE requires columns".into()));
             }
-            let (table, _) = define_table(txn, env, create, &create.columns, None)?;
+            let (table, _, _) = define_table(txn, env, create, &create.columns, None)?;
             Ok(Some(table))
         }
-        TableSource::Like(source) => create_like(txn, env, create, source).map(Some),
+        TableSource::Like(source) => create_like(txn, env, create, source).map(|(table, _)| Some(table)),
         TableSource::Query {
             query,
             fold_names,
@@ -68,21 +68,73 @@ pub(super) fn create_table(
             } else {
                 (derived_columns(create, &headings, *fold_names)?, 0)
             };
-            if create
-                .constraints
-                .iter()
-                .any(|constraint| matches!(constraint, TableConstraint::Index(_)))
-            {
-                return Err(DbError::Unsupported(
-                    "indexes are not supported in CREATE TABLE ... AS".into(),
-                ));
-            }
-            let (table, partitions) =
+            check_ctas_indexes(create)?;
+            let (table, _, partitions) =
                 define_table(txn, env, create, &columns, materialized.clone())?;
             load_rows(txn, env, &table, partitions, leading, rows)?;
             Ok(Some(table))
         }
     }
+}
+
+fn check_ctas_indexes(create: &CreateTable) -> Result<(), DbError> {
+    if create
+        .constraints
+        .iter()
+        .any(|constraint| matches!(constraint, TableConstraint::Index(_)))
+    {
+        return Err(DbError::Unsupported(
+            "indexes are not supported in CREATE TABLE ... AS".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Create a MySQL session-local temporary table. Its definition lives only in
+/// the session catalog cut; any rows a `CREATE ... AS SELECT` loads are
+/// ordinary private temporary writes in the running transaction.
+pub(super) fn create_session_temporary(
+    txn: &mut Transaction,
+    env: &SchemaEnv<'_>,
+    create: &CreateTable,
+) -> Result<(), DbError> {
+    let (schema, name) = (&create.name.schema, &create.name.name);
+    if env.session_temporaries.borrow().contains(schema, name) {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(DbError::TableAlreadyExists(format!("table {schema}.{name}")));
+    }
+    let (table, extras) = match &create.source {
+        TableSource::Columns => {
+            if create.columns.is_empty() {
+                return Err(DbError::Syntax("CREATE TABLE requires columns".into()));
+            }
+            let (table, extras, _) = define_table(txn, env, create, &create.columns, None)?;
+            (table, extras)
+        }
+        TableSource::Like(source) => create_like(txn, env, create, source)?,
+        TableSource::Query {
+            query,
+            fold_names,
+            merge_by_name,
+            materialized,
+        } => {
+            let (headings, rows) = source_rows(txn, env, query)?;
+            let (columns, leading) = if *merge_by_name {
+                merged_columns(create, &headings, *fold_names)?
+            } else {
+                (derived_columns(create, &headings, *fold_names)?, 0)
+            };
+            check_ctas_indexes(create)?;
+            let (table, extras, partitions) =
+                define_table(txn, env, create, &columns, materialized.clone())?;
+            load_rows(txn, env, &table, partitions, leading, rows)?;
+            (table, extras)
+        }
+    };
+    env.session_temporaries.borrow_mut().insert(table, extras);
+    Ok(())
 }
 
 /// Run the query of `CREATE TABLE ... AS` on the statement's cut.
@@ -342,11 +394,15 @@ fn define_table(
     create: &CreateTable,
     declared: &[TableColumn],
     materialized_query: Option<String>,
-) -> Result<(TableDef, Vec<PartitionMeta>), DbError> {
+) -> Result<(TableDef, TableExtras, Vec<PartitionMeta>), DbError> {
     let creation = env.creation();
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(declared.len() + 1);
     let mut extras = TableExtras {
-        temporary: create.temporary,
+        temporary: create.temporary.or_else(|| {
+            create
+                .session_temporary
+                .then_some(TempTableScope::PreserveRows)
+        }),
         columns: BTreeMap::new(),
         materialized_query,
         options: create.options.recorded.clone(),
@@ -413,6 +469,11 @@ fn define_table(
             vec![columns.len() - 1]
         }
     };
+    if create.session_temporary && create.partitioning.is_some() {
+        return Err(DbError::Unsupported(
+            "partitioned temporary tables are not supported".into(),
+        ));
+    }
     let partition = create
         .partitioning
         .as_ref()
@@ -422,6 +483,11 @@ fn define_table(
     let table_id = allocate_table_id(env.storage)?;
     for (slot, column) in declared.iter().enumerate() {
         if let Some(identity) = &column.identity {
+            if create.session_temporary {
+                return Err(DbError::Unsupported(
+                    "AUTO_INCREMENT is not supported on temporary tables".into(),
+                ));
+            }
             let (def, default) = create_identity(
                 txn,
                 env.storage,
@@ -494,20 +560,22 @@ fn define_table(
             _ => {}
         }
     }
-    ensure_namespace_in_txn(txn, &table.schema)?;
-    persist_table(txn, &table)?;
-    persist_table_extras(txn, &table.schema, table.id, &extras)?;
-    if let Some(comment) = &create.options.comment {
-        persist_table_comment(txn, &table.schema, &table.name, comment)?;
-    }
-    for (column, comment) in &column_comments {
-        persist_column_comment(txn, &table.schema, &table.name, column, comment)?;
+    if !create.session_temporary {
+        ensure_namespace_in_txn(txn, &table.schema)?;
+        persist_table(txn, &table)?;
+        persist_table_extras(txn, &table.schema, table.id, &extras)?;
+        if let Some(comment) = &create.options.comment {
+            persist_table_comment(txn, &table.schema, &table.name, comment)?;
+        }
+        for (column, comment) in &column_comments {
+            persist_column_comment(txn, &table.schema, &table.name, column, comment)?;
+        }
     }
     let partitions = match &create.partitioning {
         Some(clause) => create_partitions(txn, env.storage, table_id, clause)?,
         None => Vec::new(),
     };
-    Ok((table, partitions))
+    Ok((table, extras, partitions))
 }
 
 fn declared_indexes(
@@ -913,7 +981,7 @@ fn create_like(
     env: &SchemaEnv<'_>,
     create: &CreateTable,
     source: &ObjectTarget,
-) -> Result<TableDef, DbError> {
+) -> Result<(TableDef, TableExtras), DbError> {
     let catalog = env.catalog;
     let source_table = catalog
         .table(&source.schema, &source.name)
@@ -939,12 +1007,21 @@ fn create_like(
         .table_extras(source_table.id)
         .cloned()
         .unwrap_or_default();
-    extras.temporary = create.temporary;
+    extras.temporary = create.temporary.or_else(|| {
+        create
+            .session_temporary
+            .then_some(TempTableScope::PreserveRows)
+    });
     extras.materialized_query = None;
     for (column, column_extras) in &mut extras.columns {
         let Some(identity) = column_extras.identity.as_mut() else {
             continue;
         };
+        if create.session_temporary {
+            return Err(DbError::Unsupported(
+                "AUTO_INCREMENT is not supported on temporary tables".into(),
+            ));
+        }
         let mut sequence = catalog
             .sequence(&identity.sequence_schema, &identity.sequence_name)
             .ok_or_else(|| {
@@ -972,10 +1049,12 @@ fn create_like(
         identity.sequence_name = sequence.name;
     }
 
-    ensure_namespace_in_txn(txn, &table.schema)?;
-    persist_table(txn, &table)?;
-    persist_table_extras(txn, &table.schema, table.id, &extras)?;
-    Ok(table)
+    if !create.session_temporary {
+        ensure_namespace_in_txn(txn, &table.schema)?;
+        persist_table(txn, &table)?;
+        persist_table_extras(txn, &table.schema, table.id, &extras)?;
+    }
+    Ok((table, extras))
 }
 
 /// Whether `table` already has a constraint called `name`.

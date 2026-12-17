@@ -140,6 +140,8 @@ pub(crate) struct StatementEnv<'a> {
     pub instr: &'a Arc<PlanInstrumentation>,
     /// The committed state a plain read sees under the transaction's writes.
     pub view: Option<&'a FrozenReadView>,
+    /// Session-local temporary table definitions.
+    pub session_temporaries: &'a RefCell<crate::session::SessionTempTables>,
 }
 
 /// The rights and definition notes nested evaluation of a write uses.
@@ -223,6 +225,7 @@ impl StatementEnv<'_> {
             rights: Arc::clone(&self.rights),
             cancel: &self.cancel,
             unique_build_budget: self.engine.inner.unique_build_budget,
+            session_temporaries: self.session_temporaries,
         }
     }
 
@@ -569,6 +572,7 @@ pub(crate) fn stale_error(
 pub(crate) fn lock_new_writes(
     txn: &mut Transaction,
     engine: &EngineInner,
+    temporary: &[u32],
     token: StatementFrameToken,
 ) -> Result<bool, DbError> {
     let keys = txn.statement_new_keys(token);
@@ -577,12 +581,6 @@ pub(crate) fn lock_new_writes(
     }
     // Temporary table rows are private: every key of theirs starts with the
     // table id in partition 0.
-    let temporary: Vec<u32> = engine
-        .catalog
-        .pin()
-        .temporary_tables()
-        .map(|(table_id, _)| table_id)
-        .collect();
     let mut stale = false;
     for key in keys {
         if key.0 == 0
@@ -676,12 +674,26 @@ impl Session {
         })
     }
 
+    /// Overlay this session's temporary tables on one base catalog cut.
+    pub(crate) fn session_cut(&self, base: Arc<CatalogState>) -> Arc<CatalogState> {
+        let mut temporaries = self.core.session_temporaries.borrow_mut();
+        let catalog = &self.engine.inner.catalog;
+        temporaries.overlay(base, || catalog.allocate_generation())
+    }
+
+    /// The live catalog cut with this session's temporary tables overlaid.
+    pub(crate) fn live_cut(&self) -> Arc<CatalogState> {
+        self.session_cut(self.engine.inner.catalog.pin())
+    }
+
     /// The catalog cut the next statement sees.
     pub(crate) fn current_cut(&self) -> Arc<CatalogState> {
-        self.txn_manager
+        let base = self
+            .txn_manager
             .pinned_catalog
             .clone()
-            .unwrap_or_else(|| self.engine.inner.catalog.pin())
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        self.session_cut(base)
     }
 
     /// The program of `call` for `cut`, with the proof that it may run there.
@@ -928,6 +940,7 @@ impl Session {
             && self.core.effective_autocommit(&self.txn_manager)
             && !self.core.restricted()
             && self.core.temp_rows.is_empty()
+            && !self.core.has_session_temporary_tables()
             && !controls.generic_only
             && !controls.force_base_scan
             && (call.prepared.is_some() || !controls.disable_cache)
@@ -948,9 +961,15 @@ impl Session {
         // DDL commits the work before it, then runs in a transaction of its own
         // under exclusive schema admission: across its snapshot, the build and
         // the publishing commit no row write and no second DDL can commit, so a
-        // backfill is complete when it is published.
+        // backfill is complete when it is published. A temporary table is DDL
+        // for privileges and trigger rules only: its definition is session state
+        // and must leave the running transaction untouched.
+        let temporary_ddl = class.temporary_ddl
+            || (class.ddl
+                && source.temporary_ddl(self.current_cut().as_ref(), &self.core.language));
+        let ddl = class.ddl && !temporary_ddl;
         let mut schema_admission = None;
-        if class.ddl {
+        if ddl {
             self.precommit_before_ddl()?;
             schema_admission = Some(self.engine.inner.schema_admission.clone().write_owned());
             self.core.ensure_txn(&self.engine, &mut self.txn_manager)?;
@@ -984,7 +1003,7 @@ impl Session {
         let mut attempt = 0;
         loop {
             let cut = match self.txn_manager.current_read_view() {
-                Some(view) if plain_read => Arc::clone(&view.catalog),
+                Some(view) if plain_read => self.session_cut(Arc::clone(&view.catalog)),
                 _ => self.current_cut(),
             };
             let first = Call {
@@ -1001,7 +1020,7 @@ impl Session {
                 Err(error) => {
                     // Refused before any effect: the transaction this statement
                     // opened is gone again, one that held work is as it was.
-                    if class.ddl {
+                    if ddl {
                         self.txn_manager.discard_ddl_private_txn();
                     } else {
                         self.core
@@ -1063,11 +1082,11 @@ impl Session {
                 }
                 Attempt::Overtaken(frame, churn) => {
                     self.sequences.rewind_keys(keys);
-                    return self.fail(DbError::SerializationConflict, class.ddl, frame, churn);
+                    return self.fail(DbError::SerializationConflict, ddl, frame, churn);
                 }
                 Attempt::Failed(error, frame, churn) => {
                     self.sequences.rewind_keys(keys);
-                    return self.fail(error, class.ddl, frame, churn);
+                    return self.fail(error, ddl, frame, churn);
                 }
             }
         }
@@ -1133,6 +1152,7 @@ impl Session {
             statements: &self.statements,
             instr: &instr,
             view: view.map(|view| &view.view),
+            session_temporaries: &self.core.session_temporaries,
         };
         let mut result = env.dispatch(
             txn,
@@ -1159,7 +1179,11 @@ impl Session {
             };
         }
         if read_committed && result.is_ok() {
-            match lock_new_writes(txn, &self.engine.inner, frame) {
+            let temporary: Vec<u32> = cut
+                .temporary_tables()
+                .map(|(table_id, _)| table_id)
+                .collect();
+            match lock_new_writes(txn, &self.engine.inner, &temporary, frame) {
                 Ok(false) => {}
                 Ok(true) => {
                     retry.store(true, Ordering::Release);

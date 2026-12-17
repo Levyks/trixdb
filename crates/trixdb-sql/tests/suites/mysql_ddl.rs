@@ -29,6 +29,339 @@ fn derived_columns_collide_without_regard_to_case() {
 }
 
 #[test]
+fn temporary_table_shadows_permanent_only_in_its_session() {
+    let engine = Engine::in_memory().unwrap();
+    let mut a = engine.session(SessionConfig::mysql());
+    let mut b = engine.session(SessionConfig::mysql());
+    a.execute("CREATE TABLE shadowed (v VARCHAR(10))", &[]).unwrap();
+    a.execute("INSERT INTO shadowed VALUES ('perm')", &[])
+        .unwrap();
+
+    a.execute("CREATE TEMPORARY TABLE shadowed (id INT PRIMARY KEY, v INT)", &[])
+        .unwrap();
+    a.execute("INSERT INTO shadowed VALUES (1, 7)", &[]).unwrap();
+    assert_eq!(
+        rows_of(&mut a, "SELECT id, v FROM shadowed"),
+        vec![vec![Value::Int64(1), Value::Int64(7)]]
+    );
+    // The permanent table is untouched and remains visible to other sessions.
+    assert_eq!(
+        rows_of(&mut b, "SELECT v FROM shadowed"),
+        vec![vec![Value::Varchar("perm".into())]]
+    );
+
+    a.execute("UPDATE shadowed SET v = 8 WHERE id = 1", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut a, "SELECT v FROM shadowed"),
+        vec![vec![Value::Int64(8)]]
+    );
+    a.execute("DELETE FROM shadowed WHERE id = 1", &[]).unwrap();
+    assert!(rows_of(&mut a, "SELECT * FROM shadowed").is_empty());
+
+    a.execute("DROP TEMPORARY TABLE shadowed", &[]).unwrap();
+    assert_eq!(
+        rows_of(&mut a, "SELECT v FROM shadowed"),
+        vec![vec![Value::Varchar("perm".into())]]
+    );
+    assert_eq!(
+        rows_of(&mut b, "SELECT v FROM shadowed"),
+        vec![vec![Value::Varchar("perm".into())]]
+    );
+
+    // Plain DROP TABLE also drops the shadowing temporary table first.
+    a.execute("CREATE TEMPORARY TABLE shadowed (v INT)", &[])
+        .unwrap();
+    a.execute("INSERT INTO shadowed VALUES (9)", &[]).unwrap();
+    a.execute("DROP TABLE shadowed", &[]).unwrap();
+    assert_eq!(
+        rows_of(&mut a, "SELECT v FROM shadowed"),
+        vec![vec![Value::Varchar("perm".into())]]
+    );
+}
+
+#[test]
+fn temporary_table_lifetime_is_session_and_close() {
+    let engine = Engine::in_memory().unwrap();
+    let mut a = engine.session(SessionConfig::mysql());
+    let mut b = engine.session(SessionConfig::mysql());
+    a.execute("CREATE TEMPORARY TABLE only_tmp (id INT)", &[])
+        .unwrap();
+    a.execute("INSERT INTO only_tmp VALUES (1)", &[]).unwrap();
+    assert_eq!(
+        rows_of(&mut a, "SELECT id FROM only_tmp"),
+        vec![vec![Value::Int64(1)]]
+    );
+    let invisible = b.execute("SELECT * FROM only_tmp", &[]).unwrap_err();
+    assert_eq!(trixdb_sql::mysql::code(&invisible), 1146);
+
+    a.reset().unwrap();
+    let after_reset = a.execute("SELECT * FROM only_tmp", &[]).unwrap_err();
+    assert_eq!(trixdb_sql::mysql::code(&after_reset), 1146);
+    drop(a);
+    let mut c = engine.session(SessionConfig::mysql());
+    let after_close = c.execute("SELECT * FROM only_tmp", &[]).unwrap_err();
+    assert_eq!(trixdb_sql::mysql::code(&after_close), 1146);
+}
+
+#[test]
+fn temporary_table_ddl_does_not_commit_and_rolls_back_rows() {
+    let engine = Engine::in_memory().unwrap();
+    let mut s = engine.session(SessionConfig::mysql());
+    s.execute("CREATE TABLE permanent_rows (id INT)", &[])
+        .unwrap();
+    s.execute("CREATE TEMPORARY TABLE tmp_tx (id INT)", &[])
+        .unwrap();
+    s.execute("INSERT INTO tmp_tx VALUES (1)", &[]).unwrap();
+    s.execute("INSERT INTO tmp_tx VALUES (2)", &[]).unwrap();
+    s.execute("DELETE FROM tmp_tx WHERE id = 2", &[])
+        .unwrap();
+    s.commit().unwrap();
+    assert_eq!(
+        rows_of(&mut s, "SELECT id FROM tmp_tx"),
+        vec![vec![Value::Int64(1)]]
+    );
+
+    // Temp rows follow transaction rollback and commit without being stored.
+    s.execute("START TRANSACTION", &[]).unwrap();
+    s.execute("INSERT INTO tmp_tx VALUES (3)", &[]).unwrap();
+    s.rollback().unwrap();
+    assert_eq!(
+        rows_of(&mut s, "SELECT id FROM tmp_tx"),
+        vec![vec![Value::Int64(1)]]
+    );
+    s.execute("START TRANSACTION", &[]).unwrap();
+    s.execute("INSERT INTO tmp_tx VALUES (4)", &[]).unwrap();
+    s.commit().unwrap();
+    assert_eq!(
+        rows_of(&mut s, "SELECT id FROM tmp_tx ORDER BY id"),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(4)]]
+    );
+
+    // Creating a temporary table leaves an open transaction to roll back.
+    s.execute("START TRANSACTION", &[]).unwrap();
+    s.execute("INSERT INTO permanent_rows VALUES (90)", &[])
+        .unwrap();
+    s.execute("CREATE TEMPORARY TABLE tmp_nc (x INT)", &[])
+        .unwrap();
+    s.rollback().unwrap();
+    assert!(rows_of(&mut s, "SELECT * FROM permanent_rows").is_empty());
+    assert!(rows_of(&mut s, "SELECT * FROM tmp_nc").is_empty());
+
+    // Temporary DDL is not undone by rollback.
+    s.execute("START TRANSACTION", &[]).unwrap();
+    s.execute("CREATE TEMPORARY TABLE created_in_tx (x INT)", &[])
+        .unwrap();
+    s.rollback().unwrap();
+    s.execute("INSERT INTO created_in_tx VALUES (5)", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut s, "SELECT x FROM created_in_tx"),
+        vec![vec![Value::Int64(5)]]
+    );
+    s.execute("START TRANSACTION", &[]).unwrap();
+    s.execute("DROP TEMPORARY TABLE created_in_tx", &[])
+        .unwrap();
+    s.rollback().unwrap();
+    assert_eq!(
+        trixdb_sql::mysql::code(&s.execute("SELECT * FROM created_in_tx", &[]).unwrap_err()),
+        1146
+    );
+
+    // Dropping a temporary table also leaves the open transaction pending.
+    s.execute("START TRANSACTION", &[]).unwrap();
+    s.execute("INSERT INTO permanent_rows VALUES (91)", &[])
+        .unwrap();
+    s.execute("CREATE TEMPORARY TABLE tmp_drop (x INT)", &[])
+        .unwrap();
+    s.execute("DROP TEMPORARY TABLE tmp_drop", &[]).unwrap();
+    s.rollback().unwrap();
+    assert!(rows_of(&mut s, "SELECT * FROM permanent_rows").is_empty());
+
+    // Plain DROP TABLE addresses a temporary table of that name first and,
+    // while doing so, does not implicitly commit either.
+    s.execute("START TRANSACTION", &[]).unwrap();
+    s.execute("INSERT INTO permanent_rows VALUES (92)", &[])
+        .unwrap();
+    s.execute("CREATE TEMPORARY TABLE tmp_plain (x INT)", &[])
+        .unwrap();
+    s.execute("DROP TABLE tmp_plain", &[]).unwrap();
+    s.rollback().unwrap();
+    assert!(rows_of(&mut s, "SELECT * FROM permanent_rows").is_empty());
+    assert_eq!(
+        trixdb_sql::mysql::code(&s.execute("SELECT * FROM tmp_plain", &[]).unwrap_err()),
+        1146
+    );
+}
+
+#[test]
+fn temporary_table_errors_and_ctas_like() {
+    let engine = Engine::in_memory().unwrap();
+    let mut s = engine.session(SessionConfig::mysql());
+    s.execute("CREATE TABLE base_tmp (id INT, v VARCHAR(10))", &[])
+        .unwrap();
+    s.execute("INSERT INTO base_tmp VALUES (1, 'a')", &[])
+        .unwrap();
+    s.execute(
+        "CREATE TEMPORARY TABLE copied_tmp AS SELECT id, v FROM base_tmp",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        rows_of(&mut s, "SELECT id, v FROM copied_tmp"),
+        vec![vec![Value::Int64(1), Value::Varchar("a".into())]]
+    );
+    s.execute("CREATE TEMPORARY TABLE like_tmp LIKE copied_tmp", &[])
+        .unwrap();
+    s.execute("INSERT INTO like_tmp VALUES (2, 'b')", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut s, "SELECT id, v FROM like_tmp"),
+        vec![vec![Value::Int64(2), Value::Varchar("b".into())]]
+    );
+
+    let duplicate = s
+        .execute("CREATE TEMPORARY TABLE copied_tmp (id INT)", &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::mysql::code(&duplicate), 1050);
+    s.execute(
+        "CREATE TEMPORARY TABLE IF NOT EXISTS copied_tmp (id INT)",
+        &[],
+    )
+    .unwrap();
+
+    let missing = s
+        .execute("DROP TEMPORARY TABLE no_such_temp", &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::mysql::code(&missing), 1051);
+    s.execute("DROP TEMPORARY TABLE IF EXISTS no_such_temp", &[])
+        .unwrap();
+
+    // CREATE TABLE may still define the permanent table under a temporary name.
+    s.execute("CREATE TEMPORARY TABLE mixed (x INT)", &[])
+        .unwrap();
+    s.execute("CREATE TABLE mixed (x VARCHAR(5))", &[])
+        .unwrap();
+    s.execute("DROP TEMPORARY TABLE mixed", &[]).unwrap();
+    s.execute("INSERT INTO mixed VALUES ('perm')", &[])
+        .unwrap();
+    assert_eq!(
+        rows_of(&mut s, "SELECT x FROM mixed"),
+        vec![vec![Value::Varchar("perm".into())]]
+    );
+    s.execute("DROP TABLE mixed", &[]).unwrap();
+}
+
+#[test]
+fn temporary_tables_are_private_between_sessions_and_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = Engine::open(dir.path()).unwrap();
+        let mut a = engine.session(SessionConfig::mysql());
+        let mut b = engine.session(SessionConfig::mysql());
+        a.execute("CREATE TABLE shared_name (v VARCHAR(10))", &[])
+            .unwrap();
+        a.execute("INSERT INTO shared_name VALUES ('perm')", &[])
+            .unwrap();
+        for (session, value) in [(&mut a, 1_i64), (&mut b, 2_i64)] {
+            session
+                .execute("CREATE TEMPORARY TABLE private_tmp (id INT PRIMARY KEY)", &[])
+                .unwrap();
+            session
+                .execute("CREATE TEMPORARY TABLE shared_name (id INT)", &[])
+                .unwrap();
+            session
+                .execute(
+                    &format!("INSERT INTO private_tmp VALUES ({value})"),
+                    &[],
+                )
+                .unwrap();
+            session
+                .execute(
+                    &format!("INSERT INTO shared_name VALUES ({value})"),
+                    &[],
+                )
+                .unwrap();
+            session.commit().unwrap();
+        }
+        assert_eq!(
+            rows_of(&mut a, "SELECT id FROM private_tmp"),
+            vec![vec![Value::Int64(1)]]
+        );
+        assert_eq!(
+            rows_of(&mut b, "SELECT id FROM private_tmp"),
+            vec![vec![Value::Int64(2)]]
+        );
+        assert_eq!(
+            rows_of(&mut a, "SELECT id FROM shared_name"),
+            vec![vec![Value::Int64(1)]]
+        );
+        assert_eq!(
+            rows_of(&mut b, "SELECT id FROM shared_name"),
+            vec![vec![Value::Int64(2)]]
+        );
+    }
+    let engine = Engine::open(dir.path()).unwrap();
+    let mut reopened = engine.session(SessionConfig::mysql());
+    assert_eq!(
+        rows_of(&mut reopened, "SELECT v FROM shared_name"),
+        vec![vec![Value::Varchar("perm".into())]]
+    );
+    let absent = reopened
+        .execute("SELECT * FROM private_tmp", &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::mysql::code(&absent), 1146);
+}
+
+#[test]
+fn temporary_table_prepared_and_autocommit_reads_use_the_session_cut() {
+    let engine = Engine::in_memory().unwrap();
+    let mut s = engine.session(SessionConfig::mysql());
+    s.execute("CREATE TABLE prep_shadow (v INT)", &[]).unwrap();
+    s.execute("INSERT INTO prep_shadow VALUES (1)", &[]).unwrap();
+    let prepared = s.prepare("SELECT v FROM prep_shadow").unwrap();
+    let execute = |session: &mut Session, handle: &trixdb_sql::Prepared| -> Value {
+        let execution = session.execute_prepared(handle, &[]).unwrap();
+        let Outcome::Rows(cursor) = execution.outcome else {
+            panic!("rows expected");
+        };
+        cursor.into_rows().unwrap()[0].values[0].clone()
+    };
+    assert_eq!(execute(&mut s, &prepared), Value::Int64(1));
+    s.execute("CREATE TEMPORARY TABLE prep_shadow (v VARCHAR(5))", &[])
+        .unwrap();
+    // A handle compiled against the permanent table is stale on the new cut.
+    assert!(s.execute_prepared(&prepared, &[]).is_err());
+    let temp_prepared = s.prepare("SELECT v FROM prep_shadow").unwrap();
+    s.execute("INSERT INTO prep_shadow VALUES ('t')", &[])
+        .unwrap();
+    assert_eq!(
+        execute(&mut s, &temp_prepared),
+        Value::Varchar("t".into())
+    );
+    // Autocommit reads of a temporary table must use the session cut even
+    // before any row is present.
+    s.execute("CREATE TEMPORARY TABLE empty_tmp (x INT)", &[])
+        .unwrap();
+    assert!(rows_of(&mut s, "SELECT x FROM empty_tmp").is_empty());
+    // MySQL keeps temporary tables out of SHOW TABLES and INFORMATION_SCHEMA
+    // while SHOW CREATE reports that the definition is temporary.
+    assert!(rows_of(&mut s, "SHOW TABLES LIKE 'empty_tmp'").is_empty());
+    assert_eq!(
+        rows_of(
+            &mut s,
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'empty_tmp'"
+        ),
+        vec![vec![Value::Int64(0)]]
+    );
+    let shown = rows_of(&mut s, "SHOW CREATE TABLE empty_tmp");
+    let Value::Varchar(ddl) = &shown[0][1] else {
+        panic!("ddl text expected");
+    };
+    assert!(ddl.starts_with("CREATE TEMPORARY TABLE"), "{ddl}");
+}
+
+#[test]
 fn an_oracle_number_is_shown_as_a_type_that_holds_it() {
     let engine = Engine::in_memory().unwrap();
     let mut oracle = engine.session(SessionConfig::oracle());

@@ -542,7 +542,7 @@ impl Session {
         } else {
             Arc::clone(statement)
         };
-        let cut = self.engine.inner.catalog.pin();
+        let cut = self.live_cut();
         let rights = self.rights_on(&cut);
         let language = &self.core.language;
         let input = compile_input(
@@ -758,7 +758,7 @@ impl Session {
                 .effective_isolation(&self.txn_manager)
                 .writes_current_rows();
         let cut = if refreshes {
-            self.engine.inner.catalog.pin()
+            self.live_cut()
         } else {
             self.current_cut()
         };
