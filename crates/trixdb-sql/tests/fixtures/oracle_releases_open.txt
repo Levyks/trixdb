@@ -114,7 +114,6 @@
 23 alter table r_t add b boolean
 23 alter table r_t modify s invisible
 23 alter table r_t modify (s visible)
-23 select id from r_t fetch first 1+1 rows only
 23 select id from r_t for update fetch first 1 rows only
 23 delete from r_t where id=99 fetch first 1 rows only
 23 delete from r_t t from dual where t.id=99

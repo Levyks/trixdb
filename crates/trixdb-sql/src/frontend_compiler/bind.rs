@@ -1279,6 +1279,13 @@ fn unify_branch_type(
             };
             T::Varchar { max_len }
         }
+        (T::Text(a), T::Text(b)) if a.kind == b.kind => {
+            let max_len = match (a.max_len, b.max_len) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+            T::Text(trixdb_core::TextType::new(a.kind, max_len, a.bytes && b.bytes))
+        }
         (T::Bytes, T::Blob) | (T::Blob, T::Bytes) => T::Blob,
         (a, b) if a.is_temporal() && b.is_temporal() => T::Timestamp {
             precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,

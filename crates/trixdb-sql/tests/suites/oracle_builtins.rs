@@ -92,7 +92,6 @@ const KNOWN: &[(&str, &[&str])] = &[
         &[
             "dump(date '2024-02-29')",
             "dump(timestamp '2024-02-29 10:11:12.5')",
-            "dump(n'ab')",
             "dump(interval '1' day)",
         ],
     ),
