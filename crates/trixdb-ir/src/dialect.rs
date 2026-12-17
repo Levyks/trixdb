@@ -3,6 +3,7 @@
 use trixdb_core::{Dialect, IsolationLevel, UniqueNulls};
 
 use crate::NullPlacement;
+use crate::expr::NullabilityRule;
 
 /// Zero-based bind-parameter slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -72,6 +73,17 @@ pub struct DialectSemantics {
     /// A numeric literal with more digits than a number holds is rounded
     /// rather than refused.
     pub rounds_long_literals: bool,
+    pub nullability: NullabilityRule,
+    /// `SELECT DISTINCT` may be ordered by a value the list does not hold.
+    pub distinct_orders_by_unselected: bool,
+    /// A subquery in the select list of an aggregate query needs `GROUP BY`.
+    pub grouped_list_subqueries: bool,
+    /// Ranking functions and frames need a window `ORDER BY`.
+    pub windows_need_order: bool,
+    /// `GROUPS` frames, `IGNORE NULLS` and `DISTINCT` aggregates over windows.
+    pub extended_windows: bool,
+    /// A named window may build on one defined after it.
+    pub windows_refer_ahead: bool,
 }
 
 impl DialectSemantics {
@@ -119,6 +131,12 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     backslash_escapes: false,
     key_declares_not_null: false,
     rounds_long_literals: true,
+    nullability: NullabilityRule::Columns,
+    distinct_orders_by_unselected: false,
+    grouped_list_subqueries: true,
+    windows_need_order: true,
+    extended_windows: true,
+    windows_refer_ahead: false,
 };
 
 /// MySQL compile-time semantics, shared by the parser-free engine and the
@@ -154,6 +172,12 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     backslash_escapes: true,
     key_declares_not_null: true,
     rounds_long_literals: false,
+    nullability: NullabilityRule::Operands,
+    distinct_orders_by_unselected: true,
+    grouped_list_subqueries: false,
+    windows_need_order: false,
+    extended_windows: false,
+    windows_refer_ahead: true,
 };
 
 /// Semantics for `dialect`, without parser or frontend dispatch.

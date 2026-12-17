@@ -60,23 +60,23 @@ impl std::fmt::Debug for Member {
 }
 
 impl Member {
-    /// Compile `query`, returning it with its columns and whether it reads a
-    /// column of an enclosing block.
+    /// Compile `query`, returning it with its columns and how many enclosing
+    /// blocks out it reads.
     pub(super) fn compile(
         query: Query,
         ctx: &ReadContext<'_, '_>,
-    ) -> Result<(Self, Vec<ColumnMeta>, bool), DbError> {
+    ) -> Result<(Self, Vec<ColumnMeta>, usize), DbError> {
         let usage = analyze_query_column_usage(&query, ctx.config.dialect());
         // A template that does not bind may still bind with values; binding it
         // that way reports the error it really has.
         let program = QueryProgram::compile_body(&query, ctx, &usage)
             .ok()
             .flatten();
-        let (columns, used_outer) = match &program {
-            Some(program) => (program.output_schema().to_vec(), program.is_correlated()),
+        let (columns, outer_reach) = match &program {
+            Some(program) => (program.output_schema().to_vec(), program.outer_reach()),
             None => {
                 let logical = bind::bind_query(&query, ctx, &usage)?;
-                (logical.output_schema, logical.used_outer)
+                (logical.output_schema, logical.outer_reach)
             }
         };
         let member = Self {
@@ -84,7 +84,7 @@ impl Member {
             usage,
             program,
         };
-        Ok((member, columns, used_outer))
+        Ok((member, columns, outer_reach))
     }
 
     pub(super) fn rows(&self, ctx: &ReadContext<'_, '_>) -> Result<Vec<Row>, DbError> {
@@ -108,7 +108,7 @@ pub(crate) struct RecursiveTable {
     columns: Vec<ColumnMeta>,
     anchors: Vec<Member>,
     recursive: Vec<Member>,
-    used_outer: bool,
+    outer_reach: usize,
 }
 
 impl std::fmt::Debug for RecursiveTable {
@@ -120,8 +120,8 @@ impl std::fmt::Debug for RecursiveTable {
 }
 
 impl RecursiveTable {
-    pub(super) fn used_outer(&self) -> bool {
-        self.used_outer
+    pub(super) fn outer_reach(&self) -> usize {
+        self.outer_reach
     }
 
     /// The working table with `rows` in it, as names resolve it.
@@ -184,17 +184,17 @@ pub(super) fn compile(
         columns: Vec::new(),
         anchors: Vec::with_capacity(anchors.len()),
         recursive: Vec::with_capacity(recursive.len()),
-        used_outer: false,
+        outer_reach: 0,
     };
     for branch in anchors {
-        let (member, columns, used_outer) =
+        let (member, columns, outer_reach) =
             Member::compile(branch_query(branch), &ctx.with_cte_rows(visible))?;
         if table.anchors.is_empty() {
             table.columns = columns;
         } else if columns.len() != table.columns.len() {
             return Err(column_count());
         }
-        table.used_outer |= used_outer;
+        table.outer_reach = table.outer_reach.max(outer_reach);
         table.anchors.push(member);
     }
     if !cte.alias.columns.is_empty() {
@@ -205,16 +205,20 @@ pub(super) fn compile(
             column.name = normalize_ident(&alias.name, dialect);
         }
     }
+    // A later step may yield NULL where the anchor cannot.
+    for column in &mut table.columns {
+        column.nullable = true;
+    }
     let shape = table.holding(Vec::new());
     let mut tables = visible.to_vec();
     tables.push(shape.clone());
     for branch in recursive {
-        let (member, columns, used_outer) =
+        let (member, columns, outer_reach) =
             Member::compile(branch_query(branch), &ctx.with_cte_rows(&tables))?;
         if columns.len() != table.columns.len() {
             return Err(column_count());
         }
-        table.used_outer |= used_outer;
+        table.outer_reach = table.outer_reach.max(outer_reach);
         table.recursive.push(member);
     }
     Ok((table, shape))

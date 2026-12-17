@@ -39,8 +39,12 @@ pub(super) fn decorrelate(
         ExprKind::InSubquery {
             expr,
             list,
+            test,
             negated,
         } => {
+            if *test != trixdb_ir::Quantified::IN {
+                return None;
+            }
             let ExprKind::ScalarSubquery { slot, .. } = list.node() else {
                 return None;
             };

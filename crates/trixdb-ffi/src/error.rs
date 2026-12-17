@@ -281,7 +281,7 @@ fn classify_db_error(err: &DbError) -> (ErrorCode, &'static str) {
         | DbError::SubqueryTooManyColumns { .. }
         | DbError::DmlInQuery
         | DbError::ConnectByLoop
-        | DbError::InvalidBucketCount { .. }
+        | DbError::WindowArgument { .. }
         | DbError::UnknownPrincipal(_)
         | DbError::UnknownSchema(_)
         | DbError::NameConflict(_)

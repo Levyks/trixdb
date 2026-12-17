@@ -256,20 +256,27 @@ fn group_by_rejects_non_grouped_non_aggregate_references() {
         .execute("INSERT INTO group_t VALUES (1, 10), (2, 10)", &[])
         .unwrap();
 
-    for sql in [
-        "SELECT a, COUNT(*) FROM group_t GROUP BY b",
-        "SELECT a, COUNT(*) FROM group_t",
-        "SELECT b, COUNT(*) FROM group_t GROUP BY b HAVING a = 1",
+    // Oracle raises ORA-00979 for the grouped queries and ORA-00937 without a
+    // GROUP BY.
+    use trixdb_core::Rule;
+    for (sql, rule) in [
+        (
+            "SELECT a, COUNT(*) FROM group_t GROUP BY b",
+            Rule::SelectNotGrouped,
+        ),
+        (
+            "SELECT a, COUNT(*) FROM group_t",
+            Rule::SelectNotSingleGroup,
+        ),
+        (
+            "SELECT b, COUNT(*) FROM group_t GROUP BY b HAVING a = 1",
+            Rule::HavingNotGrouped,
+        ),
     ] {
         let err = session.execute(sql, &[]).unwrap_err();
         assert!(
-            matches!(
-                err,
-                DbError::Rule(
-                    trixdb_core::Rule::SelectNotGrouped | trixdb_core::Rule::HavingNotGrouped
-                )
-            ),
-            "{sql}: expected ORA-00979, got {err:?}"
+            matches!(&err, DbError::Rule(found) if *found == rule),
+            "{sql}: expected {rule:?}, got {err:?}"
         );
     }
 

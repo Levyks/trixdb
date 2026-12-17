@@ -56,6 +56,10 @@ pub struct ScalarSubqueryRuntime {
     pub(crate) rights: std::sync::Arc<crate::rights::RightsContext>,
     /// Session values shared by every evaluation of the statement.
     pub(crate) slots: trixdb_ir::RuntimeSlotFrame,
+    /// Values of the blocks around the one whose rows drive the evaluation.
+    pub(crate) enclosing: Vec<Value>,
+    /// Recursive `WITH` results the statement can name.
+    pub(crate) cte_rows: Vec<crate::frontend_compiler::CteRows>,
 }
 
 /// Build the executor-facing subquery evaluator for the planner's specs. This
@@ -84,6 +88,8 @@ pub fn build_subquery_runner(
             Some(slots) => slots.clone(),
             None => ctx.config.capture_runtime_frame(),
         },
+        enclosing: crate::frontend_compiler::outer_values(ctx).to_vec(),
+        cte_rows: ctx.cte_rows.to_vec(),
     };
     let shapes = specs.iter().map(|spec| spec.shape()).collect();
     let (cancel, budget) = (
@@ -144,8 +150,10 @@ impl SubqueryRunner for AstSubqueryRunner {
             *txn_guard = Some(self.runtime.storage.begin()?);
         }
         let txn = txn_guard.as_ref().unwrap();
-        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
-        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
+        let outer_values = std::sync::Arc::new(
+            spec.outer_scope
+                .outer_values(&row.values, &self.runtime.enclosing),
+        );
         let ctx = ReadContext {
             subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
             ..self.runtime.read(txn)
@@ -165,7 +173,10 @@ impl SubqueryRunner for AstSubqueryRunner {
             *txn_guard = Some(self.runtime.storage.begin()?);
         }
         let txn = txn_guard.as_ref().unwrap();
-        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
+        let outer_values = std::sync::Arc::new(
+            spec.outer_scope
+                .outer_values(&row.values, &self.runtime.enclosing),
+        );
         if let Some(simple) = &spec.simple_plan
             && simple.catalog_generation == self.runtime.catalog.generation()
         {
@@ -181,7 +192,7 @@ impl SubqueryRunner for AstSubqueryRunner {
                 &self.runtime.catalog,
                 self.runtime.config.as_ref(),
                 &self.runtime.binds,
-                Some(&row.values[..outer_len]),
+                Some(&outer_values),
                 row_limit,
                 &self.runtime.cancel,
             )?;
@@ -200,7 +211,6 @@ impl SubqueryRunner for AstSubqueryRunner {
                 _ => Err(DbError::SingleRowSubqueryMultiRow),
             };
         }
-        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
         let ctx = ReadContext {
             subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
             ..self.runtime.read(txn)
@@ -246,6 +256,7 @@ impl ScalarSubqueryRuntime {
             storage: Some(self.storage.clone()),
             catalog_pin: Some(self.catalog.clone()),
             slots: Some(&self.slots),
+            cte_rows: &self.cte_rows,
             ..ReadContext::new(
                 txn,
                 &self.frozen,
@@ -492,9 +503,8 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         {
             return Ok(cached.clone());
         }
-        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
+        let outer_values = std::sync::Arc::new(spec.outer_scope.outer_values(&row.values, &[]));
         let val = if let Some(routine) = &spec.routine {
-            let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
             let ctx = ReadContext {
                 subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
                 ..self.read(txn)
@@ -520,6 +530,8 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 cancel: self.cancel.clone(),
                 rights: self.rights.clone(),
                 slots: self.slots.clone(),
+                enclosing: Vec::new(),
+                cte_rows: Vec::new(),
             };
             let value = runtime.call_function(txn, routine, args)?;
             trixdb_ir::value::coerce_value(value, &spec.data_type)?
@@ -534,7 +546,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 &self.catalog_pin,
                 self.config,
                 self.binds,
-                Some(&row.values[..outer_len]),
+                Some(&outer_values),
                 row_limit,
                 self.cancel,
             )?;
@@ -554,7 +566,6 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 _ => return Err(DbError::SingleRowSubqueryMultiRow),
             }
         } else {
-            let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
             let ctx = ReadContext {
                 subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
                 ..self.read(txn)
@@ -592,8 +603,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
         {
             return Ok(cached.clone());
         }
-        let outer_len = spec.outer_scope.columns.len().min(row.values.len());
-        let outer_values = std::sync::Arc::new(row.values[..outer_len].to_vec());
+        let outer_values = std::sync::Arc::new(spec.outer_scope.outer_values(&row.values, &[]));
         let ctx = ReadContext {
             subquery_outer: Some((spec.outer_scope.clone(), Some(outer_values))),
             ..self.read(txn)
@@ -642,29 +652,24 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             ExprKind::InSubquery {
                 expr: needle_expr,
                 list,
+                test,
                 negated,
             } => {
                 let ExprKind::ScalarSubquery { slot, .. } = list.node() else {
                     return Err(DbError::Internal("IN subquery marker expected".into()));
                 };
                 let candidates = self.eval_list(txn, *slot, row)?;
-                if candidates.is_empty() {
-                    return Ok(Value::Bool(*negated));
-                }
-                let needle = self.eval(txn, needle_expr, row)?;
-                let mut saw_null = needle.is_null();
-                for candidate in &candidates {
-                    match trixdb_ir::expr::compare_sql_values(&needle, candidate)? {
-                        Some(std::cmp::Ordering::Equal) => return Ok(Value::Bool(!*negated)),
-                        None => saw_null = true,
-                        _ => {}
-                    }
-                }
-                Ok(if saw_null {
+                let needle = if candidates.is_empty() {
                     Value::Null
                 } else {
-                    Value::Bool(*negated)
-                })
+                    self.eval(txn, needle_expr, row)?
+                };
+                let holds = test.holds(
+                    candidates
+                        .iter()
+                        .map(|candidate| trixdb_ir::expr::compare_sql_values(&needle, candidate)),
+                )?;
+                Ok(holds.map_or(Value::Null, |holds| Value::Bool(holds != *negated)))
             }
             ExprKind::Binary {
                 left,
@@ -743,22 +748,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 let val = self.eval_scalar(txn, *slot, row)?;
                 Ok(BoundExpr::literal(val))
             }
-            ExprKind::InSubquery {
-                expr: needle,
-                list,
-                negated,
-            } => {
-                let ExprKind::ScalarSubquery { slot, .. } = list.node() else {
-                    return Err(DbError::Internal("IN subquery marker expected".into()));
-                };
-                let needle = self.substitute_subqueries(txn, needle.to_expr(), row)?;
-                let vals = self.eval_list(txn, *slot, row)?;
-                Ok(BoundExpr::in_list(
-                    needle,
-                    vals.into_iter().map(BoundExpr::literal).collect(),
-                    *negated,
-                ))
-            }
+            ExprKind::InSubquery { .. } => Ok(BoundExpr::literal(self.eval(txn, &expr, row)?)),
             _ => expr
                 .as_ref()
                 .try_rebuild(|child| self.substitute_subqueries(txn, child.to_expr(), row)),

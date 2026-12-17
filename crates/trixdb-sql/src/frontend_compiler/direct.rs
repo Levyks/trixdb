@@ -184,7 +184,7 @@ fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[Conjunct]) -> boo
 impl DirectPlan {
     /// The direct point or index walk of a statement's bound tree.
     pub(crate) fn select(logical: &LogicalQuery, catalog_generation: u64) -> Option<Self> {
-        if logical.used_outer {
+        if logical.outer_reach > 0 {
             return None;
         }
         Self::recognize(logical, catalog_generation, false).filter(Self::has_direct_path)

@@ -3899,7 +3899,7 @@ impl Connection {
                 buf.skip_ub4()?; // oaccolid
             }
 
-            let _nulls_allowed = buf.read_u8()?;
+            let nulls_allowed = buf.read_u8()? != 0;
             buf.skip_ub1()?; // v7 length of name
             let name = buf.read_string_with_ub4_length()?.unwrap_or_default();
             let _schema = buf.read_string_with_ub4_length()?; // schema
@@ -3943,6 +3943,7 @@ impl Connection {
                 .unwrap_or(crate::constants::OracleType::Varchar);
 
             let mut col = ColumnInfo::new(&name, oracle_type);
+            col.nullable = nulls_allowed;
             col.data_size = if max_size > 0 { max_size } else { buffer_size };
             col.precision = precision as i16;
             col.scale = scale as i16;
