@@ -337,13 +337,26 @@ impl<'h> Machine<'h> {
         target: &Target,
         value: Value,
     ) -> Result<(), DbError> {
+        self.store_typed(frame, target, value, None)
+    }
+
+    fn store_typed(
+        &mut self,
+        frame: &mut Frame<'_>,
+        target: &Target,
+        value: Value,
+        ty: Option<trixdb_ir::mysql::Ty>,
+    ) -> Result<(), DbError> {
         match target {
             Target::Local(slot) => self.store_local(frame, *slot, value),
             Target::New(name) => {
                 *column(&mut frame.new, name, "NEW")? = value;
                 Ok(())
             }
-            Target::User(name) => self.host.set_user_variable(name, value),
+            Target::User(name) => match ty {
+                Some(ty) => self.host.set_user_variable_typed(name, value, ty),
+                None => self.host.set_user_variable(name, value),
+            },
             Target::System(name) => self.host.set_system_variable(name, value),
             Target::Bind(slot) => {
                 if let Some(bind) = frame.binds.get_mut(*slot) {
@@ -352,6 +365,21 @@ impl<'h> Machine<'h> {
                 Ok(())
             }
         }
+    }
+
+    /// The declared type an expression names, when it has one before
+    /// evaluation (a parameter or local variable).
+    fn expression_type(&self, frame: &Frame<'_>, expr: &Expr) -> Option<trixdb_ir::mysql::Ty> {
+        let declared = match expr {
+            Expr::Read(Read::Local(slot)) => {
+                frame.program.locals.get(*slot).and_then(Option::as_ref)?
+            }
+            _ => return None,
+        };
+        Some(trixdb_ir::mysql::Ty::of_column(
+            &declared.data_type,
+            &declared.declared,
+        ))
     }
 
     // --- control flow --------------------------------------------------------
@@ -577,8 +605,9 @@ impl<'h> Machine<'h> {
             }
             Stmt::Set(assignments) => {
                 for (target, value) in assignments {
+                    let ty = self.expression_type(frame, value);
                     let value = self.eval(frame, value)?;
-                    self.store(frame, target, value)?;
+                    self.store_typed(frame, target, value, ty)?;
                 }
             }
             Stmt::Open(slot) => {
@@ -779,7 +808,10 @@ impl<'h> Machine<'h> {
                 && let Some(target) = target
             {
                 let value = callee.values[parameter.slot].clone();
-                self.store(frame, target, value)?;
+                let ty = program.locals[parameter.slot].as_ref().map(|local| {
+                    trixdb_ir::mysql::Ty::of_column(&local.data_type, &local.declared)
+                });
+                self.store_typed(frame, target, value, ty)?;
             }
         }
         Ok(())

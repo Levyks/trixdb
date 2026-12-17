@@ -68,6 +68,30 @@ pub fn mentions_stored_function(
     .is_break()
 }
 
+/// Whether `query` calls a stored function written in MySQL, one that may
+/// change data while the query runs.
+pub fn mentions_mysql_function(
+    query: &Query,
+    catalog: &CatalogState,
+    dialect: Dialect,
+    schema: &str,
+    package: Option<&str>,
+) -> bool {
+    if dialect != Dialect::MySql {
+        return false;
+    }
+    visit_expressions(query, |expr| match function_name(expr, Dialect::MySql) {
+        Some(parts) => match function_target(catalog, schema, package, &parts)
+            .and_then(|name| resolve_function(catalog, schema, &name))
+        {
+            Some(code) if code.unit().creation.dialect == Dialect::MySql => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        },
+        None => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 pub fn lower_query<'a>(
     query: &'a Query,
     catalog: &CatalogState,

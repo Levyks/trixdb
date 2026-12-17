@@ -106,7 +106,12 @@ fn compile(unit: &ProgramUnitDef) -> Result<Arc<CompiledRoutine>, DbError> {
             unit.schema.to_lowercase(),
             unit.name.to_lowercase()
         );
-        mysql::compile(&definition(unit)?, &qualified, &BodySql(unit.creation.mysql.modes))
+        mysql::compile(
+            &definition(unit)?,
+            &qualified,
+            &BodySql(unit.creation.mysql.modes),
+            None,
+        )
     })
 }
 
@@ -289,10 +294,18 @@ impl TriggerCompiler for SqlTriggerCompiler {
         &self,
         unit: &ProgramUnitDef,
         header: &TriggerHeader,
+        columns: Option<&[trixdb_catalog::ColumnDef]>,
     ) -> Result<CompiledTrigger, Fault> {
         let program: Arc<dyn Any + Send + Sync> = if unit.creation.dialect == Dialect::MySql {
             let compiled = definition(unit)
-                .and_then(|definition| mysql::compile(&definition, &unit.name, &BodySql(unit.creation.mysql.modes)))
+                .and_then(|definition| {
+                    mysql::compile(
+                        &definition,
+                        &unit.name,
+                        &BodySql(unit.creation.mysql.modes),
+                        columns,
+                    )
+                })
                 .map_err(prepare_fault)?;
             Arc::new(compiled)
         } else {
@@ -327,6 +340,16 @@ impl ProceduralRuntime for SqlProcedures {
             .downcast_ref::<Program>()
             .ok_or_else(|| DbError::Internal("a foreign stored program".into()))?;
         Machine::new(host, &MysqlRoutines).client(program, binds)
+    }
+
+    fn run_function(
+        &self,
+        host: &mut dyn ProceduralHost,
+        code: &StoredCode,
+        name: &str,
+        arguments: Vec<Value>,
+    ) -> Result<Value, DbError> {
+        call_function(host, Some(code.clone()), name, arguments)
     }
 
     fn run_event(

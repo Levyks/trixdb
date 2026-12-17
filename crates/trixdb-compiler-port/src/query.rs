@@ -16,6 +16,19 @@ use trixdb_storage::{FrozenReadView, Storage, Transaction};
 
 use crate::bind::BindLayout;
 use crate::bind_config::BindConfig;
+use crate::procedure::StoredCode;
+
+/// Engine service for a stored function invoked by a query. The engine owns
+/// the statement transaction's writable branch and the nested execution
+/// context; the frontend resolves the routine and passes its arguments.
+pub trait QueryRoutineHost: Send + Sync {
+    fn call_function(
+        &self,
+        code: StoredCode,
+        qualified: &str,
+        arguments: Vec<Value>,
+    ) -> Result<Value, DbError>;
+}
 
 /// Parser-free execution context for one open of a compiled query program.
 /// The engine builds it from its pinned transaction, catalog cut and session
@@ -35,6 +48,9 @@ pub struct QueryContext<'a> {
     pub for_update: Option<ForUpdateRuntime>,
     pub rights: Arc<dyn PlanRights>,
     pub slots: Option<&'a RuntimeSlotFrame>,
+    /// Present when the statement may call a stored function that changes
+    /// data; the engine's branch carries those writes and statement undo.
+    pub routine_host: Option<Arc<dyn QueryRoutineHost>>,
 }
 
 /// One autocommit read taken straight from a committed snapshot, for programs
@@ -91,6 +107,13 @@ pub trait QueryProgram: Send + Sync {
     /// type is the type of the value bound.
     fn bound_columns(&self) -> &[(usize, usize)] {
         &[]
+    }
+
+    /// Whether opening this program may call a MySQL stored function, which
+    /// can change data; the engine then supplies a routine host and finishes
+    /// the query before its statement frame settles.
+    fn may_call_mysql_routine(&self) -> bool {
+        false
     }
 
     /// Accounted bytes retained by this compiled program.

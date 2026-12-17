@@ -66,6 +66,8 @@ pub struct ScalarSubqueryRuntime {
     pub(crate) enclosing: Vec<Value>,
     /// Recursive `WITH` results the statement can name.
     pub(crate) cte_rows: Vec<crate::frontend_compiler::CteRows>,
+    /// Engine service for MySQL stored functions that may change data.
+    pub(crate) routine_host: Option<std::sync::Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
 }
 
 /// Build the executor-facing subquery evaluator for the planner's specs. This
@@ -96,6 +98,7 @@ pub fn build_subquery_runner(
         },
         enclosing: crate::frontend_compiler::outer_values(ctx).to_vec(),
         cte_rows: ctx.cte_rows.to_vec(),
+        routine_host: ctx.routine_host.clone(),
     };
     let shapes = specs.iter().map(|spec| spec.shape()).collect();
     let (cancel, budget) = (
@@ -317,6 +320,11 @@ impl ScalarSubqueryRuntime {
             .as_ref()
             .filter(|code| code.unit().creation.dialect == trixdb_core::Dialect::MySql)
             .map(|code| code.unit().clone());
+        if let (Some(service), Some(code)) = (&runtime.routine_host, code.clone())
+            && mysql.is_some()
+        {
+            return service.call_function(code, qualified, args);
+        }
         let result = match mysql {
             Some(unit) => runtime.rights.output.once(&unit, || {
                 crate::stored::call_function(&mut host, code, qualified, args)
@@ -394,6 +402,7 @@ impl ReadOnlyHost<'_> {
             for_update: None,
             rights,
             slots: Some(&slots),
+            routine_host: None,
         })?;
         match output {
             QueryOutput::Rows { schema, rows } => Ok((schema, rows)),
@@ -443,6 +452,16 @@ impl ProceduralHost for ReadOnlyHost<'_> {
 
     fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
         let ty = trixdb_ir::mysql::Ty::of_value(&value);
+        self.runtime.config.user_variables().set(name, value, ty);
+        Ok(())
+    }
+
+    fn set_user_variable_typed(
+        &mut self,
+        name: &str,
+        value: Value,
+        ty: trixdb_ir::mysql::Ty,
+    ) -> Result<(), DbError> {
         self.runtime.config.user_variables().set(name, value, ty);
         Ok(())
     }
@@ -586,6 +605,7 @@ pub(crate) struct DmlSubqueryEvaluator<'a> {
     cancel: &'a trixdb_core::cancel::Cancel,
     rights: std::sync::Arc<crate::rights::RightsContext>,
     slots: trixdb_ir::RuntimeSlotFrame,
+    routine_host: Option<std::sync::Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
     scalar_cache: Vec<Option<Value>>,
     list_cache: Vec<Option<Vec<Value>>>,
 }
@@ -627,6 +647,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             cancel: request.cancel,
             rights,
             slots: request.slots.clone(),
+            routine_host: request.routine_host.clone(),
             scalar_cache: vec![None; slots],
             list_cache: vec![None; slots],
         })
@@ -638,6 +659,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
             storage: self.storage.cloned(),
             catalog_pin: Some(self.catalog_pin.clone()),
             slots: Some(&self.slots),
+            routine_host: self.routine_host.clone(),
             ..ReadContext::new(
                 txn,
                 self.frozen,
@@ -686,6 +708,7 @@ impl<'a> DmlSubqueryEvaluator<'a> {
                 slots: self.slots.clone(),
                 enclosing: Vec::new(),
                 cte_rows: Vec::new(),
+                routine_host: self.routine_host.clone(),
             };
             let value = runtime.call_function(txn, routine, args)?;
             trixdb_ir::value::coerce_value(value, &spec.data_type)?

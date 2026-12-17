@@ -81,6 +81,8 @@ pub struct BodyParser<'a> {
     depth: usize,
     /// The `NEW` (true) and `OLD` columns the body names.
     row_columns: std::cell::RefCell<Vec<(bool, String)>>,
+    /// The target table's column domains, by upper-cased column name.
+    row_types: std::collections::HashMap<String, DataType>,
 }
 
 /// Blocks nested deeper than this are refused, like expressions are.
@@ -109,6 +111,10 @@ impl Names for BodyParser<'_> {
         }
         Some(read)
     }
+
+    fn row_column_type(&self, _row: &str, column: &str) -> Option<DataType> {
+        self.row_types.get(&column.to_uppercase()).cloned()
+    }
 }
 
 /// The operand of a simple `CASE`, read from the slot it was evaluated into.
@@ -127,6 +133,10 @@ impl Names for WithOperand<'_, '_> {
 
     fn row_column(&self, row: &str, column: &str) -> Option<Result<Read, DbError>> {
         self.0.row_column(row, column)
+    }
+
+    fn row_column_type(&self, row: &str, column: &str) -> Option<DataType> {
+        self.0.row_column_type(row, column)
     }
 }
 
@@ -179,6 +189,18 @@ impl<'a> BodyParser<'a> {
             returns: false,
             depth: 0,
             row_columns: Default::default(),
+            row_types: Default::default(),
+        }
+    }
+
+    /// Give `NEW` and `OLD` reads the target columns' domains.
+    pub fn set_row_columns(&mut self, columns: Option<&[ColumnDef]>) {
+        if let Some(columns) = columns {
+            self.row_types = columns
+                .iter()
+                .filter(|column| !column.hidden)
+                .map(|column| (column.name.to_uppercase(), column.data_type.clone()))
+                .collect();
         }
     }
 

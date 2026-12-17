@@ -24,6 +24,10 @@ pub trait Names {
     fn local(&self, name: &str) -> Option<(usize, Option<DataType>)>;
     /// The row a qualified name reads, in a trigger: `OLD` or `NEW`.
     fn row_column(&self, row: &str, column: &str) -> Option<Result<Read, DbError>>;
+    /// The domain of the target column a row pseudocolumn reads.
+    fn row_column_type(&self, _row: &str, _column: &str) -> Option<DataType> {
+        None
+    }
 }
 
 struct Substitute<'a> {
@@ -85,7 +89,10 @@ impl VisitorMut for Substitute<'_> {
                     && let Some(read) = self.names.row_column(&row.value, &column.value)
                 {
                     match read {
-                        Ok(read) => *expr = self.slot(read, None),
+                        Ok(read) => {
+                            let data_type = self.names.row_column_type(&row.value, &column.value);
+                            *expr = self.slot(read, data_type);
+                        }
                         Err(error) => {
                             self.failed = Some(error);
                             return ControlFlow::Break(());

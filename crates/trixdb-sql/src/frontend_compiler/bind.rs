@@ -4048,6 +4048,7 @@ fn bind_table_factor<'t>(
                 }
             },
             slots: None,
+            routine_host: ctx.routine_host.clone(),
             virtual_relation: ctx.virtual_relation,
             subquery_runner: ctx.subquery_runner,
         };

@@ -681,7 +681,16 @@ impl UserVariables {
     }
 
     pub fn set(&self, name: &str, value: Value, ty: Ty) {
-        self.lock().insert(name.to_lowercase(), (value, ty));
+        let key = name.to_lowercase();
+        let mut map = self.lock();
+        // Assigning a bare NULL keeps the type the variable already had;
+        // an explicit conversion (an OUT parameter, say) carries its own.
+        let ty = if value.is_null() && ty.class == Class::Null {
+            map.get(&key).map_or(ty, |(_, known)| *known)
+        } else {
+            ty
+        };
+        map.insert(key, (value, ty));
     }
 
     /// Give a variable that has no value yet the type it is about to get.

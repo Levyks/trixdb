@@ -128,6 +128,8 @@ mod mysql_audit;
 mod mysql_ddl;
 #[path = "suites/mysql_events.rs"]
 mod mysql_events;
+#[path = "suites/mysql_stored.rs"]
+mod mysql_stored;
 #[path = "suites/mysql_views.rs"]
 mod mysql_views;
 #[path = "suites/oracle_builtins.rs"]

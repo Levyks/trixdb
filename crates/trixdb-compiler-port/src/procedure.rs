@@ -297,6 +297,17 @@ pub trait ProceduralHost {
         not_in_this_host("SET")
     }
 
+    /// Assign a user variable with the type its source names (an OUT
+    /// parameter's declared type, a local's declaration).
+    fn set_user_variable_typed(
+        &mut self,
+        name: &str,
+        value: Value,
+        _ty: trixdb_ir::mysql::Ty,
+    ) -> Result<(), DbError> {
+        self.set_user_variable(name, value)
+    }
+
     fn system_variable(&mut self, name: &str) -> Result<Value, DbError> {
         Err(DbError::UnknownSystemVariable(name.to_string()))
     }
@@ -511,6 +522,15 @@ pub trait ProceduralRuntime: Send + Sync {
         program: &(dyn Any + Send + Sync),
         binds: &[Value],
     ) -> Result<Vec<(usize, Value)>, DbError>;
+
+    /// Call a stored function with its argument values.
+    fn run_function(
+        &self,
+        host: &mut dyn ProceduralHost,
+        code: &StoredCode,
+        name: &str,
+        arguments: Vec<Value>,
+    ) -> Result<Value, DbError>;
 
     /// Run the body of a scheduled event.
     fn run_event(

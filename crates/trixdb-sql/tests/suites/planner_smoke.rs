@@ -133,6 +133,7 @@ fn query_rows(storage: &Storage, catalog: &Catalog, sql: &str) -> Vec<Row> {
         virtual_relation: trixdb_sql::sysrel::open_relation,
         subquery_runner: trixdb_sql::subquery_runner::build_subquery_runner,
         slots: None,
+        routine_host: None,
     };
     let (_, rows) = collect(plan_query(&query, &ctx).unwrap().exec).unwrap();
     txn.rollback();

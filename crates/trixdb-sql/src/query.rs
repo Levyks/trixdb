@@ -36,6 +36,7 @@ pub(crate) struct SqlQuery {
     /// undeclared slot must be planned afresh per execution so its result
     /// descriptor and conversions follow the supplied values.
     replan_with_binds: bool,
+    mysql_routines: bool,
 }
 
 fn query_of(parsed: &ParsedStatement) -> Result<&Query, DbError> {
@@ -74,6 +75,13 @@ impl SqlQuery {
             && input.layout.arity > 0
             && (0..input.layout.arity)
                 .any(|slot| input.layout.declared_type(slot).is_none());
+        let mysql_routines = crate::routine::mentions_mysql_function(
+            query,
+            input.catalog,
+            input.config.dialect(),
+            input.config.schema(),
+            input.config.routine_package(),
+        );
         Ok(Self {
             parsed,
             usage,
@@ -82,6 +90,7 @@ impl SqlQuery {
             output,
             bound_columns,
             replan_with_binds,
+            mysql_routines,
         })
     }
 }
@@ -162,6 +171,10 @@ impl QueryPort for SqlQuery {
 
     fn bound_columns(&self) -> &[(usize, usize)] {
         &self.bound_columns
+    }
+
+    fn may_call_mysql_routine(&self) -> bool {
+        self.mysql_routines
     }
 
     fn retained_bytes(&self) -> usize {

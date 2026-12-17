@@ -141,7 +141,12 @@ impl Lowering<'_> {
     ) -> Result<SchemaCommand, DbError> {
         let target = self.target(&definition.name);
         let qualified = format!("{}.{}", target.schema.to_lowercase(), definition.own_name());
-        stored::compile(definition, &qualified, &BodySql(self.input.config.mysql().modes))?;
+        stored::compile(
+            definition,
+            &qualified,
+            &BodySql(self.input.config.mysql().modes),
+            None,
+        )?;
         if self.existing(definition.kind, &target).is_some() {
             return self.exists(
                 definition.if_not_exists,
@@ -303,7 +308,6 @@ impl Lowering<'_> {
         } else if target.schema != table_target.schema {
             return Err(raise::trigger_in_wrong_schema());
         }
-        let compiled = stored::compile(definition, definition.own_name(), &BodySql(self.input.config.mysql().modes))?;
         let catalog = self.input.catalog;
         let Some(owner) = catalog.table(&table_target.schema, &table_target.name) else {
             let view = catalog.view(&table_target.schema, &table_target.name);
@@ -313,6 +317,12 @@ impl Lowering<'_> {
                 DbError::TableNotFound(format!("{}.{}", table_target.schema, table_target.name))
             });
         };
+        let compiled = stored::compile(
+            definition,
+            definition.own_name(),
+            &BodySql(self.input.config.mysql().modes),
+            Some(&owner.columns),
+        )?;
         if self.existing(ProgramUnitKind::Trigger, &target).is_some() {
             return self.exists(definition.if_not_exists, raise::trigger_exists());
         }
@@ -489,7 +499,12 @@ impl Lowering<'_> {
         definition: &Definition,
         header: &EventHeader,
     ) -> Result<SchemaCommand, DbError> {
-        stored::compile(definition, definition.own_name(), &BodySql(self.input.config.mysql().modes))?;
+        stored::compile(
+            definition,
+            definition.own_name(),
+            &BodySql(self.input.config.mysql().modes),
+            None,
+        )?;
         let target = self.target(&definition.name);
         if self.existing(ProgramUnitKind::Event, &target).is_some() {
             return self.exists(
@@ -562,7 +577,12 @@ impl Lowering<'_> {
         }
         if !change.body.is_empty() {
             definition.body.clone_from(&change.body);
-            stored::compile(&definition, change.own_name(), &BodySql(self.input.config.mysql().modes))?;
+            stored::compile(
+                &definition,
+                change.own_name(),
+                &BodySql(self.input.config.mysql().modes),
+                None,
+            )?;
         }
         let (new_target, name) = match &header.rename {
             Some(name) => (self.target(name), own(name).to_string()),

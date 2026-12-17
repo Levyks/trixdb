@@ -4,10 +4,12 @@
 //! and security view. The engine owns their admission, rights frame, sequence
 //! state and output; the procedural runtime only interprets the body.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
-use trixdb_catalog::ProgramUnitDef;
+use trixdb_catalog::{CatalogState, ProgramUnitDef};
 use trixdb_compiler_port::diagnostics::Condition;
 use trixdb_compiler_port::dml::ViewWrite;
 use trixdb_compiler_port::procedure::{
@@ -15,19 +17,22 @@ use trixdb_compiler_port::procedure::{
     TriggerRun, UnitIdentity, resolve_callable,
 };
 use trixdb_compiler_port::{
-    BindInputs, CompiledTrigger, Effects, Program, Source, Statement, StatementAction,
-    TriggerEvent, TriggerTiming,
+    BindInputs, CompiledTrigger, Effects, Program, QueryRoutineHost, Source, Statement,
+    StatementAction, TriggerEvent, TriggerTiming,
 };
 use trixdb_core::{ColumnMeta, DbError, DefinitionFrame, Row, Rule, Value};
 use trixdb_executor::seqproj::SequenceCurrval;
+use trixdb_ir::RuntimeSlotFrame;
+use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_rowstore::values::coerce_column;
 use trixdb_storage::{FrozenReadView, Transaction};
 
 use crate::config::LanguageState;
+use crate::engine::Engine;
 use crate::execution::{Effect, Output, StatementEnv, compile_input, is_valid};
 use crate::result::ContextFingerprint;
 use crate::rights::{Frames, RightsContext};
-use crate::statement_cache::ParseLanguage;
+use crate::statement_cache::{ParseLanguage, StatementCache};
 use crate::trigger::TriggerDriver;
 
 /// Bodies that issued DML which fired further triggers, nested at most so deep.
@@ -103,7 +108,10 @@ impl StatementTriggers<'_, '_> {
         let mut triggers = Vec::new();
         for unit in crate::trigger::triggers_on(env.catalog, compiler, &write.schema, &write.name) {
             if crate::trigger::header(&unit, compiler)?.replaces(write.event) {
-                triggers.push((crate::trigger::body(&unit, compiler)?, unit));
+                triggers.push((
+                    crate::trigger::body(&unit, compiler, Some(&view.columns))?,
+                    unit,
+                ));
             }
         }
         // The rows are those of the statement's start: what the triggers write
@@ -114,6 +122,7 @@ impl StatementTriggers<'_, '_> {
             &frozen,
             inputs.layout,
             inputs.values,
+            None,
             None,
         ))?;
         drop(frozen);
@@ -429,7 +438,10 @@ impl TriggerHost<'_, '_> {
             nested.sequences.clone_from(&self.sequences);
             nested.sequences.clone()
         };
-        let executed = nested_env.dispatch(
+        // One statement of a stored body is atomic of its own: a handler may
+        // catch its failure without keeping half its rows.
+        let frame = self.txn.push_statement_frame();
+        let mut executed = nested_env.dispatch(
             self.txn,
             &program,
             &statement.layout,
@@ -437,6 +449,16 @@ impl TriggerHost<'_, '_> {
             &mut self.sequences,
             &mut Effect::default(),
         );
+        let settled = if executed.is_ok() {
+            self.txn.commit_statement_frame(frame)
+        } else {
+            self.txn.rollback_statement_frame(frame)
+        };
+        if let Err(error) = settled {
+            if executed.is_ok() {
+                executed = Err(error);
+            }
+        }
         let mut nested = env.nested.borrow_mut();
         self.output = std::mem::take(&mut nested.output);
         for (sequence, value) in nested.sequences.iter() {
@@ -492,6 +514,16 @@ impl ProceduralHost for TriggerHost<'_, '_> {
 
     fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), DbError> {
         let ty = trixdb_ir::mysql::Ty::of_value(&value);
+        self.env.config.user_variables.set(name, value, ty);
+        Ok(())
+    }
+
+    fn set_user_variable_typed(
+        &mut self,
+        name: &str,
+        value: Value,
+        ty: trixdb_ir::mysql::Ty,
+    ) -> Result<(), DbError> {
         self.env.config.user_variables.set(name, value, ty);
         Ok(())
     }
@@ -587,5 +619,167 @@ impl ProceduralHost for TriggerHost<'_, '_> {
 
     fn clear_origin(&mut self) {
         self.env.rights.output.clear_origin();
+    }
+}
+
+/// The statement-owned context of a stored function called from a query.
+/// Queries evaluate their rows over a frozen read view, so a function that
+/// changes data writes into a branch of the statement transaction. The branch
+/// is committed into the statement only when the whole statement succeeds.
+pub(crate) struct StatementFunctionService {
+    branch: Mutex<Option<Transaction>>,
+    engine: Engine,
+    catalog: Arc<CatalogState>,
+    config: LanguageState,
+    rights: Arc<RightsContext>,
+    cancel: trixdb_core::cancel::Cancel,
+    read_committed: bool,
+    snapshot_seq: u64,
+    retry: Arc<AtomicBool>,
+    slots: RuntimeSlotFrame,
+    instr: Arc<PlanInstrumentation>,
+    sequence_series: Option<(i64, i64)>,
+    /// Tables the invoking statement uses; a function may read them, but a
+    /// write to one is MySQL error 1442.
+    protected: Vec<(String, String)>,
+}
+
+impl StatementFunctionService {
+    pub(crate) fn new(
+        env: &StatementEnv<'_>,
+        txn: &Transaction,
+        validity: &trixdb_ir::Validity,
+        sequence_series: Option<(i64, i64)>,
+    ) -> Self {
+        let protected = validity
+            .objects
+            .iter()
+            .filter(|object| object.kind == trixdb_ir::ObjectKind::Table)
+            .map(|object| (object.schema.clone(), object.name.clone()))
+            .collect();
+        Self {
+            branch: Mutex::new(Some(txn.branch())),
+            engine: env.engine.clone(),
+            catalog: Arc::clone(env.catalog),
+            config: env.config.clone(),
+            rights: Arc::clone(&env.rights),
+            cancel: env.cancel.clone(),
+            read_committed: env.read_committed,
+            snapshot_seq: env.snapshot_seq,
+            retry: Arc::clone(&env.retry),
+            slots: env.slots.clone(),
+            instr: Arc::clone(env.instr),
+            sequence_series,
+            protected,
+        }
+    }
+
+    /// Settle the branch when the invoking statement ends.
+    pub(crate) fn finish(&self, txn: &mut Transaction, commit: bool) -> Result<(), DbError> {
+        let Some(branch) = self.branch.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return Ok(());
+        };
+        if commit {
+            txn.merge_branch(branch)
+        } else {
+            branch.discard();
+            Ok(())
+        }
+    }
+
+    fn call_on(
+        &self,
+        branch: &mut Transaction,
+        code: &StoredCode,
+        qualified: &str,
+        arguments: Vec<Value>,
+    ) -> Result<Value, DbError> {
+        let base = self.rights.sql_call()?;
+        let frames = Frames::new(base);
+        let rights = Arc::clone(frames.current());
+        let statements = std::cell::RefCell::new(StatementCache::default());
+        let mut nested_state = NestedState::default();
+        for (schema, table) in &self.protected {
+            let (schema, table) = self.catalog.resolve_object_name(schema, table);
+            nested_state.mutating.push(MutatingTable {
+                table: (schema, table),
+                readable: true,
+            });
+        }
+        let nested = std::cell::RefCell::new(nested_state);
+        let pending_stat_churn = BTreeMap::new();
+        let slots = self.slots.clone();
+        let env = StatementEnv {
+            engine: &self.engine,
+            config: &self.config,
+            catalog: &self.catalog,
+            rights,
+            cancel: self.cancel.clone(),
+            pending_stat_churn: &pending_stat_churn,
+            read_committed: self.read_committed,
+            snapshot_seq: self.snapshot_seq,
+            retry: Arc::clone(&self.retry),
+            trigger_depth: std::cell::Cell::new(0),
+            fault_row: std::cell::Cell::new(None),
+            slots: &slots,
+            nested: &nested,
+            statements: &statements,
+            instr: &self.instr,
+            view: None,
+        };
+        let mut sequences = SequenceCurrval::new();
+        sequences.series = self.sequence_series;
+        let mut host = TriggerHost {
+            env: &env,
+            frames,
+            txn: branch,
+            sequences,
+            output: OutputBuffer::new(),
+            conditions: Vec::new(),
+            row_count: -1,
+        };
+        let unit = code.unit().clone();
+        let result = self.rights.output.once(&unit, || {
+            self.engine
+                .inner
+                .compiler
+                .procedures()
+                .run_function(&mut host, code, qualified, arguments)
+        });
+        let output = std::mem::take(&mut host.output);
+        self.rights.output.deliver(output);
+        result
+    }
+}
+
+impl QueryRoutineHost for StatementFunctionService {
+    fn call_function(
+        &self,
+        code: StoredCode,
+        qualified: &str,
+        arguments: Vec<Value>,
+    ) -> Result<Value, DbError> {
+        let mut branch = {
+            let mut slot = self.branch.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take().ok_or_else(|| {
+                DbError::Internal("a stored function re-entered its own write branch".into())
+            })?
+        };
+        let result = self.call_on(&mut branch, &code, qualified, arguments);
+        *self.branch.lock().unwrap_or_else(|e| e.into_inner()) = Some(branch);
+        result
+    }
+}
+
+impl Drop for StatementFunctionService {
+    fn drop(&mut self) {
+        if let Some(branch) = self
+            .branch
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            branch.discard();
+        }
     }
 }

@@ -1472,6 +1472,8 @@ impl Storage {
                     relations: Vec::new(),
                     overtaken: false,
                 },
+                branch_base: None,
+                branch_dirty: false,
                 submit: match &self.inner.strategy {
                     CommitStrategy::Group { commit_tx, .. } => {
                         CommitSubmit::Group(commit_tx.clone())
@@ -1649,6 +1651,11 @@ impl TxnLockHandle {
 pub struct Transaction {
     txn_id: TxnId,
     ctx: TxnContext,
+    /// The write overlay a branch started from, so only keys the branch
+    /// changed are replayed into the owner.
+    branch_base: Option<Arc<PartitionWriteOverlay>>,
+    /// Whether a branch has written since it was forked.
+    branch_dirty: bool,
     submit: CommitSubmit,
     lease: Option<WriterLease>,
     lock_table: SharedLockTable,
@@ -1669,6 +1676,88 @@ impl Transaction {
     /// fresh autocommit non-READ-COMMITTED batches).
     pub fn set_suppress_statement_undo(&mut self, suppress: bool) {
         self.suppress_statement_undo = suppress;
+    }
+
+    /// Fork a write overlay over this transaction's snapshot and committed
+    /// work, for nested work that cannot borrow the owning transaction mutably
+    /// (a stored function called from a query). The branch keeps the owner's
+    /// transaction identity, lock table and snapshot; its writes belong to the
+    /// owner only when [`Self::merge_branch`] is called. Dropping it without a
+    /// merge leaves the owner untouched.
+    pub fn branch(&self) -> Transaction {
+        Transaction {
+            txn_id: self.txn_id,
+            ctx: TxnContext {
+                snapshot_seq: self.ctx.snapshot_seq,
+                snapshot: self.ctx.snapshot.clone(),
+                write_buf: Arc::clone(&self.ctx.write_buf),
+                conflict_keys: Vec::new(),
+                savepoints: Vec::new(),
+                lock_log: Vec::new(),
+                relations: Vec::new(),
+                overtaken: false,
+            },
+            branch_base: Some(Arc::clone(&self.ctx.write_buf)),
+            branch_dirty: false,
+            submit: self.submit.clone(),
+            lease: None,
+            lock_table: self.lock_table.clone(),
+            // The owner releases the shared locks; the branch never commits.
+            finished: true,
+            suppress_statement_undo: false,
+            cancel: self.cancel.clone(),
+            lock_wait: self.lock_wait,
+        }
+    }
+
+    /// Take back the writes, conflict keys and lock acquisitions of a branch
+    /// without touching the owner transaction.
+    pub fn discard(mut self) {
+        for (key, prev) in self.ctx.lock_log.drain(..).rev() {
+            self.lock_table.restore(self.txn_id, &key, prev);
+        }
+        self.ctx.conflict_keys.clear();
+        self.ctx.savepoints.clear();
+        self.ctx.write_buf = Arc::clone(empty_write_buf());
+    }
+
+    /// Apply everything `branch` changed to this transaction, recording it in
+    /// the owner's current savepoint frame so statement undo still works.
+    pub fn merge_branch(&mut self, mut branch: Transaction) -> Result<(), DbError> {
+        if branch.txn_id != self.txn_id {
+            return Err(DbError::Internal(
+                "cannot merge a branch of another transaction".into(),
+            ));
+        }
+        if branch.branch_dirty {
+            let base = branch
+                .branch_base
+                .take()
+                .unwrap_or_else(|| Arc::clone(&branch.ctx.write_buf));
+            let branch_overlay = Arc::unwrap_or_clone(std::mem::take(&mut branch.ctx.write_buf));
+            for (partition, ops) in branch_overlay {
+                let base_part = base.get(&partition);
+                for (key, op) in ops {
+                    if base_part.and_then(|part| part.get(&key)) == Some(&op) {
+                        continue;
+                    }
+                    match op {
+                        WriteOp::Put(value) => self.put(partition, key, value),
+                        WriteOp::Delete => self.delete(partition, key),
+                    }
+                }
+            }
+        }
+        for key in std::mem::take(&mut branch.ctx.conflict_keys) {
+            if !self.ctx.conflict_keys.contains(&key) {
+                self.ctx.conflict_keys.push(key);
+            }
+        }
+        self.ctx.lock_log.append(&mut branch.ctx.lock_log);
+        if branch.ctx.overtaken {
+            self.ctx.overtaken = true;
+        }
+        Ok(())
     }
 
     /// Zero-copy existence check through the overlay-then-snapshot resolution order.
@@ -2009,6 +2098,7 @@ impl Transaction {
     pub fn put(&mut self, partition: PartitionId, key: Vec<u8>, value: Vec<u8>) {
         stage::count(Counter::KeyBytes, key.len() as u64);
         self.record_undo(partition, &key);
+        self.branch_dirty = true;
         Arc::make_mut(&mut self.ctx.write_buf)
             .entry(partition)
             .or_default()
@@ -2018,6 +2108,7 @@ impl Transaction {
     pub fn delete(&mut self, partition: PartitionId, key: Vec<u8>) {
         stage::count(Counter::KeyBytes, key.len() as u64);
         self.record_undo(partition, &key);
+        self.branch_dirty = true;
         Arc::make_mut(&mut self.ctx.write_buf)
             .entry(partition)
             .or_default()

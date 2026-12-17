@@ -729,6 +729,7 @@ pub fn compile(
     definition: &Definition,
     qualified: &str,
     compiler: &dyn StatementCompiler,
+    columns: Option<&[trixdb_catalog::ColumnDef]>,
 ) -> Result<CompiledRoutine, DbError> {
     let kind = match (&definition.kind, &definition.header) {
         (ProgramUnitKind::Procedure, _) => Kind::Procedure,
@@ -763,6 +764,7 @@ pub fn compile(
     }
     let lexemes = lex(&definition.body, compiler.modes())?;
     let mut parser = BodyParser::new(Cursor::new(&definition.body, &lexemes), compiler, kind);
+    parser.set_row_columns(columns);
     let parameters = declared
         .into_iter()
         .map(|(mode, name, local)| {

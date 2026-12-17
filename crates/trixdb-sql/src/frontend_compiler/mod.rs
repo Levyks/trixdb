@@ -191,6 +191,8 @@ pub struct ReadContext<'a, 't> {
     /// Dynamic session values captured once at the statement boundary.
     /// `None` captures from `config` at instantiation.
     pub slots: Option<&'a trixdb_ir::RuntimeSlotFrame>,
+    /// Engine service for MySQL stored functions that change data.
+    pub routine_host: Option<std::sync::Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
 }
 
 /// One `FOR UPDATE` or `FOR SHARE` clause.
@@ -245,6 +247,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             virtual_relation: crate::sysrel::open_relation,
             subquery_runner: crate::subquery_runner::build_subquery_runner,
             slots: None,
+            routine_host: None,
         }
     }
 
@@ -274,6 +277,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: ctx.for_update.clone(),
             slots: ctx.slots,
+            routine_host: ctx.routine_host.clone(),
             ..Self::new(
                 ctx.txn,
                 ctx.frozen,
@@ -363,6 +367,7 @@ impl<'a, 't> ReadContext<'a, 't> {
             virtual_relation: self.virtual_relation,
             subquery_runner: self.subquery_runner,
             slots: self.slots,
+            routine_host: self.routine_host.clone(),
         }
     }
 }

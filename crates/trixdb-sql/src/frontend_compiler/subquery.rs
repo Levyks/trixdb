@@ -174,6 +174,7 @@ fn probe_context<'a, 't>(
         virtual_relation: ctx.virtual_relation,
         subquery_runner: ctx.subquery_runner,
         cte_rows: ctx.cte_rows,
+        routine_host: ctx.routine_host.clone(),
         ..ReadContext::new(
             ctx.txn,
             ctx.frozen,

@@ -193,6 +193,7 @@ impl StatementEnv<'_> {
                 BindInputs::new(binds, layout),
                 sequences,
                 effect,
+                &program.validity,
             ),
             Command::Schema(command) => {
                 let receipt = crate::schema::execute(txn, &self.schema_env(), command)?;
@@ -234,6 +235,7 @@ impl StatementEnv<'_> {
         layout: &'q BindLayout,
         binds: &'q [Value],
         for_update: Option<ForUpdateRuntime>,
+        routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
     ) -> QueryContext<'q> {
         QueryContext {
             txn,
@@ -250,6 +252,7 @@ impl StatementEnv<'_> {
             for_update,
             rights: as_plan_rights(Arc::clone(&self.rights)),
             slots: Some(self.slots),
+            routine_host,
         }
     }
 
@@ -262,13 +265,72 @@ impl StatementEnv<'_> {
         binds: &[Value],
         sequences: &mut SequenceCurrval,
     ) -> Result<Output, DbError> {
+        let routing = program.may_call_mysql_routine().then(|| {
+            Arc::new(crate::triggers::StatementFunctionService::new(
+                self,
+                txn,
+                validity,
+                sequences.series,
+            ))
+        });
+        let routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>> = routing
+            .as_ref()
+            .map(|service| Arc::clone(service) as Arc<dyn trixdb_compiler_port::QueryRoutineHost>);
+        let result = self.query_result(
+            txn,
+            program,
+            validity,
+            layout,
+            binds,
+            sequences,
+            routine_host,
+        );
+        let Some(service) = routing else {
+            return result;
+        };
+        match result {
+            Ok(output) => match output.materialize() {
+                Ok(output) => {
+                    service.finish(txn, true)?;
+                    Ok(output)
+                }
+                Err(error) => {
+                    let _ = service.finish(txn, false);
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                let _ = service.finish(txn, false);
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_result(
+        &self,
+        txn: &mut Transaction,
+        program: &dyn QueryProgram,
+        validity: &Validity,
+        layout: &BindLayout,
+        binds: &[Value],
+        sequences: &mut SequenceCurrval,
+        routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
+    ) -> Result<Output, DbError> {
         let Some(wait_secs) = program.row_locks() else {
             let own = FrozenReadView::capture(txn);
             let frozen = Arc::new(match self.view {
                 Some(view) => own.over(view),
                 None => own,
             });
-            let output = program.open(&self.query_context(txn, &frozen, layout, binds, None))?;
+            let output = program.open(&self.query_context(
+                txn,
+                &frozen,
+                layout,
+                binds,
+                None,
+                routine_host,
+            ))?;
             return self.finish_query(output, sequences);
         };
         // A row lock also announces a writer, so `LOCK TABLE` excludes it.
@@ -305,7 +367,7 @@ impl StatementEnv<'_> {
         let frozen = Arc::new(FrozenReadView::capture(txn));
         // Every selected row is locked before the first one is returned.
         let locked = program
-            .open(&self.query_context(txn, &frozen, layout, binds, Some(for_update)))
+            .open(&self.query_context(txn, &frozen, layout, binds, Some(for_update), routine_host))
             .and_then(|output| self.finish_query(output, sequences))
             .and_then(Output::materialize);
         match locked {
@@ -358,6 +420,7 @@ impl StatementEnv<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mutate(
         &self,
         txn: &mut Transaction,
@@ -366,6 +429,53 @@ impl StatementEnv<'_> {
         inputs: BindInputs<'_>,
         sequences: &mut SequenceCurrval,
         effect: &mut Effect,
+        validity: &Validity,
+    ) -> Result<Output, DbError> {
+        let routing = (self.config.dialect == trixdb_core::Dialect::MySql).then(|| {
+            Arc::new(crate::triggers::StatementFunctionService::new(
+                self,
+                txn,
+                validity,
+                sequences.series,
+            ))
+        });
+        let routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>> = routing
+            .as_ref()
+            .map(|service| Arc::clone(service) as Arc<dyn trixdb_compiler_port::QueryRoutineHost>);
+        let result = self.mutate_result(
+            txn,
+            mutation,
+            compiled,
+            inputs,
+            sequences,
+            effect,
+            routine_host,
+        );
+        let Some(service) = routing else {
+            return result;
+        };
+        match result {
+            Ok(output) => {
+                service.finish(txn, true)?;
+                Ok(output)
+            }
+            Err(error) => {
+                let _ = service.finish(txn, false);
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mutate_result(
+        &self,
+        txn: &mut Transaction,
+        mutation: &Mutation,
+        compiled: &CompiledSlot,
+        inputs: BindInputs<'_>,
+        sequences: &mut SequenceCurrval,
+        effect: &mut Effect,
+        routine_host: Option<Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
     ) -> Result<Output, DbError> {
         // What does not fit is an error in a strict mode, for the rows read and
         // for the rows written.
@@ -405,6 +515,7 @@ impl StatementEnv<'_> {
             slots: self.slots,
             returning: returned.as_ref(),
             returning_schema: &returning_schema,
+            routine_host,
         };
         use crate::dml;
         let (table, counts) = match mutation {
