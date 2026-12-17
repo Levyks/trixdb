@@ -3653,6 +3653,7 @@ name = "trixdb"
 version = "0.1.0"
 dependencies = [
  "trixdb-core",
+ "trixdb-engine",
  "trixdb-server-tns",
  "trixdb-sql",
 ]
@@ -3697,6 +3698,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-compiler-port"
+version = "0.1.0"
+dependencies = [
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-executor",
+ "trixdb-ir",
+ "trixdb-storage",
+]
+
+[[package]]
 name = "trixdb-core"
 version = "0.1.0"
 dependencies = [
@@ -3713,6 +3725,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser 0.62.0",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-frontend-support",
  "trixdb-ir",
@@ -3724,6 +3737,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser 0.62.0",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-frontend-support",
  "trixdb-ir",
@@ -3746,11 +3760,9 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
- "trixdb-dialect-mysql",
- "trixdb-dialect-oracle",
  "trixdb-executor",
- "trixdb-frontend-support",
  "trixdb-ir",
  "trixdb-planner",
  "trixdb-rowstore",
@@ -3775,6 +3787,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser 0.62.0",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-ir",
 ]
@@ -3822,6 +3835,7 @@ dependencies = [
  "tokio",
  "tracing",
  "trixdb-core",
+ "trixdb-engine",
  "trixdb-sql",
 ]
 
@@ -3829,20 +3843,9 @@ dependencies = [
 name = "trixdb-sql"
 version = "0.1.0"
 dependencies = [
- "bytes",
- "chrono",
- "getrandom 0.2.17",
- "pbkdf2",
- "postcard",
- "rand 0.8.8",
- "regex",
- "serde",
- "sha1",
- "sha2",
  "sqlparser 0.62.0",
- "thiserror 2.0.21",
- "tracing",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-dialect-mysql",
  "trixdb-dialect-oracle",

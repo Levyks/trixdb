@@ -164,6 +164,7 @@ impl TrixdbEngine {
             retention_janitor_interval: None,
             unique_build_budget: 1_000_000,
             redb_durability: durability,
+            ..Default::default()
         };
         let db = if memory {
             trixdb::Database::in_memory_with_options(options)

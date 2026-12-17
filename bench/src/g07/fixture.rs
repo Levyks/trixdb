@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Result, anyhow, bail, ensure};
 use tempfile::TempDir;
 use trixdb_core::{Row, Value};
-use trixdb_sql::{Engine, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig};
+use trixdb_sql::{Engine, EngineExt as _, EngineOptions, IsolationLevel, Outcome, Session, SessionConfig};
 use trixdb_storage::RedbDurability;
 
 use crate::data::*;

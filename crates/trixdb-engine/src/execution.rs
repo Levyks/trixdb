@@ -719,8 +719,8 @@ impl Session {
             &authorized.rights,
             &self.core.instrumentation,
         );
-        if inherited.is_none() {
-            if authorized.rights.rights.is_restricted() {
+        if inherited.is_none()
+            && authorized.rights.rights.is_restricted() {
                 let resolved;
                 let plan = match &known {
                     Some(program) => &program.access,
@@ -735,7 +735,6 @@ impl Session {
                     plan,
                 )?;
             }
-        }
         let program = match known {
             Some(program) => program,
             None => {

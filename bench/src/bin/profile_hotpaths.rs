@@ -12,11 +12,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use trixdb_core::Value;
-use trixdb_engine::{
-    Engine, EngineOptions, Outcome, Session, SessionConfig,
-    prepared::Prepared,
-    session::{reset_stmt_section_times, stmt_section_times},
-};
+use trixdb_core::stage;
+use trixdb_sql::{Engine, EngineExt as _, EngineOptions, Outcome, Prepared, Session, SessionConfig};
 use trixdb_storage::{RedbDurability, profile};
 
 // ---------- Exact allocation counter (disabled during wall timing) ----------
@@ -541,7 +538,7 @@ fn profile_backend(label: &str, engine: &Engine, cases: &[Case]) -> Result<()> {
         }
 
         // Timed run + phase breakdown (allocator instrumentation OFF).
-        reset_stmt_section_times();
+        stage::reset();
         let _ = profile::take();
         let stats_before = session.plan_stats();
 
@@ -552,7 +549,7 @@ fn profile_backend(label: &str, engine: &Engine, cases: &[Case]) -> Result<()> {
             total_rows += run_op(&mut session, &mut prepared, &case.ops[op_idx])?;
         }
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
-        let sec = stmt_section_times();
+        let sec = stage::stages();
         let prof = profile::take();
         let stats_after = session.plan_stats();
 
@@ -627,10 +624,10 @@ fn print_report(
     case: &Case,
     total_rows: usize,
     elapsed_ns: u64,
-    sec: &trixdb_engine::session::StmtSectionTimes,
+    sec: &[(stage::Stage, u64, u64)],
     prof: &[(profile::Phase, u64, u64)],
-    sb: &trixdb_engine::PlanStatsSnapshot,
-    sa: &trixdb_engine::PlanStatsSnapshot,
+    sb: &trixdb_sql::PlanStatsSnapshot,
+    sa: &trixdb_sql::PlanStatsSnapshot,
     allocs: u64,
     reallocs: u64,
     bytes: u64,
@@ -638,20 +635,19 @@ fn print_report(
 ) {
     let n = case.iters as f64;
     let total_us = (elapsed_ns as f64 / 1000.0) / n;
-    let entry_us = (sec.entry_nanos as f64 / 1000.0) / n;
-    let exec_us = (sec.exec_nanos as f64 / 1000.0) / n;
-    let close_us = (sec.close_nanos as f64 / 1000.0) / n;
-    let cursor_pull_us = (total_us - exec_us - close_us).max(0.0);
     let rows_per_op = total_rows as f64 / n;
 
     println!(
         "\n--- {:<30} ({:.1} rows/op, {:.2} us/op total) ---",
         case.name, rows_per_op, total_us
     );
-    println!(
-        "  sections/op : entry={:.2} us | exec={:.2} us | close={:.2} us | cursor_or_post={:.2} us",
-        entry_us, exec_us, close_us, cursor_pull_us
-    );
+    for (stage, nanos, calls) in sec.iter().filter(|(_, _, calls)| *calls > 0) {
+        println!(
+            "  stage/op    : {stage:?}={:.2} us ({:.1}/op)",
+            (*nanos as f64 / 1000.0) / n,
+            *calls as f64 / n
+        );
+    }
     println!(
         "  allocs/op   : {:.1} allocs, {:.1} reallocs, {:.0} bytes ({} sample ops)",
         allocs as f64 / alloc_iters as f64,

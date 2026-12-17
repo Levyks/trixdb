@@ -1,8 +1,9 @@
 //! Isolate per-probe cost components: LazyScan construction vs first pull.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();

@@ -4,9 +4,10 @@
 //! scanned the entire right table; after it, each distinct key is a point
 //! probe.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();

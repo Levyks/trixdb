@@ -217,7 +217,7 @@ struct Inserted {
 enum InsertRows {
     /// A `VALUES` list, read from the statement.
     Values(Arc<ParsedStatement>),
-    Query(SqlSourceQuery),
+    Query(Box<SqlSourceQuery>),
 }
 
 impl Inserted {
@@ -245,7 +245,10 @@ impl Inserted {
             Some(source) if matches!(source.body.as_ref(), SetExpr::Values(_)) => {
                 InsertRows::Values(Arc::clone(parsed))
             }
-            Some(source) => InsertRows::Query(SqlSourceQuery::new((**source).clone(), config)),
+            Some(source) => InsertRows::Query(Box::new(SqlSourceQuery::new(
+                (**source).clone(),
+                config,
+            ))),
         };
         Ok(Self {
             view,

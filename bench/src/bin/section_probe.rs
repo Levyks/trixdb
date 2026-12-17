@@ -1,6 +1,7 @@
-//! Statement section attribution using the built-in counters.
-use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+//! Where a prepared point read spends its time, by stage. Stages nest, so the
+//! lines are not additive. Needs `--features instrument`.
+use trixdb_core::{Value, stage};
+use trixdb_sql::{Engine, EngineExt as _, SessionConfig};
 
 #[tokio::main]
 async fn main() {
@@ -14,21 +15,21 @@ async fn main() {
     let q = s.prepare("SELECT id, v FROM pt WHERE id = ?").unwrap();
     for _ in 0..100 { let r = s.execute_prepared(&q, &[Value::Int64(50)]).unwrap(); drop(r); }
 
-    trixdb_engine::session::reset_stmt_section_times();
+    stage::reset();
     let wall = std::time::Instant::now();
     let n = 5000u64;
     for _ in 0..n {
         let r = s.execute_prepared(&q, &[Value::Int64(50)]).unwrap();
-        if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome {
+        if let trixdb_sql::Outcome::Rows(rows) = r.outcome {
             std::hint::black_box(rows.into_rows().unwrap().len());
         }
     }
     let elapsed = wall.elapsed();
-    let t = trixdb_engine::session::stmt_section_times();
-    println!("wall:     {:.2}us/op ({} stmts)", elapsed.as_micros() as f64 / n as f64, t.statements);
-    println!("entry:    {:.2}us/op", t.entry_nanos as f64 / t.statements as f64 / 1000.0);
-    println!("exec:     {:.2}us/op  (plan+execute inside execute_statement)", t.exec_nanos as f64 / t.statements as f64 / 1000.0);
-    println!("close:    {:.2}us/op", t.close_nanos as f64 / t.statements as f64 / 1000.0);
-    let accounted = (t.entry_nanos + t.exec_nanos + t.close_nanos) as f64 / t.statements as f64 / 1000.0;
-    println!("accounted: {:.2}us/op", accounted);
+    let per_op = |nanos: u64| nanos as f64 / n as f64 / 1000.0;
+    println!("wall:     {:.2}us/op ({n} stmts)", elapsed.as_micros() as f64 / n as f64);
+    for (stage, nanos, calls) in stage::stages() {
+        if calls > 0 {
+            println!("{stage:?}: {:.2}us/op ({calls} calls)", per_op(nanos));
+        }
+    }
 }

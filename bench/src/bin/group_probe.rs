@@ -1,8 +1,9 @@
 //! Focused grouped-aggregate probe: 5000 rows, GROUP BY integer column.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
     {

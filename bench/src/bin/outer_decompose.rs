@@ -1,8 +1,9 @@
 //! Decompose outer-side join costs with query variants.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -30,9 +31,9 @@ fn main() {
         // prepared re-execution of q1/q4: isolates planning cost
         for (name, sql) in [("q1p", "SELECT COUNT(*) FROM bench_accounts WHERE branch = ?"), ("q4p", "SELECT COUNT(*) FROM bench_accounts a JOIN bench_audit t ON t.account_id = a.id WHERE a.branch = ?")] {
             let prepared = session.prepare(sql).unwrap();
-            async fn run_once(session: &mut trixdb_engine::Session, prepared: &trixdb_engine::prepared::Prepared) {
+            async fn run_once(session: &mut trixdb_engine::Session, prepared: &trixdb_sql::Prepared) {
                 let execution = session.execute_prepared(prepared, &[Value::Int64(7)]).unwrap();
-                let trixdb_engine::prepared::Outcome::Rows(mut cursor) = execution.outcome else { panic!() };
+                let trixdb_sql::Outcome::Rows(mut cursor) = execution.outcome else { panic!() };
                 let _ = cursor.fetch(1000, 1 << 20).unwrap();
             }
             for _ in 0..5 { run_once(&mut session, &prepared).await; }

@@ -91,7 +91,7 @@ impl Compiler for SqlCompiler {
                 let expr = frontend_ops(creation.dialect)
                     .parse_scalar_expression(sql)
                     .map_err(prepare_fault)?;
-                bind_row(&expr, table, creation)
+                bind_row(&expr, table, creation).map_err(prepare_fault)
             }
             DefinitionRole::Default {
                 caller,
@@ -125,7 +125,7 @@ impl Compiler for SqlCompiler {
         let expr = frontend_ops(creation.dialect)
             .cached_expression(catalog, key, sql)
             .map_err(prepare_fault)?;
-        bind_row(&expr, table, creation)
+        bind_row(&expr, table, creation).map_err(prepare_fault)
     }
 
     fn compile_column_default(
@@ -178,11 +178,10 @@ fn bind_row(
     expr: &sqlparser::ast::Expr,
     table: &TableDef,
     creation: &CreationContext,
-) -> Result<BoundExpr, Fault> {
+) -> Result<BoundExpr, DbError> {
     let config = creation_binding(creation);
     Binder::new(&[], &config, config.frontend(), BindLayout::empty())
         .bind(expr, &table.scope(None))
-        .map_err(prepare_fault)
 }
 
 /// The binding of a column default: the definition's language and schema with

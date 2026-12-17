@@ -1,6 +1,7 @@
 //! Isolate storage-layer scan initialization cost: repeated empty-range
 //! scan_visit calls through a frozen read view, no SQL machinery at all.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_engine::Engine;
 

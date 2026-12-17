@@ -227,4 +227,3 @@ fn timestamp_excess_fraction_is_rejected() {
 }
 
 
-use trixdb_sql::EngineExt as _;

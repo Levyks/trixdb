@@ -1,8 +1,9 @@
 //! Covering probe correctness + performance smoke test with exact types.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, Outcome, SessionConfig};
+use trixdb_sql::{Engine, Outcome, SessionConfig};
 
 fn main() {
     #[allow(unused_variables)]

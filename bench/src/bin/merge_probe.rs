@@ -1,9 +1,10 @@
 //! Measure the forced merge join against the default indexed nested loop
 //! on the motivating query shape — the J3/J4 evidence probe.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();

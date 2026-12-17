@@ -2,11 +2,12 @@
 //! queries and point inserts. The comparison decides how much headroom the
 //! deep operator-tree caching refactor can actually win back.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 
 use anyhow::Result;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -4,9 +4,10 @@
 //!
 //!     python -B review/roadmap/check.py bench 900 run --release --bin partition_load_probe -- [rows]
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, EngineOptions, SessionConfig};
+use trixdb_sql::{Engine, EngineOptions, SessionConfig};
 use trixdb_storage::{RedbDurability, commit_metrics, reset_commit_metrics};
 
 const DAY: i64 = 86_400_000_000;

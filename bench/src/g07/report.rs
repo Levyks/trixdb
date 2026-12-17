@@ -144,7 +144,7 @@ pub struct Counters {
     pub plan: Option<PlanDelta>,
     /// `trixdb_storage::profile::take()` (join-profile feature) per measuring thread.
     pub storage_profile: Option<Vec<PhaseTotal>>,
-    /// Statement section timers of the measuring thread(s) (`test-support`).
+    /// Statement section timers of samples taken before `stages` replaced them.
     pub stmt_sections: Option<StmtSections>,
     /// Process-wide stage spans of the timed region (`stage-profile`). Stages nest.
     #[serde(default, skip_serializing_if = "Option::is_none")]

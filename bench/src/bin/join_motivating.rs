@@ -4,9 +4,10 @@
 //! signal. Fixture: 5,000 accounts over 100 branches, audit population as
 //! parameter.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
     let audit_rows: i64 = std::env::args()

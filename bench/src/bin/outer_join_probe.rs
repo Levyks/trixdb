@@ -1,8 +1,9 @@
 //! Baseline: outer-join shapes the legacy scan-restriction path optimized.
 //! Small left, large indexed right — LEFT JOIN semantics.
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
     for (left_rows, right_rows) in [(10i64, 50_000i64), (500, 50_000)] {

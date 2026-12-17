@@ -13,6 +13,7 @@ fn main() -> Result<()> {
         } else {
             trixdb_storage::RedbDurability::Immediate
         },
+            ..Default::default()
     };
     let _tempdir;
     let db = if mode == "file" || mode == "file-volatile" {
@@ -30,17 +31,17 @@ fn main() -> Result<()> {
 
     timeit("parse point select", 20_000, |_| {
         black_box(
-            trixdb_engine::parser::parse_statement(point_sql, trixdb_core::Dialect::Oracle).unwrap(),
+            trixdb_sql::planner::ParsedText::parse(point_sql, trixdb_core::Dialect::Oracle).unwrap(),
         );
     });
     timeit("parse insert", 20_000, |_| {
         black_box(
-            trixdb_engine::parser::parse_statement(insert_sql, trixdb_core::Dialect::Oracle).unwrap(),
+            trixdb_sql::planner::ParsedText::parse(insert_sql, trixdb_core::Dialect::Oracle).unwrap(),
         );
     });
     timeit("parse update", 20_000, |_| {
         black_box(
-            trixdb_engine::parser::parse_statement(update_sql, trixdb_core::Dialect::Oracle).unwrap(),
+            trixdb_sql::planner::ParsedText::parse(update_sql, trixdb_core::Dialect::Oracle).unwrap(),
         );
     });
 

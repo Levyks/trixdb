@@ -163,17 +163,17 @@ fn settle(out: &mut Vec<ExprNode>, start: usize) {
             }
         };
         match &out[root].op {
-            Op::Binary { left, op, right }
-                if matches!(
-                    op,
+            Op::Binary {
+                left,
+                op:
                     BinaryOp::Eq
-                        | BinaryOp::NotEq
-                        | BinaryOp::Lt
-                        | BinaryOp::LtEq
-                        | BinaryOp::Gt
-                        | BinaryOp::GtEq
-                ) =>
-            {
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq,
+                right,
+            } => {
                 respell(*left, *right);
                 respell(*right, *left);
             }

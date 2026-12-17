@@ -1,9 +1,10 @@
 //! Deterministic evidence: count scan_visit invocations per join execution.
 //! Noise-free proof of per-probe scan elimination.
 
+use trixdb_sql::EngineExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 static SCAN_VISITS: AtomicU64 = AtomicU64::new(0);
 

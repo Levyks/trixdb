@@ -1,7 +1,8 @@
 //! Per-row insert cost decomposition with the harness table shape.
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 const DDL: &str = "CREATE TABLE bench_accounts (id NUMBER PRIMARY KEY, branch NUMBER NOT NULL, balance_cents NUMBER NOT NULL, name VARCHAR(40) NOT NULL)";
 const INS: &str = "INSERT INTO bench_accounts(id, branch, balance_cents, name) VALUES (?, ?, ?, ?)";

@@ -1,8 +1,9 @@
 //! Isolate the covering count scan cost with stats.
 
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 fn main() {
     let engine = Engine::in_memory().unwrap();

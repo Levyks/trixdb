@@ -1,7 +1,8 @@
 //! Decompose the fixed per-statement cost of a point select.
+use trixdb_sql::EngineExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_engine::{Engine, SessionConfig};
+use trixdb_sql::{Engine, SessionConfig};
 
 #[tokio::main]
 async fn main() {
@@ -21,7 +22,7 @@ async fn main() {
     let start = Instant::now();
     for i in 1..=n {
         let r = s.execute_prepared(&q, &[Value::Int64(((i % 4900) + 1) as i64)]).unwrap();
-        if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome {
+        if let trixdb_sql::Outcome::Rows(rows) = r.outcome {
             std::hint::black_box(rows.into_rows().unwrap().len());
         }
     }
@@ -33,7 +34,7 @@ async fn main() {
     let start = Instant::now();
     for i in 1..=n {
         let r = s.execute_prepared(&qf, &[Value::Int64(((i % 4900) + 1) as i64)]).unwrap();
-        if let trixdb_engine::prepared::Outcome::Rows(rows) = r.outcome {
+        if let trixdb_sql::Outcome::Rows(rows) = r.outcome {
             std::hint::black_box(rows.into_rows().unwrap().len());
         }
     }

@@ -596,7 +596,7 @@ pub fn to_sample(d: Descriptor, r: RunResult) -> Sample {
         Some(a)
     });
     if stmt.is_none() {
-        unavailable.insert("counters.stmt_sections".into(), "layer does not run through a Session".into());
+        unavailable.insert("counters.stmt_sections".into(), "superseded by counters.stages (stage-profile)".into());
     }
     let profile = {
         let mut totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();

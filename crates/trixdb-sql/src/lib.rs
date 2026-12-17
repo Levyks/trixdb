@@ -31,6 +31,35 @@ mod view_write;
 /// Planning entry points for tools that plan a query without a session.
 pub mod planner {
     pub use crate::frontend_compiler::{ReadContext, plan_query};
+
+    /// One parsed statement, without its syntax tree.
+    pub struct ParsedText(crate::parser::ParsedStatement);
+
+    impl ParsedText {
+        pub fn parse(
+            sql: &str,
+            dialect: trixdb_core::Dialect,
+        ) -> Result<Self, trixdb_core::DbError> {
+            crate::parser::parse_statement(sql, dialect).map(Self)
+        }
+
+        pub fn layout(&self) -> &trixdb_compiler_port::BindLayout {
+            &self.0.bind_layout
+        }
+
+        /// Plan the statement, which has to be a query.
+        pub fn plan(
+            &self,
+            ctx: &ReadContext<'_, '_>,
+        ) -> Result<trixdb_executor::PlannedQuery, trixdb_core::DbError> {
+            match &self.0.statement {
+                sqlparser::ast::Statement::Query(query) => plan_query(query, ctx),
+                _ => Err(trixdb_core::DbError::Unsupported(
+                    "only a query can be planned".into(),
+                )),
+            }
+        }
+    }
 }
 
 pub use classify::{GuardSqlClass, classify_for_guard, enforce_guard_sql};
@@ -48,20 +77,20 @@ pub use trixdb_core::cancel::{Cancel, CancelHandle, CancelSignal};
 pub use trixdb_core::{IsolationLevel, Scope, ScopeId, TxnState};
 pub use trixdb_engine::{
     AuthenticatedIdentity, BatchFailure, BatchMode, BindKind, BoundParam, ChunkedBatch,
-    ContextFingerprint, CursorCell, Description, DevCredentials, Engine, EngineOptions, Execution, FetchLimits, FetchedBatch,
-    LanguageState, ListenerAuth, LoginTicket, MutationResult, Outcome, OwnedRowIter,
-    ParameterMeta, Prepared, PrincipalLease, QueryCursor, ResultColumn, Session, SessionConfig,
-    SessionStatus, SpillPolicy, StatementKind, StatementRef, SweepReport, VarValue,
+    ContextFingerprint, CursorCell, Description, DevCredentials, Engine, EngineOptions, Execution,
+    FetchLimits, FetchedBatch, LanguageState, ListenerAuth, LoginTicket, MutationResult, Outcome,
+    OwnedRowIter, ParameterMeta, Prepared, PrincipalLease, QueryCursor, ResultColumn, Session,
+    SessionConfig, SessionStatus, SpillPolicy, StatementKind, StatementRef, SweepReport, VarValue,
     is_literal_loopback, upgrade_database_catalog, validate_bound_params, validate_listener_bind,
     value_cost,
-};
-#[cfg(feature = "redb")]
-pub use trixdb_engine::{
-    inspect_database_directory, migrate_database_layout, upgrade_database_directory,
 };
 pub use trixdb_engine::{
     access, admission, auth, config, constraints, db_upgrade, dml, password, prepared, rights,
     rowstore, session, trigger, upsert,
+};
+#[cfg(feature = "redb")]
+pub use trixdb_engine::{
+    inspect_database_directory, migrate_database_layout, upgrade_database_directory,
 };
 pub use trixdb_frontend_support::bind::{BindLabel, BindLayout};
 pub use trixdb_ir as ir;
@@ -148,10 +177,7 @@ pub mod oracle {
         crate::dialect::oracle::diagnose(error, context, &Default::default())
     }
 
-    pub fn render(
-        fault: &trixdb_core::Fault,
-        _profile: &OracleProfile,
-    ) -> trixdb_core::Diagnostic {
+    pub fn render(fault: &trixdb_core::Fault, _profile: &OracleProfile) -> trixdb_core::Diagnostic {
         crate::dialect::oracle::render(fault, &Default::default())
     }
 
@@ -180,10 +206,7 @@ pub mod mysql {
         crate::dialect::mysql::diagnose(error, context, &Default::default())
     }
 
-    pub fn render(
-        fault: &trixdb_core::Fault,
-        _profile: &MysqlProfile,
-    ) -> trixdb_core::Diagnostic {
+    pub fn render(fault: &trixdb_core::Fault, _profile: &MysqlProfile) -> trixdb_core::Diagnostic {
         crate::dialect::mysql::render(fault, &Default::default())
     }
 

@@ -4,11 +4,12 @@
 //! binary quantifies how that scales at 1/10/100/1000 files under point and
 //! pruned reads. The numbers feed the ledger; they are not a pass/fail gate.
 
+use trixdb_sql::EngineExt as _;
 use std::hint::black_box;
 use std::time::Instant;
 
 use anyhow::Result;
-use trixdb_engine::{Outcome, SessionConfig};
+use trixdb_sql::{Outcome, SessionConfig};
 
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()

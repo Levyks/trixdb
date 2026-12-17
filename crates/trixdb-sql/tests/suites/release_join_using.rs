@@ -225,4 +225,3 @@ fn multi_key_using_coalesces_each_key() {
 }
 
 
-use trixdb_sql::EngineExt as _;

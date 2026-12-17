@@ -31,7 +31,7 @@ use crate::execution::Call;
 use crate::prepared::validate_bind_arguments;
 use crate::result::{Execution, Outcome};
 use crate::rights::{EffectiveRights, FunctionOutput, NameScope, RightsSubject};
-use crate::statement_cache::{CacheStats, ParseLanguage, StatementCache};
+use crate::statement_cache::{CacheStats, ParseLanguage, Resolved, StatementCache};
 use crate::transaction::{CommitSettlement, TransactionManager};
 
 /// The identity a session was opened for.
@@ -1321,14 +1321,14 @@ impl Session {
         &mut self,
         sql: &str,
         binds: &[Value],
-    ) -> Result<(Arc<Statement>, Option<Arc<[Value]>>), DbError> {
+    ) -> Result<Resolved, DbError> {
         if !self.core.instrumentation.controls.disable_cache {
             let language = ParseLanguage::of(&self.core.language);
             let known = self.statements.borrow_mut().resolve(sql, language);
             if let Some(known) = known {
                 let stats = &self.core.instrumentation.stats;
                 stats.count(&stats.parse_cache_hits, 1);
-                return Ok((known.statement, known.literals));
+                return Ok(known);
             }
             if binds.is_empty()
                 && let Some(normalized) = self.engine.inner.compiler.normalize(
@@ -1347,10 +1347,16 @@ impl Session {
                     &normalized.text,
                     Arc::clone(&literals),
                 );
-                return Ok((statement, Some(literals)));
+                return Ok(Resolved {
+                    statement,
+                    literals: Some(literals),
+                });
             }
         }
-        Ok((self.parse_cached(sql)?, None))
+        Ok(Resolved {
+            statement: self.parse_cached(sql)?,
+            literals: None,
+        })
     }
 }
 
@@ -1376,7 +1382,10 @@ impl Session {
             }
             _ => {}
         }
-        let (statement, literals) = self.resolve_text(sql, binds)?;
+        let Resolved {
+            statement,
+            literals,
+        } = self.resolve_text(sql, binds)?;
         self.execute_statement(&statement, literals.as_deref(), binds)
     }
 
@@ -1386,7 +1395,10 @@ impl Session {
     /// transaction. The cursor is lazy exactly as `execute` cursors are.
     pub fn query(&mut self, sql: &str, binds: &[Value]) -> Result<QueryCursor, DbError> {
         self.begin_request();
-        let (statement, literals) = self.resolve_text(sql, binds)?;
+        let Resolved {
+            statement,
+            literals,
+        } = self.resolve_text(sql, binds)?;
         let returns_rows = statement.class.query
             || matches!(
                 statement.action,

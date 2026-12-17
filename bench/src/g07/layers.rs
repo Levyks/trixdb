@@ -17,15 +17,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use sqlparser::ast::Statement;
 use trixdb_ir::BinaryOp;
 use trixdb_core::Value;
 use trixdb_sql::catalog::{CatalogState, TableDef};
 use trixdb_sql::config::SessionConfig;
 use trixdb_executor::operators::RowBuf;
 use trixdb_ir::expr::BoundExpr;
-use trixdb_sql::parser::parse_statement;
-use trixdb_sql::planner::{ReadContext, plan_query};
+use trixdb_sql::planner::{ParsedText, ReadContext};
 use trixdb_executor::{partitions_for_scan, scan_table_rows};
 use trixdb_planner::access::{choose_access, partition_bounds};
 use trixdb_sql::rowstore::{decode_projected_into, write_row_and_indexes};
@@ -431,7 +429,7 @@ struct PhysicalRead {
     plan: ReadPlan,
     e2e: bool,
     held: Option<(Transaction, Arc<FrozenReadView>)>,
-    parsed: Option<trixdb_sql::parser::ParsedStatement>,
+    parsed: Option<ParsedText>,
     buf: RowBuf,
 }
 
@@ -442,35 +440,19 @@ fn physical_run(
     buf: &mut RowBuf,
     txn: &Transaction,
     frozen: &Arc<FrozenReadView>,
-    parsed: &trixdb_sql::parser::ParsedStatement,
+    parsed: &ParsedText,
     binds: &[Value],
 ) -> Result<OpOut> {
-    let Statement::Query(query) = &parsed.statement else { bail!("not a query") };
-    let ctx = ReadContext {
+    let ctx = ReadContext::new(
         txn,
         frozen,
         catalog,
         config,
-        binds,
-        layout: &parsed.bind_layout,
-        partition_trace: None,
-        explain_only: false,
-        view_path: &[],
-        instr: None,
-        cancel: trixdb_core::cancel::Cancel::never(),
-        subquery_outer: None,
-        outer_used_out: None,
-        storage: None,
-        catalog_pin: None,
-        pending_stat_churn: None,
-        for_update: None,
-        cte_rows: &[],
-        rights: trixdb_sql::rights::RightsContext::trusted(Arc::clone(catalog)),
-        virtual_relation: trixdb_sql::sysrel::open_relation,
-        subquery_runner: trixdb_sql::subquery_runner::build_subquery_runner,
-        slots: None,
-    };
-    let mut planned = plan_query(query, &ctx)?;
+        (binds, parsed.layout()),
+        trixdb_sql::rights::RightsContext::trusted(Arc::clone(catalog)),
+        trixdb_core::cancel::Cancel::never(),
+    );
+    let mut planned = parsed.plan(&ctx)?;
     ensure!(planned.deferred.is_none(), "unexpected deferred projection");
     let mut out = OpOut::default();
     while planned.exec.next_into(buf)? {
@@ -485,7 +467,7 @@ impl Worker for PhysicalRead {
             let txn = self.storage.begin().expect("begin");
             let frozen = Arc::new(FrozenReadView::capture(&txn));
             self.held = Some((txn, frozen));
-            self.parsed = Some(parse_statement(&self.plan.sql, Dialect::Oracle).expect("parse"));
+            self.parsed = Some(ParsedText::parse(&self.plan.sql, Dialect::Oracle).expect("parse"));
         }
     }
     fn op(&mut self, i: usize) -> Result<OpOut> {
@@ -493,7 +475,7 @@ impl Worker for PhysicalRead {
         if self.e2e {
             let txn = self.storage.begin()?;
             let frozen = Arc::new(FrozenReadView::capture(&txn));
-            let parsed = parse_statement(&self.plan.sql, Dialect::Oracle)?;
+            let parsed = ParsedText::parse(&self.plan.sql, Dialect::Oracle)?;
             physical_run(&self.catalog, &self.config, &mut self.buf, &txn, &frozen, &parsed, binds)
         } else {
             let (txn, frozen) = self.held.as_ref().unwrap();
@@ -522,17 +504,10 @@ pub fn physical_read(env: &Env, plan: &ReadPlan, engine: &Engine, config: Sessio
 
 #[cfg(feature = "instrument")]
 pub fn session_extra(session: &Session) -> WorkerExtra {
-    let st = trixdb_sql::session::stmt_section_times();
     let profile = trixdb_storage::profile::take();
     WorkerExtra {
         plan: Some(plan_delta(&session.plan_stats())),
-        stmt: Some(StmtSections {
-            entry_nanos: st.entry_nanos,
-            plan_nanos: st.plan_nanos,
-            exec_nanos: st.exec_nanos,
-            close_nanos: st.close_nanos,
-            statements: st.statements,
-        }),
+        stmt: None,
         profile: (!profile.is_empty())
             .then(|| profile.into_iter().map(|(p, nanos, calls)| PhaseTotal { phase: format!("{p:?}"), nanos, calls }).collect()),
     }
@@ -555,7 +530,6 @@ pub fn session_reset(session: &mut Session) {
     #[cfg(feature = "instrument")]
     {
         session.reset_plan_stats();
-        trixdb_sql::session::reset_stmt_section_times();
     }
     #[cfg(not(feature = "instrument"))]
     let _ = session;
@@ -564,7 +538,7 @@ pub fn session_reset(session: &mut Session) {
 
 struct SessionRead {
     session: Session,
-    prepared: Option<trixdb_sql::prepared::Prepared>,
+    prepared: Option<trixdb_sql::Prepared>,
     plan: ReadPlan,
     streamed: bool,
 }
@@ -876,7 +850,7 @@ impl Worker for RowStoreWrite {
 
 struct SessionWrite {
     session: Session,
-    insert: Option<trixdb_sql::prepared::Prepared>,
+    insert: Option<trixdb_sql::Prepared>,
     sets: Arc<Vec<WriteSet>>,
 }
 impl Worker for SessionWrite {
