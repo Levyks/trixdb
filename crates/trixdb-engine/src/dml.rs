@@ -1190,6 +1190,7 @@ pub fn insert_tracked(
     };
 
     let upsert = compiled.upsert(&frame)?;
+    let row_checks = compiled.checks(&frame)?;
     let returning = match compiled.returning(&frame)? {
         Some(bound) => {
             env.describe_returning_bound(&bound.names, &bound.exprs);
@@ -1251,6 +1252,7 @@ pub fn insert_tracked(
         }
         writer.observe_sequences(sequence_currval);
         writer.before_insert(txn, &mut row, sequence_currval.generated_column())?;
+        check_view_options(&row_checks, &row)?;
         if let Some(upsert) = &upsert {
             let partition =
                 find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
@@ -1302,6 +1304,33 @@ pub fn insert_tracked(
             changed: affected,
         },
     ))
+}
+
+/// Reject a new row that violates a MySQL view's `WITH CHECK OPTION`.
+fn check_view_options(checks: &[ViewRowCheck], row: &[Value]) -> Result<(), DbError> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let image = Row::new(row.to_vec());
+    for check in checks {
+        if check.predicate.eval(&image)?.truthy() != Some(true) {
+            return Err(DbError::Mysql {
+                code: 1369,
+                message: format!("CHECK OPTION failed '{}'", check.view),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Keep candidate rows visible through every underlying view of a MySQL view.
+fn passes_selection_predicates(predicates: &[BoundExpr], row: &Row) -> Result<bool, DbError> {
+    for predicate in predicates {
+        if predicate.eval(row)?.truthy() != Some(true) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// DML statement counts (G17.C): matched rows versus rows actually changed
@@ -1680,6 +1709,8 @@ pub fn update_tracked(
         order_keys,
         returning,
         returning_names,
+        selection_predicates,
+        row_checks,
         ..
     } = &*exprs;
     let has_subqueries = program.captures.is_some();
@@ -1731,8 +1762,8 @@ pub fn update_tracked(
             if !seen_identities.insert((located.partition, located.key.clone())) {
                 continue;
             }
+            let original = Row::new(located.values.clone());
             if let Some(predicate) = predicate {
-                let original = Row::new(located.values.clone());
                 let passed = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, predicate, &original)?,
                     None => predicate.eval(&original)?,
@@ -1740,6 +1771,9 @@ pub fn update_tracked(
                 if passed.truthy() != Some(true) {
                     continue;
                 }
+            }
+            if !passes_selection_predicates(selection_predicates, &original)? {
+                continue;
             }
             candidates.push(located);
         }
@@ -1834,6 +1868,7 @@ pub fn update_tracked(
         if let Some(mysql) = env.mysql() {
             relax_mysql_nulls(&table, &mut new_values, mysql)?;
         }
+        check_view_options(row_checks, &new_values)?;
         writer.observe_sequences(sequence_currval);
         let row_frame = program.ignore.then(|| txn.push_statement_frame());
         let updated = writer.update(
@@ -1915,6 +1950,7 @@ pub fn delete_tracked(
         order_keys,
         returning,
         returning_names,
+        selection_predicates,
         ..
     } = &*exprs;
     let has_subqueries = program.captures.is_some();
@@ -1950,8 +1986,8 @@ pub fn delete_tracked(
             if !seen_identities.insert((located.partition, located.key.clone())) {
                 continue;
             }
+            let row = Row::new(located.values.clone());
             if let Some(predicate) = predicate {
-                let row = Row::new(located.values.clone());
                 let passed = match &mut subq_eval {
                     Some(eval) => eval.eval(txn, predicate, &row)?,
                     None => predicate.eval(&row)?,
@@ -1959,6 +1995,9 @@ pub fn delete_tracked(
                 if passed.truthy() != Some(true) {
                     continue;
                 }
+            }
+            if !passes_selection_predicates(selection_predicates, &row)? {
+                continue;
             }
             candidates.push(located);
         }

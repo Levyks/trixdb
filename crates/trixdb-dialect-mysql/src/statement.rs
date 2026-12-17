@@ -4,6 +4,7 @@
 use sqlparser::ast::{AssignmentTarget, Expr, Insert, Query, SelectItem, SetExpr, Statement};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
+use trixdb_catalog::ViewCheckOption;
 use trixdb_core::DbError;
 
 use crate::command::MysqlCommand;
@@ -24,6 +25,9 @@ pub struct MysqlStatement {
     /// Set for a statement `sqlparser` cannot represent; the tree is then a
     /// placeholder that nothing executes.
     pub command: Option<Box<MysqlCommand>>,
+    /// The trailing `WITH [CASCADED | LOCAL] CHECK OPTION` sqlparser does not
+    /// carry in its `CREATE VIEW` tree.
+    pub view_check_option: Option<ViewCheckOption>,
 }
 
 impl MysqlStatement {
@@ -44,8 +48,61 @@ impl MysqlStatement {
                 }
             },
             command: Some(Box::new(command)),
+            view_check_option: None,
         }
     }
+}
+
+/// Peel MySQL's trailing `WITH [CASCADED | LOCAL] CHECK OPTION` from a
+/// `CREATE VIEW` token stream; sqlparser's `CREATE VIEW` tree has no field for
+/// it and would otherwise reject the suffix as trailing syntax.
+fn extract_view_check_option(tokens: &mut Vec<TokenWithSpan>) -> Option<ViewCheckOption> {
+    let word = |token: &TokenWithSpan| match &token.token {
+        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
+        _ => None,
+    };
+    let significant: Vec<usize> = (0..tokens.len())
+        .filter(|at| {
+            !matches!(
+                tokens[*at].token,
+                Token::Whitespace(_) | Token::EOF
+            )
+        })
+        .collect();
+    let mut end = significant.len();
+    if end > 0 && tokens[significant[end - 1]].token == Token::SemiColon {
+        end -= 1;
+    }
+    let at_word = |index: usize| word(&tokens[significant[index]]);
+    if end < 3
+        || at_word(end - 1).as_deref() != Some("OPTION")
+        || at_word(end - 2).as_deref() != Some("CHECK")
+    {
+        return None;
+    }
+    let (length, option) = if end >= 4
+        && at_word(end - 4).as_deref() == Some("WITH")
+        && at_word(end - 3).as_deref() == Some("CASCADED")
+    {
+        (4, ViewCheckOption::Cascaded)
+    } else if end >= 4
+        && at_word(end - 4).as_deref() == Some("WITH")
+        && at_word(end - 3).as_deref() == Some("LOCAL")
+    {
+        (4, ViewCheckOption::Local)
+    } else if at_word(end - 3).as_deref() == Some("WITH") {
+        (3, ViewCheckOption::Cascaded)
+    } else {
+        return None;
+    };
+    if at_word(0).as_deref() != Some("CREATE")
+        || !(0..end - length).any(|index| at_word(index).as_deref() == Some("VIEW"))
+    {
+        return None;
+    }
+    let start = significant[end - length];
+    tokens.truncate(start);
+    Some(option)
 }
 
 /// Parse `sql` as a single query statement.
@@ -194,6 +251,22 @@ fn rewrite_mysql_tokens(tokens: &mut [TokenWithSpan]) {
                 Token::SingleQuotedString(trixdb_frontend_support::ddl::INVISIBLE_INDEX.to_string());
         }
     }
+    // sqlparser reads `DEFINER = CURRENT_USER` but not the optional empty
+    // parentheses MySQL also accepts. Hiding them as whitespace keeps the
+    // original token positions and leaves the account name recognizable.
+    for window in significant.windows(5) {
+        if word(&tokens[window[0]]).as_deref() == Some("DEFINER")
+            && tokens[window[1]].token == Token::Eq
+            && word(&tokens[window[2]]).as_deref() == Some("CURRENT_USER")
+            && tokens[window[3]].token == Token::LParen
+            && tokens[window[4]].token == Token::RParen
+        {
+            tokens[window[3]].token =
+                Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+            tokens[window[4]].token =
+                Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+        }
+    }
     let _ = word;
 }
 
@@ -216,6 +289,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
                     statement,
                     bind_layout: BindLayout::default(),
                     command: None,
+                    view_check_option: None,
                 });
             }
             Some(Show::Create { kind, name }) => {
@@ -230,6 +304,7 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
             None => {}
         }
     }
+    let view_check = std::cell::Cell::new(None);
     let (mut statements, layout) = crate::grammar::parse_statements(sql, |text| {
         let mut scanned = scan_statement(text, dialect, &crate::binds::RULES)?;
         if !modes.has(SqlModes::IGNORE_SPACE)
@@ -249,6 +324,9 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
         }
         respell_drops(&mut scanned.tokens);
         rewrite_mysql_tokens(&mut scanned.tokens);
+        if let Some(option) = extract_view_check_option(&mut scanned.tokens) {
+            view_check.set(Some(option));
+        }
         let statements = shape::parse_with(scanned.tokens, |tokens| {
             Parser::new(dialect)
                 .with_tokens_with_locations(tokens)
@@ -278,5 +356,6 @@ pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
         bind_layout: layout,
         class,
         command: None,
+        view_check_option: view_check.get(),
     })
 }

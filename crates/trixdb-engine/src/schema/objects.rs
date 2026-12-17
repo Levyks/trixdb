@@ -72,6 +72,12 @@ pub(super) fn create_view(
             columns: create.columns.clone(),
             creation: env.creation(),
             definition_version: 0,
+            algorithm: create.algorithm,
+            rights: create.rights,
+            check_option: create.check_option,
+            definer_user: create.definer_user.clone(),
+            definer_host: create.definer_host.clone(),
+            definer_id: create.definer_id,
         },
     )
 }

@@ -102,7 +102,12 @@ fn view_binds(ctx: &crate::sysrel::ScanContext<'_>, view: &ViewDef) -> bool {
             ctx.catalog,
             config.as_ref(),
             (&[], &parsed.bind_layout),
-            ctx.rights.definer(&view.schema, view.creation.owner_id),
+            match view.rights {
+                trixdb_catalog::RightsPolicy::CurrentUser => ctx.rights.clone(),
+                trixdb_catalog::RightsPolicy::Definer => ctx
+                    .rights
+                    .definer(view.definer_name(), view.definer_owner_id()),
+            },
             ctx.cancel.clone(),
         )
     };

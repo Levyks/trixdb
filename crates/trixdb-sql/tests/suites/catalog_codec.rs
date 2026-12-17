@@ -169,6 +169,12 @@ fn sequence_and_view_roundtrips() {
         creation: trixdb_sql::config::CreationContext::capture(&trixdb_sql::LanguageState::oracle()),
         columns: vec![ColumnDef::visible("X", DataType::Bool, true).unwrap()],
         definition_version: 1,
+        algorithm: trixdb_sql::catalog::ViewAlgorithm::Merge,
+        rights: trixdb_sql::catalog::RightsPolicy::CurrentUser,
+        check_option: trixdb_sql::catalog::ViewCheckOption::Local,
+        definer_user: "viewer".into(),
+        definer_host: "localhost".into(),
+        definer_id: 7,
     };
     assert_eq!(decode_view(&encode_view(&view)).unwrap(), view);
 }

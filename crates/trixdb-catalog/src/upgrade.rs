@@ -391,6 +391,36 @@ pub mod tag_registry {
             name: "definition_version",
             note: "u64; absent = 0",
         },
+        TagDoc {
+            tag: 9,
+            name: "algorithm",
+            note: "MySQL ViewAlgorithm tag; absent = Undefined",
+        },
+        TagDoc {
+            tag: 10,
+            name: "rights",
+            note: "RightsPolicy tag; absent = Definer",
+        },
+        TagDoc {
+            tag: 11,
+            name: "check_option",
+            note: "MySQL ViewCheckOption tag; absent = None",
+        },
+        TagDoc {
+            tag: 12,
+            name: "definer_user",
+            note: "MySQL definer account user; absent = schema owner",
+        },
+        TagDoc {
+            tag: 13,
+            name: "definer_host",
+            note: "MySQL definer account host; absent = %",
+        },
+        TagDoc {
+            tag: 14,
+            name: "definer_id",
+            note: "u64 principal id; absent = creation owner/embedded",
+        },
     ];
 
     pub const SEQUENCE_FIELDS: &[TagDoc] = &[

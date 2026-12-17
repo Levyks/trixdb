@@ -147,6 +147,8 @@ impl CompiledWrite {
             limit: frame.option(&exprs.limit)?,
             returning: frame.exprs(&exprs.returning)?,
             returning_names: exprs.returning_names.clone(),
+            selection_predicates: frame.exprs(&exprs.selection_predicates)?,
+            row_checks: fill_row_checks(frame, &exprs.row_checks)?,
         }))
     }
 
@@ -187,6 +189,21 @@ fn fill_assignments(
         .collect()
 }
 
+fn fill_row_checks(
+    frame: &Frame<'_>,
+    checks: &[ViewRowCheck],
+) -> Result<Vec<ViewRowCheck>, DbError> {
+    checks
+        .iter()
+        .map(|check| {
+            Ok(ViewRowCheck {
+                view: check.view.clone(),
+                predicate: frame.expr(&check.predicate)?,
+            })
+        })
+        .collect()
+}
+
 /// One row of cells with this execution's values.
 pub fn fill_cells(frame: &Frame<'_>, cells: &[ValuesCell]) -> Result<Vec<ValuesCell>, DbError> {
     cells
@@ -207,6 +224,7 @@ pub struct CompiledInsert {
     pub inputs: BoundInsertInputs,
     upsert: Option<BoundUpsert>,
     returning: Option<BoundReturning>,
+    checks: Vec<ViewRowCheck>,
     /// MySQL `INSERT IGNORE`: conversion failures become warnings.
     pub ignore: bool,
     /// Every value of an execution is a slot, so other binds may fill it.
@@ -231,6 +249,7 @@ impl CompiledInsert {
                 inputs: source.lower_inputs(context, program.target_columns.len())?,
                 upsert: source.lower_upsert(context, &table)?,
                 returning: source.lower_returning(context, &table)?,
+                checks: source.lower_checks(context, &table)?,
                 target: CompiledTarget::compile(
                     lowering.catalog,
                     table,
@@ -261,6 +280,10 @@ impl CompiledInsert {
 
     pub fn returning(&self, frame: &Frame<'_>) -> Result<Option<BoundReturning>, DbError> {
         fill_returning(frame, &self.returning)
+    }
+
+    pub fn checks(&self, frame: &Frame<'_>) -> Result<Vec<ViewRowCheck>, DbError> {
+        fill_row_checks(frame, &self.checks)
     }
 }
 

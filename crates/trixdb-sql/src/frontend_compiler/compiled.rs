@@ -713,7 +713,12 @@ pub(super) fn view_context<'b, 't>(
             ctx.catalog,
             env,
             (ctx.binds, ctx.layout),
-            ctx.rights.definer(&view.schema, view.creation.owner_id),
+            match view.rights {
+                trixdb_catalog::RightsPolicy::CurrentUser => std::sync::Arc::clone(&ctx.rights),
+                trixdb_catalog::RightsPolicy::Definer => ctx
+                    .rights
+                    .definer(view.definer_name(), view.definer_owner_id()),
+            },
             ctx.cancel.clone(),
         )
     }

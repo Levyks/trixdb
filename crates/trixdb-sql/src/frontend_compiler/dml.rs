@@ -15,7 +15,7 @@ use trixdb_compiler_port::dml::{
     BoundInsertTarget, BoundMergeBody, BoundMergeClause, BoundMergeSource, BoundReturning,
     BoundTable, BoundUpsert, BoundWritePlan, DeletePlanSource, InsertAllPlanSource,
     InsertPlanSource, LowerContext, MergePlanSource, Mutation, SourceQuery, UpdatePlanSource,
-    ValuesCell, WriteExprs, insert_arity_error, resolve_dml_sequence_refs,
+    ValuesCell, ViewRowCheck, WriteExprs, insert_arity_error, resolve_dml_sequence_refs,
 };
 use trixdb_core::DbError;
 use trixdb_frontend_support::CatalogScope;
@@ -34,6 +34,7 @@ use trixdb_dialect_oracle::insert_all::{
 
 use crate::parser::ParsedStatement;
 use crate::subquery_runner::{source_query, subquery_plan};
+use crate::view_write::{BoundViewDml, ViewDmlEvent};
 
 /// The lowering of a write to a table, refusing forms no execution could run.
 pub(crate) fn lower(
@@ -81,6 +82,444 @@ pub(crate) fn lower(
 
 fn not_a_write() -> DbError {
     DbError::Internal("a write lowering over another statement".into())
+}
+
+/// Lower a MySQL write whose target is an updatable view.
+pub(crate) fn lower_view(
+    parsed: &Arc<ParsedStatement>,
+    _config: &dyn BindConfig,
+    schema: String,
+    name: String,
+) -> Result<Mutation, DbError> {
+    let parsed = Arc::clone(parsed);
+    let view = |schema: String, name: String| ViewTarget {
+        schema,
+        name,
+    };
+    Ok(match &parsed.statement {
+        Ast::Insert(insert) => {
+            check_insert_form(insert)?;
+            Mutation::Insert(Arc::new(ViewInsertLowering {
+                parsed,
+                view: view(schema, name),
+            }))
+        }
+        Ast::Update(update) => {
+            if update.from.is_some()
+                || update.output.is_some()
+                || update.or.is_some()
+                || !update.table.joins.is_empty()
+                || !matches!(update.table.relation, TableFactor::Table { .. })
+                || (!_config.semantics().ordered_dml
+                    && (!update.order_by.is_empty() || update.limit.is_some()))
+            {
+                return Err(DbError::Unsupported("unsupported UPDATE form".into()));
+            }
+            Mutation::Update(Arc::new(ViewUpdateLowering {
+                parsed,
+                view: view(schema, name),
+            }))
+        }
+        Ast::Delete(delete) => {
+            let tables = match &delete.from {
+                FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+            };
+            if delete.output.is_some()
+                || delete.using.is_some()
+                || (!_config.semantics().ordered_dml
+                    && (!delete.order_by.is_empty() || delete.limit.is_some()))
+                || !delete.tables.is_empty()
+                || tables.len() != 1
+                || !tables[0].joins.is_empty()
+                || !matches!(tables[0].relation, TableFactor::Table { .. })
+            {
+                return Err(DbError::Unsupported("unsupported DELETE form".into()));
+            }
+            Mutation::Delete(Arc::new(ViewDeleteLowering {
+                parsed,
+                view: view(schema, name),
+            }))
+        }
+        _ => return Err(not_a_write()),
+    })
+}
+
+struct ViewTarget {
+    schema: String,
+    name: String,
+}
+
+fn bind_view_target(
+    context: &LowerContext<'_>,
+    event: ViewDmlEvent,
+    target: &ViewTarget,
+) -> Result<BoundViewDml, DbError> {
+    let bound = crate::view_write::resolve_updatable_view(
+        context.catalog,
+        context.config,
+        &target.schema,
+        &target.name,
+        event,
+        context.deferred,
+    )?;
+    if bound.uncacheable {
+        context.depends_on_values();
+    }
+    Ok(bound)
+}
+
+fn view_relation_qualifier(
+    relation: &TableFactor,
+    config: &dyn BindConfig,
+) -> Result<String, DbError> {
+    let TableFactor::Table { name, alias, .. } = relation else {
+        return Err(DbError::Unsupported(
+            "UPDATE/DELETE target must be a base table".into(),
+        ));
+    };
+    let parts = config.object_name_parts(name)?;
+    let written = parts.last().cloned().unwrap_or_default();
+    Ok(alias
+        .as_ref()
+        .map(|alias| config.frontend().normalize_ident(&alias.name))
+        .unwrap_or(written))
+}
+
+fn view_row_checks(bound: &BoundViewDml, predicates: Vec<BoundExpr>) -> Vec<ViewRowCheck> {
+    predicates
+        .into_iter()
+        .map(|predicate| ViewRowCheck {
+            view: bound.display.clone(),
+            predicate,
+        })
+        .collect()
+}
+
+/// Lowering source for one parsed MySQL INSERT into a view.
+struct ViewInsertLowering {
+    parsed: Arc<ParsedStatement>,
+    view: ViewTarget,
+}
+
+impl ViewInsertLowering {
+    fn insert(&self) -> Result<&Insert, DbError> {
+        match &self.parsed.statement {
+            Ast::Insert(insert) => Ok(insert),
+            _ => Err(not_a_write()),
+        }
+    }
+}
+
+impl InsertPlanSource for ViewInsertLowering {
+    fn returning_requested(&self) -> bool {
+        self.insert().is_ok_and(|insert| insert.returning.is_some())
+    }
+
+    fn ignore(&self) -> bool {
+        self.insert().is_ok_and(|insert| insert.ignore)
+    }
+
+    fn lower_target(&self, context: &LowerContext<'_>) -> Result<BoundInsertTarget, DbError> {
+        let bound = bind_view_target(context, ViewDmlEvent::Insert, &self.view)?;
+        let insert = self.insert()?;
+        let target_columns = view_insert_target_columns(&bound, insert, context.config)?;
+        Ok(BoundInsertTarget {
+            table: BoundTable {
+                schema: bound.table.schema.clone(),
+                name: bound.table.name.clone(),
+                qualifier: bound.table.name.clone(),
+            },
+            target_columns,
+        })
+    }
+
+    fn lower_inputs(
+        &self,
+        context: &LowerContext<'_>,
+        width: usize,
+    ) -> Result<BoundInsertInputs, DbError> {
+        InsertLowering(Arc::clone(&self.parsed)).lower_inputs(context, width)
+    }
+
+    fn lower_upsert(
+        &self,
+        context: &LowerContext<'_>,
+        table: &TableDef,
+    ) -> Result<Option<BoundUpsert>, DbError> {
+        InsertLowering(Arc::clone(&self.parsed)).lower_upsert(context, table)
+    }
+
+    fn lower_returning(
+        &self,
+        context: &LowerContext<'_>,
+        table: &TableDef,
+    ) -> Result<Option<BoundReturning>, DbError> {
+        InsertLowering(Arc::clone(&self.parsed)).lower_returning(context, table)
+    }
+
+    fn lower_checks(
+        &self,
+        context: &LowerContext<'_>,
+        _table: &TableDef,
+    ) -> Result<Vec<ViewRowCheck>, DbError> {
+        let bound = bind_view_target(context, ViewDmlEvent::Insert, &self.view)?;
+        Ok(view_row_checks(&bound, bound.check_predicates.clone()))
+    }
+}
+
+fn view_insert_target_columns(
+    bound: &BoundViewDml,
+    insert: &Insert,
+    config: &dyn BindConfig,
+) -> Result<Vec<usize>, DbError> {
+    let view_columns = &bound.view.columns;
+    let positions: Vec<usize> = if insert.columns.is_empty() {
+        if let Some(source) = &insert.source
+            && let SetExpr::Values(values) = source.body.as_ref()
+            && values.rows.iter().all(|row| row.content.is_empty())
+        {
+            return Ok(Vec::new());
+        }
+        (0..view_columns.len()).collect()
+    } else {
+        let mut out = Vec::with_capacity(insert.columns.len());
+        for object in &insert.columns {
+            let parts = config.object_name_parts(object)?;
+            let Some(name) = parts.last() else {
+                return Err(DbError::Syntax("empty INSERT column name".into()));
+            };
+            let position = view_columns
+                .iter()
+                .position(|column| column.name == *name)
+                .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
+            out.push(position);
+        }
+        out
+    };
+    let mut seen = std::collections::HashSet::with_capacity(positions.len());
+    let mut targets = Vec::with_capacity(positions.len());
+    for position in positions {
+        let base = bound
+            .direct
+            .get(position)
+            .and_then(|direct| *direct)
+            .ok_or_else(|| bound.non_insertable())?;
+        if !seen.insert(base) {
+            return Err(DbError::DuplicateColumn(
+                bound.table.columns[base].name.clone(),
+            ));
+        }
+        targets.push(base);
+    }
+    Ok(targets)
+}
+
+/// Lowering source for one parsed MySQL UPDATE of a view.
+struct ViewUpdateLowering {
+    parsed: Arc<ParsedStatement>,
+    view: ViewTarget,
+}
+
+impl ViewUpdateLowering {
+    fn update(&self) -> Result<&Update, DbError> {
+        match &self.parsed.statement {
+            Ast::Update(update) => Ok(update),
+            _ => Err(not_a_write()),
+        }
+    }
+}
+
+impl UpdatePlanSource for ViewUpdateLowering {
+    fn returning_requested(&self) -> bool {
+        self.update().is_ok_and(|update| update.returning.is_some())
+    }
+
+    fn ignore(&self) -> bool {
+        self.update().is_ok_and(|update| {
+            update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore)
+        })
+    }
+
+    fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
+        let (catalog, config) = (context.catalog, context.config);
+        let update = self.update()?;
+        if update.returning.is_some() {
+            return Err(DbError::Unsupported(
+                "RETURNING from an UPDATE of a view".into(),
+            ));
+        }
+        let ignore = update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore);
+        let bound = bind_view_target(context, ViewDmlEvent::Update, &self.view)?;
+        let qualifier = view_relation_qualifier(&update.table.relation, config)?;
+        let scope = bound.view.scope(Some(qualifier));
+        let mut binder = binder_of(context);
+        binder.allow_sequence_refs = true;
+        binder.allow_scalar_subqueries = true;
+        let mut assignments = Vec::with_capacity(update.assignments.len());
+        for assignment in &update.assignments {
+            let AssignmentTarget::ColumnName(object) = &assignment.target else {
+                return Err(DbError::Unsupported(
+                    "tuple UPDATE assignments are not supported".into(),
+                ));
+            };
+            let parts = config.object_name_parts(object)?;
+            let name = parts.last().cloned().unwrap_or_default();
+            let position = bound
+                .view
+                .columns
+                .iter()
+                .position(|column| column.name == name)
+                .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
+            let column_idx = bound
+                .direct
+                .get(position)
+                .and_then(|direct| *direct)
+                .ok_or_else(|| bound.non_updatable(ViewDmlEvent::Update))?;
+            check_assignable(catalog, &bound.table, column_idx)?;
+            let expr = bind_dml_expr(
+                &mut binder,
+                &assignment.value,
+                &scope,
+                catalog,
+                config,
+                None,
+            )?;
+            assignments.push((column_idx, bound.compose_expr(expr)?));
+        }
+        binder.allow_sequence_refs = false;
+        let predicate = update
+            .selection
+            .as_ref()
+            .map(|expr| {
+                bind_dml_expr(&mut binder, expr, &scope, catalog, config, None)
+                    .and_then(|bound_expr| bound.compose_expr(bound_expr))
+            })
+            .transpose()?;
+        let (order_keys, limit) =
+            bind_order_limit(&mut binder, &scope, &update.order_by, update.limit.as_ref())?;
+        let order_keys = order_keys
+            .into_iter()
+            .map(|(expr, descending)| Ok((bound.compose_expr(expr)?, descending)))
+            .collect::<Result<Vec<_>, DbError>>()?;
+        let limit = limit
+            .map(|expr| bound.compose_expr(expr))
+            .transpose()?;
+        binder.allow_scalar_subqueries = false;
+        let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
+        let assignments = assignments
+            .into_iter()
+            .map(|(column_idx, expr)| {
+                Ok::<(usize, BoundExpr), DbError>((
+                    column_idx,
+                    resolve_dml_sequence_refs(vec![expr], catalog)?
+                        .into_iter()
+                        .next()
+                        .expect("one in one out"),
+                ))
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        settle(context, &binder);
+        let exprs = WriteExprs {
+            assignments,
+            predicate,
+            order_keys,
+            limit,
+            returning: Vec::new(),
+            returning_names: None,
+            selection_predicates: bound.visible_predicates.clone(),
+            row_checks: view_row_checks(&bound, bound.check_predicates.clone()),
+        };
+        Ok(BoundWritePlan {
+            table: BoundTable {
+                schema: bound.table.schema.clone(),
+                name: bound.table.name.clone(),
+                qualifier: bound.table.name.clone(),
+            },
+            captures,
+            exprs,
+            ignore,
+        })
+    }
+}
+
+/// Lowering source for one parsed MySQL DELETE from a view.
+struct ViewDeleteLowering {
+    parsed: Arc<ParsedStatement>,
+    view: ViewTarget,
+}
+
+impl ViewDeleteLowering {
+    fn delete(&self) -> Result<&Delete, DbError> {
+        match &self.parsed.statement {
+            Ast::Delete(delete) => Ok(delete),
+            _ => Err(not_a_write()),
+        }
+    }
+}
+
+impl DeletePlanSource for ViewDeleteLowering {
+    fn returning_requested(&self) -> bool {
+        self.delete().is_ok_and(|delete| delete.returning.is_some())
+    }
+
+    fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
+        let (catalog, config) = (context.catalog, context.config);
+        let delete = self.delete()?;
+        if delete.returning.is_some() {
+            return Err(DbError::Unsupported(
+                "RETURNING from a DELETE of a view".into(),
+            ));
+        }
+        let bound = bind_view_target(context, ViewDmlEvent::Delete, &self.view)?;
+        let tables = match &delete.from {
+            FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+        };
+        let Some(table) = tables.first() else {
+            return Err(DbError::Unsupported("DELETE requires a target".into()));
+        };
+        let qualifier = view_relation_qualifier(&table.relation, config)?;
+        let scope = bound.view.scope(Some(qualifier));
+        let mut binder = binder_of(context);
+        binder.allow_scalar_subqueries = true;
+        let predicate = delete
+            .selection
+            .as_ref()
+            .map(|expr| {
+                bind_dml_expr(&mut binder, expr, &scope, catalog, config, None)
+                    .and_then(|bound_expr| bound.compose_expr(bound_expr))
+            })
+            .transpose()?;
+        let (order_keys, limit) =
+            bind_order_limit(&mut binder, &scope, &delete.order_by, delete.limit.as_ref())?;
+        let order_keys = order_keys
+            .into_iter()
+            .map(|(expr, descending)| Ok((bound.compose_expr(expr)?, descending)))
+            .collect::<Result<Vec<_>, DbError>>()?;
+        let limit = limit.map(|expr| bound.compose_expr(expr)).transpose()?;
+        binder.allow_scalar_subqueries = false;
+        let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
+        settle(context, &binder);
+        let exprs = WriteExprs {
+            assignments: Vec::new(),
+            predicate,
+            order_keys,
+            limit,
+            returning: Vec::new(),
+            returning_names: None,
+            selection_predicates: bound.visible_predicates.clone(),
+            row_checks: Vec::new(),
+        };
+        Ok(BoundWritePlan {
+            table: BoundTable {
+                schema: bound.table.schema.clone(),
+                name: bound.table.name.clone(),
+                qualifier: bound.table.name.clone(),
+            },
+            captures,
+            exprs,
+            ignore: false,
+        })
+    }
 }
 
 /// The binder of one lowering: reusable when the context asks for a template.
@@ -397,6 +836,8 @@ impl UpdatePlanSource for UpdateLowering {
             limit,
             returning,
             returning_names,
+            selection_predicates: Vec::new(),
+            row_checks: Vec::new(),
         };
         Ok(BoundWritePlan {
             table: bound_table,
@@ -478,6 +919,8 @@ impl DeletePlanSource for DeleteLowering {
             limit,
             returning,
             returning_names,
+            selection_predicates: Vec::new(),
+            row_checks: Vec::new(),
         };
         Ok(BoundWritePlan {
             table: bound_table,

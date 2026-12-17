@@ -825,6 +825,79 @@ impl TableDef {
     }
 }
 
+/// The optimizer algorithm recorded for a MySQL view. MySQL treats the
+/// algorithm as a hint to view merging, not a change to result semantics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewAlgorithm {
+    #[default]
+    Undefined,
+    Merge,
+    TempTable,
+}
+
+impl ViewAlgorithm {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Undefined => 0,
+            Self::Merge => 1,
+            Self::TempTable => 2,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Undefined,
+            1 => Self::Merge,
+            2 => Self::TempTable,
+            _ => return None,
+        })
+    }
+
+    pub fn mysql_name(self) -> &'static str {
+        match self {
+            Self::Undefined => "UNDEFINED",
+            Self::Merge => "MERGE",
+            Self::TempTable => "TEMPTABLE",
+        }
+    }
+}
+
+/// MySQL `WITH [CASCADED | LOCAL] CHECK OPTION` recorded on a view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewCheckOption {
+    #[default]
+    None,
+    Cascaded,
+    Local,
+}
+
+impl ViewCheckOption {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Cascaded => 1,
+            Self::Local => 2,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::None,
+            1 => Self::Cascaded,
+            2 => Self::Local,
+            _ => return None,
+        })
+    }
+
+    pub fn mysql_name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Cascaded => "CASCADED",
+            Self::Local => "LOCAL",
+        }
+    }
+}
+
 /// Persistent definition of a read-only relational view. The defining query is
 /// stored as normalized SQL text and re-planned for each execution. Column
 /// names/types are captured at CREATE/REPLACE time so dependency changes that
@@ -845,6 +918,27 @@ pub struct ViewDef {
     pub creation: crate::creation::CreationContext,
     /// Per-object definition version (0 = legacy record).
     pub definition_version: u64,
+    /// Requested MySQL ALGORITHM (`UNDEFINED` unless declared).
+    #[serde(default)]
+    pub algorithm: ViewAlgorithm,
+    /// Execution rights policy: MySQL `SQL SECURITY DEFINER` (the default)
+    /// or `SQL SECURITY INVOKER` (`CurrentUser`).
+    #[serde(default)]
+    pub rights: crate::creation::RightsPolicy,
+    /// MySQL `WITH CHECK OPTION` clause recorded on this view.
+    #[serde(default)]
+    pub check_option: ViewCheckOption,
+    /// MySQL definer account user. Empty for Oracle views and legacy records,
+    /// which run as the owning schema.
+    #[serde(default)]
+    pub definer_user: String,
+    /// MySQL definer account host; empty means `%`/legacy record.
+    #[serde(default)]
+    pub definer_host: String,
+    /// Principal id of the definer when known; zero falls back to the creation
+    /// owner (legacy/Oracle) or the embedded owner.
+    #[serde(default)]
+    pub definer_id: u64,
 }
 
 impl ViewDef {
@@ -858,6 +952,37 @@ impl ViewDef {
             &self.name
         } else {
             &self.spelling
+        }
+    }
+
+    /// The user whose privileges a definer-rights view runs with.
+    pub fn definer_name(&self) -> &str {
+        if self.definer_user.is_empty() {
+            &self.schema
+        } else {
+            &self.definer_user
+        }
+    }
+
+    /// The stable principal id of the definer, or zero for the unrestricted
+    /// embedded owner. Oracle and legacy records fall back to the creation
+    /// owner captured with the schema.
+    pub fn definer_owner_id(&self) -> u64 {
+        if self.definer_id != 0 {
+            self.definer_id
+        } else if self.definer_user.is_empty() {
+            self.creation.owner_id
+        } else {
+            0
+        }
+    }
+
+    /// The MySQL definer host shown by `SHOW CREATE VIEW`.
+    pub fn definer_host_name(&self) -> &str {
+        if self.definer_host.is_empty() {
+            "%"
+        } else {
+            &self.definer_host
         }
     }
 }

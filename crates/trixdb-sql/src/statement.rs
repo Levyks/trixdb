@@ -461,7 +461,12 @@ impl SqlStatement {
             }
             Ast::Insert(_) | Ast::Update(_) | Ast::Delete(_) | Ast::Merge(_) => {
                 Command::Mutation(match crate::view_write::lower(parsed, input)? {
-                    Some(write) => Mutation::View(write),
+                    Some(crate::view_write::ViewWriteLower::InsteadOf(write)) => {
+                        Mutation::View(write)
+                    }
+                    Some(crate::view_write::ViewWriteLower::Updatable { schema, name }) => {
+                        dml::lower_view(parsed, config, schema, name)?
+                    }
                     None => dml::lower(parsed, config)?,
                 })
             }
@@ -562,6 +567,7 @@ impl ParsedStatement {
             for_update_wait: None,
             extension: None,
             command: None,
+            view_check_option: None,
             create_hints: Default::default(),
         }
     }

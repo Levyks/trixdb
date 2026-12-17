@@ -42,6 +42,14 @@ pub enum ValuesCell {
     Expr(BoundExpr),
 }
 
+/// A MySQL `WITH CHECK OPTION` predicate over the base row image.
+#[derive(Debug, Clone)]
+pub struct ViewRowCheck {
+    /// Qualified target view shown in `CHECK OPTION failed '...'`.
+    pub view: String,
+    pub predicate: BoundExpr,
+}
+
 /// The expressions one UPDATE or DELETE execution evaluates.
 #[derive(Debug, Clone)]
 pub struct WriteExprs {
@@ -54,6 +62,11 @@ pub struct WriteExprs {
     /// Precomputed headings of the `RETURNING` items; `Some` iff the statement
     /// asked for them.
     pub returning_names: Option<Vec<String>>,
+    /// Predicates of a MySQL view chain that every selected old row must
+    /// satisfy (all underlying view `WHERE` clauses).
+    pub selection_predicates: Vec<BoundExpr>,
+    /// MySQL `WITH CHECK OPTION` predicates every new row must satisfy.
+    pub row_checks: Vec<ViewRowCheck>,
 }
 
 /// A fully bound UPDATE or DELETE statement.
@@ -403,6 +416,15 @@ pub trait InsertPlanSource: Send + Sync {
         context: &LowerContext<'_>,
         table: &TableDef,
     ) -> Result<Option<BoundReturning>, DbError>;
+
+    /// MySQL view `WITH CHECK OPTION` predicates checked on each new base row.
+    fn lower_checks(
+        &self,
+        _context: &LowerContext<'_>,
+        _table: &TableDef,
+    ) -> Result<Vec<ViewRowCheck>, DbError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Frontend lowering port for one parsed MERGE. `qualifier` is the name the

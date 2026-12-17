@@ -1874,17 +1874,50 @@ pub fn encode_view(view: &ViewDef) -> Vec<u8> {
         w.strf(7, &view.spelling);
     }
     w.u64f(8, view.definition_version);
+    if view.algorithm != crate::catalog::ViewAlgorithm::Undefined {
+        w.u8f(9, view.algorithm.tag());
+    }
+    if view.rights != crate::creation::RightsPolicy::Definer {
+        w.u8f(10, view.rights.tag());
+    }
+    if view.check_option != crate::catalog::ViewCheckOption::None {
+        w.u8f(11, view.check_option.tag());
+    }
+    if !view.definer_user.is_empty() {
+        w.strf(12, &view.definer_user);
+    }
+    if !view.definer_host.is_empty() {
+        w.strf(13, &view.definer_host);
+    }
+    if view.definer_id != 0 {
+        w.u64f(14, view.definer_id);
+    }
     envelope(KIND_VIEW, w.out)
 }
 
 pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
     let body = open_envelope(data, KIND_VIEW)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])?;
     let columns = decode_nested_list(r.required(5)?)?
         .iter()
         .map(|item| decode_column(item))
         .collect::<Result<Vec<_>, _>>()?;
+    let algorithm = match r.opt_u8f(9)? {
+        None => crate::catalog::ViewAlgorithm::Undefined,
+        Some(tag) => crate::catalog::ViewAlgorithm::from_tag(tag)
+            .ok_or_else(|| corrupt(format!("invalid view algorithm tag {tag}")))?,
+    };
+    let rights = match r.opt_u8f(10)? {
+        None => crate::creation::RightsPolicy::Definer,
+        Some(tag) => crate::creation::RightsPolicy::from_tag(tag)
+            .ok_or_else(|| corrupt(format!("invalid view rights tag {tag}")))?,
+    };
+    let check_option = match r.opt_u8f(11)? {
+        None => crate::catalog::ViewCheckOption::None,
+        Some(tag) => crate::catalog::ViewCheckOption::from_tag(tag)
+            .ok_or_else(|| corrupt(format!("invalid view check option tag {tag}")))?,
+    };
     Ok(ViewDef {
         id: r.u32f(1)?,
         schema: r.strf(2)?,
@@ -1894,6 +1927,12 @@ pub fn decode_view(data: &[u8]) -> Result<ViewDef, DbError> {
         creation: decode_creation(r.required(6)?)?,
         columns,
         definition_version: r.opt_u64f(8)?.unwrap_or(0),
+        algorithm,
+        rights,
+        check_option,
+        definer_user: r.opt_strf(12)?.unwrap_or_default(),
+        definer_host: r.opt_strf(13)?.unwrap_or_default(),
+        definer_id: r.opt_u64f(14)?.unwrap_or(0),
     })
 }
 
