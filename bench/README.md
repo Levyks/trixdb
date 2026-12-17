@@ -86,7 +86,7 @@ Record prepare and plan reuse, session isolation, autocommit, result ownership a
 
 ## Running
 
-Coordinate timing through the [host build queue](../AGENTS.md#coordinated-parallel-work). Use a frozen checkout and [clean pinned wire dependency](../ROADMAP.md#wire-dependency) for current comparisons. The sibling diff hash in the manifest records provenance. Reject a dirty sibling for new baseline and candidate runs. The historical build fix below applies only to the historical TrixDB baseline.
+Coordinate timing through the [host build queue](../AGENTS.md#verification-cadence). Use a frozen checkout and [clean pinned wire dependency](../ROADMAP.md#wire-dependency) for current comparisons. The sibling diff hash in the manifest records provenance. Reject a dirty sibling for new baseline and candidate runs. The historical build fix below applies only to the historical TrixDB baseline.
 
 Run benchmarks from the repository root using the watchdog. Use a new output path per run. Reserve quick mode for smoke checks. The [performance plan](../PERFORMANCE.md#decision-rules) defines comparison policy and the [qualification grid](../PERFORMANCE.md#qualification-grid) defines coverage.
 

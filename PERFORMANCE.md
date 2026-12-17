@@ -6,9 +6,9 @@ The question is how much time each layer adds for the **same work**. A fast raw 
 
 ## Measurement contract
 
-Reserve a quiet host for each timing window through the [supervisor](AGENTS.md#coordinated-parallel-work). Pause builds, other benchmarks and competing workloads there. In Wave 1, preserve a frozen pre-refactor checkout with a clean [wire pin](ROADMAP.md#wire-dependency). Record any dependency-only changes separately so later engine comparisons use identical wire inputs. Keep the historical overlay distinct.
+Reserve a quiet host for each timing window through the [supervisor](AGENTS.md#verification-cadence). Pause builds, other benchmarks and competing workloads there. In Wave 1, preserve a frozen pre-refactor checkout with a clean [wire pin](ROADMAP.md#wire-dependency). Record any dependency-only changes separately so later engine comparisons use identical wire inputs. Keep the historical overlay distinct.
 
-**Wave 1 baseline acceptance.** Derive the measured engine, harness and sibling identities from the checked inputs for every binary. Verify the engine paths against the frozen base and list any reviewed build-only deltas. A constant base label or matching artifact hashes alone cannot establish provenance. Reject baseline promotion when a tree is dirty, a revision or workload differs unexpectedly, reports are missing or failed, or the clean wire pin differs. Diagnostic reports may still be kept. Exercise these rejection paths. Supply the actual report locations and digests so another maintainer can verify the measurements. Preserve the distinction between publication lock wait and time held.
+**Historical baseline acceptance.** Derive the measured engine, harness and sibling identities from the checked inputs for every binary. Verify the engine paths against the frozen base and list any reviewed build-only deltas. A constant base label or matching artifact hashes alone cannot establish provenance. Reject baseline promotion when a tree is dirty, a revision or workload differs unexpectedly, reports are missing or failed, or the clean wire pin differs. Diagnostic reports may still be kept. Exercise these rejection paths. Supply the actual report locations and digests so another maintainer can verify the measurements. Preserve the distinction between publication lock wait and time held.
 
 Before optimizing, declare the service targets, maximum memory, fixture size, offered rates and workload weights for embedded fixtures, simulator reads, immediate commits, 1,000-row transactions, hot/disjoint writers and long cursors. Freeze these before inspecting results. If product targets are unknown, report a tradeoff table and keep the final choice open.
 
@@ -17,7 +17,7 @@ Before optimizing, declare the service targets, maximum memory, fixture size, of
 - Match isolation, autocommit, transaction size, durability, indexes, statement reuse, typed bind conversion, materialization, connection count and concurrency. Compare immediate durability to SQLite WAL FULL with equivalent acknowledgement semantics. Report relaxed and memory results separately.
 - Generate data and parameters before timing. Validate row count, ordered typed result or multiset, data checksum, errors and final state with an independent implementation. Account for output consumption consistently. Include cache misses and aborted transactions. Reject runs with missing or substituted work.
 
-### Wave 1 frozen baseline
+### Historical frozen baseline
 
 Owner E measured the frozen pre-refactor engine at base `19fc6c9` with the final measuring harness at `2809c66`
 (harness-only commits after the frozen base; engine paths unchanged). Source, harness and the adjacent clean `tnswire`

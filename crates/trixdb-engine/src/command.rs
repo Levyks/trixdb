@@ -377,4 +377,3 @@ pub fn execute_rename_tables(
     }
     Ok(())
 }
-
