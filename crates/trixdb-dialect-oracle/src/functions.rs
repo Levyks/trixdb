@@ -52,6 +52,17 @@ pub fn is_system_value(name: &str) -> bool {
     SYSTEM_VALUES.contains(&name)
 }
 
+/// Whether `name` is a function of this dialect, including the spellings the
+/// Oracle lowering consumes before the shared binder sees them.
+pub fn is_known(name: &str) -> bool {
+    lookup(name).is_some()
+        || is_ordered_aggregate(name)
+        || json_function(name).is_some()
+        || crate::builtins::is_builtin(name)
+        || crate::release::is_newer_function(name)
+        || matches!(name, "SYS_CONTEXT" | "SYS_CONNECT_BY_PATH")
+}
+
 /// Whether a call of `name` may not repeat its result, which a stored check,
 /// generated column or expression index cannot accept.
 pub fn is_nondeterministic_call(name: &str) -> bool {

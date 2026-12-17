@@ -843,7 +843,7 @@ impl MysqlCursor {
                         return Some(Row::new(vec![
                             v("def"),
                             v(shown(&table.schema)),
-                            v(check.name.clone()),
+                            v(check.display_spelling()),
                             v(shown(&table.schema)),
                             v(table.display_spelling()),
                             v("CHECK"),
@@ -1585,7 +1585,8 @@ pub fn execute_show(
             for check in &table.checks {
                 lines.push(format!(
                     "  CONSTRAINT `{}` CHECK ({})",
-                    check.name, check.expr_sql
+                    check.display_spelling(),
+                    check.expr_sql
                 ));
             }
             ddl.push_str(&lines.join(",\n"));

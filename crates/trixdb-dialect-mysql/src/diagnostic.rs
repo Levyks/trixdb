@@ -366,6 +366,61 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             // ER_GIS_INVALID_DATA is 3037; these two are index-definition errors.
             Rule::SpatialIndexGeometry => (1687, rule.to_string()),
             Rule::SpatialIndexNotNull => (1252, rule.to_string()),
+            // ER_CHECK_OPTION_FAILED.
+            Rule::ViewCheckOptionFailed(view) => {
+                (1369, format!("CHECK OPTION failed '{view}'"))
+            }
+            // ER_NO_DEFAULT_FOR_FIELD.
+            Rule::ColumnHasNoDefault(column) => (
+                1364,
+                format!("Field '{column}' doesn't have a default value"),
+            ),
+            // ER_FT_MATCHING_KEY_NOT_FOUND.
+            Rule::FulltextIndexMissing => (
+                1191,
+                "Can't find FULLTEXT index matching the column list".to_string(),
+            ),
+            // ER_NO_SUCH_USER.
+            Rule::DefinerMissing { user, host } => (
+                1449,
+                format!("The user specified as a definer ('{user}'@'{host}') does not exist"),
+            ),
+            // ER_AGGREGATE_ORDER_FOR_UNION.
+            Rule::AggregateInOrderBy(position) => (
+                3029,
+                format!(
+                    "Expression #{position} of ORDER BY contains aggregate function and applies to the result of a non-aggregated query"
+                ),
+            ),
+            // ER_NO_TABLES_USED.
+            Rule::NoTablesUsed => (1096, "No tables used".to_string()),
+            // ER_UNKNOWN_TABLE.
+            Rule::UnknownInformationSchemaTable(name) => (
+                1109,
+                format!("Unknown table '{}' in information_schema", name.to_lowercase()),
+            ),
+            // ER_WRONG_USAGE.
+            Rule::MultiTableUpdateClause(clause) => (
+                1221,
+                format!("Incorrect usage of UPDATE and {clause}"),
+            ),
+            // ER_NONUNIQ_TABLE.
+            Rule::DuplicateTableAlias(name) => {
+                (1066, format!("Not unique table/alias: '{}'", name))
+            }
+            // ER_NON_INSERTABLE_TABLE.
+            Rule::ViewNotInsertable(target) => (
+                1471,
+                format!("The target table '{}' of the INSERT is not insertable-into", target),
+            ),
+            // ER_VIEW_NONUPD_CHECK.
+            Rule::ViewNotUpdatable { action, target } => (
+                1288,
+                format!(
+                    "The target table '{}' of the {} is not updatable",
+                    target, action
+                ),
+            ),
             // Every other rule is Oracle-only or has no MySQL number
             // established; needs reference evidence.
             _ => generic(error.to_string()),

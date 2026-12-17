@@ -297,6 +297,19 @@ impl Frontend {
         expr: &Expr,
         scope: &Scope,
     ) -> Result<Option<BoundExpr>, trixdb_core::DbError> {
+        if let Expr::Function(function) = expr
+            && let Some(ident) = function.name.0.last().and_then(|part| part.as_ident())
+        {
+            let name = ident.value.to_uppercase();
+            if matches!(self, Self::MySql(..))
+                && !trixdb_dialect_mysql::functions::is_known(&name)
+                && trixdb_dialect_oracle::functions::is_known(&name)
+            {
+                return Err(DbError::Unsupported(format!(
+                    "{name} does not exist in MySQL; it is Oracle syntax"
+                )));
+            }
+        }
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::lower::expression(host, expr, scope),
             Self::MySql(..) => trixdb_dialect_mysql::expression::expression(host, expr, scope),

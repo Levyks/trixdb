@@ -66,10 +66,7 @@ impl FulltextSource for SqlFulltextSource {
             .indexes
             .iter()
             .find(|candidate| candidate.id == index && candidate.kind == IndexKind::Fulltext)
-            .ok_or_else(|| DbError::Mysql {
-                code: 1191,
-                message: "Can't find FULLTEXT index matching the column list".into(),
-            })?;
+            .ok_or_else(|| DbError::Rule(trixdb_core::Rule::FulltextIndexMissing))?;
         let partitions = if definition.partition.is_none() {
             vec![PartitionMeta {
                 id: 0,

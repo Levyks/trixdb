@@ -2149,10 +2149,7 @@ impl LowerHost for Binder<'_> {
         args: Vec<BoundExpr>,
         scope: &Scope,
     ) -> Result<BoundExpr, DbError> {
-        let not_found = || DbError::Mysql {
-            code: 1191,
-            message: "Can't find FULLTEXT index matching the column list".into(),
-        };
+        let not_found = || DbError::Rule(trixdb_core::Rule::FulltextIndexMissing);
         // `args` is the query followed by the named columns.
         if args.len() < 2 {
             return Err(not_found());

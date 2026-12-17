@@ -229,6 +229,20 @@ fn native_uuid_indexes_and_rows_survive_reopen() {
             "INSERT INTO u VALUES \
              ('-00000000000000000000000000000003','00000000-0000-0000-0000-000000000003')",
         );
+        assert_eq!(
+            rows(&mut s, "SELECT alt FROM u ORDER BY alt"),
+            [
+                "00000000-0000-0000-0000-000000000001",
+                "00000000-0000-0000-0000-000000000002"
+            ],
+        );
+        assert_eq!(
+            rows(
+                &mut s,
+                "SELECT alt FROM u WHERE alt = '00000000000000000000000000000002'"
+            ),
+            ["00000000-0000-0000-0000-000000000002"],
+        );
     }
     let mut s = Engine::open(&path).unwrap().session(SessionConfig::mysql());
     assert_eq!(

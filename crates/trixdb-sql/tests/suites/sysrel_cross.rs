@@ -49,7 +49,7 @@ fn information_schema_reports_mysql_created_objects_with_declared_spelling() {
     assert_eq!(result.len(), 1, "one row for mytab: {result:?}");
     assert_eq!(varchar(&result[0][0]), "mytab");
     assert_eq!(varchar(&result[0][1]), "BASE TABLE");
-    assert_eq!(varchar(&result[0][2]), "TrixDB");
+    assert_eq!(varchar(&result[0][2]), "InnoDB");
 
     // COLUMNS: ordinal positions, nullability, mysql type names.
     let result = rows(
@@ -683,7 +683,7 @@ fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
     assert!(
         mysql_cons.iter().any(|r| {
             varchar(&r[0]) == "sim_orders"
-                && varchar(&r[1]) == "CHK_SIM_AMOUNT"
+                && varchar(&r[1]) == "chk_sim_amount"
                 && varchar(&r[2]) == "CHECK"
         }),
         "MySQL TABLE_CONSTRAINTS missing CHECK: {mysql_cons:?}"
@@ -691,7 +691,7 @@ fn embedded_mysql_simulator_with_oracle_compatibility_views_and_mvcc() {
     assert!(
         mysql_cons.iter().any(|r| {
             varchar(&r[0]) == "sim_items"
-                && varchar(&r[1]) == "FK_SIM_ITEM_ORDER"
+                && varchar(&r[1]) == "fk_sim_item_order"
                 && varchar(&r[2]) == "FOREIGN KEY"
         }),
         "MySQL TABLE_CONSTRAINTS missing FOREIGN KEY: {mysql_cons:?}"

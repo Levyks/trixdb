@@ -80,7 +80,10 @@ pub fn is_nondeterministic_call(name: &str) -> bool {
 
 /// Whether `name` is a function of this dialect.
 pub fn is_known(name: &str) -> bool {
-    lookup(name).is_some() || is_ordered_aggregate(name) || function(name).is_some()
+    lookup(name).is_some()
+        || is_ordered_aggregate(name)
+        || is_system_value(name)
+        || function(name).is_some()
 }
 
 #[cfg(test)]

@@ -198,8 +198,13 @@ fn respell_drops(tokens: &mut [TokenWithSpan]) {
 /// Syntax the shared parser accepts for other products but MySQL rejects with
 /// errno 1064.
 fn reject_non_mysql_syntax(statement: &Statement, sql: &str) -> Result<(), DbError> {
+    if matches!(statement, Statement::CreateSequence { .. }) {
+        return Err(DbError::Unsupported(
+            "CREATE SEQUENCE is Oracle syntax".into(),
+        ));
+    }
     let rejected = match statement {
-        Statement::Merge(_) | Statement::CreateSequence { .. } => true,
+        Statement::Merge(_) => true,
         Statement::Insert(insert) => insert.returning.is_some(),
         Statement::Update(update) => update.returning.is_some(),
         Statement::Delete(delete) => delete.returning.is_some(),

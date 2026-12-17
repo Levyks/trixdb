@@ -197,7 +197,17 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::SpatialIndexKeyParts
             | Rule::SpatialIndexPrefix
             | Rule::SpatialIndexGeometry
-            | Rule::SpatialIndexNotNull => 900,
+            | Rule::SpatialIndexNotNull
+            | Rule::ColumnHasNoDefault(_)
+            | Rule::FulltextIndexMissing
+            | Rule::DefinerMissing { .. }
+            | Rule::NoTablesUsed
+            | Rule::UnknownInformationSchemaTable(_)
+            | Rule::MultiTableUpdateClause(_)
+            | Rule::DuplicateTableAlias(_) => 900,
+            Rule::ViewCheckOptionFailed(_) => 1402,
+            Rule::AggregateInOrderBy(_) => 934,
+            Rule::ViewNotInsertable(_) | Rule::ViewNotUpdatable { .. } => 1732,
         }),
         DbError::SavepointMissing(_) => plain(1086),
         DbError::SessionPoisoned => plain(600),

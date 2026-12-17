@@ -243,11 +243,11 @@ fn mysql_show_columns_works_for_views_and_show_create_renders_fk_and_check() {
         panic!("ddl text expected");
     };
     assert!(
-        ddl.contains("CONSTRAINT `FK_PID` FOREIGN KEY (`pid`) REFERENCES `parent_t` (`id`) ON DELETE SET NULL"),
+        ddl.contains("CONSTRAINT `fk_pid` FOREIGN KEY (`pid`) REFERENCES `parent_t` (`id`) ON DELETE SET NULL"),
         "missing FK in SHOW CREATE TABLE: {ddl}"
     );
     assert!(
-        ddl.contains("CONSTRAINT `CHK_QTY` CHECK (qty > 0)"),
+        ddl.contains("CONSTRAINT `chk_qty` CHECK (qty > 0)"),
         "missing CHECK in SHOW CREATE TABLE: {ddl}"
     );
 }

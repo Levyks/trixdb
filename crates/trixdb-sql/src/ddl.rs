@@ -793,12 +793,10 @@ impl Lowering<'_> {
                 && !user.eq_ignore_ascii_case(&caller)
                 && principal.is_none()
             {
-                return Err(DbError::Mysql {
-                    code: 1449,
-                    message: format!(
-                        "The user specified as a definer ('{user}'@'{host}') does not exist"
-                    ),
-                });
+                return Err(DbError::Rule(trixdb_core::Rule::DefinerMissing {
+                    user: user.to_string(),
+                    host: host.to_string(),
+                }));
             }
             definer_id = principal.map(|principal| principal.id).unwrap_or(0);
             definer_user = user;

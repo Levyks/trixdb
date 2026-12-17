@@ -1326,10 +1326,9 @@ fn check_view_options(checks: &[ViewRowCheck], row: &[Value]) -> Result<(), DbEr
     let image = Row::new(row.to_vec());
     for check in checks {
         if check.predicate.eval(&image)?.truthy() != Some(true) {
-            return Err(DbError::Mysql {
-                code: 1369,
-                message: format!("CHECK OPTION failed '{}'", check.view),
-            });
+            return Err(DbError::Rule(trixdb_core::Rule::ViewCheckOptionFailed(
+                check.view.clone(),
+            )));
         }
     }
     Ok(())
@@ -1648,13 +1647,9 @@ impl InsertProgram {
                         && !self.virtuals.contains(index)
                         && mysql.is_some_and(|env| env.strict_write())
                     {
-                        return Err(DbError::Mysql {
-                            code: 1364,
-                            message: format!(
-                                "Field '{}' doesn't have a default value",
-                                column.display_spelling()
-                            ),
-                        });
+                        return Err(DbError::Rule(trixdb_core::Rule::ColumnHasNoDefault(
+                            column.display_spelling().to_string(),
+                        )));
                     }
                 }
             }

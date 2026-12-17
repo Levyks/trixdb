@@ -823,6 +823,16 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 .filter(|parsed| !parsed.truncated)
                 .map(|parsed| Value::Time(parsed.fields.to_time())),
             (Class::Time, Value::Time(_)) => Some(value),
+            _ if matches!(column.data_type(), DataType::Uuid) => match &value {
+                Value::Uuid(id) => Some(Value::Uuid(*id)),
+                Value::Varchar(text) => trixdb_core::Uuid::try_parse(text)
+                    .ok()
+                    .map(|id| Value::Uuid(id.into_bytes())),
+                Value::Bytes(bytes) => <[u8; 16]>::try_from(bytes.as_slice())
+                    .ok()
+                    .map(Value::Uuid),
+                _ => None,
+            },
             (Class::Str, Value::Varchar(text)) => {
                 if of.is_binary_text() {
                     Some(Value::Bytes(with.charset().encode(text).0))

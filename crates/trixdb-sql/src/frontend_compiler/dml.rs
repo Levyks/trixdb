@@ -68,16 +68,14 @@ pub(crate) fn lower(
                     ));
                 }
                 if !update.order_by.is_empty() {
-                    return Err(DbError::Mysql {
-                        code: 1221,
-                        message: "Incorrect usage of UPDATE and ORDER BY".into(),
-                    });
+                    return Err(DbError::Rule(trixdb_core::Rule::MultiTableUpdateClause(
+                        "ORDER BY",
+                    )));
                 }
                 if update.limit.is_some() {
-                    return Err(DbError::Mysql {
-                        code: 1221,
-                        message: "Incorrect usage of UPDATE and LIMIT".into(),
-                    });
+                    return Err(DbError::Rule(trixdb_core::Rule::MultiTableUpdateClause(
+                        "LIMIT",
+                    )));
                 }
                 Mutation::Update(Arc::new(MultiUpdateLowering(parsed)))
             } else {
@@ -105,10 +103,9 @@ pub(crate) fn lower(
                 if !delete.order_by.is_empty() || delete.limit.is_some() {
                     // MySQL rejects ORDER BY/LIMIT on a multi-table DELETE as
                     // syntax, before any semantic check.
-                    return Err(DbError::Mysql {
-                        code: 1064,
-                        message: "You have an error in your SQL syntax; multi-table DELETE does not accept ORDER BY or LIMIT".into(),
-                    });
+                    return Err(DbError::Syntax(
+                        "multi-table DELETE does not accept ORDER BY or LIMIT".into(),
+                    ));
                 }
                 Mutation::Delete(Arc::new(MultiDeleteLowering(parsed)))
             } else {
@@ -1189,10 +1186,9 @@ fn join_source_layout(
             .iter()
             .any(|earlier| earlier.qualifier == factor.qualifier)
         {
-            return Err(DbError::Mysql {
-                code: 1066,
-                message: format!("Not unique table/alias: '{}'", factor.qualifier),
-            });
+            return Err(DbError::Rule(trixdb_core::Rule::DuplicateTableAlias(
+                factor.qualifier.clone(),
+            )));
         }
     }
     for factor in &mut tables {
@@ -1459,10 +1455,9 @@ impl DeletePlanSource for MultiDeleteLowering {
                 DbError::Unsupported("joined DELETE of a view is not supported".into())
             })?;
             if !seen.insert(index) {
-                return Err(DbError::Mysql {
-                    code: 1066,
-                    message: format!("Not unique table/alias: '{name}'"),
-                });
+                return Err(DbError::Rule(trixdb_core::Rule::DuplicateTableAlias(
+                    name.clone(),
+                )));
             }
             debug_assert_eq!(factor.columns.len(), table.columns.len());
             targets.push(BoundJoinTarget {

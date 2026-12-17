@@ -1348,7 +1348,10 @@ impl<'a> CoercionPlan<'a> {
 fn probe_exactly_comparable(column_type: &DataType, probe: &Value) -> bool {
     match column_type {
         DataType::Unsigned { .. } => matches!(probe, Value::Int64(_) | Value::Decimal(_)),
-        DataType::Uuid => matches!(probe, Value::Uuid(_)),
+        DataType::Uuid => matches!(
+            probe,
+            Value::Uuid(_) | Value::Varchar(_) | Value::Bytes(_)
+        ),
         // Compared through their text forms, never probed.
         DataType::Json
         | DataType::Enum { .. }
@@ -1407,6 +1410,9 @@ pub fn probe_domain_key(data_type: &DataType, domain: &Domain, probe: &Value) ->
                 return None;
             }
             Value::Int64(v.to_i64()?)
+        }
+        (Domain::Uuid, Value::Varchar(_) | Value::Bytes(_)) => {
+            domain.normalize_input("", probe.clone()).ok()?
         }
         (Domain::BinaryFloat { .. }, Value::Int64(v)) => Value::Float64(*v as f64),
         (Domain::BinaryFloat { .. }, Value::Decimal(v)) => {

@@ -1,6 +1,6 @@
 //! Multi-table UPDATE/DELETE joins and UPDATE IGNORE on MySQL sessions.
 
-use trixdb_core::{DbError, Value};
+use trixdb_core::{DbError, FaultContext, Rule, Value};
 use trixdb_sql::{Engine, EngineExt as _, Outcome, Session, SessionConfig};
 
 fn session() -> Session {
@@ -482,9 +482,16 @@ fn mysql_multitable_order_by_and_limit_rejections() {
         )
         .unwrap_err();
     assert!(
-        matches!(error, DbError::Mysql { code: 1221, ref message } if message == "Incorrect usage of UPDATE and ORDER BY"),
+        matches!(&error, DbError::Rule(Rule::MultiTableUpdateClause("ORDER BY"))),
         "{error:?}"
     );
+    let diagnostic = trixdb_sql::mysql::diagnose(
+        &error,
+        &FaultContext::default(),
+        &Default::default(),
+    );
+    assert_eq!(diagnostic.code, 1221);
+    assert_eq!(diagnostic.text, "Incorrect usage of UPDATE and ORDER BY");
     let error = session
         .execute(
             "UPDATE people p JOIN teams t ON t.id = p.team_id SET p.name = 'x' LIMIT 1",
@@ -492,19 +499,29 @@ fn mysql_multitable_order_by_and_limit_rejections() {
         )
         .unwrap_err();
     assert!(
-        matches!(error, DbError::Mysql { code: 1221, ref message } if message == "Incorrect usage of UPDATE and LIMIT"),
+        matches!(&error, DbError::Rule(Rule::MultiTableUpdateClause("LIMIT"))),
         "{error:?}"
     );
+    let diagnostic = trixdb_sql::mysql::diagnose(
+        &error,
+        &FaultContext::default(),
+        &Default::default(),
+    );
+    assert_eq!(diagnostic.code, 1221);
+    assert_eq!(diagnostic.text, "Incorrect usage of UPDATE and LIMIT");
     let error = session
         .execute(
             "DELETE p FROM people p JOIN teams t ON t.id = p.team_id ORDER BY p.id LIMIT 1",
             &[],
         )
         .unwrap_err();
-    assert!(
-        matches!(error, DbError::Mysql { code: 1064, .. }),
-        "{error:?}"
+    assert!(matches!(&error, DbError::Syntax(_)), "{error:?}");
+    let diagnostic = trixdb_sql::mysql::diagnose(
+        &error,
+        &FaultContext::default(),
+        &Default::default(),
     );
+    assert_eq!(diagnostic.code, 1064);
     // Single-table ORDER BY/LIMIT remains supported.
     assert_eq!(
         exec(

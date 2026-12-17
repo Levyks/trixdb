@@ -741,13 +741,9 @@ fn computed_order_keys<'q>(
             .enumerate()
             .find(|(_, key)| expression_has_aggregate_call(&key.expr, frontend))
         {
-            return Err(DbError::Mysql {
-                code: 3029,
-                message: format!(
-                    "Expression #{} of ORDER BY contains aggregate function and applies to the result of a non-aggregated query",
-                    position + 1
-                ),
-            });
+            return Err(DbError::Rule(trixdb_core::Rule::AggregateInOrderBy(
+                position + 1,
+            )));
         }
     }
     if !keys.iter().any(|key| computed(&key.expr)) {
@@ -1555,10 +1551,7 @@ fn bind_select<'t>(
             )
         })
     {
-        return Err(DbError::Mysql {
-            code: 1096,
-            message: "No tables used".into(),
-        });
+        return Err(DbError::Rule(trixdb_core::Rule::NoTablesUsed));
     }
     if select.into.is_some()
         || select.prewhere.is_some()
@@ -4568,13 +4561,9 @@ fn bind_table_factor<'t>(
 
     if ctx.config.dialect() == Dialect::MySql {
         if schema.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
-            return Err(DbError::Mysql {
-                code: 1109,
-                message: format!(
-                    "Unknown table '{}' in information_schema",
-                    table_name.to_lowercase()
-                ),
-            });
+            return Err(DbError::Rule(
+                trixdb_core::Rule::UnknownInformationSchemaTable(table_name.to_string()),
+            ));
         }
         if !schema.eq_ignore_ascii_case("default")
             && ctx.catalog.namespace_user_id(&schema).is_none()

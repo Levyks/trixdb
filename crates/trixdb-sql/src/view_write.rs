@@ -71,13 +71,7 @@ impl BoundViewDml {
 
     /// The error MySQL raises when an INSERT cannot write this view/column.
     pub fn non_insertable(&self) -> DbError {
-        DbError::Mysql {
-            code: 1471,
-            message: format!(
-                "The target table '{}' of the INSERT is not insertable-into",
-                self.display
-            ),
-        }
+        DbError::Rule(trixdb_core::Rule::ViewNotInsertable(self.display.clone()))
     }
 
     /// The error MySQL raises when UPDATE/DELETE cannot write this view/column.
@@ -87,13 +81,10 @@ impl BoundViewDml {
             ViewDmlEvent::Update => "UPDATE",
             ViewDmlEvent::Delete => "DELETE",
         };
-        DbError::Mysql {
-            code: 1288,
-            message: format!(
-                "The target table '{}' of the {} is not updatable",
-                self.display, action
-            ),
-        }
+        DbError::Rule(trixdb_core::Rule::ViewNotUpdatable {
+            action,
+            target: self.display.clone(),
+        })
     }
 }
 
@@ -556,21 +547,12 @@ fn non_updatable(view: &ViewDef, event: ViewDmlEvent) -> DbError {
         view.display_spelling()
     );
     if event == ViewDmlEvent::Insert {
-        DbError::Mysql {
-            code: 1471,
-            message: format!(
-                "The target table '{}' of the INSERT is not insertable-into",
-                display
-            ),
-        }
+        DbError::Rule(trixdb_core::Rule::ViewNotInsertable(display))
     } else {
-        DbError::Mysql {
-            code: 1288,
-            message: format!(
-                "The target table '{}' of the {} is not updatable",
-                display, action
-            ),
-        }
+        DbError::Rule(trixdb_core::Rule::ViewNotUpdatable {
+            action,
+            target: display,
+        })
     }
 }
 

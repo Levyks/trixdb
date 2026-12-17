@@ -98,7 +98,7 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
         | Bytea => DataType::Bytes,
         Bool | Boolean => DataType::Bool,
         JSON => DataType::Json,
-        Uuid => return Err(mysql_syntax(&ast.to_string())),
+        Uuid => DataType::Uuid,
         TinyIntUnsigned(_) | UTinyInt => DataType::Unsigned { bits: 8 },
         SmallIntUnsigned(_) | Int2Unsigned(_) | USmallInt => DataType::Unsigned { bits: 16 },
         MediumIntUnsigned(_) => DataType::Unsigned { bits: 24 },
@@ -123,7 +123,7 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
                 "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => text(None),
                 "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
                 "JSON" => DataType::Json,
-                "UUID" => return Err(mysql_syntax(&ast.to_string())),
+                "UUID" => DataType::Uuid,
                 "INTEGER" | "INT" | "TINYINT" | "MEDIUMINT" => DataType::Int64,
                 "YEAR" => match custom_length(modifiers) {
                     None | Some(4) => DataType::Year,
@@ -142,16 +142,6 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
     })
 }
 
-
-/// Errno 1064 for a type spelling MySQL's grammar does not have.
-fn mysql_syntax(text: &str) -> DbError {
-    DbError::Mysql {
-        code: 1064,
-        message: format!(
-            "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{text}' at line 1"
-        ),
-    }
-}
 
 /// `DECIMAL` without arguments is `DECIMAL(10,0)`, and the scale lies between
 /// zero and the precision.

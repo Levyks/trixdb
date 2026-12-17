@@ -787,6 +787,31 @@ pub enum Rule {
     SpatialIndexGeometry,
     /// A SPATIAL index names a column that may hold NULL.
     SpatialIndexNotNull,
+    /// A view write produced a row its `CHECK OPTION` rejects.
+    ViewCheckOptionFailed(String),
+    /// A strict-mode write omitted a column that has no default.
+    ColumnHasNoDefault(String),
+    /// A full-text search names columns no full-text index covers together.
+    FulltextIndexMissing,
+    /// A view or program unit names a definer that does not exist.
+    DefinerMissing { user: String, host: String },
+    /// `ORDER BY` uses an aggregate in a query that does not aggregate.
+    AggregateInOrderBy(usize),
+    /// A write statement reads no table where its dialect requires one.
+    NoTablesUsed,
+    /// `INFORMATION_SCHEMA` has no table of this name.
+    UnknownInformationSchemaTable(String),
+    /// A multi-table `UPDATE` uses a clause the form does not accept.
+    MultiTableUpdateClause(&'static str),
+    /// Two entries in a write's table list share one alias or target.
+    DuplicateTableAlias(String),
+    /// The target view cannot accept inserted rows.
+    ViewNotInsertable(String),
+    /// The target view cannot accept rows for this write.
+    ViewNotUpdatable {
+        action: &'static str,
+        target: String,
+    },
 }
 
 impl std::fmt::Display for Rule {
@@ -1031,6 +1056,31 @@ impl std::fmt::Display for Rule {
             }
             Self::SpatialIndexNotNull => {
                 f.write_str("All parts of a SPATIAL index must be NOT NULL")
+            }
+            Self::ViewCheckOptionFailed(view) => write!(f, "CHECK OPTION failed for view {view}"),
+            Self::ColumnHasNoDefault(column) => {
+                write!(f, "column {column} has no default value")
+            }
+            Self::FulltextIndexMissing => {
+                f.write_str("no full-text index covers the searched columns")
+            }
+            Self::DefinerMissing { user, host } => {
+                write!(f, "definer {user}@{host} does not exist")
+            }
+            Self::AggregateInOrderBy(position) => {
+                write!(f, "ORDER BY expression {position} contains an aggregate function")
+            }
+            Self::NoTablesUsed => f.write_str("no tables used"),
+            Self::UnknownInformationSchemaTable(name) => {
+                write!(f, "unknown information_schema table {name}")
+            }
+            Self::MultiTableUpdateClause(clause) => {
+                write!(f, "multi-table UPDATE cannot use {clause}")
+            }
+            Self::DuplicateTableAlias(name) => write!(f, "duplicate table alias {name}"),
+            Self::ViewNotInsertable(target) => write!(f, "view {target} is not insertable"),
+            Self::ViewNotUpdatable { action, target } => {
+                write!(f, "view {target} is not updatable for {action}")
             }
         }
     }

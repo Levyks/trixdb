@@ -225,11 +225,12 @@ pub fn lower<H: LowerHost + ?Sized>(
                     _ => return Err(syntax("this clause is not MySQL's")),
                 }
             }
+            let reverse_ties = !keys.is_empty();
             Ok(Box::new(OrderedAggregate {
                 separator,
                 fraction: 0.0,
                 keys,
-                reverse_ties: true,
+                reverse_ties,
             }))
         })
         .transpose()?;
