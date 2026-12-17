@@ -221,7 +221,7 @@ fn derive(
     }
     let indexed = first_correlated.is_some_and(|column| {
         table.primary_key.first() == Some(&column)
-            || table.physical_indexes().any(|index| {
+            || table.usable_indexes().any(|index| {
                 index
                     .columns
                     .first()

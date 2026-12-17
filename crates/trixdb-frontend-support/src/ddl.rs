@@ -3,11 +3,15 @@
 //! frontend reads through [`DdlRules`]. The engine resolves and persists them.
 
 use sqlparser::ast::{
-    CheckConstraint, ColumnDef as AstColumn, ColumnOption, ConstraintCharacteristics,
-    DataType as AstDataType, Expr, ForeignKeyConstraint, GeneratedAs, GeneratedExpressionMode,
-    Ident, IndexColumn, SequenceOptions, TableConstraint,
+    CheckConstraint, ColumnDef as AstColumn, ColumnOption, ColumnOptionDef,
+    ConstraintCharacteristics,
+    DataType as AstDataType, Expr, ForeignKeyConstraint, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GeneratedAs, GeneratedExpressionMode, Ident, IndexColumn, IndexOption,
+    SequenceOptions, TableConstraint, Value as AstValue,
 };
 use sqlparser::tokenizer::Token;
+use trixdb_catalog::{IndexAttributes, Label};
+use trixdb_compiler_port::schema::ColumnOptions;
 use trixdb_core::{ConstraintState, DataType, DbError, Rule};
 
 /// Hints extracted by `preprocess_oracle_ddl` for clauses that sqlparser
@@ -49,6 +53,28 @@ pub struct OracleConstraintStateHint {
 pub trait DdlRules {
     fn name(&self, ident: &Ident) -> String;
 
+    /// The name of a constraint or an index, with the spelling it is shown in
+    /// when that is not its resolution key.
+    fn label(&self, ident: &Ident) -> Label {
+        Label {
+            key: self.name(ident),
+            spelling: String::new(),
+        }
+    }
+
+    /// `UNIQUE` declares an index, whose keys may be prefixes, descending or
+    /// expressions.
+    fn unique_is_index(&self) -> bool {
+        false
+    }
+
+    /// Whether `ON UPDATE expr` sets the column to the statement time.
+    fn updates_to_now(&self, expr: &Expr, _data_type: Option<&DataType>) -> Result<bool, DbError> {
+        Err(DbError::Unsupported(format!(
+            "column option `ON UPDATE {expr}` is not supported"
+        )))
+    }
+
     fn data_type(&self, ast: &AstDataType) -> Result<DataType, DbError>;
 
     /// The declared type spelling the column keeps and enforces, if the
@@ -87,33 +113,45 @@ pub struct IdentitySpec {
 #[derive(Debug, Clone)]
 pub enum ConstraintSpec {
     PrimaryKey {
-        name: Option<String>,
+        name: Option<Label>,
         columns: Vec<String>,
         state: ConstraintState,
     },
     Unique {
-        name: Option<String>,
+        name: Option<Label>,
         columns: Vec<String>,
         state: ConstraintState,
     },
-    /// A non-unique index declared inside the table.
-    Index {
-        name: Option<String>,
-        columns: Vec<String>,
-    },
+    /// An index declared inside the table.
+    Index(Box<IndexSpec>),
     Check {
-        name: Option<String>,
+        name: Option<Label>,
         /// Set for a column-level constraint, which may only name its column.
         column: Option<String>,
         check: CheckConstraint,
         state: ConstraintState,
     },
     ForeignKey {
-        name: Option<String>,
+        name: Option<Label>,
         columns: Vec<String>,
         key: ForeignKeyConstraint,
         state: ConstraintState,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexSpec {
+    pub name: Option<Label>,
+    pub unique: bool,
+    /// Keys with their descending flag.
+    pub keys: Vec<(KeySpec, bool)>,
+    pub attributes: IndexAttributes,
+}
+
+#[derive(Debug, Clone)]
+pub enum KeySpec {
+    Column { name: String, prefix: Option<u32> },
+    Expression(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +168,7 @@ pub struct ColumnSpec {
     pub identity: Option<IdentitySpec>,
     /// The column-level constraints, in written order.
     pub constraints: Vec<ConstraintSpec>,
+    pub options: ColumnOptions,
 }
 
 /// A change to an existing column, from `MODIFY` or `ALTER COLUMN`.
@@ -144,6 +183,11 @@ pub struct ColumnChange {
     /// Applied in written order, after the type.
     pub edits: Vec<ColumnEdit>,
     pub default_on_null: bool,
+    pub options: ColumnOptions,
+    /// The expression of a generated column.
+    pub generated: Option<Expr>,
+    pub auto_increment: bool,
+    pub constraints: Vec<ConstraintSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +197,8 @@ pub enum ColumnEdit {
     Default(Box<Expr>),
 }
 
+/// A change reads its clauses as a column definition does, and says which of
+/// them were written.
 pub fn lower_change<'a>(
     rules: &impl DdlRules,
     column: &Ident,
@@ -160,30 +206,43 @@ pub fn lower_change<'a>(
     options: impl IntoIterator<Item = &'a ColumnOption>,
     default_on_null: bool,
 ) -> Result<ColumnChange, DbError> {
+    let options: Vec<ColumnOptionDef> = options
+        .into_iter()
+        .map(|option| ColumnOptionDef {
+            name: None,
+            option: option.clone(),
+        })
+        .collect();
     let mut edits = Vec::new();
-    for option in options {
+    for ColumnOptionDef { option, .. } in &options {
         match option {
             ColumnOption::NotNull => edits.push(ColumnEdit::NotNull),
             ColumnOption::Null => edits.push(ColumnEdit::Null),
-            ColumnOption::Default(expr) => {
-                reject_parameters(expr, "stored column defaults")?;
-                edits.push(ColumnEdit::Default(Box::new(expr.clone())));
-            }
-            ColumnOption::DialectSpecific(_) => {}
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "column option `{other}` is not supported in MODIFY"
-                )));
-            }
+            ColumnOption::Default(expr) => edits.push(ColumnEdit::Default(Box::new(expr.clone()))),
+            _ => {}
         }
     }
+    let spec = lower_column(
+        rules,
+        &AstColumn {
+            name: column.clone(),
+            data_type: data_type.cloned().unwrap_or(AstDataType::Unspecified),
+            options,
+        },
+    )?;
     Ok(ColumnChange {
         written: column.clone(),
-        name: rules.name(column),
-        data_type: data_type.map(|ast| rules.data_type(ast)).transpose()?,
-        declared_type: data_type.and_then(|ast| rules.declared_type(ast)),
+        name: spec.name,
+        data_type: spec.data_type,
+        declared_type: data_type.and(spec.declared_type),
         edits,
         default_on_null,
+        options: spec.options,
+        generated: spec.generated,
+        auto_increment: spec
+            .identity
+            .is_some_and(|identity| identity.kind == IdentityKind::AutoIncrement),
+        constraints: spec.constraints,
     })
 }
 
@@ -203,6 +262,7 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
         generated: None,
         identity: None,
         constraints: Vec::new(),
+        options: ColumnOptions::default(),
         name,
     };
     for option_def in &column.options {
@@ -211,7 +271,7 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
                 .name
                 .as_ref()
                 .or(fallback)
-                .map(|ident| rules.name(ident))
+                .map(|ident| rules.label(ident))
         };
         match &option_def.option {
             ColumnOption::Null => spec.nullable = true,
@@ -235,9 +295,12 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
                 }
                 if let Some(expr) = generation_expr {
                     if matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored)) {
-                        return Err(DbError::Unsupported(
-                            "STORED generated columns are not supported; use VIRTUAL".into(),
-                        ));
+                        if !rules.unique_is_index() {
+                            return Err(DbError::Unsupported(
+                                "STORED generated columns are not supported; use VIRTUAL".into(),
+                            ));
+                        }
+                        spec.options.stored = true;
                     }
                     reject_parameters(expr, "virtual column expressions")?;
                     spec.generated = Some(expr.clone());
@@ -285,6 +348,20 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
                     state,
                 });
             }
+            ColumnOption::Unique(_) if rules.unique_is_index() => {
+                spec.constraints.push(ConstraintSpec::Index(Box::new(IndexSpec {
+                    name: named(None),
+                    unique: true,
+                    keys: vec![(
+                        KeySpec::Column {
+                            name: spec.name.clone(),
+                            prefix: None,
+                        },
+                        false,
+                    )],
+                    attributes: IndexAttributes::default(),
+                })));
+            }
             ColumnOption::Unique(unique) => {
                 let state = check_characteristics(unique.characteristics.as_ref())?;
                 spec.constraints.push(ConstraintSpec::Unique {
@@ -305,7 +382,12 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
                 state: check_characteristics(key.characteristics.as_ref())?,
                 key: key.clone(),
             }),
-            ColumnOption::Comment(_) | ColumnOption::DialectSpecific(_) => {}
+            ColumnOption::Comment(text) => spec.options.comment = Some(text.clone()),
+            ColumnOption::Invisible => spec.options.invisible = true,
+            ColumnOption::OnUpdate(expr) => {
+                spec.options.on_update_now =
+                    rules.updates_to_now(expr, spec.data_type.as_ref())?;
+            }
             other => {
                 return Err(DbError::Unsupported(format!(
                     "column option `{other}` is not supported"
@@ -320,7 +402,7 @@ pub fn lower_constraint(
     rules: &impl DdlRules,
     constraint: &TableConstraint,
 ) -> Result<ConstraintSpec, DbError> {
-    let name = |ident: Option<&Ident>| ident.map(|ident| rules.name(ident));
+    let name = |ident: Option<&Ident>| ident.map(|ident| rules.label(ident));
     Ok(match constraint {
         TableConstraint::PrimaryKey(pk) => {
             let state = check_characteristics(pk.characteristics.as_ref())?;
@@ -330,6 +412,15 @@ pub fn lower_constraint(
                 state,
             }
         }
+        TableConstraint::Unique(unique) if rules.unique_is_index() => {
+            check_characteristics(unique.characteristics.as_ref())?;
+            ConstraintSpec::Index(Box::new(IndexSpec {
+                name: name(unique.index_name.as_ref().or(unique.name.as_ref())),
+                unique: true,
+                keys: index_keys(rules, &unique.columns)?,
+                attributes: index_attributes(&unique.index_options),
+            }))
+        }
         TableConstraint::Unique(unique) => {
             let state = check_characteristics(unique.characteristics.as_ref())?;
             ConstraintSpec::Unique {
@@ -338,10 +429,12 @@ pub fn lower_constraint(
                 state,
             }
         }
-        TableConstraint::Index(index) => ConstraintSpec::Index {
+        TableConstraint::Index(index) => ConstraintSpec::Index(Box::new(IndexSpec {
             name: name(index.name.as_ref()),
-            columns: index_column_names(rules, &index.columns)?,
-        },
+            unique: false,
+            keys: index_keys(rules, &index.columns)?,
+            attributes: index_attributes(&index.index_options),
+        })),
         TableConstraint::Check(check) => ConstraintSpec::Check {
             name: name(check.name.as_ref()),
             column: None,
@@ -360,6 +453,68 @@ pub fn lower_constraint(
             )));
         }
     })
+}
+
+/// The index option text that asks for an index no plan reads, which the parser
+/// has no option for.
+pub const INVISIBLE_INDEX: &str = "\u{1}INVISIBLE";
+
+/// What the options of an index declare. Its algorithm is always a tree.
+pub fn index_attributes(options: &[IndexOption]) -> IndexAttributes {
+    let mut attributes = IndexAttributes::default();
+    for option in options {
+        match option {
+            IndexOption::Comment(text) if text == INVISIBLE_INDEX => attributes.invisible = true,
+            IndexOption::Comment(text) => attributes.comment.clone_from(text),
+            IndexOption::Using(_) => {}
+        }
+    }
+    attributes
+}
+
+/// `column`, `column(length)` and `(expression)`, each with its direction.
+pub fn index_keys(
+    rules: &impl DdlRules,
+    columns: &[IndexColumn],
+) -> Result<Vec<(KeySpec, bool)>, DbError> {
+    columns
+        .iter()
+        .map(|column| {
+            let key = match &column.column.expr {
+                Expr::Identifier(ident) => KeySpec::Column {
+                    name: rules.name(ident),
+                    prefix: None,
+                },
+                Expr::Nested(expr) => {
+                    reject_parameters(expr, "index expressions")?;
+                    KeySpec::Expression((**expr).clone())
+                }
+                Expr::Function(call) => match (call.name.0.as_slice(), prefix_length(call)) {
+                    ([part], Some(length)) if part.as_ident().is_some() => KeySpec::Column {
+                        name: rules.name(part.as_ident().expect("checked")),
+                        prefix: Some(length),
+                    },
+                    _ => return Err(DbError::Syntax(format!("index key `{call}`"))),
+                },
+                other => return Err(DbError::Syntax(format!("index key `{other}`"))),
+            };
+            Ok((key, column.column.options.asc == Some(false)))
+        })
+        .collect()
+}
+
+/// The number a key part such as `name(10)`, which parses as a call, holds.
+fn prefix_length(call: &Function) -> Option<u32> {
+    let FunctionArguments::List(list) = &call.args else {
+        return None;
+    };
+    match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))] => match &value.value {
+            AstValue::Number(digits, _) => digits.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The plain column names of a key or index column list.

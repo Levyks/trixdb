@@ -360,7 +360,7 @@ fn index_range<V: Clone + PartialEq>(
     table: &TableDef,
     comparisons: &Comparisons<V>,
 ) -> Option<AccessPath<V>> {
-    for index in table.physical_indexes() {
+    for index in table.usable_indexes() {
         let Some(first) = index.columns.first() else {
             continue;
         };
@@ -552,7 +552,7 @@ fn enforced(
     }
     stats.total == 1
         && stats.equalities == 1
-        && table.physical_indexes().any(|index| {
+        && table.usable_indexes().any(|index| {
             index
                 .columns
                 .first()
@@ -579,7 +579,7 @@ pub fn equality_key_ordering<V: PartialEq>(
         return None;
     }
     let index = table
-        .physical_indexes()
+        .usable_indexes()
         .find(|index| index.id == *index_id)?;
     if index.columns.len() != 1 || index.columns[0].desc || table.primary_key.is_empty() {
         return None;
@@ -693,7 +693,7 @@ fn order_walk<V: Clone>(
             if !limited {
                 return None;
             }
-            table.physical_indexes().find_map(|index| {
+            table.usable_indexes().find_map(|index| {
                 let reverse = index_direction(table, index, keys, comparisons)?;
                 Some(OrderedAccess {
                     path: AccessPath::IndexRange {
@@ -707,7 +707,7 @@ fn order_walk<V: Clone>(
         }
         AccessPath::IndexRange { index_id, .. } => {
             let index = table
-                .physical_indexes()
+                .usable_indexes()
                 .find(|index| index.id == *index_id)?;
             keep(index_direction(table, index, keys, comparisons)?)
         }
@@ -732,7 +732,7 @@ pub fn probe_shapes(table: &TableDef, key_columns: &[usize]) -> Vec<ProbeShape> 
         }
         shapes.push(ProbeShape::PrimaryPrefix { positions: prefix });
     }
-    for index in table.physical_indexes() {
+    for index in table.usable_indexes() {
         if let Some(position) = index
             .columns
             .first()

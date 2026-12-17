@@ -485,6 +485,13 @@ fn insert_target_columns(
     config: &dyn BindConfig,
 ) -> Result<Vec<usize>, DbError> {
     if insert.columns.is_empty() {
+        // `VALUES ()` supplies nothing: every column takes its default.
+        if let Some(source) = &insert.source
+            && let sqlparser::ast::SetExpr::Values(values) = source.body.as_ref()
+            && values.rows.iter().all(|row| row.content.is_empty())
+        {
+            return Ok(Vec::new());
+        }
         return Ok(table
             .columns
             .iter()

@@ -886,6 +886,15 @@ impl Lowering<'_> {
                 options,
                 column_position.as_ref(),
             )?,
+            AlterTableOperation::AutoIncrement { value, .. } => {
+                let next = match &value.value {
+                    ast::Value::Number(digits, _) => digits.parse().ok(),
+                    _ => None,
+                };
+                AlterOperation::RestartKeys(next.ok_or_else(|| {
+                    DbError::Syntax(format!("AUTO_INCREMENT takes a number, not {value}"))
+                })?)
+            }
             AlterTableOperation::DropIndex { name } => AlterOperation::DropIndex(self.name(name)),
             AlterTableOperation::AddConstraint {
                 constraint,

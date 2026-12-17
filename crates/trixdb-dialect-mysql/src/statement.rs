@@ -1,7 +1,7 @@
 //! One MySQL statement, from client text to tree, bind layout and
 //! classification (G14.B).
 
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{AssignmentTarget, Expr, Insert, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
@@ -81,6 +81,32 @@ pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
     })
 }
 
+/// `INSERT ... SET a = 1, b = 2` names its columns and values in pairs.
+fn assignments_as_values(insert: &mut Insert) -> Result<(), DbError> {
+    if insert.assignments.is_empty() {
+        return Ok(());
+    }
+    let mut row = Vec::with_capacity(insert.assignments.len());
+    for assignment in std::mem::take(&mut insert.assignments) {
+        let AssignmentTarget::ColumnName(name) = assignment.target else {
+            return Err(DbError::Syntax(
+                "INSERT ... SET assigns one column at a time".into(),
+            ));
+        };
+        insert.columns.push(name);
+        row.push(assignment.value);
+    }
+    let mut source = parse_select_query("VALUES ROW(1)")?;
+    if let SetExpr::Values(values) = source.body.as_mut() {
+        values.explicit_row = false;
+        if let Some(first) = values.rows.first_mut() {
+            first.content = row;
+        }
+    }
+    insert.source = Some(Box::new(source));
+    Ok(())
+}
+
 /// `ALTER TABLE ... DROP CHECK name` and `DROP KEY name` are other spellings of
 /// clauses the parser reads: `DROP CONSTRAINT` and `DROP INDEX`.
 fn respell_drops(tokens: &mut [TokenWithSpan]) {
@@ -158,6 +184,9 @@ pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
         )));
     }
     let mut statement = statements.remove(0);
+    if let Statement::Insert(insert) = &mut statement {
+        assignments_as_values(insert)?;
+    }
     crate::headings::pin_headings(&mut statement, sql);
     let class = Classification::of(&statement);
     Ok(MysqlStatement {

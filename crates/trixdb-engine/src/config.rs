@@ -435,6 +435,19 @@ impl LanguageState {
         }
     }
 
+    /// The series generated keys are taken from; `None` is every integer. An
+    /// offset past the increment counts as none, as in InnoDB.
+    pub fn key_series(&self) -> Option<(i64, i64)> {
+        let setting = |name: &str| match self.system_variables.get(name) {
+            Some(Value::Int64(value)) if *value >= 1 => *value,
+            _ => 1,
+        };
+        let increment = setting("AUTO_INCREMENT_INCREMENT");
+        let offset = setting("AUTO_INCREMENT_OFFSET");
+        let offset = if offset > increment { 1 } else { offset };
+        (increment > 1).then_some((increment, offset))
+    }
+
     /// The text a system variable was given, when it was assigned.
     fn assigned_text(&self, name: &str) -> Option<String> {
         match self.system_variables.get(name) {

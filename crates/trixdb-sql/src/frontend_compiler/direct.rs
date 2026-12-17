@@ -540,7 +540,7 @@ fn build_point_spec(table: &TableDef, predicate: &[Conjunct]) -> Option<PointSpe
     }
 
     for index in table
-        .physical_indexes()
+        .usable_indexes()
         .filter(|idx| idx.unique && idx.state.enabled)
     {
         let mut keys = Vec::with_capacity(index.columns.len());
@@ -1405,7 +1405,7 @@ fn try_execute_direct_point(
         PointTarget::UniqueIndex { index_id, .. } => {
             let index = plan
                 .table
-                .physical_indexes()
+                .usable_indexes()
                 .find(|index| index.id == *index_id)
                 .ok_or_else(|| DbError::Internal(format!("direct plan has no index {index_id}")))?;
             if let Some(instr) = instr {

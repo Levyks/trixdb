@@ -1193,6 +1193,14 @@ pub struct CaseReport {
 /// An outcome as typed text, nothing rounded or trimmed.
 fn transcript(outcome: &Outcome) -> Vec<String> {
     match outcome {
+        Outcome::Results { sets, end } => sets
+            .iter()
+            .enumerate()
+            .flat_map(|(at, set)| {
+                std::iter::once(format!("result set {}", at + 1)).chain(transcript(set))
+            })
+            .chain(transcript(end))
+            .collect(),
         Outcome::Rows { columns, rows } => columns
             .iter()
             .map(|column| {
@@ -1215,9 +1223,6 @@ fn transcript(outcome: &Outcome) -> Vec<String> {
                 format!("row {}", cells.join(" | "))
             }))
             .collect(),
-        Outcome::Results { sets, end } => {
-            sets.iter().chain([&**end]).flat_map(transcript).collect()
-        }
         Outcome::Affected(count) => vec![format!("affected {count}")],
         Outcome::Done => vec!["done".to_string()],
         Outcome::Error {

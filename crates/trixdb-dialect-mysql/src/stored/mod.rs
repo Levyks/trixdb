@@ -71,7 +71,7 @@ pub enum Header {
     Routine {
         /// The parameter list as written, without its parentheses.
         parameters: String,
-        returns: Option<Local>,
+        returns: Option<Box<Local>>,
         characteristics: Characteristics,
     },
     Trigger {
@@ -338,7 +338,7 @@ fn routine_header(cursor: &mut Cursor<'_>, function: bool) -> Result<Header, DbE
         let mut types = BodyParser::new(cursor.clone(), &NoStatements, Kind::Function);
         let local = types.declared_type("")?;
         cursor.at = types.cursor.at;
-        Some(local)
+        Some(Box::new(local))
     } else {
         None
     };
@@ -687,15 +687,14 @@ pub fn parameters(text: &str) -> Result<Vec<(Mode, Local)>, DbError> {
 }
 
 fn parameter(cursor: &mut Cursor<'_>, modes: bool) -> Result<(Mode, String), DbError> {
-    let mode = if !modes {
-        Mode::In
-    } else if cursor.take_word("IN") {
-        Mode::In
-    } else if cursor.take_word("OUT") {
+    let mode = if modes && cursor.take_word("OUT") {
         Mode::Out
-    } else if cursor.take_word("INOUT") {
+    } else if modes && cursor.take_word("INOUT") {
         Mode::InOut
     } else {
+        if modes {
+            cursor.take_word("IN");
+        }
         Mode::In
     };
     // A function's parameters take no mode: the word is a name with a type
@@ -746,7 +745,7 @@ pub fn compile(
         if !parser.cursor.done() {
             return Err(parser.cursor.error());
         }
-        returns.clone_from(returned);
+        returns = returned.as_deref().cloned();
     }
     let lexemes = lex(&definition.body)?;
     let mut parser = BodyParser::new(Cursor::new(&definition.body, &lexemes), compiler, kind);

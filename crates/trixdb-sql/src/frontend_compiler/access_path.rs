@@ -614,7 +614,7 @@ fn check_merge_join(
         return reject("merge v1 requires exact integer or decimal key domains");
     }
     let Some(index_id) = table
-        .physical_indexes()
+        .usable_indexes()
         .find(|index| {
             index
                 .columns
@@ -700,7 +700,7 @@ fn check_unique_lookup(
     let (key, pairs) = match pairs_for(table.primary_key.clone()) {
         Some(pairs) => (UniqueKey::Primary, pairs),
         None => table
-            .physical_indexes()
+            .usable_indexes()
             .filter(|index| index.unique && index.state.enabled)
             .find_map(|index| {
                 let columns = index.columns.iter().map(|c| c.column_idx).collect();
@@ -793,7 +793,7 @@ fn check_indexed_nested_loop(
 
 fn ordered_lookup_access(table: &TableDef, column_idx: usize) -> bool {
     table.primary_key.first().copied() == Some(column_idx)
-        || table.physical_indexes().any(|index| {
+        || table.usable_indexes().any(|index| {
             index
                 .columns
                 .first()

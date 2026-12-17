@@ -961,6 +961,7 @@ pub const COLUMN_FIELD_DOMAIN: u8 = 8;
 pub const COLUMN_FIELD_DOMAIN_PROVENANCE: u8 = 9;
 pub const COLUMN_FIELD_DEFAULT_CREATION: u8 = 10;
 pub const COLUMN_FIELD_NOT_NULL_FROM_KEY: u8 = 11;
+pub const COLUMN_FIELD_INVISIBLE: u8 = 12;
 
 const PROVENANCE_CANONICAL: u8 = 1;
 const PROVENANCE_DECLARATION: u8 = 2;
@@ -975,6 +976,9 @@ fn encode_column(column: &ColumnDef) -> Vec<u8> {
         w.boolf(COLUMN_FIELD_NOT_NULL_FROM_KEY, true);
     }
     w.boolf(COLUMN_FIELD_HIDDEN, column.hidden);
+    if column.invisible {
+        w.boolf(COLUMN_FIELD_INVISIBLE, true);
+    }
     if let Some(default) = &column.default_sql {
         w.strf(COLUMN_FIELD_DEFAULT, default);
     }
@@ -1013,6 +1017,7 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         COLUMN_FIELD_DOMAIN_PROVENANCE,
         COLUMN_FIELD_DEFAULT_CREATION,
         COLUMN_FIELD_NOT_NULL_FROM_KEY,
+        COLUMN_FIELD_INVISIBLE,
     ])?;
     let type_payload = r.required(COLUMN_FIELD_TYPE)?;
     let data_type = decode_data_type(type_payload)?;
@@ -1059,6 +1064,7 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         not_null_from_key: r.fields.contains_key(&COLUMN_FIELD_NOT_NULL_FROM_KEY)
             && r.boolf(COLUMN_FIELD_NOT_NULL_FROM_KEY)?,
         hidden: r.boolf(COLUMN_FIELD_HIDDEN)?,
+        invisible: r.opt_boolf(COLUMN_FIELD_INVISIBLE)?.unwrap_or(false),
         default_sql: r.opt_strf(COLUMN_FIELD_DEFAULT)?,
         // Absent on objects persisted before spelling capture: the canonical
         // key is the correct fallback spelling for them.
@@ -1076,15 +1082,19 @@ fn encode_index_column(column: &IndexColumnDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.u32f(1, column.column_idx as u32);
     w.boolf(2, column.desc);
+    if let Some(prefix) = column.prefix {
+        w.u32f(3, prefix);
+    }
     w.out
 }
 
 fn decode_index_column(data: &[u8]) -> Result<IndexColumnDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2])?;
+    r.reject_unknown(&[1, 2, 3])?;
     Ok(IndexColumnDef {
         column_idx: r.u32f(1)? as usize,
         desc: r.boolf(2)?,
+        prefix: r.fields.contains_key(&3).then(|| r.u32f(3)).transpose()?,
     })
 }
 
@@ -1125,12 +1135,22 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
         );
     }
     encode_constraint_state(&mut w, 9, 10, index.state);
+    let attributes = &index.attributes;
+    if !attributes.comment.is_empty() {
+        w.strf(11, &attributes.comment);
+    }
+    if attributes.invisible {
+        w.boolf(12, true);
+    }
+    if attributes.supports_key {
+        w.boolf(13, true);
+    }
     w.out
 }
 
 fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])?;
     let columns = decode_nested_list(r.required(3)?)?
         .iter()
         .map(|item| decode_index_column(item))
@@ -1175,6 +1195,11 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
         spelling: r.opt_strf(7)?.unwrap_or_default(),
         constraint,
         state: decode_constraint_state(&r, 9, 10)?,
+        attributes: crate::catalog::IndexAttributes {
+            comment: r.opt_strf(11)?.unwrap_or_default(),
+            invisible: r.opt_boolf(12)?.unwrap_or(false),
+            supports_key: r.opt_boolf(13)?.unwrap_or(false),
+        },
     })
 }
 
@@ -1410,12 +1435,15 @@ fn encode_check(check: &CheckDef) -> Vec<u8> {
         w.raw(3, &encode_creation(creation));
     }
     encode_constraint_state(&mut w, 4, 5, check.state);
+    if !check.spelling.is_empty() {
+        w.strf(6, &check.spelling);
+    }
     w.out
 }
 
 fn decode_check(data: &[u8]) -> Result<CheckDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
     let creation = r
         .fields
         .get(&3)
@@ -1426,6 +1454,7 @@ fn decode_check(data: &[u8]) -> Result<CheckDef, DbError> {
         expr_sql: r.strf(2)?,
         creation,
         state: decode_constraint_state(&r, 4, 5)?,
+        spelling: r.opt_strf(6)?.unwrap_or_default(),
     })
 }
 
@@ -1447,6 +1476,25 @@ fn decode_slots(payload: &[u8]) -> Result<Vec<usize>, DbError> {
         .collect())
 }
 
+fn encode_rule(rule: DeleteRule) -> u8 {
+    match rule {
+        DeleteRule::NoAction => 1,
+        DeleteRule::Cascade => 2,
+        DeleteRule::SetNull => 3,
+        DeleteRule::Restrict => 4,
+    }
+}
+
+fn decode_rule(tag: u8) -> Result<DeleteRule, DbError> {
+    Ok(match tag {
+        1 => DeleteRule::NoAction,
+        2 => DeleteRule::Cascade,
+        3 => DeleteRule::SetNull,
+        4 => DeleteRule::Restrict,
+        other => return Err(corrupt(format!("unknown referential rule {other}"))),
+    })
+}
+
 fn encode_foreign_key(key: &ForeignKeyDef) -> Vec<u8> {
     let mut w = TlvWriter::default();
     w.strf(1, &key.name);
@@ -1454,33 +1502,27 @@ fn encode_foreign_key(key: &ForeignKeyDef) -> Vec<u8> {
     w.strf(3, &key.parent_schema);
     w.strf(4, &key.parent_table);
     w.raw(5, &encode_slots(&key.parent_columns));
-    w.u8f(
-        6,
-        match key.on_delete {
-            DeleteRule::NoAction => 1,
-            DeleteRule::Cascade => 2,
-            DeleteRule::SetNull => 3,
-        },
-    );
+    w.u8f(6, encode_rule(key.on_delete));
     encode_constraint_state(&mut w, 7, 8, key.state);
+    w.u8f(9, encode_rule(key.on_update));
+    if !key.spelling.is_empty() {
+        w.strf(10, &key.spelling);
+    }
     w.out
 }
 
 fn decode_foreign_key(data: &[u8]) -> Result<ForeignKeyDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
     Ok(ForeignKeyDef {
         name: r.strf(1)?,
         columns: decode_slots(r.required(2)?)?,
         parent_schema: r.strf(3)?,
         parent_table: r.strf(4)?,
         parent_columns: decode_slots(r.required(5)?)?,
-        on_delete: match r.u8f(6)? {
-            1 => DeleteRule::NoAction,
-            2 => DeleteRule::Cascade,
-            3 => DeleteRule::SetNull,
-            other => return Err(corrupt(format!("unknown delete rule {other}"))),
-        },
+        on_delete: decode_rule(r.u8f(6)?)?,
+        on_update: decode_rule(r.u8f(9)?)?,
+        spelling: r.opt_strf(10)?.unwrap_or_default(),
         state: decode_constraint_state(&r, 7, 8)?,
     })
 }
@@ -2022,12 +2064,18 @@ fn encode_column_extras(name: &str, col: &ColumnExtras) -> Vec<u8> {
     if let Some(creation) = &col.generated_creation {
         w.raw(5, &encode_creation(creation));
     }
+    if col.stored {
+        w.boolf(6, true);
+    }
+    if col.on_update_now {
+        w.boolf(7, true);
+    }
     w.out
 }
 
 fn decode_column_extras(data: &[u8]) -> Result<(String, ColumnExtras), DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     let name = r.strf(1)?;
     let default_on_null = r.opt_boolf(2)?.unwrap_or(false);
     let generated_expr_sql = r.opt_strf(3)?;
@@ -2048,6 +2096,8 @@ fn decode_column_extras(data: &[u8]) -> Result<(String, ColumnExtras), DbError> 
             generated_expr_sql,
             identity,
             generated_creation,
+            stored: r.opt_boolf(6)?.unwrap_or(false),
+            on_update_now: r.opt_boolf(7)?.unwrap_or(false),
         },
     ))
 }
@@ -2077,13 +2127,29 @@ pub fn encode_table_extras(extras: &TableExtras) -> Vec<u8> {
     if let Some(query) = &extras.materialized_query {
         w.strf(3, query);
     }
+    if !extras.options.is_empty() {
+        let options: Vec<Vec<u8>> = extras
+            .options
+            .iter()
+            .map(|(name, value)| {
+                let mut w = TlvWriter::default();
+                w.strf(1, name);
+                w.strf(2, value);
+                w.out
+            })
+            .collect();
+        w.raw(4, &encode_nested_list(&options));
+    }
+    if extras.created != 0 {
+        w.i64f(5, extras.created);
+    }
     envelope(KIND_TABLE_EXTRAS, w.out)
 }
 
 pub fn decode_table_extras(data: &[u8]) -> Result<TableExtras, DbError> {
     let body = open_envelope(data, KIND_TABLE_EXTRAS)?;
     let r = TlvReader::parse(body)?;
-    r.reject_unknown(&[1, 2, 3])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5])?;
     let temporary = match r.opt_u8f(1)? {
         None => None,
         Some(1) => Some(TempTableScope::DeleteRows),
@@ -2098,10 +2164,20 @@ pub fn decode_table_extras(data: &[u8]) -> Result<TableExtras, DbError> {
         }
     }
     let materialized_query = r.opt_strf(3)?;
+    let mut options = BTreeMap::new();
+    if let Some(payload) = r.fields.get(&4) {
+        for item in decode_nested_list(payload)? {
+            let r = TlvReader::parse(&item)?;
+            r.reject_unknown(&[1, 2])?;
+            options.insert(r.strf(1)?, r.strf(2)?);
+        }
+    }
     Ok(TableExtras {
         temporary,
         columns,
         materialized_query,
+        options,
+        created: r.opt_i64f(5)?.unwrap_or(0),
     })
 }
 
@@ -2115,6 +2191,8 @@ mod tests {
             temporary: Some(TempTableScope::PreserveRows),
             columns: BTreeMap::new(),
             materialized_query: Some("SELECT 1 FROM DUAL".into()),
+            options: BTreeMap::from([("ROW_FORMAT".into(), "DYNAMIC".into())]),
+            created: 7,
         };
         extras.columns.insert(
             "ID".into(),
@@ -2127,6 +2205,8 @@ mod tests {
                     sequence_name: "ISEQ$$_1_0".into(),
                 }),
                 generated_creation: None,
+                stored: false,
+                on_update_now: true,
             },
         );
         extras.columns.insert(
@@ -2140,6 +2220,8 @@ mod tests {
                     "APP",
                     false,
                 )),
+                stored: true,
+                on_update_now: false,
             },
         );
         let bytes = encode_table_extras(&extras);

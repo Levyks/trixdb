@@ -1369,7 +1369,14 @@ impl InsertProgram {
                     }
                 }
                 None => {
-                    if let Some(bound) = &self.defaults[index] {
+                    if let Some((_, sequence)) = auto
+                        && let Some((increment, offset)) = sequence_currval.series
+                    {
+                        row[index] = Value::Int64(crate::catalog::next_sequence_value_in_series(
+                            storage, sequence, increment, offset,
+                        )?);
+                        sequence_currval.generated(index);
+                    } else if let Some(bound) = &self.defaults[index] {
                         let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
                             storage,
                             catalog,

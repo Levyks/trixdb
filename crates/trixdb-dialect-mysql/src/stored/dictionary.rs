@@ -117,7 +117,7 @@ impl Written {
 }
 
 /// `DATA_TYPE` to `DTD_IDENTIFIER` of a parameter or result.
-fn type_columns(local: &Local) -> [Value; 9] {
+pub(crate) fn type_columns(local: &Local) -> [Value; 9] {
     let declared = local.declared.as_str();
     let name = declared.split(['(', ' ']).next().unwrap_or(declared);
     let arguments: Vec<i64> = declared
