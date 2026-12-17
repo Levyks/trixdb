@@ -465,6 +465,8 @@ impl ModeBits {
     pub const STRICT_VENDOR: u32 = 1;
     /// The client chose the current schema, so `DATABASE()` names it.
     pub const SCHEMA_SELECTED: u32 = 2;
+    /// The session speaks Oracle 11g Release 2.
+    pub const ORACLE_11: u32 = 4;
 }
 
 /// Immutable binding environment key shared by prepared handles and plan caches (G05.B).

@@ -553,6 +553,11 @@ pub mod tag_registry {
             name: "strict_vendor",
             note: "byte 1; absent = false",
         },
+        TagDoc {
+            tag: 7,
+            name: "release",
+            note: "byte 11; absent = the current release",
+        },
     ];
 
     pub const BIND_SETTINGS_FIELDS: &[TagDoc] = &[

@@ -13,7 +13,7 @@ use trixdb_compiler_port::{
     StatementAction, StatementClass, StatementSource, TxnAction,
 };
 use trixdb_core::sqltext::skip_leading_comments;
-use trixdb_core::{DbError, Dialect, IsolationLevel};
+use trixdb_core::{DbError, Dialect, IsolationLevel, Language};
 use trixdb_dialect_mysql::session::{SessionCommand, session_command, value_query};
 use trixdb_dialect_oracle::ddl::OracleDdlCommand;
 use trixdb_engine::result::ContextFingerprint;
@@ -27,13 +27,15 @@ use crate::parser::{ParsedStatement, StatementExtension, object_last_name, parse
 use crate::query;
 
 /// Parse the one statement in `sql`.
-pub(crate) fn parse(sql: &str, dialect: Dialect) -> Result<Arc<Statement>, DbError> {
+pub(crate) fn parse(sql: &str, language: impl Into<Language>) -> Result<Arc<Statement>, DbError> {
+    let language = language.into();
+    let dialect = language.dialect;
     if semantics_for(dialect).session_commands
         && let Some(command) = session_command(skip_leading_comments(sql))
     {
         return session_statement(sql, dialect, command).map(Arc::new);
     }
-    let parsed = parse_statement(sql, dialect)?;
+    let parsed = parse_statement(sql, language)?;
     if let Some(account) = &parsed.account {
         let action = StatementAction::Account(account.as_ref().clone());
         return Ok(Arc::new(described(&parsed, "account", action)));

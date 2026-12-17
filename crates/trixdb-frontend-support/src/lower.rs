@@ -77,6 +77,9 @@ pub trait LowerHost {
     /// A session parameter the session has altered.
     fn altered_parameter(&self, name: &str) -> Option<&str>;
 
+    /// The vendor release the text is written for.
+    fn release(&self) -> trixdb_core::Release;
+
     /// The session time zone as it is written: a region or an offset.
     fn time_zone(&self) -> String;
 

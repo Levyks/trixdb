@@ -107,12 +107,14 @@ struct Embedded {
 /// The one place a case session is opened. It is an owner session of the
 /// corpus schema. When the engine's authenticated open lands, the switch to
 /// a login of the provisioned account happens here and nowhere else.
-fn open_session(db: &Database, dialect: Dialect) -> Session {
+fn open_session(db: &Database, profile: &Profile) -> Session {
+    let dialect = profile.dialect;
     db.session_with(if dialect.is_mysql() {
         SessionConfig::mysql()
     } else {
         SessionConfig {
             schema: SCHEMA.to_string(),
+            release: profile.release(),
             ..SessionConfig::oracle()
         }
     })
@@ -122,7 +124,7 @@ fn open_session(db: &Database, dialect: Dialect) -> Session {
 impl Embedded {
     fn new(db: &Database, spec: &Spec, profile: &Profile) -> Self {
         let dialect = profile.dialect;
-        let mut session = open_session(db, dialect);
+        let mut session = open_session(db, profile);
         if dialect.is_mysql() {
             // The reference runs in a `corpus` database; so do we.
             for sql in ["CREATE DATABASE IF NOT EXISTS corpus", "USE corpus"] {
@@ -1103,6 +1105,7 @@ impl Tns {
 
 struct TnsEnv {
     db: Database,
+    release: trixdb_core::Release,
     spec: WireSpec,
     handle: Option<TnsHandle>,
 }
@@ -1113,7 +1116,13 @@ impl Env for TnsEnv {
         if self.handle.is_none() {
             self.handle = Some(
                 self.db
-                    .serve_tns("127.0.0.1:0")
+                    .serve_tns_with_options(
+                        "127.0.0.1:0",
+                        trixdb::TnsOptions {
+                            release: self.release,
+                            ..Default::default()
+                        },
+                    )
                     .await
                     .map_err(|e| e.to_string())?,
             );
@@ -1151,6 +1160,7 @@ impl Target for Tns {
     async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {
         let template = self.template.as_ref().ok_or("group not prepared")?;
         Ok(Box::new(TnsEnv {
+            release: self.profile.release(),
             db: template.fork().map_err(|e| e.to_string())?,
             spec: self.spec,
             handle: None,

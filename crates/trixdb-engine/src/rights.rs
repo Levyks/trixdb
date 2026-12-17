@@ -107,6 +107,7 @@ impl NameScope {
                 dialect: config.dialect,
                 empty_string_as_null: config.empty_string_as_null,
                 strict_vendor: config.strict_vendor,
+                release: config.release,
             },
             schema: config.schema.clone(),
         }

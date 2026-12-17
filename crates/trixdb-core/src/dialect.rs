@@ -9,6 +9,48 @@ pub enum Dialect {
     MySql,
 }
 
+/// The vendor release a session speaks the language of. A release decides what
+/// parses and which rules bind; stored definitions keep the one they were
+/// written under.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum Release {
+    /// The newest release TrixDB follows: Oracle Database 23 and MySQL 8.4.
+    #[default]
+    Current,
+    /// Oracle Database 11g Release 2.
+    Oracle11,
+}
+
+impl Release {
+    /// The release an Oracle version such as `11.2.0.2.0`, `11` or `23` names,
+    /// or `None` for one TrixDB has no profile of.
+    pub fn oracle(version: &str) -> Option<Self> {
+        match version.trim().split('.').next()? {
+            "11" => Some(Self::Oracle11),
+            "23" | "26" => Some(Self::Current),
+            _ => None,
+        }
+    }
+}
+
+/// What a text is written in: a dialect as one release of it speaks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Language {
+    pub dialect: Dialect,
+    pub release: Release,
+}
+
+impl From<Dialect> for Language {
+    fn from(dialect: Dialect) -> Self {
+        Self {
+            dialect,
+            release: Release::default(),
+        }
+    }
+}
+
 /// Unique-constraint NULL policy, persisted per constraint at creation time
 /// (K3.2). Writers always follow the definition's policy, never the current
 /// session dialect.

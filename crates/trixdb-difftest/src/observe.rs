@@ -505,6 +505,16 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// The release our side speaks: the one the reference reports, so that each
+    /// reference is compared with its own language.
+    pub fn release(&self) -> trixdb_core::Release {
+        match (&self.build, self.dialect) {
+            (Some(build), Dialect::Oracle) => trixdb_core::Release::oracle(&build.version)
+                .unwrap_or_else(|| panic!("no profile of Oracle {}", build.version)),
+            _ => trixdb_core::Release::Current,
+        }
+    }
+
     /// The configured settings: what the embedded targets run with.
     pub fn new(dialect: Dialect) -> Self {
         match dialect {

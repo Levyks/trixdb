@@ -16,7 +16,7 @@ pub mod txn_state;
 mod types;
 
 pub use constraint::ConstraintState;
-pub use dialect::{Dialect, UniqueNulls};
+pub use dialect::{Dialect, Language, Release, UniqueNulls};
 pub use domain::{
     CoercionPlan, CollationId, Comparison, ComparisonDomain, Domain, DomainProvenance, OwnedBind,
     probe_domain_key,

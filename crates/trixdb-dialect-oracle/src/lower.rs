@@ -5,7 +5,7 @@
 use sqlparser::ast::{
     BinaryOperator, DataType as AstDataType, DateTimeField, Expr, Function, Ident, Interval,
 };
-use trixdb_core::{DataType, DatetimeFault, DbError, FunctionFault, Value};
+use trixdb_core::{DataType, DatetimeFault, DbError, FunctionFault, Release, Value};
 use trixdb_frontend_support::lower::{
     LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call, reject_json_clauses,
     string_literal,
@@ -54,12 +54,36 @@ pub fn identifier<H: LowerHost + ?Sized>(
     })
 }
 
+/// Names 11g has no function or literal for.
+fn refuse_newer_name(expr: &Expr) -> Result<(), DbError> {
+    let name = match expr {
+        Expr::Function(function) => match function.name.0.as_slice() {
+            [part] => part.as_ident().map(|ident| ident.value.to_uppercase()),
+            _ => None,
+        }
+        .filter(|name| crate::release::is_newer_function(name)),
+        Expr::Value(value) => match value.value {
+            sqlparser::ast::Value::Boolean(true) => Some("TRUE".to_string()),
+            sqlparser::ast::Value::Boolean(false) => Some("FALSE".to_string()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match name {
+        Some(name) => Err(raise::unknown_function(&name)),
+        None => Ok(()),
+    }
+}
+
 /// The Oracle forms of `expr`; `None` leaves it to the shared binder.
 pub fn expression<H: LowerHost + ?Sized>(
     host: &mut H,
     expr: &Expr,
     scope: &Scope,
 ) -> Result<Option<BoundExpr>, DbError> {
+    if host.release() == Release::Oracle11 {
+        refuse_newer_name(expr)?;
+    }
     match expr {
         Expr::Function(function) => call(host, function, scope),
         Expr::Prior(inner) => host.prior(inner).map(Some),

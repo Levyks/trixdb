@@ -34,13 +34,13 @@ pub struct SqlCompiler;
 
 impl Compiler for SqlCompiler {
     fn parse(&self, source: &Source<'_>) -> Result<Arc<Statement>, Fault> {
-        crate::statement::parse(source.text, source.dialect).map_err(prepare_fault)
+        crate::statement::parse(source.text, source.language).map_err(prepare_fault)
     }
 
     fn procedural_entry(&self, source: &Source<'_>) -> Option<ProceduralEntry> {
         use trixdb_frontend_support::script::ProceduralEntry as Entry;
         Some(
-            match Frontend::for_dialect(source.dialect).procedural_entry(source.text)? {
+            match Frontend::for_dialect(source.language.dialect).procedural_entry(source.text)? {
                 Entry::Block { block, callee } => ProceduralEntry::Block {
                     block: block.into_owned(),
                     callee,
@@ -53,12 +53,12 @@ impl Compiler for SqlCompiler {
     }
 
     fn normalize(&self, source: &Source<'_>, empty_string_as_null: bool) -> Option<NormalizedText> {
-        crate::normalize::literals(source.text, source.dialect, empty_string_as_null)
+        crate::normalize::literals(source.text, source.language.dialect, empty_string_as_null)
             .map(|(text, binds)| NormalizedText { text, binds })
     }
 
     fn analyze_source(&self, source: &Source<'_>) -> Result<ScriptAnalysis, Fault> {
-        Ok(analyze(source.text, source.dialect))
+        Ok(analyze(source.text, source.language.dialect))
     }
 
     fn view_access(&self, catalog: &CatalogState, view: &ViewDef) -> Result<ViewAccess, Fault> {
@@ -285,7 +285,7 @@ mod tests {
         let statement = SqlCompiler
             .parse(&Source {
                 text: "SELECT 1 FROM dual",
-                dialect: Dialect::Oracle,
+                language: Dialect::Oracle.into(),
             })
             .unwrap();
         assert!(statement.class.query && statement.preparable);

@@ -313,6 +313,7 @@ pub struct TrixdbBackendFactory<R: AsyncRuntime> {
     runtime: R,
     read_only: bool,
     strict_vendor: bool,
+    release: trixdb_core::Release,
     auth: trixdb_sql::ListenerAuth,
     limits: TrixdbLimits,
     workers: Workers,
@@ -325,6 +326,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
             runtime,
             read_only: false,
             strict_vendor: false,
+            release: trixdb_core::Release::default(),
             auth: trixdb_sql::ListenerAuth::CatalogOnly,
             limits: TrixdbLimits::default(),
             workers: Workers::new(TrixdbLimits::default().max_workers),
@@ -338,6 +340,11 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
 
     pub fn strict_vendor(mut self, strict_vendor: bool) -> Self {
         self.strict_vendor = strict_vendor;
+        self
+    }
+
+    pub fn release(mut self, release: trixdb_core::Release) -> Self {
+        self.release = release;
         self
     }
 
@@ -369,6 +376,7 @@ impl<R: AsyncRuntime> TrixdbBackendFactory<R> {
     pub async fn open_typed(&self, login: LoginContext) -> Result<Arc<TrixdbBackend<R>>> {
         let mut config = SessionConfig::oracle();
         config.strict_vendor = self.strict_vendor;
+        config.release = self.release;
         // Oracle's USER and default SCHEMA are the same namespace. Fold
         // unquoted names to uppercase.
         let username =

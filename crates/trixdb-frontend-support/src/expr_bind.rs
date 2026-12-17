@@ -2100,6 +2100,10 @@ impl LowerHost for Binder<'_> {
         self.config.display_params().get(name).map(String::as_str)
     }
 
+    fn release(&self) -> trixdb_core::Release {
+        self.config.release()
+    }
+
     fn time_zone(&self) -> String {
         match self.config.time_zone_region() {
             Some(region) => region.to_string(),

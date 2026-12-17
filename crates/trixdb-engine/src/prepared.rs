@@ -492,7 +492,7 @@ impl Session {
         let compiler = Arc::clone(&self.engine.inner.compiler);
         let source = Source {
             text: sql,
-            dialect: self.core.language.dialect,
+            language: self.core.language.source_language(),
         };
         if matches!(
             compiler.procedural_entry(&source),

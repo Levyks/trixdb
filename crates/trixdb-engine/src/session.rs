@@ -1295,7 +1295,7 @@ impl Session {
             .compiler
             .parse(&Source {
                 text: sql,
-                dialect: self.core.language.dialect,
+                language: self.core.language.source_language(),
             })
             .map_err(|fault| fault.condition)
     }
@@ -1316,7 +1316,7 @@ impl Session {
                 && let Some(normalized) = self.engine.inner.compiler.normalize(
                     &Source {
                         text: sql,
-                        dialect: self.core.language.dialect,
+                        language: self.core.language.source_language(),
                     },
                     self.core.language.empty_string_as_null,
                 )
@@ -1351,7 +1351,7 @@ impl Session {
         // keeps its own language: a caller of another one only names it.
         let entry = self.engine.inner.compiler.procedural_entry(&Source {
             text: sql,
-            dialect: self.core.language.dialect,
+            language: self.core.language.source_language(),
         });
         match entry {
             Some(ProceduralEntry::Block { block, callee }) => {

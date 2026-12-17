@@ -960,6 +960,7 @@ impl TnsJdbc {
 }
 
 struct TnsJdbcEnv {
+    release: trixdb_core::Release,
     bridge: Bridge,
     prefetch: Option<usize>,
     db: trixdb::Database,
@@ -972,7 +973,13 @@ impl Env for TnsJdbcEnv {
         if self.handle.is_none() {
             self.handle = Some(
                 self.db
-                    .serve_tns("127.0.0.1:0")
+                    .serve_tns_with_options(
+                        "127.0.0.1:0",
+                        trixdb::TnsOptions {
+                            release: self.release,
+                            ..Default::default()
+                        },
+                    )
                     .await
                     .map_err(|e| e.to_string())?,
             );
@@ -1010,6 +1017,7 @@ impl Target for TnsJdbc {
     async fn env(&mut self, _dirty: bool) -> Result<Box<dyn Env>, String> {
         let template = self.template.as_ref().ok_or("group not prepared")?;
         Ok(Box::new(TnsJdbcEnv {
+            release: self.profile.release(),
             bridge: Arc::clone(&self.bridge),
             prefetch: self.prefetch,
             db: template.fork().map_err(|e| e.to_string())?,

@@ -25,6 +25,7 @@ impl CreationContextExt for CreationContext {
             schema: config.schema.clone(),
             empty_string_as_null: config.empty_string_as_null,
             strict_vendor: config.strict_vendor,
+            release: config.release,
             settings: trixdb_catalog::BindSettings {
                 date_format: config.date_format.clone(),
                 timestamp_format: config.timestamp_format.clone(),
@@ -46,6 +47,7 @@ impl CreationContextExt for CreationContext {
             autocommit: false,
             read_only: false,
             strict_vendor: self.strict_vendor,
+            release: self.release,
             operator_budget_bytes: 1 << 30,
             spill: None,
         });
@@ -97,6 +99,9 @@ pub struct SessionConfig {
     pub read_only: bool,
     /// Reject TrixDB extensions to the vendor SQL dialect.
     pub strict_vendor: bool,
+    /// The vendor release whose language the session speaks. The newest one
+    /// unless the host chooses otherwise.
+    pub release: trixdb_core::Release,
     /// Byte budget for one blocking operator's materialization. The estimate
     /// counts value payload bytes plus per-row overhead and is deliberately
     /// conservative.
@@ -113,6 +118,9 @@ pub struct SessionConfig {
 pub struct LanguageState {
     pub dialect: Dialect,
     pub strict_vendor: bool,
+    /// The vendor release whose language the session speaks. The newest one
+    /// unless the host chooses otherwise.
+    pub release: trixdb_core::Release,
     /// Current schema used for unqualified object names.
     pub schema: String,
     /// Whether the client chose `schema`. A session opened on the default
@@ -161,6 +169,10 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
 
     fn strict_vendor(&self) -> bool {
         self.strict_vendor
+    }
+
+    fn release(&self) -> trixdb_core::Release {
+        self.release
     }
 
     fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
@@ -317,6 +329,7 @@ impl LanguageState {
         self.dialect = language.dialect;
         self.empty_string_as_null = language.empty_string_as_null;
         self.strict_vendor = language.strict_vendor;
+        self.release = language.release;
     }
 
     /// One statement-boundary snapshot of dynamic session values. Prepared
@@ -373,7 +386,15 @@ impl LanguageState {
 
     /// The semantics of the frontend this state speaks.
     pub fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
-        crate::dialect::semantics_for(self.dialect)
+        crate::dialect::semantics_for(self.dialect).at(self.release)
+    }
+
+    /// What the session's statements parse as.
+    pub fn source_language(&self) -> trixdb_core::Language {
+        trixdb_core::Language {
+            dialect: self.dialect,
+            release: self.release,
+        }
     }
 
     /// Runtime state the session starts with for `config`.
@@ -381,6 +402,7 @@ impl LanguageState {
         Self {
             dialect: config.dialect,
             strict_vendor: config.strict_vendor,
+            release: config.release,
             schema: config.schema.clone(),
             schema_selected: config.schema_selected || config.schema != "DEFAULT",
             user: config.user.clone(),
@@ -477,6 +499,7 @@ impl SessionConfig {
             autocommit: false,
             read_only: false,
             strict_vendor: false,
+            release: trixdb_core::Release::default(),
             operator_budget_bytes: 1 << 30,
             spill: None,
         }
@@ -492,6 +515,7 @@ impl SessionConfig {
             autocommit: true,
             read_only: false,
             strict_vendor: false,
+            release: trixdb_core::Release::default(),
             operator_budget_bytes: 1 << 30,
             spill: None,
         }

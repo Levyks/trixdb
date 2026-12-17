@@ -5,7 +5,7 @@ use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
-use trixdb_core::DbError;
+use trixdb_core::{DbError, Release};
 use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_statement};
 use trixdb_frontend_support::classify::{Classification, Effects};
 use trixdb_frontend_support::origin::relocate_message;
@@ -89,7 +89,8 @@ fn account_class(account: &AccountStatement) -> Classification {
 
 /// Parse `sql` as a single query statement.
 pub fn parse_select_query(sql: &str) -> Result<Query, DbError> {
-    let statement = parse(sql)?.statement;
+    // Stored expressions were checked when their statement was parsed.
+    let statement = parse(sql, Release::Current)?.statement;
     let Statement::Query(query) = statement else {
         return Err(DbError::Internal("expected a query statement".into()));
     };
@@ -122,7 +123,7 @@ pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
 }
 
 /// Parse the one statement `sql` holds, without leading comments.
-pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
+pub fn parse(sql: &str, release: Release) -> Result<OracleStatement, DbError> {
     if let Some(account) = crate::account::parse(sql) {
         let account = account?;
         let class = account_class(&account);
@@ -133,6 +134,7 @@ pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
     }
     let original = sql;
     reject_reserved_markers(original, &OracleDialect {})?;
+    crate::release::check(original, release)?;
     let sql = without_returning_into(sql)?;
     let text = sql;
     let mut create_hints = Default::default();

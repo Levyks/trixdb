@@ -1,0 +1,144 @@
+11 create table r_v5 (a varchar2(4001))
+11 select ceil(d,'MM') from r_t
+11 select floor(d,'MM') from r_t
+11 select id n from r_t having count(*)>0 group by id
+11 select nth_value(id,1) from last over (order by id) from r_t
+11 select * from r_t partition by id
+11 select 1_000 from dual
+11 select cume_dist(1) within group (order by id) from r_t
+11 select xmlelement("a",1) from dual
+11 insert into r_t (id) values (true)
+11 with a(n) as (select 1 from dual union all select n+1 from a where n<3) search depth first by n set o select * from a
+11 merge into r_t a using (select 1 i from dual) b on (a.id=b.i) when matched then delete
+11 select id from r_t where id in (values 1)
+11 select 1 from dual union all values (2)
+11 create global temporary table r_gt (a number) on commit delete definition
+11 create table r_ro (a number) read only
+11 alter table r_t read only
+11 alter table r_t read write
+11 select ceil(1.5,1) from dual
+23 select json_value('x','y') from dual
+23 select x.id from r_t x, lateral (select 1 n from dual) y
+23 select x.id from r_t x cross apply (select x.id n from dual) y
+23 select x.id from r_t x outer apply (select x.id n from dual) y
+23 select 1 from dual except all select 2 from dual
+23 select 1 from dual minus all select 2 from dual
+23 select 1 from dual intersect all select 2 from dual
+23 select * from (values (1,2),(3,4)) t(a,b)
+23 create table r_inv (a number, b number invisible)
+23 alter table r_t modify (d invisible)
+23 create table r_vec (a vector)
+23 create table r_chk (a varchar2(100) check (a is json))
+23 create table r_dom (a number annotations (x 'y'))
+23 create domain r_d as number
+23 create table r_v5 (a varchar2(4001))
+23 create table r_dc (a varchar2(10) collate binary_ci)
+23 create sequence r_s1 session
+23 create sequence r_s2 scale
+23 create sequence r_s3 keep
+23 create table r_ds (a number default r_s9.nextval)
+23 select listagg(s,',' on overflow truncate) within group (order by s) from r_t
+23 select id from r_t where s is json
+23 select id from r_t where s is not json
+23 select json_object('a' value 1) from dual
+23 select json_object(key 'a' value 1) from dual
+23 select json_object(*) from r_t
+23 select json_array(1,2) from dual
+23 select json_array(1,2 null on null) from dual
+23 select json_objectagg('a' value id) from r_t
+23 select json_arrayagg(id) from r_t
+23 select json_arrayagg(id order by id) from r_t
+23 select * from json_table('[1,2]','$[*]' columns (a number path '$'))
+23 select json_serialize(s) from r_t where id=1
+23 select json_mergepatch(s,'{}') from r_t where id=1
+23 select json_transform(s, set '$.b' = 2) from r_t where id=1
+23 select json_scalar(1) from dual
+23 select json('{}') from dual
+23 select json_equal('1','1') from dual
+23 select json_dataguide(s) from r_t
+23 select true from dual
+23 select false
+23 select 1 from dual where true
+23 select to_number('a' default 1 on conversion error) from dual
+23 select cast('a' as number default 1 on conversion error) from dual
+23 select validate_conversion('a' as number) from dual
+23 select to_date('a' default '1' on conversion error) from dual
+23 select approx_count_distinct(id) from r_t
+23 select approx_count(*) from r_t
+23 select approx_median(id) from r_t
+23 select any_value(id) from r_t
+23 select bit_and_agg(id) from r_t
+23 select bit_or_agg(id), bit_xor_agg(id) from r_t
+23 select checksum(id) from r_t
+23 select kurtosis_pop(id) from r_t
+23 select skewness_pop(id) from r_t
+23 select collation('a') from dual
+23 select to_approx_count_distinct(null) from dual
+23 select con_id_to_con_name(1) from dual
+23 select ora_invoking_user from dual
+23 select to_boolean('true') from dual
+23 select to_vector('[1,2]') from dual
+23 select ceil(d,'MM') from r_t
+23 select floor(d,'MM') from r_t
+23 select time_bucket(date '2024-01-01', interval '1' day, date '2023-01-01') from dual
+23 select id n, count(*) from r_t group by n
+23 select id, count(*) from r_t group by 1
+23 select id n from r_t having count(*)>0 group by id
+23 select id n, count(*) c from r_t group by id having c > 0
+23 select count(*) from r_t group by all
+23 with function f return number is begin return 1; end; select f from dual
+23 select * from r_t match_recognize (order by id measures a.id as x pattern (a) define a as a.id>0)
+23 select sum(id) over (order by id rows between unbounded preceding and current row exclude current row) from r_t
+23 select nth_value(id,1) from last over (order by id) from r_t
+23 select * from r_t partition by id
+23 select id from r_t qualify row_number() over (order by id)=1
+23 update r_t a set a.s='z' from dual where a.id=1
+23 delete from r_t using dual where id=99
+23 insert into r_t by name select 5 id from dual
+23 truncate table r_t cascade
+23 alter table r_t add y number default on null 5
+23 select 1_000 from dual
+23 select cume_dist(1) within group (order by id) from r_t
+23 select xmlelement("a",1) from dual
+23 create synonym if not exists r_sy for r_t
+23 drop function if exists r_nope
+23 drop trigger if exists r_nope
+23 alter table if exists r_nope add (a number)
+23 select * from (select x.id from r_t x, lateral (select 1 n from dual) y)
+23 select * from (select 1 from dual minus all select 2 from dual)
+23 select id from r_t where (true)
+23 select id from r_t where id=1 and true
+23 select id from r_t where not true
+23 select case when true then 1 end from dual
+23 select nvl(true,false) from dual
+23 select id from r_t where id = true
+23 insert into r_t (id) values (true)
+23 select json_table('a','b') from dual
+23 with function f return number is begin return 1; end; select f from dual
+23 with a(n) as (select 1 from dual union all select n+1 from a where n<3) search depth first by n set o select * from a
+23 select * from r_t match_recognize (order by id measures a.id as x pattern (a) define a as a.id>0)
+23 select sum(id) over (order by id rows between unbounded preceding and current row exclude current row) from r_t
+23 select sum(id) over (order by id rows unbounded preceding exclude ties) from r_t
+23 select to_date('a' default null on conversion error,'YYYY') from dual
+23 alter table r_t add b boolean
+23 alter table r_t add (q number invisible)
+23 alter table r_t modify s invisible
+23 alter table r_t modify (s visible)
+23 select id from r_t fetch first 1+1 rows only
+23 select id from r_t for update fetch first 1 rows only
+23 delete from r_t where id=99 fetch first 1 rows only
+23 delete from r_t t from dual where t.id=99
+23 merge into r_t a using (select 1 i from dual) b on (a.id=b.i) when matched then delete
+23 select count(*) filter (where id=1) from r_t
+23 select id from r_t limit 1
+23 select id from r_t where id in (values 1)
+23 select 1 from dual union all values (2)
+23 truncate table r_t cascade
+23 create global temporary table r_gt (a number) on commit delete definition
+23 create private temporary table ora$ptt_x (a number)
+23 create blockchain table r_bl (a number) no drop until 0 days idle no delete locked hashing using "SHA2_512" version "v1"
+23 create table r_ro (a number) read only
+23 alter table r_t read only
+23 alter table r_t read write
+23 create table r_fk (a number default on null for insert and update 1)
+23 select ceil(1.5,1) from dual

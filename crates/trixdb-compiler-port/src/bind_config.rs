@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use trixdb_core::{DbError, Dialect, Value};
+use trixdb_core::{DbError, Dialect, Release, Value};
 
 /// Session settings and dynamic values a compiled query reads at execution
 /// time. The SQL frontend layers its parser-aware binder configuration on top
@@ -12,6 +12,8 @@ pub trait BindConfig: std::fmt::Debug + Send + Sync {
     fn dialect(&self) -> Dialect;
     /// Whether TrixDB's extensions to the vendor language are hidden.
     fn strict_vendor(&self) -> bool;
+    /// The vendor release the session speaks the language of.
+    fn release(&self) -> Release;
     fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics;
     fn offset_at(&self, utc_micros: i64) -> i16;
     fn time_zone_minutes(&self) -> i16;

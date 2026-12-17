@@ -1324,6 +1324,10 @@ fn encode_creation(creation: &crate::creation::CreationContext) -> Vec<u8> {
     if creation.strict_vendor {
         w.raw(6, &[1]);
     }
+    match creation.release {
+        trixdb_core::Release::Current => {}
+        trixdb_core::Release::Oracle11 => w.raw(7, &[11]),
+    }
     w.out
 }
 
@@ -1358,7 +1362,7 @@ fn decode_bind_settings(data: &[u8]) -> Result<crate::creation::BindSettings, Db
 
 fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     let dialect = match r.required(1)? {
         [1] => trixdb_core::Dialect::Oracle,
         [2] => trixdb_core::Dialect::MySql,
@@ -1383,8 +1387,14 @@ fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbEr
         Some([1]) => true,
         Some(_) => return Err(corrupt("malformed strict vendor byte")),
     };
+    let release = match r.fields.get(&7).map(|payload| &**payload) {
+        None => trixdb_core::Release::Current,
+        Some([11]) => trixdb_core::Release::Oracle11,
+        Some(_) => return Err(corrupt("unknown release byte")),
+    };
     Ok(crate::creation::CreationContext {
         strict_vendor,
+        release,
         dialect,
         schema: r.strf(2)?,
         empty_string_as_null,

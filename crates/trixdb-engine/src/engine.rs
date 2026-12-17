@@ -417,7 +417,7 @@ impl Engine {
             .compiler
             .analyze_source(&Source {
                 text: source,
-                dialect,
+                language: dialect.into(),
             })
             .map_err(|fault| fault.condition)
     }

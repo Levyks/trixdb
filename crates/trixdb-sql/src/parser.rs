@@ -4,7 +4,7 @@ use crate::dialect::BindConfigExt as _;
 use std::sync::Arc;
 
 use sqlparser::ast::Statement;
-use trixdb_core::DbError;
+use trixdb_core::{DbError, Language};
 
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
 use trixdb_core::Dialect;
@@ -62,7 +62,7 @@ pub(crate) fn view_statement(
         version: view.definition_version,
     };
     catalog.definitions().get_or_try_init(key, || {
-        parse_statement(&view.query_sql, view.creation.dialect)
+        parse_statement(&view.query_sql, view.creation.source_language())
     })
 }
 
@@ -101,42 +101,48 @@ impl ParsedStatement {
 
 /// Compile one statement's text with the frontend of `dialect` (G14.B). The
 /// closed dispatch happens once, here.
-pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
+pub fn parse_statement(
+    sql: &str,
+    language: impl Into<Language>,
+) -> Result<ParsedStatement, DbError> {
+    let language = language.into();
     #[cfg(feature = "test-support")]
     trixdb_ir::expr::work::parsed();
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Parse);
     let sql = skip_leading_comments(sql);
     let original_sql: Arc<str> = Arc::from(sql);
-    Ok(match crate::dialect::Frontend::for_dialect(dialect) {
-        crate::dialect::Frontend::Oracle(_) => {
-            let parsed = trixdb_dialect_oracle::statement::parse(sql)?;
-            ParsedStatement {
-                statement: parsed.statement,
-                partition_clause: parsed.partition_clause,
-                original_sql,
-                bind_layout: parsed.bind_layout,
-                account: parsed.account,
-                for_update_wait: parsed.for_update_wait,
-                extension: parsed.extension,
-                create_hints: parsed.create_hints,
-                class: parsed.class,
+    Ok(
+        match crate::dialect::Frontend::for_dialect(language.dialect) {
+            crate::dialect::Frontend::Oracle(_) => {
+                let parsed = trixdb_dialect_oracle::statement::parse(sql, language.release)?;
+                ParsedStatement {
+                    statement: parsed.statement,
+                    partition_clause: parsed.partition_clause,
+                    original_sql,
+                    bind_layout: parsed.bind_layout,
+                    account: parsed.account,
+                    for_update_wait: parsed.for_update_wait,
+                    extension: parsed.extension,
+                    create_hints: parsed.create_hints,
+                    class: parsed.class,
+                }
             }
-        }
-        crate::dialect::Frontend::MySql(_) => {
-            let parsed = trixdb_dialect_mysql::statement::parse(sql)?;
-            ParsedStatement {
-                statement: parsed.statement,
-                partition_clause: None,
-                original_sql,
-                bind_layout: parsed.bind_layout,
-                account: None,
-                for_update_wait: None,
-                extension: None,
-                create_hints: Default::default(),
-                class: parsed.class,
+            crate::dialect::Frontend::MySql(_) => {
+                let parsed = trixdb_dialect_mysql::statement::parse(sql)?;
+                ParsedStatement {
+                    statement: parsed.statement,
+                    partition_clause: None,
+                    original_sql,
+                    bind_layout: parsed.bind_layout,
+                    account: None,
+                    for_update_wait: None,
+                    extension: None,
+                    create_hints: Default::default(),
+                    class: parsed.class,
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 impl Frontend {

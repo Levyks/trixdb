@@ -124,7 +124,6 @@ const KNOWN: &[(&str, &[&str])] = &[
             "sign(binary_double_nan)",
             "5 mod 3",
             "trim(both from '  ab ')||'|'",
-            "concat('a','b','c')",
             "nosuchfn(1)",
             "substr('abc')",
         ],
