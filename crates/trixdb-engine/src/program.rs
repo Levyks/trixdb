@@ -17,7 +17,9 @@ use crate::catalog::CatalogState;
 use crate::cursor::{CursorCancelGuard, QueryCursor};
 use crate::engine::Engine;
 use trixdb_catalog::{commit_metadata_mutation, delete_namespace_in_txn, ensure_namespace_registered};
-use crate::prepared::object_version_matches;
+use crate::cursor::{BatchFailure, value_cost};
+use crate::prepared::{Prepared, PreparedArtifacts, object_version_matches};
+use crate::result::{BatchMode, BoundParam, MutationResult, StatementKind};
 use crate::result::{ContextFingerprint, Execution, Outcome, SessionStatus};
 use crate::session::{Session, SessionCore};
 use crate::transaction::TransactionManager;
@@ -672,5 +674,155 @@ pub fn stale_program_validity_error(
             compiled: validity.catalog_generation,
             pinned: cut.generation(),
         }))
+    }
+}
+
+/// Frontend hooks for engine-orchestrated prepared mutation batches. The
+/// engine owns atomic buffering, byte ceilings, chunk-commit boundaries,
+/// transaction checks/commits/rollbacks and global failure indices; the
+/// frontend supplies only its prepared handle artifact type and execution of
+/// one mutation chunk.
+pub trait PreparedBatchFrontend: Sized {
+    type Artifacts: PreparedArtifacts;
+
+    fn execute_many_prepared(
+        session: &mut Session<Self>,
+        stmt: &Prepared<Self::Artifacts>,
+        rows: &[Vec<Value>],
+    ) -> Result<MutationResult, BatchFailure>;
+
+    fn admit_bound_row(
+        stmt: &Prepared<Self::Artifacts>,
+        row: &[BoundParam],
+    ) -> Result<Vec<Value>, DbError>;
+}
+
+impl<F: PreparedBatchFrontend> Session<F> {
+    /// Execute one mutation shape over a streaming input iterator. The engine
+    /// owns atomic buffering/byte-limit enforcement and chunk-commit scope
+    /// boundaries; the frontend executes each prepared chunk.
+    pub fn execute_many_stream<I>(
+        &mut self,
+        stmt: &Prepared<F::Artifacts>,
+        rows: I,
+        mode: BatchMode,
+    ) -> Result<MutationResult, BatchFailure>
+    where
+        I: IntoIterator<Item = Result<Vec<Value>, DbError>>,
+    {
+        match mode {
+            BatchMode::Atomic { max_bytes } => {
+                let mut all = Vec::new();
+                let mut buffered = 0usize;
+                for (index, item) in rows.into_iter().enumerate() {
+                    let row = item.map_err(|error| BatchFailure::new(index, error))?;
+                    let cost = row
+                        .iter()
+                        .map(value_cost)
+                        .fold(std::mem::size_of::<Vec<Value>>(), usize::saturating_add);
+                    buffered = buffered.saturating_add(cost);
+                    if buffered > max_bytes {
+                        return Err(BatchFailure::new(
+                            index,
+                            DbError::ResourceExceeded(format!(
+                                "atomic batch input exceeds its {max_bytes} byte ceiling"
+                            )),
+                        ));
+                    }
+                    all.push(row);
+                }
+                F::execute_many_prepared(self, stmt, &all)
+            }
+            BatchMode::ChunkCommit { max_rows } => {
+                let mut iter = rows.into_iter().peekable();
+                if iter.peek().is_none() {
+                    return F::execute_many_prepared(self, stmt, &[]);
+                }
+                if self.in_transaction() || !self.txn_manager.txn_scope.is_idle() {
+                    return Err(BatchFailure::new(
+                        0,
+                        DbError::Unsupported(
+                            "chunk-commit batch requires no active transaction; commit or roll back first".into(),
+                        ),
+                    ));
+                }
+                if !matches!(stmt.describe().kind, StatementKind::Mutation) {
+                    return F::execute_many_prepared(self, stmt, &[]);
+                }
+                let mut next_index = 0usize;
+                let mut affected_total = 0u64;
+                let mut counts_total: Option<(u64, u64)> = None;
+                let mut first_generated: Option<u64> = None;
+                loop {
+                    let chunk_start = next_index;
+                    let failed = |row, error| BatchFailure {
+                        row,
+                        error,
+                        committed_rows: chunk_start,
+                    };
+                    let mut chunk: Vec<Vec<Value>> = Vec::new();
+                    while chunk.len() < max_rows.get() {
+                        match iter.next() {
+                            Some(Ok(row)) => {
+                                chunk.push(row);
+                                next_index += 1;
+                            }
+                            Some(Err(error)) => return Err(failed(next_index, error)),
+                            None => break,
+                        }
+                    }
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let result = match F::execute_many_prepared(self, stmt, &chunk) {
+                        Ok(result) => result,
+                        Err(failure) => {
+                            let _ = self.rollback();
+                            return Err(failed(failure.row + chunk_start, failure.error));
+                        }
+                    };
+                    if (self.in_transaction() || !self.txn_manager.txn_scope.is_idle())
+                        && let Err(error) = self.commit()
+                    {
+                        return Err(failed(next_index.saturating_sub(1), error));
+                    }
+                    affected_total = affected_total.saturating_add(result.affected);
+                    if let Some((matched, changed)) = result.matched.zip(result.changed) {
+                        let total = counts_total.get_or_insert((0, 0));
+                        total.0 = total.0.saturating_add(matched);
+                        total.1 = total.1.saturating_add(changed);
+                    }
+                    if first_generated.is_none() {
+                        first_generated = result.generated_id;
+                    }
+                }
+                Ok(MutationResult {
+                    affected: affected_total,
+                    matched: counts_total.map(|counts| counts.0),
+                    changed: counts_total.map(|counts| counts.1),
+                    generated_id: first_generated,
+                    outputs: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// Streaming typed batch input: each row carries explicit bind metadata,
+    /// is validated by the frontend against the prepared description, and then
+    /// follows the engine-owned atomic or chunk-commit streaming path.
+    pub fn execute_many_bound_stream<I>(
+        &mut self,
+        stmt: &Prepared<F::Artifacts>,
+        rows: I,
+        mode: BatchMode,
+    ) -> Result<MutationResult, BatchFailure>
+    where
+        I: IntoIterator<Item = Result<Vec<BoundParam>, DbError>>,
+    {
+        let mapped = rows.into_iter().map(move |item| match item {
+            Err(error) => Err(error),
+            Ok(row) => F::admit_bound_row(stmt, &row),
+        });
+        self.execute_many_stream(stmt, mapped, mode)
     }
 }

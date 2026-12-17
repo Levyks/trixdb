@@ -1730,7 +1730,7 @@
         },
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: SET SESSION sql_mode stores Value in LanguageState.system_variables; no parser/binder consumes sql_mode"
         },
         {
@@ -2125,7 +2125,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-sql-modes-set-statement",
-      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "source_ref": "crates/trixdb-engine/src/program.rs:414",
       "case_ids": [
         "meta::session_set_sql_mode",
         "meta::system_var_sql_mode_has_strict",
@@ -2140,12 +2140,12 @@
       "implementation_trace": [
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: SET single assignment stores typed Value into BTreeMap; @@sql_mode returns assigned value or hard-coded default string"
         },
         {
           "kind": "silent_default",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: SET single assignment stores typed Value into BTreeMap; @@sql_mode returns assigned value or hard-coded default string"
         },
         {
@@ -2255,7 +2255,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: SET @x evaluates scalar expression through synthetic SELECT and stores Value in BTreeMap keyed upper-case with @ prefix"
         }
       ],
@@ -2369,7 +2369,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: Read unknown name raises ER_UNKNOWN_SYSTEM_VARIABLE 1193; assignment path stores any name without validation or privilege check"
         }
       ],
@@ -2434,7 +2434,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/server-system-variable-reference",
-      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "source_ref": "crates/trixdb-engine/src/program.rs:414",
       "case_ids": [
         "select_advanced::group_concat_max_len_truncation",
         "charset::set_collation_connection_variable",
@@ -2447,7 +2447,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: Generic map round-trip; only autocommit and some session values have consumers"
         },
         {
@@ -2540,7 +2540,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/set-names-statement",
-      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "source_ref": "crates/trixdb-engine/src/program.rs:414",
       "case_ids": [
         "meta::set_names",
         "charset::set_names_utf8mb4_vars",
@@ -2558,7 +2558,7 @@
       "implementation_trace": [
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: SessionCommand::SetNames ignores parsed charset/collation and writes utf8mb4 to CHARACTER_SET_CLIENT/CONNECTION/RESULTS only"
         },
         {
@@ -2771,7 +2771,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: USE resolves last name, checks mysql_database_exists, sets language.schema and clears caches; DATABASE returns lower-case schema or NULL for DEFAULT"
         }
       ],
@@ -2935,7 +2935,7 @@
         },
         {
           "kind": "recorded_only",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: RuntimeSlotFrame captures clock once per statement; SET time_zone only stored in system_variables, not LanguageState.time_zone_minutes"
         }
       ],
@@ -5799,7 +5799,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-1-11-create-database-statement-13-1-24-drop-database-statement-use-statement",
-      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "source_ref": "crates/trixdb-engine/src/program.rs:414",
       "case_ids": [
         "meta::use_database",
         "meta::use_unknown_database",
@@ -5818,7 +5818,7 @@
       "implementation_trace": [
         {
           "kind": "refusal",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: mysql_stmt create/drop namespace with precommit_for_namespace_ddl and catalog mutation; DROP only if no tables/views; DROP multiple names refused in session_command"
         },
         {
@@ -5856,7 +5856,7 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/13-7-7-15-show-databases-statement",
-      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "source_ref": "crates/trixdb-engine/src/program.rs:414",
       "case_ids": [
         "ddl_advanced::schema_show_databases_like",
         "meta::create_database"
@@ -5866,7 +5866,7 @@
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: mysql_databases collects catalog namespaces and information_schema, hides DEFAULT, sorts lower-case; LIKE matcher is binary-ish case-fold"
         },
         {
@@ -5892,14 +5892,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/10-3-2-database-character-set-and-collation-13-1-11-create-database-statement-9-2-3-identifier-case-sensitivity",
-      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "source_ref": "crates/trixdb-engine/src/program.rs:414",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+          "ref": "crates/trixdb-engine/src/program.rs:414",
           "note": "source trace: CREATE DATABASE parser branch ignores charset/collation options; catalog namespace stores only name; identifiers always uppercase-folded except double-quoted"
         },
         {
@@ -10286,7 +10286,7 @@
     {
       "id": "source-0020-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "ref": "crates/trixdb-engine/src/program.rs:414",
       "entry_ids": [
         "MY02.mode_storage_validation_and_readback"
       ],
@@ -10366,7 +10366,7 @@
     {
       "id": "source-0028-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "ref": "crates/trixdb-engine/src/program.rs:414",
       "entry_ids": [
         "MY03.advertised_settings_without_consumer"
       ],
@@ -10396,7 +10396,7 @@
     {
       "id": "source-0031-silent_default_or_todo",
       "kind": "silent_default_or_todo",
-      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "ref": "crates/trixdb-engine/src/program.rs:414",
       "entry_ids": [
         "MY04.set_names"
       ],
@@ -11186,7 +11186,7 @@
     {
       "id": "source-0110-explicit_refusal",
       "kind": "explicit_refusal",
-      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "ref": "crates/trixdb-engine/src/program.rs:414",
       "entry_ids": [
         "MY15.create_drop_use_database"
       ],
@@ -11196,7 +11196,7 @@
     {
       "id": "source-0111-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "ref": "crates/trixdb-engine/src/program.rs:414",
       "entry_ids": [
         "MY15.show_databases"
       ],
@@ -11206,7 +11206,7 @@
     {
       "id": "source-0112-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/ext.rs:5148",
+      "ref": "crates/trixdb-engine/src/program.rs:414",
       "entry_ids": [
         "MY15.database_charset_defaults_and_case_policy"
       ],

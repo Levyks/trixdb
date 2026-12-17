@@ -211,38 +211,7 @@ pub trait SessionExt {
     ) -> Result<crate::prepared::QueryCursor, DbError>;
 
 
-    /// Execute one mutation shape over a streaming input iterator (G19.D).
-    ///
-    /// [`crate::prepared::BatchMode::Atomic`] buffers the entire input, up to
-    /// its byte ceiling, and runs one atomic statement scope - it never
-    /// silently splits into chunks.
-    /// [`crate::prepared::BatchMode::ChunkCommit`] executes and commits each
-    /// chunk of at most `max_rows` rows, requires no pre-existing active
-    /// transaction, stops at the first failing row (earlier chunks remain
-    /// committed), and reports the global row index and the committed row
-    /// count in [`crate::prepared::BatchFailure`].
-    fn execute_many_stream<I>(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        rows: I,
-        mode: crate::prepared::BatchMode,
-    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>
-    where
-        I: IntoIterator<Item = Result<Vec<Value>, DbError>>,;
 
-    /// Streaming typed batch input (G19.A/D): each row carries explicit bind
-    /// metadata, is validated against the prepared description before any row
-    /// is executed, and then follows the explicit atomic or chunk-commit mode
-    /// of [`Self::execute_many_stream`]. A validation failure reports that
-    /// row's global index in [`crate::prepared::BatchFailure`].
-    fn execute_many_bound_stream<I>(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        rows: I,
-        mode: crate::prepared::BatchMode,
-    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>
-    where
-        I: IntoIterator<Item = Result<Vec<crate::prepared::BoundParam>, DbError>>,;
 }
 
 impl SessionExt for Session {
@@ -610,149 +579,6 @@ impl SessionExt for Session {
                 self.query(sql, &values)
             }
         }
-    }
-
-    /// Execute one mutation shape over a streaming input iterator (G19.D).
-    ///
-    /// [`crate::prepared::BatchMode::Atomic`] buffers the entire input, up to
-    /// its byte ceiling, and runs one atomic statement scope - it never
-    /// silently splits into chunks.
-    /// [`crate::prepared::BatchMode::ChunkCommit`] executes and commits each
-    /// chunk of at most `max_rows` rows, requires no pre-existing active
-    /// transaction, stops at the first failing row (earlier chunks remain
-    /// committed), and reports the global row index and the committed row
-    /// count in [`crate::prepared::BatchFailure`].
-    fn execute_many_stream<I>(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        rows: I,
-        mode: crate::prepared::BatchMode,
-    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>
-    where
-        I: IntoIterator<Item = Result<Vec<Value>, DbError>>,
-    {
-        use crate::prepared::{BatchFailure, BatchMode, MutationResult, StatementKind};
-        match mode {
-            BatchMode::Atomic { max_bytes } => {
-                let mut all = Vec::new();
-                let mut buffered = 0usize;
-                for (index, item) in rows.into_iter().enumerate() {
-                    let row = item.map_err(|error| BatchFailure::new(index, error))?;
-                    let cost = row
-                        .iter()
-                        .map(crate::prepared::value_cost)
-                        .fold(std::mem::size_of::<Vec<Value>>(), usize::saturating_add);
-                    buffered = buffered.saturating_add(cost);
-                    if buffered > max_bytes {
-                        return Err(BatchFailure::new(
-                            index,
-                            DbError::ResourceExceeded(format!(
-                                "atomic batch input exceeds its {max_bytes} byte ceiling"
-                            )),
-                        ));
-                    }
-                    all.push(row);
-                }
-                self.execute_many(stmt, &all)
-            }
-            BatchMode::ChunkCommit { max_rows } => {
-                let mut iter = rows.into_iter().peekable();
-                if iter.peek().is_none() {
-                    return self.execute_many(stmt, &[]);
-                }
-                if self.in_transaction() || !self.txn_manager.txn_scope.is_idle() {
-                    return Err(BatchFailure::new(
-                        0,
-                        DbError::Unsupported(
-                            "chunk-commit batch requires no active transaction; commit or roll back first".into(),
-                        ),
-                    ));
-                }
-                if !matches!(stmt.describe().kind, StatementKind::Mutation) {
-                    return self.execute_many(stmt, &[]);
-                }
-                let mut next_index = 0usize;
-                let mut affected_total = 0u64;
-                let mut counts_total: Option<(u64, u64)> = None;
-                let mut first_generated: Option<u64> = None;
-                loop {
-                    // Every row before this chunk is committed.
-                    let chunk_start = next_index;
-                    let failed = |row, error| BatchFailure {
-                        row,
-                        error,
-                        committed_rows: chunk_start,
-                    };
-                    // Grows with the input: `max_rows` may be far larger.
-                    let mut chunk: Vec<Vec<Value>> = Vec::new();
-                    while chunk.len() < max_rows.get() {
-                        match iter.next() {
-                            Some(Ok(row)) => {
-                                chunk.push(row);
-                                next_index += 1;
-                            }
-                            Some(Err(error)) => return Err(failed(next_index, error)),
-                            None => break,
-                        }
-                    }
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    let result = match self.execute_many(stmt, &chunk) {
-                        Ok(result) => result,
-                        Err(failure) => {
-                            // No transaction preceded this batch, so the
-                            // scope left open by the failed chunk is ours.
-                            // A rollback failure must not hide the row error.
-                            let _ = self.rollback();
-                            return Err(failed(failure.row + chunk_start, failure.error));
-                        }
-                    };
-                    if (self.in_transaction() || !self.txn_manager.txn_scope.is_idle())
-                        && let Err(error) = self.commit()
-                    {
-                        return Err(failed(next_index.saturating_sub(1), error));
-                    }
-                    affected_total = affected_total.saturating_add(result.affected);
-                    if let Some((matched, changed)) = result.matched.zip(result.changed) {
-                        let total = counts_total.get_or_insert((0, 0));
-                        total.0 = total.0.saturating_add(matched);
-                        total.1 = total.1.saturating_add(changed);
-                    }
-                    if first_generated.is_none() {
-                        first_generated = result.generated_id;
-                    }
-                }
-                Ok(MutationResult {
-                    affected: affected_total,
-                    matched: counts_total.map(|counts| counts.0),
-                    changed: counts_total.map(|counts| counts.1),
-                    generated_id: first_generated,
-                    outputs: Vec::new(),
-                })
-            }
-        }
-    }
-    /// Streaming typed batch input (G19.A/D): each row carries explicit bind
-    /// metadata, is validated against the prepared description before any row
-    /// is executed, and then follows the explicit atomic or chunk-commit mode
-    /// of [`Self::execute_many_stream`]. A validation failure reports that
-    /// row's global index in [`crate::prepared::BatchFailure`].
-    fn execute_many_bound_stream<I>(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        rows: I,
-        mode: crate::prepared::BatchMode,
-    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>
-    where
-        I: IntoIterator<Item = Result<Vec<crate::prepared::BoundParam>, DbError>>,
-    {
-        let description = stmt.describe().clone();
-        let mapped = rows.into_iter().map(move |item| match item {
-            Err(error) => Err(error),
-            Ok(row) => admit_bound_params(&description, &row),
-        });
-        self.execute_many_stream(stmt, mapped, mode)
     }}
 
 pub(crate) trait SessionRuntime {
@@ -5187,5 +5013,24 @@ impl trixdb_engine::account::AccountExecutionFrontend for super::SqlFrontend {
 
     fn clear_plan_caches(&mut self) {
         self.text_cache = super::TextCache::new();
+    }
+}
+
+impl trixdb_engine::PreparedBatchFrontend for super::SqlFrontend {
+    type Artifacts = crate::prepared::SqlPreparedArtifacts;
+
+    fn execute_many_prepared(
+        session: &mut Session,
+        stmt: &crate::prepared::Prepared,
+        rows: &[Vec<Value>],
+    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
+        crate::session::SessionExt::execute_many(session, stmt, rows)
+    }
+
+    fn admit_bound_row(
+        stmt: &crate::prepared::Prepared,
+        row: &[crate::prepared::BoundParam],
+    ) -> Result<Vec<Value>, DbError> {
+        crate::session::prepared::admit_bound_params(stmt.describe(), row)
     }
 }
