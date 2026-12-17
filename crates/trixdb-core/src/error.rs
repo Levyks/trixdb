@@ -719,6 +719,10 @@ pub enum Rule {
     LockTableUnknown(String),
     /// A table two locking clauses name.
     LockTableRepeated(String),
+    /// A statement touches a table outside the active `LOCK TABLES` set.
+    TableNotLocked(String),
+    /// A statement writes a table held under `LOCK TABLES ... READ`.
+    TableReadLocked(String),
     SelectNotGrouped,
     /// A column beside an aggregate in a query without `GROUP BY`.
     SelectNotSingleGroup,
@@ -895,6 +899,15 @@ impl std::fmt::Display for Rule {
             }
             Self::LockTableRepeated(name) => {
                 write!(f, "table `{name}` appears in multiple locking clauses")
+            }
+            Self::TableNotLocked(name) => {
+                write!(f, "Table '{name}' was not locked with LOCK TABLES")
+            }
+            Self::TableReadLocked(name) => {
+                write!(
+                    f,
+                    "Table '{name}' was locked with a READ lock and can't be updated"
+                )
             }
             Self::SelectNotGrouped | Self::SelectNotSingleGroup => {
                 f.write_str("SELECT expression must be grouped or wrapped in an aggregate function")

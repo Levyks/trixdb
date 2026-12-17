@@ -42,6 +42,8 @@ pub struct ForUpdateRuntime {
     pub storage: trixdb_storage::Storage,
     pub retry_flag: Arc<std::sync::atomic::AtomicBool>,
     pub own_write_keys: Arc<std::collections::HashSet<(u64, Vec<u8>)>>,
+    /// Take gap/next-key interval locks for eligible key scans.
+    pub range_locks: bool,
 }
 
 /// A sequence-carrying final projection evaluated after the synchronous

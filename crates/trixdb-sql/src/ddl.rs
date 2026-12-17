@@ -26,7 +26,7 @@ use trixdb_compiler_port::schema::{
 };
 use trixdb_compiler_port::{
     AnalyzeTable, BindLayout, Command, CompileInput, CreateSequence, LockTables, RenameTable,
-    SchemaCommand, TriggerTiming, TruncateTable,
+    SchemaCommand, SessionLockTables, SessionTableLock, TriggerTiming, TruncateTable,
 };
 use trixdb_core::{ConstraintState, DbError, Row, Rule, Value};
 use trixdb_dialect_oracle::ddl::{
@@ -79,6 +79,36 @@ pub(crate) fn lower(
         }
         Some(StatementExtension::InsertAll(_)) => return Ok(None),
         None => {}
+    }
+    if input.config.dialect() == trixdb_core::Dialect::MySql {
+        match &parsed.statement {
+            Statement::LockTables { tables } => {
+                let mut locks = Vec::with_capacity(tables.len());
+                for lock in tables {
+                    if lock.alias.is_some() {
+                        return Err(DbError::Unsupported(
+                            "LOCK TABLES with a table alias is not supported".into(),
+                        ));
+                    }
+                    let name = ObjectName::from(vec![lock.table.clone()]);
+                    let ObjectTarget { schema, name } = lowering.resolved(&name)?;
+                    let write = matches!(
+                        lock.lock_type,
+                        sqlparser::ast::LockTableType::Write { .. }
+                    );
+                    locks.push(SessionTableLock {
+                        schema,
+                        name,
+                        write,
+                    });
+                }
+                return Ok(Some(Command::SessionLockTables(SessionLockTables {
+                    tables: locks,
+                })));
+            }
+            Statement::UnlockTables => return Ok(Some(Command::UnlockTables)),
+            _ => {}
+        }
     }
     Ok(Some(Command::Schema(match &parsed.statement {
         Statement::CreateTable(create) => {

@@ -7,7 +7,7 @@ use trixdb_core::Value;
 
 use crate::dml::Mutation;
 use crate::query::QueryProgram;
-use crate::schema::{LockTables, SchemaCommand};
+use crate::schema::{LockTables, SchemaCommand, SessionLockTables};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalyzeTable {
@@ -55,6 +55,8 @@ pub enum Command {
     Schema(SchemaCommand),
     Analyze(AnalyzeTable),
     LockTables(LockTables),
+    SessionLockTables(SessionLockTables),
+    UnlockTables,
 }
 
 impl std::fmt::Debug for Command {
@@ -68,6 +70,10 @@ impl std::fmt::Debug for Command {
             Self::Schema(command) => f.debug_tuple("Schema").field(command).finish(),
             Self::Analyze(command) => f.debug_tuple("Analyze").field(command).finish(),
             Self::LockTables(command) => f.debug_tuple("LockTables").field(command).finish(),
+            Self::SessionLockTables(command) => {
+                f.debug_tuple("SessionLockTables").field(command).finish()
+            }
+            Self::UnlockTables => f.debug_tuple("UnlockTables").finish(),
         }
     }
 }

@@ -392,6 +392,8 @@ pub(crate) fn family(statement: &Ast) -> &'static str {
         Ast::Commit { .. } | Ast::Rollback { .. } | Ast::StartTransaction { .. } | Ast::Set(_) => {
             "transaction control"
         }
+        Ast::LockTables { .. } => "LOCK TABLES",
+        Ast::UnlockTables => "UNLOCK TABLES",
         Ast::Explain { .. } => "EXPLAIN",
         Ast::ShowTables { .. } | Ast::ShowColumns { .. } | Ast::ShowCreate { .. } => "SHOW",
         _ => "this",

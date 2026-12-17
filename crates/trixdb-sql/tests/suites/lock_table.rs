@@ -252,6 +252,168 @@ fn a_wait_ends_at_its_limit_or_when_the_statement_is_cancelled() {
     assert_eq!(count(&mut waiter), 3);
 }
 
+fn mysql_world() -> (Engine, Session, Session) {
+    let engine = Engine::in_memory().unwrap();
+    let mut a = engine.session(SessionConfig::mysql());
+    run(&mut a, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    run(&mut a, "CREATE TABLE u (id INT PRIMARY KEY, v INT)");
+    run(&mut a, "INSERT INTO t VALUES (1, 10)");
+    run(&mut a, "INSERT INTO u VALUES (1, 10)");
+    run(&mut a, "COMMIT");
+    let b = engine.session(SessionConfig::mysql());
+    (engine, a, b)
+}
+
+fn mysql_count(session: &mut Session, table: &str) -> i64 {
+    let Outcome::Rows(cursor) = session
+        .execute(&format!("SELECT COUNT(*) FROM {table}"), &[])
+        .unwrap_or_else(|error| panic!("count {table}: {error}"))
+        .outcome
+    else {
+        panic!("expected rows");
+    };
+    cursor.into_rows().unwrap()[0].values[0]
+        .as_i64_lossless()
+        .unwrap()
+}
+
+fn mysql_error(error: &DbError) -> (u16, String) {
+    (
+        trixdb_sql::mysql::code(error),
+        error.to_string(),
+    )
+}
+
+#[test]
+fn mysql_lock_tables_enforces_the_set_and_read_write_modes() {
+    let (_engine, mut a, mut _b) = mysql_world();
+    run(&mut a, "LOCK TABLES t READ");
+    assert_eq!(mysql_count(&mut a, "t"), 1);
+
+    let error = a.execute("SELECT * FROM u", &[]).unwrap_err();
+    let (code, text) = mysql_error(&error);
+    assert_eq!(code, 1100, "{error:?}");
+    assert_eq!(text, "Table 'u' was not locked with LOCK TABLES");
+
+    for sql in [
+        "INSERT INTO t VALUES (2, 20)",
+        "UPDATE t SET v = 2 WHERE id = 1",
+        "DELETE FROM t WHERE id = 1",
+    ] {
+        let error = a.execute(sql, &[]).unwrap_err();
+        let (code, text) = mysql_error(&error);
+        assert_eq!(code, 1099, "{sql}: {error:?}");
+        assert_eq!(
+            text,
+            "Table 't' was locked with a READ lock and can't be updated",
+            "{sql}"
+        );
+    }
+
+    // A new LOCK TABLES replaces the previous session set.
+    run(&mut a, "LOCK TABLES u WRITE");
+    let error = a.execute("SELECT * FROM t", &[]).unwrap_err();
+    assert_eq!(mysql_error(&error).0, 1100, "{error:?}");
+    assert_eq!(mysql_count(&mut a, "u"), 1);
+    run(&mut a, "INSERT INTO u VALUES (2, 20)");
+    assert_eq!(mysql_count(&mut a, "u"), 2);
+
+    run(&mut a, "UNLOCK TABLES");
+    assert_eq!(mysql_count(&mut a, "t"), 1);
+    run(&mut a, "INSERT INTO t VALUES (2, 20)");
+    assert_eq!(mysql_count(&mut a, "t"), 2);
+}
+
+#[test]
+fn mysql_lock_tables_locks_wait_and_release_on_unlock_or_close() {
+    let (_engine, mut a, mut b) = mysql_world();
+    run(&mut a, "LOCK TABLES t READ");
+    run(&mut b, "SET SESSION innodb_lock_wait_timeout = 0");
+    let error = b.execute("INSERT INTO t VALUES (2, 20)", &[]).unwrap_err();
+    assert!(
+        matches!(error, DbError::LockWaitTimeout),
+        "{error:?}"
+    );
+
+    // Two READ locks coexist; an upgrading WRITE lock waits for all of them.
+    run(&mut b, "LOCK TABLES t READ");
+    run(&mut a, "SET SESSION innodb_lock_wait_timeout = 0");
+    let error = a.execute("LOCK TABLES t WRITE", &[]).unwrap_err();
+    assert!(
+        matches!(error, DbError::LockWaitTimeout),
+        "{error:?}"
+    );
+    run(&mut b, "UNLOCK TABLES");
+    run(&mut a, "LOCK TABLES t WRITE");
+    // A WRITE table lock excludes another session's plain read, writer and
+    // locking read.
+    let error = b.execute("SELECT * FROM t", &[]).unwrap_err();
+    assert!(
+        matches!(error, DbError::LockWaitTimeout),
+        "{error:?}"
+    );
+    let error = b
+        .execute("SELECT * FROM t WHERE id = 1 FOR UPDATE", &[])
+        .unwrap_err();
+    assert!(
+        matches!(error, DbError::LockWaitTimeout),
+        "{error:?}"
+    );
+    let error = b.execute("INSERT INTO t VALUES (3, 30)", &[]).unwrap_err();
+    assert!(
+        matches!(error, DbError::LockWaitTimeout),
+        "{error:?}"
+    );
+    // Its owner may write.
+    run(&mut a, "INSERT INTO t VALUES (2, 20)");
+    run(&mut a, "UNLOCK TABLES");
+
+    // Closing the owning connection releases the session locks.
+    let engine = Engine::in_memory().unwrap();
+    let mut owner = engine.session(SessionConfig::mysql());
+    let mut other = engine.session(SessionConfig::mysql());
+    run(&mut owner, "CREATE TABLE closed (id INT PRIMARY KEY)");
+    run(&mut other, "SET SESSION innodb_lock_wait_timeout = 0");
+    run(&mut owner, "LOCK TABLES closed WRITE");
+    drop(owner);
+    run(&mut other, "INSERT INTO closed VALUES (1)");
+    assert_eq!(mysql_count(&mut other, "closed"), 1);
+}
+
+#[test]
+fn mysql_xa_unknown_and_unsupported_forms_report_reference_errors() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::mysql());
+    let rmfail =
+        "XAER_RMFAIL: The command cannot be executed when global transaction is in the  NON-EXISTING state";
+    for (sql, code, text) in [
+        ("XA ROLLBACK 'trixdb_unknown_xid'", 1397, "XAER_NOTA: Unknown XID"),
+        ("XA COMMIT 'trixdb_unknown_xid'", 1397, "XAER_NOTA: Unknown XID"),
+        ("XA COMMIT 'x', 'b', 1 ONE PHASE", 1397, "XAER_NOTA: Unknown XID"),
+        ("XA END 'trixdb_unknown_xid'", 1399, rmfail),
+        ("XA PREPARE 'trixdb_unknown_xid'", 1399, rmfail),
+        ("XA START 'x'", 1399, rmfail),
+    ] {
+        let error = session.execute(sql, &[]).unwrap_err();
+        let (found, message) = mysql_error(&error);
+        assert_eq!((found, message.as_str()), (code, text), "{sql}");
+    }
+    for malformed in [
+        "XA",
+        "XA ROLLBACK",
+        "XA ROLLBACK 'x' extra",
+        "XA FROB 'x'",
+        "XA START 'x' JOIN 'y'",
+    ] {
+        let error = session.execute(malformed, &[]).unwrap_err();
+        assert_eq!(
+            mysql_error(&error).0,
+            1064,
+            "{malformed}: {error:?}"
+        );
+    }
+}
+
 #[test]
 fn two_writers_that_both_want_the_table_are_told_apart() {
     let (_engine, mut a, mut b) = world();

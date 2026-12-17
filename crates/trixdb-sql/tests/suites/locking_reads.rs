@@ -242,6 +242,82 @@ fn skip_locked_takes_the_next_row_of_a_queue() {
     }
 }
 
+fn gap_world() -> (Engine, Session, Session) {
+    let engine = Engine::in_memory().unwrap();
+    let mut setup = engine.session(SessionConfig::mysql());
+    run(
+        &mut setup,
+        "CREATE TABLE iso_t (id INT PRIMARY KEY, v INT)",
+    );
+    run(&mut setup, "INSERT INTO iso_t VALUES (1, 10), (2, 20), (5, 50)");
+    run(&mut setup, "COMMIT");
+    let holder = engine.session(SessionConfig::mysql());
+    let mut waiter = engine.session(SessionConfig::mysql());
+    run(&mut waiter, "SET SESSION innodb_lock_wait_timeout = 1");
+    (engine, holder, waiter)
+}
+
+#[test]
+fn mysql_repeatable_read_range_gap_lock_blocks_insert_and_releases() {
+    let (_engine, mut holder, mut waiter) = gap_world();
+    run(&mut holder, "START TRANSACTION");
+    run(
+        &mut holder,
+        "SELECT * FROM iso_t WHERE id BETWEEN 2 AND 5 FOR UPDATE",
+    );
+    let error = waiter
+        .execute("INSERT INTO iso_t VALUES (3, 30)", &[])
+        .unwrap_err();
+    assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
+    assert_eq!(ids(&mut waiter, "SELECT id FROM iso_t ORDER BY id"), [1, 2, 5]);
+
+    // A row outside the locked range is not blocked.
+    run(&mut waiter, "INSERT INTO iso_t VALUES (6, 60)");
+    run(&mut waiter, "DELETE FROM iso_t WHERE id = 6");
+    run(&mut holder, "ROLLBACK");
+    run(&mut waiter, "INSERT INTO iso_t VALUES (3, 30)");
+    assert_eq!(
+        ids(&mut waiter, "SELECT id FROM iso_t ORDER BY id"),
+        [1, 2, 3, 5]
+    );
+}
+
+#[test]
+fn mysql_repeatable_read_missing_key_gap_lock_blocks_insert_in_gap() {
+    let (_engine, mut holder, mut waiter) = gap_world();
+    run(&mut holder, "START TRANSACTION");
+    run(
+        &mut holder,
+        "SELECT * FROM iso_t WHERE id = 3 FOR UPDATE",
+    );
+    let error = waiter
+        .execute("INSERT INTO iso_t VALUES (4, 40)", &[])
+        .unwrap_err();
+    assert!(matches!(error, DbError::LockWaitTimeout), "{error:?}");
+    run(&mut holder, "ROLLBACK");
+    run(&mut waiter, "INSERT INTO iso_t VALUES (4, 40)");
+    assert_eq!(
+        ids(&mut waiter, "SELECT id FROM iso_t ORDER BY id"),
+        [1, 2, 4, 5]
+    );
+}
+
+#[test]
+fn mysql_repeatable_read_existing_key_lock_leaves_other_gaps_free() {
+    let (_engine, mut holder, mut waiter) = gap_world();
+    run(&mut holder, "START TRANSACTION");
+    run(
+        &mut holder,
+        "SELECT * FROM iso_t WHERE id = 2 FOR UPDATE",
+    );
+    run(&mut waiter, "INSERT INTO iso_t VALUES (3, 30)");
+    run(&mut holder, "ROLLBACK");
+    assert_eq!(
+        ids(&mut waiter, "SELECT id FROM iso_t ORDER BY id"),
+        [1, 2, 3, 5]
+    );
+}
+
 #[test]
 fn a_table_without_a_key_and_a_changed_row() {
     let (_engine, mut one, mut two) = world(SessionConfig::oracle);

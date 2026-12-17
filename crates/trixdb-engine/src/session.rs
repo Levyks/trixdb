@@ -87,8 +87,17 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(owner) = self.core.table_lock_owner {
+            self.engine.inner.storage.release_lock_owner(owner);
+        }
         self.engine.release_session();
     }
+}
+
+/// One table held by this session's active `LOCK TABLES` statement.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionTableLockEntry {
+    pub(crate) write: bool,
 }
 
 /// Parser-free mutable session state. Engine operations, cursors, transactions
@@ -118,6 +127,10 @@ pub struct SessionCore {
     pub read_only: bool,
     /// The client asked for its connection to end with the transaction.
     pub release_requested: bool,
+    /// Session-duration table locks from MySQL `LOCK TABLES`, keyed by table id.
+    pub(crate) table_locks: BTreeMap<u32, SessionTableLockEntry>,
+    /// Storage lock-table owner id for `table_locks`, allocated lazily.
+    pub(crate) table_lock_owner: Option<u64>,
 }
 
 impl SessionCore {
@@ -141,6 +154,8 @@ impl SessionCore {
             request_cancel: None,
             read_only,
             release_requested: false,
+            table_locks: BTreeMap::new(),
+            table_lock_owner: None,
         }
     }
 }
@@ -335,6 +350,24 @@ impl SessionCore {
         }
     }
 
+    /// Release every session-duration table lock held by this connection.
+    pub(crate) fn release_table_locks(&mut self, engine: &Engine) {
+        if let Some(owner) = self.table_lock_owner {
+            engine.inner.storage.release_lock_owner(owner);
+        }
+        self.table_locks.clear();
+    }
+
+    /// The storage lock-table owner id of this session's table locks.
+    pub(crate) fn table_lock_owner(&mut self, engine: &Engine) -> u64 {
+        if let Some(owner) = self.table_lock_owner {
+            return owner;
+        }
+        let owner = engine.inner.storage.new_session_lock_owner();
+        self.table_lock_owner = Some(owner);
+        owner
+    }
+
     /// Remove every temporary table write from `txn` before it commits and
     /// return the rows the session preserves if the commit succeeds.
     pub fn take_temp_writes(
@@ -416,6 +449,7 @@ impl SessionCore {
         }
         txn_manager.guard_scope = None;
         self.rollback(engine, txn_manager)?;
+        self.release_table_locks(engine);
         txn_manager.txn_scope.apply_event(TxnEvent::Reset)?;
         let connection_id = self.language.connection_id;
         self.language = LanguageState::from_config(config);
@@ -476,6 +510,9 @@ impl SessionCore {
         )?;
         if began {
             self.restore_temp_rows(engine, txn_manager);
+        }
+        if let Some(txn) = txn_manager.txn.as_mut() {
+            txn.set_session_lock_owner(self.table_lock_owner);
         }
         Ok(())
     }
@@ -661,6 +698,8 @@ impl SessionCore {
                 }
                 txn_manager.repair_pending_statement()?;
                 self.refuse_if_guarded(txn_manager)?;
+                // MySQL's `START TRANSACTION` implicitly releases LOCK TABLES.
+                self.release_table_locks(engine);
                 // `SET TRANSACTION` before this statement was about the
                 // transaction it starts, not about the one it ends.
                 let chosen = if txn_manager.txn.is_none() && txn_manager.txn_scope.is_idle() {

@@ -146,7 +146,10 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::SysConnectByPathSeparator => 30003,
             Rule::SelectNotGrouped | Rule::HavingNotGrouped => 979,
             Rule::SelectNotSingleGroup => 937,
-            Rule::LockTableUnknown(_) | Rule::LockTableRepeated(_) => 904,
+            Rule::LockTableUnknown(_)
+            | Rule::LockTableRepeated(_)
+            | Rule::TableNotLocked(_)
+            | Rule::TableReadLocked(_) => 904,
             Rule::LockingRead { in_view: false } => 1786,
             Rule::LockingRead { in_view: true } => 2014,
             Rule::AliasColumnCount => 32038,

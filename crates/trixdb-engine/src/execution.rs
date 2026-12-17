@@ -12,16 +12,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use trixdb_catalog::{CatalogState, CompiledSlot, TableDef};
+use trixdb_catalog::{Action, CatalogState, CompiledSlot, TableDef};
 use trixdb_compiler_port::dml::{DmlSubqueryHost, DmlTableTriggers, DmlTriggerHost, Mutation};
 use trixdb_compiler_port::{
-    BindInputs, BindLayout, Command, CompileInput, DefinitionNotes, Effects, LockTables, Program,
-    QueryContext, QueryOutput, QueryProgram, SnapshotRead, Statement, StatementAction,
-    StatementSource,
+    AccessRequirement, BindInputs, BindLayout, Command, CompileInput, DefinitionNotes, Effects,
+    LockTables, Program, QueryContext, QueryOutput, QueryProgram, SessionLockTables,
+    SnapshotRead, Statement, StatementAction, StatementSource,
 };
 use trixdb_core::cancel::Cancel;
 use trixdb_core::{
-    ColumnMeta, DataType, DbError, IsolationLevel, Row, StaleReason, TxnEvent, Value,
+    ColumnMeta, DataType, DbError, Dialect, IsolationLevel, Row, Rule, StaleReason, TxnEvent,
+    Value,
 };
 use trixdb_executor::operators::{Executor, collect};
 use trixdb_executor::seqproj::SequenceCurrval;
@@ -36,7 +37,7 @@ use crate::engine::{Engine, EngineInner};
 use crate::result::{ContextFingerprint, Execution, MutationResult, Outcome, SessionStatus};
 use crate::rights::{RightsContext, as_plan_rights};
 use crate::schema::SchemaEnv;
-use crate::session::{CancelSlotGuard, Session};
+use crate::session::{CancelSlotGuard, Session, SessionTableLockEntry};
 use crate::statement_cache::StatementCache;
 use crate::transaction::ReadView;
 use crate::triggers::{NestedState, StatementTriggers};
@@ -140,6 +141,9 @@ pub(crate) struct StatementEnv<'a> {
     pub instr: &'a Arc<PlanInstrumentation>,
     /// The committed state a plain read sees under the transaction's writes.
     pub view: Option<&'a FrozenReadView>,
+    /// Whether locking reads take gap/next-key interval locks (MySQL
+    /// REPEATABLE READ / SERIALIZABLE).
+    pub range_locks: bool,
 }
 
 /// The rights and definition notes nested evaluation of a write uses.
@@ -211,6 +215,9 @@ impl StatementEnv<'_> {
                 self.lock_tables(txn, command)?;
                 Ok(Output::Command)
             }
+            Command::SessionLockTables(_) | Command::UnlockTables => Err(DbError::Internal(
+                "session table lock commands run at the session boundary".into(),
+            )),
         }
     }
 
@@ -301,6 +308,7 @@ impl StatementEnv<'_> {
             storage: self.engine.inner.storage.clone(),
             retry_flag: Arc::clone(&self.retry),
             own_write_keys,
+            range_locks: self.range_locks,
         };
         let frozen = Arc::new(FrozenReadView::capture(txn));
         // Every selected row is locked before the first one is returned.
@@ -643,6 +651,149 @@ fn retype_bound_columns(program: &dyn QueryProgram, binds: &[Value], output: &mu
 }
 
 impl Session {
+    /// MySQL `LOCK TABLES`: commit pending work, release the previous set,
+    /// then acquire real storage relation locks for the new set. The locks are
+    /// owned by the session, so they survive the statements that follow until
+    /// `UNLOCK TABLES` or connection close.
+    fn lock_session_tables(
+        &mut self,
+        command: &SessionLockTables,
+        cancel: &Cancel,
+    ) -> Result<(), DbError> {
+        self.txn_manager.repair_pending_statement()?;
+        self.core.refuse_if_guarded(&self.txn_manager)?;
+        self.commit()?;
+        self.core.release_table_locks(&self.engine);
+        let cut = self.current_cut();
+        let mut resolved: BTreeMap<u32, bool> = BTreeMap::new();
+        for target in &command.tables {
+            let table = cut
+                .table(&target.schema, &target.name)
+                .ok_or_else(|| DbError::TableNotFound(format!("{}.{}", target.schema, target.name)))?;
+            *resolved.entry(table.id).or_insert(false) |= target.write;
+        }
+        let owner = self.core.table_lock_owner(&self.engine);
+        let wait = self
+            .core
+            .language
+            .lock_wait()
+            .unwrap_or(std::time::Duration::from_secs(5));
+        let mut acquired: Vec<(u32, SessionTableLockEntry)> = Vec::new();
+        for (&table_id, write) in &resolved {
+            let mode = if *write {
+                LockMode::Exclusive
+            } else {
+                LockMode::Shared
+            };
+            if let Err(error) = self.engine.inner.storage.lock_relation_owner(
+                owner,
+                table_id,
+                mode,
+                LockWait::Wait(wait),
+                cancel,
+            ) {
+                for (done, _) in &acquired {
+                    self.engine
+                        .inner
+                        .storage
+                        .unlock_relation_owner(owner, *done);
+                }
+                return Err(error);
+            }
+            acquired.push((table_id, SessionTableLockEntry { write: *write }));
+        }
+        self.core.table_locks = acquired.into_iter().collect();
+        Ok(())
+    }
+
+    /// While `LOCK TABLES` is active, every table a statement touches must be
+    /// in the locked set, and a write (or locking read) needs a WRITE lock.
+    fn check_table_locks(
+        &self,
+        access: &trixdb_compiler_port::AccessPlan,
+        effects: Effects,
+        cut: &CatalogState,
+    ) -> Result<(), DbError> {
+        if self.core.table_locks.is_empty() {
+            return Ok(());
+        }
+        for requirement in &access.requirements {
+            let (schema, name, write) = match requirement {
+                AccessRequirement::Relation {
+                    schema,
+                    name,
+                    action,
+                    ..
+                } => (schema, name, *action != Action::Select || effects.locks_rows),
+                AccessRequirement::Definition { schema, name }
+                | AccessRequirement::Visible { schema, name } => (schema, name, false),
+                _ => continue,
+            };
+            let (schema, name) = cut.resolve_object_name(schema, name);
+            let Some(table) = cut.table(&schema, &name) else {
+                continue;
+            };
+            match self.core.table_locks.get(&table.id) {
+                None => return Err(DbError::Rule(Rule::TableNotLocked(name.to_lowercase()))),
+                Some(entry) if write && !entry.write => {
+                    return Err(DbError::Rule(Rule::TableReadLocked(name.to_lowercase())));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Plain MySQL reads wait for another session's explicit exclusive table
+    /// lock (`LOCK TABLES ... WRITE`), matching InnoDB's table-lock barrier
+    /// without adding a relation lock to ordinary MVCC readers.
+    fn wait_for_table_reads(
+        &self,
+        access: &trixdb_compiler_port::AccessPlan,
+        cut: &CatalogState,
+        cancel: &Cancel,
+    ) -> Option<DbError> {
+        if self.core.language.dialect != Dialect::MySql {
+            return None;
+        }
+        let storage = &self.engine.inner.storage;
+        if !storage.has_exclusive_relation_locks() {
+            return None;
+        }
+        let txn = self.txn_manager.txn.as_ref()?;
+        let mut skip = vec![txn.txn_id()];
+        if let Some(owner) = self.core.table_lock_owner {
+            skip.push(owner);
+        }
+        let wait = LockWait::Wait(
+            self.core
+                .language
+                .lock_wait()
+                .unwrap_or_else(|| txn.lock_wait()),
+        );
+        for requirement in &access.requirements {
+            let AccessRequirement::Relation {
+                schema,
+                name,
+                action: Action::Select,
+                ..
+            } = requirement
+            else {
+                continue;
+            };
+            let (schema, name) = cut.resolve_object_name(schema, name);
+            let Some(table) = cut.table(&schema, &name) else {
+                continue;
+            };
+            if let Err(error) =
+                storage.wait_relation_readable(table.id, &skip, wait, cancel)
+            {
+                return Some(error);
+            }
+        }
+        None
+    }
+
     /// Check the session's restrictions for a statement with these effects.
     /// Refusal happens before anything else: no commit, namespace write,
     /// transaction, sequence value, lock or row id.
@@ -920,6 +1071,23 @@ impl Session {
         let in_block = self.core.block_cancel.is_some();
         let idle = self.txn_manager.txn.is_none();
         let controls = self.core.instrumentation.controls;
+        if class.session_state && !in_block {
+            let cut = self.current_cut();
+            let (_authorized, program) = self.authorize(call, source, &cut)?;
+            match &program.command {
+                Command::SessionLockTables(command) => {
+                    self.lock_session_tables(command, &cancel)?;
+                    self.core.language.row_count = -1;
+                    return Ok(Output::Command);
+                }
+                Command::UnlockTables => {
+                    self.core.release_table_locks(&self.engine);
+                    self.core.language.row_count = -1;
+                    return Ok(Output::Command);
+                }
+                _ => {}
+            }
+        }
         if idle
             && class.query
             && !class.effects.locks_rows
@@ -928,6 +1096,9 @@ impl Session {
             && self.core.effective_autocommit(&self.txn_manager)
             && !self.core.restricted()
             && self.core.temp_rows.is_empty()
+            && self.core.table_locks.is_empty()
+            && (self.core.language.dialect != Dialect::MySql
+                || !self.engine.inner.storage.has_exclusive_relation_locks())
             && !controls.generic_only
             && !controls.force_base_scan
             && (call.prepared.is_some() || !controls.disable_cache)
@@ -1012,6 +1183,26 @@ impl Session {
             };
             if self.core.restricted() {
                 self.register_namespace()?;
+            }
+            if let Err(error) =
+                self.check_table_locks(&program.access, call.statement.class.effects, &cut)
+            {
+                if class.ddl {
+                    self.txn_manager.discard_ddl_private_txn();
+                } else {
+                    self.core
+                        .discard_opened_transaction(&mut self.txn_manager, idle);
+                }
+                return Err(error);
+            }
+            if let Some(error) = self.wait_for_table_reads(&program.access, &cut, &cancel) {
+                if class.ddl {
+                    self.txn_manager.discard_ddl_private_txn();
+                } else {
+                    self.core
+                        .discard_opened_transaction(&mut self.txn_manager, idle);
+                }
+                return Err(error);
             }
             // Only a read of stored rows takes the view; `SELECT 1` does not.
             if plain_read
@@ -1108,6 +1299,11 @@ impl Session {
             view.map_or(self.txn_manager.txn_generation, |view| view.generation),
         );
         let mut effect = Effect::default();
+        let range_locks = self.core.language.dialect == Dialect::MySql
+            && matches!(
+                self.core.effective_isolation(&self.txn_manager),
+                IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+            );
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         txn.set_cancel(cancel.clone());
         if let Some(wait) = lock_wait {
@@ -1133,6 +1329,7 @@ impl Session {
             statements: &self.statements,
             instr: &instr,
             view: view.map(|view| &view.view),
+            range_locks,
         };
         let mut result = env.dispatch(
             txn,

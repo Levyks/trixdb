@@ -421,6 +421,7 @@ impl TriggerHost<'_, '_> {
             statements: env.statements,
             instr: env.instr,
             view: None,
+            range_locks: env.range_locks,
         };
         // Triggers this statement fires continue from this body's state.
         let before = {
