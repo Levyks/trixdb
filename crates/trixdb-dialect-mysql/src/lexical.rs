@@ -760,6 +760,9 @@ impl Dialect for MySql {
     fn supports_group_by_with_modifier(&self) -> bool {
         true
     }
+    fn supports_group_by_expr(&self) -> bool {
+        true
+    }
     fn supports_window_clause_named_window_reference(&self) -> bool {
         true
     }

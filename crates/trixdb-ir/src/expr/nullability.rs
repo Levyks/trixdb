@@ -236,6 +236,7 @@ pub enum Produces {
 fn result_of(func: &ScalarFunc) -> Produces {
     match func {
         ScalarFunc::Coalesce | ScalarFunc::Nvl => Produces::NullFromAll,
+        ScalarFunc::Grouping | ScalarFunc::GroupingBits => Produces::NeverNull,
         ScalarFunc::Abs
         | ScalarFunc::Sign
         | ScalarFunc::Round

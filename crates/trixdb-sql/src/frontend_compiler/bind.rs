@@ -53,6 +53,9 @@ struct BoundSelect {
     input_scope: Scope,
     projection: Vec<BoundExpr>,
     distinct: bool,
+    /// The block has super-aggregate grouping sets, so a selected expression
+    /// cannot be re-derived from the carried representative input row.
+    has_grouping_sets: bool,
     deferred_projection: Option<Vec<BoundExpr>>,
     /// Output columns whose expression is a bare untyped NULL literal. Set
     /// operations adopt the other branch's type for these columns.
@@ -340,8 +343,14 @@ fn bind_query_typed<'t>(
             }
             let mut keys = Vec::with_capacity(expressions.len());
             for order in expressions {
+                let ordinal = order_expr_as_usize(&order.expr, output_width).or_else(|| {
+                    bound
+                        .has_grouping_sets
+                        .then(|| selected_projection_ordinal(query, &order.expr))
+                        .flatten()
+                });
                 let bound_expr = bind_order_expr(
-                    order_expr_as_usize(&order.expr, output_width),
+                    ordinal,
                     &order.expr,
                     &mut binder,
                     &output_scope,
@@ -436,6 +445,7 @@ fn computed_order_keys<'q>(
                 Expr::Function(function) => {
                     let name = function.name.to_string().to_uppercase();
                     function.over.is_some()
+                        || name == "GROUPING"
                         || frontend.is_ordered_aggregate(&name)
                         || frontend
                             .builtin(&name)
@@ -699,6 +709,31 @@ fn rebase_order_key(
             rebase_order_key(child.to_expr(), projection, output_width)
         }),
     }
+}
+
+/// A selected projection expression equals the ORDER BY key, returned as its
+/// zero-based column position. Only a plain select list maps positions to
+/// result columns without expansion.
+fn selected_projection_ordinal(query: &Query, expr: &Expr) -> Option<usize> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if !select.projection.iter().all(|item| {
+        matches!(
+            item,
+            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+        )
+    }) {
+        return None;
+    }
+    select
+        .projection
+        .iter()
+        .position(|item| match item {
+            SelectItem::UnnamedExpr(written)
+            | SelectItem::ExprWithAlias { expr: written, .. } => written == expr,
+            _ => false,
+        })
 }
 
 fn order_expr_as_usize(expr: &Expr, width: usize) -> Option<usize> {
@@ -1171,6 +1206,7 @@ fn bind_set_operation_body<'t>(
         projection: Vec::new(),
         input_scope: scope_from_meta(&output_schema),
         distinct: false,
+        has_grouping_sets: false,
         deferred_projection: None,
         untyped_null_columns,
     }))
@@ -1338,23 +1374,18 @@ fn bind_select<'t>(
             };
         }
     }
-    let group_exprs = match &select.group_by {
+    let (group_exprs, grouping_sets) = match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) => {
-            if !modifiers.is_empty() {
-                return Err(DbError::Unsupported(
-                    "GROUP BY modifiers are not supported".into(),
-                ));
-            }
-            exprs
-                .iter()
-                .map(|expr| with_subqueries(binder, |binder| binder.bind(expr, &input_scope)))
-                .collect::<Result<Vec<_>, _>>()?
+            bind_group_by(exprs, modifiers, binder, &input_scope)?
         }
         GroupByExpr::All(_) => {
             return Err(DbError::Unsupported("GROUP BY ALL is not supported".into()));
         }
     };
+    let has_grouping_sets = grouping_sets.is_some();
 
+    binder.grouping_group_exprs = Some(group_exprs.clone());
+    binder.grouping_is_rollup = grouping_sets.is_some();
     binder.allow_sequence_refs = true;
     binder.allow_scalar_subqueries = true;
     binder.windows = Some((input_width, Vec::new()));
@@ -1385,6 +1416,8 @@ fn bind_select<'t>(
         .as_ref()
         .map(|expr| with_subqueries(binder, |binder| binder.bind(expr, &input_scope)))
         .transpose()?;
+    binder.grouping_group_exprs = None;
+    binder.grouping_is_rollup = false;
     let subqueries = take_subqueries(binder);
     let mut windows = windows;
     let mut has_aggregates = output_exprs.iter().any(contains_aggregate)
@@ -1392,7 +1425,8 @@ fn bind_select<'t>(
             .iter()
             .any(|window| window_exprs(window).any(contains_aggregate))
         || raw_having.as_ref().is_some_and(contains_aggregate)
-        || !group_exprs.is_empty();
+        || !group_exprs.is_empty()
+        || grouping_sets.is_some();
     let mut input_scope = input_scope;
     let rule = ctx.config.semantics().nullability;
     let strict_strings = ctx.config.mysql().modes.strict();
@@ -1465,6 +1499,8 @@ fn bind_select<'t>(
                 *expr = collect_aggregates(&*expr, &mut specs);
             }
         }
+        reject_grouping_in_aggregates(&specs)?;
+        let grouping_active = grouping_sets.is_some();
         let column_nullable = |index: usize| {
             group_exprs.is_empty()
                 || input_scope
@@ -1491,6 +1527,37 @@ fn bind_select<'t>(
                 BoundExpr::column(index, column.data_type.clone(), column.declared.clone())
             })
             .collect();
+        if grouping_active {
+            for (index, group) in group_exprs.iter().enumerate() {
+                groups.columns.push(ScopeColumn::new(
+                    format!("__GROUP_KEY{index}"),
+                    None,
+                    group.data_type(),
+                    true,
+                ));
+                group_outputs.push(BoundExpr::column(
+                    input_width + index,
+                    group.data_type(),
+                    String::new(),
+                ));
+            }
+            for index in 0..group_exprs.len() {
+                groups.columns.push(
+                    ScopeColumn::new(
+                        format!("__GROUP_FLAG{index}"),
+                        None,
+                        DataType::Int64,
+                        true,
+                    )
+                    .with_nullable(false),
+                );
+                group_outputs.push(BoundExpr::column(
+                    input_width + group_exprs.len() + index,
+                    DataType::Int64,
+                    String::new(),
+                ));
+            }
+        }
         for (index, spec) in specs.iter().enumerate() {
             let expr = BoundExpr::aggregate_ref(index);
             groups.columns.push(
@@ -1504,18 +1571,23 @@ fn bind_select<'t>(
             );
             group_outputs.push(expr);
         }
+        let overlay = GroupingOverlay {
+            group_exprs: &group_exprs,
+            active: grouping_active,
+        };
         for expr in output_exprs.iter_mut().chain(raw_having.as_mut()) {
-            *expr = over_groups(expr, input_width, &specs)?;
+            *expr = over_groups(expr, input_width, &specs, &overlay)?;
         }
         for window in &mut windows {
             for expr in window_exprs_mut(window) {
-                *expr = over_groups(expr, input_width, &specs)?;
+                *expr = over_groups(expr, input_width, &specs, &overlay)?;
             }
         }
         relation.plan = LogicalPlan::Aggregate {
             input: Box::new(relation.plan),
             input_width,
             group_exprs: group_exprs.clone(),
+            grouping_sets: grouping_sets.clone(),
             subqueries: aggregated_subqueries(&specs),
             specs,
             output_exprs: group_outputs,
@@ -1605,6 +1677,7 @@ fn bind_select<'t>(
             input_scope,
             projection: Vec::new(),
             distinct: false,
+            has_grouping_sets,
             deferred_projection: Some(output_exprs),
             untyped_null_columns,
         }));
@@ -1629,6 +1702,20 @@ fn bind_select<'t>(
         raw_having = raw_having
             .as_ref()
             .map(|expr| collect_aggregates(expr, &mut specs));
+        reject_grouping_in_aggregates(&specs)?;
+        let rewrite = GroupingOutput {
+            group_exprs: &group_exprs,
+            input_width,
+            active: grouping_sets.is_some(),
+        };
+        output_exprs = output_exprs
+            .iter()
+            .map(|expr| rewrite.rewrite(expr))
+            .collect::<Result<Vec<_>, _>>()?;
+        raw_having = raw_having
+            .as_ref()
+            .map(|expr| rewrite.rewrite(expr))
+            .transpose()?;
         let nullability = NullabilityInput {
             aggregates: &specs,
             ..nullability
@@ -1651,6 +1738,7 @@ fn bind_select<'t>(
             input_width,
             subqueries: aggregated_subqueries(&specs),
             group_exprs: group_exprs.clone(),
+            grouping_sets,
             specs,
             output_exprs,
             having: raw_having,
@@ -1703,6 +1791,7 @@ fn bind_select<'t>(
         input_scope,
         projection,
         distinct: matches!(select.distinct, Some(Distinct::Distinct)),
+        has_grouping_sets,
         deferred_projection: None,
         untyped_null_columns,
     }))
@@ -1814,16 +1903,366 @@ fn nullability_of_window(
     .window(window)
 }
 
+/// Rewrite GROUP BY expressions and GROUPING() markers in grouped result
+/// expressions. Direct output of a grouping set slot reads the synthetic key
+/// column the executor fills per group (NULL when the slot is rolled up) and
+/// GROUPING() reads the corresponding super-aggregate flags.
+struct GroupingOutput<'a> {
+    group_exprs: &'a [BoundExpr],
+    input_width: usize,
+    active: bool,
+}
+
+impl GroupingOutput<'_> {
+    fn rewrite(&self, expr: &BoundExpr) -> Result<BoundExpr, DbError> {
+        if !self.active && !contains_grouping_marker(expr) {
+            return Ok(expr.clone());
+        }
+        if self.active
+            && let Some(index) = self
+                .group_exprs
+                .iter()
+                .position(|group| group.as_ref() == expr.as_ref())
+        {
+            return Ok(grouped_key_column(expr, self.input_width + index));
+        }
+        if let Some(marker) = grouping_marker_indices(expr) {
+            let flag_base = self
+                .active
+                .then_some(self.input_width + self.group_exprs.len());
+            return grouping_bits(marker, flag_base);
+        }
+        match expr.node() {
+            ExprKind::AggregateRef(_) => Ok(expr.clone()),
+            _ => map_bound_children(expr, |child| self.rewrite(&child.to_expr())),
+        }
+    }
+}
+
+struct GroupingOverlay<'a> {
+    group_exprs: &'a [BoundExpr],
+    active: bool,
+}
+
+fn bind_group_expr(
+    binder: &mut Binder<'_>,
+    expr: &Expr,
+    scope: &Scope,
+) -> Result<BoundExpr, DbError> {
+    with_subqueries(binder, |binder| binder.bind(expr, scope))
+}
+
+fn intern_group_expr(
+    group_exprs: &mut Vec<BoundExpr>,
+    binder: &mut Binder<'_>,
+    expr: &Expr,
+    scope: &Scope,
+) -> Result<usize, DbError> {
+    let bound = bind_group_expr(binder, expr, scope)?;
+    if let Some(index) = group_exprs
+        .iter()
+        .position(|existing| existing.as_ref() == bound.as_ref())
+    {
+        return Ok(index);
+    }
+    group_exprs.push(bound);
+    Ok(group_exprs.len() - 1)
+}
+
+fn rollup_sets(elements: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    (0..=elements.len())
+        .rev()
+        .map(|take| {
+            let mut set = Vec::new();
+            for element in &elements[..take] {
+                for index in element {
+                    if !set.contains(index) {
+                        set.push(*index);
+                    }
+                }
+            }
+            set
+        })
+        .collect()
+}
+
+fn cube_sets(elements: &[Vec<usize>]) -> Result<Vec<Vec<usize>>, DbError> {
+    if elements.len() > 16 {
+        return Err(DbError::Unsupported(
+            "GROUP BY CUBE supports at most 16 expressions".into(),
+        ));
+    }
+    let count = 1usize << elements.len();
+    let mut sets = Vec::with_capacity(count);
+    for mask in (0..count).rev() {
+        let mut set = Vec::new();
+        for (position, element) in elements.iter().enumerate() {
+            if mask & (1 << position) != 0 {
+                for index in element {
+                    if !set.contains(index) {
+                        set.push(*index);
+                    }
+                }
+            }
+        }
+        sets.push(set);
+    }
+    Ok(sets)
+}
+
+/// The grouping sets of one GROUP BY clause. `None` is an ordinary GROUP BY
+/// whose single implicit set is the whole expression list.
+fn bind_group_by(
+    exprs: &[Expr],
+    modifiers: &[sqlparser::ast::GroupByWithModifier],
+    binder: &mut Binder<'_>,
+    scope: &Scope,
+) -> Result<(Vec<BoundExpr>, Option<Vec<Vec<usize>>>), DbError> {
+    let has_special = exprs.iter().any(|expr| {
+        matches!(
+            expr,
+            Expr::GroupingSets(_) | Expr::Cube(_) | Expr::Rollup(_)
+        )
+    });
+    if modifiers.is_empty() && !has_special {
+        let mut group_exprs = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            group_exprs.push(bind_group_expr(binder, expr, scope)?);
+        }
+        return Ok((group_exprs, None));
+    }
+    if !modifiers.is_empty() {
+        if has_special {
+            return Err(DbError::Unsupported(
+                "GROUP BY modifiers cannot be combined with grouping expressions".into(),
+            ));
+        }
+        if modifiers.len() != 1 {
+            return Err(DbError::Syntax(
+                "multiple GROUP BY modifiers are not allowed".into(),
+            ));
+        }
+        match &modifiers[0] {
+            sqlparser::ast::GroupByWithModifier::Rollup => {
+                if exprs.is_empty() {
+                    return Err(DbError::Syntax(
+                        "GROUP BY ... WITH ROLLUP requires an expression".into(),
+                    ));
+                }
+                let mut group_exprs = Vec::with_capacity(exprs.len());
+                for expr in exprs {
+                    group_exprs.push(bind_group_expr(binder, expr, scope)?);
+                }
+                let elements: Vec<Vec<usize>> =
+                    (0..group_exprs.len()).map(|index| vec![index]).collect();
+                Ok((group_exprs, Some(rollup_sets(&elements))))
+            }
+            sqlparser::ast::GroupByWithModifier::Cube => Err(DbError::Syntax(
+                "GROUP BY ... WITH CUBE is not supported".into(),
+            )),
+            sqlparser::ast::GroupByWithModifier::Totals => Err(DbError::Syntax(
+                "GROUP BY ... WITH TOTALS is not supported".into(),
+            )),
+            sqlparser::ast::GroupByWithModifier::GroupingSets(_) => Err(DbError::Syntax(
+                "GROUP BY ... WITH GROUPING SETS is not supported".into(),
+            )),
+        }
+    } else {
+        let mysql = binder.dialect() == Dialect::MySql;
+        let mut group_exprs = Vec::new();
+        let mut sets: Vec<Vec<usize>> = vec![Vec::new()];
+        for expr in exprs {
+            let options: Vec<Vec<usize>> = match expr {
+                Expr::Rollup(elements) => {
+                    if elements.is_empty() {
+                        return Err(DbError::Syntax(
+                            "ROLLUP requires at least one expression".into(),
+                        ));
+                    }
+                    let mut bound_elements = Vec::with_capacity(elements.len());
+                    for element in elements {
+                        let mut indices = Vec::new();
+                        for inner in element {
+                            let index = intern_group_expr(&mut group_exprs, binder, inner, scope)?;
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        }
+                        bound_elements.push(indices);
+                    }
+                    rollup_sets(&bound_elements)
+                }
+                Expr::Cube(elements) => {
+                    if mysql {
+                        return Err(DbError::Syntax(
+                            "GROUP BY CUBE is not supported in MySQL".into(),
+                        ));
+                    }
+                    if elements.is_empty() {
+                        return Err(DbError::Syntax(
+                            "CUBE requires at least one expression".into(),
+                        ));
+                    }
+                    let mut bound_elements = Vec::with_capacity(elements.len());
+                    for element in elements {
+                        let mut indices = Vec::new();
+                        for inner in element {
+                            let index = intern_group_expr(&mut group_exprs, binder, inner, scope)?;
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        }
+                        bound_elements.push(indices);
+                    }
+                    cube_sets(&bound_elements)?
+                }
+                Expr::GroupingSets(rows) => {
+                    if mysql {
+                        return Err(DbError::Syntax(
+                            "GROUP BY GROUPING SETS is not supported in MySQL".into(),
+                        ));
+                    }
+                    if rows.is_empty() {
+                        return Err(DbError::Syntax(
+                            "GROUPING SETS requires at least one set".into(),
+                        ));
+                    }
+                    let mut options = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let mut indices = Vec::new();
+                        for inner in row {
+                            let index = intern_group_expr(&mut group_exprs, binder, inner, scope)?;
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        }
+                        options.push(indices);
+                    }
+                    options
+                }
+                _ => {
+                    let index = intern_group_expr(&mut group_exprs, binder, expr, scope)?;
+                    vec![vec![index]]
+                }
+            };
+            let mut combined = Vec::with_capacity(sets.len().saturating_mul(options.len()));
+            for existing in &sets {
+                for option in &options {
+                    let mut set = existing.clone();
+                    for index in option {
+                        if !set.contains(index) {
+                            set.push(*index);
+                        }
+                    }
+                    combined.push(set);
+                }
+            }
+            sets = combined;
+        }
+        Ok((group_exprs, Some(sets)))
+    }
+}
+
+fn grouping_marker_indices(expr: &BoundExpr) -> Option<Result<Vec<usize>, DbError>> {
+    let ExprKind::Scalar {
+        func: ScalarFunc::Grouping,
+        args,
+    } = expr.node()
+    else {
+        return None;
+    };
+    Some(
+        args.iter()
+            .map(|arg| match arg.node() {
+                ExprKind::Literal(Value::Int64(index)) if *index >= 0 => Ok(*index as usize),
+                _ => Err(DbError::Internal(
+                    "malformed GROUPING marker argument".into(),
+                )),
+            })
+            .collect(),
+    )
+}
+
+fn grouped_key_column(expr: &BoundExpr, slot: usize) -> BoundExpr {
+    let declared = match expr.node() {
+        ExprKind::Column { declared, .. } => declared.clone(),
+        _ => String::new(),
+    };
+    BoundExpr::column(slot, expr.data_type(), declared)
+}
+
+fn grouping_bits(
+    marker: Result<Vec<usize>, DbError>,
+    flag_base: Option<usize>,
+) -> Result<BoundExpr, DbError> {
+    let indices = marker?;
+    let args = match flag_base {
+        Some(base) => indices
+            .into_iter()
+            .map(|index| BoundExpr::column(base + index, DataType::Int64, String::new()))
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(BoundExpr::scalar(ScalarFunc::GroupingBits, args))
+}
+
+fn contains_grouping_marker(expr: &BoundExpr) -> bool {
+    if matches!(
+        expr.node(),
+        ExprKind::Scalar {
+            func: ScalarFunc::Grouping,
+            ..
+        }
+    ) {
+        return true;
+    }
+    trixdb_ir::expr::child_exprs(expr.as_ref())
+        .into_iter()
+        .any(|child| contains_grouping_marker(&child.to_expr()))
+}
+
+fn reject_grouping_in_aggregates(specs: &[AggregateSpec]) -> Result<(), DbError> {
+    if specs.iter().any(|spec| {
+        spec.inputs()
+            .any(|input| contains_grouping_marker(input))
+    }) {
+        return Err(DbError::Syntax(
+            "GROUPING is not allowed inside an aggregate function".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `expr` over rows that are the input row followed by the aggregates. Window
 /// results, bound to the positions after the input row, move past those.
 fn over_groups(
     expr: &BoundExpr,
     input_width: usize,
     specs: &[AggregateSpec],
+    grouping: &GroupingOverlay<'_>,
 ) -> Result<BoundExpr, DbError> {
+    if grouping.active
+        && let Some(index) = grouping
+            .group_exprs
+            .iter()
+            .position(|group| group.as_ref() == expr.as_ref())
+    {
+        return Ok(grouped_key_column(expr, input_width + index));
+    }
+    if let Some(marker) = grouping_marker_indices(expr) {
+        let flag_base = grouping
+            .active
+            .then_some(input_width + grouping.group_exprs.len());
+        return grouping_bits(marker, flag_base);
+    }
+    let extra = if grouping.active {
+        grouping.group_exprs.len() * 2
+    } else {
+        0
+    };
     match expr.node() {
         ExprKind::AggregateRef(index) => Ok(BoundExpr::column(
-            input_width + *index,
+            input_width + extra + *index,
             BoundExpr::aggregate(specs[*index].clone()).data_type(),
             String::new(),
         )),
@@ -1832,12 +2271,12 @@ fn over_groups(
             data_type,
             declared,
         } if *index >= input_width => Ok(BoundExpr::column(
-            *index + specs.len(),
+            *index + extra + specs.len(),
             data_type.clone(),
             declared.clone(),
         )),
         _ => map_bound_children(expr, |child| {
-            over_groups(&child.to_expr(), input_width, specs)
+            over_groups(&child.to_expr(), input_width, specs, grouping)
         }),
     }
 }

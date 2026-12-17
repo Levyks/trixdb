@@ -66,9 +66,10 @@ pub fn unique_keys<P: PlanPayload>(plan: &LogicalPlan<P>) -> Vec<Vec<usize>> {
         // output repeats all of them. Without grouping there is one row.
         LogicalPlan::Aggregate {
             group_exprs,
+            grouping_sets,
             output_exprs,
             ..
-        } => group_exprs
+        } if grouping_sets.is_none() => group_exprs
             .iter()
             .map(|group| {
                 // Only a column is read back: any other expression is computed

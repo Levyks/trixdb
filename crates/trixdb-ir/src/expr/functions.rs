@@ -50,6 +50,7 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         ScalarFunc::Oracle(func) => func.data_type(args),
         ScalarFunc::LocalTimestamp(_) => DataType::timestamp(),
         ScalarFunc::EnumOrdinal => DataType::Int64,
+        ScalarFunc::Grouping | ScalarFunc::GroupingBits => DataType::Unsigned { bits: 64 },
         ScalarFunc::UuidV4 | ScalarFunc::UuidV7 => DataType::Uuid,
         ScalarFunc::Json(func) => match func {
             JsonFunc::Exists => DataType::Bool,
@@ -326,6 +327,23 @@ pub(super) fn eval_scalar(
         ScalarFunc::MySql(call) => crate::mysql::eval(call, args, row, ctx),
         ScalarFunc::UuidV4 => Ok(Value::Uuid(trixdb_core::Uuid::new_v4().into_bytes())),
         ScalarFunc::UuidV7 => Ok(Value::Uuid(trixdb_core::Uuid::now_v7().into_bytes())),
+        ScalarFunc::Grouping => Err(DbError::Internal(
+            "GROUPING placeholder reached evaluation".into(),
+        )),
+        ScalarFunc::GroupingBits => {
+            if args.len() > 64 {
+                return Err(DbError::TypeMismatch(
+                    "GROUPING supports at most 64 arguments".into(),
+                ));
+            }
+            let mut mask = 0u64;
+            for arg in args {
+                let value = arg.eval_ctx(row, ctx)?;
+                let bit = value_to_i64(&value, "GROUPING")?;
+                mask = (mask << 1) | u64::from(bit != 0);
+            }
+            Ok(Value::Int64(mask as i64))
+        }
         ScalarFunc::Json(func) => super::json::eval(func, args, row, ctx),
         ScalarFunc::EnumOrdinal => {
             let value = args.at(0).eval_ctx(row, ctx)?;

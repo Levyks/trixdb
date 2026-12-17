@@ -102,6 +102,17 @@ pub trait LowerHost {
     /// The session time zone as it is written: a region or an offset.
     fn time_zone(&self) -> String;
 
+    /// The ordinal of `expr` in the query block's GROUP BY list, when grouped
+    /// expression matching is active and `expr` matches one exactly.
+    fn grouping_index(&self, _expr: &BoundExpr) -> Option<usize> {
+        None
+    }
+
+    /// Whether the query block being bound has super-aggregate grouping sets.
+    fn grouping_is_rollup(&self) -> bool {
+        false
+    }
+
     /// The positional arguments of a call; `*` is skipped.
     fn arguments(&mut self, function: &Function, scope: &Scope) -> Result<Vec<BoundExpr>, DbError> {
         let FunctionArguments::List(list) = &function.args else {

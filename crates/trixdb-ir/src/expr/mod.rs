@@ -128,6 +128,13 @@ pub enum ScalarFunc {
     Oracle(OracleFunc),
     UuidV4,
     UuidV7,
+    /// Bound `GROUPING(expr, ...)` before grouping input slots are assigned.
+    /// Its arguments are literal ordinals into the query's GROUP BY list.
+    Grouping,
+    /// `GROUPING()` over per-group super-aggregate flags already materialized
+    /// as row columns. Folds its arguments into the least-significant-right
+    /// bitmask MySQL defines.
+    GroupingBits,
 }
 
 /// NULL propagation for the CONCAT builtin, fixed at bind time from the

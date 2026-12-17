@@ -569,6 +569,12 @@ pub struct Binder<'a> {
     /// free of bind-time values, and leaves variable reads to the caller's
     /// cache key, so a column default stays reusable.
     pub slot_definition_values: bool,
+    /// The GROUP BY expressions current while binding a grouped select list or
+    /// HAVING clause; `GROUPING(expr)` matches its arguments here.
+    pub grouping_group_exprs: Option<Vec<BoundExpr>>,
+    /// Whether the current query block has a super-aggregate grouping
+    /// modifier (`WITH ROLLUP`).
+    pub grouping_is_rollup: bool,
     /// Set if binding observed constructs whose structure depends on the
     /// execution moment or bind value types (statement clock, temporal `+/-` bind).
     pub template_uncacheable: bool,
@@ -601,6 +607,8 @@ impl<'a> Binder<'a> {
             defer_binds: false,
             capture_bind_slots: false,
             slot_definition_values: false,
+            grouping_group_exprs: None,
+            grouping_is_rollup: false,
             template_uncacheable: false,
         }
     }
@@ -2018,6 +2026,17 @@ impl<'a> Binder<'a> {
 impl LowerHost for Binder<'_> {
     fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
         Binder::bind(self, expr, scope)
+    }
+
+    fn grouping_index(&self, expr: &BoundExpr) -> Option<usize> {
+        self.grouping_group_exprs
+            .as_ref()?
+            .iter()
+            .position(|group| group.as_ref() == expr.as_ref())
+    }
+
+    fn grouping_is_rollup(&self) -> bool {
+        self.grouping_is_rollup
     }
 
     fn session_value(&mut self, value: SessionValue) -> BoundExpr {

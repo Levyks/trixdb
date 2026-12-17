@@ -104,6 +104,8 @@ mod g09_vendor_guard;
 mod g10_g16_access;
 #[path = "suites/g15_g17_integration.rs"]
 mod g15_g17_integration;
+#[path = "suites/grouping_sets.rs"]
+mod grouping_sets;
 #[path = "suites/identifier_policy.rs"]
 mod identifier_policy;
 #[path = "suites/independent.rs"]

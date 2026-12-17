@@ -23,6 +23,7 @@ pub struct HashAggregateExec<E: VolcanoExpr> {
     input_width: usize,
     group_exprs: Vec<E>,
     key_domains: Vec<KeyDomain>,
+    grouping_sets: Option<Vec<Vec<usize>>>,
     aggregates: Vec<AggregateSpec<E>>,
     output_exprs: Vec<E>,
     having: Option<E>,
@@ -37,6 +38,7 @@ pub struct HashAggregateExec<E: VolcanoExpr> {
     spill_memory_pos: usize,
     spill_keys: Vec<SortKey>,
     spill_domains: Vec<Option<Domain>>,
+    spill_key_domains: Vec<KeyDomain>,
     spill_group_count: usize,
     spill_mask: Option<Vec<bool>>,
     spill_current_key: Option<Vec<Value>>,
@@ -52,6 +54,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
         input: Box<dyn Executor>,
         input_width: usize,
         group_exprs: Vec<E>,
+        grouping_sets: Option<Vec<Vec<usize>>>,
         aggregates: Vec<AggregateSpec<E>>,
         output_exprs: Vec<E>,
         having: Option<E>,
@@ -66,6 +69,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             input_width,
             group_exprs,
             key_domains,
+            grouping_sets,
             aggregates,
             output_exprs,
             having,
@@ -80,6 +84,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             spill_memory_pos: 0,
             spill_keys: Vec::new(),
             spill_domains: Vec::new(),
+            spill_key_domains: Vec::new(),
             spill_group_count: 0,
             spill_mask: None,
             spill_current_key: None,
@@ -195,6 +200,9 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             self.initialized = true;
             return Ok(());
         }
+        if let Some(sets) = self.grouping_sets.clone() {
+            return self.initialize_grouping_sets(input, &sets);
+        }
         // Retention mask: the representative row survives only for output and
         // HAVING evaluation, so positions neither references are stored as
         // NULL — same width (positional evaluation), no payload retention.
@@ -207,8 +215,9 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
         }
         let mut retention_mask = vec![false; self.input_width];
         // carry_input_row appends the entire representative row downstream,
-        // so every position is live and masking would corrupt output.
-        let mut mask_applicable = !self.carry_input_row;
+        // so every position is live and masking would corrupt output. Grouping
+        // sets also reconstruct group key values from the representative row.
+        let mut mask_applicable = !self.carry_input_row && self.grouping_sets.is_none();
         for index in &referenced {
             if *index < self.input_width {
                 retention_mask[*index] = true;
@@ -500,28 +509,172 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
 }
 
 impl<E: VolcanoExpr> HashAggregateExec<E> {
+    fn initialize_grouping_sets(
+        &mut self,
+        mut input: Box<dyn Executor>,
+        sets: &[Vec<usize>],
+    ) -> Result<(), DbError> {
+        if sets.is_empty() {
+            return Err(DbError::Internal(
+                "GROUP BY produced no grouping sets".into(),
+            ));
+        }
+        let masks = grouping_masks(sets, self.group_exprs.len())?;
+        let mut groups: Vec<(usize, Vec<Value>, Row, Vec<AggState<E>>)> = Vec::new();
+        {
+            let mut hash_tables: Vec<FxHashMap<u64, Vec<usize>>> =
+                (0..masks.len()).map(|_| FxHashMap::default()).collect();
+            let group_exprs = &self.group_exprs;
+            let key_domains = &self.key_domains;
+            let aggregates = &self.aggregates;
+            let limits = &mut self.limits;
+            let mut row_count = 0usize;
+            input.drain(&mut |row| {
+                row_count += 1;
+                limits.poll_cancel(row_count as u64)?;
+                let mut raw = Vec::with_capacity(group_exprs.len());
+                for expr in group_exprs {
+                    raw.push(expr.eval_row(row)?);
+                }
+                for (set_id, active) in masks.iter().enumerate() {
+                    let mut key_values = Vec::with_capacity(group_exprs.len());
+                    for (value, active) in raw.iter().zip(active) {
+                        key_values.push(if *active {
+                            value.clone()
+                        } else {
+                            Value::Null
+                        });
+                    }
+                    let key = coerce_key_row(&key_values, key_domains)?;
+                    let hash = hash_key_row(&key, key_domains);
+                    let table = &mut hash_tables[set_id];
+                    let existing = table.get(&hash).and_then(|candidates| {
+                        candidates.iter().copied().find(|index| {
+                            groups.get(*index).is_some_and(|(_, existing_key, _, _)| {
+                                key_rows_equal(existing_key, &key, key_domains)
+                            })
+                        })
+                    });
+                    let index = match existing {
+                        Some(index) => index,
+                        None => {
+                            let index = groups.len();
+                            let representative = row.clone();
+                            let key_bytes = key
+                                .iter()
+                                .map(|value| {
+                                    estimate_row_bytes(&Row::new(vec![value.clone()]))
+                                })
+                                .sum::<u64>();
+                            limits.charge_workspace(
+                                key_bytes
+                                    + estimate_row_bytes(&representative)
+                                    + (aggregates.len() as u64) * 128,
+                                "hash aggregate",
+                            )?;
+                            groups.push((
+                                set_id,
+                                key,
+                                representative,
+                                aggregates.iter().map(AggState::<E>::new).collect(),
+                            ));
+                            table.entry(hash).or_default().push(index);
+                            index
+                        }
+                    };
+                    let (_, _, _, states) = &mut groups[index];
+                    for (state, spec) in states.iter_mut().zip(aggregates) {
+                        state.update(spec, row)?;
+                    }
+                }
+                Ok(())
+            })?;
+            let _ = row_count;
+        }
+        // Emit full detail groups before their super-aggregates. A later
+        // ORDER BY is stable, so equal sorting keys keep this order.
+        groups.sort_by_key(|group| group.0);
+        for (set_id, _key, base_row, states) in groups {
+            let aggregate_values = states
+                .iter()
+                .map(AggState::<E>::finish)
+                .collect::<Result<Vec<_>, _>>()?;
+            let eval_row = grouping_eval_row(&self.group_exprs, &base_row, &masks[set_id])?;
+            if let Some(having) = &self.having
+                && having.eval_group(&eval_row, &aggregate_values)?.truthy() != Some(true)
+            {
+                continue;
+            }
+            let mut values = Vec::with_capacity(self.output_exprs.len());
+            for expression in &self.output_exprs {
+                values.push(expression.eval_group(&eval_row, &aggregate_values)?);
+            }
+            if self.carry_input_row {
+                values.extend(base_row.values);
+            }
+            self.rows.push_back(Row::new(values));
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
     fn initialize_spilled(&mut self, mut input: Box<dyn Executor>) -> Result<(), DbError> {
         let scope = Arc::clone(
             self.limits
                 .spill_scope()
                 .expect("caller checked spill scope"),
         );
+        let grouping_sets = self.grouping_sets.clone();
+        let grouping_active = grouping_sets.is_some();
+        let masks = grouping_sets
+            .as_deref()
+            .map(|sets| grouping_masks(sets, self.group_exprs.len()))
+            .transpose()?;
         let group_count = self.group_exprs.len();
-        let keys: Vec<SortKey> = self
-            .group_exprs
-            .iter()
-            .enumerate()
-            .map(|(index, expr)| SortKey {
-                expr: BoundExpr::column(index, expr.expr_type(), String::new()),
+        let key_len = if grouping_active {
+            group_count + 1
+        } else {
+            group_count
+        };
+        let keys: Vec<SortKey> = if grouping_active {
+            std::iter::once(SortKey {
+                expr: BoundExpr::column(0, DataType::Int64, String::new()),
                 desc: false,
                 nulls_first: true,
             })
-            .collect();
+            .chain(self.group_exprs.iter().enumerate().map(|(index, expr)| SortKey {
+                expr: BoundExpr::column(index + 1, expr.expr_type(), String::new()),
+                desc: false,
+                nulls_first: true,
+            }))
+            .collect()
+        } else {
+            self.group_exprs
+                .iter()
+                .enumerate()
+                .map(|(index, expr)| SortKey {
+                    expr: BoundExpr::column(index, expr.expr_type(), String::new()),
+                    desc: false,
+                    nulls_first: true,
+                })
+                .collect()
+        };
         let domains: Vec<Option<Domain>> = keys
             .iter()
             .map(|key| sort_domain(&key.expr.expr_type()))
             .collect();
-        let mask = self.retention_mask();
+        let key_domains: Vec<KeyDomain> = if grouping_active {
+            std::iter::once(KeyDomain::INT)
+                .chain(self.key_domains.iter().copied())
+                .collect()
+        } else {
+            self.key_domains.clone()
+        };
+        let mask = if grouping_active {
+            None
+        } else {
+            self.retention_mask()
+        };
         let budget = self.limits.budget_bytes;
         let mut rows: Vec<Row> = Vec::new();
         let mut runs: Vec<SpillRun> = Vec::new();
@@ -531,39 +684,67 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
             let input_row = buf.as_row();
-            let mut key_values = Vec::with_capacity(group_count);
-            for expr in &self.group_exprs {
-                key_values.push(expr.eval_row(input_row)?);
+            let raw_values: Vec<Value> = if masks.is_some() {
+                let mut raw = Vec::with_capacity(group_count);
+                for expr in &self.group_exprs {
+                    raw.push(expr.eval_row(input_row)?);
+                }
+                raw
+            } else {
+                Vec::new()
+            };
+            let set_count = masks.as_ref().map_or(1, Vec::len);
+            for set_id in 0..set_count {
+                let key_values: Vec<Value> = if let Some(masks) = &masks {
+                    let mut values = Vec::with_capacity(key_len);
+                    values.push(Value::Int64(set_id as i64));
+                    for (value, active) in raw_values.iter().zip(&masks[set_id]) {
+                        values.push(if *active {
+                            value.clone()
+                        } else {
+                            Value::Null
+                        });
+                    }
+                    values
+                } else {
+                    let mut values = Vec::with_capacity(group_count);
+                    for expr in &self.group_exprs {
+                        values.push(expr.eval_row(input_row)?);
+                    }
+                    values
+                };
+                let key = coerce_key_row(&key_values, &key_domains)?;
+                let mut tuple_values = Vec::with_capacity(key_len + self.input_width);
+                tuple_values.extend(key);
+                tuple_values.extend_from_slice(&input_row.values);
+                let row = Row::new(tuple_values);
+                let row_bytes = estimate_row_bytes(&row);
+                if !rows.is_empty()
+                    && self.limits.charged_bytes().saturating_add(row_bytes) > budget
+                {
+                    flush_group_rows(
+                        &scope,
+                        &mut rows,
+                        &mut runs,
+                        &keys,
+                        &domains,
+                        &mut self.limits,
+                    )?;
+                    spilled = true;
+                }
+                if rows.is_empty() && row_bytes > budget {
+                    let mut writer = SpillRunWriter::new(Arc::clone(&scope));
+                    self.limits.cancel.check()?;
+                    writer.push(&row)?;
+                    runs.push(SpillRun {
+                        files: writer.finish()?,
+                    });
+                    spilled = true;
+                    continue;
+                }
+                self.limits.charge_workspace(row_bytes, "hash aggregate")?;
+                rows.push(row);
             }
-            let key = coerce_key_row(&key_values, &self.key_domains)?;
-            let mut tuple_values = Vec::with_capacity(group_count + self.input_width);
-            tuple_values.extend(key);
-            tuple_values.extend_from_slice(&input_row.values);
-            let row = Row::new(tuple_values);
-            let row_bytes = estimate_row_bytes(&row);
-            if !rows.is_empty() && self.limits.charged_bytes().saturating_add(row_bytes) > budget {
-                flush_group_rows(
-                    &scope,
-                    &mut rows,
-                    &mut runs,
-                    &keys,
-                    &domains,
-                    &mut self.limits,
-                )?;
-                spilled = true;
-            }
-            if rows.is_empty() && row_bytes > budget {
-                let mut writer = SpillRunWriter::new(Arc::clone(&scope));
-                self.limits.cancel.check()?;
-                writer.push(&row)?;
-                runs.push(SpillRun {
-                    files: writer.finish()?,
-                });
-                spilled = true;
-                continue;
-            }
-            self.limits.charge_workspace(row_bytes, "hash aggregate")?;
-            rows.push(row);
         }
         if !spilled {
             sort_group_rows(&mut rows, &keys, &domains)?;
@@ -582,17 +763,18 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                 let runs = compact_spill_runs(
                     Arc::clone(&scope),
                     runs,
-                    group_count + self.input_width,
+                    key_len + self.input_width,
                     &keys,
                     &domains,
                     &self.limits.cancel,
                 )?;
-                self.spill_merge = Some(SpillMerge::new(runs, group_count + self.input_width)?);
+                self.spill_merge = Some(SpillMerge::new(runs, key_len + self.input_width)?);
             }
         }
         self.spill_keys = keys;
         self.spill_domains = domains;
-        self.spill_group_count = group_count;
+        self.spill_key_domains = key_domains;
+        self.spill_group_count = key_len;
         self.spill_mask = mask;
         self.spill_current_key = None;
         self.spill_states.clear();
@@ -612,7 +794,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             having.collect_columns(&mut referenced);
         }
         let mut retention_mask = vec![false; self.input_width];
-        let mut mask_applicable = !self.carry_input_row;
+        let mut mask_applicable = !self.carry_input_row && self.grouping_sets.is_none();
         for index in &referenced {
             if *index < self.input_width {
                 retention_mask[*index] = true;
@@ -689,7 +871,7 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
     }
 
     fn finish_spill_group(&mut self) -> Result<Option<Row>, DbError> {
-        let _key = self.spill_current_key.take();
+        let key = self.spill_current_key.take();
         let base_row = std::mem::replace(&mut self.spill_base_row, Row::new(Vec::new()));
         let states = std::mem::take(&mut self.spill_states);
         let aggregate_values = states
@@ -698,14 +880,31 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             .collect::<Result<Vec<_>, _>>()?;
         let charge = std::mem::take(&mut self.spill_group_charge);
         self.limits.release_workspace(charge);
+        let eval_row = if let Some(sets) = &self.grouping_sets {
+            let set_id = match key.as_deref().and_then(|key| key.first()) {
+                Some(Value::Int64(set_id)) if *set_id >= 0 => *set_id as usize,
+                _ => {
+                    return Err(DbError::Internal(
+                        "spilled group is missing its grouping set".into(),
+                    ));
+                }
+            };
+            let set = sets.get(set_id).ok_or_else(|| {
+                DbError::Internal(format!("spilled grouping set {set_id} out of range"))
+            })?;
+            let active = grouping_mask(set, self.group_exprs.len())?;
+            grouping_eval_row(&self.group_exprs, &base_row, &active)?
+        } else {
+            base_row.clone()
+        };
         if let Some(having) = &self.having
-            && having.eval_group(&base_row, &aggregate_values)?.truthy() != Some(true)
+            && having.eval_group(&eval_row, &aggregate_values)?.truthy() != Some(true)
         {
             return Ok(None);
         }
         let mut values = Vec::with_capacity(self.output_exprs.len());
         for expression in &self.output_exprs {
-            values.push(expression.eval_group(&base_row, &aggregate_values)?);
+            values.push(expression.eval_group(&eval_row, &aggregate_values)?);
         }
         if self.carry_input_row {
             values.extend(base_row.values);
@@ -725,7 +924,9 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
                     let same = self
                         .spill_current_key
                         .as_ref()
-                        .is_some_and(|current| key_rows_equal(current, &key, &self.key_domains));
+                        .is_some_and(|current| {
+                            key_rows_equal(current, &key, &self.spill_key_domains)
+                        });
                     let mut finished = None;
                     if same {
                         for (state, spec) in self.spill_states.iter_mut().zip(&self.aggregates) {
@@ -755,6 +956,43 @@ impl<E: VolcanoExpr> HashAggregateExec<E> {
             }
         }
     }
+}
+
+fn grouping_mask(set: &[usize], count: usize) -> Result<Vec<bool>, DbError> {
+    let mut active = vec![false; count];
+    for &index in set {
+        let slot = active
+            .get_mut(index)
+            .ok_or_else(|| DbError::Internal(format!("grouping set index {index} out of range")))?;
+        *slot = true;
+    }
+    Ok(active)
+}
+
+fn grouping_masks(sets: &[Vec<usize>], count: usize) -> Result<Vec<Vec<bool>>, DbError> {
+    sets.iter().map(|set| grouping_mask(set, count)).collect()
+}
+
+/// The representative row extended with the synthetic key and flag columns
+/// grouped output expressions read: one key value per GROUP BY expression
+/// (NULL when rolled up) followed by one super-aggregate flag per expression.
+fn grouping_eval_row<E: VolcanoExpr>(
+    group_exprs: &[E],
+    base_row: &Row,
+    active: &[bool],
+) -> Result<Row, DbError> {
+    let mut values = base_row.values.clone();
+    let mut raw = Vec::with_capacity(group_exprs.len());
+    for expr in group_exprs {
+        raw.push(expr.eval_row(base_row)?);
+    }
+    for (value, active) in raw.into_iter().zip(active) {
+        values.push(if *active { value } else { Value::Null });
+    }
+    for active in active {
+        values.push(Value::Int64(if *active { 0 } else { 1 }));
+    }
+    Ok(Row::new(values))
 }
 
 fn sort_group_rows(

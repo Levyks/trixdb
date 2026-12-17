@@ -1221,6 +1221,48 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             FunctionArguments::Subquery(_) => 1,
             FunctionArguments::None => 0,
         };
+        if qualifier.is_none() && name == "GROUPING" {
+            if written == 0 || written != args.len() {
+                return Err(my(
+                    1582,
+                    "Incorrect parameter count in the call to native function 'GROUPING'",
+                ));
+            }
+            if written > 64 {
+                return Err(my(1210, "Incorrect arguments to GROUPING function"));
+            }
+            let bound = args
+                .iter()
+                .map(|arg| self.bind(arg))
+                .collect::<Result<Vec<_>>>()?;
+            if bound
+                .iter()
+                .any(|arg| matches!(arg.node(), ExprKind::Literal(Value::Int64(_))))
+            {
+                return Err(my(1210, "Incorrect arguments to GROUPING function"));
+            }
+            if !self.host.grouping_is_rollup() {
+                return Err(my(1111, "Invalid use of group function"));
+            }
+            let mut indices = Vec::with_capacity(bound.len());
+            for (position, argument) in bound.iter().enumerate() {
+                let Some(index) = self.host.grouping_index(argument) else {
+                    return Err(my(
+                        3580,
+                        format!(
+                            "Argument #{} of GROUPING function is not in GROUP BY",
+                            position + 1
+                        ),
+                    ));
+                };
+                indices.push(index);
+            }
+            let marker = indices
+                .into_iter()
+                .map(|index| BoundExpr::literal(Value::Int64(index as i64)))
+                .collect();
+            return Ok(Some(BoundExpr::scalar(ScalarFunc::Grouping, marker)));
+        }
         if let Some(result) = self.session_call(&name, &args)? {
             return Ok(Some(result));
         }

@@ -411,6 +411,7 @@ fn compile_node(
             input,
             input_width,
             group_exprs,
+            grouping_sets,
             specs,
             subqueries,
             output_exprs,
@@ -419,6 +420,7 @@ fn compile_node(
             carry_input_for_order,
         } => {
             let lone_count = group_exprs.is_empty()
+                && grouping_sets.is_none()
                 && matches!(specs.as_slice(), [spec] if spec.func == trixdb_ir::expr::AggregateFunc::Count
                     && spec.arg.is_none()
                     && !spec.distinct);
@@ -426,6 +428,7 @@ fn compile_node(
                 input: Box::new(compile_node(input, ctx, lone_count)?.node),
                 input_width: *input_width,
                 group_exprs: group_exprs.clone(),
+                grouping_sets: grouping_sets.clone(),
                 specs: specs.clone(),
                 subqueries: subqueries.clone(),
                 output_exprs: output_exprs.clone(),

@@ -243,6 +243,10 @@ pub enum LogicalPlan<P: PlanPayload> {
         input: Box<LogicalPlan<P>>,
         input_width: usize,
         group_exprs: Vec<BoundExpr>,
+        /// The grouping sets of rolling/grouping-set aggregation; `None` is an
+        /// ordinary GROUP BY with one implicit full set. Each set lists the
+        /// indices of its active `group_exprs`.
+        grouping_sets: Option<Vec<Vec<usize>>>,
         specs: Vec<AggregateSpec>,
         /// Subqueries the grouping and the aggregated expressions read.
         subqueries: Option<LogicalSubqueryBatch<P>>,
