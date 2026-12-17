@@ -48,7 +48,7 @@ pub use policy::{
 pub use procedure::{ProceduralHost, ProceduralRuntime, TriggerRun};
 pub use profile::{
     AnalyzeTable, Command, CreateSequence, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
-    RenameTable, SessionChange, TruncateTable, TxnAction,
+    RenameTable, SessionChange, SettingScope, TruncateTable, TxnAction,
 };
 pub use query::{QueryContext, QueryOutput, QueryProgram, SnapshotRead};
 pub use schema::{LockTables, SchemaCommand};

@@ -859,10 +859,11 @@ pub fn acquire_dml_row_lock(
     retry_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), DbError> {
     let key_owned = key.to_vec();
+    let wait = trixdb_storage::LockWait::Wait(txn.lock_wait());
     txn.lock_key(
         (partition, key_owned.clone()),
         trixdb_storage::LockMode::Exclusive,
-        trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
+        wait,
     )?;
     if storage.current_seq() <= snapshot_seq {
         return Ok(());

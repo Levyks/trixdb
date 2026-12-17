@@ -546,6 +546,11 @@ pub async fn observe(
             }
             Step::Hold(sql) => {
                 let mut conn = env.connect().await?;
+                // A MySQL session commits each statement, which would release
+                // the locks the step exists to hold.
+                if dialect.is_mysql() {
+                    conn.run("SET autocommit = 0", &[]).await;
+                }
                 if let Outcome::Error { message, .. } | Outcome::Fault { message, .. } =
                     conn.run(sql, &[]).await
                 {

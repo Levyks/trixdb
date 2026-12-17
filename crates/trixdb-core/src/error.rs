@@ -465,6 +465,11 @@ pub enum Rule {
         name: String,
         verb: &'static str,
     },
+    /// A system variable cannot take the value it was given.
+    WrongVariableValue {
+        name: String,
+        value: String,
+    },
     /// A stored function or trigger called itself.
     RecursiveFunction,
     /// `EXECUTE` supplied another number of values than the statement takes.
@@ -569,6 +574,9 @@ impl std::fmt::Display for Rule {
             Self::NotPreparable => f.write_str("this statement cannot be prepared"),
             Self::UnknownPreparedStatement { name, .. } => {
                 write!(f, "unknown prepared statement {name}")
+            }
+            Self::WrongVariableValue { name, value } => {
+                write!(f, "variable {name} cannot take the value {value}")
             }
             Self::RecursiveFunction => f.write_str("a stored function called itself"),
             Self::ExecuteArguments => f.write_str("wrong number of EXECUTE arguments"),

@@ -724,8 +724,10 @@ impl Session {
     pub(crate) fn validate_handle_generation(&self, stmt: &Prepared) -> Result<(), DbError> {
         let refreshes = self.txn_manager.txn.is_some()
             && self.txn_manager.batch_scope.is_none()
-            && self.core.effective_isolation(&self.txn_manager)
-                == trixdb_core::IsolationLevel::ReadCommitted;
+            && self
+                .core
+                .effective_isolation(&self.txn_manager)
+                .writes_current_rows();
         let cut = if refreshes {
             self.engine.inner.catalog.pin()
         } else {

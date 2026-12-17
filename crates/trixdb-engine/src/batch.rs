@@ -161,8 +161,10 @@ impl Session {
         }
         self.core.refresh_user_id(&self.engine);
         self.require_live_identity().map_err(whole)?;
-        let read_committed =
-            self.core.effective_isolation(&self.txn_manager) == IsolationLevel::ReadCommitted;
+        let read_committed = self
+            .core
+            .effective_isolation(&self.txn_manager)
+            .writes_current_rows();
         let idle = self.txn_manager.txn.is_none();
         self.core
             .ensure_txn(&self.engine, &mut self.txn_manager)

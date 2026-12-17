@@ -20,6 +20,7 @@ pub mod session;
 pub mod statement;
 pub mod stored;
 pub mod table;
+pub mod transaction;
 pub mod types;
 pub mod variables;
 

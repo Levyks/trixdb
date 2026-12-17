@@ -63,6 +63,7 @@ pub const EMITTED_CODES: &[u16] = &[
 pub fn sqlstate(code: u16) -> &'static str {
     match code {
         1303 => "2F003",
+        1568 => "25001",
         1321 => "2F005",
         1325 | 1326 => "24000",
         1329 | 1643 => "02000",
@@ -215,6 +216,11 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             1091,
             "Can't DROP 'PRIMARY'; check that column/key exists".to_string(),
         ),
+        // ER_CONSTRAINT_NOT_FOUND.
+        DbError::ConstraintMissing { name: Some(name), .. } => (
+            3940,
+            format!("Constraint '{}' does not exist.", name.to_lowercase()),
+        ),
         DbError::ConstraintMissing { .. } => generic(error.to_string()),
         // MySQL has per-kind duplicate-name numbers (1061, 1826, 3822); the
         // condition does not carry the kind. Needs reference evidence.
@@ -238,6 +244,14 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         // a query; needs reference evidence.
         DbError::DmlInQuery => generic(error.to_string()),
         DbError::Rule(rule) => match rule {
+            // ER_INVALID_USE_OF_NULL.
+            Rule::ConstraintNullValues => (1138, "Invalid use of NULL value".to_string()),
+            // ER_CANT_CHANGE_TX_CHARACTERISTICS.
+            Rule::SetTransactionNotFirst => (
+                1568,
+                "Transaction characteristics can't be changed while a transaction is in progress"
+                    .to_string(),
+            ),
             // ER_UNSUPPORTED_PS.
             Rule::NotPreparable => (
                 1295,
@@ -247,6 +261,11 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             Rule::UnknownPreparedStatement { name, verb } => (
                 1243,
                 format!("Unknown prepared statement handler ({name}) given to {verb}"),
+            ),
+            // ER_WRONG_VALUE_FOR_VAR.
+            Rule::WrongVariableValue { name, value } => (
+                1231,
+                format!("Variable '{name}' can't be set to the value of '{value}'"),
             ),
             // ER_SP_NO_RECURSION.
             Rule::RecursiveFunction => (
@@ -403,7 +422,12 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         },
         DbError::TypeMismatch(_) => plain(1366),
         DbError::SerializationConflict => plain(1213),
-        DbError::ResourceBusy(_) => plain(1205),
+        // ER_LOCK_NOWAIT.
+        DbError::ResourceBusy(_) => (
+            3572,
+            "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."
+                .to_string(),
+        ),
         DbError::DeadlockDetected => plain(1213),
         DbError::LockWaitTimeout => plain(1205),
         DbError::Partition(_) => plain(1526),

@@ -111,6 +111,7 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::NotPreparable
             | Rule::UnknownPreparedStatement { .. }
             | Rule::RecursiveFunction
+            | Rule::WrongVariableValue { .. }
             | Rule::ExecuteArguments => 600,
             Rule::CheckSubquery => 2251,
             Rule::CheckSystemVariable => 2436,

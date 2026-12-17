@@ -367,6 +367,8 @@ struct Executed {
     status: SessionStatus,
     /// The failure of a call that had sent result sets before it.
     failure: Option<Fault>,
+    /// The client gave its connection up with the transaction.
+    release: bool,
 }
 
 /// Keep the result sets a call sent before it failed: the client has to see
@@ -377,6 +379,7 @@ fn executed(session: &mut Session, ran: Result<Execution, DbError>) -> Result<Ex
             outcome: execution.outcome,
             status: execution.status,
             failure: None,
+            release: session.release_requested(),
         }),
         Err(error) => {
             let results = session.take_partial_results();
@@ -392,6 +395,7 @@ fn executed(session: &mut Session, ran: Result<Execution, DbError>) -> Result<Ex
                 }),
                 status: session.session_status(),
                 failure: Some(Fault::new(error, context)),
+                release: false,
             })
         }
     }
@@ -1238,6 +1242,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             executed(s, ran)
         })
         .await;
+        let release = executed.as_ref().is_ok_and(|executed| executed.release);
         let reply = match executed {
             Ok(executed) => {
                 self.last_status = executed.status;
@@ -1267,7 +1272,14 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 Err(fault)
             }
         };
-        send(results, reply).await
+        send(results, reply).await?;
+        if release {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the client released its connection",
+            ));
+        }
+        Ok(())
     }
 
     async fn on_init<'a>(

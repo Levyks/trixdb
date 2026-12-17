@@ -254,8 +254,13 @@ fn refuse_in_trigger(statement: &Statement) -> Result<(), DbError> {
     use trixdb_compiler_port::TxnAction;
     let what = match &statement.action {
         StatementAction::Transaction(action) => match action {
-            TxnAction::Commit => "COMMIT",
-            TxnAction::Rollback | TxnAction::RollbackToSavepoint(_) => "ROLLBACK",
+            TxnAction::Commit
+            | TxnAction::Chain { commit: true }
+            | TxnAction::Release { commit: true } => "COMMIT",
+            TxnAction::Rollback
+            | TxnAction::RollbackToSavepoint(_)
+            | TxnAction::Chain { .. }
+            | TxnAction::Release { .. } => "ROLLBACK",
             TxnAction::Savepoint(_) | TxnAction::ReleaseSavepoint(_) => "SET SAVEPOINT",
             TxnAction::Begin { .. }
             | TxnAction::SetTransaction { .. }
@@ -408,6 +413,7 @@ impl TriggerHost<'_, '_> {
             nested: env.nested,
             statements: env.statements,
             instr: env.instr,
+            view: None,
         };
         // Triggers this statement fires continue from this body's state.
         let before = {

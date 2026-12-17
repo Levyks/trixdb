@@ -421,6 +421,20 @@ impl LanguageState {
         )
     }
 
+    /// How long this session's statements wait for a lock: MySQL's
+    /// `innodb_lock_wait_timeout`. `None` keeps the engine's own limit.
+    pub fn lock_wait(&self) -> Option<std::time::Duration> {
+        if !self.semantics().explicit_transactions {
+            return None;
+        }
+        match self.system_variable("INNODB_LOCK_WAIT_TIMEOUT") {
+            Ok(Value::Int64(seconds)) => u64::try_from(seconds)
+                .ok()
+                .map(std::time::Duration::from_secs),
+            _ => None,
+        }
+    }
+
     /// The text a system variable was given, when it was assigned.
     fn assigned_text(&self, name: &str) -> Option<String> {
         match self.system_variables.get(name) {

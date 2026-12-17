@@ -9,8 +9,8 @@ use sqlparser::ast::{
 };
 use trixdb_compiler_port::dml::Mutation;
 use trixdb_compiler_port::{
-    AccessPlan, Command, CompileInput, Program, SessionChange, SessionStatement, Statement,
-    StatementAction, StatementClass, StatementSource, TxnAction,
+    AccessPlan, Command, CompileInput, Program, SessionChange, SessionStatement, SettingScope,
+    Statement, StatementAction, StatementClass, StatementSource, TxnAction,
 };
 use trixdb_core::sqltext::skip_leading_comments;
 use trixdb_core::{DbError, Dialect, IsolationLevel};
@@ -33,6 +33,21 @@ pub(crate) fn parse(sql: &str, dialect: Dialect) -> Result<Arc<Statement>, DbErr
         && let Some(command) = session_command(skip_leading_comments(sql))
     {
         return session_statement(sql, dialect, command).map(Arc::new);
+    }
+    if dialect == Dialect::MySql
+        && let Some(action) = trixdb_dialect_mysql::transaction::parse(skip_leading_comments(sql))?
+    {
+        return Ok(Arc::new(Statement {
+            source: Arc::from(skip_leading_comments(sql)),
+            layout: Default::default(),
+            class: StatementClass {
+                tx_control: true,
+                ..StatementClass::default()
+            },
+            family: "transaction control",
+            preparable: false,
+            action: StatementAction::Transaction(action),
+        }));
     }
     if dialect == Dialect::MySql
         && let Some(program) = crate::stored::client_statement(skip_leading_comments(sql))?
@@ -229,8 +244,9 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
                 ))
             })?;
             TxnAction::Begin {
-                read_only,
+                read_only: read_only.then_some(true),
                 isolation,
+                consistent_snapshot: false,
             }
         }
         Ast::Set(Set::SetTransaction { modes, .. }) => {
@@ -240,7 +256,8 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
                 ))
             })?;
             TxnAction::SetTransaction {
-                read_only,
+                scope: SettingScope::NextTransaction,
+                read_only: read_only.then_some(true),
                 isolation,
             }
         }
@@ -262,7 +279,10 @@ fn transaction_action(statement: &Ast) -> Result<Option<TxnAction>, DbError> {
                 AstValue::Number(number, _) if number == "0" => false,
                 AstValue::Boolean(enabled) => *enabled,
                 _ => {
-                    return Err(DbError::Unsupported("autocommit accepts only 0/1".into()));
+                    return Err(DbError::Rule(trixdb_core::Rule::WrongVariableValue {
+                        name: "autocommit".into(),
+                        value: value.value.to_string().trim_matches('\'').to_string(),
+                    }));
                 }
             })
         }

@@ -111,6 +111,10 @@ pub fn mysql_system_variable(
         "TIME_ZONE" => text("SYSTEM"),
         "SYSTEM_TIME_ZONE" => text("UTC"),
         "TRANSACTION_ISOLATION" | "TX_ISOLATION" => text("REPEATABLE-READ"),
+        "INNODB_LOCK_WAIT_TIMEOUT" => Value::Int64(50),
+        "TRANSACTION_READ_ONLY" | "MAX_SP_RECURSION_DEPTH" | "LOG_BIN_TRUST_FUNCTION_CREATORS" => {
+            Value::Int64(0)
+        }
         "INIT_CONNECT" => text(""),
         "LICENSE" => text("Apache-2.0"),
         "HOSTNAME" => text("trixdb"),

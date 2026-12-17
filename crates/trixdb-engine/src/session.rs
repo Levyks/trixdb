@@ -11,7 +11,8 @@ use trixdb_catalog::{
 };
 use trixdb_compiler_port::procedure::OutputBuffer;
 use trixdb_compiler_port::{
-    ProceduralEntry, SessionChange, SessionStatement, Source, Statement, StatementAction, TxnAction,
+    ProceduralEntry, SessionChange, SessionStatement, SettingScope, Source, Statement,
+    StatementAction, TxnAction,
 };
 use trixdb_core::cancel::{Cancel, CancelHandle};
 use trixdb_core::{
@@ -115,6 +116,8 @@ pub struct SessionCore {
     pub request_cancel: Option<Cancel>,
     /// Refuse every statement that would change data or definitions.
     pub read_only: bool,
+    /// The client asked for its connection to end with the transaction.
+    pub release_requested: bool,
 }
 
 impl SessionCore {
@@ -137,6 +140,7 @@ impl SessionCore {
             block_commits: false,
             request_cancel: None,
             read_only,
+            release_requested: false,
         }
     }
 }
@@ -428,7 +432,10 @@ impl SessionCore {
         txn_manager.stat_savepoints.clear();
         txn_manager.session_isolation = self.language.semantics().default_isolation;
         txn_manager.txn_isolation = None;
-        txn_manager.txn_read_only = false;
+        txn_manager.txn_read_only = None;
+        txn_manager.session_read_only = false;
+        txn_manager.read_view = None;
+        self.release_requested = false;
         self.temp_rows.clear();
         txn_manager.txn_generation = 0;
         txn_manager.scope_seq = 0;
@@ -606,58 +613,118 @@ impl SessionCore {
             TxnAction::RollbackToSavepoint(name) => {
                 self.rollback_to_savepoint(engine, txn_manager, &name)
             }
+            // Under autocommit the statement is a transaction of its own, which
+            // ends with the savepoint in it.
+            TxnAction::Savepoint(_)
+                if self.language.semantics().explicit_transactions
+                    && self.language.autocommit
+                    && txn_manager.txn_scope.is_idle() =>
+            {
+                Ok(())
+            }
             TxnAction::Savepoint(name) => self.savepoint(engine, txn_manager, &name),
             TxnAction::ReleaseSavepoint(name) => self.release_savepoint(txn_manager, &name),
+            TxnAction::Chain { commit } => {
+                let (isolation, read_only) = (txn_manager.txn_isolation, txn_manager.txn_read_only);
+                if commit {
+                    self.commit(engine, txn_manager)?;
+                } else {
+                    self.rollback(engine, txn_manager)?;
+                }
+                txn_manager.txn_isolation = isolation;
+                txn_manager.txn_read_only = read_only;
+                self.enter_explicit_scope(txn_manager)
+            }
+            TxnAction::Release { commit } => {
+                if commit {
+                    self.commit(engine, txn_manager)?;
+                } else {
+                    self.rollback(engine, txn_manager)?;
+                }
+                self.release_requested = true;
+                Ok(())
+            }
             TxnAction::Begin {
                 read_only,
                 isolation,
+                consistent_snapshot,
             } => {
-                let semantics = self.language.semantics();
-                if !semantics.explicit_transactions {
+                if !self.language.semantics().explicit_transactions {
                     return Err(DbError::Unsupported(
                         "START TRANSACTION is MySQL syntax; Oracle transactions begin implicitly"
                             .into(),
                     ));
                 }
-                if read_only || isolation.is_some() {
-                    return Err(DbError::Unsupported(
-                        "transaction characteristics are not supported; the engine provides one read-write snapshot transaction model"
-                            .into(),
-                    ));
-                }
                 txn_manager.repair_pending_statement()?;
                 self.refuse_if_guarded(txn_manager)?;
+                // `SET TRANSACTION` before this statement was about the
+                // transaction it starts, not about the one it ends.
+                let chosen = if txn_manager.txn.is_none() && txn_manager.txn_scope.is_idle() {
+                    (txn_manager.txn_isolation, txn_manager.txn_read_only)
+                } else {
+                    (None, None)
+                };
                 self.commit(engine, txn_manager)?;
-                self.enter_explicit_scope(txn_manager)
+                txn_manager.txn_isolation = isolation.or(chosen.0);
+                txn_manager.txn_read_only = read_only.or(chosen.1);
+                self.enter_explicit_scope(txn_manager)?;
+                if consistent_snapshot
+                    && txn_manager.effective_isolation() == IsolationLevel::RepeatableRead
+                {
+                    self.ensure_txn(engine, txn_manager)?;
+                    txn_manager.take_read_view();
+                }
+                Ok(())
             }
             TxnAction::SetTransaction {
+                scope,
                 read_only,
                 isolation,
             } => {
-                if txn_manager.txn.is_some() {
-                    return Err(DbError::Rule(Rule::SetTransactionNotFirst));
-                }
                 let semantics = self.language.semantics();
-                if read_only && !semantics.strict_transaction_modes {
+                if scope == SettingScope::NextTransaction {
+                    // A `START TRANSACTION` that has run nothing is in progress
+                    // too.
+                    if txn_manager.txn.is_some() || txn_manager.txn_scope.is_explicit() {
+                        return Err(DbError::Rule(Rule::SetTransactionNotFirst));
+                    }
+                    if isolation.is_some() {
+                        txn_manager.txn_isolation = isolation;
+                    }
+                    if read_only.is_some() {
+                        txn_manager.txn_read_only = read_only;
+                    }
+                    // Oracle's READ ONLY reads one cut.
+                    if read_only == Some(true) && semantics.strict_transaction_modes {
+                        txn_manager.txn_isolation = Some(IsolationLevel::Snapshot);
+                    }
+                    return Ok(());
+                }
+                if scope == SettingScope::Global {
                     return Err(DbError::Unsupported(
-                        "SET TRANSACTION characteristic is not supported".into(),
+                        "SET GLOBAL TRANSACTION: transaction defaults belong to each session"
+                            .into(),
                     ));
                 }
                 if let Some(isolation) = isolation {
-                    match isolation {
-                        IsolationLevel::ReadCommitted => {}
-                        IsolationLevel::Snapshot if semantics.strict_transaction_modes => {}
-                        other => {
-                            return Err(DbError::Unsupported(format!(
-                                "SET TRANSACTION ISOLATION LEVEL {other:?} is not supported"
-                            )));
-                        }
-                    }
-                    txn_manager.txn_isolation = Some(isolation);
+                    txn_manager.session_isolation = isolation;
+                    self.language.set_system_variable(
+                        "TRANSACTION_ISOLATION",
+                        Value::Varchar(
+                            match isolation {
+                                IsolationLevel::ReadCommitted => "READ-COMMITTED",
+                                _ => "REPEATABLE-READ",
+                            }
+                            .into(),
+                        ),
+                    );
                 }
-                if read_only {
-                    txn_manager.txn_isolation = Some(IsolationLevel::Snapshot);
-                    txn_manager.txn_read_only = true;
+                if let Some(read_only) = read_only {
+                    txn_manager.session_read_only = read_only;
+                    self.language.set_system_variable(
+                        "TRANSACTION_READ_ONLY",
+                        Value::Int64(i64::from(read_only)),
+                    );
                 }
                 Ok(())
             }
@@ -668,11 +735,12 @@ impl SessionCore {
                     ));
                 }
                 txn_manager.repair_pending_statement()?;
-                if enabled {
+                // Turning it on ends the open transaction; saying it again does not.
+                if enabled && !self.language.autocommit {
                     self.commit(engine, txn_manager)?;
                     self.language.autocommit = true;
                 } else {
-                    self.language.autocommit = false;
+                    self.language.autocommit = enabled;
                 }
                 Ok(())
             }
@@ -697,7 +765,7 @@ impl SessionCore {
         txn_manager.repair_pending_statement()?;
         self.refuse_if_guarded(txn_manager)?;
         txn_manager.txn_isolation = None;
-        txn_manager.txn_read_only = false;
+        txn_manager.txn_read_only = None;
         let Some(mut txn) = txn_manager.txn.take() else {
             let _ = txn_manager.txn_scope.apply_event(TxnEvent::CommitSettled);
             txn_manager.pinned_catalog = None;
@@ -1231,7 +1299,7 @@ impl Session {
     /// restrictions are always the session's current ones, so no frame can run
     /// without them.
     pub(crate) fn effective_rights(&self) -> EffectiveRights {
-        let (read_only, txn_read_only) = (self.core.read_only, self.txn_manager.txn_read_only);
+        let (read_only, txn_read_only) = (self.core.read_only, self.txn_manager.read_only());
         match self.frames.last() {
             Some(frame) => frame
                 .rights

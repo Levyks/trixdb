@@ -183,13 +183,37 @@ pub struct ColumnChange {
     pub default_on_null: bool,
 }
 
+/// Where a column goes when not at the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnPosition {
+    First,
+    After(String),
+}
+
+/// A column declared anew: what the declaration leaves out is gone.
+#[derive(Debug, Clone)]
+pub struct ColumnRedefinition {
+    pub change: ColumnChange,
+    /// The new key and spelling of its name.
+    pub rename: Option<(String, String)>,
+    pub position: Option<ColumnPosition>,
+    pub auto_increment: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum AlterOperation {
     AddColumn {
         column: TableColumn,
         constraints: Vec<TableConstraint>,
         if_not_exists: bool,
+        position: Option<ColumnPosition>,
+        /// Stored rows of a mandatory column without a default get the zero
+        /// value of its type instead of making the statement fail.
+        implicit_default: bool,
     },
+    RedefineColumn(Box<ColumnRedefinition>),
+    /// Drop an index of this table by its name, whatever made it.
+    DropIndex(String),
     AddConstraint(TableConstraint),
     DropColumns {
         names: Vec<String>,

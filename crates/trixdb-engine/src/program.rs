@@ -83,6 +83,11 @@ impl Session {
         &self.conditions
     }
 
+    /// `COMMIT RELEASE` ran: the connection ends once it was answered.
+    pub fn release_requested(&self) -> bool {
+        self.core.release_requested
+    }
+
     /// The state reported with a result.
     pub fn session_status(&self) -> crate::result::SessionStatus {
         self.status()

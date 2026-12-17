@@ -2,7 +2,7 @@
 //! `information_schema`, so filters and visibility are those of any query; the
 //! user's `LIKE` pattern or `WHERE` condition is placed into its tree.
 
-use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, SetExpr, Value as AstValue};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, Value as AstValue};
 use sqlparser::tokenizer::Token;
 use trixdb_catalog::{CatalogState, ProgramUnitDef, ProgramUnitKind};
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
@@ -118,10 +118,35 @@ pub fn parse(sql: &str) -> Result<Option<Show>, DbError> {
     };
     finish(&mut cursor)?;
     let Some(filter) = filter else {
+        let SetExpr::Select(select) = inner.body.as_mut() else {
+            return Err(DbError::Internal("a listing is a SELECT".into()));
+        };
+        for item in &mut select.projection {
+            // Double quotes keep the spelling of the heading.
+            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                alias.quote_style = Some('"');
+            }
+        }
         return Ok(Some(Show::Listing(Box::new(inner))));
     };
-    // The condition reads the columns under the names the listing shows.
+    // The condition reads the columns under the names the listing shows, which
+    // are found like any other name; the headings are then spelled again.
     let mut outer = crate::statement::parse_select_query("SELECT * FROM (SELECT 1) AS `listing`")?;
+    if let (SetExpr::Select(select), SetExpr::Select(listed)) =
+        (outer.body.as_mut(), inner.body.as_ref())
+    {
+        select.projection = listed
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(SelectItem::ExprWithAlias {
+                    expr: Expr::Identifier(alias.clone()),
+                    alias: Ident::with_quote('"', &alias.value),
+                }),
+                _ => None,
+            })
+            .collect();
+    }
     if let SetExpr::Select(select) = outer.body.as_mut()
         && let Some(from) = select.from.first_mut()
         && let sqlparser::ast::TableFactor::Derived { subquery, .. } = &mut from.relation

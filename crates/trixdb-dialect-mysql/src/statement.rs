@@ -4,6 +4,7 @@
 use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 use trixdb_core::DbError;
 
 use crate::command::MysqlCommand;
@@ -80,6 +81,35 @@ pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
     })
 }
 
+/// `ALTER TABLE ... DROP CHECK name` and `DROP KEY name` are other spellings of
+/// clauses the parser reads: `DROP CONSTRAINT` and `DROP INDEX`.
+fn respell_drops(tokens: &mut [TokenWithSpan]) {
+    let word = |token: &TokenWithSpan| match &token.token {
+        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
+        _ => None,
+    };
+    let significant: Vec<usize> = (0..tokens.len())
+        .filter(|at| !matches!(tokens[*at].token, Token::Whitespace(_)))
+        .collect();
+    if significant
+        .first()
+        .is_none_or(|at| word(&tokens[*at]).as_deref() != Some("ALTER"))
+    {
+        return;
+    }
+    for pair in significant.windows(2) {
+        if word(&tokens[pair[0]]).as_deref() != Some("DROP") {
+            continue;
+        }
+        let spelled = match word(&tokens[pair[1]]).as_deref() {
+            Some("CHECK") => "CONSTRAINT",
+            Some("KEY") => "INDEX",
+            _ => continue,
+        };
+        tokens[pair[1]].token = Token::make_keyword(spelled);
+    }
+}
+
 /// Parse the one statement `sql` holds, without leading comments.
 pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
     reject_reserved_markers(sql, &MySqlDialect {})?;
@@ -110,7 +140,8 @@ pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
         }
     }
     let (mut statements, bind_layout) = crate::grammar::parse_statements(sql, |text| {
-        let scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;
+        let mut scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;
+        respell_drops(&mut scanned.tokens);
         let statements = shape::parse_with(scanned.tokens, |tokens| {
             Parser::new(&MySqlDialect {})
                 .with_tokens_with_locations(tokens)
