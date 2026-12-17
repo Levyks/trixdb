@@ -142,7 +142,7 @@ pub(crate) struct StatementEnv<'a> {
     /// The committed state a plain read sees under the transaction's writes.
     pub view: Option<&'a FrozenReadView>,
     /// Session-local temporary table definitions.
-    pub session_temporaries: &'a RefCell<crate::session::SessionTempTables>,
+    pub session_temporaries: &'a Arc<std::sync::Mutex<crate::session::SessionTempTables>>,
     /// Whether locking reads take gap/next-key interval locks (MySQL
     /// REPEATABLE READ / SERIALIZABLE).
     pub range_locks: bool,
@@ -942,7 +942,7 @@ impl Session {
 
     /// Overlay this session's temporary tables on one base catalog cut.
     pub(crate) fn session_cut(&self, base: Arc<CatalogState>) -> Arc<CatalogState> {
-        let mut temporaries = self.core.session_temporaries.borrow_mut();
+        let mut temporaries = self.core.session_temporaries.lock().unwrap_or_else(|e| e.into_inner());
         let catalog = &self.engine.inner.catalog;
         temporaries.overlay(base, || catalog.allocate_generation())
     }

@@ -15,7 +15,7 @@ CREATE TABLE ddl_like_only LIKE teams
 -- end
 
 -- case: temporary_table_shadows_permanent
--- setup: CREATE TABLE ddl_shadow (v VARCHAR(5))
+-- setup: CREATE TABLE ddl_shadow (v VARCHAR(20))
 -- setup: INSERT INTO ddl_shadow VALUES ('permanent')
 -- setup: CREATE TEMPORARY TABLE ddl_shadow (v INT)
 -- setup: INSERT INTO ddl_shadow VALUES (7)

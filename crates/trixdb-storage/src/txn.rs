@@ -2092,6 +2092,7 @@ impl Transaction {
             submit: self.submit.clone(),
             lease: None,
             lock_table: self.lock_table.clone(),
+            session_lock_owner: self.session_lock_owner,
             // The owner releases the shared locks; the branch never commits.
             finished: true,
             suppress_statement_undo: false,

@@ -344,6 +344,8 @@ pub fn removes_tables(case: &Case) -> bool {
             || upper.contains("RENAME")
             || upper.contains("FLASHBACK")
             || upper.contains("TRUNCATE")
+            || upper.contains("CREATE TEMPORARY TABLE")
+            || upper.contains("LOCK TABLES")
     })
 }
 

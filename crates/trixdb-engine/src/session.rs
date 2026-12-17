@@ -197,10 +197,6 @@ impl SessionTempTables {
         });
         cut
     }
-/// One table held by this session's active `LOCK TABLES` statement.
-#[derive(Debug, Clone)]
-pub(crate) struct SessionTableLockEntry {
-    pub(crate) write: bool,
 }
 
 /// One table held by this session's active `LOCK TABLES` statement.
@@ -226,7 +222,7 @@ pub struct SessionCore {
     /// Rows this session holds in `ON COMMIT PRESERVE ROWS` temporary tables.
     pub temp_rows: BTreeMap<ConflictKey, Vec<u8>>,
     /// Session-local temporary table definitions overlaid on every catalog cut.
-    pub(crate) session_temporaries: RefCell<SessionTempTables>,
+    pub(crate) session_temporaries: Arc<std::sync::Mutex<SessionTempTables>>,
     /// Set while an anonymous block runs: the token all its statements share.
     pub block_cancel: Option<Cancel>,
     /// The statements of the running block end their own transactions, as they
@@ -260,7 +256,7 @@ impl SessionCore {
             cursor_registry,
             instrumentation,
             temp_rows: BTreeMap::new(),
-            session_temporaries: RefCell::default(),
+            session_temporaries: Arc::new(std::sync::Mutex::new(SessionTempTables::default())),
             block_cancel: None,
             block_commits: false,
             request_cancel: None,
@@ -445,7 +441,7 @@ impl SessionCore {
 
     /// Whether this session holds any session-local temporary table.
     pub(crate) fn has_session_temporary_tables(&self) -> bool {
-        !self.session_temporaries.borrow().is_empty()
+        !self.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Make the rows this session preserved visible to a new transaction.
@@ -455,7 +451,7 @@ impl SessionCore {
         }
         let catalog = engine.inner.catalog.pin();
         let mut tables: BTreeMap<u32, TempTableScope> = catalog.temporary_tables().collect();
-        tables.extend(self.session_temporaries.borrow().active_scopes());
+        tables.extend(self.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).active_scopes());
         let table_set: std::collections::BTreeSet<u32> = tables.keys().copied().collect();
         self.temp_rows.retain(|(_, key), _| {
             key.first_chunk::<4>()
@@ -500,7 +496,7 @@ impl SessionCore {
         if let Some(pinned) = &txn_manager.pinned_catalog {
             tables.extend(pinned.temporary_tables());
         }
-        let temporaries = self.session_temporaries.borrow();
+        let temporaries = self.session_temporaries.lock().unwrap_or_else(|e| e.into_inner());
         tables.extend(temporaries.active_scopes());
         for id in temporaries.all_ids() {
             tables.entry(*id).or_insert(TempTableScope::DeleteRows);
@@ -607,7 +603,7 @@ impl SessionCore {
         txn_manager.read_view = None;
         self.release_requested = false;
         self.temp_rows.clear();
-        self.session_temporaries.get_mut().clear();
+        self.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         txn_manager.txn_generation = 0;
         txn_manager.scope_seq = 0;
         txn_manager.ddl_private_txn = false;

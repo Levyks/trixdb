@@ -35,7 +35,7 @@ pub struct SchemaEnv<'a> {
     pub unique_build_budget: usize,
     /// The session's temporary tables, which definitions never enter the
     /// shared catalog.
-    pub(crate) session_temporaries: &'a RefCell<crate::session::SessionTempTables>,
+    pub(crate) session_temporaries: &'a Arc<std::sync::Mutex<crate::session::SessionTempTables>>,
 }
 
 impl SchemaEnv<'_> {
@@ -160,7 +160,7 @@ pub fn execute(
 }
 
 fn drop_session_temporary(env: &SchemaEnv<'_>, drop: &DropObjects) -> Result<(), DbError> {
-    let mut temporaries = env.session_temporaries.borrow_mut();
+    let mut temporaries = env.session_temporaries.lock().unwrap_or_else(|e| e.into_inner());
     for target in &drop.targets {
         if !temporaries.contains(&target.schema, &target.name) {
             if drop.if_exists {

@@ -641,6 +641,8 @@ pub(crate) struct StatementFunctionService {
     slots: RuntimeSlotFrame,
     instr: Arc<PlanInstrumentation>,
     sequence_series: Option<(i64, i64)>,
+    session_temporaries: Arc<std::sync::Mutex<crate::session::SessionTempTables>>,
+    range_locks: bool,
     /// Tables the invoking statement uses; a function may read them, but a
     /// write to one is MySQL error 1442.
     protected: Vec<(String, String)>,
@@ -672,6 +674,8 @@ impl StatementFunctionService {
             slots: env.slots.clone(),
             instr: Arc::clone(env.instr),
             sequence_series,
+            session_temporaries: Arc::clone(env.session_temporaries),
+            range_locks: env.range_locks,
             protected,
         }
     }
@@ -728,6 +732,8 @@ impl StatementFunctionService {
             statements: &statements,
             instr: &self.instr,
             view: None,
+            session_temporaries: &self.session_temporaries,
+            range_locks: self.range_locks,
         };
         let mut sequences = SequenceCurrval::new();
         sequences.series = self.sequence_series;

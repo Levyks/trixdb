@@ -99,7 +99,7 @@ pub(super) fn create_session_temporary(
     create: &CreateTable,
 ) -> Result<(), DbError> {
     let (schema, name) = (&create.name.schema, &create.name.name);
-    if env.session_temporaries.borrow().contains(schema, name) {
+    if env.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).contains(schema, name) {
         if create.if_not_exists {
             return Ok(());
         }
@@ -133,7 +133,7 @@ pub(super) fn create_session_temporary(
             (table, extras)
         }
     };
-    env.session_temporaries.borrow_mut().insert(table, extras);
+    env.session_temporaries.lock().unwrap_or_else(|e| e.into_inner()).insert(table, extras);
     Ok(())
 }
 
