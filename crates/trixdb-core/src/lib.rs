@@ -33,9 +33,11 @@ pub use txn_state::{
     ActiveCut, EventKind, IsolationLevel, Scope, ScopeId, StateKind, TransitionEffect,
     TransitionRow, TxnEvent, TxnState, transition_table,
 };
-pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, Value};
+pub use types::{
+    ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, TextKind, TextType, Value,
+};
 
-pub use number::{MAX_DIGITS, Number, NumberError, RoundingStrategy};
+pub use number::{MAX_DIGITS, MAX_PRECISION, Number, NumberError, RoundingStrategy, Wide};
 /// The exact decimal carried by `Value::Decimal`.
 pub type Decimal = Number;
 

@@ -521,6 +521,40 @@ async fn failure_stage_is_compared_only_where_both_drivers_expose_it() {
     );
 }
 
+/// A reference that parses with the execute, as JDBC thin does, cannot say
+/// that a refusal came at prepare. One that prepares separately still can.
+#[tokio::test]
+async fn a_refusal_at_prepare_is_compared_only_where_the_reference_exposes_it() {
+    let err = |stage| Outcome::Error {
+        code: 942,
+        message: "m".into(),
+        stage,
+        rows_before: 0,
+    };
+    let prepares = Caps {
+        prepare: true,
+        ..FULL
+    };
+    for (reference_caps, expected) in [(FULL, vec![]), (prepares, vec!["failure-stage"])] {
+        let judge = Fake {
+            caps: reference_caps,
+            ..reference(fake(
+                "ref",
+                answering("SELECT id FROM teams", err(Stage::Execute)),
+            ))
+        };
+        let candidate = Fake {
+            caps: prepares,
+            ..fake(
+                "cand",
+                answering("SELECT id FROM teams", err(Stage::Prepare)),
+            )
+        };
+        let r = run(QUERY, vec![judge, candidate]).await;
+        assert_eq!(kinds(&r[0], "cand"), expected, "{:?}", r[0].failures);
+    }
+}
+
 #[tokio::test]
 async fn skipped_target_and_fixture_failure_are_detected() {
     let good = || {

@@ -1,11 +1,13 @@
 //! Declared column and cast types of Oracle SQL.
 
 use sqlparser::ast::{
-    CharacterLength, DataType as AstDataType, ExactNumberInfo, IntervalFields, ObjectNamePart,
-    TimezoneInfo,
+    CharLengthUnits, CharacterLength, DataType as AstDataType, ExactNumberInfo, IntervalFields,
+    ObjectNamePart, TimezoneInfo,
 };
 use trixdb_core::sqltext::{INTERVAL_DS_TYPE, INTERVAL_YM_TYPE, LOCAL_TIMESTAMP_TYPE};
-use trixdb_core::{DEFAULT_TIMESTAMP_PRECISION, DataType, DbError, MAX_DIGITS};
+use trixdb_core::{
+    DEFAULT_TIMESTAMP_PRECISION, DataType, DbError, MAX_PRECISION, TextKind, TextType,
+};
 
 /// The canonical type `ast` declares.
 pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
@@ -18,17 +20,24 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
         }
         Int2(_) | SmallInt(_) | TinyInt(_) | MediumInt(_) | Int(_) | Int4(_) | Int8(_)
         | Integer(_) | BigInt(_) | Signed | SignedInteger => integer_type(),
-        Float(_) | Real | Float4 | Float32 | Float64 | Float8 | Double(_) | DoublePrecision => {
-            DataType::Float64
+        // The ANSI spellings are `NUMBER` with a binary precision.
+        Float(info) => float_type(match info {
+            ExactNumberInfo::None => None,
+            ExactNumberInfo::Precision(p) | ExactNumberInfo::PrecisionAndScale(p, _) => Some(*p),
+        })?,
+        Real => float_type(Some(63))?,
+        Double(_) | DoublePrecision => float_type(None)?,
+        Float4 | Float32 => DataType::Float32,
+        Float64 | Float8 => DataType::Float64,
+        Character(length) | Char(length) => {
+            let (max_len, bytes) = character_len(*length);
+            text(TextKind::Char, max_len.or(Some(1)), bytes)
         }
-        Character(length)
-        | Char(length)
-        | CharacterVarying(length)
-        | CharVarying(length)
-        | Varchar(length)
-        | Nvarchar(length) => DataType::Varchar {
-            max_len: character_len(*length),
-        },
+        CharacterVarying(length) | CharVarying(length) | Varchar(length) => {
+            let (max_len, bytes) = character_len(*length);
+            varchar2(max_len, bytes)
+        }
+        Nvarchar(length) => text(TextKind::Nvarchar2, character_len(*length).0, false),
         Clob(_) | CharacterLargeObject(_) | CharLargeObject(_) => DataType::CLOB,
         Text | TinyText | MediumText | LongText | String(_) => DataType::Varchar { max_len: None },
         // Oracle DATE carries time of day to seconds.
@@ -58,19 +67,27 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
             let type_name = crate::naming::normalize_ident(ident);
             match type_name.as_str() {
                 "NUMBER" => number(modifiers)?,
-                "VARCHAR2" | "NVARCHAR2" | "NVARCHAR" => DataType::Varchar {
-                    max_len: custom_length(modifiers),
-                },
-                "CHAR" | "NCHAR" => DataType::Varchar {
-                    max_len: custom_length(modifiers).or(Some(1)),
-                },
-                "CLOB" | "NCLOB" => DataType::CLOB,
-                "BLOB" => DataType::Blob,
-                "LONG" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
-                    DataType::Varchar { max_len: None }
+                "VARCHAR2" => varchar2(custom_length(modifiers), !character_unit(modifiers)),
+                "NVARCHAR2" | "NVARCHAR" => {
+                    text(TextKind::Nvarchar2, custom_length(modifiers), false)
                 }
-                "RAW" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DataType::Bytes,
-                "BINARY_DOUBLE" | "BINARY_FLOAT" => DataType::Float64,
+                "CHAR" => text(
+                    TextKind::Char,
+                    custom_length(modifiers).or(Some(1)),
+                    !character_unit(modifiers),
+                ),
+                "NCHAR" => text(TextKind::Nchar, custom_length(modifiers).or(Some(1)), false),
+                "CLOB" => DataType::CLOB,
+                "NCLOB" => text(TextKind::Nclob, None, false),
+                "BLOB" => DataType::Blob,
+                "LONG" => text(TextKind::Long, None, true),
+                LONG_RAW_TYPE => DataType::LongRaw,
+                "RAW" => custom_length(modifiers)
+                    .map_or(DataType::Bytes, |max_len| DataType::Raw { max_len }),
+                "ROWID" => DataType::RowId { universal: false },
+                "UROWID" => DataType::RowId { universal: true },
+                "BINARY_DOUBLE" => DataType::Float64,
+                "BINARY_FLOAT" => DataType::Float32,
                 "JSON" => DataType::Json,
                 "UUID" => DataType::Uuid,
                 LOCAL_TIMESTAMP_TYPE => DataType::TimestampLtz {
@@ -91,7 +108,7 @@ pub fn convert_data_type(ast: &AstDataType) -> Result<DataType, DbError> {
 /// Oracle integer spellings are `NUMBER(38,0)`.
 fn integer_type() -> DataType {
     DataType::Decimal {
-        precision: Some(MAX_DIGITS as u8),
+        precision: Some(MAX_PRECISION as u8),
         scale: Some(0),
     }
 }
@@ -143,16 +160,59 @@ fn interval_type(
     }
 }
 
-fn character_len(length: Option<CharacterLength>) -> Option<u32> {
-    match length {
-        Some(CharacterLength::IntegerLength { length, .. }) => u32::try_from(length).ok(),
-        Some(CharacterLength::Max) | None => None,
+/// The grammar pass spells `LONG RAW` as this one word.
+pub const LONG_RAW_TYPE: &str = "TRIXDB_LONG_RAW";
+
+fn text(kind: TextKind, max_len: Option<u32>, bytes: bool) -> DataType {
+    DataType::Text(TextType::new(kind, max_len, bytes))
+}
+
+/// `VARCHAR2`: a length counted in bytes, the default, is a property of the
+/// declared type.
+fn varchar2(max_len: Option<u32>, bytes: bool) -> DataType {
+    match max_len {
+        Some(_) if bytes => text(TextKind::Varchar2, max_len, true),
+        _ => DataType::Varchar { max_len },
     }
+}
+
+/// `FLOAT(p)`, whose precision counts binary digits.
+fn float_type(precision: Option<u64>) -> Result<DataType, DbError> {
+    let bits = precision.unwrap_or(126);
+    match u8::try_from(bits) {
+        Ok(bits @ 1..=126) => Ok(DataType::BinaryDecimal { bits }),
+        _ => Err(DbError::TypeMismatch(format!(
+            "floating point precision {bits} is out of range (1 to 126)"
+        ))),
+    }
+}
+
+/// The declared length and whether it counts bytes.
+fn character_len(length: Option<CharacterLength>) -> (Option<u32>, bool) {
+    match length {
+        Some(CharacterLength::IntegerLength { length, unit }) => (
+            u32::try_from(length).ok(),
+            !matches!(unit, Some(CharLengthUnits::Characters)),
+        ),
+        Some(CharacterLength::Max) | None => (None, true),
+    }
+}
+
+/// Whether the modifiers end in `CHAR`.
+fn character_unit(modifiers: &[String]) -> bool {
+    modifiers.iter().any(|word| {
+        word.rsplit(' ')
+            .next()
+            .is_some_and(|unit| unit.eq_ignore_ascii_case("CHAR"))
+    })
 }
 
 /// `VARCHAR2(n)` and `CHAR(n)` spelled as custom types.
 fn custom_length(modifiers: &[String]) -> Option<u32> {
-    modifiers.first().and_then(|v| v.parse::<u32>().ok())
+    modifiers
+        .first()
+        .and_then(|v| v.split(' ').next())
+        .and_then(|v| v.parse::<u32>().ok())
 }
 
 fn number(modifiers: &[String]) -> Result<DataType, DbError> {
@@ -208,26 +268,31 @@ mod tests {
 
     #[test]
     fn oracle_type_aliases() {
-        for (ty, max_len) in [
-            ("NCHAR(10)", Some(10)),
-            ("NVARCHAR(25)", Some(25)),
-            ("NVARCHAR2(20)", Some(20)),
-            ("VARCHAR2(5 CHAR)", Some(5)),
-            ("VARCHAR2(5 BYTE)", Some(5)),
-            ("NCHAR", Some(1)),
-            ("LONG", None),
+        for (ty, data_type) in [
+            ("NCHAR(10)", text(TextKind::Nchar, Some(10), false)),
+            ("NVARCHAR2(20)", text(TextKind::Nvarchar2, Some(20), false)),
+            ("VARCHAR2(5 CHAR)", DataType::Varchar { max_len: Some(5) }),
+            ("VARCHAR2(5 BYTE)", text(TextKind::Varchar2, Some(5), true)),
+            ("VARCHAR2(5)", text(TextKind::Varchar2, Some(5), true)),
+            ("CHAR(5)", DataType::char(5)),
+            ("CHAR", DataType::char(1)),
+            ("NCHAR", text(TextKind::Nchar, Some(1), false)),
+            ("LONG", text(TextKind::Long, None, true)),
+            ("CLOB", DataType::CLOB),
+            ("NCLOB", text(TextKind::Nclob, None, false)),
+            ("RAW(16)", DataType::Raw { max_len: 16 }),
+            ("BINARY_FLOAT", DataType::Float32),
+            ("BINARY_DOUBLE", DataType::Float64),
+            ("FLOAT", DataType::BinaryDecimal { bits: 126 }),
+            ("FLOAT(10)", DataType::BinaryDecimal { bits: 10 }),
+            ("REAL", DataType::BinaryDecimal { bits: 63 }),
+            ("ROWID", DataType::RowId { universal: false }),
         ] {
-            assert_eq!(column(ty), DataType::Varchar { max_len });
+            assert_eq!(column(ty), data_type, "{ty}");
         }
-        for ty in ["CLOB", "NCLOB"] {
-            assert_eq!(column(ty), DataType::CLOB);
-        }
-        assert_eq!(column("RAW(16)"), DataType::Bytes);
-        assert_eq!(column("BINARY_FLOAT"), DataType::Float64);
-        assert_eq!(column("BINARY_DOUBLE"), DataType::Float64);
         assert_eq!(
             custom("nvarchar", &["32"]),
-            DataType::Varchar { max_len: Some(32) }
+            text(TextKind::Nvarchar2, Some(32), false)
         );
     }
 

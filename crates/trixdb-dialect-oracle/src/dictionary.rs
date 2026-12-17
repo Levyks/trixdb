@@ -17,7 +17,9 @@ use trixdb_catalog::{
     builtin_role_id,
 };
 use trixdb_core::datetime::timestamp_to_string;
-use trixdb_core::{ColumnMeta, ConstraintState, DataType, DbError, PartitionMeta, Row, Value};
+use trixdb_core::{
+    ColumnMeta, ConstraintState, DataType, DbError, PartitionMeta, Row, TextKind, Value,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VirtualTable {
@@ -225,16 +227,30 @@ fn virtual_table_for_name(name: &str) -> Option<VirtualTable> {
 /// DECODE cascades match exact names, so this is load-bearing fidelity.
 fn base_type_name(data_type: &DataType) -> String {
     match data_type {
-        DataType::Decimal { .. } => "NUMBER".into(),
-        DataType::Int64 => "INTEGER".into(),
+        // Integers of another dialect are exact numbers here.
+        DataType::Decimal { .. } | DataType::Int64 | DataType::Unsigned { .. } => "NUMBER".into(),
+        DataType::BinaryDecimal { .. } => "FLOAT".into(),
         DataType::Float64 => "BINARY_DOUBLE".into(),
+        DataType::Float32 => "BINARY_FLOAT".into(),
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } => "CLOB".into(),
-        DataType::Varchar { .. } => "VARCHAR2".into(),
+        DataType::Varchar { .. } | DataType::Enum { .. } => "VARCHAR2".into(),
+        DataType::Text(text) => match text.kind {
+            TextKind::Varchar2 => "VARCHAR2",
+            TextKind::Char => "CHAR",
+            TextKind::Nvarchar2 => "NVARCHAR2",
+            TextKind::Nchar => "NCHAR",
+            TextKind::Long => "LONG",
+            TextKind::Nclob => "NCLOB",
+        }
+        .into(),
         DataType::Timestamp { precision } => format!("TIMESTAMP({precision})"),
         DataType::TimestampTz { precision } => {
             format!("TIMESTAMP({precision}) WITH TIME ZONE")
+        }
+        DataType::TimestampLtz { precision } => {
+            format!("TIMESTAMP({precision}) WITH LOCAL TIME ZONE")
         }
         DataType::Time { .. } => "TIME".into(),
         DataType::IntervalYm { precision } => {
@@ -244,71 +260,116 @@ fn base_type_name(data_type: &DataType) -> String {
             day_precision,
             fraction_precision,
         } => format!("INTERVAL DAY({day_precision}) TO SECOND({fraction_precision})"),
-        DataType::Date => "DATE".into(),
         // DateOnly is MySQL-only by construction; an Oracle session can
         // meet it only through cross-dialect inspection, where DATE is the
         // honest nearest Oracle spelling.
-        DataType::DateOnly => "DATE".into(),
-        DataType::Bytes | DataType::Blob => "BLOB".into(),
+        DataType::Date | DataType::DateOnly => "DATE".into(),
+        DataType::Bytes | DataType::Raw { .. } => "RAW".into(),
+        DataType::LongRaw => "LONG RAW".into(),
+        DataType::Blob => "BLOB".into(),
         DataType::Bool => "BOOLEAN".into(),
         DataType::Json => "JSON".into(),
         DataType::Uuid => "UUID".into(),
-        DataType::Unsigned { .. } => "NUMBER".into(),
-        DataType::Enum { .. } => "VARCHAR2".into(),
-        DataType::TimestampLtz { precision } => {
-            format!("TIMESTAMP({precision}) WITH LOCAL TIME ZONE")
-        }
+        DataType::RowId { universal } => if *universal { "UROWID" } else { "ROWID" }.into(),
     }
 }
 
+/// `DATA_LENGTH`: the bytes the declaration reserves.
 fn oracle_data_length(data_type: &DataType) -> i64 {
     match data_type {
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH) | None,
         } => 4000,
-        DataType::Varchar { max_len: Some(len) } => i64::from(*len),
-        DataType::Int64 => 19,
-        DataType::Float64 => 8,
-        DataType::Decimal { .. } => 22,
-        DataType::Date | DataType::DateOnly => 7,
-        DataType::Timestamp { precision } => {
-            if *precision == 0 {
-                7
-            } else {
-                11
+        // A length in characters reserves the widest UTF-8 sequence for each.
+        DataType::Varchar { max_len: Some(len) } => i64::from(*len).saturating_mul(4).min(4000),
+        DataType::Text(text) => {
+            let len = i64::from(text.max_len.unwrap_or(4000));
+            match text.kind {
+                TextKind::Long => 0,
+                TextKind::Nclob => 4000,
+                TextKind::Nvarchar2 | TextKind::Nchar => (len * 2).min(4000),
+                _ if text.bytes => len,
+                _ => (len * 4).min(4000),
             }
+        }
+        DataType::Float64 => 8,
+        DataType::Float32 => 4,
+        DataType::Decimal { .. }
+        | DataType::BinaryDecimal { .. }
+        | DataType::Int64
+        | DataType::Unsigned { .. } => 22,
+        DataType::Date | DataType::DateOnly => 7,
+        DataType::Timestamp { precision } | DataType::TimestampLtz { precision } => {
+            if *precision == 0 { 7 } else { 11 }
         }
         DataType::TimestampTz { .. } => 13,
         DataType::Time { .. } => 11,
         DataType::IntervalYm { .. } => 5,
         DataType::IntervalDs { .. } => 11,
+        DataType::Raw { max_len } => i64::from(*max_len),
+        DataType::LongRaw => 0,
         DataType::Bytes | DataType::Blob => 4000,
         DataType::Bool => 1,
-        DataType::Json => 4000,
+        DataType::Json => 8200,
         DataType::Uuid => 36,
-        DataType::Unsigned { .. } => 22,
         DataType::Enum { .. } => 4000,
-        DataType::TimestampLtz { .. } => 11,
+        DataType::RowId { universal } => {
+            if *universal {
+                4000
+            } else {
+                10
+            }
+        }
     }
 }
 
 fn oracle_precision_scale(data_type: &DataType) -> (Value, Value) {
+    let int = |value: u8| Value::Int64(i64::from(value));
     match data_type {
+        // The ANSI integer spellings declare a scale and no precision.
+        DataType::Decimal {
+            precision: Some(38),
+            scale: Some(0),
+        } => (Value::Null, Value::Int64(0)),
         DataType::Decimal { precision, scale } => (
-            precision.map_or(Value::Null, |p| Value::Int64(i64::from(p))),
-            scale.map_or(Value::Null, |s| Value::Int64(i64::from(s))),
+            precision.map_or(Value::Null, int),
+            match (scale, precision) {
+                (Some(scale), _) => Value::Int64(i64::from(*scale)),
+                (None, Some(_)) => Value::Int64(0),
+                (None, None) => Value::Null,
+            },
         ),
+        DataType::BinaryDecimal { bits } => (int(*bits), Value::Null),
+        DataType::Timestamp { precision }
+        | DataType::TimestampTz { precision }
+        | DataType::TimestampLtz { precision } => (Value::Null, int(*precision)),
+        DataType::IntervalYm { precision } => (int(*precision), Value::Int64(0)),
+        DataType::IntervalDs {
+            day_precision,
+            fraction_precision,
+        } => (int(*day_precision), int(*fraction_precision)),
         _ => (Value::Null, Value::Null),
     }
 }
 
+/// `CHAR_LENGTH`: the declared length in its own unit.
 fn oracle_char_length(data_type: &DataType) -> Value {
+    Value::Int64(match data_type.max_text_len() {
+        Some(len) if !data_type.is_character_lob() => i64::from(len),
+        _ => 0,
+    })
+}
+
+/// `CHAR_USED`: whether the length counts bytes or characters.
+fn oracle_char_used(data_type: &DataType) -> Value {
     match data_type {
         DataType::Varchar {
-            max_len: Some(DataType::CLOB_LENGTH) | None,
-        } => Value::Null,
-        DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(*len)),
-        _ => Value::Int64(0),
+            max_len: Some(len), ..
+        } if *len != DataType::CLOB_LENGTH => Value::Varchar("C".into()),
+        DataType::Text(text) if !matches!(text.kind, TextKind::Long | TextKind::Nclob) => {
+            Value::Varchar(if text.bytes { "B" } else { "C" }.into())
+        }
+        _ => Value::Null,
     }
 }
 
@@ -448,6 +509,7 @@ fn virtual_schema(table: VirtualTable) -> Vec<ColumnMeta> {
                 meta("DATA_PRECISION", int()),
                 meta("DATA_SCALE", int()),
                 meta("CHAR_LENGTH", int()),
+                meta("CHAR_USED", varchar()),
                 meta("DATA_TYPE_OWNER", varchar()),
                 meta("DEFAULT_LENGTH", int()),
                 meta("DATA_DEFAULT", varchar()),
@@ -943,7 +1005,7 @@ fn build_tab_column_row(
         ),
         None => (Value::Null, Value::Null),
     };
-    let mut values = Vec::with_capacity(if all { 13 } else { 12 });
+    let mut values = Vec::with_capacity(if all { 14 } else { 13 });
     if all {
         values.push(Value::Varchar(owner.to_string()));
     }
@@ -957,6 +1019,7 @@ fn build_tab_column_row(
         precision,
         scale,
         char_len,
+        oracle_char_used(&column.data_type),
         Value::Null,
         default_len,
         default_text,
@@ -1141,7 +1204,7 @@ fn non_pk_not_null_columns(table_def: &TableDef) -> Vec<(usize, String)> {
         .columns
         .iter()
         .enumerate()
-        .filter(|(idx, col)| !col.hidden && !col.nullable && !table_def.primary_key.contains(idx))
+        .filter(|(_, col)| !col.hidden && col.declares_not_null())
         .map(|(idx, col)| (idx, col.name.clone()))
         .collect()
 }
@@ -2031,20 +2094,8 @@ impl OracleCursor {
             if let Some(col) = v.columns.get(self.sub_idx) {
                 let col_id = self.sub_idx as i64 + 1;
                 self.sub_idx += 1;
-                let synthetic = trixdb_catalog::ColumnDef {
-                    name: col.name.clone(),
-                    data_type: col.data_type.clone(),
-                    nullable: col.nullable,
-                    hidden: false,
-                    default_sql: col.default_sql.clone(),
-                    spelling: String::new(),
-                    declared: String::new(),
-                    domain: col.domain.clone(),
-                    domain_provenance: col.domain_provenance,
-                    default_creation: col.default_creation.clone(),
-                };
                 return Some(build_tab_col_row(
-                    false, all, &v.schema, &v.name, &synthetic, col_id,
+                    false, all, &v.schema, &v.name, col, col_id,
                 ));
             }
             self.idx += 1;

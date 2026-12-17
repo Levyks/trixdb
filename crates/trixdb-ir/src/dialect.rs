@@ -66,6 +66,12 @@ pub struct DialectSemantics {
     pub numbered_binds: bool,
     /// A backslash escapes inside a string literal.
     pub backslash_escapes: bool,
+    /// A primary key gives its columns a `NOT NULL` of their own, which
+    /// outlives the key and is copied with the column.
+    pub key_declares_not_null: bool,
+    /// A numeric literal with more digits than a number holds is rounded
+    /// rather than refused.
+    pub rounds_long_literals: bool,
 }
 
 impl DialectSemantics {
@@ -111,6 +117,8 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     strict_transaction_modes: true,
     numbered_binds: true,
     backslash_escapes: false,
+    key_declares_not_null: false,
+    rounds_long_literals: true,
 };
 
 /// MySQL compile-time semantics, shared by the parser-free engine and the
@@ -144,6 +152,8 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     strict_transaction_modes: false,
     numbered_binds: false,
     backslash_escapes: true,
+    key_declares_not_null: true,
+    rounds_long_literals: false,
 };
 
 /// Semantics for `dialect`, without parser or frontend dispatch.

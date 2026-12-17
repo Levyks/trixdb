@@ -13,7 +13,7 @@ use trixdb::{
     Database, DbError, MemoryTemplate, Outcome as DbOutcome, Session, SessionConfig, TnsHandle,
     Value,
 };
-use trixdb_core::{ColumnMeta, DataType};
+use trixdb_core::{ColumnMeta, DataType, TextKind};
 
 use crate::case::{Bind, is_query};
 use crate::observe::*;
@@ -164,15 +164,19 @@ fn embedded_family(data_type: &DataType, dialect: Dialect) -> Family {
         return crate::mysql::embedded_family(data_type);
     }
     match data_type {
-        DataType::Decimal { .. } | DataType::Int64 | DataType::Float64 => Family::Number,
-        DataType::Varchar { .. } => Family::Char,
+        DataType::Decimal { .. }
+        | DataType::BinaryDecimal { .. }
+        | DataType::Int64
+        | DataType::Float64
+        | DataType::Float32 => Family::Number,
+        DataType::Varchar { .. } | DataType::Text(_) => Family::Char,
         DataType::Date | DataType::DateOnly => Family::Date,
         DataType::Timestamp { .. } | DataType::TimestampLtz { .. } => Family::Timestamp,
         DataType::TimestampTz { .. } => Family::TimestampTz,
         DataType::Time { .. } => Family::Time,
         DataType::IntervalYm { .. } => Family::IntervalYm,
         DataType::IntervalDs { .. } => Family::IntervalDs,
-        DataType::Bytes | DataType::Blob => Family::Raw,
+        DataType::Bytes | DataType::Blob | DataType::Raw { .. } | DataType::LongRaw => Family::Raw,
         DataType::Bool => Family::Bool,
         #[allow(unreachable_patterns)]
         _ => Family::Other,
@@ -186,8 +190,20 @@ fn embedded_class(data_type: &DataType, dialect: Dialect) -> &'static str {
         return "";
     }
     match data_type {
-        DataType::Decimal { .. } | DataType::Int64 => "NUMBER",
+        DataType::Decimal { .. } | DataType::BinaryDecimal { .. } | DataType::Int64 => "NUMBER",
         DataType::Float64 => "FLOAT64",
+        DataType::Float32 => "BINARY_FLOAT",
+        DataType::Text(text) => match text.kind {
+            TextKind::Varchar2 => "VARCHAR2",
+            TextKind::Char => "CHAR",
+            TextKind::Nvarchar2 => "NVARCHAR2",
+            TextKind::Nchar => "NCHAR",
+            TextKind::Long => "LONG",
+            TextKind::Nclob => "NCLOB",
+        },
+        DataType::Raw { .. } => "RAW",
+        DataType::LongRaw => "LONG RAW",
+        DataType::RowId { .. } => "ROWID",
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } => "CLOB",

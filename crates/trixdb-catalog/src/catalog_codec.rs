@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use trixdb_core::{
     DataType, DbError, Domain, DomainProvenance, IntervalUnit, LengthUnit, PartitionId,
-    PartitionMeta, PartitionSpec,
+    PartitionMeta, PartitionSpec, TextKind, TextType,
 };
 
 use crate::catalog::{
@@ -270,6 +270,21 @@ const TYPE_UNSIGNED: u8 = 16;
 const TYPE_ENUM: u8 = 17;
 const TYPE_TIMESTAMP_LTZ: u8 = 18;
 const TYPE_BLOB: u8 = 19;
+const TYPE_TEXT: u8 = 20;
+const TYPE_FLOAT32: u8 = 21;
+const TYPE_BINARY_DECIMAL: u8 = 22;
+const TYPE_RAW: u8 = 23;
+const TYPE_LONG_RAW: u8 = 24;
+const TYPE_ROWID: u8 = 25;
+
+const TEXT_KINDS: [TextKind; 6] = [
+    TextKind::Varchar2,
+    TextKind::Char,
+    TextKind::Nvarchar2,
+    TextKind::Nchar,
+    TextKind::Long,
+    TextKind::Nclob,
+];
 const TYPE_TIMESTAMPTZ: u8 = 10;
 const TYPE_TIME: u8 = 11;
 const TYPE_INTERVAL_YM: u8 = 12;
@@ -336,6 +351,28 @@ pub fn encode_data_type(ty: &DataType) -> Vec<u8> {
         DataType::Bytes => out.push(TYPE_BYTES),
         DataType::Blob => out.push(TYPE_BLOB),
         DataType::Bool => out.push(TYPE_BOOL),
+        DataType::Text(text) => {
+            let kind = TEXT_KINDS.iter().position(|kind| *kind == text.kind);
+            out.extend_from_slice(&[
+                TYPE_TEXT,
+                kind.expect("every text kind is listed") as u8,
+                u8::from(text.bytes),
+                u8::from(text.max_len.is_some()),
+            ]);
+            out.extend_from_slice(&text.max_len.unwrap_or(0).to_be_bytes());
+        }
+        DataType::Float32 => out.push(TYPE_FLOAT32),
+        DataType::BinaryDecimal { bits } => {
+            out.extend_from_slice(&[TYPE_BINARY_DECIMAL, *bits]);
+        }
+        DataType::Raw { max_len } => {
+            out.push(TYPE_RAW);
+            out.extend_from_slice(&max_len.to_be_bytes());
+        }
+        DataType::LongRaw => out.push(TYPE_LONG_RAW),
+        DataType::RowId { universal } => {
+            out.extend_from_slice(&[TYPE_ROWID, u8::from(*universal)]);
+        }
         DataType::Json => out.push(TYPE_JSON),
         DataType::Uuid => out.push(TYPE_UUID),
         DataType::Unsigned { bits } => out.extend_from_slice(&[TYPE_UNSIGNED, *bits]),
@@ -445,6 +482,41 @@ fn decode_data_type(data: &[u8]) -> Result<DataType, DbError> {
             no_trailing(rest, "bool")?;
             Ok(DataType::Bool)
         }
+        TYPE_TEXT => match rest {
+            [kind, bytes @ (0 | 1), limited @ (0 | 1), length @ ..] if length.len() == 4 => {
+                let kind = *TEXT_KINDS
+                    .get(usize::from(*kind))
+                    .ok_or_else(|| corrupt("unknown text kind"))?;
+                let length = u32::from_be_bytes(length.try_into().expect("four bytes"));
+                Ok(DataType::Text(TextType::new(
+                    kind,
+                    (*limited == 1).then_some(length),
+                    *bytes == 1,
+                )))
+            }
+            _ => Err(corrupt("bad text type")),
+        },
+        TYPE_FLOAT32 => {
+            no_trailing(rest, "float32")?;
+            Ok(DataType::Float32)
+        }
+        TYPE_BINARY_DECIMAL => match rest {
+            [bits] if (1..=126).contains(bits) => Ok(DataType::BinaryDecimal { bits: *bits }),
+            _ => Err(corrupt("bad binary precision")),
+        },
+        TYPE_RAW => Ok(DataType::Raw {
+            max_len: u32::from_be_bytes(rest.try_into().map_err(|_| corrupt("bad raw length"))?),
+        }),
+        TYPE_LONG_RAW => {
+            no_trailing(rest, "long raw")?;
+            Ok(DataType::LongRaw)
+        }
+        TYPE_ROWID => match rest {
+            [universal @ (0 | 1)] => Ok(DataType::RowId {
+                universal: *universal == 1,
+            }),
+            _ => Err(corrupt("bad rowid type")),
+        },
         TYPE_JSON => {
             no_trailing(rest, "json")?;
             Ok(DataType::Json)
@@ -888,6 +960,7 @@ pub const COLUMN_FIELD_DECLARED: u8 = 7;
 pub const COLUMN_FIELD_DOMAIN: u8 = 8;
 pub const COLUMN_FIELD_DOMAIN_PROVENANCE: u8 = 9;
 pub const COLUMN_FIELD_DEFAULT_CREATION: u8 = 10;
+pub const COLUMN_FIELD_NOT_NULL_FROM_KEY: u8 = 11;
 
 const PROVENANCE_CANONICAL: u8 = 1;
 const PROVENANCE_DECLARATION: u8 = 2;
@@ -898,6 +971,9 @@ fn encode_column(column: &ColumnDef) -> Vec<u8> {
     w.strf(COLUMN_FIELD_NAME, &column.name);
     w.raw(COLUMN_FIELD_TYPE, &encode_data_type(&column.data_type));
     w.boolf(COLUMN_FIELD_NULLABLE, column.nullable);
+    if column.not_null_from_key {
+        w.boolf(COLUMN_FIELD_NOT_NULL_FROM_KEY, true);
+    }
     w.boolf(COLUMN_FIELD_HIDDEN, column.hidden);
     if let Some(default) = &column.default_sql {
         w.strf(COLUMN_FIELD_DEFAULT, default);
@@ -936,6 +1012,7 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         COLUMN_FIELD_DOMAIN,
         COLUMN_FIELD_DOMAIN_PROVENANCE,
         COLUMN_FIELD_DEFAULT_CREATION,
+        COLUMN_FIELD_NOT_NULL_FROM_KEY,
     ])?;
     let type_payload = r.required(COLUMN_FIELD_TYPE)?;
     let data_type = decode_data_type(type_payload)?;
@@ -979,6 +1056,8 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         name: r.strf(COLUMN_FIELD_NAME)?,
         data_type,
         nullable: r.boolf(COLUMN_FIELD_NULLABLE)?,
+        not_null_from_key: r.fields.contains_key(&COLUMN_FIELD_NOT_NULL_FROM_KEY)
+            && r.boolf(COLUMN_FIELD_NOT_NULL_FROM_KEY)?,
         hidden: r.boolf(COLUMN_FIELD_HIDDEN)?,
         default_sql: r.opt_strf(COLUMN_FIELD_DEFAULT)?,
         // Absent on objects persisted before spelling capture: the canonical
