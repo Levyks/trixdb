@@ -220,27 +220,20 @@ fn set_transaction_accepts_only_the_supported_model() {
         if engine_dialect == trixdb_core::Dialect::Oracle {
             serializable.unwrap();
         } else {
-            assert!(
-                serializable
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not supported")
-            );
+            assert!(matches!(
+                serializable,
+                Err(trixdb_core::DbError::Unsupported(_))
+            ));
         }
         let err = session
             .execute("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", &[])
             .unwrap_err();
         assert!(
-            err.to_string().contains("not supported"),
+            matches!(err, trixdb_core::DbError::Unsupported(_)),
             "isolation clause must fail: {err}"
         );
-        let read_only = session.execute("SET TRANSACTION READ ONLY", &[]);
-        if engine_dialect == trixdb_core::Dialect::Oracle {
-            read_only.unwrap();
-            session.commit().unwrap();
-        } else {
-            assert!(read_only.unwrap_err().to_string().contains("not supported"));
-        }
+        session.execute("SET TRANSACTION READ ONLY", &[]).unwrap();
+        session.commit().unwrap();
         // State unchanged: the session still executes normally.
         session.execute("SELECT 1", &[]).unwrap_or_else(|e| {
             // Oracle SELECT without FROM may differ; only the error-free

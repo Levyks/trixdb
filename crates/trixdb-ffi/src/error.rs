@@ -184,7 +184,7 @@ impl TrixError {
             })
         });
         let diagnostic = trixdb::render_diagnostic(dialect, &trixdb::Fault::new(err, context));
-        let sql_state = diagnostic.state.unwrap_or(fallback_state);
+        let sql_state = diagnostic.state.unwrap_or(fallback_state.into());
         let vendor_code = diagnostic.code as i32;
         let message = diagnostic.text;
         Self {
@@ -281,7 +281,7 @@ fn classify_db_error(err: &DbError) -> (ErrorCode, &'static str) {
         | DbError::SubqueryTooManyColumns { .. }
         | DbError::DmlInQuery
         | DbError::ConnectByLoop
-        | DbError::InvalidBucketCount { .. }
+        | DbError::WindowArgument { .. }
         | DbError::UnknownPrincipal(_)
         | DbError::UnknownSchema(_)
         | DbError::NameConflict(_)

@@ -1,6 +1,6 @@
 //! SQL type conversion and value arithmetic.
 
-use trixdb_core::{DataType, DbError, Value};
+use trixdb_core::{DataType, DbError, TextKind, Value};
 
 use trixdb_ir::value::{coerce_value, local_datetime};
 
@@ -49,6 +49,23 @@ pub fn type_name(data_type: &DataType) -> String {
         DataType::Varchar { max_len } => {
             max_len.map_or_else(|| "VARCHAR2".into(), |len| format!("VARCHAR2({len})"))
         }
+        DataType::Text(text) => {
+            let name = match text.kind {
+                TextKind::Varchar2 => "VARCHAR2",
+                TextKind::Char => "CHAR",
+                TextKind::Nvarchar2 => "NVARCHAR2",
+                TextKind::Nchar => "NCHAR",
+                TextKind::Long => "LONG",
+                TextKind::Nclob => "NCLOB",
+            };
+            text.max_len
+                .map_or_else(|| name.into(), |len| format!("{name}({len})"))
+        }
+        DataType::Float32 => "BINARY_FLOAT".into(),
+        DataType::BinaryDecimal { bits } => format!("FLOAT({bits})"),
+        DataType::Raw { max_len } => format!("RAW({max_len})"),
+        DataType::LongRaw => "LONG RAW".into(),
+        DataType::RowId { universal } => if *universal { "UROWID" } else { "ROWID" }.into(),
         DataType::Timestamp { precision } => format!("TIMESTAMP({precision})"),
         DataType::TimestampTz { precision } => {
             format!("TIMESTAMP({precision}) WITH TIME ZONE")

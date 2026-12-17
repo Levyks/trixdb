@@ -3,6 +3,7 @@
 use trixdb_core::{Dialect, IsolationLevel, UniqueNulls};
 
 use crate::NullPlacement;
+use crate::expr::NullabilityRule;
 
 /// Zero-based bind-parameter slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -43,6 +44,8 @@ pub struct DialectSemantics {
     pub folds_inferred_names: bool,
     /// `UPDATE` and `DELETE` take `ORDER BY` and `LIMIT`.
     pub ordered_dml: bool,
+    /// The victim of a deadlock loses its whole transaction, not the statement.
+    pub deadlock_ends_transaction: bool,
     /// A row limit clamps negative counts to zero, cuts fractions off and reads
     /// `NULL` as no rows, instead of refusing them.
     pub clamps_row_limit: bool,
@@ -66,6 +69,33 @@ pub struct DialectSemantics {
     pub numbered_binds: bool,
     /// A backslash escapes inside a string literal.
     pub backslash_escapes: bool,
+    /// A primary key gives its columns a `NOT NULL` of their own, which
+    /// outlives the key and is copied with the column.
+    pub key_declares_not_null: bool,
+    /// A numeric literal with more digits than a number holds is rounded
+    /// rather than refused.
+    pub rounds_long_literals: bool,
+    pub nullability: NullabilityRule,
+    /// `SELECT DISTINCT` may be ordered by a value the list does not hold.
+    pub distinct_orders_by_unselected: bool,
+    /// A subquery in the select list of an aggregate query needs `GROUP BY`.
+    pub grouped_list_subqueries: bool,
+    /// Ranking functions and frames need a window `ORDER BY`.
+    pub windows_need_order: bool,
+    /// `GROUPS` frames, `IGNORE NULLS` and `DISTINCT` aggregates over windows.
+    pub extended_windows: bool,
+    /// A named window may build on one defined after it.
+    pub windows_refer_ahead: bool,
+    /// `FOR UPDATE OF` names columns, only table rows can be locked, and the
+    /// rows of an inline view count as those of its tables. Otherwise it names
+    /// tables, any query may lock what it reads, and an inline view keeps its
+    /// rows unlocked.
+    pub locks_by_column: bool,
+    /// Set operations convert columns of unrelated types to text.
+    pub set_operations_convert: bool,
+    /// Recursive `WITH` may drop duplicates and stop at a row limit, and runs
+    /// to a depth the session sets.
+    pub bounded_recursion: bool,
 }
 
 impl DialectSemantics {
@@ -100,6 +130,7 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     upper_cases_view_columns: true,
     folds_inferred_names: false,
     ordered_dml: false,
+    deadlock_ends_transaction: false,
     clamps_row_limit: true,
     sequential_assignment: false,
     counts_changed_rows: false,
@@ -111,6 +142,17 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     strict_transaction_modes: true,
     numbered_binds: true,
     backslash_escapes: false,
+    key_declares_not_null: false,
+    rounds_long_literals: true,
+    nullability: NullabilityRule::Columns,
+    distinct_orders_by_unselected: false,
+    grouped_list_subqueries: true,
+    windows_need_order: true,
+    extended_windows: true,
+    windows_refer_ahead: false,
+    locks_by_column: true,
+    set_operations_convert: false,
+    bounded_recursion: false,
 };
 
 /// MySQL compile-time semantics, shared by the parser-free engine and the
@@ -121,7 +163,7 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     null_ordering_descending: NullPlacement::Last,
     unique_nulls: UniqueNulls::ExemptAnyNull,
     empty_string_as_null: false,
-    default_isolation: IsolationLevel::Snapshot,
+    default_isolation: IsolationLevel::RepeatableRead,
     date_values_are_date: false,
     variables: true,
     sequences: false,
@@ -133,6 +175,7 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     upper_cases_view_columns: false,
     folds_inferred_names: true,
     ordered_dml: true,
+    deadlock_ends_transaction: true,
     clamps_row_limit: false,
     sequential_assignment: true,
     counts_changed_rows: true,
@@ -144,6 +187,17 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     strict_transaction_modes: false,
     numbered_binds: false,
     backslash_escapes: true,
+    key_declares_not_null: true,
+    rounds_long_literals: false,
+    nullability: NullabilityRule::Operands,
+    distinct_orders_by_unselected: true,
+    grouped_list_subqueries: false,
+    windows_need_order: false,
+    extended_windows: false,
+    windows_refer_ahead: true,
+    locks_by_column: false,
+    set_operations_convert: true,
+    bounded_recursion: true,
 };
 
 /// Semantics for `dialect`, without parser or frontend dispatch.

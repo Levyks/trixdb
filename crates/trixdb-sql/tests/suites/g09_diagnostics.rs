@@ -201,14 +201,14 @@ const CASES: &[Case] = &[
         retry: Retry::Never,
     },
     Case {
-        family: "invalid bucket count",
+        family: "window argument",
         setup: &["CREATE TABLE b (id NUMBER)", "INSERT INTO b VALUES (1)"],
         sql: "SELECT NTILE(0) OVER (ORDER BY id) FROM b",
-        oracle_code: 30483,
-        mysql_code: 1105,
+        oracle_code: 1428,
+        mysql_code: 1210,
         mysql_state: "HY000",
-        mysql_text: "window bucket count must be positive",
-        oracle_text: "window bucket count must be positive",
+        mysql_text: "Incorrect arguments to ntile",
+        oracle_text: "argument 0 is out of range",
         retry: Retry::Never,
     },
 ];
@@ -255,7 +255,7 @@ fn every_family_renders_independently_for_both_dialects() {
                 format!("mysql code {} for {error:?}", my.code),
             );
             check(
-                my.state == Some(case.mysql_state),
+                my.state.as_deref() == Some(case.mysql_state),
                 format!("mysql state {:?}", my.state),
             );
             check(
@@ -299,7 +299,7 @@ fn mysql_declared_narrow_integer_rejects_through_the_oracle_dialect() {
             "{error:?}"
         );
         let my = mysql_diag(error, &FaultContext::default());
-        assert_eq!((my.code, my.state), (1264, Some("22003")));
+        assert_eq!((my.code, my.state.as_deref()), (1264, Some("22003")));
         assert!(
             my.text.contains("Out of range value for column"),
             "{}",
@@ -333,7 +333,7 @@ fn aggregate_output_overflow_is_not_a_column_length_error() {
     assert!(!matches!(error, DbError::ValueTooLong { .. }));
     // MySQL has no LISTAGG: a defined generic error, never a column-length one.
     let my = mysql_diag(&error, &FaultContext::default());
-    assert_eq!((my.code, my.state), (1105, Some("HY000")));
+    assert_eq!((my.code, my.state.as_deref()), (1105, Some("HY000")));
 }
 
 #[test]
@@ -368,7 +368,7 @@ fn stale_and_foreign_handles_are_semantic_conditions() {
         let ora = oracle_diag(&stale, &FaultContext::in_phase(Phase::Execute));
         assert_eq!(ora.code, 600);
         let my = mysql_diag(&stale, &FaultContext::in_phase(Phase::Execute));
-        assert_eq!((my.code, my.state), (1615, Some("HY000")));
+        assert_eq!((my.code, my.state.as_deref()), (1615, Some("HY000")));
         assert!(my.text.contains("re-prepared"));
         let wrong = mysql_diag(&foreign, &FaultContext::default());
         assert_eq!(wrong.code, 1105);
@@ -437,7 +437,10 @@ fn raw_frontend_errors_never_cross_by_number() {
     assert_eq!(mysql_diag(&mysql_only, &ctx).code, 1193);
     // The other dialect gets a defined generic error with the cause text.
     let crossing = mysql_diag(&oracle_only, &ctx);
-    assert_eq!((crossing.code, crossing.state), (1105, Some("HY000")));
+    assert_eq!(
+        (crossing.code, crossing.state.as_deref()),
+        (1105, Some("HY000"))
+    );
     assert!(
         crossing.text.contains("ORA-20001: application error"),
         "{}",
@@ -484,7 +487,10 @@ fn distinct_conditions_stay_distinct() {
         },
         DbError::ForeignKeyParentMissing(fk.clone()),
         DbError::ForeignKeyChildExists(fk),
-        DbError::InvalidBucketCount { requested: 0 },
+        DbError::WindowArgument {
+            function: "NTILE",
+            requested: 0,
+        },
         DbError::ValueTooLong {
             column: None,
             actual: 4,
@@ -662,7 +668,7 @@ fn read_only_transaction_rejects_writes_for_both_renderers() {
     let ctx = FaultContext::default();
     assert_eq!(oracle_diag(&error, &ctx).code, 1456);
     let my = mysql_diag(&error, &ctx);
-    assert_eq!((my.code, my.state), (1792, Some("25006")));
+    assert_eq!((my.code, my.state.as_deref()), (1792, Some("25006")));
 }
 
 #[test]

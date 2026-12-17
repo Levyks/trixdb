@@ -131,7 +131,11 @@ impl QueryProgram {
 
     /// Whether the query reads a column of an enclosing block.
     pub(crate) fn is_correlated(&self) -> bool {
-        self.logical.used_outer
+        self.logical.outer_reach > 0
+    }
+
+    pub(crate) fn outer_reach(&self) -> usize {
+        self.logical.outer_reach
     }
 
     pub(crate) fn is_current(&self, catalog_generation: u64) -> bool {
@@ -164,7 +168,7 @@ pub(crate) fn bind_access(
     access.bind(table, |key| frame.key(&key.side, &key.operand))
 }
 
-fn outer_values<'a>(ctx: &'a ReadContext<'_, '_>) -> &'a [Value] {
+pub(crate) fn outer_values<'a>(ctx: &'a ReadContext<'_, '_>) -> &'a [Value] {
     match &ctx.subquery_outer {
         Some((_, Some(values))) => values,
         _ => &[],

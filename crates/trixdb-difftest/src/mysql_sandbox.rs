@@ -29,8 +29,10 @@ pub const SUPPORTED_IMAGES: &[&str] = &[
     "mariadb:12.3",
     "mysql:8.4",
     "gvenzl/oracle-xe:11",
+    "gvenzl/oracle-xe:11-full",
     "gvenzl/oracle-free:23",
     "gvenzl/oracle-free:23-slim",
+    "gvenzl/oracle-free:23-slim-faststart",
 ];
 
 const LABEL_KEY: &str = "trixdb.difftest.run";
@@ -146,7 +148,7 @@ impl Image {
     }
 }
 
-/// A generated hex secret. Never printed; `Debug` is redacted.
+/// A generated hex secret of 30 digits, the longest password Oracle 11g takes. Never printed; `Debug` is redacted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
@@ -158,7 +160,7 @@ impl fmt::Debug for Secret {
 
 impl Secret {
     pub fn generate() -> Result<Self, String> {
-        let mut bytes = [0u8; 24];
+        let mut bytes = [0u8; 15];
         getrandom::fill(&mut bytes).map_err(|e| format!("no entropy source: {e}"))?;
         Ok(Self(hex_of(&bytes)))
     }
@@ -1605,10 +1607,12 @@ mod tests {
 
     // -- Oracle lifecycle, offline: same ownership rules, Oracle vocabulary --
 
-    const ORACLE_IMAGES: [&str; 3] = [
+    const ORACLE_IMAGES: [&str; 5] = [
         "gvenzl/oracle-xe:11",
+        "gvenzl/oracle-xe:11-full",
         "gvenzl/oracle-free:23",
         "gvenzl/oracle-free:23-slim",
+        "gvenzl/oracle-free:23-slim-faststart",
     ];
 
     #[test]

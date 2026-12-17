@@ -34,6 +34,15 @@ pub struct LogicalLockSpec {
     pub wait: RowLockWait,
 }
 
+/// The rows of one base table a locking read holds.
+#[derive(Debug, Clone)]
+pub struct LogicalLockTarget {
+    pub table: Arc<TableDef>,
+    /// Where the input row carries each column of the table.
+    pub columns: Vec<usize>,
+    pub spec: LogicalLockSpec,
+}
+
 /// What a locking read does when another transaction holds the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowLockWait {
@@ -54,8 +63,8 @@ pub struct LogicalQuery<P: PlanPayload> {
     pub projection: Vec<BoundExpr>,
     pub row_limit: Option<trixdb_ir::spec::RowLimit<BoundExpr>>,
     pub deferred_projection: Option<Vec<BoundExpr>>,
-    pub used_outer: bool,
-    pub locks: Option<LogicalLockSpec>,
+    /// How many enclosing blocks out the query reads, 0 when it stands alone.
+    pub outer_reach: usize,
 }
 
 impl<P: PlanPayload> LogicalQuery<P> {
@@ -201,6 +210,8 @@ pub enum LogicalPlan<P: PlanPayload> {
         right: Box<LogicalPlan<P>>,
         join_type: JoinType,
         predicate: Option<BoundExpr>,
+        /// Subqueries the predicate reads.
+        subqueries: Option<LogicalSubqueryBatch<P>>,
         coalesce_pairs: Vec<(usize, usize)>,
         left_width: usize,
         right_width: usize,
@@ -223,11 +234,18 @@ pub enum LogicalPlan<P: PlanPayload> {
         subqueries: Option<LogicalSubqueryBatch<P>>,
         has_rownum: bool,
     },
+    /// Locks, for every input row, the table rows it was made from.
+    LockRows {
+        input: Box<LogicalPlan<P>>,
+        targets: Vec<LogicalLockTarget>,
+    },
     Aggregate {
         input: Box<LogicalPlan<P>>,
         input_width: usize,
         group_exprs: Vec<BoundExpr>,
         specs: Vec<AggregateSpec>,
+        /// Subqueries the grouping and the aggregated expressions read.
+        subqueries: Option<LogicalSubqueryBatch<P>>,
         output_exprs: Vec<BoundExpr>,
         having: Option<BoundExpr>,
         physical_schema: Vec<ColumnMeta>,
@@ -276,7 +294,7 @@ impl<P: PlanPayload> LogicalPlan<P> {
             Self::TableScan(scan) => &scan.scan_schema,
             Self::SysRelScan(sys) => &sys.columns,
             Self::View(v) => &v.query.output_schema,
-            Self::Selection { input, .. } => input.output_schema(),
+            Self::Selection { input, .. } | Self::LockRows { input, .. } => input.output_schema(),
             Self::Aggregate {
                 physical_schema, ..
             }

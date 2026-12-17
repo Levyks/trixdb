@@ -255,10 +255,11 @@ pub struct TxnContext {
     /// The relation locks this transaction holds, so that a write to a table
     /// it has announced already does not visit the shared lock table.
     relations: Vec<(u32, LockMode)>,
+    overtaken: bool,
 }
 
 /// How long a writer waits for an explicit table lock to go away.
-pub const WRITE_INTENT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How often a lock wait looks at its statement's cancellation.
 #[cfg(not(target_arch = "wasm32"))]
@@ -293,6 +294,8 @@ struct LockTableState {
     keys: HashMap<ConflictKey, HashMap<TxnId, LockMode>>,
     held_by_txn: HashMap<TxnId, HashSet<ConflictKey>>,
     waiting_for: HashMap<TxnId, HashSet<TxnId>>,
+    /// When each signal a live transaction may ask about was last published.
+    signals: HashMap<Vec<u8>, u64>,
 }
 
 type SharedLockTable = Arc<LockTable>;
@@ -336,6 +339,22 @@ impl LockTableState {
 }
 
 impl LockTable {
+    fn state(&self) -> std::sync::MutexGuard<'_, LockTableState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn publish_signal(&self, signal: &[u8], sequence: u64) {
+        self.state().signals.insert(signal.to_vec(), sequence);
+    }
+
+    fn forget_signal(&self, signal: &[u8]) {
+        self.state().signals.remove(signal);
+    }
+
+    fn signal_published(&self, signal: &[u8]) -> Option<u64> {
+        self.state().signals.get(signal).copied()
+    }
+
     /// Returns `(acquired, Some(prev_mode))` when a new lock or upgrade occurred,
     /// `(true, None)` when re-entrant, or `(false, None)` for `SkipLocked`.
     fn acquire(
@@ -346,7 +365,7 @@ impl LockTable {
         wait: LockWait,
         cancel: &Cancel,
     ) -> Result<(bool, Option<Option<LockMode>>), DbError> {
-        if key.0 == SIGNAL_PUBLISH || key.0 == SIGNAL_CHECK {
+        if key.0 == SIGNAL_PUBLISH {
             return Ok((true, None));
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -441,7 +460,7 @@ impl LockTable {
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for key in write_keys {
-            if key.0 == SIGNAL_PUBLISH || key.0 == SIGNAL_CHECK {
+            if key.0 == SIGNAL_PUBLISH {
                 continue;
             }
             if guard
@@ -453,7 +472,7 @@ impl LockTable {
             }
         }
         for key in write_keys {
-            if key.0 == SIGNAL_PUBLISH || key.0 == SIGNAL_CHECK {
+            if key.0 == SIGNAL_PUBLISH {
                 continue;
             }
             guard
@@ -471,7 +490,7 @@ impl LockTable {
     }
 
     fn restore(&self, txn_id: TxnId, key: &ConflictKey, prev: Option<LockMode>) {
-        if txn_id == 0 || key.0 == SIGNAL_PUBLISH || key.0 == SIGNAL_CHECK {
+        if txn_id == 0 || key.0 == SIGNAL_PUBLISH {
             return;
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -550,14 +569,14 @@ enum CoordinatorMsg {
     Shutdown,
 }
 
-/// Reserved partition ids in [`TxnContext::conflict_keys`] for logical
-/// conflicts between transactions that write no common physical key, such as
-/// a child insert racing a parent delete under a foreign key. A
-/// `SIGNAL_PUBLISH` entry is recorded as written when its transaction commits
-/// and never conflicts with another publisher; a `SIGNAL_CHECK` entry aborts
-/// its transaction when the same key was published after its snapshot.
+/// Reserved partition id in [`TxnContext::conflict_keys`] for facts about
+/// transactions that write no common physical key, such as a child insert
+/// racing a parent delete under a foreign key. An entry is recorded as written
+/// when its transaction commits and conflicts with nothing;
+/// [`Transaction::signalled`] asks whether that happened after its snapshot.
 pub const SIGNAL_PUBLISH: PartitionId = PartitionId::MAX;
-pub const SIGNAL_CHECK: PartitionId = PartitionId::MAX - 1;
+/// Reserved partition id for locks on what no stored key stands for.
+pub const LOGICAL_LOCK: PartitionId = PartitionId::MAX - 1;
 
 fn key_has_conflict(
     committed_writers: &HashMap<(PartitionId, Vec<u8>), u64>,
@@ -689,6 +708,11 @@ impl CoordinatorState {
             for key in keys {
                 if self.committed_writers.get(&key) == Some(&seq) {
                     self.committed_writers.remove(&key);
+                    if key.0 == SIGNAL_PUBLISH
+                        && let Some(locks) = &self.locks
+                    {
+                        locks.forget_signal(&key.1);
+                    }
                 }
             }
         }
@@ -742,16 +766,8 @@ impl CoordinatorState {
                 .as_ref()
                 .map_or(req.snapshot_seq, |lease| lease.seq.min(req.snapshot_seq));
             let has_lock_conflict = req.conflict_keys.iter().any(|key| {
-                let signal;
-                let key = match key.0 {
-                    SIGNAL_PUBLISH => return false,
-                    SIGNAL_CHECK => {
-                        signal = (SIGNAL_PUBLISH, key.1.clone());
-                        &signal
-                    }
-                    _ => key,
-                };
-                key_has_conflict(&self.committed_writers, &batch_written, checked_at, key)
+                key.0 != SIGNAL_PUBLISH
+                    && key_has_conflict(&self.committed_writers, &batch_written, checked_at, key)
             });
             let lock_blocked = has_write_conflict
                 || has_lock_conflict
@@ -861,6 +877,11 @@ impl CoordinatorState {
                 let mut replies = Vec::with_capacity(accepted.len());
                 for (reply, keys, _) in accepted {
                     for key in keys {
+                        if key.0 == SIGNAL_PUBLISH
+                            && let Some(locks) = &self.locks
+                        {
+                            locks.publish_signal(&key.1, new_seq);
+                        }
                         batch_keys.push(key.clone());
                         self.committed_writers.insert(key, new_seq);
                     }
@@ -1449,6 +1470,7 @@ impl Storage {
                     savepoints: Vec::new(),
                     lock_log: Vec::new(),
                     relations: Vec::new(),
+                    overtaken: false,
                 },
                 submit: match &self.inner.strategy {
                     CommitStrategy::Group { commit_tx, .. } => {
@@ -1461,6 +1483,7 @@ impl Storage {
                 finished: false,
                 suppress_statement_undo: false,
                 cancel: Cancel::never(),
+                lock_wait: DEFAULT_LOCK_WAIT,
             },
             captured,
         ))
@@ -1633,6 +1656,7 @@ pub struct Transaction {
     suppress_statement_undo: bool,
     /// Ends a lock wait of the statement running in this transaction.
     cancel: Cancel,
+    lock_wait: std::time::Duration,
 }
 
 impl Transaction {
@@ -1731,7 +1755,26 @@ impl Transaction {
             })
     }
 
-    /// Acquire a row lock on `key` (`SIGNAL_PUBLISH`/`SIGNAL_CHECK` skipped).
+    /// Whether a transaction that published `signal` committed after this
+    /// one's snapshot. Ask while holding the lock that keeps new ones out.
+    pub fn signalled(&self, signal: &[u8]) -> bool {
+        self.lock_table
+            .signal_published(signal)
+            .is_some_and(|sequence| sequence > self.ctx.snapshot_seq)
+    }
+
+    /// Note that the running statement read something a concurrent commit has
+    /// replaced, so it has to run again on a newer snapshot.
+    pub fn mark_overtaken(&mut self) {
+        self.ctx.overtaken = true;
+    }
+
+    /// Whether [`Transaction::mark_overtaken`] was called since the last call.
+    pub fn take_overtaken(&mut self) -> bool {
+        std::mem::take(&mut self.ctx.overtaken)
+    }
+
+    /// Acquire a row lock on `key` (`SIGNAL_PUBLISH` skipped).
     pub fn lock_key(
         &mut self,
         key: ConflictKey,
@@ -1780,12 +1823,17 @@ impl Transaction {
 
     /// Announce a write to rows of `table`.
     pub fn intend_write(&mut self, table: u32) -> Result<(), DbError> {
-        self.lock_relation(
-            table,
-            LockMode::WriteIntent,
-            LockWait::Wait(WRITE_INTENT_WAIT),
-        )
-        .map(|_| ())
+        self.lock_relation(table, LockMode::WriteIntent, LockWait::Wait(self.lock_wait))
+            .map(|_| ())
+    }
+
+    /// How long a lock request that names no wait of its own waits.
+    pub fn lock_wait(&self) -> std::time::Duration {
+        self.lock_wait
+    }
+
+    pub fn set_lock_wait(&mut self, wait: std::time::Duration) {
+        self.lock_wait = wait;
     }
 
     /// The cancellation of the statement about to run, which also ends its
@@ -2610,6 +2658,37 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_is_seen_by_the_snapshots_before_it_and_then_forgotten() {
+        let storage = storage();
+        let before = storage.begin().unwrap();
+        let mut writer = storage.begin().unwrap();
+        writer.put(0, b"w".to_vec(), b"1".to_vec());
+        writer
+            .context_mut()
+            .conflict_keys
+            .push((SIGNAL_PUBLISH, b"fk".to_vec()));
+        assert!(!before.signalled(b"fk"));
+        writer.commit().unwrap();
+        assert!(before.signalled(b"fk"));
+        assert!(!before.signalled(b"other"));
+        let mut after = storage.begin().unwrap();
+        assert!(!after.signalled(b"fk"), "its snapshot has the commit");
+        before.rollback();
+        after.put(0, b"w".to_vec(), b"2".to_vec());
+        after.commit().unwrap();
+        assert!(
+            storage
+                .begin()
+                .unwrap()
+                .lock_table
+                .state()
+                .signals
+                .is_empty(),
+            "nobody is left to ask"
+        );
+    }
+
+    #[test]
     fn row_locks_handle_nowait_skip_deadlock_savepoint_and_signals() {
         let storage = storage();
         let k1 = (1u64, b"r1".to_vec());
@@ -2628,7 +2707,7 @@ mod tests {
         );
         assert!(
             t2.lock_key(
-                (SIGNAL_CHECK, b"fk".to_vec()),
+                (SIGNAL_PUBLISH, b"fk".to_vec()),
                 LockMode::Exclusive,
                 LockWait::NoWait
             )
@@ -3106,6 +3185,15 @@ impl FrozenReadView {
             snapshot: txn.ctx.snapshot.clone(),
             overlay: Arc::clone(&txn.ctx.write_buf),
             snapshot_seq: txn.ctx.snapshot_seq,
+        }
+    }
+
+    /// These writes over the committed state `view` reads.
+    pub fn over(self, view: &Self) -> Self {
+        Self {
+            snapshot: view.snapshot.clone(),
+            overlay: self.overlay,
+            snapshot_seq: view.snapshot_seq,
         }
     }
 

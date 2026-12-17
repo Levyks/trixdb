@@ -110,6 +110,21 @@ pub fn heading(text: &str, layout: &BindLayout) -> String {
             out.replace_range(at..end, spelled);
         }
     }
+    for (token, sign) in [
+        (trixdb_core::sqltext::STAR_NUMBER_TYPE, ""),
+        (trixdb_core::sqltext::NEGATIVE_SCALE_TYPE, "-"),
+    ] {
+        while let Some(at) = out.find(token) {
+            let open = at + token.len() + 1;
+            let Some(close) = out[open..].find(')').map(|close| open + close) else {
+                break;
+            };
+            let (precision, scale) = out[open..close].split_once(',').unwrap_or(("0", "0"));
+            let precision = if precision == "0" { "*" } else { precision };
+            let written = format!("NUMBER({precision},{sign}{scale})");
+            out.replace_range(at..=close, &written);
+        }
+    }
     out = out.replace("DBMS_LOB.\"SUBSTR\"", "DBMS_LOB.SUBSTR");
     out = crate::json_clause::unfold_heading(&out);
     unspell_keep(&out)

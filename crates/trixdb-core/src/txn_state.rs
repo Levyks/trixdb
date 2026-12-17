@@ -9,12 +9,24 @@ use crate::DbError;
 /// How a transaction reads.
 ///
 /// `ReadCommitted`, the Oracle-dialect default, gives every statement a new
-/// snapshot that includes the transaction's own writes. `Snapshot`, the
-/// MySQL-dialect default, reads one cut for the whole transaction.
+/// snapshot that includes the transaction's own writes. `Snapshot`,
+/// Oracle `SERIALIZABLE`, reads one cut for the whole transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IsolationLevel {
     Snapshot,
     ReadCommitted,
+    /// MySQL `REPEATABLE READ`: plain reads keep the view of the first one,
+    /// with the transaction's own writes over it. Writes and locking reads see
+    /// the rows committed now.
+    RepeatableRead,
+}
+
+impl IsolationLevel {
+    /// Whether a write acts on the rows committed when its statement starts and
+    /// waits for the writers before it, instead of failing on a conflict.
+    pub fn writes_current_rows(self) -> bool {
+        !matches!(self, Self::Snapshot)
+    }
 }
 
 /// Implicit autocommit scope versus an explicit `START TRANSACTION`.
@@ -43,7 +55,7 @@ impl ActiveCut {
     pub fn for_isolation(isolation: IsolationLevel) -> Self {
         match isolation {
             IsolationLevel::ReadCommitted => Self::Statement,
-            IsolationLevel::Snapshot => Self::Transaction,
+            IsolationLevel::Snapshot | IsolationLevel::RepeatableRead => Self::Transaction,
         }
     }
 }

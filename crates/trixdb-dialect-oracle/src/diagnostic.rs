@@ -7,8 +7,9 @@
 //! made.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, FunctionFault, IdentityFault, LengthUnit, ObjectKind,
-    RangeDomain, ReferencedTarget, Rule, SequenceFault, StaleReason, TemporalFault, Vendor,
+    DatetimeFault, DbError, Diagnostic, Fault, FaultContext, FunctionFault, IdentityFault,
+    LengthUnit, NamedWindowFault, ObjectKind, RangeDomain, ReferencedTarget, Rule, SequenceFault,
+    StaleReason, TemporalFault, Vendor, WindowFrameFault,
 };
 
 /// Version and mode inputs of the Oracle renderer. Empty today; every Oracle
@@ -67,6 +68,8 @@ fn classify(error: &DbError) -> (u32, String) {
         DbError::Syntax(_) => plain(900),
         DbError::TableNotFound(_) => plain(942),
         DbError::DropTargetMissing { kind, .. } => plain(match kind {
+            // Oracle has neither events nor the conditions of dynamic SQL by name.
+            ObjectKind::Event => 600,
             ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView => 942,
             ObjectKind::Index => 1418,
             ObjectKind::Sequence => 2289,
@@ -105,6 +108,11 @@ fn classify(error: &DbError) -> (u32, String) {
             SequenceFault::ValueOutOfRange => 4003,
         }),
         DbError::Rule(rule) => plain(match rule {
+            Rule::NotPreparable
+            | Rule::UnknownPreparedStatement { .. }
+            | Rule::RecursiveFunction
+            | Rule::WrongVariableValue { .. }
+            | Rule::ExecuteArguments => 600,
             Rule::CheckSubquery => 2251,
             Rule::CheckSystemVariable => 2436,
             Rule::CheckOtherColumn => 2438,
@@ -130,22 +138,43 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::RenameAcrossSchemas => 14047,
             Rule::DropUserNeedsCascade(_) => 1922,
             Rule::UnusedPrimaryKeyColumn => 12988,
-            Rule::RecursiveCycle => 32044,
+            Rule::RecursiveCycle | Rule::RecursionTooDeep(_) => 32044,
             Rule::RecursiveWithoutUnionAll => 32040,
             Rule::RecursiveWithoutAnchor => 32040,
             Rule::RecursiveColumnCount => 1789,
             Rule::SysConnectByPathArguments => 909,
             Rule::SysConnectByPathSeparator => 30003,
             Rule::SelectNotGrouped | Rule::HavingNotGrouped => 979,
+            Rule::SelectNotSingleGroup => 937,
+            Rule::LockTableUnknown(_) | Rule::LockTableRepeated(_) => 904,
+            Rule::LockingRead { in_view: false } => 1786,
+            Rule::LockingRead { in_view: true } => 2014,
             Rule::AliasColumnCount => 32038,
             Rule::AmbiguousColumn(_) => 918,
             Rule::JoinColumnQualifier { natural: true } => 25155,
             Rule::JoinColumnQualifier { natural: false } => 25154,
             Rule::FunctionArgumentCount(_) => 909,
             Rule::PercentileFraction(_) => 30493,
-            Rule::WindowNotAllowed => 30483,
-            Rule::WindowFrame(_) => 30486,
+            Rule::WindowNotAllowed(_) => 30483,
+            Rule::WindowOrderNotAllowed => 30487,
+            Rule::WindowFrame(fault) => match fault {
+                WindowFrameFault::Unordered => 30485,
+                WindowFrameFault::OrderKeyType => 902,
+                WindowFrameFault::Offset => 1428,
+                WindowFrameFault::LoneFollowing => 2000,
+                WindowFrameFault::OrderKeys
+                | WindowFrameFault::Reversed
+                | WindowFrameFault::StartsAtEnd
+                | WindowFrameFault::EndsAtStart => 30486,
+            },
             Rule::WindowRequiresOrder(_) => 30485,
+            Rule::NamedWindow(fault, _) => match fault {
+                NamedWindowFault::Duplicate => 32782,
+                NamedWindowFault::Partitioned => 32783,
+                NamedWindowFault::Undefined | NamedWindowFault::Circular => 32784,
+                NamedWindowFault::Ordered => 32786,
+                NamedWindowFault::Framed => 30485,
+            },
             Rule::CurrvalBeforeNextval { .. } => 8002,
             Rule::PivotAggregate => 56902,
             Rule::RecursionDepth(_) => 36,
@@ -237,7 +266,9 @@ fn classify(error: &DbError) -> (u32, String) {
         // Frontend-owned raw errors.
         DbError::Oracle { code, .. } => plain(*code),
         // A MySQL-language error has no Oracle number; never guess one.
-        DbError::Mysql { .. } => (600, format!("error raised by the MySQL dialect: {error}")),
+        DbError::Mysql { .. } | DbError::Raised(_) => {
+            (600, format!("error raised by the MySQL dialect: {error}"))
+        }
         DbError::DatabaseExists(_) | DbError::DatabaseMissing(_) | DbError::DatabaseNotEmpty(_) => {
             plain(600)
         }
@@ -307,7 +338,9 @@ fn classify(error: &DbError) -> (u32, String) {
             TemporalFault::YearOutOfRange => ora(1841, error),
             TemporalFault::DayInvalidForMonth => ora(1839, error),
         },
-        DbError::InvalidBucketCount { .. } => ora(30483, "window bucket count must be positive"),
+        DbError::WindowArgument { requested, .. } => {
+            ora(1428, format!("argument {requested} is out of range"))
+        }
         DbError::ColumnCountMismatch { found, expected } => {
             if found < expected {
                 ora(947, "not enough values")
@@ -328,6 +361,53 @@ fn classify(error: &DbError) -> (u32, String) {
 /// The number Oracle gives each built-in function failure.
 fn function_code(fault: &FunctionFault) -> u32 {
     match fault {
+        FunctionFault::Datetime(fault) => match fault {
+            DatetimeFault::Year => 1841,
+            DatetimeFault::Month => 1843,
+            DatetimeFault::Day => 1847,
+            DatetimeFault::DayOfMonth => 1839,
+            DatetimeFault::DayOfYear => 1848,
+            DatetimeFault::Julian => 1854,
+            DatetimeFault::DayOfWeek => 1846,
+            DatetimeFault::WeekdayConflict => 1835,
+            DatetimeFault::Hour12 => 1849,
+            DatetimeFault::Hour24 => 1850,
+            DatetimeFault::Minute => 1851,
+            DatetimeFault::Second => 1852,
+            DatetimeFault::SecondOfDay => 1853,
+            DatetimeFault::Meridian => 1855,
+            DatetimeFault::Era => 1856,
+            DatetimeFault::MeridianWithHour24 => 1818,
+            DatetimeFault::EraWithSignedYear => 1819,
+            DatetimeFault::ElementTwice => 1810,
+            DatetimeFault::YearTwice => 1812,
+            DatetimeFault::HourTwice => 1813,
+            DatetimeFault::MonthTwice => 1816,
+            DatetimeFault::OutputOnly => 1820,
+            DatetimeFault::Model => 1821,
+            DatetimeFault::TextLeft => 1830,
+            DatetimeFault::TooShort => 1840,
+            DatetimeFault::NonNumeric => 1858,
+            DatetimeFault::Literal => 1861,
+            DatetimeFault::NumericLength => 1862,
+            DatetimeFault::Interval => 1867,
+            DatetimeFault::ZoneHour => 1874,
+            DatetimeFault::ZoneMinute => 1875,
+            DatetimeFault::NewTimeZone => 1857,
+            DatetimeFault::ExtractField => 30076,
+        },
+        FunctionFault::ArgumentValue(_) => 1428,
+        FunctionFault::RegexBracket => 12726,
+        FunctionFault::RegexReference => 12727,
+        FunctionFault::RegexRange => 12728,
+        FunctionFault::RegexClass => 12729,
+        FunctionFault::RegexCollation => 12731,
+        FunctionFault::RegexInterval => 12732,
+        FunctionFault::RegexTooLong => 12733,
+        FunctionFault::UnicodeEscape => 30186,
+        FunctionFault::HashMethod => 3052,
+        FunctionFault::NlsParameter => 12702,
+        FunctionFault::BucketCount => 30494,
         FunctionFault::IllegalArgument => 1760,
         FunctionFault::NotDayOfWeek => 1846,
         FunctionFault::YearOutOfRange => 1841,

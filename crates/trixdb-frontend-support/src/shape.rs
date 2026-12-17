@@ -91,6 +91,7 @@ pub fn parse_with(
     const DROPPED_LEVEL: usize = 512;
     const PLENTY: usize = 1024;
 
+    let tokens = split_lock_lists(tokens);
     let operators = tokens.iter().filter(|token| links(&token.token)).count();
     let run = move || {
         let mut statements = parse(tokens)?;
@@ -104,6 +105,55 @@ pub fn parse_with(
         return Err(too_deep());
     }
     stacker::grow(operators * DROPPED_LEVEL + (1 << 20), run)
+}
+
+/// `FOR UPDATE OF a, b` as `FOR UPDATE OF a FOR UPDATE OF b`: the parser takes
+/// one name per clause and any number of clauses. What follows the last name
+/// governs the whole list, so it is the last clause that carries it.
+fn split_lock_lists(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |token: &TokenWithSpan, text: &str| matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(text));
+    let significant: Vec<usize> = (0..tokens.len())
+        .filter(|index| !matches!(tokens[*index].token, Token::Whitespace(_)))
+        .collect();
+    let mut commas = Vec::new();
+    for (at, window) in significant.windows(3).enumerate() {
+        let [lock, kind, of] = [window[0], window[1], window[2]];
+        if !(word(&tokens[lock], "FOR")
+            && (word(&tokens[kind], "UPDATE") || word(&tokens[kind], "SHARE"))
+            && word(&tokens[of], "OF"))
+        {
+            continue;
+        }
+        let mut next = at + 3;
+        let mut expects_name = true;
+        while let Some(&index) = significant.get(next) {
+            match &tokens[index].token {
+                Token::Word(_) if expects_name => expects_name = false,
+                Token::Period if !expects_name => expects_name = true,
+                Token::Comma if !expects_name => {
+                    commas.push((index, [lock, kind, of]));
+                    expects_name = true;
+                }
+                _ => break,
+            }
+            next += 1;
+        }
+    }
+    if commas.is_empty() {
+        return tokens;
+    }
+    let mut split = Vec::with_capacity(tokens.len() + 2 * commas.len());
+    for (index, token) in tokens.iter().enumerate() {
+        match commas.iter().find(|(comma, _)| *comma == index) {
+            // The words keep the place of the comma, for messages.
+            Some((_, words)) => split.extend(words.iter().map(|word| TokenWithSpan {
+                token: tokens[*word].token.clone(),
+                span: token.span,
+            })),
+            None => split.push(token.clone()),
+        }
+    }
+    split
 }
 
 /// Refuse a text whose expressions could be too deep, for grammars that hand

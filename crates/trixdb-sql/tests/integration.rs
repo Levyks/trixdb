@@ -84,6 +84,8 @@ mod exists_cardinality;
 mod exists_probe;
 #[path = "suites/fake_frontend.rs"]
 mod fake_frontend;
+#[path = "suites/foreign_key_waits.rs"]
+mod foreign_key_waits;
 #[path = "suites/fuzz_qualification.rs"]
 mod fuzz_qualification;
 #[path = "suites/g02_namespace.rs"]
@@ -112,10 +114,16 @@ mod input_cells;
 mod leading_comments;
 #[path = "suites/lock_table.rs"]
 mod lock_table;
+#[path = "suites/locking_reads.rs"]
+mod locking_reads;
 #[path = "suites/long_statements.rs"]
 mod long_statements;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
+#[path = "suites/mysql_ddl.rs"]
+mod mysql_ddl;
+#[path = "suites/mysql_events.rs"]
+mod mysql_events;
 #[path = "suites/oracle_ddl_ext.rs"]
 mod oracle_ddl_ext;
 #[path = "suites/oracle_functions.rs"]

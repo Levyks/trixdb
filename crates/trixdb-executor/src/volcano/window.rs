@@ -16,7 +16,9 @@ use crate::operators::{
 };
 use crate::spill::{SpillFile, SpillFileReader, SpillScope};
 use trixdb_ir::expr::{BoundExpr, SortKey};
-use trixdb_ir::spec::{AggregateFunc, AggregateSpec, FrameBound, WindowFunc, WindowSpec};
+use trixdb_ir::spec::{
+    AggregateFunc, AggregateSpec, FrameBound, FrameUnits, WindowFunc, WindowSpec,
+};
 
 pub struct WindowExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
@@ -63,7 +65,11 @@ impl<E: VolcanoExpr> WindowExec<E> {
             self.limits.poll_cancel(rows.len() as u64 + 1)?;
             self.limits
                 .charge_workspace(estimate_row_bytes(buf.as_row()), "window")?;
-            rows.push(buf.take_row());
+            let mut row = buf.take_row();
+            // A scan nothing reads columns of yields empty rows; the results
+            // are appended at fixed positions.
+            row.values.resize(self.input_width, Value::Null);
+            rows.push(row);
         }
         let mut columns = Vec::with_capacity(self.specs.len());
         for spec in &self.specs {
@@ -97,6 +103,7 @@ impl<E: VolcanoExpr> WindowExec<E> {
             let mut values = Vec::with_capacity(1 + buf.values().len());
             values.push(Value::Int64(index));
             values.extend_from_slice(buf.values());
+            values.resize(1 + self.input_width, Value::Null);
             index += 1;
             let row = Row::new(values);
             let row_bytes = estimate_row_bytes(&row);
@@ -542,43 +549,278 @@ fn order_values_equal(left: &[Value], right: &[Value], domains: &[Option<Domain>
         })
 }
 
-fn window_frame_bounds<E: VolcanoExpr>(
+fn compare_order_values<E: VolcanoExpr>(
     spec: &WindowSpec<E>,
-    i: usize,
-    n: usize,
-    peer_start: usize,
-    peer_end: usize,
-) -> (usize, usize) {
-    match &spec.frame {
-        Some(frame) => {
-            let at = |bound: FrameBound, is_start: bool| -> usize {
-                let position = match bound {
-                    FrameBound::UnboundedPreceding => 0,
-                    FrameBound::UnboundedFollowing => n as i64,
-                    FrameBound::CurrentRow if frame.rows => i as i64 + i64::from(!is_start),
-                    FrameBound::CurrentRow if is_start => peer_start as i64,
-                    FrameBound::CurrentRow => peer_end as i64,
-                    FrameBound::Preceding(k) => i as i64 - k as i64 + i64::from(!is_start),
-                    FrameBound::Following(k) => {
-                        i as i64 + (k as i64).min(n as i64) + i64::from(!is_start)
-                    }
-                };
-                position.clamp(0, n as i64) as usize
-            };
-            let (lo, hi) = (at(frame.start, true), at(frame.end, false));
-            (lo, hi.max(lo))
+    domains: &[Option<Domain>],
+    a: &[Value],
+    b: &[Value],
+) -> Ordering {
+    spec.order
+        .iter()
+        .zip(domains)
+        .zip(a.iter().zip(b))
+        .map(|((key, domain), (x, y))| {
+            compare_keys_for_sort(domain.as_ref(), x, y, key.desc, key.nulls_first)
+        })
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+/// The order keys of a partition, first row to last.
+type OrderKeys<'a> = Box<dyn Iterator<Item = Result<Vec<Value>, DbError>> + 'a>;
+
+/// One edge of a frame that only moves forward through the partition.
+struct FrameEdge<'a> {
+    keys: OrderKeys<'a>,
+    /// The key of the row at `position`, `None` past the end.
+    next: Option<Vec<Value>>,
+    position: usize,
+    /// The peer group of the row at `position`.
+    group: i64,
+}
+
+impl<'a> FrameEdge<'a> {
+    fn new(mut keys: OrderKeys<'a>) -> Result<Self, DbError> {
+        Ok(Self {
+            next: keys.next().transpose()?,
+            keys,
+            position: 0,
+            group: 0,
+        })
+    }
+
+    /// Step over the rows `before` accepts and return where that ends.
+    fn advance(
+        &mut self,
+        domains: &[Option<Domain>],
+        before: impl Fn(&[Value], i64) -> bool,
+    ) -> Result<usize, DbError> {
+        while let Some(key) = &self.next
+            && before(key, self.group)
+        {
+            let next = self.keys.next().transpose()?;
+            if let Some(next) = &next
+                && !order_values_equal(key, next, domains)
+            {
+                self.group += 1;
+            }
+            self.next = next;
+            self.position += 1;
         }
-        None if spec.order.is_empty() => (0, n),
-        None => (0, peer_end),
+        Ok(self.position)
+    }
+}
+
+/// The frame of each row of one partition, asked for in partition order.
+struct Frames<'a, E: VolcanoExpr> {
+    spec: &'a WindowSpec<E>,
+    domains: Vec<Option<Domain>>,
+    rows: usize,
+    start: Option<FrameEdge<'a>>,
+    end: Option<FrameEdge<'a>>,
+    /// The peer group of the current row, and where it starts.
+    group: i64,
+    group_start: usize,
+}
+
+impl<'a, E: VolcanoExpr> Frames<'a, E> {
+    fn new(
+        spec: &'a WindowSpec<E>,
+        rows: usize,
+        keys: impl Fn() -> OrderKeys<'a>,
+    ) -> Result<Self, DbError> {
+        let searched = |bound: &FrameBound<E>, units: FrameUnits| match bound {
+            FrameBound::Key(_) => true,
+            FrameBound::Preceding(_) | FrameBound::Following(_) => units == FrameUnits::Groups,
+            _ => false,
+        };
+        let edge = |bound: Option<(&FrameBound<E>, FrameUnits)>| {
+            bound
+                .filter(|(bound, units)| searched(bound, *units))
+                .map(|_| FrameEdge::new(keys()))
+                .transpose()
+        };
+        let frame = spec.frame.as_ref();
+        Ok(Self {
+            domains: window_order_domains(spec),
+            rows,
+            start: edge(frame.map(|frame| (&frame.start, frame.units)))?,
+            end: edge(frame.map(|frame| (&frame.end, frame.units)))?,
+            group: 0,
+            group_start: 0,
+            spec,
+        })
+    }
+
+    /// The frame of row `i` as a half-open range of the partition. `peers` is
+    /// the range of the rows tied with it and `row` its input values.
+    fn of(
+        &mut self,
+        i: usize,
+        peers: (usize, usize),
+        row: &Row,
+    ) -> Result<(usize, usize), DbError> {
+        let n = self.rows;
+        let Some(frame) = &self.spec.frame else {
+            return Ok(if self.spec.order.is_empty() {
+                (0, n)
+            } else {
+                (0, peers.1)
+            });
+        };
+        if peers.0 != self.group_start {
+            self.group += 1;
+            self.group_start = peers.0;
+        }
+        let (spec, domains, group) = (self.spec, &self.domains, self.group);
+        let units = frame.units;
+        let at = |bound: &FrameBound<E>,
+                  edge: &mut Option<FrameEdge<'a>>,
+                  is_start: bool|
+         -> Result<usize, DbError> {
+            let groups = |away: i64, edge: &mut Option<FrameEdge<'a>>| {
+                let edge = edge
+                    .as_mut()
+                    .ok_or_else(|| DbError::Internal("window frame without an edge".into()))?;
+                let target = group.saturating_add(away);
+                edge.advance(
+                    domains,
+                    |_, at| if is_start { at < target } else { at <= target },
+                )
+            };
+            let distance = |k: u64| i64::try_from(k).unwrap_or(i64::MAX);
+            let position = match bound {
+                FrameBound::UnboundedPreceding => 0,
+                FrameBound::UnboundedFollowing => n as i64,
+                FrameBound::CurrentRow if units == FrameUnits::Rows => {
+                    i as i64 + i64::from(!is_start)
+                }
+                FrameBound::CurrentRow if is_start => peers.0 as i64,
+                FrameBound::CurrentRow => peers.1 as i64,
+                FrameBound::Preceding(k) if units == FrameUnits::Groups => {
+                    return groups(-distance(*k), edge);
+                }
+                FrameBound::Following(k) if units == FrameUnits::Groups => {
+                    return groups(distance(*k), edge);
+                }
+                FrameBound::Preceding(k) => {
+                    (i as i64).saturating_sub(distance(*k)) + i64::from(!is_start)
+                }
+                FrameBound::Following(k) => {
+                    i as i64 + distance(*k).min(n as i64) + i64::from(!is_start)
+                }
+                FrameBound::Key(key) => {
+                    let key = [key.eval_row(row)?];
+                    // NULL is at no distance from anything but its peers.
+                    if key[0].is_null() {
+                        return Ok(if is_start { peers.0 } else { peers.1 });
+                    }
+                    let edge = edge
+                        .as_mut()
+                        .ok_or_else(|| DbError::Internal("window frame without an edge".into()))?;
+                    return edge.advance(domains, |at, _| {
+                        let ordering = compare_order_values(spec, domains, at, &key);
+                        ordering.is_lt() || (!is_start && ordering.is_eq())
+                    });
+                }
+            };
+            Ok(position.clamp(0, n as i64) as usize)
+        };
+        let lo = at(&frame.start, &mut self.start, true)?;
+        let hi = at(&frame.end, &mut self.end, false)?;
+        Ok((lo, hi.max(lo)))
+    }
+}
+
+/// The positions a value function may return: every row, or with `IGNORE
+/// NULLS` those where its argument is not NULL.
+enum Candidates {
+    All(usize),
+    Listed(Vec<usize>),
+}
+
+impl Candidates {
+    /// The workspace [`window_candidates`] charged for this list.
+    fn charged(&self) -> u64 {
+        match self {
+            Self::All(_) => 0,
+            Self::Listed(positions) => (positions.len() * size_of::<usize>()) as u64,
+        }
+    }
+
+    /// How many candidates come before `position`.
+    fn before(&self, position: usize) -> usize {
+        match self {
+            Self::All(rows) => position.min(*rows),
+            Self::Listed(positions) => positions.partition_point(|at| *at < position),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::All(rows) => (index < *rows).then_some(index),
+            Self::Listed(positions) => positions.get(index).copied(),
+        }
+    }
+
+    /// The row `FIRST_VALUE`, `LAST_VALUE` or `NTH_VALUE` reads in a frame.
+    fn in_frame<E: VolcanoExpr>(
+        &self,
+        spec: &WindowSpec<E>,
+        (lo, hi): (usize, usize),
+        row: &Row,
+    ) -> Result<Option<usize>, DbError> {
+        let target = match &spec.func {
+            WindowFunc::FirstValue => Some(self.before(lo)),
+            WindowFunc::LastValue => self.before(hi).checked_sub(1),
+            _ => {
+                let value = argument(spec, 1, row)?;
+                let k = E::value_to_i64(&value, "NTH_VALUE")?;
+                if k < 1 {
+                    return Err(DbError::WindowArgument {
+                        function: "NTH_VALUE",
+                        requested: k,
+                    });
+                }
+                usize::try_from(k - 1)
+                    .ok()
+                    .and_then(|k| self.before(lo).checked_add(k))
+            }
+        };
+        Ok(target
+            .and_then(|index| self.get(index))
+            .filter(|position| (lo..hi).contains(position)))
+    }
+
+    /// The row `LAG` or `LEAD` reads `offset` candidates away from row `i`.
+    fn away<E: VolcanoExpr>(&self, spec: &WindowSpec<E>, i: usize, offset: i64) -> Option<usize> {
+        let offset = if matches!(spec.func, WindowFunc::Lag) {
+            offset.checked_neg()?
+        } else {
+            offset
+        };
+        if offset == 0 {
+            return Some(i);
+        }
+        let target = if offset < 0 {
+            (self.before(i) as i64).checked_add(offset)?
+        } else {
+            (self.before(i + 1) as i64).checked_add(offset - 1)?
+        };
+        self.get(usize::try_from(target).ok()?)
     }
 }
 
 fn frame_uses_peers<E: VolcanoExpr>(spec: &WindowSpec<E>) -> bool {
     match &spec.frame {
         Some(frame) => {
-            !frame.rows
-                && (matches!(frame.start, FrameBound::CurrentRow)
-                    || matches!(frame.end, FrameBound::CurrentRow))
+            let unbounded = |bound: &FrameBound<E>| {
+                matches!(
+                    bound,
+                    FrameBound::UnboundedPreceding | FrameBound::UnboundedFollowing
+                )
+            };
+            frame.units != FrameUnits::Rows && !(unbounded(&frame.start) && unbounded(&frame.end))
         }
         None => !spec.order.is_empty(),
     }
@@ -923,9 +1165,33 @@ fn resolve_window_lookups<E: VolcanoExpr>(
     Ok(())
 }
 
+/// The rows of a spilled partition a value function may return.
+fn window_candidates<E: VolcanoExpr>(
+    spec: &WindowSpec<E>,
+    run: &SpillRun,
+    total: usize,
+    stored_width: usize,
+    limits: &mut OperatorLimits,
+) -> Result<Candidates, DbError> {
+    if !spec.ignore_nulls {
+        return Ok(Candidates::All(total));
+    }
+    let mut positions = Vec::new();
+    for_each_run_row(run, stored_width, limits, |index, stored, limits| {
+        if !argument(spec, 0, &window_base_row(stored))?.is_null() {
+            limits.charge_workspace(size_of::<usize>() as u64, "window")?;
+            positions.push(index);
+        }
+        Ok(())
+    })?;
+    Ok(Candidates::Listed(positions))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn drive_window_rows<E, F>(
     spec: &WindowSpec<E>,
     run: &SpillRun,
+    total: usize,
     stored_width: usize,
     scope: &Arc<SpillScope>,
     limits: &mut OperatorLimits,
@@ -933,8 +1199,22 @@ fn drive_window_rows<E, F>(
 ) -> Result<(), DbError>
 where
     E: VolcanoExpr,
-    F: FnMut(usize, usize, usize, &Row, &mut OperatorLimits) -> Result<(), DbError>,
+    F: FnMut(usize, (usize, usize), &Row, &mut OperatorLimits) -> Result<(), DbError>,
 {
+    let keys = || -> OrderKeys<'_> {
+        let mut scanner = RunScanner::new(&run.files, stored_width);
+        Box::new(std::iter::from_fn(move || {
+            scanner
+                .next_row()
+                .and_then(|stored| {
+                    stored
+                        .map(|stored| window_order_values(spec, &window_base_row(&stored)))
+                        .transpose()
+                })
+                .transpose()
+        }))
+    };
+    let mut frames = Frames::new(spec, total, keys)?;
     if frame_uses_peers(spec) {
         for_each_peer_group(
             spec,
@@ -945,13 +1225,16 @@ where
             |start, end, group, limits| {
                 group.for_each(|offset, stored| {
                     limits.cancel.check()?;
-                    process(start + offset, start, end, stored, limits)
+                    let index = start + offset;
+                    let frame = frames.of(index, (start, end), &window_base_row(stored))?;
+                    process(index, frame, stored, limits)
                 })
             },
         )
     } else {
         for_each_run_row(run, stored_width, limits, |index, stored, limits| {
-            process(index, 0, 0, stored, limits)
+            let frame = frames.of(index, (0, 0), stored)?;
+            process(index, frame, stored, limits)
         })
         .map(|_| ())
     }
@@ -1158,30 +1441,19 @@ fn partition_values<E: VolcanoExpr>(
         }
         Ok(())
     };
-    // The frame of row `i` as a half-open range of the partition.
-    let frame = |i: usize| -> (usize, usize) {
-        match &spec.frame {
-            Some(f) => {
-                let at = |bound: FrameBound, is_start: bool| -> usize {
-                    let position = match bound {
-                        FrameBound::UnboundedPreceding => 0,
-                        FrameBound::UnboundedFollowing => n as i64,
-                        FrameBound::CurrentRow if f.rows => i as i64 + i64::from(!is_start),
-                        FrameBound::CurrentRow if is_start => peers[i].0 as i64,
-                        FrameBound::CurrentRow => peers[i].1 as i64,
-                        FrameBound::Preceding(k) => i as i64 - k as i64 + i64::from(!is_start),
-                        FrameBound::Following(k) => {
-                            i as i64 + (k as i64).min(n as i64) + i64::from(!is_start)
-                        }
-                    };
-                    position.clamp(0, n as i64) as usize
-                };
-                let (lo, hi) = (at(f.start, true), at(f.end, false));
-                (lo, hi.max(lo))
+    let mut frames = Frames::new(spec, n, || {
+        Box::new(partition.iter().map(|key| Ok(key.order.clone())))
+    })?;
+    let candidates = if spec.ignore_nulls {
+        let mut positions = Vec::new();
+        for (position, key) in partition.iter().enumerate() {
+            if !argument(spec, 0, &rows[key.index])?.is_null() {
+                positions.push(position);
             }
-            None if spec.order.is_empty() => (0, n),
-            None => (0, peers[i].1),
         }
+        Candidates::Listed(positions)
+    } else {
+        Candidates::All(n)
     };
 
     let mut dense = 0;
@@ -1217,7 +1489,10 @@ fn partition_values<E: VolcanoExpr>(
             }
             let buckets = E::value_to_i64(&value, "NTILE")?;
             if buckets <= 0 {
-                return Err(DbError::InvalidBucketCount { requested: buckets });
+                return Err(DbError::WindowArgument {
+                    function: "NTILE",
+                    requested: buckets,
+                });
             }
             let buckets = usize::try_from(buckets).unwrap_or(usize::MAX);
             let (size, extra) = (n / buckets, n % buckets);
@@ -1246,13 +1521,8 @@ fn partition_values<E: VolcanoExpr>(
                     }
                     None => 1,
                 };
-                let target = if matches!(spec.func, WindowFunc::<E>::Lag) {
-                    (i as i64).checked_sub(offset)
-                } else {
-                    (i as i64).checked_add(offset)
-                };
-                out[partition[i].index] = match target.filter(|t| (0..n as i64).contains(t)) {
-                    Some(t) => argument(spec, 0, &rows[partition[t as usize].index])?,
+                out[partition[i].index] = match candidates.away(spec, i, offset) {
+                    Some(t) => argument(spec, 0, &rows[partition[t].index])?,
                     None => argument(spec, 2, row)?,
                 };
             }
@@ -1260,17 +1530,9 @@ fn partition_values<E: VolcanoExpr>(
         WindowFunc::<E>::FirstValue | WindowFunc::<E>::LastValue | WindowFunc::<E>::NthValue => {
             for i in 0..n {
                 tick(1)?;
-                let (lo, hi) = frame(i);
-                let target = match spec.func {
-                    WindowFunc::<E>::FirstValue => Some(lo),
-                    WindowFunc::<E>::LastValue => hi.checked_sub(1),
-                    _ => {
-                        let value = argument(spec, 1, &rows[partition[i].index])?;
-                        let k = E::value_to_i64(&value, "NTH_VALUE")?;
-                        usize::try_from(k - 1).ok().map(|k| lo + k)
-                    }
-                };
-                if let Some(t) = target.filter(|t| (lo..hi).contains(t)) {
+                let row = &rows[partition[i].index];
+                let frame = frames.of(i, peers[i], row)?;
+                if let Some(t) = candidates.in_frame(spec, frame, row)? {
                     out[partition[i].index] = argument(spec, 0, &rows[partition[t].index])?;
                 }
             }
@@ -1297,11 +1559,12 @@ fn partition_values<E: VolcanoExpr>(
             // Frames that only grow reuse one running state.
             let growing = spec
                 .frame
-                .is_none_or(|f| f.start == FrameBound::UnboundedPreceding);
+                .as_ref()
+                .is_none_or(|f| matches!(f.start, FrameBound::UnboundedPreceding));
             let mut state = AggState::<E>::new(aggregate);
             let mut filled = 0;
             for i in 0..n {
-                let (lo, hi) = frame(i);
+                let (lo, hi) = frames.of(i, peers[i], &rows[partition[i].index])?;
                 if !growing {
                     state = AggState::<E>::new(aggregate);
                     filled = lo;
@@ -1407,7 +1670,8 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
             }
             let buckets_value = E::value_to_i64(&argument_value, "NTILE")?;
             if buckets_value <= 0 {
-                return Err(DbError::InvalidBucketCount {
+                return Err(DbError::WindowArgument {
+                    function: "NTILE",
                     requested: buckets_value,
                 });
             }
@@ -1426,6 +1690,7 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
         }
         WindowFunc::Lag | WindowFunc::Lead => {
             let total = count_run_rows(run, stored_width, limits)?;
+            let candidates = window_candidates(spec, run, total, stored_width, limits)?;
             let mut requests = WindowRequestSorter::new(Arc::clone(scope), 1 + stored_width);
             for_each_run_row(run, stored_width, limits, |index, stored, limits| {
                 let base = window_base_row(stored);
@@ -1439,15 +1704,10 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
                     }
                     None => 1,
                 };
-                let target = if matches!(spec.func, WindowFunc::<E>::Lag) {
-                    (index as i64).checked_sub(offset)
-                } else {
-                    (index as i64).checked_add(offset)
-                };
-                match target.filter(|target| (0..total as i64).contains(target)) {
+                match candidates.away(spec, index, offset) {
                     Some(target) => {
                         let mut values = Vec::with_capacity(1 + stored.values.len());
-                        values.push(Value::Int64(target));
+                        values.push(Value::Int64(target as i64));
                         values.extend_from_slice(&stored.values);
                         requests.push(Row::new(values), limits)
                     }
@@ -1458,30 +1718,19 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
                 }
             })?;
             let merge = requests.finish(limits)?;
+            limits.release_workspace(candidates.charged());
             resolve_window_lookups(spec, run, stored_width, limits, writer, merge)?;
         }
         WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
             let total = count_run_rows(run, stored_width, limits)?;
             let mut requests = WindowRequestSorter::new(Arc::clone(scope), 1 + stored_width);
-            let process = |index: usize,
-                           peer_start: usize,
-                           peer_end: usize,
+            let candidates = window_candidates(spec, run, total, stored_width, limits)?;
+            let process = |_: usize,
+                           frame: (usize, usize),
                            stored: &Row,
                            limits: &mut OperatorLimits|
              -> Result<(), DbError> {
-                let (lo, hi) = window_frame_bounds(spec, index, total, peer_start, peer_end);
-                let target = match &spec.func {
-                    WindowFunc::FirstValue => Some(lo),
-                    WindowFunc::LastValue => hi.checked_sub(1),
-                    WindowFunc::NthValue => {
-                        let base = window_base_row(stored);
-                        let value = argument(spec, 1, &base)?;
-                        let k = E::value_to_i64(&value, "NTH_VALUE")?;
-                        usize::try_from(k - 1).ok().map(|k| lo + k)
-                    }
-                    _ => unreachable!("value window dispatch"),
-                };
-                if let Some(target) = target.filter(|target| (lo..hi).contains(target)) {
+                if let Some(target) = candidates.in_frame(spec, frame, &window_base_row(stored))? {
                     let mut values = Vec::with_capacity(1 + stored.values.len());
                     values.push(Value::Int64(target as i64));
                     values.extend_from_slice(&stored.values);
@@ -1490,8 +1739,9 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
                     push_window_result(writer, &stored.values, Value::Null)
                 }
             };
-            drive_window_rows(spec, run, stored_width, scope, limits, process)?;
+            drive_window_rows(spec, run, total, stored_width, scope, limits, process)?;
             let merge = requests.finish(limits)?;
+            limits.release_workspace(candidates.charged());
             resolve_window_lookups(spec, run, stored_width, limits, writer, merge)?;
         }
         WindowFunc::RatioToReport => {
@@ -1545,18 +1795,18 @@ fn evaluate_spilled_aggregate<E: VolcanoExpr>(
     let total = count_run_rows(run, stored_width, limits)?;
     let growing = spec
         .frame
-        .is_none_or(|frame| frame.start == FrameBound::UnboundedPreceding);
+        .as_ref()
+        .is_none_or(|frame| matches!(frame.start, FrameBound::UnboundedPreceding));
     if growing {
         let mut state = AggState::<E>::new(aggregate);
         let mut filled = 0usize;
         let mut frame_scanner = RunScanner::new(&run.files, stored_width);
-        let process = |index: usize,
-                       peer_start: usize,
-                       peer_end: usize,
+        let process = |_: usize,
+                       (lo, hi): (usize, usize),
                        stored: &Row,
                        limits: &mut OperatorLimits|
          -> Result<(), DbError> {
-            let (_, hi) = window_frame_bounds(spec, index, total, peer_start, peer_end);
+            debug_assert_eq!(lo, 0, "a growing frame starts the partition");
             while filled < hi {
                 let row = frame_scanner.next_row()?.ok_or_else(|| {
                     DbError::Internal("window frame read past partition end".into())
@@ -1569,20 +1819,18 @@ fn evaluate_spilled_aggregate<E: VolcanoExpr>(
             let value = state.finish()?;
             push_window_result(writer, &stored.values, value)
         };
-        drive_window_rows(spec, run, stored_width, scope, limits, process)?;
+        drive_window_rows(spec, run, total, stored_width, scope, limits, process)?;
     } else {
         let mut frame_rows: VecDeque<Row> = VecDeque::new();
         let mut buf_start = 0usize;
         let mut source_pos = 0usize;
         let mut source_scanner = RunScanner::new(&run.files, stored_width);
         let mut rescan = false;
-        let process = |index: usize,
-                       peer_start: usize,
-                       peer_end: usize,
+        let process = |_: usize,
+                       (lo, hi): (usize, usize),
                        stored: &Row,
                        limits: &mut OperatorLimits|
          -> Result<(), DbError> {
-            let (lo, hi) = window_frame_bounds(spec, index, total, peer_start, peer_end);
             let mut state = AggState::<E>::new(aggregate);
             if !rescan {
                 while buf_start < lo && buf_start < source_pos {
@@ -1659,7 +1907,7 @@ fn evaluate_spilled_aggregate<E: VolcanoExpr>(
             let value = state.finish()?;
             push_window_result(writer, &stored.values, value)
         };
-        drive_window_rows(spec, run, stored_width, scope, limits, process)?;
+        drive_window_rows(spec, run, total, stored_width, scope, limits, process)?;
         if !rescan {
             for row in frame_rows.iter() {
                 limits.release_workspace(estimate_row_bytes(row));

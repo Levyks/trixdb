@@ -8,7 +8,7 @@ use sqlparser::ast::{
 use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
-use trixdb_core::{DataType, DbError, Value};
+use trixdb_core::{DataType, DbError, Value, WindowFrameFault};
 
 use trixdb_catalog::{CatalogState, DefinitionKey, TableDef};
 use trixdb_core::Dialect;
@@ -21,8 +21,8 @@ use trixdb_ir::value::{coerce_value, hex_decode};
 use crate::lower::{LowerHost, SessionValue};
 use trixdb_ir::expr::{
     AggregateFunc, AggregateSpec, BoundExpr, Builtin, ExprKind, ExtractField, FrameBound,
-    ScalarFunc, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey, WindowSpec,
-    normalize_literal, shift_bound_columns, typed_bind, value_to_i64,
+    FrameUnits, ScalarFunc, SequenceOp, TrimSide, WindowFrame, WindowFunc, WindowOrderKey,
+    WindowSpec, normalize_literal, shift_bound_columns, typed_bind, value_to_i64,
 };
 use trixdb_ir::{BinaryOp, Scope, ScopeColumn, UnaryOp};
 
@@ -393,6 +393,92 @@ fn bind_extract_field(field: &DateTimeField) -> Result<ExtractField, DbError> {
     }
 }
 
+/// The first column type of a subquery and the blocks out it reads.
+pub type SubqueryDescriber<'a> =
+    dyn Fn(&ScalarSubqueryCapture) -> Result<(DataType, usize), DbError> + 'a;
+
+/// How the rows of a captured subquery are consumed.
+enum Subquery {
+    Scalar,
+    Exists,
+    List,
+}
+
+/// `EXISTS (SELECT 1 FROM (query) alias (columns) WHERE condition)`.
+fn row_exists(
+    query: &sqlparser::ast::Query,
+    columns: Vec<sqlparser::ast::Ident>,
+    condition: Expr,
+) -> Expr {
+    use sqlparser::ast;
+    let select = ast::Select {
+        select_token: ast::helpers::attached_token::AttachedToken::empty(),
+        optimizer_hints: Vec::new(),
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: false,
+        projection: vec![ast::SelectItem::UnnamedExpr(Expr::Value(
+            ast::Value::Number("1".into(), false).with_empty_span(),
+        ))],
+        exclude: None,
+        into: None,
+        from: vec![ast::TableWithJoins {
+            relation: ast::TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(query.clone()),
+                alias: Some(ast::TableAlias {
+                    explicit: false,
+                    name: ast::Ident::with_quote('"', "__ROWS"),
+                    columns: columns
+                        .into_iter()
+                        .map(|name| ast::TableAliasColumnDef {
+                            name,
+                            data_type: None,
+                        })
+                        .collect(),
+                    at: None,
+                }),
+                sample: None,
+            },
+            joins: Vec::new(),
+        }],
+        lateral_views: Vec::new(),
+        prewhere: None,
+        selection: Some(condition),
+        connect_by: Vec::new(),
+        group_by: ast::GroupByExpr::Expressions(Vec::new(), Vec::new()),
+        cluster_by: Vec::new(),
+        distribute_by: Vec::new(),
+        sort_by: Vec::new(),
+        having: None,
+        named_window: Vec::new(),
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        flavor: ast::SelectFlavor::Standard,
+    };
+    Expr::Exists {
+        subquery: Box::new(ast::Query {
+            with: None,
+            body: Box::new(ast::SetExpr::Select(Box::new(select))),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }),
+        negated: false,
+    }
+}
+
+fn window_fault(fault: trixdb_core::NamedWindowFault, name: &str) -> DbError {
+    DbError::Rule(trixdb_core::Rule::NamedWindow(fault, name.to_string()))
+}
+
 #[derive(Clone)]
 pub struct Binder<'a> {
     binds: &'a [Value],
@@ -409,11 +495,17 @@ pub struct Binder<'a> {
     /// Analytic calls captured while binding a select list, with the row
     /// position of the first appended window column. `None` rejects them.
     pub windows: Option<(usize, Vec<WindowSpec>)>,
+    /// The `WINDOW` clause of the query block, each definition complete.
+    pub named_windows: Vec<(String, sqlparser::ast::WindowSpec)>,
     /// Position gate: scalar subquery evaluation machinery exists only in
     /// the projection pipeline, so the planner enables capture strictly
     /// while binding projection expressions. Everywhere else the honest
     /// unsupported error fires at bind time.
     pub allow_scalar_subqueries: bool,
+    /// Binds the body of a captured subquery for the type of its first column
+    /// and how many blocks out it reads, so an expression over the subquery
+    /// has its real type from the start.
+    pub describe_subquery: Option<&'a SubqueryDescriber<'a>>,
     /// CONNECT BY PRIOR scope and concatenation shift. Set by the planner
     /// strictly while binding the connect condition: ordinary references
     /// resolve against the candidate-child scope, while a PRIOR subtree
@@ -425,11 +517,11 @@ pub struct Binder<'a> {
     /// Outer scope chain for binding a subquery body: when a column
     /// reference misses the inner scope, resolution cascades here and the
     /// hit substitutes a literal — the row value when evaluating, NULL when
-    /// probe-planning. `used_outer` records whether any correlation fired,
+    /// probe-planning. `outer_reach` counts the enclosing blocks read, 0 for
     /// which decides caching.
     pub outer_scope: Option<Scope>,
     pub outer_values: Option<std::sync::Arc<Vec<Value>>>,
-    pub used_outer: bool,
+    pub outer_reach: usize,
     /// Sequence pseudocolumn references (`seq.NEXTVAL`/`seq.CURRVAL`) are
     /// legal only in a final projection or DML value position (Q2.2). Every
     /// other binding context — predicates, grouping, ordering, joins —
@@ -473,12 +565,14 @@ impl<'a> Binder<'a> {
             layout,
             scalar_subqueries: Vec::new(),
             windows: None,
+            named_windows: Vec::new(),
             allow_scalar_subqueries: false,
+            describe_subquery: None,
             prior_scope: None,
             sibling_order: None,
             outer_scope: None,
             outer_values: None,
-            used_outer: false,
+            outer_reach: 0,
             statement_instant: now_micros(),
             defer_binds: false,
             capture_bind_slots: false,
@@ -563,6 +657,152 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// Record a subquery and return the marker its value is read through.
+    fn capture_subquery(
+        &mut self,
+        query: Box<sqlparser::ast::Query>,
+        scope: &Scope,
+        kind: Subquery,
+    ) -> Result<BoundExpr, DbError> {
+        let capture = ScalarSubqueryCapture {
+            query,
+            outer_scope: scope.clone().enclosed_by(self.outer_scope.as_ref()),
+            first_row_only: matches!(kind, Subquery::Exists),
+            list: matches!(kind, Subquery::List),
+        };
+        let mut data_type = match kind {
+            Subquery::Exists => DataType::Int64,
+            _ => DataType::Varchar { max_len: None },
+        };
+        if let Some(describe) = self.describe_subquery {
+            let (first, reach) = describe(&capture)?;
+            if !capture.first_row_only {
+                data_type = first;
+            }
+            self.reaches(reach.saturating_sub(1));
+        }
+        self.scalar_subqueries.push(capture);
+        Ok(BoundExpr::scalar_subquery(
+            self.scalar_subqueries.len() - 1,
+            data_type,
+        ))
+    }
+
+    /// `left op ANY|ALL (...)`, over a subquery or a list of values.
+    fn bind_any_all(
+        &mut self,
+        left: &Expr,
+        op: &BinaryOperator,
+        right: &Expr,
+        all: bool,
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        let Some(compare) = ir_binary_op(op)?.comparison() else {
+            return Err(DbError::Syntax(format!(
+                "`{op}` cannot be quantified with ANY or ALL"
+            )));
+        };
+        let query = match right {
+            Expr::Subquery(query) => query,
+            Expr::Nested(inner) if matches!(inner.as_ref(), Expr::Subquery(_)) => {
+                return self.bind_any_all(left, op, inner, all, scope);
+            }
+            values => {
+                let values = match values {
+                    Expr::Tuple(values) => values.as_slice(),
+                    Expr::Nested(value) => std::slice::from_ref(&**value),
+                    value => std::slice::from_ref(value),
+                };
+                let join = if all {
+                    BinaryOperator::And
+                } else {
+                    BinaryOperator::Or
+                };
+                let tests = values
+                    .iter()
+                    .map(|value| Expr::BinaryOp {
+                        left: Box::new(left.clone()),
+                        op: op.clone(),
+                        right: Box::new(value.clone()),
+                    })
+                    .reduce(|left, right| Expr::BinaryOp {
+                        left: Box::new(left),
+                        op: join.clone(),
+                        right: Box::new(right),
+                    })
+                    .ok_or_else(|| DbError::Syntax("empty ANY or ALL list".into()))?;
+                return self.bind(&tests, scope);
+            }
+        };
+        if !self.allow_scalar_subqueries {
+            return Err(DbError::Unsupported(
+                "subqueries are not supported in this position".into(),
+            ));
+        }
+        // `<> ALL` is `NOT IN`, which has the better plans.
+        if all && compare == trixdb_ir::CompareOp::NotEq {
+            return self.bind_quantified(left, trixdb_ir::Quantified::IN, query, true, scope);
+        }
+        let test = trixdb_ir::Quantified { op: compare, all };
+        self.bind_quantified(left, test, query, false, scope)
+    }
+
+    fn bind_quantified(
+        &mut self,
+        left: &Expr,
+        test: trixdb_ir::Quantified,
+        query: &sqlparser::ast::Query,
+        negated: bool,
+        scope: &Scope,
+    ) -> Result<BoundExpr, DbError> {
+        let Expr::Tuple(operands) = left else {
+            let needle = self.bind(left, scope)?;
+            let list = self.capture_subquery(Box::new(query.clone()), scope, Subquery::List)?;
+            return Ok(BoundExpr::in_subquery(needle, list, test, negated));
+        };
+        if test != trixdb_ir::Quantified::IN {
+            return Err(DbError::Unsupported(
+                "a row can only be compared with ANY or ALL rows for equality".into(),
+            ));
+        }
+        // A row equals another when every pair is equal, and whether it does
+        // is unknown when no pair differs but one compares with NULL. Both
+        // questions are put to the subquery's rows.
+        let column =
+            |index: usize| sqlparser::ast::Ident::with_quote('"', format!("__ROW_{index}"));
+        let equal = operands
+            .iter()
+            .enumerate()
+            .map(|(index, operand)| Expr::BinaryOp {
+                left: Box::new(Expr::Identifier(column(index))),
+                op: BinaryOperator::Eq,
+                right: Box::new(operand.clone()),
+            })
+            .reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: BinaryOperator::And,
+                right: Box::new(right),
+            })
+            .ok_or_else(|| DbError::Syntax("empty row value".into()))?;
+        let rows = |condition: Expr| {
+            row_exists(query, (0..operands.len()).map(column).collect(), condition)
+        };
+        let found = self.bind(&rows(equal.clone()), scope)?;
+        let unknown = self.bind(
+            &rows(Expr::IsNull(Box::new(Expr::Nested(Box::new(equal))))),
+            scope,
+        )?;
+        let truth = |value: bool| BoundExpr::literal(Value::Bool(value));
+        Ok(BoundExpr::case(
+            None,
+            vec![
+                (found, truth(!negated)),
+                (unknown, BoundExpr::literal(Value::Null)),
+            ],
+            Some(Box::new(truth(negated))),
+        ))
+    }
+
     pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
         // Vendor forms belong to the frontend; what it leaves is shared.
         let frontend = self.frontend;
@@ -579,19 +819,7 @@ impl<'a> Binder<'a> {
                         "scalar subqueries are only supported in projection positions".into(),
                     ));
                 }
-                let slot = self.scalar_subqueries.len();
-                self.scalar_subqueries.push(ScalarSubqueryCapture {
-                    query: query.clone(),
-                    outer_scope: scope.clone(),
-                    first_row_only: false,
-                    list: false,
-                });
-                // Type is refined by the planner's probe-plan rewrite before
-                // any consumer can observe it.
-                Ok(BoundExpr::scalar_subquery(
-                    slot,
-                    DataType::Varchar { max_len: None },
-                ))
+                self.capture_subquery(query.clone(), scope, Subquery::Scalar)
             }
             Expr::InSubquery {
                 expr,
@@ -603,24 +831,7 @@ impl<'a> Binder<'a> {
                         "IN subqueries are only supported in projection and WHERE positions".into(),
                     ));
                 }
-                if matches!(expr.as_ref(), Expr::Tuple(_)) {
-                    return Err(DbError::Unsupported(
-                        "multi-column IN subqueries are not supported".into(),
-                    ));
-                }
-                let needle = self.bind(expr, scope)?;
-                let slot = self.scalar_subqueries.len();
-                self.scalar_subqueries.push(ScalarSubqueryCapture {
-                    query: subquery.clone(),
-                    outer_scope: scope.clone(),
-                    first_row_only: false,
-                    list: true,
-                });
-                Ok(BoundExpr::in_subquery(
-                    needle,
-                    BoundExpr::scalar_subquery(slot, DataType::Varchar { max_len: None }),
-                    *negated,
-                ))
+                self.bind_quantified(expr, trixdb_ir::Quantified::IN, subquery, *negated, scope)
             }
             Expr::Exists { subquery, negated } => {
                 if !self.allow_scalar_subqueries {
@@ -642,12 +853,8 @@ impl<'a> Binder<'a> {
                 // Anything cardinality-affecting keeps its original
                 // projection unmodified.
                 let mut query = (**subquery).clone();
-                let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() else {
-                    return Err(DbError::Unsupported(
-                        "EXISTS over set operations is not supported".into(),
-                    ));
-                };
-                let flat_projection = select.distinct.is_none()
+                if let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut()
+                    && select.distinct.is_none()
                     && select.having.is_none()
                     && matches!(
                         &select.group_by,
@@ -659,8 +866,8 @@ impl<'a> Binder<'a> {
                             !ast_contains_function_call(expr)
                         }
                         _ => false,
-                    });
-                if flat_projection {
+                    })
+                {
                     select.projection = vec![sqlparser::ast::SelectItem::UnnamedExpr(Expr::Value(
                         sqlparser::ast::ValueWithSpan {
                             value: sqlparser::ast::Value::Number("1".into(), false),
@@ -668,20 +875,22 @@ impl<'a> Binder<'a> {
                         },
                     ))];
                 }
-                let slot = self.scalar_subqueries.len();
-                self.scalar_subqueries.push(ScalarSubqueryCapture {
-                    query: Box::new(query),
-                    outer_scope: scope.clone(),
-                    first_row_only: true,
-                    list: false,
-                });
                 // EXISTS == the rewritten scalar IS NOT NULL; NOT EXISTS
                 // inverts. Both ride the ordinary IsNull machinery.
-                Ok(BoundExpr::is_null(
-                    BoundExpr::scalar_subquery(slot, DataType::Int64),
-                    !*negated,
-                ))
+                let found = self.capture_subquery(Box::new(query), scope, Subquery::Exists)?;
+                Ok(BoundExpr::is_null(found, !*negated))
             }
+            Expr::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            } => self.bind_any_all(left, compare_op, right, false, scope),
+            Expr::AllOp {
+                left,
+                compare_op,
+                right,
+            } => self.bind_any_all(left, compare_op, right, true, scope),
             Expr::Value(value) => self.bind_literal(value),
             Expr::TypedString(typed) => {
                 let raw = typed
@@ -1022,12 +1231,17 @@ impl<'a> Binder<'a> {
         Ok(self.column_read(index, &scope.columns[index]))
     }
 
+    /// Note that this block reads a column `blocks` query blocks out.
+    pub fn reaches(&mut self, blocks: usize) {
+        self.outer_reach = self.outer_reach.max(blocks);
+    }
+
     /// Correlate a reference against the outer scope chain when binding a
     /// subquery body. The hit substitutes the row value as a literal — the
     /// engine's literal-baking architecture makes per-row re-planning the
     /// evaluation mechanism, so correlation is exactly value substitution.
     /// Probe planning passes no values and substitutes NULL purely for
-    /// shape validation; `used_outer` records that correlation exists.
+    /// shape validation; `outer_reach` records the correlation.
     fn resolve_outer(
         &mut self,
         qualifier: Option<&str>,
@@ -1040,7 +1254,7 @@ impl<'a> Binder<'a> {
         let Ok(index) = outer.resolve(qualifier, name) else {
             return Ok(None);
         };
-        self.used_outer = true;
+        self.reaches(usize::from(outer.columns[index].depth) + 1);
         // A program template records the correlation; its values arrive when
         // the program is opened for an outer row.
         if self.capture_bind_slots && self.outer_values.is_none() {
@@ -1157,16 +1371,16 @@ impl<'a> Binder<'a> {
     ) -> Result<BoundExpr, DbError> {
         let value = match &value.value {
             AstValue::Number(text, _) => {
-                if !text.contains(['.', 'e', 'E']) {
-                    if let Ok(v) = text.parse::<i64>() {
-                        Value::Int64(v)
-                    } else {
-                        Value::Decimal(trixdb_core::numeric::parse_exact_decimal(text)?)
-                    }
+                if !text.contains(['.', 'e', 'E'])
+                    && let Ok(v) = text.parse::<i64>()
+                {
+                    Value::Int64(v)
+                } else if self.config.semantics().rounds_long_literals {
+                    Value::Decimal(trixdb_core::numeric::parse_rounded_decimal(text)?)
                 } else {
                     // Exact conversion only: plain parsing rounds input with
                     // too many significant digits, which can silently make
-                    // unequal literals compare equal — including in keys and
+                    // unequal literals compare equal, including in keys and
                     // index bounds (finding D). Scientific notation is
                     // normalized by exact decimal-point movement, never by
                     // arithmetic that could round.
@@ -1283,6 +1497,175 @@ impl<'a> Binder<'a> {
         frontend.lower_ordered_aggregate(self, function, name, scope)
     }
 
+    /// Read the `WINDOW` clause of a query block. A definition may build
+    /// on another.
+    pub fn define_windows(
+        &mut self,
+        definitions: &[sqlparser::ast::NamedWindowDefinition],
+    ) -> Result<(), DbError> {
+        use sqlparser::ast::{NamedWindowDefinition, NamedWindowExpr, WindowSpec as Spec};
+        use trixdb_core::NamedWindowFault as Fault;
+
+        let mut open: Vec<(String, Spec)> = Vec::with_capacity(definitions.len());
+        for NamedWindowDefinition(name, definition) in definitions {
+            let name = self.frontend.normalize_ident(name);
+            if open.iter().any(|(other, _)| *other == name) {
+                return Err(window_fault(Fault::Duplicate, &name));
+            }
+            let spec = match definition {
+                NamedWindowExpr::WindowSpec(spec) => spec.clone(),
+                NamedWindowExpr::NamedWindow(base) => Spec {
+                    window_name: Some(base.clone()),
+                    partition_by: Vec::new(),
+                    order_by: Vec::new(),
+                    window_frame: None,
+                },
+            };
+            open.push((name, spec));
+        }
+        self.named_windows.clear();
+        if !self.config.semantics().windows_refer_ahead {
+            for (name, spec) in open {
+                let complete = self.complete_window(&spec)?.into_owned();
+                self.named_windows.push((name, complete));
+            }
+            return Ok(());
+        }
+        while !open.is_empty() {
+            let waiting: Vec<String> = open.iter().map(|(name, _)| name.clone()).collect();
+            let mut rest = Vec::new();
+            for (name, spec) in open {
+                let base = spec
+                    .window_name
+                    .as_ref()
+                    .map(|base| self.frontend.normalize_ident(base));
+                if base.is_some_and(|base| waiting.contains(&base)) {
+                    rest.push((name, spec));
+                } else {
+                    let complete = self.complete_window(&spec)?.into_owned();
+                    self.named_windows.push((name, complete));
+                }
+            }
+            if rest.len() == waiting.len() {
+                return Err(window_fault(Fault::Circular, &waiting[0]));
+            }
+            open = rest;
+        }
+        Ok(())
+    }
+
+    fn named_window(&self, name: &Ident) -> Result<sqlparser::ast::WindowSpec, DbError> {
+        let name = self.frontend.normalize_ident(name);
+        self.named_windows
+            .iter()
+            .find(|(defined, _)| *defined == name)
+            .map(|(_, spec)| spec.clone())
+            .ok_or_else(|| window_fault(trixdb_core::NamedWindowFault::Undefined, &name))
+    }
+
+    /// `spec` with what it takes from the window it names.
+    fn complete_window<'s>(
+        &self,
+        spec: &'s sqlparser::ast::WindowSpec,
+    ) -> Result<std::borrow::Cow<'s, sqlparser::ast::WindowSpec>, DbError> {
+        use trixdb_core::NamedWindowFault as Fault;
+        let Some(name) = &spec.window_name else {
+            return Ok(std::borrow::Cow::Borrowed(spec));
+        };
+        let base = self.named_window(name)?;
+        let fault = |fault| Err(window_fault(fault, &self.frontend.normalize_ident(name)));
+        if !spec.partition_by.is_empty() {
+            return fault(Fault::Partitioned);
+        }
+        if !spec.order_by.is_empty() && !base.order_by.is_empty() {
+            return fault(Fault::Ordered);
+        }
+        if base.window_frame.is_some() {
+            return fault(Fault::Framed);
+        }
+        Ok(std::borrow::Cow::Owned(sqlparser::ast::WindowSpec {
+            window_name: None,
+            partition_by: base.partition_by,
+            order_by: if spec.order_by.is_empty() {
+                base.order_by
+            } else {
+                spec.order_by.clone()
+            },
+            window_frame: spec.window_frame.clone(),
+        }))
+    }
+
+    /// One bound of a frame. A `RANGE` offset becomes the order key it
+    /// reaches, so that the vendor's own arithmetic decides what it means.
+    fn frame_bound(
+        &mut self,
+        bound: &sqlparser::ast::WindowFrameBound,
+        units: FrameUnits,
+        order: &[sqlparser::ast::OrderByExpr],
+        scope: &Scope,
+    ) -> Result<FrameBound, DbError> {
+        use sqlparser::ast::WindowFrameBound;
+        let invalid =
+            |fault: WindowFrameFault| DbError::Rule(trixdb_core::Rule::WindowFrame(fault));
+        let (offset, preceding) = match bound {
+            WindowFrameBound::CurrentRow => return Ok(FrameBound::CurrentRow),
+            WindowFrameBound::Preceding(None) => return Ok(FrameBound::UnboundedPreceding),
+            WindowFrameBound::Following(None) => return Ok(FrameBound::UnboundedFollowing),
+            WindowFrameBound::Preceding(Some(offset)) => (&**offset, true),
+            WindowFrameBound::Following(Some(offset)) => (&**offset, false),
+        };
+        let constant = match offset {
+            Expr::Interval(interval) => &*interval.value,
+            offset => offset,
+        };
+        // The bounds of successive rows only move forward if the offset is the
+        // same for all of them.
+        let value = self
+            .bind(constant, &Scope::default())?
+            .eval(&trixdb_core::Row::new(Vec::new()))?;
+        if value.is_null() {
+            return Err(invalid(WindowFrameFault::Offset));
+        }
+        let negative = matches!(value_to_i64(&value, "window frame"), Ok(value) if value < 0);
+        if negative {
+            return Err(invalid(WindowFrameFault::Offset));
+        }
+        if units != FrameUnits::Range {
+            let count = u64::try_from(value_to_i64(&value, "window frame")?)
+                .map_err(|_| invalid(WindowFrameFault::Offset))?;
+            return Ok(if preceding {
+                FrameBound::Preceding(count)
+            } else {
+                FrameBound::Following(count)
+            });
+        }
+        let [key] = order else {
+            return Err(invalid(WindowFrameFault::OrderKeys));
+        };
+        let backwards = preceding != (key.options.asc == Some(false));
+        let reached = Expr::BinaryOp {
+            left: Box::new(Expr::Nested(Box::new(key.expr.clone()))),
+            op: if backwards {
+                BinaryOperator::Minus
+            } else {
+                BinaryOperator::Plus
+            },
+            right: Box::new(match offset {
+                Expr::Interval(_) => offset.clone(),
+                offset => Expr::Nested(Box::new(offset.clone())),
+            }),
+        };
+        let key_type = self.bind(&key.expr, scope)?.data_type();
+        if !(key_type.is_temporal()
+            || key_type == DataType::Int64
+            || key_type.is_float()
+            || key_type.is_decimal())
+        {
+            return Err(invalid(WindowFrameFault::OrderKeyType));
+        }
+        Ok(FrameBound::Key(Box::new(self.bind(&reached, scope)?)))
+    }
+
     /// Bind `f(args) OVER (...)`: the call is recorded and replaced by the
     /// column the window operator appends for it.
     fn bind_window(
@@ -1295,26 +1678,40 @@ impl<'a> Binder<'a> {
         use sqlparser::ast::{WindowFrameBound, WindowFrameUnits, WindowType};
 
         let Some((base, mut windows)) = self.windows.take() else {
-            return Err(DbError::Rule(trixdb_core::Rule::WindowNotAllowed));
-        };
-        let WindowType::WindowSpec(spec) = over else {
-            return Err(DbError::Unsupported(
-                "named windows are not supported".into(),
-            ));
-        };
-        if function.null_treatment.is_some()
-            || function.filter.is_some()
-            || spec.window_name.is_some()
-        {
-            return Err(DbError::Unsupported(format!(
-                "{name} OVER with NULL treatment, FILTER or a named window is not supported"
+            return Err(DbError::Rule(trixdb_core::Rule::WindowNotAllowed(
+                name.to_string(),
             )));
+        };
+        let spec = match over {
+            WindowType::NamedWindow(name) => std::borrow::Cow::Owned(self.named_window(name)?),
+            WindowType::WindowSpec(spec) => self.complete_window(spec)?,
+        };
+        let spec = &*spec;
+        let semantics = self.config.semantics();
+        if function.filter.is_some() {
+            return Err(DbError::Unsupported(
+                "FILTER with OVER is not supported".into(),
+            ));
         }
+        let ignore_nulls = match &function.null_treatment {
+            Some(sqlparser::ast::NullTreatment::IgnoreNulls) => {
+                if !semantics.extended_windows {
+                    return Err(DbError::Unsupported("IGNORE NULLS".into()));
+                }
+                true
+            }
+            _ => false,
+        };
         let distinct = matches!(
             &function.args,
             FunctionArguments::List(list)
                 if matches!(list.duplicate_treatment, Some(sqlparser::ast::DuplicateTreatment::Distinct))
         );
+        if distinct && !semantics.extended_windows {
+            return Err(DbError::Unsupported(
+                "<window function>(DISTINCT ..)".into(),
+            ));
+        }
         // Windows do not nest: `self.windows` stays taken while the operands
         // bind, so an inner OVER fails above.
         let wildcard = function_arg_is_wildcard(function);
@@ -1351,53 +1748,56 @@ impl<'a> Binder<'a> {
             .collect::<Result<Vec<_>, DbError>>()?;
 
         let invalid =
-            |message: &str| DbError::Rule(trixdb_core::Rule::WindowFrame(message.to_string()));
+            |fault: WindowFrameFault| DbError::Rule(trixdb_core::Rule::WindowFrame(fault));
         let frame = match &spec.window_frame {
             None => None,
-            Some(_) if order.is_empty() => return Err(invalid("a window frame requires ORDER BY")),
+            Some(_) if order.is_empty() && semantics.windows_need_order => {
+                return Err(invalid(WindowFrameFault::Unordered));
+            }
             Some(frame) => {
-                let rows = match frame.units {
-                    WindowFrameUnits::Rows => true,
-                    WindowFrameUnits::Range => false,
+                let units = match frame.units {
+                    WindowFrameUnits::Rows => FrameUnits::Rows,
+                    WindowFrameUnits::Range => FrameUnits::Range,
+                    WindowFrameUnits::Groups if semantics.extended_windows => FrameUnits::Groups,
                     WindowFrameUnits::Groups => {
-                        return Err(DbError::Unsupported(
-                            "GROUPS frames are not supported".into(),
-                        ));
+                        return Err(DbError::Unsupported("GROUPS".into()));
                     }
                 };
-                let mut bound = |b: &WindowFrameBound| -> Result<FrameBound, DbError> {
-                    let mut count = |e: &Expr| -> Result<u64, DbError> {
-                        if !rows {
-                            return Err(DbError::Unsupported(
-                                "RANGE frames with offsets are not supported".into(),
-                            ));
-                        }
-                        let value = self
-                            .bind(e, &Scope::default())?
-                            .eval(&trixdb_core::Row::new(Vec::new()))?;
-                        u64::try_from(value_to_i64(&value, "window frame")?)
-                            .map_err(|_| invalid("frame offset must not be negative"))
-                    };
-                    Ok(match b {
-                        WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
-                        WindowFrameBound::Preceding(None) => FrameBound::UnboundedPreceding,
-                        WindowFrameBound::Following(None) => FrameBound::UnboundedFollowing,
-                        WindowFrameBound::Preceding(Some(e)) => FrameBound::Preceding(count(e)?),
-                        WindowFrameBound::Following(Some(e)) => FrameBound::Following(count(e)?),
-                    })
+                let current = WindowFrameBound::CurrentRow;
+                let end = frame.end_bound.as_ref().unwrap_or(&current);
+                // The places a bound can name, in frame order.
+                let place = |bound: &WindowFrameBound| match bound {
+                    WindowFrameBound::Preceding(None) => -2,
+                    WindowFrameBound::Preceding(Some(_)) => -1,
+                    WindowFrameBound::CurrentRow => 0,
+                    WindowFrameBound::Following(Some(_)) => 1,
+                    WindowFrameBound::Following(None) => 2,
                 };
-                let start = bound(&frame.start_bound)?;
-                let end = match &frame.end_bound {
-                    Some(end) => bound(end)?,
-                    None => FrameBound::CurrentRow,
-                };
-                Some(WindowFrame { rows, start, end })
+                if frame.end_bound.is_none()
+                    && matches!(frame.start_bound, WindowFrameBound::Following(_))
+                {
+                    return Err(invalid(WindowFrameFault::LoneFollowing));
+                }
+                if matches!(frame.start_bound, WindowFrameBound::Following(None)) {
+                    return Err(invalid(WindowFrameFault::StartsAtEnd));
+                }
+                if matches!(end, WindowFrameBound::Preceding(None)) {
+                    return Err(invalid(WindowFrameFault::EndsAtStart));
+                }
+                if place(&frame.start_bound) > place(end) {
+                    return Err(invalid(WindowFrameFault::Reversed));
+                }
+                Some(WindowFrame {
+                    units,
+                    start: self.frame_bound(&frame.start_bound, units, &spec.order_by, scope)?,
+                    end: self.frame_bound(end, units, &spec.order_by, scope)?,
+                })
             }
         };
 
         if let Some(aggregate) = ordered {
             if !order.is_empty() || frame.is_some() {
-                return Err(invalid("ORDER BY is not allowed in this OVER clause"));
+                return Err(DbError::Rule(trixdb_core::Rule::WindowOrderNotAllowed));
             }
             let data_type = BoundExpr::aggregate(aggregate.clone()).data_type();
             let index = base + windows.len();
@@ -1407,6 +1807,7 @@ impl<'a> Binder<'a> {
                 partition,
                 order,
                 frame,
+                ignore_nulls,
                 data_type: data_type.clone(),
             });
             self.windows = Some((base, windows));
@@ -1436,7 +1837,7 @@ impl<'a> Binder<'a> {
             }
             Some((def, Builtin::Window(kind))) => {
                 arity(def.signature().accepts_count(args.len()))?;
-                if kind.needs_order() && order.is_empty() {
+                if semantics.windows_need_order && kind.needs_order() && order.is_empty() {
                     return Err(DbError::Rule(trixdb_core::Rule::WindowRequiresOrder(
                         name.to_string(),
                     )));
@@ -1459,6 +1860,7 @@ impl<'a> Binder<'a> {
             partition,
             order,
             frame,
+            ignore_nulls,
             data_type: data_type.clone(),
         });
         self.windows = Some((base, windows));

@@ -54,7 +54,10 @@ pub(crate) fn access_plan(
                 plan.relation(source, Action::Select)?;
             }
         }
-        None => plan.statement(&parsed.statement)?,
+        None => match parsed.command.as_deref() {
+            Some(command) => plan.mysql_command(command),
+            None => plan.statement(&parsed.statement)?,
+        },
     }
     Ok(plan.requirements)
 }
@@ -77,7 +80,7 @@ fn called_units<V: Visit>(
     catalog: &CatalogState,
     config: &dyn BindConfig,
 ) -> Vec<(String, String)> {
-    trixdb_dialect_oracle::routine::called_units(
+    crate::routine::called_units(
         tree,
         catalog,
         config.dialect(),
@@ -390,6 +393,36 @@ impl Plan<'_> {
     }
 }
 
+impl Plan<'_> {
+    fn mysql_command(&mut self, command: &trixdb_dialect_mysql::command::MysqlCommand) {
+        use trixdb_dialect_mysql::command::MysqlCommand;
+        let schema_of = |name: &[String]| match name {
+            [schema, _] => schema.to_uppercase(),
+            _ => self.config.schema().to_string(),
+        };
+        let requirement = match command {
+            MysqlCommand::CreateUnit(definition) | MysqlCommand::AlterEvent(definition) => {
+                let (own, any, _) = unit_privileges(definition.kind);
+                let schema = schema_of(&definition.name);
+                AccessRequirement::CreateUnit {
+                    table_schema: (definition.kind == ProgramUnitKind::Trigger)
+                        .then(|| schema.clone()),
+                    schema,
+                    own,
+                    any,
+                }
+            }
+            MysqlCommand::AlterRoutine { kind, name, .. }
+            | MysqlCommand::DropUnit { kind, name, .. }
+            | MysqlCommand::ShowCreateUnit { kind, name } => AccessRequirement::Owner {
+                schema: schema_of(name),
+                any: unit_privileges(*kind).2,
+            },
+        };
+        self.require(requirement);
+    }
+}
+
 /// The system privileges that create a program unit in the user's own schema,
 /// create one anywhere, and drop one anywhere.
 fn unit_privileges(kind: ProgramUnitKind) -> (&'static str, &'static str, &'static str) {
@@ -403,6 +436,13 @@ fn unit_privileges(kind: ProgramUnitKind) -> (&'static str, &'static str, &'stat
             "DROP ANY PROCEDURE",
         ),
         ProgramUnitKind::Trigger => ("CREATE TRIGGER", "CREATE ANY TRIGGER", "DROP ANY TRIGGER"),
+        // An event is stored code without parameters; no privilege of its own
+        // exists in the shared set.
+        ProgramUnitKind::Event => (
+            "CREATE PROCEDURE",
+            "CREATE ANY PROCEDURE",
+            "DROP ANY PROCEDURE",
+        ),
     }
 }
 

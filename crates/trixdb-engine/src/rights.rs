@@ -483,6 +483,8 @@ type SpanOf = Arc<dyn Compiler>;
 pub struct FunctionOutput {
     written: Mutex<Vec<OutputBuffer>>,
     origin: Mutex<Vec<DefinitionFrame>>,
+    /// The functions running now whose language forbids recursion.
+    running: Mutex<Vec<(String, String)>>,
     /// Reads positions in stored text; absent where no session is behind the
     /// context.
     compiler: Option<SpanOf>,
@@ -494,6 +496,30 @@ impl FunctionOutput {
             compiler: Some(compiler),
             ..Self::default()
         })
+    }
+
+    /// Run `call` as the one activation of the unit.
+    pub fn once<T>(
+        &self,
+        unit: &UnitIdentity,
+        call: impl FnOnce() -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        struct Running<'a>(&'a Mutex<Vec<(String, String)>>);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            }
+        }
+        let name = (unit.owner.clone(), unit.name.clone());
+        {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if running.contains(&name) {
+                return Err(DbError::Rule(Rule::RecursiveFunction));
+            }
+            running.push(name);
+        }
+        let _running = Running(&self.running);
+        call()
     }
 
     pub fn note_origin(&self, frame: DefinitionFrame) {
@@ -685,11 +711,16 @@ pub fn concrete_plan_rights(
 /// here, so the schema they resolve names in always follows the frame.
 pub struct Frames {
     stack: Vec<Arc<RightsContext>>,
+    /// Owner and name of each entered unit.
+    units: Vec<(String, String)>,
 }
 
 impl Frames {
     pub fn new(first: Arc<RightsContext>) -> Self {
-        Self { stack: vec![first] }
+        Self {
+            stack: vec![first],
+            units: Vec::new(),
+        }
     }
 
     pub fn current(&self) -> &Arc<RightsContext> {
@@ -701,13 +732,23 @@ impl Frames {
     pub fn enter(&mut self, unit: &UnitIdentity) -> Result<(), DbError> {
         let next = self.current().enter(unit)?;
         self.stack.push(next);
+        self.units.push((unit.owner.clone(), unit.name.clone()));
         Ok(())
+    }
+
+    /// How many calls of `unit` are running.
+    pub fn depth(&self, unit: &UnitIdentity) -> usize {
+        self.units
+            .iter()
+            .filter(|(owner, name)| *owner == unit.owner && *name == unit.name)
+            .count()
     }
 
     /// Leave the innermost unit. The statement's own frame stays.
     pub fn leave(&mut self) {
         if self.stack.len() > 1 {
             self.stack.pop();
+            self.units.pop();
         }
     }
 

@@ -10,16 +10,19 @@
 //! The referential actions on them are ordinary writes and are applied by the
 //! statement's mutation pipeline (`dml.rs`), so they fire the child's triggers.
 //!
-//! A child insert and a parent delete write no common physical key, so their
-//! race is carried by commit-time signal keys (see
-//! [`trixdb_storage::SIGNAL_CHECK`]).
+//! A child insert and a parent delete write no common physical key. Both lock
+//! the parent key as such, the child shared and the delete exclusively, and
+//! hold it to the end of their transactions: the second waits, then sees by
+//! the first one's signal that it must look again.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use trixdb_compiler_port::{Compiler, DefinitionNotes};
 
 use trixdb_core::{DbError, ForeignKeyRef, Row, Value};
-use trixdb_storage::{FrozenReadView, SIGNAL_CHECK, SIGNAL_PUBLISH, Transaction, key_codec};
+use trixdb_storage::{
+    FrozenReadView, LOGICAL_LOCK, LockMode, LockWait, SIGNAL_PUBLISH, Transaction, key_codec,
+};
 
 use crate::catalog::{CatalogState, ForeignKeyDef, TableDef};
 use trixdb_core::cancel::Cancel;
@@ -113,6 +116,29 @@ fn signal(namespace: u8, parent: &TableDef, bytes: &[u8]) -> Vec<u8> {
     }
     key.extend_from_slice(bytes);
     key
+}
+
+/// Hold the parent key `bytes` and publish `does` when this transaction
+/// commits. A statement whose snapshot is older than a commit that did
+/// `races` is overtaken.
+fn hold_parent_key(
+    txn: &mut Transaction,
+    parent: &TableDef,
+    bytes: &[u8],
+    mode: LockMode,
+    does: u8,
+    races: u8,
+) -> Result<(), DbError> {
+    let wait = LockWait::Wait(txn.lock_wait());
+    txn.lock_key((LOGICAL_LOCK, signal(b'F', parent, bytes)), mode, wait)?;
+    if txn.signalled(&signal(races, parent, bytes)) {
+        txn.mark_overtaken();
+        return Err(DbError::SerializationConflict);
+    }
+    txn.context_mut()
+        .conflict_keys
+        .push((SIGNAL_PUBLISH, signal(does, parent, bytes)));
+    Ok(())
 }
 
 fn parent_exists(
@@ -380,22 +406,26 @@ fn verify_parents(
             if !seen.insert(bytes.clone()) {
                 continue;
             }
+            hold_parent_key(
+                txn,
+                &parent,
+                &bytes,
+                LockMode::Shared,
+                CHILD_ADDED,
+                PARENT_REMOVED,
+            )?;
             if !parent_exists(txn, &parent, &key.parent_columns, &values)? {
                 return Err(DbError::ForeignKeyParentMissing(fk_ref(
                     table, &parent, key,
                 )));
             }
-            let conflicts = &mut txn.context_mut().conflict_keys;
-            conflicts.push((SIGNAL_CHECK, signal(PARENT_REMOVED, &parent, &bytes)));
-            conflicts.push((SIGNAL_PUBLISH, signal(CHILD_ADDED, &parent, &bytes)));
         }
     }
     Ok(())
 }
 
 /// The rows of `child` that reference, through `key`, a parent key `rows` held
-/// and no longer exists. Registers the commit-time signals that make a
-/// concurrent child insert conflict with the removal.
+/// and no longer exists. The key stays locked against new children.
 pub fn orphaned_rows(
     txn: &mut Transaction,
     catalog: &CatalogState,
@@ -414,9 +444,14 @@ pub fn orphaned_rows(
         };
         // The statement may have re-inserted the key or left it unchanged.
         if !parent_exists(txn, parent, &key.parent_columns, &values)? {
-            let conflicts = &mut txn.context_mut().conflict_keys;
-            conflicts.push((SIGNAL_CHECK, signal(CHILD_ADDED, parent, &bytes)));
-            conflicts.push((SIGNAL_PUBLISH, signal(PARENT_REMOVED, parent, &bytes)));
+            hold_parent_key(
+                txn,
+                parent,
+                &bytes,
+                LockMode::Exclusive,
+                PARENT_REMOVED,
+                CHILD_ADDED,
+            )?;
             gone.insert(bytes);
         }
     }

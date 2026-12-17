@@ -1442,20 +1442,22 @@ fn encode_terminated_bytes(bytes: &[u8], out: &mut Vec<u8>) {
 /// encoding (the sign byte becomes `0x3F`).
 fn encode_decimal_order_into(value: &Decimal, out: &mut Vec<u8>) {
     let (negative, mut coefficient, power) = value.parts();
-    if coefficient == 0 {
+    if coefficient.is_zero() {
         out.push(0x80);
         return;
     }
     let start = out.len();
     let mut digits = [0u8; 40];
     let mut len = 0usize;
-    // Extract right to left; small coefficients use native division.
-    while coefficient > u128::from(u64::MAX) {
-        digits[39 - len] = (coefficient % 10) as u8;
-        coefficient /= 10;
+    // Extract right to left, in the narrowest division that holds the rest.
+    while coefficient
+        .native()
+        .is_none_or(|rest| rest > u128::from(u64::MAX))
+    {
+        digits[39 - len] = coefficient.div_rem_small(10) as u8;
         len += 1;
     }
-    let mut low = coefficient as u64;
+    let mut low = coefficient.native().unwrap_or_default() as u64;
     while low > 0 {
         digits[39 - len] = (low % 10) as u8;
         low /= 10;

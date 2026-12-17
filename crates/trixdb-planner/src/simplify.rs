@@ -13,10 +13,7 @@ use crate::properties::unique_keys;
 
 pub fn optimize_logical<P: PlanPayload>(mut query: LogicalQuery<P>) -> LogicalQuery<P> {
     query.body = Box::new(optimize_node(*query.body));
-    // A locking read over DISTINCT is refused, which removing it would hide.
-    if query.locks.is_none() {
-        query.body = Box::new(drop_redundant_distinct(*query.body));
-    }
+    query.body = Box::new(drop_redundant_distinct(*query.body));
     query.deferred_projection = query
         .deferred_projection
         .map(|exprs| exprs.into_iter().map(fold_constants).collect());
@@ -97,6 +94,7 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             right,
             join_type,
             predicate,
+            subqueries,
             coalesce_pairs,
             left_width,
             right_width,
@@ -114,6 +112,7 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
                 right: Box::new(optimize_node(*right)),
                 join_type,
                 predicate: predicate.map(fold_constants),
+                subqueries,
                 coalesce_pairs,
                 left_width,
                 right_width,
@@ -157,11 +156,16 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
                 has_rownum,
             }
         }
+        LogicalPlan::LockRows { input, targets } => LogicalPlan::LockRows {
+            input: Box::new(optimize_node(*input)),
+            targets,
+        },
         LogicalPlan::Aggregate {
             input,
             input_width,
             group_exprs,
             specs,
+            subqueries,
             output_exprs,
             having,
             physical_schema,
@@ -171,6 +175,7 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             input_width,
             group_exprs: group_exprs.into_iter().map(fold_constants).collect(),
             specs,
+            subqueries,
             output_exprs: output_exprs.into_iter().map(fold_constants).collect(),
             having: having.map(fold_constants),
             physical_schema,

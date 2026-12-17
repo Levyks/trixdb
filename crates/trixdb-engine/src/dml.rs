@@ -1,7 +1,9 @@
 //! INSERT, UPDATE, and DELETE execution.
 
 use trixdb_compiler_port::frame::Frame;
-use trixdb_compiler_port::{BindConfig, BindInputs, ColumnDefault, Compiler, DefinitionNotes};
+use trixdb_compiler_port::{
+    BindConfig, BindInputs, ColumnDefault, Compiler, DefinitionNotes, RowFire,
+};
 use trixdb_core::{ColumnMeta, DbError, NotNullColumn, Row, Value};
 use trixdb_storage::FrozenReadView;
 use trixdb_storage::key_codec;
@@ -353,6 +355,8 @@ pub struct TableWriter<'a> {
     target: CompiledTarget,
     /// New images awaiting their statement-level uniqueness check.
     deferred: Option<Vec<DeferredImage>>,
+    /// A foreign key action makes the changes.
+    cascaded: bool,
 }
 
 /// What writing one table takes that binding produces, reusable while the
@@ -418,6 +422,7 @@ impl<'a> TableWriter<'a> {
             table: std::sync::Arc::clone(&target.table),
             target,
             deferred: None,
+            cascaded: false,
         })
     }
 
@@ -496,14 +501,19 @@ impl<'a> TableWriter<'a> {
         &self,
         txn: &mut Transaction,
         row: &mut Vec<Value>,
+        generated: Option<usize>,
     ) -> Result<(), DbError> {
         if let Some(triggers) = &self.triggers {
             triggers.row(
                 txn,
                 &self.table,
-                TriggerTiming::Before,
-                TriggerEvent::Insert,
-                &[],
+                RowFire {
+                    timing: TriggerTiming::Before,
+                    event: TriggerEvent::Insert,
+                    changed: &[],
+                    generated,
+                    cascaded: self.cascaded,
+                },
                 None,
                 Some(&mut *row),
             )?;
@@ -538,9 +548,13 @@ impl<'a> TableWriter<'a> {
             triggers.row(
                 txn,
                 &self.table,
-                TriggerTiming::After,
-                TriggerEvent::Insert,
-                &[],
+                RowFire {
+                    timing: TriggerTiming::After,
+                    event: TriggerEvent::Insert,
+                    changed: &[],
+                    generated: None,
+                    cascaded: self.cascaded,
+                },
                 None,
                 Some(&mut image),
             )?;
@@ -606,9 +620,13 @@ impl<'a> TableWriter<'a> {
             triggers.row(
                 txn,
                 &self.table,
-                TriggerTiming::Before,
-                TriggerEvent::Update,
-                assigned,
+                RowFire {
+                    timing: TriggerTiming::Before,
+                    event: TriggerEvent::Update,
+                    changed: assigned,
+                    generated: None,
+                    cascaded: self.cascaded,
+                },
                 Some(old),
                 Some(&mut new),
             )?;
@@ -643,9 +661,13 @@ impl<'a> TableWriter<'a> {
             triggers.row(
                 txn,
                 &self.table,
-                TriggerTiming::After,
-                TriggerEvent::Update,
-                assigned,
+                RowFire {
+                    timing: TriggerTiming::After,
+                    event: TriggerEvent::Update,
+                    changed: assigned,
+                    generated: None,
+                    cascaded: self.cascaded,
+                },
                 Some(old),
                 Some(&mut image),
             )?;
@@ -664,9 +686,13 @@ impl<'a> TableWriter<'a> {
             triggers.row(
                 txn,
                 &self.table,
-                TriggerTiming::Before,
-                TriggerEvent::Delete,
-                &[],
+                RowFire {
+                    timing: TriggerTiming::Before,
+                    event: TriggerEvent::Delete,
+                    changed: &[],
+                    generated: None,
+                    cascaded: self.cascaded,
+                },
                 Some(old),
                 None,
             )?;
@@ -683,9 +709,13 @@ impl<'a> TableWriter<'a> {
             triggers.row(
                 txn,
                 &self.table,
-                TriggerTiming::After,
-                TriggerEvent::Delete,
-                &[],
+                RowFire {
+                    timing: TriggerTiming::After,
+                    event: TriggerEvent::Delete,
+                    changed: &[],
+                    generated: None,
+                    cascaded: self.cascaded,
+                },
                 Some(old),
                 None,
             )?;
@@ -783,6 +813,7 @@ fn apply_referential_actions<'a>(
                 DeleteRule::SetNull => (TriggerEvent::Update, &key.columns),
             };
             let mut writer = TableWriter::new(env, std::sync::Arc::clone(&child))?;
+            writer.cascaded = true;
             writer.before_statement(txn, event, changed)?;
             for row in matches {
                 env.cancel.check()?;
@@ -828,10 +859,11 @@ pub fn acquire_dml_row_lock(
     retry_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), DbError> {
     let key_owned = key.to_vec();
+    let wait = trixdb_storage::LockWait::Wait(txn.lock_wait());
     txn.lock_key(
         (partition, key_owned.clone()),
         trixdb_storage::LockMode::Exclusive,
-        trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
+        wait,
     )?;
     if storage.current_seq() <= snapshot_seq {
         return Ok(());
@@ -1049,7 +1081,7 @@ pub fn insert_tracked(
         };
         let mut row = program.prepare_row(storage, catalog, &input, rowid, sequence_currval)?;
         writer.observe_sequences(sequence_currval);
-        writer.before_insert(txn, &mut row)?;
+        writer.before_insert(txn, &mut row, sequence_currval.generated_column())?;
         if let Some(upsert) = &upsert {
             let partition =
                 find_or_create_partition(txn, storage, catalog, live_catalog, &table, &row)?;
@@ -2239,7 +2271,7 @@ pub fn merge_tracked(
                     sequence_currval,
                 )?;
                 writer.observe_sequences(sequence_currval);
-                writer.before_insert(txn, &mut new_row)?;
+                writer.before_insert(txn, &mut new_row, sequence_currval.generated_column())?;
                 writer.insert(txn, env, &new_row)?;
                 program.report_stored(&new_row, sequence_currval)?;
                 if let Some(out) = returned {
@@ -2433,7 +2465,7 @@ fn emit_multi_into_row<'a>(
         .get_mut(&table.id)
         .expect("opened before the first row");
     writer.observe_sequences(sequence_currval);
-    writer.before_insert(txn, &mut new_row)?;
+    writer.before_insert(txn, &mut new_row, sequence_currval.generated_column())?;
     writer.insert(txn, env, &new_row)?;
     target.program.report_stored(&new_row, sequence_currval)?;
     *counts_by_table.entry(table.id).or_insert(0) += 1;

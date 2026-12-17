@@ -366,7 +366,7 @@ fn a_concurrent_unique_value_is_refused_not_duplicated() {
 }
 
 #[test]
-fn a_parent_removed_after_the_child_was_checked_still_fails_the_commit() {
+fn a_parent_cannot_go_while_a_checked_child_is_uncommitted() {
     let engine = Engine::in_memory().unwrap();
     let mut setup = engine.session(SessionConfig::oracle());
     for sql in [
@@ -379,11 +379,19 @@ fn a_parent_removed_after_the_child_was_checked_still_fails_the_commit() {
     }
     let mut child = engine.session(SessionConfig::oracle());
     child.execute("INSERT INTO c VALUES (1, 1)", &[]).unwrap();
-    setup.execute("DELETE FROM p", &[]).unwrap();
-    setup.commit().unwrap();
-    // A later statement takes a newer snapshot; the check must not move with it.
-    assert_eq!(val_i64(&mut child, "SELECT COUNT(*) FROM p"), 0);
-    assert!(child.commit().is_err());
+    // Oracle and MySQL both make the delete wait for the child's transaction
+    // and then refuse it (ORA-02292, 1451). The child never fails at COMMIT.
+    assert!(matches!(
+        setup.execute("DELETE FROM p", &[]),
+        Err(DbError::LockWaitTimeout)
+    ));
+    setup.rollback().unwrap();
+    assert_eq!(val_i64(&mut child, "SELECT COUNT(*) FROM p"), 1);
+    child.commit().unwrap();
+    assert!(matches!(
+        setup.execute("DELETE FROM p", &[]),
+        Err(DbError::ForeignKeyChildExists(_))
+    ));
 }
 
 use trixdb_sql::EngineExt as _;

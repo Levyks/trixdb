@@ -140,6 +140,10 @@ pub enum DbError {
     /// statements and system variables).
     #[error("{message}")]
     Mysql { code: u16, message: String },
+    /// A condition stored code raised itself, with the state, number and text
+    /// its author chose.
+    #[error("{}", .0.message)]
+    Raised(Box<RaisedCondition>),
 
     /// A child row names a parent key that does not exist.
     #[error("foreign key {} violated: parent key not found", .0.constraint)]
@@ -190,9 +194,12 @@ pub enum DbError {
     /// A value cannot be converted to, or is not valid as, a temporal value.
     #[error("{}", temporal_text(.fault, .text))]
     InvalidTemporal { fault: TemporalFault, text: String },
-    /// A window or bucketing function was given a non-positive bucket count.
-    #[error("window bucket count must be positive")]
-    InvalidBucketCount { requested: i64 },
+    /// A window function was given a count or position below one.
+    #[error("{function} takes a positive argument, got {requested}")]
+    WindowArgument {
+        function: &'static str,
+        requested: i64,
+    },
     /// A row supplies a different number of values than its target columns.
     #[error("column count does not match value count (found {found}, expected {expected})")]
     ColumnCountMismatch { found: usize, expected: usize },
@@ -296,9 +303,113 @@ pub enum DbError {
     Function(FunctionFault),
 }
 
+/// What `SIGNAL` and `RESIGNAL` raise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaisedCondition {
+    pub code: u32,
+    /// Five-character SQLSTATE.
+    pub state: String,
+    pub message: String,
+    /// The other condition information items that were set.
+    pub items: Vec<(&'static str, String)>,
+}
+
+/// What is wrong with a datetime, its format model or an interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatetimeFault {
+    Year,
+    Month,
+    Day,
+    DayOfMonth,
+    DayOfYear,
+    Julian,
+    DayOfWeek,
+    WeekdayConflict,
+    Hour12,
+    Hour24,
+    Minute,
+    Second,
+    SecondOfDay,
+    Meridian,
+    Era,
+    MeridianWithHour24,
+    EraWithSignedYear,
+    ElementTwice,
+    YearTwice,
+    HourTwice,
+    MonthTwice,
+    OutputOnly,
+    Model,
+    TextLeft,
+    TooShort,
+    NonNumeric,
+    Literal,
+    NumericLength,
+    Interval,
+    ZoneHour,
+    ZoneMinute,
+    NewTimeZone,
+    ExtractField,
+}
+
+impl std::fmt::Display for DatetimeFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Year => "(full) year must be between -4713 and +9999, and not be 0",
+            Self::Month => "not a valid month",
+            Self::Day => "day of month must be between 1 and last day of month",
+            Self::DayOfMonth => "date not valid for month specified",
+            Self::DayOfYear => "day of year must be between 1 and 365 (366 for leap year)",
+            Self::Julian => "julian date must be between 1 and 5373484",
+            Self::DayOfWeek => "not a valid day of the week",
+            Self::WeekdayConflict => "day of week conflicts with Julian date",
+            Self::Hour12 => "hour must be between 1 and 12",
+            Self::Hour24 => "hour must be between 0 and 23",
+            Self::Minute => "minutes must be between 0 and 59",
+            Self::Second => "seconds must be between 0 and 59",
+            Self::SecondOfDay => "seconds in day must be between 0 and 86399",
+            Self::Meridian => "AM/A.M. or PM/P.M. required",
+            Self::Era => "BC/B.C. or AD/A.D. required",
+            Self::MeridianWithHour24 => "'HH24' precludes use of meridian indicator",
+            Self::EraWithSignedYear => "signed year precludes use of BC/AD",
+            Self::ElementTwice => "format code appears twice",
+            Self::YearTwice => "year may only be specified once",
+            Self::HourTwice => "hour may only be specified once",
+            Self::MonthTwice => "month may only be specified once",
+            Self::OutputOnly => "format code cannot appear in date input format",
+            Self::Model => "date format not recognized",
+            Self::TextLeft => "date format picture ends before converting entire input string",
+            Self::TooShort => "input value not long enough for date format",
+            Self::NonNumeric => "a non-numeric character was found where a numeric was expected",
+            Self::Literal => "literal does not match format string",
+            Self::NumericLength => "the numeric value does not match the length of the format item",
+            Self::Interval => "the interval is invalid",
+            Self::ZoneHour => "time zone hour must be between -15 and 15",
+            Self::ZoneMinute => "time zone minute must be between -59 and 59",
+            Self::NewTimeZone => "not a valid time zone",
+            Self::ExtractField => "invalid extract field for extract source",
+        })
+    }
+}
+
 /// Why a built-in value function failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionFault {
+    /// A datetime, its model or an interval.
+    Datetime(DatetimeFault),
+    /// The argument's value lies outside the function's domain.
+    ArgumentValue(String),
+    RegexBracket,
+    RegexReference,
+    RegexRange,
+    RegexClass,
+    RegexCollation,
+    RegexInterval,
+    RegexTooLong,
+    UnicodeEscape,
+    HashMethod,
+    NlsParameter,
+    BucketCount,
     IllegalArgument,
     NotDayOfWeek,
     YearOutOfRange,
@@ -326,6 +437,23 @@ pub enum FunctionFault {
 impl std::fmt::Display for FunctionFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Datetime(fault) => fault.fmt(f),
+            Self::ArgumentValue(value) => write!(f, "argument '{value}' is out of range"),
+            Self::RegexBracket => f.write_str("unmatched bracket in regular expression"),
+            Self::RegexReference => f.write_str("invalid back reference in regular expression"),
+            Self::RegexRange => f.write_str("invalid range in regular expression"),
+            Self::RegexClass => f.write_str("invalid character class in regular expression"),
+            Self::RegexCollation => f.write_str("invalid collation class in regular expression"),
+            Self::RegexInterval => f.write_str("invalid interval value in regular expression"),
+            Self::RegexTooLong => f.write_str("regular expression too long"),
+            Self::UnicodeEscape => {
+                f.write_str("'\\' must be followed by four hexadecimal characters or another '\\'")
+            }
+            Self::HashMethod => f.write_str("invalid argument for STANDARD_HASH function"),
+            Self::NlsParameter => f.write_str("invalid NLS parameter string used in SQL function"),
+            Self::BucketCount => {
+                f.write_str("the number of buckets of WIDTH_BUCKET is NULL or invalid")
+            }
             Self::IllegalArgument => f.write_str("illegal argument for function"),
             Self::NotDayOfWeek => f.write_str("not a valid day of the week"),
             Self::YearOutOfRange => f.write_str("(full) year must be between -4713 and +9999"),
@@ -411,11 +539,51 @@ pub enum WriteKind {
     Update,
 }
 
+/// What is wrong with a window frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameFault {
+    Unordered,
+    OrderKeys,
+    OrderKeyType,
+    Offset,
+    Reversed,
+    StartsAtEnd,
+    EndsAtStart,
+    LoneFollowing,
+}
+
+/// What is wrong with a reference to a named window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedWindowFault {
+    Undefined,
+    Circular,
+    Duplicate,
+    Partitioned,
+    Framed,
+    Ordered,
+}
+
 /// A rule of a SQL language violated by a statement. Structured so that no
 /// shared module chooses a vendor number; each renderer decides how (and
 /// whether) its language reports the rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
+    /// The statement cannot be prepared by name.
+    NotPreparable,
+    /// `EXECUTE` or `DEALLOCATE` named no prepared statement.
+    UnknownPreparedStatement {
+        name: String,
+        verb: &'static str,
+    },
+    /// A system variable cannot take the value it was given.
+    WrongVariableValue {
+        name: String,
+        value: String,
+    },
+    /// A stored function or trigger called itself.
+    RecursiveFunction,
+    /// `EXECUTE` supplied another number of values than the statement takes.
+    ExecuteArguments,
     CheckSubquery,
     CheckSystemVariable,
     CheckOtherColumn,
@@ -436,6 +604,8 @@ pub enum Rule {
     DuplicateWithName,
     /// A recursive `WITH` query reached a row it had already expanded.
     RecursiveCycle,
+    /// A recursion that ran longer than the session allows.
+    RecursionTooDeep(u64),
     RecursiveWithoutUnionAll,
     RecursiveWithoutAnchor,
     RecursiveColumnCount,
@@ -452,7 +622,18 @@ pub enum Rule {
     DropUserNeedsCascade(String),
     SysConnectByPathArguments,
     SysConnectByPathSeparator,
+    /// `FOR UPDATE` over rows that are not table rows, in the statement itself
+    /// or in a view it reads.
+    LockingRead {
+        in_view: bool,
+    },
+    /// A table named by `FOR UPDATE OF` that the query does not read.
+    LockTableUnknown(String),
+    /// A table two locking clauses name.
+    LockTableRepeated(String),
     SelectNotGrouped,
+    /// A column beside an aggregate in a query without `GROUP BY`.
+    SelectNotSingleGroup,
     HavingNotGrouped,
     AliasColumnCount,
     AmbiguousColumn(String),
@@ -461,9 +642,14 @@ pub enum Rule {
     },
     FunctionArgumentCount(String),
     PercentileFraction(String),
-    WindowNotAllowed,
-    WindowFrame(String),
+    /// The window function, outside a select list or `ORDER BY`.
+    WindowNotAllowed(String),
+    WindowFrame(WindowFrameFault),
+    /// An `OVER` clause with an `ORDER BY` for a function that has its own.
+    WindowOrderNotAllowed,
     WindowRequiresOrder(String),
+    /// A reference to a named window that does not hold, and the name.
+    NamedWindow(NamedWindowFault, String),
     CurrvalBeforeNextval {
         schema: String,
         name: String,
@@ -506,6 +692,15 @@ pub enum Rule {
 impl std::fmt::Display for Rule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotPreparable => f.write_str("this statement cannot be prepared"),
+            Self::UnknownPreparedStatement { name, .. } => {
+                write!(f, "unknown prepared statement {name}")
+            }
+            Self::WrongVariableValue { name, value } => {
+                write!(f, "variable {name} cannot take the value {value}")
+            }
+            Self::RecursiveFunction => f.write_str("a stored function called itself"),
+            Self::ExecuteArguments => f.write_str("wrong number of EXECUTE arguments"),
             Self::CheckSubquery => f.write_str("subquery not allowed here"),
             Self::CheckSystemVariable => f.write_str("date or system variable wrongly specified"),
             Self::CheckOtherColumn => {
@@ -572,6 +767,9 @@ impl std::fmt::Display for Rule {
                 write!(f, "CASCADE must be specified to drop user {user}")
             }
             Self::DuplicateWithName => f.write_str("duplicate name in WITH clause"),
+            Self::RecursionTooDeep(depth) => {
+                write!(f, "recursive query aborted after {depth} iterations")
+            }
             Self::RecursiveCycle => {
                 f.write_str("cycle detected while executing recursive WITH query")
             }
@@ -590,7 +788,19 @@ impl std::fmt::Display for Rule {
             Self::SysConnectByPathSeparator => {
                 f.write_str("the SYS_CONNECT_BY_PATH separator must be a literal")
             }
-            Self::SelectNotGrouped => {
+            Self::LockingRead { in_view: false } => {
+                f.write_str("FOR UPDATE cannot lock grouped, distinct or combined rows")
+            }
+            Self::LockingRead { in_view: true } => {
+                f.write_str("FOR UPDATE cannot lock the rows of this view")
+            }
+            Self::LockTableUnknown(name) => {
+                write!(f, "unresolved table name `{name}` in locking clause")
+            }
+            Self::LockTableRepeated(name) => {
+                write!(f, "table `{name}` appears in multiple locking clauses")
+            }
+            Self::SelectNotGrouped | Self::SelectNotSingleGroup => {
                 f.write_str("SELECT expression must be grouped or wrapped in an aggregate function")
             }
             Self::HavingNotGrouped => {
@@ -608,8 +818,47 @@ impl std::fmt::Display for Rule {
             }
             Self::FunctionArgumentCount(n) => write!(f, "invalid number of arguments to {n}"),
             Self::PercentileFraction(n) => write!(f, "{n} takes a constant between 0 and 1"),
-            Self::WindowNotAllowed => f.write_str("window functions are not allowed here"),
-            Self::WindowFrame(m) => f.write_str(m),
+            Self::WindowNotAllowed(name) => {
+                write!(f, "the window function {name} is not allowed here")
+            }
+            Self::WindowFrame(fault) => f.write_str(match fault {
+                WindowFrameFault::Unordered => "a window frame requires ORDER BY",
+                WindowFrameFault::OrderKeys => {
+                    "RANGE with an offset requires exactly one ORDER BY expression"
+                }
+                WindowFrameFault::OrderKeyType => {
+                    "RANGE with an offset requires a numeric or temporal ORDER BY expression"
+                }
+                WindowFrameFault::Offset => "the frame offset is negative or NULL",
+                WindowFrameFault::Reversed => "the window frame ends before it starts",
+                WindowFrameFault::StartsAtEnd => "a frame cannot start UNBOUNDED FOLLOWING",
+                WindowFrameFault::EndsAtStart => "a frame cannot end UNBOUNDED PRECEDING",
+                WindowFrameFault::LoneFollowing => {
+                    "a frame that starts FOLLOWING needs BETWEEN and an end"
+                }
+            }),
+            Self::WindowOrderNotAllowed => {
+                f.write_str("ORDER BY is not allowed in this OVER clause")
+            }
+            Self::NamedWindow(fault, name) => match fault {
+                NamedWindowFault::Undefined => write!(f, "window `{name}` is not defined"),
+                NamedWindowFault::Circular => {
+                    write!(f, "window `{name}` is defined in terms of itself")
+                }
+                NamedWindowFault::Duplicate => write!(f, "window `{name}` is defined twice"),
+                NamedWindowFault::Partitioned => {
+                    write!(f, "a window based on `{name}` cannot define partitioning")
+                }
+                NamedWindowFault::Framed => {
+                    write!(
+                        f,
+                        "window `{name}` has a frame, so no window can be based on it"
+                    )
+                }
+                NamedWindowFault::Ordered => {
+                    write!(f, "a window based on `{name}` cannot override its ORDER BY")
+                }
+            },
             Self::WindowRequiresOrder(n) => {
                 write!(f, "{n} requires ORDER BY in the window specification")
             }
@@ -681,6 +930,7 @@ pub enum ObjectKind {
     Function,
     Package,
     PackageBody,
+    Event,
 }
 
 impl ObjectKind {
@@ -707,6 +957,7 @@ impl ObjectKind {
             Self::Function => "function",
             Self::Package => "package",
             Self::PackageBody => "package body",
+            Self::Event => "event",
         }
     }
 }
@@ -1126,7 +1377,7 @@ pub struct Diagnostic {
     pub code: u32,
     /// Five-character SQLSTATE; `None` for Oracle, whose wire protocol
     /// carries no SQLSTATE (drivers derive one from the number).
-    pub state: Option<&'static str>,
+    pub state: Option<std::borrow::Cow<'static, str>>,
     pub text: String,
 }
 

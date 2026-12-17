@@ -18,10 +18,10 @@ use trixdb_catalog::{
     RightsPolicy, TableDef, TempTableScope,
 };
 use trixdb_compiler_port::schema::{
-    AlterOperation, AlterTable, ColumnChange, ColumnEdit, CreateIndex, CreateProgramUnit,
-    CreateTable, CreateView, DropKind, DropObjects, IdentityColumn, IndexKey, InitialPartition,
-    NewObject, ObjectTarget, Partitioning, SequenceChange, TableColumn, TableConstraint,
-    TableSource,
+    AlterOperation, AlterTable, ColumnChange, ColumnEdit, ColumnPosition, ColumnRedefinition,
+    CreateIndex, CreateProgramUnit, CreateTable, CreateView, DropKind, DropObjects, IdentityColumn,
+    IndexKey, InitialPartition, NewObject, ObjectTarget, Partitioning, SequenceChange, TableColumn,
+    TableConstraint, TableSource,
 };
 use trixdb_compiler_port::{
     AnalyzeTable, BindLayout, Command, CompileInput, CreateSequence, LockTables, RenameTable,
@@ -65,6 +65,9 @@ pub(crate) fn lower(
         frontend: input.config.frontend(),
         source: &parsed.original_sql,
     };
+    if let Some(command) = parsed.command.as_deref() {
+        return crate::mysql_ddl::lower(command, input).map(Some);
+    }
     match parsed.extension.as_deref() {
         Some(StatementExtension::Ddl(command)) => {
             return lowering.oracle_command(command).map(Some);
@@ -538,7 +541,13 @@ impl Lowering<'_> {
     fn query_source(&self, query: &ast::Query, materialized: Option<String>) -> TableSource {
         TableSource::Query {
             query: crate::subquery_runner::source_query(query.clone(), self.config),
-            upper_case_names: self.config.semantics().upper_cases_view_columns,
+            // Both languages find a column by its folded key; the spelling of the
+            // heading is kept beside it.
+            fold_names: {
+                let semantics = self.config.semantics();
+                semantics.upper_cases_view_columns || semantics.folds_inferred_names
+            },
+            merge_by_name: self.config.semantics().session_commands,
             materialized,
         }
     }
@@ -795,6 +804,7 @@ impl Lowering<'_> {
         ast: &ast::ColumnDef,
         default_on_null: bool,
         if_not_exists: bool,
+        position: Option<&ast::MySQLColumnPosition>,
     ) -> Result<AlterOperation, DbError> {
         let (mut column, constraints) = self.column(ast, None)?;
         column.default_on_null |= default_on_null;
@@ -805,7 +815,46 @@ impl Lowering<'_> {
                 .map(|spec| self.constraint(spec))
                 .collect::<Result<_, _>>()?,
             if_not_exists,
+            position: position.map(|position| self.position(position)),
+            implicit_default: self.config.semantics().session_commands,
         })
+    }
+
+    fn position(&self, position: &ast::MySQLColumnPosition) -> ColumnPosition {
+        match position {
+            ast::MySQLColumnPosition::First => ColumnPosition::First,
+            ast::MySQLColumnPosition::After(name) => ColumnPosition::After(self.name(name)),
+        }
+    }
+
+    /// `MODIFY` and `CHANGE` of MySQL declare the whole column again.
+    fn redefine(
+        &self,
+        column: &Ident,
+        rename: Option<&Ident>,
+        data_type: &ast::DataType,
+        options: &[ast::ColumnOption],
+        position: Option<&ast::MySQLColumnPosition>,
+    ) -> Result<AlterOperation, DbError> {
+        let auto_increment = options.iter().any(|option| {
+            matches!(option, ast::ColumnOption::DialectSpecific(tokens)
+                if tokens.iter().any(|token| token.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")))
+        });
+        let options: Vec<_> = options.iter().collect();
+        let change = self
+            .frontend
+            .lower_change(column, Some(data_type), &options, false)?;
+        let AlterOperation::ModifyColumn(change) = self.modify(change) else {
+            return Err(DbError::Internal("a change is a change".into()));
+        };
+        Ok(AlterOperation::RedefineColumn(Box::new(
+            ColumnRedefinition {
+                change,
+                rename: rename.map(|name| (self.name(name), raw_spelling(name))),
+                position: position.map(|position| self.position(position)),
+                auto_increment,
+            },
+        )))
     }
 
     fn alter_operation(&self, operation: &AlterTableOperation) -> Result<AlterOperation, DbError> {
@@ -813,8 +862,31 @@ impl Lowering<'_> {
             AlterTableOperation::AddColumn {
                 if_not_exists,
                 column_def,
+                column_position,
                 ..
-            } => self.add_column(column_def, false, *if_not_exists)?,
+            } => self.add_column(column_def, false, *if_not_exists, column_position.as_ref())?,
+            AlterTableOperation::ModifyColumn {
+                col_name,
+                data_type,
+                options,
+                column_position,
+            } if self.config.semantics().session_commands => {
+                self.redefine(col_name, None, data_type, options, column_position.as_ref())?
+            }
+            AlterTableOperation::ChangeColumn {
+                old_name,
+                new_name,
+                data_type,
+                options,
+                column_position,
+            } => self.redefine(
+                old_name,
+                Some(new_name),
+                data_type,
+                options,
+                column_position.as_ref(),
+            )?,
+            AlterTableOperation::DropIndex { name } => AlterOperation::DropIndex(self.name(name)),
             AlterTableOperation::AddConstraint {
                 constraint,
                 not_valid,
@@ -966,7 +1038,7 @@ impl Lowering<'_> {
                 OracleAlterTableOp::AddColumn {
                     column,
                     default_on_null,
-                } => self.add_column(column, *default_on_null, false)?,
+                } => self.add_column(column, *default_on_null, false, None)?,
                 OracleAlterTableOp::AddConstraint(constraint) => AlterOperation::AddConstraint(
                     self.constraint(self.frontend.lower_constraint(constraint)?)?,
                 ),
@@ -1137,11 +1209,17 @@ impl Lowering<'_> {
                         source,
                         self.config.schema(),
                     ),
+                    name_scope: self.config.schema().to_string(),
+                    exclusive_name: true,
+                    attributes: Default::default(),
+                    reordered: Vec::new(),
+                    renamed_from: None,
                 }))
             }
             OracleDdlCommand::DropProgramUnit { kind, name } => SchemaCommand::DropProgramUnit {
                 kind: *kind,
                 target: self.target(name)?,
+                reordered: Vec::new(),
             },
         }))
     }
@@ -1176,6 +1254,9 @@ impl Lowering<'_> {
             } else {
                 RightsPolicy::Definer
             }),
+            ProgramUnitKind::Event => Err(DbError::Unsupported(
+                "scheduled events are defined in the MySQL dialect".into(),
+            )),
             ProgramUnitKind::Trigger => {
                 let header = plsql::parse_trigger(source)?;
                 let (schema, table) = header

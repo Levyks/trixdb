@@ -9,7 +9,7 @@ use trixdb_core::{DataType, DbError, Value};
 
 use super::fold::{fold_node, stored_spelling, typed_bind};
 use super::{AggregateSpec, ScalarFunc, SequenceOp, SubqueryHandle};
-use crate::{BinaryOp, UnaryOp};
+use crate::{BinaryOp, Quantified, UnaryOp};
 
 /// An owned bound expression. Copies share the nodes, so handing a compiled
 /// expression to the operators of an execution copies none of them.
@@ -66,6 +66,7 @@ enum Op {
     InSubquery {
         expr: u32,
         list: u32,
+        test: Quantified,
         negated: bool,
     },
     Unary {
@@ -330,11 +331,12 @@ pub enum ExprKind<'a> {
         data_type: &'a DataType,
         evaluator: &'a SubqueryHandle,
     },
-    /// `expr IN (subquery)`. `list` is the subquery marker, rewritten to a
+    /// `expr IN (subquery)` or `expr op ANY|ALL (subquery)`. `list` is the subquery marker, rewritten to a
     /// [`ExprKind::ScalarSubqueryEval`] whose capture collects every row.
     InSubquery {
         expr: ExprRef<'a>,
         list: ExprRef<'a>,
+        test: &'a Quantified,
         negated: &'a bool,
     },
     Unary {
@@ -593,10 +595,12 @@ impl<'a> ExprRef<'a> {
             Op::InSubquery {
                 expr,
                 list,
+                test,
                 negated,
             } => ExprKind::InSubquery {
                 expr: self.child(*expr),
                 list: self.child(*list),
+                test,
                 negated,
             },
             Op::Unary { op, expr } => ExprKind::Unary {
@@ -927,10 +931,16 @@ impl BoundExpr {
         })
     }
 
-    pub fn in_subquery(expr: impl Into<Self>, list: impl Into<Self>, negated: bool) -> Self {
+    pub fn in_subquery(
+        expr: impl Into<Self>,
+        list: impl Into<Self>,
+        test: Quantified,
+        negated: bool,
+    ) -> Self {
         let op = Op::InSubquery {
             expr: 0,
             list: 0,
+            test,
             negated,
         };
         Self::assemble(op, [expr.into(), list.into()])

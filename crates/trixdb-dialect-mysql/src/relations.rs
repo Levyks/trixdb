@@ -13,6 +13,10 @@ pub const VIRTUAL_RELATIONS: &[&str] = &[
     "TABLE_CONSTRAINTS",
     "KEY_COLUMN_USAGE",
     "VIEWS",
+    "ROUTINES",
+    "PARAMETERS",
+    "TRIGGERS",
+    "EVENTS",
 ];
 
 /// Resolve already-normalized name parts to the canonical virtual relation

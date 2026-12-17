@@ -48,6 +48,8 @@ pub trait RelationHost {
     fn current_schema(&self) -> &str;
     fn date_format(&self) -> Option<&str>;
     fn timestamp_format(&self) -> Option<&str>;
+    /// The session zone in minutes east of UTC.
+    fn time_zone_minutes(&self) -> i16;
     /// A recorded display-only session parameter.
     fn display_parameter(&self, name: &str) -> Option<&str>;
     /// `None` for the unrestricted embedded owner.

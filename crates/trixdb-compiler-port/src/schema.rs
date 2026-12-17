@@ -112,7 +112,11 @@ pub enum TableSource {
     Query {
         query: SourceQuery,
         /// Fold the headings the query inferred.
-        upper_case_names: bool,
+        fold_names: bool,
+        /// A declared column is the one of the query's columns that has its
+        /// name; the others stand before them. Otherwise the declared list
+        /// names the query's columns one by one.
+        merge_by_name: bool,
         /// Stored query text of a materialized view.
         materialized: Option<String>,
     },
@@ -179,13 +183,37 @@ pub struct ColumnChange {
     pub default_on_null: bool,
 }
 
+/// Where a column goes when not at the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnPosition {
+    First,
+    After(String),
+}
+
+/// A column declared anew: what the declaration leaves out is gone.
+#[derive(Debug, Clone)]
+pub struct ColumnRedefinition {
+    pub change: ColumnChange,
+    /// The new key and spelling of its name.
+    pub rename: Option<(String, String)>,
+    pub position: Option<ColumnPosition>,
+    pub auto_increment: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum AlterOperation {
     AddColumn {
         column: TableColumn,
         constraints: Vec<TableConstraint>,
         if_not_exists: bool,
+        position: Option<ColumnPosition>,
+        /// Stored rows of a mandatory column without a default get the zero
+        /// value of its type instead of making the statement fail.
+        implicit_default: bool,
     },
+    RedefineColumn(Box<ColumnRedefinition>),
+    /// Drop an index of this table by its name, whatever made it.
+    DropIndex(String),
     AddConstraint(TableConstraint),
     DropColumns {
         names: Vec<String>,
@@ -262,6 +290,17 @@ pub struct CreateProgramUnit {
     pub source: String,
     pub rights: RightsPolicy,
     pub references: Vec<(String, String)>,
+    /// The schema unqualified names of the unit resolve in.
+    pub name_scope: String,
+    /// No relation and no other kind of callable unit may have the name.
+    pub exclusive_name: bool,
+    /// Times left at zero are set when the unit is stored.
+    pub attributes: trixdb_catalog::UnitAttributes,
+    /// Other units of which only the attributes change with this one, such as
+    /// the triggers a new one is placed before.
+    pub reordered: Vec<(String, trixdb_catalog::UnitAttributes)>,
+    /// The unit this one takes the place of under a new name.
+    pub renamed_from: Option<ObjectTarget>,
 }
 
 /// One schema change, resolved against the catalog cut it was compiled on.
@@ -299,6 +338,8 @@ pub enum SchemaCommand {
     DropProgramUnit {
         kind: ProgramUnitKind,
         target: ObjectTarget,
+        /// See [`CreateProgramUnit::reordered`].
+        reordered: Vec<(String, trixdb_catalog::UnitAttributes)>,
     },
     CommentOnTable {
         target: ObjectTarget,

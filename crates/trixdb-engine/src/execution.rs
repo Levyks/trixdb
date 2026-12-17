@@ -38,15 +38,13 @@ use crate::rights::{RightsContext, as_plan_rights};
 use crate::schema::SchemaEnv;
 use crate::session::{CancelSlotGuard, Session};
 use crate::statement_cache::StatementCache;
+use crate::transaction::ReadView;
 use crate::triggers::{NestedState, StatementTriggers};
 
 /// Restarts of one statement or batch that concurrent commits overtook. Each
 /// means another transaction committed, so this only bounds a pathological
 /// hot row.
 pub const MAX_READ_COMMITTED_RESTARTS: usize = 256;
-
-/// How long a statement waits for a lock when nothing says otherwise.
-pub(crate) const DEFAULT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Proof that a statement passed the session's restrictions (read-only session,
 /// `READ ONLY` transaction). Built only by [`Session::admit`].
@@ -140,6 +138,8 @@ pub(crate) struct StatementEnv<'a> {
     pub nested: &'a RefCell<NestedState>,
     pub statements: &'a RefCell<StatementCache>,
     pub instr: &'a Arc<PlanInstrumentation>,
+    /// The committed state a plain read sees under the transaction's writes.
+    pub view: Option<&'a FrozenReadView>,
 }
 
 /// The rights and definition notes nested evaluation of a write uses.
@@ -263,7 +263,11 @@ impl StatementEnv<'_> {
         sequences: &mut SequenceCurrval,
     ) -> Result<Output, DbError> {
         let Some(wait_secs) = program.row_locks() else {
-            let frozen = Arc::new(FrozenReadView::capture(txn));
+            let own = FrozenReadView::capture(txn);
+            let frozen = Arc::new(match self.view {
+                Some(view) => own.over(view),
+                None => own,
+            });
             let output = program.open(&self.query_context(txn, &frozen, layout, binds, None))?;
             return self.finish_query(output, sequences);
         };
@@ -272,7 +276,7 @@ impl StatementEnv<'_> {
             if object.kind == ObjectKind::Table
                 && let Some(id) = object.object_id
             {
-                let wait = wait_secs.map_or(DEFAULT_LOCK_WAIT, std::time::Duration::from_secs);
+                let wait = wait_secs.map_or(txn.lock_wait(), std::time::Duration::from_secs);
                 txn.lock_relation(id, LockMode::WriteIntent, LockWait::Wait(wait))?;
             }
         }
@@ -451,7 +455,7 @@ impl StatementEnv<'_> {
             LockWait::Wait(
                 command
                     .wait_seconds
-                    .map_or(DEFAULT_LOCK_WAIT, std::time::Duration::from_secs),
+                    .map_or(txn.lock_wait(), std::time::Duration::from_secs),
             )
         };
         let mode = if command.exclusive {
@@ -517,6 +521,7 @@ pub(crate) fn compile_input<'a>(
         storage: &engine.inner.storage,
         rights: as_plan_rights(Arc::clone(rights)),
         instr,
+        notes: Default::default(),
     }
 }
 
@@ -582,11 +587,8 @@ pub(crate) fn lock_new_writes(
         {
             continue;
         }
-        txn.lock_key(
-            key.clone(),
-            LockMode::Exclusive,
-            LockWait::Wait(DEFAULT_LOCK_WAIT),
-        )?;
+        let wait = LockWait::Wait(txn.lock_wait());
+        txn.lock_key(key.clone(), LockMode::Exclusive, wait)?;
         if engine.storage.current_seq() > txn.snapshot_seq() {
             let (_, committed) = engine.storage.committed_get(key.0, &key.1)?;
             stale |= committed != txn.snapshot_raw_get(key.0, &key.1)?;
@@ -845,7 +847,7 @@ impl Session {
                 self.execute_account(account)?;
                 Ok(Output::Command)
             }
-            StatementAction::Session(_) => Err(DbError::Internal(
+            StatementAction::Session(_) | StatementAction::Program(_) => Err(DbError::Internal(
                 "session statements do not reach the statement driver".into(),
             )),
             StatementAction::Compiled(source) => {
@@ -928,6 +930,7 @@ impl Session {
         {
             self.core.language.row_count = -1;
             self.core.language.warning_count = 0;
+            self.conditions.clear();
             self.attach_cancel(&mut output, &cancel, slot_guard);
             return Ok(output);
         }
@@ -951,9 +954,17 @@ impl Session {
             self.txn_manager.ddl_private_txn = true;
         }
         let read_committed = !class.ddl
-            && self.core.effective_isolation(&self.txn_manager) == IsolationLevel::ReadCommitted;
+            && self
+                .core
+                .effective_isolation(&self.txn_manager)
+                .writes_current_rows();
+        // A plain read keeps the view of the transaction's first one.
+        let plain_read = class.query
+            && !class.effects.locks_rows
+            && self.core.effective_isolation(&self.txn_manager) == IsolationLevel::RepeatableRead;
+        let viewed = plain_read && self.txn_manager.current_read_view().is_some();
         // A batch reads one cut, taken when it starts.
-        if !idle && read_committed && self.txn_manager.batch_scope.is_none() {
+        if !idle && read_committed && !viewed && self.txn_manager.batch_scope.is_none() {
             self.core
                 .refresh_read_committed(&self.engine, &mut self.txn_manager)?;
         }
@@ -968,7 +979,10 @@ impl Session {
         let warnings_before = self.sequences.warnings;
         let mut attempt = 0;
         loop {
-            let cut = self.current_cut();
+            let cut = match self.txn_manager.current_read_view() {
+                Some(view) if plain_read => Arc::clone(&view.catalog),
+                _ => self.current_cut(),
+            };
             let first = Call {
                 batch: call.batch.filter(|_| attempt == 0),
                 ..*call
@@ -995,10 +1009,33 @@ impl Session {
             if self.core.restricted() {
                 self.register_namespace()?;
             }
+            // Only a read of stored rows takes the view; `SELECT 1` does not.
+            if plain_read
+                && program
+                    .validity
+                    .objects
+                    .iter()
+                    .any(|object| object.kind == ObjectKind::Table)
+            {
+                self.txn_manager.take_read_view();
+            }
+            let view = self
+                .txn_manager
+                .current_read_view()
+                .filter(|_| plain_read)
+                .cloned();
             if call.batch.is_none() && permit.effects.has_effect() {
                 self.observe(crate::admission::AdmissionEvent::FirstEffect);
             }
-            let outcome = self.attempt(call, &authorized, &program, &cut, &cancel, read_committed);
+            let outcome = self.attempt(
+                call,
+                &authorized,
+                &program,
+                &cut,
+                &cancel,
+                read_committed,
+                view.as_ref(),
+            );
             match outcome {
                 Attempt::Done(output, effect, frame) => {
                     return self.settle(
@@ -1041,12 +1078,14 @@ impl Session {
         cut: &Arc<CatalogState>,
         cancel: &Cancel,
         read_committed: bool,
+        view: Option<&ReadView>,
     ) -> Attempt {
         let churn = self.txn_manager.pending_stat_churn.clone();
         if self.txn_manager.batch_scope.is_none() {
             self.txn_manager.saved_stat_churn = Some(churn.clone());
         }
         let slots = self.core.language.capture_runtime_frame();
+        let lock_wait = self.core.language.lock_wait();
         // Outside stored code the client itself receives the rows.
         let client_returning = self.returning.is_none() && call.statement.class.returning;
         // Only trigger bodies read the session's `CURRVAL` through here.
@@ -1059,10 +1098,16 @@ impl Session {
         nested.returning = (self.returning.is_some() || client_returning).then(Vec::new);
         let nested = RefCell::new(nested);
         let retry = Arc::new(AtomicBool::new(false));
-        let instr = self.statement_instrumentation();
+        let instr = self.statement_instrumentation(
+            view.map_or(self.txn_manager.txn_generation, |view| view.generation),
+        );
         let mut effect = Effect::default();
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         txn.set_cancel(cancel.clone());
+        if let Some(wait) = lock_wait {
+            txn.set_lock_wait(wait);
+        }
+        txn.take_overtaken();
         let frame = txn.push_statement_frame();
         self.txn_manager.pending_statement_frame = Some(frame);
         let env = StatementEnv {
@@ -1081,6 +1126,7 @@ impl Session {
             nested: &nested,
             statements: &self.statements,
             instr: &instr,
+            view: view.map(|view| &view.view),
         };
         let mut result = env.dispatch(
             txn,
@@ -1125,7 +1171,7 @@ impl Session {
         match result {
             Ok(output) => Attempt::Done(output, effect, frame),
             Err(DbError::SerializationConflict)
-                if read_committed && retry.load(Ordering::Acquire) =>
+                if (txn.take_overtaken() || retry.load(Ordering::Acquire)) && read_committed =>
             {
                 Attempt::Overtaken(frame, churn)
             }
@@ -1136,9 +1182,9 @@ impl Session {
     /// The instrumentation the statement runs under. A transaction whose
     /// snapshot predates a schema change reads base rows only: the indexes of
     /// its cut may be gone.
-    fn statement_instrumentation(&self) -> Arc<PlanInstrumentation> {
+    fn statement_instrumentation(&self, generation: u64) -> Arc<PlanInstrumentation> {
         let current = self.engine.inner.schema_generation.load(Ordering::Acquire);
-        if self.txn_manager.txn_generation == current {
+        if generation == current {
             return Arc::clone(&self.core.instrumentation);
         }
         let mut controls = self.core.instrumentation.controls;
@@ -1204,7 +1250,11 @@ impl Session {
             if let Some(id) = self.sequences.generated_id {
                 self.core.language.last_insert_id = id;
             }
-            self.core.language.warning_count = self.sequences.warnings;
+            self.core.language.warning_count = self
+                .sequences
+                .warnings
+                .saturating_add(u32::try_from(program.notes.len()).unwrap_or(u32::MAX));
+            self.conditions.clone_from(&program.notes);
         }
         if let Command::Query(query) = &program.command {
             retype_bound_columns(query.as_ref(), call.binds, &mut output);
@@ -1255,13 +1305,16 @@ impl Session {
         frame: StatementFrameToken,
         churn: BTreeMap<u32, u64>,
     ) -> Result<Output, DbError> {
+        self.core.language.row_count = -1;
         let _ = self
             .txn_manager
             .txn_scope
             .apply_event(TxnEvent::StatementFailed);
+        let victim = matches!(error, DbError::DeadlockDetected)
+            && self.core.language.semantics().deadlock_ends_transaction;
         if ddl {
             self.txn_manager.discard_ddl_private_txn();
-        } else if self.core.effective_autocommit(&self.txn_manager) {
+        } else if victim || self.core.effective_autocommit(&self.txn_manager) {
             // The rollback is an entry point of its own and clears the row;
             // this failure's row survives it.
             let row = self.core.last_fault_row;
@@ -1314,7 +1367,7 @@ impl Session {
         self.txn_manager.pinned_catalog = None;
         self.txn_manager.end_txn_scope();
         self.txn_manager.txn_isolation = None;
-        self.txn_manager.txn_read_only = false;
+        self.txn_manager.txn_read_only = None;
         self.core.commit_ddl_private(
             &self.engine,
             &mut self.txn_manager,

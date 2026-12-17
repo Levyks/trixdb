@@ -21,15 +21,10 @@ pub struct ScriptLexis {
 
 /// A statement a frontend runs as a procedural block without reading it as SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProceduralEntry<'a> {
-    /// Block text, or a call that is always procedural.
-    Block {
-        block: Cow<'a, str>,
-        /// The catalog key of the unit a call statement names.
-        callee: Option<String>,
-    },
-    /// A call that is procedural only when `callee` names a stored unit.
-    StoredCall { block: String, callee: String },
+pub struct ProceduralEntry<'a> {
+    pub block: Cow<'a, str>,
+    /// The catalog key of the unit a call statement names.
+    pub callee: Option<String>,
 }
 
 /// Split `sql` at top-level semicolons while respecting strings, quoted

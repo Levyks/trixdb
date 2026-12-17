@@ -279,9 +279,6 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
             }
             ColumnOption::PrimaryKey(pk) => {
                 let state = check_characteristics(pk.characteristics.as_ref())?;
-                if state.enabled {
-                    spec.nullable = false;
-                }
                 spec.constraints.push(ConstraintSpec::PrimaryKey {
                     name: named(None),
                     columns: vec![spec.name.clone()],

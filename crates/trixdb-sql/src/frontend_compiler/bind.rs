@@ -7,7 +7,10 @@ use std::ops::ControlFlow;
 use trixdb_frontend_support::CatalogScope;
 use trixdb_frontend_support::expr_utils::expr_has_subquery_syntax;
 use trixdb_ir::expr::HierarchyExtras;
-use trixdb_ir::expr::{ExprKind, ExprRef, HierarchyPath, ScalarFunc, WindowOrderKey};
+use trixdb_ir::expr::{
+    ExprKind, ExprRef, HierarchyPath, NullabilityInput, NullabilityRule, ScalarFunc, WindowFunc,
+    WindowOrderKey, WindowSpec,
+};
 use trixdb_ir::spec::RowLimit;
 
 use sqlparser::ast::{
@@ -19,8 +22,9 @@ use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
 use crate::catalog::{TableDef, ViewDef};
 use trixdb_core::Dialect;
-use trixdb_frontend_support::expr_bind::Binder;
+use trixdb_frontend_support::expr_bind::{Binder, ScalarSubqueryCapture};
 use trixdb_ir::BinaryOp;
+use trixdb_ir::expr::Builtin;
 use trixdb_ir::expr::{AggregateSpec, BoundExpr, collect_aggregates, contains_aggregate};
 use trixdb_ir::spec::JoinType;
 use trixdb_ir::{Scope, ScopeColumn};
@@ -28,12 +32,12 @@ use trixdb_ir::{Scope, ScopeColumn};
 use super::map_bound_children;
 use super::{
     LogicalPlan, LogicalQuery, LogicalSubqueryBatch, LogicalViewScan, QueryColumnUsage,
-    ReadContext, analyze_query_column_usage, needed_columns_for_table,
+    ReadContext, RowLock, analyze_query_column_usage, needed_columns_for_table,
     output_reachability_for_table,
 };
 use trixdb_planner::logical::{
-    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate, LogicalSysRelScan,
-    LogicalTableScan, RowLockWait,
+    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalLockTarget, LogicalRightJoinCandidate,
+    LogicalSysRelScan, LogicalTableScan, RowLockWait,
 };
 
 struct BoundRelation {
@@ -53,6 +57,17 @@ struct BoundSelect {
     /// Output columns whose expression is a bare untyped NULL literal. Set
     /// operations adopt the other branch's type for these columns.
     untyped_null_columns: Vec<bool>,
+}
+
+/// What the `ORDER BY` above a query block asks of it.
+#[derive(Clone, Copy, Default)]
+struct BlockOrder {
+    /// Keys may read the input columns, so they follow the output.
+    carry_input_for_order: bool,
+    /// Every key is descending.
+    desc_order_hint: bool,
+    /// How many of the last select items are keys and not results.
+    hidden: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -77,15 +92,42 @@ fn bind_preserving(
 ) -> Result<BoundExpr, DbError> {
     let mut trial = binder.clone();
     let bound = trial.bind(expr, scope)?;
-    binder.used_outer |= trial.used_outer;
+    binder.reaches(trial.outer_reach);
     binder
         .scalar_subqueries
         .append(&mut trial.scalar_subqueries);
     Ok(bound)
 }
 
-fn used_outer_store(cell: &std::sync::atomic::AtomicBool, value: bool) {
-    cell.store(value, std::sync::atomic::Ordering::Relaxed);
+/// Take the subqueries captured since the last call.
+fn take_subqueries(binder: &mut Binder<'_>) -> Option<LogicalSubqueryBatch> {
+    let captures = std::mem::take(&mut binder.scalar_subqueries);
+    (!captures.is_empty()).then(|| LogicalSubqueryBatch {
+        captures: captures.into_iter().map(Into::into).collect(),
+    })
+}
+
+/// Bind with subqueries allowed.
+fn with_subqueries<T>(
+    binder: &mut Binder<'_>,
+    bind: impl FnOnce(&mut Binder<'_>) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let allowed = std::mem::replace(&mut binder.allow_scalar_subqueries, true);
+    let bound = bind(binder);
+    binder.allow_scalar_subqueries = allowed;
+    bound
+}
+
+fn reads_subquery<'a>(expr: impl Into<ExprRef<'a>>) -> bool {
+    let expr = expr.into();
+    match expr.node() {
+        ExprKind::ScalarSubquery { .. } => true,
+        // Read while the groups form, not from their rows.
+        ExprKind::Aggregate(_) => false,
+        _ => trixdb_ir::expr::child_exprs(expr)
+            .into_iter()
+            .any(reads_subquery),
+    }
 }
 
 pub(crate) fn bind_query<'t>(
@@ -126,7 +168,7 @@ fn bind_query_typed<'t>(
     let query = &*pin_headings(query, ctx);
     let query = &*super::rewrite::lower_query(query, ctx.config.dialect())?;
     let query = &*ctx.config.frontend().lower_query(query, ctx)?;
-    let query = &*trixdb_dialect_oracle::routine::lower_query(
+    let query = &*crate::routine::lower_query(
         query,
         ctx.catalog,
         ctx.config.dialect(),
@@ -138,21 +180,25 @@ fn bind_query_typed<'t>(
             "FOR XML/JSON and pipe operators are not supported".into(),
         ));
     }
-    // A `WAIT n` clause is not part of the syntax tree; lowering applies it
-    // from the executing statement.
-    let locks = query.locks.first().map(|lock| LogicalLockSpec {
-        exclusive: matches!(lock.lock_type, sqlparser::ast::LockType::Update),
-        wait: match lock.nonblock {
-            Some(sqlparser::ast::NonBlock::Nowait) => RowLockWait::NoWait,
-            Some(sqlparser::ast::NonBlock::SkipLocked) => RowLockWait::SkipLocked,
-            None => RowLockWait::Wait(std::time::Duration::from_secs(5)),
-        },
-    });
+    let written = row_locks(query, ctx)?;
+    let locked;
+    let locked_usage;
+    let (ctx, column_usage) = if written.is_empty() {
+        (ctx, column_usage)
+    } else {
+        // The key that finds a row again may be a column nothing else reads.
+        locked_usage = QueryColumnUsage {
+            all_columns: true,
+            ..column_usage.clone()
+        };
+        locked = ctx.with_row_locks(&written);
+        (&locked, &locked_usage)
+    };
     // A parenthesised query block is that block; clauses written outside the
     // parentheses apply to it.
     if let SetExpr::Query(inner) = query.body.as_ref()
         && query.with.is_none()
-        && locks.is_none()
+        && query.locks.is_empty()
     {
         let outer_bare =
             query.order_by.is_none() && query.limit_clause.is_none() && query.fetch.is_none();
@@ -173,10 +219,10 @@ fn bind_query_typed<'t>(
     if let Some(with) = &query.with {
         let mut tables = ctx.cte_rows.to_vec();
         let mut recursion = Vec::with_capacity(with.cte_tables.len());
-        let mut used_outer = false;
+        let mut outer_reach = 0;
         for cte in &with.cte_tables {
             let (table, shape) = super::recursive::compile(cte, &tables, ctx)?;
-            used_outer |= table.used_outer();
+            outer_reach = outer_reach.max(table.outer_reach());
             recursion.push(std::sync::Arc::new(table));
             tables.push(shape);
         }
@@ -193,16 +239,21 @@ fn bind_query_typed<'t>(
         };
         recursion.append(&mut bound.recursion);
         bound.recursion = recursion;
-        bound.used_outer |= used_outer;
+        bound.outer_reach = bound.outer_reach.max(outer_reach);
         return Ok(Some((bound, null_columns)));
     }
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
+    if is_set_operation && !ctx.row_locks.is_empty() && ctx.config.semantics().locks_by_column {
+        return Err(locking_read(ctx));
+    }
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
         return Err(DbError::Unsupported(
             "only SELECT and set-operation query bodies are supported".into(),
         ));
     }
+    let describe = |capture: &ScalarSubqueryCapture| super::subquery::describe(capture, ctx);
     let mut binder = Binder::new(ctx.binds, ctx.config, ctx.config.frontend(), ctx.layout);
+    binder.describe_subquery = Some(&describe);
     binder.defer_binds = defer_binds;
     binder.capture_bind_slots = defer_binds;
     if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {
@@ -215,6 +266,8 @@ fn bind_query_typed<'t>(
         return Err(DbError::Rule(trixdb_core::Rule::SiblingsWithoutConnectBy));
     }
     binder.sibling_order = sibling_order;
+    let (query, hidden) = computed_order_keys(query, ctx)?;
+    let query = &*query;
     let carry_input_for_order =
         query
             .order_by
@@ -247,10 +300,12 @@ fn bind_query_typed<'t>(
                 select,
                 ctx,
                 &mut binder,
-                carry_input_for_order,
                 column_usage,
-                true,
-                desc_order_hint,
+                BlockOrder {
+                    carry_input_for_order,
+                    desc_order_hint,
+                    hidden,
+                },
             )?
             else {
                 return Ok(None);
@@ -279,7 +334,10 @@ fn bind_query_typed<'t>(
             return Err(DbError::Unsupported("ORDER BY ALL is not supported".into()));
         };
         if !expressions.is_empty() {
-            let output_scope = scope_from_meta(&bound.output_schema);
+            let mut output_scope = scope_from_meta(&bound.output_schema);
+            for column in output_scope.columns.iter_mut().skip(output_width - hidden) {
+                column.hidden = true;
+            }
             let mut keys = Vec::with_capacity(expressions.len());
             for order in expressions {
                 let bound_expr = bind_order_expr(
@@ -328,24 +386,287 @@ fn bind_query_typed<'t>(
         return Ok(None);
     }
     if let Some(used_out) = &ctx.outer_used_out {
-        used_outer_store(used_out, binder.used_outer);
+        used_out.store(binder.outer_reach, std::sync::atomic::Ordering::Relaxed);
     }
-    let untyped_null_columns = bound.untyped_null_columns;
+    let mut untyped_null_columns = bound.untyped_null_columns;
+    let mut output_schema = bound.output_schema;
+    let mut projection = bound.projection;
+    if hidden > 0 {
+        if deferred_exprs_present {
+            return Err(DbError::Unsupported(
+                "ORDER BY over a sequence-valued projection is not supported".into(),
+            ));
+        }
+        output_schema.truncate(output_width - hidden);
+        untyped_null_columns.truncate(output_width - hidden);
+        // The keys are not positions of the visible projection, so no scan
+        // order can stand in for the sort.
+        projection.clear();
+    }
     Ok(Some((
         LogicalQuery {
             recursion: Vec::new(),
             body: Box::new(bound.plan),
             order_by,
             carry_input_for_order: carry_input_for_order && deferred_exprs.is_none(),
-            output_schema: bound.output_schema,
-            projection: bound.projection,
+            output_schema,
+            projection,
             row_limit,
             deferred_projection: bound.deferred_projection,
-            used_outer: binder.used_outer,
-            locks,
+            outer_reach: binder.outer_reach,
         },
         untyped_null_columns,
     )))
+}
+
+/// Move `ORDER BY` keys that need the groups, a window or a subquery into the
+/// select list, where those are computed. A key the list already holds names
+/// its column; the others are appended and counted, and the caller drops them
+/// from the result.
+fn computed_order_keys<'q>(
+    query: &'q Query,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<(std::borrow::Cow<'q, Query>, usize), DbError> {
+    use std::borrow::Cow;
+    let frontend = ctx.config.frontend();
+    let computed = |key: &Expr| {
+        visit_expressions(key, |expr| {
+            let found = match expr {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+                Expr::Function(function) => {
+                    let name = function.name.to_string().to_uppercase();
+                    function.over.is_some()
+                        || frontend.is_ordered_aggregate(&name)
+                        || frontend
+                            .builtin(&name)
+                            .is_some_and(|def| matches!(def.kind, Builtin::Aggregate(_)))
+                }
+                _ => false,
+            };
+            if found {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    };
+    let (SetExpr::Select(select), Some(OrderByKind::Expressions(keys))) = (
+        query.body.as_ref(),
+        query.order_by.as_ref().map(|order| &order.kind),
+    ) else {
+        return Ok((Cow::Borrowed(query), 0));
+    };
+    if !keys.iter().any(|key| computed(&key.expr)) {
+        return Ok((Cow::Borrowed(query), 0));
+    }
+    let dialect = ctx.config.dialect();
+    let aliases: Vec<(String, Expr)> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias } => {
+                // A heading pinned to its written spelling is quoted; the name
+                // it answers to still folds.
+                let name = if ctx.config.semantics().folds_inferred_names {
+                    frontend.fold_unquoted(&alias.value)
+                } else {
+                    normalize_ident(alias, dialect)
+                };
+                Some((name, expr.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut query = query.clone();
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        unreachable!("matched above");
+    };
+    let Some(OrderByKind::Expressions(keys)) = query.order_by.as_mut().map(|order| &mut order.kind)
+    else {
+        unreachable!("matched above");
+    };
+    let mut hidden = 0;
+    for key in keys.iter_mut().filter(|key| computed(&key.expr)) {
+        let listed = select
+            .projection
+            .iter()
+            .take_while(|item| {
+                matches!(
+                    item,
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                )
+            })
+            .position(|item| {
+                matches!(
+                    item,
+                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }
+                        if *expr == key.expr
+                )
+            });
+        let position = match listed {
+            Some(position) => position,
+            None if matches!(select.distinct, Some(Distinct::Distinct))
+                && !ctx.config.semantics().distinct_orders_by_unselected =>
+            {
+                return Err(DbError::DistinctOrderByNotSelected(key.expr.to_string()));
+            }
+            None => {
+                let mut expr = key.expr.clone();
+                let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |expr| {
+                    if let Expr::Identifier(ident) = expr {
+                        let name = normalize_ident(ident, dialect);
+                        if let Some((_, aliased)) = aliases.iter().find(|(alias, _)| *alias == name)
+                        {
+                            *expr = Expr::Nested(Box::new(aliased.clone()));
+                        }
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+                let name = format!("__TRIXDB_ORDER_{hidden}");
+                select.projection.push(SelectItem::ExprWithAlias {
+                    expr,
+                    alias: sqlparser::ast::Ident::with_quote('"', name.clone()),
+                });
+                hidden += 1;
+                key.expr = Expr::Identifier(sqlparser::ast::Ident::with_quote('"', name));
+                continue;
+            }
+        };
+        key.expr =
+            Expr::Value(AstValue::Number((position + 1).to_string(), false).with_empty_span());
+    }
+    Ok((Cow::Owned(query), hidden))
+}
+
+/// The locking clauses of `query`.
+fn row_locks(query: &Query, ctx: &ReadContext<'_, '_>) -> Result<Vec<RowLock>, DbError> {
+    query
+        .locks
+        .iter()
+        .map(|lock| {
+            Ok(RowLock {
+                of: lock
+                    .of
+                    .as_ref()
+                    .map(|name| ctx.config.object_name_parts(name))
+                    .transpose()?,
+                spec: LogicalLockSpec {
+                    exclusive: matches!(lock.lock_type, sqlparser::ast::LockType::Update),
+                    // A `WAIT n` clause is not part of the syntax tree; lowering
+                    // applies it from the executing statement.
+                    wait: match lock.nonblock {
+                        Some(sqlparser::ast::NonBlock::Nowait) => RowLockWait::NoWait,
+                        Some(sqlparser::ast::NonBlock::SkipLocked) => RowLockWait::SkipLocked,
+                        None => RowLockWait::Wait(std::time::Duration::from_secs(5)),
+                    },
+                },
+            })
+        })
+        .collect()
+}
+
+fn locking_read(ctx: &ReadContext<'_, '_>) -> DbError {
+    DbError::Rule(trixdb_core::Rule::LockingRead {
+        in_view: !ctx.view_path.is_empty(),
+    })
+}
+
+/// The clause that locks the rows of the view or inline view `qualifier`.
+fn lock_of_view(qualifier: &str, ctx: &ReadContext<'_, '_>) -> Option<RowLock> {
+    ctx.row_locks
+        .iter()
+        .find(|lock| match &lock.of {
+            None => true,
+            // An unqualified column may be the view's.
+            Some(name) if ctx.config.semantics().locks_by_column => {
+                name.len() < 2 || name[name.len() - 2] == qualifier
+            }
+            Some(name) => name.last().is_some_and(|name| name == qualifier),
+        })
+        .map(|lock| RowLock {
+            of: None,
+            spec: lock.spec,
+        })
+}
+
+/// The base tables of one query block, with the names their columns carry.
+fn base_tables<'p>(plan: &'p LogicalPlan, out: &mut Vec<(&'p str, &'p std::sync::Arc<TableDef>)>) {
+    match plan {
+        LogicalPlan::TableScan(scan) => out.push((&scan.qualifier, &scan.table)),
+        LogicalPlan::Join { left, right, .. } => {
+            base_tables(left, out);
+            base_tables(right, out);
+        }
+        LogicalPlan::Lateral { left: input, .. }
+        | LogicalPlan::ConnectBy { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Selection { input, .. } => base_tables(input, out),
+        _ => {}
+    }
+}
+
+/// The table rows the locking clauses of this block hold for each input row.
+fn lock_targets(
+    relation: &BoundRelation,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<Vec<LogicalLockTarget>, DbError> {
+    use trixdb_core::Rule;
+    let columns = &relation.scope.columns;
+    let mut tables = Vec::new();
+    base_tables(&relation.plan, &mut tables);
+    let mut targets = Vec::new();
+    let mut named: Vec<String> = Vec::new();
+    for lock in ctx.row_locks {
+        let only = match &lock.of {
+            None => None,
+            Some(name) if ctx.config.semantics().locks_by_column => {
+                let (column, qualifier) = name
+                    .split_last()
+                    .ok_or_else(|| DbError::Internal("empty name after OF".into()))?;
+                let index = relation
+                    .scope
+                    .resolve(qualifier.last().map(String::as_str), column)?;
+                columns[index].qualifier.clone()
+            }
+            Some(name) => {
+                let name = name.last().cloned().unwrap_or_default();
+                if !columns
+                    .iter()
+                    .any(|column| column.qualifier.as_ref() == Some(&name))
+                {
+                    return Err(DbError::Rule(Rule::LockTableUnknown(name)));
+                }
+                if named.contains(&name) {
+                    return Err(DbError::Rule(Rule::LockTableRepeated(name)));
+                }
+                named.push(name.clone());
+                Some(name)
+            }
+        };
+        for (qualifier, table) in &tables {
+            if only.as_ref().is_some_and(|only| only != qualifier) {
+                continue;
+            }
+            let positions: Vec<usize> = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| column.qualifier.as_deref() == Some(*qualifier))
+                .map(|(index, _)| index)
+                .collect();
+            if positions.len() != table.columns.len() {
+                return Err(DbError::Internal(format!(
+                    "the columns of {qualifier} are not all in the joined row"
+                )));
+            }
+            targets.push(LogicalLockTarget {
+                table: std::sync::Arc::clone(table),
+                columns: positions,
+                spec: lock.spec,
+            });
+        }
+    }
+    Ok(targets)
 }
 
 fn rebase_order_key(
@@ -454,6 +775,44 @@ fn bind_order_expr(
     }
 }
 
+/// A branch of a set operation whose columns become text where the operation
+/// made them text. Writing a value out takes its own type, which the operation
+/// no longer has; what is left in `targets` it converts itself.
+fn with_text_columns(
+    plan: LogicalPlan,
+    schema: &[ColumnMeta],
+    targets: &mut [Option<DataType>],
+) -> LogicalPlan {
+    let is_text = |data_type: &DataType| matches!(data_type, DataType::Varchar { .. });
+    let mut converts = false;
+    let mut physical_schema = schema.to_vec();
+    let exprs = schema
+        .iter()
+        .zip(targets)
+        .enumerate()
+        .map(|(index, (column, target))| {
+            let read = BoundExpr::column(index, column.data_type.clone(), String::new());
+            if is_text(&column.data_type) || !target.as_ref().is_some_and(is_text) {
+                return read;
+            }
+            converts = true;
+            let text = target.take().expect("checked above");
+            physical_schema[index].data_type = text.clone();
+            BoundExpr::cast(read, text)
+        })
+        .collect();
+    if !converts {
+        return plan;
+    }
+    LogicalPlan::Project {
+        input: Box::new(plan),
+        exprs,
+        subqueries: None,
+        physical_schema,
+        carry_input_for_order: false,
+    }
+}
+
 /// Whether a FROM item names a materialized recursive `WITH` entry, which
 /// has no table scan to own the selection.
 fn names_cte_rows(relation: &TableFactor, ctx: &ReadContext<'_, '_>) -> bool {
@@ -472,7 +831,7 @@ fn names_cte_rows(relation: &TableFactor, ctx: &ReadContext<'_, '_>) -> bool {
 /// The row limiting clause of a query block. An operand that is a constant is
 /// checked here, so that preparing the statement reports it; a parameter is
 /// read by each execution.
-fn bind_row_limit(
+pub(super) fn bind_row_limit(
     query: &Query,
     binder: &mut Binder<'_>,
     clamped: bool,
@@ -536,6 +895,7 @@ fn unify_branch_type(
     right: &DataType,
     left_null: bool,
     right_null: bool,
+    converts: bool,
 ) -> Result<(DataType, bool, bool), DbError> {
     use trixdb_core::DataType as T;
     if left_null && right_null {
@@ -580,6 +940,10 @@ fn unify_branch_type(
             T::Varchar { max_len }
         }
         (T::Bytes, T::Blob) | (T::Blob, T::Bytes) => T::Blob,
+        (a, b) if a.is_temporal() && b.is_temporal() => T::Timestamp {
+            precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
+        },
+        _ if converts => T::Varchar { max_len: None },
         _ => {
             return Err(DbError::SetOperationTypeMismatch {
                 left: format!("{left:?}"),
@@ -601,7 +965,8 @@ fn bind_set_branch<'t>(
 ) -> Result<Option<(LogicalPlan, Vec<ColumnMeta>, Vec<bool>)>, DbError> {
     match body {
         SetExpr::Select(select) => {
-            let Some(bound) = bind_select(select, ctx, binder, false, column_usage, true, false)?
+            let Some(bound) =
+                bind_select(select, ctx, binder, column_usage, BlockOrder::default())?
             else {
                 return Ok(None);
             };
@@ -630,6 +995,7 @@ fn bind_set_branch<'t>(
                     "sequence pseudocolumns in set-operation branches are not supported".into(),
                 ));
             }
+            binder.reaches(bound.outer_reach);
             let schema = bound.output_schema.clone();
             Ok(Some((
                 LogicalPlan::Derived {
@@ -681,14 +1047,11 @@ fn bind_set_operation_body<'t>(
             )));
         }
     }
-    if matches!(set_quantifier, SetQuantifier::All) && !matches!(op, SetOperator::Union) {
-        return Err(DbError::Unsupported(
-            "ALL quantifier is only valid for UNION in Oracle".into(),
-        ));
-    }
 
+    // A locking clause after a set operation belongs to its last branch.
+    let unlocked = ctx.with_row_locks(&[]);
     let Some((left_plan, left_schema, left_nulls)) =
-        bind_set_branch(left, ctx, binder, column_usage)?
+        bind_set_branch(left, &unlocked, binder, column_usage)?
     else {
         return Ok(None);
     };
@@ -711,19 +1074,28 @@ fn bind_set_operation_body<'t>(
     for (index, (l, r)) in left_schema.iter().zip(&right_schema).enumerate() {
         let left_null = left_nulls.get(index).copied().unwrap_or(false);
         let right_null = right_nulls.get(index).copied().unwrap_or(false);
-        let (unified, lc, rc) =
-            unify_branch_type(&l.data_type, &r.data_type, left_null, right_null)?;
+        let (unified, lc, rc) = unify_branch_type(
+            &l.data_type,
+            &r.data_type,
+            left_null,
+            right_null,
+            ctx.config.semantics().set_operations_convert,
+        )?;
         left_targets.push((lc && !left_null).then_some(unified.clone()));
         right_targets.push((rc && !right_null).then_some(unified.clone()));
         unified_types.push(unified);
         untyped_null_columns.push(left_null && right_null);
     }
+    let infers_nullability = ctx.config.semantics().nullability == NullabilityRule::Operands;
     let output_schema: Vec<ColumnMeta> = left_schema
         .iter()
+        .zip(&right_schema)
         .zip(&unified_types)
-        .map(|(l, t)| {
+        .map(|((l, r), t)| {
             let mut col = l.clone();
             col.data_type = t.clone();
+            // Oracle describes every column of a set operation as nullable.
+            col.nullable = !infers_nullability || l.nullable || r.nullable;
             col
         })
         .collect();
@@ -741,6 +1113,8 @@ fn bind_set_operation_body<'t>(
             None
         }
     };
+    let left_plan = with_text_columns(left_plan, &left_schema, &mut left_targets);
+    let right_plan = with_text_columns(right_plan, &right_schema, &mut right_targets);
     let left_coercions = to_coerced(left_targets);
     let right_coercions = to_coerced(right_targets);
 
@@ -768,7 +1142,11 @@ fn bind_set_operation_body<'t>(
         SetOperator::Intersect => LogicalPlan::SetOp {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
-            op: trixdb_ir::spec::SetOperator::Intersect,
+            op: if distinct_default {
+                trixdb_ir::spec::SetOperator::Intersect
+            } else {
+                trixdb_ir::spec::SetOperator::IntersectAll
+            },
             left_coercions,
             right_coercions,
             output_schema: output_schema.clone(),
@@ -776,7 +1154,11 @@ fn bind_set_operation_body<'t>(
         SetOperator::Except | SetOperator::Minus => LogicalPlan::SetOp {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
-            op: trixdb_ir::spec::SetOperator::Except,
+            op: if distinct_default {
+                trixdb_ir::spec::SetOperator::Except
+            } else {
+                trixdb_ir::spec::SetOperator::ExceptAll
+            },
             left_coercions,
             right_coercions,
             output_schema: output_schema.clone(),
@@ -798,11 +1180,14 @@ fn bind_select<'t>(
     select: &Select,
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
-    carry_input_for_order: bool,
     column_usage: &QueryColumnUsage,
-    allow_sequences: bool,
-    desc_order_hint: bool,
+    order: BlockOrder,
 ) -> Result<Option<BoundSelect>, DbError> {
+    let BlockOrder {
+        carry_input_for_order,
+        desc_order_hint,
+        hidden,
+    } = order;
     if select.into.is_some()
         || select.prewhere.is_some()
         || !select.lateral_views.is_empty()
@@ -816,6 +1201,8 @@ fn bind_select<'t>(
             "unsupported SELECT clause in embedded Oracle v1".into(),
         ));
     }
+
+    binder.define_windows(&select.named_window)?;
 
     let selection_has_subquery = select
         .selection
@@ -849,7 +1236,15 @@ fn bind_select<'t>(
     } else {
         let mut bound: Option<BoundRelation> = None;
         for table_with_joins in &select.from {
+            // A lateral body reads the items written before it, so it joins
+            // them instead of its own list item alone.
+            let before = if reads_sideways(table_with_joins) {
+                bound.take()
+            } else {
+                None
+            };
             let Some(one) = bind_table_with_joins(
+                before,
                 table_with_joins,
                 ctx,
                 binder,
@@ -913,21 +1308,7 @@ fn bind_select<'t>(
             }
         }
         binder.allow_scalar_subqueries = false;
-        let subqueries = if !binder.scalar_subqueries.is_empty() {
-            if ctx.subquery_outer.is_some() {
-                return Err(DbError::Unsupported(
-                    "nested subqueries are not supported".into(),
-                ));
-            }
-            Some(LogicalSubqueryBatch {
-                captures: std::mem::take(&mut binder.scalar_subqueries)
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-            })
-        } else {
-            None
-        };
+        let subqueries = take_subqueries(binder);
         (None, bound_conjuncts, subqueries)
     } else {
         (None, Vec::new(), None)
@@ -948,6 +1329,15 @@ fn bind_select<'t>(
 
     let input_scope = relation.scope.clone();
     let input_width = input_scope.columns.len();
+    if !ctx.row_locks.is_empty() {
+        let targets = lock_targets(&relation, ctx)?;
+        if !targets.is_empty() {
+            relation.plan = LogicalPlan::LockRows {
+                input: Box::new(relation.plan),
+                targets,
+            };
+        }
+    }
     let group_exprs = match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) => {
             if !modifiers.is_empty() {
@@ -957,7 +1347,7 @@ fn bind_select<'t>(
             }
             exprs
                 .iter()
-                .map(|expr| binder.bind(expr, &input_scope))
+                .map(|expr| with_subqueries(binder, |binder| binder.bind(expr, &input_scope)))
                 .collect::<Result<Vec<_>, _>>()?
         }
         GroupByExpr::All(_) => {
@@ -965,7 +1355,7 @@ fn bind_select<'t>(
         }
     };
 
-    binder.allow_sequence_refs = allow_sequences;
+    binder.allow_sequence_refs = true;
     binder.allow_scalar_subqueries = true;
     binder.windows = Some((input_width, Vec::new()));
     let raw_projection = expand_projection(&select.projection, &input_scope, binder);
@@ -990,52 +1380,167 @@ fn bind_select<'t>(
         .iter()
         .any(trixdb_ir::expr::contains_sequence_ref);
 
-    let proj_subqueries = if !binder.scalar_subqueries.is_empty() {
-        if ctx.subquery_outer.is_some() {
-            return Err(DbError::Unsupported(
-                "nested scalar subqueries are not supported".into(),
-            ));
-        }
-        let captures = std::mem::take(&mut binder.scalar_subqueries)
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        if output_exprs.iter().any(contains_aggregate) {
-            return Err(DbError::Unsupported(
-                "scalar subqueries in aggregate projections are not supported".into(),
-            ));
-        }
-        Some(LogicalSubqueryBatch { captures })
-    } else {
-        None
-    };
-
     let mut raw_having = select
         .having
         .as_ref()
-        .map(|expr| binder.bind(expr, &input_scope))
+        .map(|expr| with_subqueries(binder, |binder| binder.bind(expr, &input_scope)))
         .transpose()?;
-    let has_aggregates = output_exprs.iter().any(contains_aggregate)
+    let subqueries = take_subqueries(binder);
+    let mut windows = windows;
+    let mut has_aggregates = output_exprs.iter().any(contains_aggregate)
+        || windows
+            .iter()
+            .any(|window| window_exprs(window).any(contains_aggregate))
         || raw_having.as_ref().is_some_and(contains_aggregate)
         || !group_exprs.is_empty();
     let mut input_scope = input_scope;
+    let rule = ctx.config.semantics().nullability;
+    let grouped = has_aggregates;
+    if !ctx.row_locks.is_empty()
+        && ctx.config.semantics().locks_by_column
+        && (grouped || select.distinct.is_some())
+    {
+        return Err(locking_read(ctx));
+    }
+    if grouped
+        && group_exprs.is_empty()
+        && ctx.config.semantics().grouped_list_subqueries
+        && output_exprs.iter().any(reads_subquery)
+    {
+        return Err(DbError::Rule(trixdb_core::Rule::SelectNotSingleGroup));
+    }
+    let group_key = |index: usize| {
+        group_exprs.iter().any(
+            |group| matches!(group.node(), ExprKind::Column { index: key, .. } if *key == index),
+        )
+    };
+    let aggregated_subqueries = |specs: &[AggregateSpec]| {
+        let read = group_exprs.iter().any(reads_subquery)
+            || specs.iter().any(|spec| {
+                spec.arg.as_deref().is_some_and(reads_subquery)
+                    || spec
+                        .ordered
+                        .iter()
+                        .any(|o| o.keys.iter().any(|key| reads_subquery(&key.expr)))
+            });
+        subqueries.clone().filter(|_| read)
+    };
+    if has_aggregates
+        && (!windows.is_empty() || output_exprs.iter().chain(&raw_having).any(reads_subquery))
+    {
+        // Windows and subqueries see the groups, so the groups become rows of
+        // their own first: the representative input row, then the aggregates.
+        // Input columns keep their positions, which is what the captured
+        // subqueries refer to.
+        validate_grouped_references(
+            &output_exprs,
+            raw_having.as_ref(),
+            &group_exprs,
+            input_width,
+        )?;
+        for window in &windows {
+            for expr in window_exprs(window) {
+                if !grouped_expression_valid(expr, &group_exprs, input_width) {
+                    return Err(DbError::Rule(trixdb_core::Rule::SelectNotGrouped));
+                }
+            }
+        }
+        let mut specs: Vec<AggregateSpec> = Vec::new();
+        for expr in output_exprs.iter_mut().chain(raw_having.as_mut()) {
+            *expr = collect_aggregates(&*expr, &mut specs);
+        }
+        for window in &mut windows {
+            for expr in window_exprs_mut(window) {
+                *expr = collect_aggregates(&*expr, &mut specs);
+            }
+        }
+        let column_nullable = |index: usize| {
+            group_exprs.is_empty()
+                || input_scope
+                    .columns
+                    .get(index)
+                    .is_none_or(|column| column.nullable)
+        };
+        let nullability = NullabilityInput {
+            rule,
+            column: &column_nullable,
+            aggregates: &specs,
+            group_key: &group_key,
+        };
+        let mut groups = input_scope.clone();
+        for (index, column) in groups.columns.iter_mut().enumerate() {
+            column.nullable = column_nullable(index);
+        }
+        let mut group_outputs: Vec<BoundExpr> = input_scope
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                BoundExpr::column(index, column.data_type.clone(), column.declared.clone())
+            })
+            .collect();
+        for (index, spec) in specs.iter().enumerate() {
+            let expr = BoundExpr::aggregate_ref(index);
+            groups.columns.push(
+                ScopeColumn::new(
+                    format!("__AGGREGATE{index}"),
+                    None,
+                    BoundExpr::aggregate(spec.clone()).data_type(),
+                    true,
+                )
+                .with_nullable(nullability.nullable(&expr)),
+            );
+            group_outputs.push(expr);
+        }
+        for expr in output_exprs.iter_mut().chain(raw_having.as_mut()) {
+            *expr = over_groups(expr, input_width, &specs)?;
+        }
+        for window in &mut windows {
+            for expr in window_exprs_mut(window) {
+                *expr = over_groups(expr, input_width, &specs)?;
+            }
+        }
+        relation.plan = LogicalPlan::Aggregate {
+            input: Box::new(relation.plan),
+            input_width,
+            group_exprs: group_exprs.clone(),
+            subqueries: aggregated_subqueries(&specs),
+            specs,
+            output_exprs: group_outputs,
+            having: None,
+            physical_schema: groups.column_meta(true),
+            carry_input_for_order: false,
+        };
+        if let Some(having) = raw_having.take() {
+            relation.plan = LogicalPlan::Selection {
+                input: Box::new(relation.plan),
+                scope: groups.clone(),
+                direct_filter: None,
+                post_conjuncts: vec![LogicalConjunct {
+                    id: ConjunctId(0),
+                    expr: having,
+                }],
+                subqueries: subqueries.clone(),
+                has_rownum: false,
+            };
+        }
+        input_scope = groups;
+        has_aggregates = false;
+    }
     if !windows.is_empty() {
-        if has_aggregates || projection_has_sequences || proj_subqueries.is_some() {
+        if projection_has_sequences {
             return Err(DbError::Unsupported(
-                "analytic functions cannot yet be combined with aggregation, sequences \
-                 or scalar subqueries in one query block"
-                    .into(),
+                "sequence references are not supported with analytic functions".into(),
             ));
         }
         // The appended columns are real input positions for the projection
         // and for ORDER BY, but invisible to name resolution.
         for (i, spec) in windows.iter().enumerate() {
-            input_scope.columns.push(ScopeColumn::new(
-                format!("__WINDOW{i}"),
-                None,
-                spec.data_type.clone(),
-                true,
-            ));
+            let nullable = nullability_of_window(rule, &input_scope, spec);
+            input_scope.columns.push(
+                ScopeColumn::new(format!("__WINDOW{i}"), None, spec.data_type.clone(), true)
+                    .with_nullable(nullable),
+            );
         }
         let output_schema = input_scope.column_meta(true);
         relation.plan = LogicalPlan::Window {
@@ -1046,7 +1551,7 @@ fn bind_select<'t>(
     }
 
     if projection_has_sequences
-        && (has_aggregates
+        && (grouped
             || !group_exprs.is_empty()
             || raw_having.is_some()
             || matches!(select.distinct, Some(Distinct::Distinct)))
@@ -1057,13 +1562,29 @@ fn bind_select<'t>(
         ));
     }
 
+    let column_nullable = |index: usize| {
+        (has_aggregates && group_exprs.is_empty())
+            || input_scope
+                .columns
+                .get(index)
+                .is_none_or(|column| column.nullable)
+    };
+    let nullability = NullabilityInput {
+        rule,
+        column: &column_nullable,
+        aggregates: &[],
+        group_key: &group_key,
+    };
+
     if projection_has_sequences {
         // Note: if projection also contains scalar subqueries alongside sequences,
         // lower them in access_path if needed, or resolve via deferred_projection.
         let output_schema = output_exprs
             .iter()
             .zip(&output_names)
-            .map(|(expr, name)| ColumnMeta::new(name.clone(), expr.data_type(), true))
+            .map(|(expr, name)| {
+                ColumnMeta::new(name.clone(), expr.data_type(), nullability.nullable(expr))
+            })
             .collect();
         return Ok(Some(BoundSelect {
             plan: relation.plan,
@@ -1079,7 +1600,12 @@ fn bind_select<'t>(
     let projection_snapshot = output_exprs.clone();
     let output_schema: Vec<ColumnMeta>;
     if has_aggregates {
-        validate_grouped_references(&output_exprs, raw_having.as_ref(), &group_exprs)?;
+        validate_grouped_references(
+            &output_exprs,
+            raw_having.as_ref(),
+            &group_exprs,
+            input_width,
+        )?;
         let mut specs: Vec<AggregateSpec> = Vec::new();
         output_exprs = output_exprs
             .iter()
@@ -1088,11 +1614,19 @@ fn bind_select<'t>(
         raw_having = raw_having
             .as_ref()
             .map(|expr| collect_aggregates(expr, &mut specs));
+        let nullability = NullabilityInput {
+            aggregates: &specs,
+            ..nullability
+        };
         output_schema = output_exprs
             .iter()
             .zip(&output_names)
             .map(|(expr, name)| {
-                ColumnMeta::new(name.clone(), aggregate_aware_type(expr, &specs), true)
+                ColumnMeta::new(
+                    name.clone(),
+                    aggregate_aware_type(expr, &specs),
+                    nullability.nullable(expr),
+                )
             })
             .collect();
         let physical_schema =
@@ -1100,7 +1634,8 @@ fn bind_select<'t>(
         relation.plan = LogicalPlan::Aggregate {
             input: Box::new(relation.plan),
             input_width,
-            group_exprs,
+            subqueries: aggregated_subqueries(&specs),
+            group_exprs: group_exprs.clone(),
             specs,
             output_exprs,
             having: raw_having,
@@ -1116,14 +1651,16 @@ fn bind_select<'t>(
         output_schema = output_exprs
             .iter()
             .zip(&output_names)
-            .map(|(expr, name)| ColumnMeta::new(name.clone(), expr.data_type(), true))
+            .map(|(expr, name)| {
+                ColumnMeta::new(name.clone(), expr.data_type(), nullability.nullable(expr))
+            })
             .collect();
         let physical_schema =
             schema_with_input_carry(&output_schema, &input_scope, carry_input_for_order);
         relation.plan = LogicalPlan::Project {
             input: Box::new(relation.plan),
             exprs: output_exprs,
-            subqueries: proj_subqueries,
+            subqueries,
             physical_schema,
             carry_input_for_order,
         };
@@ -1133,14 +1670,14 @@ fn bind_select<'t>(
         let distinct_schema = relation.plan.output_schema().to_vec();
         relation.plan = LogicalPlan::Distinct {
             input: Box::new(relation.plan),
-            width: carry_input_for_order.then_some(output_schema.len()),
+            width: (carry_input_for_order || hidden > 0).then_some(output_schema.len() - hidden),
             output_schema: distinct_schema,
         };
     } else if matches!(select.distinct, Some(Distinct::On(_))) {
         return Err(DbError::Unsupported("DISTINCT ON is not supported".into()));
     }
 
-    let projection = if has_aggregates {
+    let projection = if grouped {
         Vec::new()
     } else {
         projection_snapshot
@@ -1172,7 +1709,7 @@ fn schema_with_input_carry(
                     ColumnMeta::new(
                         format!("__TRIXDB_ORDER_CARRY_{index}"),
                         column.data_type.clone(),
-                        true,
+                        column.nullable,
                     )
                 }),
         );
@@ -1189,17 +1726,117 @@ fn aggregate_aware_type(expr: &BoundExpr, specs: &[AggregateSpec]) -> DataType {
     expr.data_type()
 }
 
-fn grouped_expression_valid<'a>(expr: impl Into<ExprRef<'a>>, group_exprs: &[BoundExpr]) -> bool {
+/// The expressions a window evaluates for each row.
+fn window_exprs(window: &WindowSpec) -> impl Iterator<Item = &BoundExpr> {
+    let aggregate = match &window.func {
+        WindowFunc::Aggregate(spec) => Some(spec),
+        _ => None,
+    };
+    window
+        .args
+        .iter()
+        .chain(&window.partition)
+        .chain(window.order.iter().map(|key| &key.expr))
+        .chain(aggregate.into_iter().flat_map(|spec| {
+            spec.arg.as_deref().into_iter().chain(
+                spec.ordered
+                    .iter()
+                    .flat_map(|o| o.keys.iter().map(|key| &key.expr)),
+            )
+        }))
+        .chain(
+            window
+                .frame
+                .iter()
+                .flat_map(|frame| frame.start.key().into_iter().chain(frame.end.key())),
+        )
+}
+
+fn window_exprs_mut(window: &mut WindowSpec) -> impl Iterator<Item = &mut BoundExpr> {
+    let aggregate = match &mut window.func {
+        WindowFunc::Aggregate(spec) => Some(spec),
+        _ => None,
+    };
+    window
+        .args
+        .iter_mut()
+        .chain(&mut window.partition)
+        .chain(window.order.iter_mut().map(|key| &mut key.expr))
+        .chain(aggregate.into_iter().flat_map(|spec| {
+            let AggregateSpec { arg, ordered, .. } = &mut **spec;
+            arg.as_deref_mut().into_iter().chain(
+                ordered
+                    .iter_mut()
+                    .flat_map(|o| o.keys.iter_mut().map(|key| &mut key.expr)),
+            )
+        }))
+        .chain(
+            window
+                .frame
+                .iter_mut()
+                .flat_map(|frame| frame.start.key_mut().into_iter().chain(frame.end.key_mut())),
+        )
+}
+
+fn nullability_of_window(rule: NullabilityRule, scope: &Scope, window: &WindowSpec) -> bool {
+    NullabilityInput {
+        rule,
+        column: &|index| {
+            scope
+                .columns
+                .get(index)
+                .is_none_or(|column| column.nullable)
+        },
+        aggregates: &[],
+        group_key: &|_| false,
+    }
+    .window(window)
+}
+
+/// `expr` over rows that are the input row followed by the aggregates. Window
+/// results, bound to the positions after the input row, move past those.
+fn over_groups(
+    expr: &BoundExpr,
+    input_width: usize,
+    specs: &[AggregateSpec],
+) -> Result<BoundExpr, DbError> {
+    match expr.node() {
+        ExprKind::AggregateRef(index) => Ok(BoundExpr::column(
+            input_width + *index,
+            BoundExpr::aggregate(specs[*index].clone()).data_type(),
+            String::new(),
+        )),
+        ExprKind::Column {
+            index,
+            data_type,
+            declared,
+        } if *index >= input_width => Ok(BoundExpr::column(
+            *index + specs.len(),
+            data_type.clone(),
+            declared.clone(),
+        )),
+        _ => map_bound_children(expr, |child| {
+            over_groups(&child.to_expr(), input_width, specs)
+        }),
+    }
+}
+
+/// Columns from `input_width` on are results computed over the groups.
+fn grouped_expression_valid<'a>(
+    expr: impl Into<ExprRef<'a>>,
+    group_exprs: &[BoundExpr],
+    input_width: usize,
+) -> bool {
     let expr = expr.into();
     if group_exprs.iter().any(|group| group.as_ref() == expr) {
         return true;
     }
     match expr.node() {
         ExprKind::Literal(_) | ExprKind::Aggregate(_) | ExprKind::AggregateRef(_) => true,
-        ExprKind::Column { .. } => false,
+        ExprKind::Column { index, .. } => *index >= input_width,
         _ => trixdb_ir::expr::child_exprs(expr)
             .into_iter()
-            .all(|child| grouped_expression_valid(child, group_exprs)),
+            .all(|child| grouped_expression_valid(child, group_exprs, input_width)),
     }
 }
 
@@ -1207,14 +1844,19 @@ fn validate_grouped_references(
     output_exprs: &[BoundExpr],
     having: Option<&BoundExpr>,
     group_exprs: &[BoundExpr],
+    input_width: usize,
 ) -> Result<(), DbError> {
     for expr in output_exprs {
-        if !grouped_expression_valid(expr, group_exprs) {
-            return Err(DbError::Rule(trixdb_core::Rule::SelectNotGrouped));
+        if !grouped_expression_valid(expr, group_exprs, input_width) {
+            return Err(DbError::Rule(if group_exprs.is_empty() {
+                trixdb_core::Rule::SelectNotSingleGroup
+            } else {
+                trixdb_core::Rule::SelectNotGrouped
+            }));
         }
     }
     if let Some(having) = having
-        && !grouped_expression_valid(having, group_exprs)
+        && !grouped_expression_valid(having, group_exprs, input_width)
     {
         return Err(DbError::Rule(trixdb_core::Rule::HavingNotGrouped));
     }
@@ -1472,6 +2114,7 @@ fn cross_join_relation(left: BoundRelation, right: BoundRelation) -> BoundRelati
         right: Box::new(right.plan),
         join_type: JoinType::Cross,
         predicate: None,
+        subqueries: None,
         coalesce_pairs: Vec::new(),
         left_width,
         right_width,
@@ -2004,6 +2647,7 @@ fn bind_table_with_joins_ordered<'t>(
             right: Box::new(right.plan),
             join_type: JoinType::Inner,
             predicate,
+            subqueries: None,
             coalesce_pairs: Vec::new(),
             left_width,
             right_width,
@@ -2155,7 +2799,25 @@ fn bind_right_join_candidate(
     }
 }
 
+fn is_lateral(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::Derived { lateral: true, .. })
+}
+
+/// Whether a FROM item has a lateral body that can be joined to what precedes
+/// the item. A RIGHT or FULL join keeps the item apart.
+fn reads_sideways(table: &sqlparser::ast::TableWithJoins) -> bool {
+    (is_lateral(&table.relation) || table.joins.iter().any(|join| is_lateral(&join.relation)))
+        && !table.joins.iter().any(|join| {
+            matches!(
+                join.join_operator,
+                JoinOperator::Right(_) | JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_)
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn bind_table_with_joins<'t>(
+    before: Option<BoundRelation>,
     table: &sqlparser::ast::TableWithJoins,
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
@@ -2164,6 +2826,7 @@ fn bind_table_with_joins<'t>(
     column_usage: &QueryColumnUsage,
 ) -> Result<Option<BoundRelation>, DbError> {
     if !mode.below_hierarchy
+        && before.is_none()
         && let Some(plan) = join_order_plan(table, selection, ctx)
     {
         return bind_table_with_joins_ordered(
@@ -2184,18 +2847,43 @@ fn bind_table_with_joins<'t>(
             )
         })
     });
-    let Some(mut left) = bind_table_factor(
-        &table.relation,
-        ctx,
-        binder,
-        scan_selection,
-        mode,
-        column_usage,
-    )?
-    else {
-        return Ok(None);
-    };
     let no_constraint = JoinConstraint::None;
+    let mut left = match (before, &table.relation) {
+        (
+            Some(before),
+            TableFactor::Derived {
+                lateral: true,
+                subquery,
+                alias,
+                ..
+            },
+        ) => {
+            let Some(joined) = bind_lateral_join(
+                before,
+                subquery,
+                alias.as_ref(),
+                JoinType::Cross,
+                &no_constraint,
+                ctx,
+                binder,
+            )?
+            else {
+                return Ok(None);
+            };
+            joined
+        }
+        (before, relation) => {
+            let Some(first) =
+                bind_table_factor(relation, ctx, binder, scan_selection, mode, column_usage)?
+            else {
+                return Ok(None);
+            };
+            match before {
+                Some(before) => cross_join_relation(before, first),
+                None => first,
+            }
+        }
+    };
     for join in &table.joins {
         let (join_type, constraint) = match &join.join_operator {
             JoinOperator::CrossApply => (JoinType::Cross, &no_constraint),
@@ -2217,12 +2905,18 @@ fn bind_table_with_joins<'t>(
                 )));
             }
         };
+        // The right side of APPLY reads the left without saying LATERAL.
+        let applied = matches!(
+            join.join_operator,
+            JoinOperator::CrossApply | JoinOperator::OuterApply
+        );
         if let TableFactor::Derived {
-            lateral: true,
+            lateral,
             subquery,
             alias,
             ..
         } = &join.relation
+            && (*lateral || applied)
         {
             let Some(joined) = bind_lateral_join(
                 left,
@@ -2270,7 +2964,16 @@ fn bind_table_with_joins<'t>(
         };
         let left_width = left.scope.columns.len();
         let right_width = right.scope.columns.len();
-        let mut merged_scope = left.scope.merge(&right.scope);
+        let (left_rows, right_rows) = match join_type {
+            JoinType::Left => (left.scope.clone(), right.scope.clone().null_extended()),
+            JoinType::Right => (left.scope.clone().null_extended(), right.scope.clone()),
+            JoinType::Full => (
+                left.scope.clone().null_extended(),
+                right.scope.clone().null_extended(),
+            ),
+            _ => (left.scope.clone(), right.scope.clone()),
+        };
+        let mut merged_scope = left_rows.merge(&right_rows);
         let using_columns: Vec<String> = match constraint {
             JoinConstraint::Using(columns) => columns
                 .iter()
@@ -2298,7 +3001,9 @@ fn bind_table_with_joins<'t>(
             _ => Vec::new(),
         };
         let predicate = match constraint {
-            JoinConstraint::On(expr) => Some(binder.bind(expr, &merged_scope)?),
+            JoinConstraint::On(expr) => Some(with_subqueries(binder, |binder| {
+                binder.bind(expr, &merged_scope)
+            })?),
             JoinConstraint::None => None,
             JoinConstraint::Using(_) | JoinConstraint::Natural => {
                 if using_columns.is_empty() {
@@ -2313,6 +3018,10 @@ fn bind_table_with_joins<'t>(
                 }
             }
         };
+        let subqueries = take_subqueries(binder);
+        // A condition that reads a subquery is evaluated on the joined row, not
+        // by probing the right table.
+        let right_candidate = subqueries.is_none().then_some(right_candidate);
         let mut coalesce_pairs: Vec<(usize, usize)> = Vec::new();
         for name in &using_columns {
             let right_index = right
@@ -2335,8 +3044,9 @@ fn bind_table_with_joins<'t>(
                 coalesce_pairs.iter().map(|(l, r)| (*l, (*l, *r))).collect();
             let mut columns = Vec::with_capacity(merged_scope.columns.len() + coalesce_pairs.len());
             for index in 0..merged_scope.columns.len() {
-                if let Some((left_index, _)) = insert_before.get(&index) {
+                if let Some((left_index, right_index)) = insert_before.get(&index) {
                     let mut common = merged_scope.columns[*left_index].clone();
+                    common.nullable &= merged_scope.columns[*right_index].nullable;
                     common.qualifier = None;
                     common.hidden = false;
                     // Oracle rejects a qualified NATURAL join key (ORA-25155); other
@@ -2364,13 +3074,14 @@ fn bind_table_with_joins<'t>(
             right: Box::new(right.plan),
             join_type,
             predicate,
+            subqueries,
             coalesce_pairs,
             left_width,
             right_width,
             left_scope: left.scope,
             merged_scope: merged_scope.clone(),
             output_schema: output_schema.clone(),
-            right_candidate: Some(right_candidate),
+            right_candidate,
             propagate_enforced: false,
         };
         left = BoundRelation {
@@ -2405,10 +3116,12 @@ fn bind_lateral_join<'t>(
     }
     let dialect = ctx.config.dialect();
     // Compiled against the left scope; its values are read for each left row.
-    let mut probe_ctx = ctx.with_subquery_outer(Some((left.scope.clone(), None)));
+    let left_outer = left.scope.clone().enclosed_by(binder.outer_scope.as_ref());
+    let mut probe_ctx = ctx.with_subquery_outer(Some((left_outer.clone(), None)));
     probe_ctx.explain_only = true;
-    let (right, mut right_schema, _) =
+    let (right, mut right_schema, reach) =
         super::recursive::Member::compile(subquery.clone(), &probe_ctx)?;
+    binder.reaches(reach.saturating_sub(1));
     if let Some(alias) = alias
         && !alias.columns.is_empty()
     {
@@ -2422,12 +3135,15 @@ fn bind_lateral_join<'t>(
     let qualifier = alias.map(|alias| normalize_ident(&alias.name, dialect));
     let mut right_scope = Scope::default();
     for column in &right_schema {
-        right_scope.columns.push(ScopeColumn::new(
-            normalize_derived_column_name(&column.name, dialect),
-            qualifier.clone(),
-            column.data_type.clone(),
-            false,
-        ));
+        right_scope.columns.push(
+            ScopeColumn::new(
+                normalize_derived_column_name(&column.name, dialect),
+                qualifier.clone(),
+                column.data_type.clone(),
+                false,
+            )
+            .with_nullable(column.nullable || join_type == JoinType::Left),
+        );
     }
     let right_width = right_scope.columns.len();
     let merged_scope = left.scope.merge(&right_scope);
@@ -2446,7 +3162,7 @@ fn bind_lateral_join<'t>(
         plan: LogicalPlan::Lateral {
             left: Box::new(left.plan),
             right: std::sync::Arc::new(right),
-            left_scope: left.scope,
+            left_scope: left_outer,
             predicate,
             keep_unmatched: join_type == JoinType::Left,
             right_width,
@@ -2493,6 +3209,7 @@ fn build_using_predicate(
 fn invalid_view_error(view: &ViewDef, error: DbError) -> DbError {
     match error {
         DbError::InvalidObject(_)
+        | DbError::Rule(trixdb_core::Rule::LockingRead { .. })
         | DbError::Storage(_)
         | DbError::Internal(_)
         | DbError::SerializationConflict
@@ -2639,22 +3356,21 @@ fn bind_table_factor<'t>(
         return bind_table_factor(&derived, ctx, binder, selection, mode, column_usage);
     }
     if let TableFactor::Derived {
-        subquery,
-        alias,
-        lateral,
-        ..
+        subquery, alias, ..
     } = factor
     {
-        if *lateral {
-            return Err(DbError::Unsupported(
-                "LATERAL is only supported as the right side of a join".into(),
-            ));
-        }
         let qualifier = alias
             .as_ref()
             .map(|alias| normalize_ident(&alias.name, ctx.config.dialect()));
-        let usage = analyze_query_column_usage(subquery, ctx.config.dialect());
-        let Some(inner) = bind_query_impl(subquery, ctx, &usage, binder.defer_binds)? else {
+        let mut usage = analyze_query_column_usage(subquery, ctx.config.dialect());
+        let row_lock = qualifier
+            .as_deref()
+            .or(Some(""))
+            .filter(|_| ctx.config.semantics().locks_by_column)
+            .and_then(|qualifier| lock_of_view(qualifier, ctx));
+        usage.all_columns |= row_lock.is_some();
+        let inner_ctx = ctx.with_row_locks(row_lock.as_slice());
+        let Some(inner) = bind_query_impl(subquery, &inner_ctx, &usage, binder.defer_binds)? else {
             binder.template_uncacheable = true;
             return Ok(None);
         };
@@ -2664,6 +3380,7 @@ fn bind_table_factor<'t>(
             ));
         }
         let mut inner = inner;
+        binder.reaches(inner.outer_reach);
         if let Some(alias) = alias
             && !alias.columns.is_empty()
         {
@@ -2683,7 +3400,8 @@ fn bind_table_factor<'t>(
                     column.data_type.clone(),
                     false,
                 )
-                .with_spelling(&column.name),
+                .with_spelling(&column.name)
+                .with_nullable(column.nullable),
             );
         }
         let output_schema = inner.output_schema.clone();
@@ -2748,7 +3466,8 @@ fn bind_table_factor<'t>(
                     column.data_type.clone(),
                     false,
                 )
-                .with_spelling(&column.name),
+                .with_spelling(&column.name)
+                .with_nullable(column.nullable),
             );
         }
         return Ok(Some(BoundRelation {
@@ -2831,6 +3550,7 @@ fn bind_table_factor<'t>(
                 view.qualified_name()
             )));
         };
+        let row_lock = lock_of_view(&qualifier, ctx);
         let mut view_path = ctx.view_path.to_vec();
         view_path.push(key);
         let child_ctx = ReadContext {
@@ -2851,6 +3571,7 @@ fn bind_table_factor<'t>(
             catalog_pin: ctx.catalog_pin.clone(),
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: None,
+            row_locks: row_lock.as_slice(),
             cte_rows: &[],
             // A view runs with its owner's rights: stored functions in its
             // body need EXECUTE for the owner, not for the caller.
@@ -2863,7 +3584,8 @@ fn bind_table_factor<'t>(
             virtual_relation: ctx.virtual_relation,
             subquery_runner: ctx.subquery_runner,
         };
-        let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect());
+        let mut view_usage = analyze_query_column_usage(query, child_ctx.config.dialect());
+        view_usage.all_columns |= !child_ctx.row_locks.is_empty();
         let Some(inner) = bind_query_impl(query, &child_ctx, &view_usage, binder.defer_binds)
             .map_err(|error| {
                 // Every kind of failure names the view it came out of.
@@ -2889,6 +3611,9 @@ fn bind_table_factor<'t>(
         validate_view_runtime_shape(&view, &inner.output_schema)?;
 
         let mut scope = view.scope(Some(qualifier));
+        for (column, runtime) in scope.columns.iter_mut().zip(&inner.output_schema) {
+            column.nullable = runtime.nullable;
+        }
         if mode.needs_rownum {
             scope
                 .columns
@@ -2936,6 +3661,7 @@ fn bind_table_factor<'t>(
                         column.data_type.clone(),
                         false,
                     )
+                    .with_nullable(column.nullable)
                 })
                 .collect(),
         };
@@ -3193,7 +3919,7 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
     let mentions_with = sqlparser::ast::Visit::visit(query, &mut FindWith).is_break();
     if !mentions_rowid
         && !mentions_with
-        && !trixdb_dialect_oracle::routine::mentions_stored_function(
+        && !crate::routine::mentions_stored_function(
             query,
             ctx.catalog,
             ctx.config.dialect(),
@@ -3266,6 +3992,7 @@ fn scope_from_meta(meta: &[ColumnMeta]) -> Scope {
             .iter()
             .map(|column| {
                 ScopeColumn::new(column.name.clone(), None, column.data_type.clone(), false)
+                    .with_nullable(column.nullable)
             })
             .collect(),
     }

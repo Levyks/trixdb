@@ -10,7 +10,8 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
-use crate::plsql::StoredCode;
+use trixdb_compiler_port::procedure::StoredCode;
+use trixdb_dialect_oracle::plsql;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, SelectItem,
     SetExpr, Value as AstValue, VisitMut, VisitorMut, visit_expressions,
@@ -24,7 +25,7 @@ use trixdb_core::{DbError, Dialect};
 /// the routine's qualified name as a string literal.
 pub const MARKER: &str = "TRIXDB$ROUTINE";
 
-fn function_name(expr: &Expr, _dialect: Dialect) -> Option<Vec<String>> {
+fn function_name(expr: &Expr, dialect: Dialect) -> Option<Vec<String>> {
     let Expr::Function(function) = expr else {
         return None;
     };
@@ -43,7 +44,7 @@ fn function_name(expr: &Expr, _dialect: Dialect) -> Option<Vec<String>> {
         .0
         .iter()
         .map(|part| match part {
-            ObjectNamePart::Identifier(ident) => crate::naming::normalize_ident(ident),
+            ObjectNamePart::Identifier(ident) => crate::dialect::Frontend::for_dialect(dialect).normalize_ident(ident),
             #[allow(unreachable_patterns)]
             _ => String::new(),
         })
@@ -224,11 +225,15 @@ pub fn split_marker(query: &Query) -> Option<(String, Query)> {
     Some((name.clone(), args))
 }
 
-pub use trixdb_compiler_port::procedure::resolve_callable;
+use crate::stored::resolve_function;
 
 /// The unit of the callable `name` when it is a function.
 fn is_function(code: &StoredCode, name: &str) -> bool {
-    crate::plsql::stored_return_type(code, name).is_ok()
+    match crate::stored::mysql_return_type(code) {
+        Some(_) => matches!(code, StoredCode::Sub { definition, .. }
+            if definition.kind == trixdb_catalog::ProgramUnitKind::Function),
+        None => plsql::stored_return_type(code, name).is_ok(),
+    }
 }
 
 /// `DBMS_METADATA.GET_DDL`, served from the dictionary views.
@@ -250,13 +255,13 @@ fn function_target(
         && let Some(package) = package
     {
         let member = format!("{package}.{bare}");
-        if let Some(code) = resolve_callable(catalog, current_schema, &member)
+        if let Some(code) = resolve_function(catalog, current_schema, &member)
             && is_function(&code, &member)
         {
             return Some(member);
         }
     }
-    let code = resolve_callable(catalog, current_schema, &name)?;
+    let code = resolve_function(catalog, current_schema, &name)?;
     is_function(&code, &name).then_some(name)
 }
 
@@ -276,7 +281,7 @@ pub fn called_units<V: sqlparser::ast::Visit>(
         if let Some(parts) = function_name(expr, dialect)
             && let Some(name) = function_target(catalog, schema, package, &parts)
             && name != GET_DDL
-            && let Some(code) = resolve_callable(catalog, schema, &name)
+            && let Some(code) = resolve_function(catalog, schema, &name)
         {
             let unit = code.unit();
             let identity = (unit.owner.clone(), unit.name.clone());
@@ -298,9 +303,12 @@ pub fn return_type(
     if qualified == GET_DDL {
         return Ok(trixdb_core::DataType::Varchar { max_len: None });
     }
-    let code = resolve_callable(catalog, schema, qualified)
+    let code = resolve_function(catalog, schema, qualified)
         .ok_or_else(|| DbError::Internal(format!("stored function {qualified} disappeared")))?;
-    let text = crate::plsql::stored_return_type(&code, qualified)?;
+    if let Some(declared) = crate::stored::mysql_return_type(&code) {
+        return declared;
+    }
+    let text = plsql::stored_return_type(&code, qualified)?;
     // `table.column%TYPE` takes the column's type.
     if let Some(anchor) = text
         .strip_suffix("%TYPE")
@@ -333,5 +341,5 @@ pub fn return_type(
         .try_with_sql(&text)
         .and_then(|mut parser| parser.parse_data_type())
         .map_err(|e| DbError::Syntax(format!("unsupported return type `{text}`: {e}")))?;
-    crate::types::convert_data_type(&ast)
+    trixdb_dialect_oracle::types::convert_data_type(&ast)
 }

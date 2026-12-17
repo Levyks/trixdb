@@ -23,7 +23,7 @@ use trixdb_ir::expr::{
 };
 use trixdb_ir::spec::{FetchCount, FetchWindow, JoinType, RowLimit, RowWindow, SetOperator};
 use trixdb_planner::access::{AccessTemplate, choose_access, exactly_enforced, partition_bounds};
-use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockSpec, RowLockWait};
+use trixdb_planner::logical::{ConjunctId, LogicalConjunct, LogicalLockTarget, RowLockWait};
 
 use super::program::bind_access;
 use super::recursive::{Member, RecursiveTable};
@@ -44,7 +44,6 @@ pub(super) type Reorder = (AccessPath<usize>, bool);
 pub(crate) struct CompiledQuery {
     pub(super) recursion: Vec<Arc<RecursiveTable>>,
     pub(super) body: Node,
-    pub(super) locks: Option<LogicalLockSpec>,
     pub(super) output_schema: Vec<ColumnMeta>,
     pub(super) sort: Option<CompiledSort>,
     pub(super) carry_input_for_order: bool,
@@ -89,11 +88,16 @@ pub(super) enum Node {
     },
     Join(Box<JoinNode>),
     Selection(Box<SelectionNode>),
+    LockRows {
+        input: Box<Node>,
+        targets: Vec<LogicalLockTarget>,
+    },
     Aggregate {
         input: Box<Node>,
         input_width: usize,
         group_exprs: Vec<BoundExpr>,
         specs: Vec<AggregateSpec>,
+        subqueries: Option<LogicalSubqueryBatch>,
         output_exprs: Vec<BoundExpr>,
         having: Option<BoundExpr>,
         schema: Vec<ColumnMeta>,
@@ -214,6 +218,7 @@ pub(super) struct GeneralJoin {
     pub(super) right: Node,
     pub(super) join_type: JoinType,
     pub(super) predicate: Option<BoundExpr>,
+    pub(super) subqueries: Option<LogicalSubqueryBatch>,
     pub(super) keys: Option<(Vec<usize>, Vec<usize>, Option<BoundExpr>)>,
     pub(super) joined_schema: Vec<ColumnMeta>,
     pub(super) coalesce_pairs: Vec<(usize, usize)>,
@@ -323,14 +328,7 @@ fn open_clauses(
         .and_then(Option::as_ref);
     let body = open_node(&query.body, ctx, frame, reorder)?;
     let (held, single_partition) = (body.held, body.single_partition);
-    let mut plan = if let Some(mut lock_spec) = query.locks {
-        if let Some(secs) = ctx.for_update.as_ref().and_then(|fu| fu.wait_secs) {
-            lock_spec.wait = RowLockWait::Wait(std::time::Duration::from_secs(secs));
-        }
-        attach_for_update(body.plan, lock_spec)?
-    } else {
-        body.plan
-    };
+    let mut plan = body.plan;
     let mut output_schema = query.output_schema.clone();
     // A scalar subquery is typed only once its evaluator is built; until then
     // its column carries the unsized VARCHAR placeholder. Projection results
@@ -474,22 +472,56 @@ fn open_node(
         }
         Node::Join(join) => open_join(join, ctx, frame, reorder)?,
         Node::Selection(selection) => open_selection(selection, ctx, frame, reorder)?,
+        Node::LockRows { input, targets } => {
+            let child = open_node(input, ctx, frame, reorder)?;
+            let timeout = ctx.for_update.as_ref().and_then(|lock| lock.wait_secs);
+            let targets = targets
+                .iter()
+                .map(|target| lock_target(target, timeout, ctx, frame))
+                .collect::<Result<Vec<_>, _>>()?;
+            child.wrap(|input| PhysicalPlan::LockRows {
+                output_schema: input.output_schema().to_vec(),
+                input,
+                targets,
+            })
+        }
         Node::Aggregate {
             input,
             input_width,
             group_exprs,
             specs,
+            subqueries,
             output_exprs,
             having,
             schema,
             carry_input_for_order,
         } => {
             let child = open_node(input, ctx, frame, None)?;
-            let group_exprs = frame.exprs(group_exprs)?;
-            let specs = specs
+            let mut group_exprs = frame.exprs(group_exprs)?;
+            let mut specs = specs
                 .iter()
                 .map(|spec| frame.aggregate(spec))
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(LogicalSubqueryBatch { captures }) = subqueries {
+                let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
+                let computed = group_exprs
+                    .iter_mut()
+                    .chain(specs.iter_mut().flat_map(|spec| {
+                        let AggregateSpec { arg, ordered, .. } = spec;
+                        arg.as_deref_mut().into_iter().chain(
+                            ordered
+                                .iter_mut()
+                                .flat_map(|o| o.keys.iter_mut().map(|key| &mut key.expr)),
+                        )
+                    }));
+                for expr in computed {
+                    *expr = trixdb_ir::expr::rewrite_scalar_subqueries_lazy(
+                        &*expr,
+                        &slot_types,
+                        &evaluator,
+                    )?;
+                }
+            }
             let output_exprs = frame.exprs(output_exprs)?;
             let having = frame.option(having)?;
             child.wrap(|input| PhysicalPlan::HashAggregate {
@@ -623,7 +655,11 @@ fn open_lateral(
     let mut joined = Vec::new();
     for left_row in left_rows {
         ctx.cancel.check()?;
-        let outer = Arc::new(left_row.values.clone());
+        let outer = Arc::new(
+            lateral
+                .left_scope
+                .outer_values(&left_row.values, super::program::outer_values(ctx)),
+        );
         let row_ctx = ctx.with_subquery_outer(Some((lateral.left_scope.clone(), Some(outer))));
         let mut matched = false;
         for right_row in lateral.right.rows(&row_ctx)? {
@@ -687,6 +723,44 @@ fn execution_stats<'a>(
     frame: &Frame<'_>,
 ) -> Option<&'a trixdb_ir::controls::PlanInstrumentation> {
     ctx.instr.as_deref().filter(|_| !frame.is_describing())
+}
+
+fn lock_target(
+    target: &LogicalLockTarget,
+    timeout: Option<u64>,
+    ctx: &ReadContext<'_, '_>,
+    frame: &Frame<'_>,
+) -> Result<trixdb_executor::operators::LockTarget, DbError> {
+    let LogicalLockTarget {
+        table,
+        columns,
+        spec,
+    } = target;
+    let wait = match spec.wait {
+        RowLockWait::Wait(limit) => {
+            trixdb_storage::LockWait::Wait(timeout.map_or(limit, std::time::Duration::from_secs))
+        }
+        RowLockWait::NoWait => trixdb_storage::LockWait::NoWait,
+        RowLockWait::SkipLocked => trixdb_storage::LockWait::SkipLocked,
+    };
+    Ok(trixdb_executor::operators::LockTarget {
+        table: Arc::clone(table),
+        partitions: scan_partitions(ctx, frame, table, &[])?
+            .iter()
+            .map(|partition| partition.id)
+            .collect(),
+        primary_key: table
+            .primary_key
+            .iter()
+            .map(|column| columns[*column])
+            .collect(),
+        mode: if spec.exclusive {
+            trixdb_storage::LockMode::Exclusive
+        } else {
+            trixdb_storage::LockMode::Shared
+        },
+        wait,
+    })
 }
 
 /// The partitions of `table` a scan bounded on its partitioning column visits.
@@ -1062,6 +1136,21 @@ fn open_general(
     frame: &Frame<'_>,
 ) -> Result<Opened, DbError> {
     let right = open_node(&join.right, ctx, frame, None)?;
+    let evaluator = join
+        .subqueries
+        .as_ref()
+        .map(|batch| build_subquery_evaluator(&batch.captures, ctx))
+        .transpose()?;
+    let condition = |expr: &Option<BoundExpr>| -> Result<Option<BoundExpr>, DbError> {
+        let expr = frame.option(expr)?;
+        match (expr, &evaluator) {
+            (Some(expr), Some((evaluator, slot_types))) => {
+                trixdb_ir::expr::rewrite_scalar_subqueries_lazy(&expr, slot_types, evaluator)
+                    .map(Some)
+            }
+            (expr, _) => Ok(expr),
+        }
+    };
     let mut plan = if let Some((left_keys, right_keys, residual)) = &join.keys {
         PhysicalPlan::HashJoin {
             left: Box::new(left.plan),
@@ -1069,7 +1158,7 @@ fn open_general(
             join_type: join.join_type,
             left_keys: left_keys.clone(),
             right_keys: right_keys.clone(),
-            residual: frame.option(residual)?,
+            residual: condition(residual)?,
             schema: join.joined_schema.clone(),
         }
     } else {
@@ -1077,7 +1166,7 @@ fn open_general(
             left: Box::new(left.plan),
             right: Box::new(right.plan),
             join_type: join.join_type,
-            predicate: frame.option(&join.predicate)?,
+            predicate: condition(&join.predicate)?,
             schema: join.joined_schema.clone(),
         }
     };
@@ -1101,60 +1190,6 @@ fn open_general(
         held: left.held,
         single_partition: left.single_partition,
     })
-}
-
-fn is_single_scan_chain(plan: &PhysicalPlan) -> bool {
-    match plan {
-        PhysicalPlan::Scan(_) | PhysicalPlan::EmptyVec { .. } => true,
-        PhysicalPlan::Filter { input, .. }
-        | PhysicalPlan::SemiJoin { input, .. }
-        | PhysicalPlan::Rownum { input, .. }
-        | PhysicalPlan::RownumFilter { input, .. } => is_single_scan_chain(input),
-        _ => false,
-    }
-}
-
-fn attach_for_update(plan: PhysicalPlan, spec: LogicalLockSpec) -> Result<PhysicalPlan, DbError> {
-    match plan {
-        PhysicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => Ok(PhysicalPlan::Project {
-            input: Box::new(attach_for_update(*input, spec)?),
-            exprs,
-            schema,
-        }),
-        PhysicalPlan::ProjectWithInputCarry {
-            input,
-            exprs,
-            schema,
-        } => Ok(PhysicalPlan::ProjectWithInputCarry {
-            input: Box::new(attach_for_update(*input, spec)?),
-            exprs,
-            schema,
-        }),
-        other if is_single_scan_chain(&other) => {
-            let output_schema = other.output_schema().to_vec();
-            Ok(PhysicalPlan::ForUpdate {
-                input: Box::new(other),
-                mode: if spec.exclusive {
-                    trixdb_storage::LockMode::Exclusive
-                } else {
-                    trixdb_storage::LockMode::Shared
-                },
-                wait: match spec.wait {
-                    RowLockWait::Wait(limit) => trixdb_storage::LockWait::Wait(limit),
-                    RowLockWait::NoWait => trixdb_storage::LockWait::NoWait,
-                    RowLockWait::SkipLocked => trixdb_storage::LockWait::SkipLocked,
-                },
-                output_schema,
-            })
-        }
-        _ => Err(DbError::Unsupported(
-            "FOR UPDATE is only supported on single-table queries without joins, aggregates, DISTINCT, or set operations".into(),
-        )),
-    }
 }
 
 /// Move the conjuncts of a WHERE predicate that read one join input only down

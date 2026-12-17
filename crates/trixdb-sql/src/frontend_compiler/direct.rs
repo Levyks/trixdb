@@ -184,7 +184,7 @@ fn uniquely_bounded_by_equality(table: &TableDef, predicate: &[Conjunct]) -> boo
 impl DirectPlan {
     /// The direct point or index walk of a statement's bound tree.
     pub(crate) fn select(logical: &LogicalQuery, catalog_generation: u64) -> Option<Self> {
-        if logical.used_outer {
+        if logical.outer_reach > 0 {
             return None;
         }
         Self::recognize(logical, catalog_generation, false).filter(Self::has_direct_path)
@@ -201,7 +201,6 @@ impl DirectPlan {
 
     fn recognize(logical: &LogicalQuery, catalog_generation: u64, subquery: bool) -> Option<Self> {
         if !logical.recursion.is_empty()
-            || logical.locks.is_some()
             || logical.deferred_projection.is_some()
             || logical
                 .row_limit
@@ -989,15 +988,17 @@ fn eval_conjunct_raw(
                 RawCol::Fallback => Ok(RawEvalResult::Fallback),
             }
         }
-        (DataType::Varchar { .. }, Value::Varchar(r)) => match raw.col_str(col_idx)? {
-            RawCol::Null => Ok(RawEvalResult::Reject),
-            RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r.as_str())) {
-                RawEvalResult::Accept
-            } else {
-                RawEvalResult::Reject
-            }),
-            RawCol::Fallback => Ok(RawEvalResult::Fallback),
-        },
+        (DataType::Varchar { .. } | DataType::Text(_), Value::Varchar(r)) => {
+            match raw.col_str(col_idx)? {
+                RawCol::Null => Ok(RawEvalResult::Reject),
+                RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r.as_str())) {
+                    RawEvalResult::Accept
+                } else {
+                    RawEvalResult::Reject
+                }),
+                RawCol::Fallback => Ok(RawEvalResult::Fallback),
+            }
+        }
         (DataType::Bool, Value::Bool(r)) => match raw.col_bool(col_idx)? {
             RawCol::Null => Ok(RawEvalResult::Reject),
             RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r)) {

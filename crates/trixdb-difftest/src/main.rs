@@ -52,8 +52,8 @@ const USAGE: &str = "difftest [options]
                    (mariadb:11.8, mariadb:11.8.9, mariadb:12.3, mysql:8.4; never pulled) and
                    compare against it. Needs TRIXDB_MYSQL_DISPOSABLE=1.
   --managed-oracle IMAGE
-                   oracle dialect: the same for gvenzl/oracle-xe:11 (Oracle 11g) or
-                   gvenzl/oracle-free:23 | :23-slim (Oracle Free). Needs --ojdbc-jar and
+                   oracle dialect: the same for gvenzl/oracle-xe:11 | :11-full
+                   (Oracle 11g) or gvenzl/oracle-free:23 | :23-slim | :23-slim-faststart. Needs --ojdbc-jar and
                    TRIXDB_ORACLE_DISPOSABLE=1. One real reference per invocation.
   --ojdbc-jar PATH absolute path of the JDBC thin jar (no environment fallback)
   --corpus DIR     case files (default: the crate's corpus/)
@@ -65,6 +65,9 @@ const USAGE: &str = "difftest [options]
   --generate SEED  run generated workloads (either dialect); repeatable
   --holdout SEED   the held-out space: another schema, shapes, values and stream
   --count N        cases per generated set (default 200)
+  --observations FILE
+                   write what each case observed as JSON: the reference's typed answer and
+                   every target's verdict; never overwrites
   --shrink BUDGET  re-run up to BUDGET comparisons to minimize each of the first failing
                    cases, printing the seed and the minimized case in corpus format
   --require-reference
@@ -84,6 +87,7 @@ struct Args {
     filter: String,
     ledger: Option<PathBuf>,
     write_ledger: Option<PathBuf>,
+    observations: Option<PathBuf>,
     generate: Vec<(u64, bool)>,
     count: usize,
     mysql: bool,
@@ -107,6 +111,7 @@ impl Default for Args {
             filter: String::new(),
             ledger: None,
             write_ledger: None,
+            observations: None,
             generate: Vec::new(),
             count: 200,
             mysql: false,
@@ -224,6 +229,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>, ambient: Ambient) -> Resul
             "--filter" => out.filter = value,
             "--ledger" => out.ledger = Some(value.into()),
             "--write-ledger" => out.write_ledger = Some(value.into()),
+            "--observations" => out.observations = Some(value.into()),
             "--generate" => out.generate.push((seed()?, false)),
             "--holdout" => out.generate.push((seed()?, true)),
             "--count" => out.count = value.parse().map_err(|_| "bad count".to_string())?,
@@ -847,19 +853,17 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
         println!("REQUIRED {line}");
     }
 
+    if let Some(path) = &args.observations {
+        write_new(path, &observations(&profile, &args.targets, &reports))
+            .map_err(|e| format!("--observations {}: {e}", path.display()))?;
+    }
+
     if let Some(path) = &args.write_ledger {
         if Some(path) == args.ledger.as_ref() {
             return Err("--write-ledger must not name the --ledger file".into());
         }
         let text = ledger::render(&record, &notes);
-        // create_new: a review artifact never replaces an existing file.
-        use std::io::Write as _;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .and_then(|mut f| f.write_all(text.as_bytes()))
-            .map_err(|e| format!("--write-ledger {}: {e}", path.display()))?;
+        write_new(path, &text).map_err(|e| format!("--write-ledger {}: {e}", path.display()))?;
     }
 
     if args.shrink > 0 {
@@ -890,6 +894,63 @@ async fn compare(args: &Args, targets: &mut [Box<dyn Target>]) -> Result<bool, S
     }
     clean &= judged.problems.is_empty();
     Ok(clean)
+}
+
+/// A review artifact never replaces an existing file.
+fn write_new(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+}
+
+/// The run as a record other tools read. A target that agrees with the
+/// reference is `match`; any other verdict lists its differences.
+fn observations(profile: &Profile, targets: &[String], reports: &[run::CaseReport]) -> String {
+    use serde_json::json;
+    let cases: serde_json::Map<String, serde_json::Value> = reports
+        .iter()
+        .map(|report| {
+            let verdicts: serde_json::Map<String, serde_json::Value> = report
+                .executed
+                .iter()
+                .chain(report.skipped.iter().map(|(target, _)| target))
+                .map(|target| {
+                    let differences: Vec<String> = report
+                        .failures
+                        .iter()
+                        .filter(|failure| failure.target == *target)
+                        .map(|failure| failure.line())
+                        .collect();
+                    let verdict = if !report.executed.contains(target) {
+                        json!("not run")
+                    } else if differences.is_empty() {
+                        json!("match")
+                    } else {
+                        json!(differences)
+                    };
+                    (target.clone(), verdict)
+                })
+                .collect();
+            (
+                report.id.clone(),
+                json!({
+                    "judged_by_reference": report.reference_ran,
+                    "reference": report.reference,
+                    "targets": verdicts,
+                }),
+            )
+        })
+        .collect();
+    let record = json!({
+        "profile": profile.id(),
+        "environment": profile.report(),
+        "targets": targets,
+        "cases": cases,
+    });
+    format!("{record:#}\n")
 }
 
 /// Minimize the first failing cases (at most three), printing each with the
@@ -1190,8 +1251,10 @@ mod config_tests {
         // Both Oracle product lines are accepted.
         for image in [
             "gvenzl/oracle-xe:11",
+            "gvenzl/oracle-xe:11-full",
             "gvenzl/oracle-free:23",
             "gvenzl/oracle-free:23-slim",
+            "gvenzl/oracle-free:23-slim-faststart",
         ] {
             assert!(
                 parse(

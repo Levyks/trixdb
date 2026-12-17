@@ -3162,8 +3162,7 @@ impl Connection {
                         Ok(Value::String(num.value))
                     }
                     OracleType::Varchar | OracleType::Char | OracleType::Long => {
-                        let s = String::from_utf8_lossy(&bytes).to_string();
-                        Ok(Value::String(s))
+                        Ok(Value::String(crate::row::decode_text(&bytes, col.csfrm)))
                     }
                     OracleType::Raw | OracleType::LongRaw => {
                         // RAW/LONG RAW types - return as bytes
@@ -3883,8 +3882,8 @@ impl Connection {
             // Parse column metadata per Python's _process_metadata
             let ora_type_num = buf.read_u8()?;
             buf.skip_ub1()?; // flags
-            let precision = buf.read_u8()?; // precision as SB1
-            let scale = buf.read_u8()?; // scale as SB1
+            let precision = buf.read_u8()? as i8; // precision as SB1
+            let scale = buf.read_u8()? as i8; // scale as SB1
             let buffer_size = buf.read_ub4()?;
 
             buf.skip_ub4()?; // max_num_array_elements
@@ -3892,7 +3891,7 @@ impl Connection {
             let _oid = buf.read_bytes_with_length()?; // OID
             buf.skip_ub2()?; // version
             buf.skip_ub2()?; // charset_id
-            let _csfrm = buf.read_u8()?; // charset form
+            let csfrm = buf.read_u8()?; // charset form
             let max_size = buf.read_ub4()?;
 
             // For TTC field version >= 12.2 (8), skip oaccolid
@@ -3900,7 +3899,7 @@ impl Connection {
                 buf.skip_ub4()?; // oaccolid
             }
 
-            let _nulls_allowed = buf.read_u8()?;
+            let nulls_allowed = buf.read_u8()? != 0;
             buf.skip_ub1()?; // v7 length of name
             let name = buf.read_string_with_ub4_length()?.unwrap_or_default();
             let _schema = buf.read_string_with_ub4_length()?; // schema
@@ -3944,9 +3943,11 @@ impl Connection {
                 .unwrap_or(crate::constants::OracleType::Varchar);
 
             let mut col = ColumnInfo::new(&name, oracle_type);
+            col.nullable = nulls_allowed;
             col.data_size = if max_size > 0 { max_size } else { buffer_size };
             col.precision = precision as i16;
             col.scale = scale as i16;
+            col.csfrm = csfrm;
             columns.push(col);
         }
 

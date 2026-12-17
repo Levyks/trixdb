@@ -28,10 +28,10 @@ use trixdb_core::cancel::{Cancel, CancelSignal};
 use trixdb_core::stage::{self, Stage};
 use trixdb_core::{DbError, Fault, FaultContext, Phase};
 use trixdb_engine::cursor::FetchLimits;
-use trixdb_engine::result::{MutationResult, Outcome, SessionStatus};
+use trixdb_engine::result::{CallResult, Execution, MutationResult, Outcome, SessionStatus};
 use trixdb_sql::{Engine, Prepared, Session, SessionConfig};
 
-use crate::convert::{ResultMode, RowEncoder, param_value, wire_error, wire_fault};
+use crate::convert::{Cell, ResultMode, RowEncoder, param_value, wire_error, wire_fault};
 
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 /// Maximum pending result batches per connection: one queued and one being
@@ -349,11 +349,84 @@ enum Reply {
         status: SessionStatus,
     },
     Ok(OkResponse),
+    /// The result sets of a call, then how it ended.
+    Many {
+        sets: Vec<ResultSet>,
+        end: Result<OkResponse, Fault>,
+        status: SessionStatus,
+    },
+}
+
+struct ResultSet {
+    columns: Vec<Column>,
+    rows: Vec<Vec<Cell>>,
 }
 
 struct Executed {
     outcome: Outcome,
     status: SessionStatus,
+    /// The failure of a call that had sent result sets before it.
+    failure: Option<Fault>,
+    /// The client gave its connection up with the transaction.
+    release: bool,
+}
+
+/// Keep the result sets a call sent before it failed: the client has to see
+/// them before the error.
+fn executed(session: &mut Session, ran: Result<Execution, DbError>) -> Result<Executed, DbError> {
+    match ran {
+        Ok(execution) => Ok(Executed {
+            outcome: execution.outcome,
+            status: execution.status,
+            failure: None,
+            release: session.release_requested(),
+        }),
+        Err(error) => {
+            let results = session.take_partial_results();
+            if results.is_empty() {
+                return Err(error);
+            }
+            let context = session.last_fault_context();
+            Ok(Executed {
+                outcome: Outcome::Call(CallResult {
+                    results,
+                    affected: 0,
+                    binds: Vec::new(),
+                }),
+                status: session.session_status(),
+                failure: Some(Fault::new(error, context)),
+                release: false,
+            })
+        }
+    }
+}
+
+/// Encode the collected result sets of a call.
+fn encode_sets(
+    call: CallResult,
+    mode: ResultMode,
+    max_packet: usize,
+) -> Result<Vec<ResultSet>, DbError> {
+    let mut sets = Vec::with_capacity(call.results.len());
+    for cursor in call.results {
+        let encoder = RowEncoder::new(cursor.schema())?;
+        let mut rows = Vec::new();
+        for row in cursor.into_rows()? {
+            let cells = encoder.encode_row(row.values)?;
+            let bytes = encoder.wire_row_bytes(&cells, mode);
+            if bytes > max_packet {
+                return Err(DbError::ResourceExceeded(format!(
+                    "result row of {bytes} bytes exceeds MySQL packet limit {max_packet}"
+                )));
+            }
+            rows.push(cells);
+        }
+        sets.push(ResultSet {
+            columns: encoder.columns().to_vec(),
+            rows,
+        });
+    }
+    Ok(sets)
 }
 
 impl TrixdbShim {
@@ -635,6 +708,7 @@ fn collect_params(
 #[allow(clippy::too_many_arguments)]
 async fn stream_outcome(
     outcome: Outcome,
+    failure: Option<Fault>,
     status: SessionStatus,
     fetch_rows: usize,
     max_batch_bytes: usize,
@@ -773,6 +847,23 @@ async fn stream_outcome(
             claim.finish();
             Ok(Reply::Ok(ok))
         }
+        Outcome::Call(call) => {
+            let affected = call.affected;
+            let sets = encode_sets(call, mode, max_packet_bytes);
+            claim.finish();
+            Ok(Reply::Many {
+                sets: sets
+                    .map_err(|error| Fault::new(error, FaultContext::in_phase(Phase::Fetch)))?,
+                end: match failure {
+                    Some(fault) => Err(fault),
+                    None => Ok(OkResponse {
+                        affected_rows: affected,
+                        ..ok_response(status, None, found_rows)
+                    }),
+                },
+                status,
+            })
+        }
         Outcome::Command | Outcome::Plsql(_) => {
             let ok = ok_response(status, None, found_rows);
             claim.finish();
@@ -787,6 +878,30 @@ async fn send<W: AsyncWrite + Send + Unpin>(
 ) -> io::Result<()> {
     match reply {
         Ok(Reply::Ok(ok)) => results.completed(ok).await,
+        Ok(Reply::Many { sets, end, status }) => {
+            let mut results = results;
+            for set in &sets {
+                let mut writer = results
+                    .start_with_status(&set.columns, status_flags(status), warning_count(status))
+                    .await?;
+                for row in &set.rows {
+                    for cell in row {
+                        writer.write_col(cell)?;
+                    }
+                    writer.end_row().await?;
+                }
+                results = writer
+                    .finish_one_with(status_flags(status), warning_count(status))
+                    .await?;
+            }
+            match end {
+                Ok(ok) => results.completed(ok).await,
+                Err(fault) => {
+                    let (kind, text) = wire_fault(&fault);
+                    results.error(kind, &text).await
+                }
+            }
+        }
         Ok(Reply::Rows {
             columns,
             mut rx,
@@ -1040,13 +1155,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
             Ok(binds) => {
                 let executed = run_worker(&limiter, &accounting, &token, session, move |s| {
                     let (execution, refreshed) = execute_current(s, &sql, &prepared, &binds)?;
-                    Ok((
-                        Executed {
-                            outcome: execution.outcome,
-                            status: execution.status,
-                        },
-                        refreshed,
-                    ))
+                    Ok((executed(s, Ok(execution))?, refreshed))
                 })
                 .await;
                 match executed {
@@ -1072,6 +1181,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                         let max_packet_bytes = self.options.max_packet_bytes;
                         stream_outcome(
                             executed.outcome,
+                            executed.failure,
                             executed.status,
                             fetch_rows,
                             max_batch_bytes,
@@ -1128,13 +1238,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
         let accounting = Arc::clone(&self.accounting);
         let sql = query.to_string();
         let executed = run_worker(&limiter, &accounting, &token, session, move |s| {
-            let execution = s.execute(&sql, &[])?;
-            Ok(Executed {
-                outcome: execution.outcome,
-                status: execution.status,
-            })
+            let ran = s.execute(&sql, &[]);
+            executed(s, ran)
         })
         .await;
+        let release = executed.as_ref().is_ok_and(|executed| executed.release);
         let reply = match executed {
             Ok(executed) => {
                 self.last_status = executed.status;
@@ -1144,6 +1252,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 let max_packet_bytes = self.options.max_packet_bytes;
                 stream_outcome(
                     executed.outcome,
+                    executed.failure,
                     executed.status,
                     fetch_rows,
                     max_batch_bytes,
@@ -1163,7 +1272,14 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for TrixdbShim {
                 Err(fault)
             }
         };
-        send(results, reply).await
+        send(results, reply).await?;
+        if release {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the client released its connection",
+            ));
+        }
+        Ok(())
     }
 
     async fn on_init<'a>(

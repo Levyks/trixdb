@@ -79,7 +79,10 @@ pub struct WindowSpec<E> {
     pub order: Vec<WindowOrderKey<E>>,
     /// `None` is Oracle's default: the whole partition without ORDER BY,
     /// otherwise the start of the partition through the last peer.
-    pub frame: Option<WindowFrame>,
+    pub frame: Option<WindowFrame<E>>,
+    /// `IGNORE NULLS`: a value function skips the rows where its argument is
+    /// NULL.
+    pub ignore_nulls: bool,
     /// Type of the appended column.
     pub data_type: DataType,
 }
@@ -91,21 +94,50 @@ pub struct WindowOrderKey<E> {
     pub nulls_first: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct WindowFrame {
-    /// `ROWS` counts rows; otherwise `RANGE`, where CURRENT ROW means peers.
-    pub rows: bool,
-    pub start: FrameBound,
-    pub end: FrameBound,
+/// What a frame bound counts. `CURRENT ROW` means the row itself for `Rows` and
+/// all its peers otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnits {
+    Rows,
+    Range,
+    /// Sets of peers.
+    Groups,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameBound {
+#[derive(Debug, Clone)]
+pub struct WindowFrame<E> {
+    pub units: FrameUnits,
+    pub start: FrameBound<E>,
+    pub end: FrameBound<E>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBound<E> {
     UnboundedPreceding,
     Preceding(u64),
+    /// `RANGE` with an offset: the order key that bounds the frame, computed
+    /// from the current row. It must not move backwards from one row to the
+    /// next, which a constant offset guarantees.
+    Key(Box<E>),
     CurrentRow,
     Following(u64),
     UnboundedFollowing,
+}
+
+impl<E> FrameBound<E> {
+    pub fn key(&self) -> Option<&E> {
+        match self {
+            Self::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    pub fn key_mut(&mut self) -> Option<&mut E> {
+        match self {
+            Self::Key(key) => Some(key),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -335,4 +367,8 @@ pub enum SetOperator {
     UnionAll,
     Intersect,
     Except,
+    /// A row as often as both sides have it.
+    IntersectAll,
+    /// A row as often as the left side has it more than the right.
+    ExceptAll,
 }

@@ -16,6 +16,19 @@ use crate::types::{
     OracleVector, RefCursor, RowId,
 };
 
+/// Decode character data. A column of the national character set (form 2)
+/// arrives as UTF-16, whatever the database character set is.
+pub(crate) fn decode_text(bytes: &[u8], csfrm: u8) -> String {
+    if csfrm != crate::constants::charset::FORM_NCHAR {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 /// Represents a value from an Oracle column.
 ///
 /// This enum covers all the data types that can be returned from Oracle queries.
@@ -503,7 +516,7 @@ impl<'a> RowDataDecoder<'a> {
         // Read the column data based on type
         match column.oracle_type {
             OracleType::Varchar | OracleType::Char | OracleType::Long => {
-                self.decode_string(buf)
+                self.decode_string(buf, column.csfrm)
             }
             OracleType::Number | OracleType::BinaryInteger => {
                 self.decode_number(buf)
@@ -570,9 +583,12 @@ impl<'a> RowDataDecoder<'a> {
     }
 
     /// Decode a string value
-    fn decode_string(&self, buf: &mut ReadBuffer) -> Result<Value> {
+    fn decode_string(&self, buf: &mut ReadBuffer, csfrm: u8) -> Result<Value> {
         match self.read_oracle_slice(buf)? {
             None => Ok(Value::Null),
+            Some(data) if csfrm == crate::constants::charset::FORM_NCHAR => {
+                Ok(Value::String(decode_text(&data, csfrm)))
+            }
             Some(data) => {
                 let s = String::from_utf8(data).map_err(|e| {
                     Error::DataConversionError(format!("Invalid UTF-8 in string: {}", e))

@@ -10,7 +10,9 @@ use trixdb_catalog::{CatalogState, ProgramUnitKind};
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 
 use crate::cursor::HostCursor;
+use crate::diagnostics::Condition;
 use crate::plsql::PlsqlOutBind;
+use crate::statement::Statement;
 use crate::trigger::{CompiledTrigger, TriggerEvent};
 
 /// A cursor over rows already read, for a host without streaming cursors.
@@ -241,8 +243,109 @@ impl OutputBuffer {
     }
 }
 
+/// What a statement of stored code produced.
+pub enum HostOutcome {
+    Rows(Box<dyn HostCursor>),
+    /// Anything else; counts and warnings are the session's.
+    Done,
+}
+
+fn not_in_this_host<T>(what: &str) -> Result<T, DbError> {
+    Err(DbError::Unsupported(format!(
+        "{what} is not supported where this code runs"
+    )))
+}
+
 /// Host execution bridge required by a [`ProceduralRuntime`].
 pub trait ProceduralHost {
+    /// Run a statement that was compiled with the code it stands in. Its
+    /// counts, generated key and warnings become the session's.
+    fn run(
+        &mut self,
+        _statement: &Arc<Statement>,
+        _binds: &[Value],
+    ) -> Result<HostOutcome, DbError> {
+        not_in_this_host("this statement")
+    }
+
+    /// The one value a compiled expression query returns. The counts of the
+    /// last statement stay as they are.
+    fn evaluate(&mut self, _query: &Arc<Statement>, _binds: &[Value]) -> Result<Value, DbError> {
+        not_in_this_host("this expression")
+    }
+
+    /// Add a result set to what the client receives.
+    fn send_rows(&mut self, _schema: Vec<ColumnMeta>, _rows: Vec<Row>) -> Result<(), DbError> {
+        not_in_this_host("a result set")
+    }
+
+    /// `value` as an assignment to `column` stores it.
+    fn store_value(
+        &mut self,
+        value: Value,
+        _column: &trixdb_catalog::ColumnDef,
+    ) -> Result<Value, DbError> {
+        Ok(value)
+    }
+
+    /// The user variable `name`, without its sign.
+    fn user_variable(&mut self, _name: &str) -> Value {
+        Value::Null
+    }
+
+    fn set_user_variable(&mut self, _name: &str, _value: Value) -> Result<(), DbError> {
+        not_in_this_host("SET")
+    }
+
+    fn system_variable(&mut self, name: &str) -> Result<Value, DbError> {
+        Err(DbError::UnknownSystemVariable(name.to_string()))
+    }
+
+    /// Assign `[@@][scope.]name`.
+    fn set_system_variable(&mut self, _name: &str, _value: Value) -> Result<(), DbError> {
+        not_in_this_host("SET")
+    }
+
+    /// What the last statement reported.
+    fn conditions(&self) -> Vec<Condition> {
+        Vec::new()
+    }
+
+    fn set_conditions(&mut self, _conditions: Vec<Condition>) {}
+
+    fn row_count(&self) -> i64 {
+        -1
+    }
+
+    fn set_row_count(&mut self, _rows: i64) {}
+
+    /// Keep `text` as the prepared statement `name`.
+    fn prepare_statement(&mut self, _name: &str, _text: &str) -> Result<(), DbError> {
+        not_in_this_host("PREPARE")
+    }
+
+    fn execute_prepared(&mut self, _name: &str, _binds: &[Value]) -> Result<HostOutcome, DbError> {
+        not_in_this_host("EXECUTE")
+    }
+
+    fn deallocate_prepared(&mut self, _name: &str) -> Result<(), DbError> {
+        not_in_this_host("DEALLOCATE PREPARE")
+    }
+
+    /// How many calls of `unit` are running inside the current statement.
+    fn routine_depth(&self, _unit: &UnitIdentity) -> usize {
+        0
+    }
+
+    /// Run a block of another stored language as one unit of work.
+    fn run_foreign_block(
+        &mut self,
+        _block: &str,
+        _binds: &[Value],
+    ) -> Result<Vec<PlsqlOutBind>, DbError> {
+        not_in_this_host("this call")
+    }
+
     fn query_rows(
         &mut self,
         sql: &str,
@@ -399,6 +502,22 @@ pub trait ProceduralRuntime: Send + Sync {
         sql: &str,
         binds: &[Value],
     ) -> Result<Vec<PlsqlOutBind>, DbError>;
+
+    /// Run a statement of the stored language itself, compiled by the same
+    /// frontend. Returns the binds it assigned, by slot.
+    fn run_program(
+        &self,
+        host: &mut dyn ProceduralHost,
+        program: &(dyn Any + Send + Sync),
+        binds: &[Value],
+    ) -> Result<Vec<(usize, Value)>, DbError>;
+
+    /// Run the body of a scheduled event.
+    fn run_event(
+        &self,
+        host: &mut dyn ProceduralHost,
+        unit: &Arc<trixdb_catalog::ProgramUnitDef>,
+    ) -> Result<(), DbError>;
 
     /// Run a trigger body and return the `NEW` image it left behind.
     fn run_trigger(

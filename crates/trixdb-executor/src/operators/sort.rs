@@ -13,6 +13,41 @@ use crate::volcano::{
 use trixdb_core::numeric::NumericDomain;
 use trixdb_ir::spec::{FetchCount, FetchWindow};
 
+/// The distinct rows seen so far, compared as `DISTINCT` compares them.
+pub struct DistinctRows {
+    keys: Vec<Vec<Value>>,
+    buckets: FxHashMap<u64, Vec<usize>>,
+    domains: Vec<Option<NumericDomain>>,
+}
+
+impl DistinctRows {
+    pub fn new(columns: &[ColumnMeta]) -> Self {
+        Self {
+            keys: Vec::new(),
+            buckets: FxHashMap::default(),
+            domains: key_domains_for_types(columns.iter().map(|column| &column.data_type)),
+        }
+    }
+
+    /// Whether `row` is new.
+    pub fn insert(&mut self, row: &[Value]) -> Result<bool, DbError> {
+        let key = coerce_key_row(row, &self.domains)?;
+        let bucket = self
+            .buckets
+            .entry(hash_key_row(&key, &self.domains))
+            .or_default();
+        if bucket
+            .iter()
+            .any(|index| key_rows_equal(&self.keys[*index], &key, &self.domains))
+        {
+            return Ok(false);
+        }
+        bucket.push(self.keys.len());
+        self.keys.push(key);
+        Ok(true)
+    }
+}
+
 pub struct DistinctExec {
     input: Option<Box<dyn Executor>>,
     schema: Vec<ColumnMeta>,
@@ -290,19 +325,22 @@ pub enum SetOpKind {
     Except,
 }
 
-/// Distinct-semantics binary set operation. Oracle evaluates INTERSECT and
-/// MINUS with implicit DISTINCT on both sides: duplicates collapse before
-/// membership is tested, and NULL keys compare equal to NULL keys (the same
+/// Binary set operation. Without `ALL` duplicates collapse on both sides before
+/// membership is tested; with it each right row answers for one left row. NULL keys compare equal to NULL keys (the same
 /// key-equality rules as DISTINCT, shared through `coerce_key_row` /
 /// `key_rows_equal`). The right side is materialized once as a key set; the
 /// left streams with dedupe tracking — memory is bounded by the distinct
 /// keys of both sides, charged to the operator budget.
 pub struct SetOpExec {
     kind: SetOpKind,
+    /// Rows count as often as they occur.
+    all: bool,
     left: Option<Box<dyn Executor>>,
     right: Option<Box<dyn Executor>>,
     schema: Vec<ColumnMeta>,
     right_keys: Vec<Vec<Value>>,
+    /// How many right rows with each key no left row has met yet.
+    right_left_over: Vec<u64>,
     right_buckets: FxHashMap<u64, Vec<usize>>,
     seen_left: Vec<Vec<Value>>,
     left_buckets: FxHashMap<u64, Vec<usize>>,
@@ -315,6 +353,7 @@ pub struct SetOpExec {
 impl SetOpExec {
     pub fn new(
         kind: SetOpKind,
+        all: bool,
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
         schema: Vec<ColumnMeta>,
@@ -322,10 +361,12 @@ impl SetOpExec {
         let key_domains = key_domains_for_types(schema.iter().map(|c| &c.data_type));
         Self {
             kind,
+            all,
             left: Some(left),
             right: Some(right),
             schema,
             right_keys: Vec::new(),
+            right_left_over: Vec::new(),
             right_buckets: FxHashMap::default(),
             seen_left: Vec::new(),
             left_buckets: FxHashMap::default(),
@@ -341,6 +382,15 @@ impl SetOpExec {
         self
     }
 
+    fn right_position(&self, hash: u64, key: &[Value]) -> Option<usize> {
+        self.right_buckets.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .copied()
+                .find(|index| key_rows_equal(&self.right_keys[*index], key, &self.key_domains))
+        })
+    }
+
     fn drain_right(&mut self) -> Result<(), DbError> {
         let Some(mut right) = self.right.take() else {
             return Ok(());
@@ -351,12 +401,10 @@ impl SetOpExec {
             self.limits.poll_cancel(self.examined)?;
             let key = coerce_key_row(right_buf.values(), &self.key_domains)?;
             let hash = hash_key_row(&key, &self.key_domains);
-            let duplicate = self.right_buckets.get(&hash).is_some_and(|bucket| {
-                bucket
-                    .iter()
-                    .any(|&idx| key_rows_equal(&self.right_keys[idx], &key, &self.key_domains))
-            });
-            if !duplicate {
+            let known = self.right_position(hash, &key);
+            if let Some(index) = known {
+                self.right_left_over[index] += 1;
+            } else {
                 let retained: u64 = key
                     .iter()
                     .map(|v| estimate_row_bytes(&Row::new(vec![v.clone()])))
@@ -364,6 +412,7 @@ impl SetOpExec {
                 self.limits.charge_workspace(retained, "set operation")?;
                 let idx = self.right_keys.len();
                 self.right_keys.push(key);
+                self.right_left_over.push(1);
                 self.right_buckets.entry(hash).or_default().push(idx);
             }
         }
@@ -381,14 +430,34 @@ impl Executor for SetOpExec {
         if !self.right_done {
             self.drain_right()?;
         }
-        let Some(left) = self.left.as_mut() else {
+        let Some(mut left) = self.left.take() else {
             return Ok(false);
         };
+        let found = self.next_from(&mut *left, out);
+        self.left = Some(left);
+        found
+    }
+}
+
+impl SetOpExec {
+    fn next_from(&mut self, left: &mut dyn Executor, out: &mut RowBuf) -> Result<bool, DbError> {
         while left.next_into(out)? {
             self.examined += 1;
             self.limits.poll_cancel(self.examined)?;
             let key = coerce_key_row(out.values(), &self.key_domains)?;
             let hash = hash_key_row(&key, &self.key_domains);
+            if self.all {
+                let matched = self
+                    .right_position(hash, &key)
+                    .filter(|index| self.right_left_over[*index] > 0);
+                if let Some(index) = matched {
+                    self.right_left_over[index] -= 1;
+                }
+                if matched.is_some() == matches!(self.kind, SetOpKind::Intersect) {
+                    return Ok(true);
+                }
+                continue;
+            }
             if self.left_buckets.get(&hash).is_some_and(|bucket| {
                 bucket
                     .iter()
@@ -396,11 +465,7 @@ impl Executor for SetOpExec {
             }) {
                 continue;
             }
-            let member = self.right_buckets.get(&hash).is_some_and(|bucket| {
-                bucket
-                    .iter()
-                    .any(|&idx| key_rows_equal(&self.right_keys[idx], &key, &self.key_domains))
-            });
+            let member = self.right_position(hash, &key).is_some();
             let emit = match self.kind {
                 SetOpKind::Intersect => member,
                 SetOpKind::Except => !member,

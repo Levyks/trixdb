@@ -281,7 +281,7 @@ impl Description {
             }
             if let Some(expected) = &meta.data_type {
                 // ENUM, JSON and UUID accept text parameters.
-                let textual = matches!(given, DataType::Varchar { .. })
+                let textual = given.is_text()
                     && matches!(
                         expected,
                         DataType::Enum { .. } | DataType::Json | DataType::Uuid
@@ -426,21 +426,35 @@ fn matches_declared_type(value: &Value, data_type: &DataType) -> bool {
             | (Value::Bool(_), DataType::Bool)
             | (
                 Value::Int64(_),
-                DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. }
+                DataType::Int64
+                    | DataType::Unsigned { .. }
+                    | DataType::Decimal { .. }
+                    | DataType::BinaryDecimal { .. }
             )
             | (
                 Value::Decimal(_),
-                DataType::Decimal { .. } | DataType::Unsigned { .. }
+                DataType::Decimal { .. }
+                    | DataType::BinaryDecimal { .. }
+                    | DataType::Unsigned { .. }
             )
-            | (Value::Float64(_), DataType::Float64)
+            | (Value::Float64(_), DataType::Float64 | DataType::Float32)
             | (
                 Value::Varchar(_),
-                DataType::Varchar { .. } | DataType::Json | DataType::Uuid | DataType::Enum { .. }
+                DataType::Varchar { .. }
+                    | DataType::Text(_)
+                    | DataType::RowId { .. }
+                    | DataType::Json
+                    | DataType::Uuid
+                    | DataType::Enum { .. }
             )
             | (Value::Uuid(_), DataType::Uuid)
             | (
                 Value::Bytes(_),
-                DataType::Bytes | DataType::Blob | DataType::Uuid
+                DataType::Bytes
+                    | DataType::Blob
+                    | DataType::Raw { .. }
+                    | DataType::LongRaw
+                    | DataType::Uuid
             )
             | (
                 Value::Timestamp(_),
@@ -480,16 +494,21 @@ impl Session {
             text: sql,
             dialect: self.core.language.dialect,
         };
-        if matches!(
-            compiler.procedural_entry(&source),
-            Some(trixdb_compiler_port::ProceduralEntry::Block { callee: None, .. })
-        ) {
+        if compiler
+            .procedural_entry(&source)
+            .is_some_and(|entry| entry.callee.is_none())
+        {
             return Err(DbError::Unsupported(
                 "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
             ));
         }
         let statement = self.parse_cached(sql)?;
         self.compile_handle(&statement, declared)
+    }
+
+    /// Check that `statement` compiles now and that the session may run it.
+    pub(crate) fn describe_statement(&self, statement: &Arc<Statement>) -> Result<(), DbError> {
+        self.compile_handle(statement, Vec::new()).map(|_| ())
     }
 
     /// Compile a handle for `statement` on the live catalog. Describing a
@@ -719,8 +738,10 @@ impl Session {
     pub(crate) fn validate_handle_generation(&self, stmt: &Prepared) -> Result<(), DbError> {
         let refreshes = self.txn_manager.txn.is_some()
             && self.txn_manager.batch_scope.is_none()
-            && self.core.effective_isolation(&self.txn_manager)
-                == trixdb_core::IsolationLevel::ReadCommitted;
+            && self
+                .core
+                .effective_isolation(&self.txn_manager)
+                .writes_current_rows();
         let cut = if refreshes {
             self.engine.inner.catalog.pin()
         } else {

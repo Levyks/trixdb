@@ -102,7 +102,6 @@ fn compile_block(
     Ok(CompiledQuery {
         recursion: logical.recursion.clone(),
         body: body.node,
-        locks: logical.locks,
         output_schema: logical.output_schema.clone(),
         sort,
         carry_input_for_order: logical.carry_input_for_order,
@@ -142,7 +141,7 @@ fn order_from_scan(
     let mut node = node;
     loop {
         match node {
-            Node::Project { input, .. } => node = input,
+            Node::Project { input, .. } | Node::LockRows { input, .. } => node = input,
             Node::Selection(selection) => {
                 if selection.has_rownum {
                     // A row-number filter depends on the order rows arrive in,
@@ -250,6 +249,7 @@ fn compile_node(
             right,
             join_type,
             predicate,
+            subqueries,
             coalesce_pairs,
             left_width,
             right_width,
@@ -277,6 +277,7 @@ fn compile_node(
                     right: compile_node(right, ctx, false)?.node,
                     join_type: *join_type,
                     predicate: predicate.clone(),
+                    subqueries: subqueries.clone(),
                     keys,
                     joined_schema: merged_scope.column_meta(true),
                     coalesce_pairs: coalesce_pairs.clone(),
@@ -396,11 +397,22 @@ fn compile_node(
                 scan_ordering: child.scan_ordering,
             }
         }
+        LogicalPlan::LockRows { input, targets } => {
+            let child = compile_node(input, ctx, false)?;
+            Lowered {
+                node: Node::LockRows {
+                    input: Box::new(child.node),
+                    targets: targets.clone(),
+                },
+                scan_ordering: child.scan_ordering,
+            }
+        }
         LogicalPlan::Aggregate {
             input,
             input_width,
             group_exprs,
             specs,
+            subqueries,
             output_exprs,
             having,
             physical_schema,
@@ -415,6 +427,7 @@ fn compile_node(
                 input_width: *input_width,
                 group_exprs: group_exprs.clone(),
                 specs: specs.clone(),
+                subqueries: subqueries.clone(),
                 output_exprs: output_exprs.clone(),
                 having: having.clone(),
                 schema: physical_schema.clone(),
@@ -812,7 +825,11 @@ pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> b
     fn numeric(data_type: &DataType) -> bool {
         matches!(
             data_type,
-            DataType::Decimal { .. } | DataType::Int64 | DataType::Float64
+            DataType::Decimal { .. }
+                | DataType::BinaryDecimal { .. }
+                | DataType::Int64
+                | DataType::Float64
+                | DataType::Float32
         )
     }
     if numeric(left) && numeric(right) {
@@ -820,14 +837,16 @@ pub(super) fn hash_join_types_compatible(left: &DataType, right: &DataType) -> b
     }
     matches!(
         (left, right),
-        (DataType::Varchar { .. }, DataType::Varchar { .. })
-            | (DataType::Timestamp { .. }, DataType::Timestamp { .. })
+        (
+            DataType::Varchar { .. } | DataType::Text(_),
+            DataType::Varchar { .. } | DataType::Text(_)
+        ) | (DataType::Timestamp { .. }, DataType::Timestamp { .. })
             | (DataType::Date, DataType::Date)
             | (DataType::Timestamp { .. }, DataType::Date)
             | (DataType::Date, DataType::Timestamp { .. })
             | (
-                DataType::Bytes | DataType::Blob,
-                DataType::Bytes | DataType::Blob
+                DataType::Bytes | DataType::Blob | DataType::Raw { .. },
+                DataType::Bytes | DataType::Blob | DataType::Raw { .. }
             )
             | (DataType::Bool, DataType::Bool)
     )

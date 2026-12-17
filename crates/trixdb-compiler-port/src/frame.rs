@@ -134,6 +134,13 @@ impl<'a> Frame<'a> {
         for key in &mut spec.order {
             key.expr = self.expr(&key.expr)?;
         }
+        if let Some(frame) = &mut spec.frame {
+            for bound in [&mut frame.start, &mut frame.end] {
+                if let Some(key) = bound.key_mut() {
+                    *key = self.expr(&*key)?;
+                }
+            }
+        }
         Ok(spec)
     }
 

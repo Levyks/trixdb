@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use opensrv_mysql::{
-    Column, ColumnFlags, ColumnType, ErrorKind, ParamValue, ToMysqlValue, ValueInner,
+    Column, ColumnFlags, ColumnType, ErrorCode, ErrorKind, ParamValue, ToMysqlValue, ValueInner,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, FaultContext, Phase, Value};
 
@@ -558,23 +558,27 @@ fn parse_time(bytes: &[u8]) -> Result<i64, DbError> {
 
 /// The protocol error for a condition surfaced in `phase`: number, SQLSTATE
 /// and text all come from the MySQL renderer.
-pub(crate) fn wire_error(error: &DbError, phase: Phase) -> (ErrorKind, Vec<u8>) {
+pub(crate) fn wire_error(error: &DbError, phase: Phase) -> (ErrorCode, Vec<u8>) {
     let diagnostic =
         trixdb_sql::mysql::diagnose(error, &FaultContext::in_phase(phase), &Default::default());
-    (kind_for(diagnostic.code), diagnostic.text.into_bytes())
+    (error_code(&diagnostic), diagnostic.text.into_bytes())
 }
 
 /// The protocol error for a fault: the condition rendered with the phase and
 /// failing row it carries.
-pub(crate) fn wire_fault(fault: &trixdb_core::Fault) -> (ErrorKind, Vec<u8>) {
+pub(crate) fn wire_fault(fault: &trixdb_core::Fault) -> (ErrorCode, Vec<u8>) {
     let diagnostic = trixdb_sql::mysql::render(fault, &Default::default());
-    (kind_for(diagnostic.code), diagnostic.text.into_bytes())
+    (error_code(&diagnostic), diagnostic.text.into_bytes())
 }
 
-fn kind_for(code: u32) -> ErrorKind {
-    match u16::try_from(code) {
-        Ok(code) if trixdb_sql::mysql::EMITTED_CODES.contains(&code) => ErrorKind::from(code),
-        _ => ErrorKind::ER_UNKNOWN_ERROR,
+fn error_code(diagnostic: &trixdb_core::Diagnostic) -> ErrorCode {
+    ErrorCode {
+        code: u16::try_from(diagnostic.code).unwrap_or(ErrorKind::ER_UNKNOWN_ERROR as u16),
+        state: diagnostic
+            .state
+            .as_deref()
+            .and_then(|state| state.as_bytes().try_into().ok())
+            .unwrap_or(*b"HY000"),
     }
 }
 
@@ -592,7 +596,6 @@ mod wire_tests {
             // `ErrorKind::from` panics on a number the library lacks.
             let kind = ErrorKind::from(*code);
             assert_eq!(kind as u16, *code);
-            assert_eq!(kind_for(u32::from(*code)) as u16, *code);
         }
     }
 
