@@ -303,6 +303,17 @@ pub enum DbError {
     Function(FunctionFault),
 }
 
+/// What `SIGNAL` and `RESIGNAL` raise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaisedCondition {
+    pub code: u32,
+    /// Five-character SQLSTATE.
+    pub state: String,
+    pub message: String,
+    /// The other condition information items that were set.
+    pub items: Vec<(&'static str, String)>,
+}
+
 /// What is wrong with a datetime, its format model or an interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatetimeFault {
@@ -379,17 +390,6 @@ impl std::fmt::Display for DatetimeFault {
             Self::ExtractField => "invalid extract field for extract source",
         })
     }
-}
-
-/// What `SIGNAL` and `RESIGNAL` raise.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RaisedCondition {
-    pub code: u32,
-    /// Five-character SQLSTATE.
-    pub state: String,
-    pub message: String,
-    /// The other condition information items that were set.
-    pub items: Vec<(&'static str, String)>,
 }
 
 /// Why a built-in value function failed.
