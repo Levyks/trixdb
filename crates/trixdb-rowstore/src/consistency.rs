@@ -114,7 +114,7 @@ pub fn check_table_consistency(
         let owner = encode_guard_owner(*partition, 0, &pk_suffix);
         for index in table
             .physical_indexes()
-            .filter(|index| index.unique && index.state.enabled)
+            .filter(|index| index.refuses_duplicates())
         {
             let values = table.index_values(index, &row);
             if !index.nulls.guard_required(&values) {

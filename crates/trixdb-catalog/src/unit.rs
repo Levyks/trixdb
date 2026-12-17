@@ -15,6 +15,8 @@ pub struct UnitAttributes {
     /// it without touching the trigger's text.
     pub table: Option<(String, String)>,
     pub event: Option<Box<EventSchedule>>,
+    /// A trigger that does not fire.
+    pub disabled: bool,
 }
 
 /// When a scheduled event runs. `T` is the form of a point in time: text while

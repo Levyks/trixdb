@@ -961,6 +961,8 @@ pub const COLUMN_FIELD_DOMAIN: u8 = 8;
 pub const COLUMN_FIELD_DOMAIN_PROVENANCE: u8 = 9;
 pub const COLUMN_FIELD_DEFAULT_CREATION: u8 = 10;
 pub const COLUMN_FIELD_NOT_NULL_FROM_KEY: u8 = 11;
+pub const COLUMN_FIELD_NOT_NULL: u8 = 12;
+pub const COLUMN_FIELD_NOT_NULL_STATE: u8 = 13;
 
 const PROVENANCE_CANONICAL: u8 = 1;
 const PROVENANCE_DECLARATION: u8 = 2;
@@ -973,6 +975,10 @@ fn encode_column(column: &ColumnDef) -> Vec<u8> {
     w.boolf(COLUMN_FIELD_NULLABLE, column.nullable);
     if column.not_null_from_key {
         w.boolf(COLUMN_FIELD_NOT_NULL_FROM_KEY, true);
+    }
+    if let Some(constraint) = &column.not_null {
+        w.strf(COLUMN_FIELD_NOT_NULL, &constraint.name);
+        encode_constraint_state(&mut w, COLUMN_FIELD_NOT_NULL_STATE, constraint.state);
     }
     w.boolf(COLUMN_FIELD_HIDDEN, column.hidden);
     if let Some(default) = &column.default_sql {
@@ -1013,6 +1019,8 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         COLUMN_FIELD_DOMAIN_PROVENANCE,
         COLUMN_FIELD_DEFAULT_CREATION,
         COLUMN_FIELD_NOT_NULL_FROM_KEY,
+        COLUMN_FIELD_NOT_NULL,
+        COLUMN_FIELD_NOT_NULL_STATE,
     ])?;
     let type_payload = r.required(COLUMN_FIELD_TYPE)?;
     let data_type = decode_data_type(type_payload)?;
@@ -1058,6 +1066,13 @@ pub fn decode_column(data: &[u8]) -> Result<ColumnDef, DbError> {
         nullable: r.boolf(COLUMN_FIELD_NULLABLE)?,
         not_null_from_key: r.fields.contains_key(&COLUMN_FIELD_NOT_NULL_FROM_KEY)
             && r.boolf(COLUMN_FIELD_NOT_NULL_FROM_KEY)?,
+        not_null: match r.opt_strf(COLUMN_FIELD_NOT_NULL)? {
+            Some(name) => Some(Box::new(crate::catalog::NotNullDef {
+                name,
+                state: decode_constraint_state(&r, COLUMN_FIELD_NOT_NULL_STATE)?,
+            })),
+            None => None,
+        },
         hidden: r.boolf(COLUMN_FIELD_HIDDEN)?,
         default_sql: r.opt_strf(COLUMN_FIELD_DEFAULT)?,
         // Absent on objects persisted before spelling capture: the canonical
@@ -1124,13 +1139,18 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
             },
         );
     }
-    encode_constraint_state(&mut w, 9, 10, index.state);
+    encode_constraint_state(&mut w, 9, index.state);
+    if let Some(key) = &index.key_index {
+        w.strf(10, &key.name);
+        w.boolf(11, key.owned);
+        w.boolf(12, key.unique);
+    }
     w.out
 }
 
 fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])?;
     let columns = decode_nested_list(r.required(3)?)?
         .iter()
         .map(|item| decode_index_column(item))
@@ -1174,38 +1194,46 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
         nulls,
         spelling: r.opt_strf(7)?.unwrap_or_default(),
         constraint,
-        state: decode_constraint_state(&r, 9, 10)?,
+        state: decode_constraint_state(&r, 9)?,
+        key_index: match r.opt_strf(10)? {
+            Some(name) => Some(crate::catalog::KeyIndexRef {
+                name,
+                owned: r.boolf(11)?,
+                unique: r.boolf(12)?,
+            }),
+            None => None,
+        },
     })
 }
 
-fn encode_constraint_state(
-    w: &mut TlvWriter,
-    enabled_tag: u8,
-    validated_tag: u8,
-    state: trixdb_core::ConstraintState,
-) {
-    let state = state.normalized();
-    if !state.enabled {
-        w.boolf(enabled_tag, false);
-    }
-    if !state.validated {
-        w.boolf(validated_tag, false);
+/// One bit per flag, with the written meaning of zero the usual state.
+fn encode_constraint_state(w: &mut TlvWriter, tag: u8, state: trixdb_core::ConstraintState) {
+    let bits = u8::from(!state.enabled)
+        | u8::from(!state.validated) << 1
+        | u8::from(state.deferrable) << 2
+        | u8::from(state.deferred) << 3
+        | u8::from(state.rely) << 4;
+    if bits != 0 {
+        w.u8f(tag, bits);
     }
 }
 
 fn decode_constraint_state(
     r: &TlvReader<'_>,
-    enabled_tag: u8,
-    validated_tag: u8,
+    tag: u8,
 ) -> Result<trixdb_core::ConstraintState, DbError> {
-    let state = trixdb_core::ConstraintState {
-        enabled: r.opt_boolf(enabled_tag)?.unwrap_or(true),
-        validated: r.opt_boolf(validated_tag)?.unwrap_or(true),
-    };
-    if !state.enabled && state.validated {
-        return Err(corrupt("disabled constraint carries a validation claim"));
+    let bits = r.opt_u8f(tag)?.unwrap_or(0);
+    if bits >= 1 << 5 {
+        return Err(corrupt(format!("unknown constraint state {bits}")));
     }
-    Ok(state)
+    let flag = |at: u8| bits & (1 << at) != 0;
+    Ok(trixdb_core::ConstraintState {
+        enabled: !flag(0),
+        validated: !flag(1),
+        deferrable: flag(2),
+        deferred: flag(3),
+        rely: flag(4),
+    })
 }
 
 const UNIT_HOUR: u8 = 1;
@@ -1409,7 +1437,7 @@ fn encode_check(check: &CheckDef) -> Vec<u8> {
     if let Some(creation) = &check.creation {
         w.raw(3, &encode_creation(creation));
     }
-    encode_constraint_state(&mut w, 4, 5, check.state);
+    encode_constraint_state(&mut w, 4, check.state);
     w.out
 }
 
@@ -1425,7 +1453,7 @@ fn decode_check(data: &[u8]) -> Result<CheckDef, DbError> {
         name: r.strf(1)?,
         expr_sql: r.strf(2)?,
         creation,
-        state: decode_constraint_state(&r, 4, 5)?,
+        state: decode_constraint_state(&r, 4)?,
     })
 }
 
@@ -1462,7 +1490,7 @@ fn encode_foreign_key(key: &ForeignKeyDef) -> Vec<u8> {
             DeleteRule::SetNull => 3,
         },
     );
-    encode_constraint_state(&mut w, 7, 8, key.state);
+    encode_constraint_state(&mut w, 7, key.state);
     w.out
 }
 
@@ -1481,7 +1509,7 @@ fn decode_foreign_key(data: &[u8]) -> Result<ForeignKeyDef, DbError> {
             3 => DeleteRule::SetNull,
             other => return Err(corrupt(format!("unknown delete rule {other}"))),
         },
-        state: decode_constraint_state(&r, 7, 8)?,
+        state: decode_constraint_state(&r, 7)?,
     })
 }
 
@@ -1772,13 +1800,17 @@ fn encode_unit_attributes(attributes: &crate::unit::UnitAttributes) -> Vec<u8> {
     if let Some(event) = &attributes.event {
         w.raw(6, &encode_event(event));
     }
+    if attributes.disabled {
+        w.boolf(7, true);
+    }
     w.out
 }
 
 fn decode_unit_attributes(data: &[u8]) -> Result<crate::unit::UnitAttributes, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7])?;
     Ok(crate::unit::UnitAttributes {
+        disabled: r.opt_boolf(7)?.unwrap_or(false),
         created: r.i64f(1)?,
         altered: r.i64f(2)?,
         action_order: u32::try_from(r.u64f(3)?).map_err(|_| corrupt("trigger order"))?,
