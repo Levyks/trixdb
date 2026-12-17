@@ -36,6 +36,8 @@ pub struct ColumnDef {
     /// outlives the key, or is copied with the column, is the dialect's rule.
     pub not_null_from_key: bool,
     pub hidden: bool,
+    /// Left out of `*` and of an `INSERT` without columns; found by name.
+    pub invisible: bool,
     /// SQL expression text captured from DDL. It is parsed and bound at insert
     /// time so deterministic literals and SYSDATE-style defaults both work.
     pub default_sql: Option<String>,
@@ -92,6 +94,7 @@ impl ColumnDef {
             nullable,
             not_null_from_key: false,
             hidden: false,
+            invisible: false,
             default_sql: None,
             spelling: String::new(),
             declared: String::new(),
@@ -203,6 +206,7 @@ impl ColumnDef {
             nullable: false,
             not_null_from_key: false,
             hidden: true,
+            invisible: false,
             default_sql: None,
             spelling: String::new(),
             declared: String::new(),
@@ -213,10 +217,43 @@ impl ColumnDef {
     }
 }
 
+/// A name in its resolution form and as it was written. An empty spelling means
+/// the two are the same, as in a dialect that shows its resolution keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Label {
+    pub key: String,
+    pub spelling: String,
+}
+
+impl Label {
+    pub fn shown(&self) -> &str {
+        shown_name(&self.key, &self.spelling)
+    }
+}
+
+fn shown_name<'a>(key: &'a str, spelling: &'a str) -> &'a str {
+    if spelling.is_empty() { key } else { spelling }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexColumnDef {
     pub column_idx: usize,
     pub desc: bool,
+    /// The declared prefix length. Entries hold the whole value, so it is
+    /// shown but changes no result; a unique index has none.
+    #[serde(default)]
+    pub prefix: Option<u32>,
+}
+
+/// What an index declares beside its keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexAttributes {
+    pub comment: String,
+    /// Maintained, and unique if declared so, but never read by a plan.
+    pub invisible: bool,
+    /// Made for a foreign key that had no index; a declared index that covers
+    /// the key takes its place.
+    pub supports_key: bool,
 }
 
 /// Logical kind of an index definition (K3). A `PrimaryAlias` is the catalog
@@ -264,9 +301,26 @@ pub struct IndexDef {
     /// Enforcement and validation state of the backing constraint.
     #[serde(default)]
     pub state: ConstraintState,
+    #[serde(default)]
+    pub attributes: IndexAttributes,
 }
 
 impl IndexDef {
+    /// The declared spelling when captured, else the canonical key.
+    pub fn display_spelling(&self) -> &str {
+        shown_name(&self.name, &self.spelling)
+    }
+
+    /// Whether the first keys are `columns`, in that order.
+    pub fn starts_with(&self, columns: &[usize]) -> bool {
+        self.columns.len() >= columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(columns)
+                .all(|(column, slot)| column.column_idx == *slot)
+    }
+
     pub fn is_primary_alias(&self) -> bool {
         self.kind == IndexKind::PrimaryAlias
     }
@@ -379,6 +433,9 @@ pub struct TableDef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckDef {
     pub name: String,
+    /// Declared spelling; empty when it is the canonical key.
+    #[serde(default)]
+    pub spelling: String,
     pub expr_sql: String,
     /// Context of the DDL that added this CHECK (G13.A); `None` on legacy
     /// objects means the owning table's creation context.
@@ -391,6 +448,8 @@ pub struct CheckDef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeleteRule {
     NoAction,
+    /// Acts as `NoAction`; kept apart because a definition reads back as written.
+    Restrict,
     Cascade,
     SetNull,
 }
@@ -400,14 +459,31 @@ pub enum DeleteRule {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForeignKeyDef {
     pub name: String,
+    /// Declared spelling; empty when it is the canonical key.
+    #[serde(default)]
+    pub spelling: String,
     pub columns: Vec<usize>,
     pub parent_schema: String,
     pub parent_table: String,
     pub parent_columns: Vec<usize>,
     pub on_delete: DeleteRule,
+    /// What a changed parent key does to its children; same actions.
+    pub on_update: DeleteRule,
     /// Enforcement and validation state of the constraint.
     #[serde(default)]
     pub state: ConstraintState,
+}
+
+impl CheckDef {
+    pub fn display_spelling(&self) -> &str {
+        shown_name(&self.name, &self.spelling)
+    }
+}
+
+impl ForeignKeyDef {
+    pub fn display_spelling(&self) -> &str {
+        shown_name(&self.name, &self.spelling)
+    }
 }
 
 impl TableDef {
@@ -443,6 +519,12 @@ impl TableDef {
         self.indexes
             .iter()
             .filter(|index| index.is_physical_secondary())
+    }
+
+    /// The secondary indexes a plan may read.
+    pub fn usable_indexes(&self) -> impl Iterator<Item = &IndexDef> {
+        self.physical_indexes()
+            .filter(|index| !index.attributes.invisible)
     }
 
     /// Canonical key form of `values`, component `i` taken in the resolved
@@ -743,6 +825,13 @@ pub struct ColumnExtras {
     /// on legacy objects means the owning table's creation context.
     #[serde(default)]
     pub generated_creation: Option<crate::creation::CreationContext>,
+    /// Declared `STORED`. Values are kept with the row either way.
+    #[serde(default)]
+    pub stored: bool,
+    /// An update that changes the row and does not name the column sets it to
+    /// the statement time.
+    #[serde(default)]
+    pub on_update_now: bool,
 }
 
 impl ColumnExtras {
@@ -751,6 +840,7 @@ impl ColumnExtras {
             && self.generated_expr_sql.is_none()
             && self.identity.is_none()
             && self.generated_creation.is_none()
+            && !self.on_update_now
     }
 }
 
@@ -765,12 +855,20 @@ pub struct TableExtras {
     /// that `DBMS_MVIEW.REFRESH` repopulates from this text.
     #[serde(default)]
     pub materialized_query: Option<String>,
+    /// Declared table options that a definition shows again, by name.
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+    /// When the table was created, in microseconds since the epoch, UTC.
+    #[serde(default)]
+    pub created: i64,
 }
 
 impl TableExtras {
     pub fn is_empty(&self) -> bool {
         self.temporary.is_none()
             && self.materialized_query.is_none()
+            && self.options.is_empty()
+            && self.created == 0
             && self.columns.values().all(ColumnExtras::is_empty)
     }
 }

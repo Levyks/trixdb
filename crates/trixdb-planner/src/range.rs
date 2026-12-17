@@ -39,20 +39,20 @@ pub fn choose_index_range(
     order: Option<RangeOrder>,
     has_limit: bool,
 ) -> Option<IndexRangeChoice> {
-    for index in table.physical_indexes() {
+    for index in table.usable_indexes() {
         if let Some(choice) = try_index(table, index, conjuncts, order, false)
             && choice.range.eq.is_some()
         {
             return Some(choice);
         }
     }
-    for index in table.physical_indexes() {
+    for index in table.usable_indexes() {
         if let Some(choice) = try_index(table, index, conjuncts, order, false) {
             return Some(choice);
         }
     }
     if has_limit && order.is_some() {
-        for index in table.physical_indexes() {
+        for index in table.usable_indexes() {
             if let Some(choice) = try_index(table, index, conjuncts, order, true) {
                 return Some(choice);
             }

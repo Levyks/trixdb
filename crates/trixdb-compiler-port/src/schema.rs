@@ -6,10 +6,10 @@
 //! The engine binds them through [`crate::Compiler::bind_definition`] once the
 //! table they belong to is known.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use trixdb_catalog::{
-    ColumnDef, DeleteRule, IdentityGeneration, ProgramUnitKind, RightsPolicy, TempTableScope,
+    ColumnDef, DeleteRule, IdentityGeneration, IndexAttributes, Label, ProgramUnitKind, RightsPolicy, TempTableScope,
 };
 use trixdb_core::{ConstraintState, DataType, IntervalUnit};
 
@@ -31,6 +31,17 @@ pub struct ObjectTarget {
     pub name: String,
 }
 
+/// What a column declares beside its type, default and constraints.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnOptions {
+    pub comment: Option<String>,
+    /// A generated column declared `STORED`.
+    pub stored: bool,
+    pub invisible: bool,
+    /// `ON UPDATE CURRENT_TIMESTAMP`.
+    pub on_update_now: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TableColumn {
     pub name: String,
@@ -45,6 +56,7 @@ pub struct TableColumn {
     /// Stored text of a virtual column's expression.
     pub generated: Option<String>,
     pub identity: Option<IdentityColumn>,
+    pub options: ColumnOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -57,34 +69,34 @@ pub struct IdentityColumn {
 #[derive(Debug, Clone)]
 pub enum TableConstraint {
     PrimaryKey {
-        name: Option<String>,
+        name: Option<Label>,
         columns: Vec<String>,
         state: ConstraintState,
     },
     Unique {
-        name: Option<String>,
+        name: Option<Label>,
         columns: Vec<String>,
         state: ConstraintState,
     },
-    /// A non-unique index declared inside the table.
-    Index {
-        name: Option<String>,
-        columns: Vec<String>,
-    },
+    /// An index declared inside the table.
+    Index(Box<NewIndex>),
     Check {
-        name: Option<String>,
+        name: Option<Label>,
         /// Set for a column-level constraint, which may only read its column.
         column: Option<String>,
         sql: String,
         state: ConstraintState,
     },
     ForeignKey {
-        name: Option<String>,
+        name: Option<Label>,
+        /// The name of the index the key needs, where it makes one.
+        index: Option<Label>,
         columns: Vec<String>,
         parent: ObjectTarget,
         /// Empty references the parent's primary key.
         parent_columns: Vec<String>,
         on_delete: DeleteRule,
+        on_update: DeleteRule,
         state: ConstraintState,
     },
 }
@@ -131,6 +143,18 @@ pub struct CreateTable {
     pub constraints: Vec<TableConstraint>,
     pub partitioning: Option<Partitioning>,
     pub source: TableSource,
+    pub options: TableOptions,
+}
+
+/// The options of `CREATE TABLE` and `ALTER TABLE`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableOptions {
+    pub comment: Option<String>,
+    /// The first generated key.
+    pub next_key: Option<i64>,
+    /// Options that change no result and are shown as declared. An empty value
+    /// takes the option back.
+    pub recorded: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +168,11 @@ pub struct CreateView {
 
 #[derive(Debug, Clone)]
 pub enum IndexKey {
-    Column(String),
+    Column {
+        name: String,
+        /// Only the first characters or bytes are indexed.
+        prefix: Option<u32>,
+    },
     Expression {
         sql: String,
         /// Spacing- and case-insensitive form two spellings of one expression
@@ -153,17 +181,25 @@ pub enum IndexKey {
     },
 }
 
+/// An index to be built on a table.
 #[derive(Debug, Clone)]
-pub struct CreateIndex {
-    pub name: NewObject,
-    pub table: ObjectTarget,
+pub struct NewIndex {
+    /// `None` takes a name from the first key.
+    pub name: Option<Label>,
     pub unique: bool,
-    pub if_not_exists: bool,
     /// Keys with their descending flag.
     pub keys: Vec<(IndexKey, bool)>,
-    /// Hidden columns of `table` that already hold an indexed expression, by
+    /// Hidden columns of the table that already hold an indexed expression, by
     /// its canonical form.
     pub existing_expressions: Vec<(String, String)>,
+    pub attributes: IndexAttributes,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateIndex {
+    pub table: ObjectTarget,
+    pub if_not_exists: bool,
+    pub index: NewIndex,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +217,8 @@ pub struct ColumnChange {
     pub declared_type: Option<String>,
     pub edits: Vec<ColumnEdit>,
     pub default_on_null: bool,
+    /// Replaces the options of the column where the statement declares it anew.
+    pub options: Option<ColumnOptions>,
 }
 
 /// Where a column goes when not at the end.
@@ -216,6 +254,19 @@ pub enum AlterOperation {
     RestartKeys(i64),
     /// Drop an index of this table by its name, whatever made it.
     DropIndex(String),
+    RenameIndex {
+        from: String,
+        to: Label,
+    },
+    SetIndexVisible {
+        name: String,
+        visible: bool,
+    },
+    SetColumnVisible {
+        name: String,
+        visible: bool,
+    },
+    SetOptions(TableOptions),
     AddConstraint(TableConstraint),
     DropColumns {
         names: Vec<String>,
