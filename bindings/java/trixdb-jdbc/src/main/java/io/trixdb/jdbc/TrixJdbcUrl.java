@@ -245,10 +245,20 @@ public final class TrixJdbcUrl {
     public int fetchSize() { return fetchSize; }
     public Map<String, String> rawParams() { return rawParams; }
 
+    /**
+     * The schema a connection opens with. The URL names a store as a MySQL URL
+     * names a database, so without one the default database is selected.
+     */
+    static Optional<String> initialSchema(SqlDialect dialect, String schema) {
+        return schema == null && dialect == SqlDialect.MY_SQL
+                ? Optional.of("DEFAULT")
+                : Optional.ofNullable(schema);
+    }
+
     public SessionOptions toSessionOptions() {
         return new SessionOptions(
                 dialect,
-                Optional.ofNullable(schema),
+                initialSchema(dialect, schema),
                 Optional.ofNullable(user),
                 Optional.of(autoCommit),
                 readOnly,

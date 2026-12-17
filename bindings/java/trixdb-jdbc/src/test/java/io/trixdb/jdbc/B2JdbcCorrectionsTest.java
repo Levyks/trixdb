@@ -227,6 +227,13 @@ class B2JdbcCorrectionsTest {
         }
     }
 
+    /** ER_QUERY_INTERRUPTED (1317) and ORA-01013. */
+    private static void assertInterrupted(SqlDialect dialect, SQLException error) {
+        boolean mysql = dialect == SqlDialect.MY_SQL;
+        assertEquals(mysql ? "70100" : "HY008", error.getSQLState());
+        assertEquals(mysql ? 1317 : 1013, error.getErrorCode());
+    }
+
     private static final String LONG_QUERY = "SELECT COUNT(*) FROM lk a, lk b, lk c";
 
     private static void runLongQuery(Statement st, AtomicReference<Throwable> failure) {
@@ -252,7 +259,7 @@ class B2JdbcCorrectionsTest {
                     }
                 });
                 long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
-                assertEquals("HY008", timeout.getSQLState());
+                assertInterrupted(dialect, timeout);
                 assertTrue(elapsedMs >= 500, "timeout fired too early: " + elapsedMs + "ms");
                 assertTrue(elapsedMs < 8000, "timeout did not interrupt promptly: " + elapsedMs + "ms");
             }
@@ -277,7 +284,7 @@ class B2JdbcCorrectionsTest {
                 worker.join(5000);
                 assertFalse(worker.isAlive(), "cancel did not interrupt the active query");
                 assertInstanceOf(SQLTimeoutException.class, failure.get());
-                assertEquals("HY008", ((SQLException) failure.get()).getSQLState());
+                assertInterrupted(dialect, (SQLException) failure.get());
             }
 
             // A stale/completed statement on the same connection cannot cancel
@@ -320,7 +327,7 @@ class B2JdbcCorrectionsTest {
                     Throwable t = failure.get();
                     if (t != null) {
                         assertInstanceOf(SQLTimeoutException.class, t);
-                        assertEquals("HY008", ((SQLException) t).getSQLState());
+                        assertInterrupted(dialect, (SQLException) t);
                     }
                 }
             }

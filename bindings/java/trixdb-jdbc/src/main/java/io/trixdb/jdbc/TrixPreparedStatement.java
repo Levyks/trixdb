@@ -2,10 +2,9 @@ package io.trixdb.jdbc;
 
 import io.trixdb.nativeffi.BatchOutcome;
 import io.trixdb.nativeffi.ErrorCode;
-import io.trixdb.nativeffi.ColumnDescriptor;
-import io.trixdb.nativeffi.FfiRow;
 import io.trixdb.nativeffi.FfiParam;
 import io.trixdb.nativeffi.FfiValue;
+import io.trixdb.nativeffi.KeyRequest;
 import io.trixdb.nativeffi.ParamRow;
 import io.trixdb.nativeffi.SqlTypeTag;
 import io.trixdb.nativeffi.StatementDescription;
@@ -56,7 +55,7 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
     private final String sql;
     private final String directOnlySql;
     private final StatementDescription description;
-    private final boolean returnGeneratedKeys;
+    private final KeyRequest keys;
     private final FfiParam[] boundParams;
     private final List<ParamRow> paramBatch = new ArrayList<>();
 
@@ -64,9 +63,9 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
             TrixConnection connection,
             String sql,
             int fetchSize,
-            boolean returnGeneratedKeys) throws SQLException {
+            KeyRequest keys) throws SQLException {
         super(connection, fetchSize);
-        this.returnGeneratedKeys = returnGeneratedKeys;
+        this.keys = keys;
         TrixPrepared handle = null;
         String fallback = null;
         StatementDescription desc;
@@ -190,10 +189,10 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         try {
             TrixTransportMetrics.executeCall();
             TrixExecution exec = directOnlySql != null
-                    ? connection.session().executeWithCancel(scope.token(), directOnlySql, List.of())
+                    ? connection.session().executeWithCancel(scope.token(), directOnlySql, List.of(), keys)
                     : withPrepared(p -> connection.session()
-                            .executePreparedWithCancel(scope.token(), p, params));
-            boolean hasRs = applyExecution(exec, returnGeneratedKeys, scope);
+                            .executePreparedWithCancel(scope.token(), p, params, keys));
+            boolean hasRs = applyExecution(exec, keys, scope);
             if (hasRs) {
                 clearCurrentResults();
                 throw new SQLException("PreparedStatement returned a ResultSet from executeUpdate", "07000");
@@ -218,10 +217,10 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
         try {
             TrixTransportMetrics.executeCall();
             TrixExecution exec = directOnlySql != null
-                    ? connection.session().executeWithCancel(scope.token(), directOnlySql, List.of())
+                    ? connection.session().executeWithCancel(scope.token(), directOnlySql, List.of(), keys)
                     : withPrepared(p -> connection.session()
-                            .executePreparedWithCancel(scope.token(), p, params));
-            return applyExecution(exec, returnGeneratedKeys, scope);
+                            .executePreparedWithCancel(scope.token(), p, params, keys));
+            return applyExecution(exec, keys, scope);
         } catch (TrixError err) {
             endScope(scope);
             connection.handleError(err);
@@ -280,27 +279,15 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
             }
             TrixTransportMetrics.executeCall();
             BatchOutcome outcome = withPrepared(p -> connection.session()
-                    .executeBatchPreparedWithCancel(scope.token(), p, batch, true, 0));
+                    .executeBatchPreparedWithCancel(scope.token(), p, batch, true, 0, keys));
             long[] exact = outcome.counts();
             if (exact.length != batchSize) {
                 throw new SQLException(
                         "Native batch returned " + exact.length + " counts for " + batchSize + " commands",
                         "XX000");
             }
-            if (returnGeneratedKeys && outcome.generatedId().isPresent()) {
-                ColumnDescriptor keyCol = new ColumnDescriptor(
-                        "GENERATED_KEY",
-                        SqlTypeTag.INT64,
-                        false,
-                        Optional.empty(),
-                        Optional.empty(),
-                        Optional.empty(),
-                        Optional.empty(),
-                        List.of());
-                generatedKeysResultSet = TrixResultSet.inMemory(
-                        this,
-                        List.of(keyCol),
-                        List.of(new FfiRow(List.of(new FfiValue.Int64(outcome.generatedId().get())))));
+            if (!(keys instanceof KeyRequest.None)) {
+                generatedKeys = outcome.keys();
             }
             return exact;
         } catch (TrixError err) {

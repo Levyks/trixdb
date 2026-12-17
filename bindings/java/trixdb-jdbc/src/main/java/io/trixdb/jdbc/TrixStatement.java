@@ -2,10 +2,11 @@ package io.trixdb.jdbc;
 
 import io.trixdb.nativeffi.ColumnDescriptor;
 import io.trixdb.nativeffi.ExecutionSummary;
-import io.trixdb.nativeffi.FfiRow;
-import io.trixdb.nativeffi.FfiValue;
+import io.trixdb.nativeffi.KeyRequest;
+import io.trixdb.nativeffi.KeyRows;
 import io.trixdb.nativeffi.MutationOutcome;
 import io.trixdb.nativeffi.OutcomeKind;
+import io.trixdb.nativeffi.SqlDialect;
 import io.trixdb.nativeffi.SqlTypeTag;
 import io.trixdb.nativeffi.TrixCursor;
 import io.trixdb.nativeffi.TrixError;
@@ -34,7 +35,9 @@ public class TrixStatement implements Statement {
 
     protected TrixResultSet currentResultSet;
     protected long currentUpdateCount = -1L;
-    protected TrixResultSet generatedKeysResultSet;
+    /** Keys of the last execution, when it was asked for them. */
+    protected KeyRows generatedKeys;
+    private TrixResultSet generatedKeysResultSet;
     protected volatile TrixCancellation.Scope activeScope;
     private final List<TrixResultSet> keptResults = new ArrayList<>();
     private final List<String> sqlBatch = new ArrayList<>();
@@ -59,6 +62,7 @@ public class TrixStatement implements Statement {
             toClose.add(currentResultSet);
             currentResultSet = null;
         }
+        generatedKeys = null;
         if (generatedKeysResultSet != null) {
             toClose.add(generatedKeysResultSet);
             generatedKeysResultSet = null;
@@ -108,7 +112,7 @@ public class TrixStatement implements Statement {
 
     protected boolean applyExecution(
             TrixExecution execution,
-            boolean collectGeneratedKeys,
+            KeyRequest requestedKeys,
             TrixCancellation.Scope scope) throws SQLException {
         boolean keepScope = false;
         try {
@@ -129,8 +133,8 @@ public class TrixStatement implements Statement {
             if (summary.kind() == OutcomeKind.MUTATION) {
                 MutationOutcome mutation = summary.mutation().orElse(null);
                 currentUpdateCount = mutation != null ? mutation.affected() : 0L;
-                if (collectGeneratedKeys && mutation != null) {
-                    generatedKeysResultSet = buildGeneratedKeys(mutation);
+                if (mutation != null && !(requestedKeys instanceof KeyRequest.None)) {
+                    generatedKeys = mutation.keys();
                 }
                 return false;
             }
@@ -151,45 +155,51 @@ public class TrixStatement implements Statement {
         }
     }
 
-    protected TrixResultSet buildGeneratedKeys(MutationOutcome mutation) {
-        List<FfiRow> rows = new ArrayList<>();
-        List<ColumnDescriptor> cols = new ArrayList<>();
-        if (!mutation.outputs().isEmpty()) {
-            for (int i = 0; i < mutation.outputs().size(); i++) {
-                cols.add(new ColumnDescriptor(
-                        "GENERATED_KEY_" + (i + 1),
-                        SqlTypeTag.INT64,
-                        true,
-                        Optional.empty(),
-                        Optional.empty(),
-                        Optional.empty(),
-                        Optional.empty(),
-                        List.of()));
-            }
-            rows.add(new FfiRow(mutation.outputs()));
-        } else if (mutation.generatedId().isPresent()) {
-            cols.add(new ColumnDescriptor(
+    /** The keys of the inserted rows, one row each, for {@link #getGeneratedKeys()}. */
+    private TrixResultSet buildGeneratedKeys(KeyRows keys) {
+        List<ColumnDescriptor> columns = keys.columns();
+        // Connector/J calls the column GENERATED_KEY whatever it is called in
+        // the table, and an empty result still has one column to describe.
+        if (columns.isEmpty() || (connection.dialect() == SqlDialect.MY_SQL && columns.size() == 1)) {
+            ColumnDescriptor key = columns.isEmpty() ? null : columns.get(0);
+            columns = List.of(new ColumnDescriptor(
                     "GENERATED_KEY",
-                    SqlTypeTag.INT64,
-                    false,
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty(),
-                    List.of()));
-            rows.add(new FfiRow(List.of(new FfiValue.Int64(mutation.generatedId().get()))));
-        } else {
-            cols.add(new ColumnDescriptor(
-                    "GENERATED_KEY",
-                    SqlTypeTag.INT64,
-                    true,
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty(),
+                    key == null ? SqlTypeTag.INT64 : key.typeTag(),
+                    key == null || key.nullable(),
+                    key == null ? Optional.empty() : key.precision(),
+                    key == null ? Optional.empty() : key.scale(),
+                    key == null ? Optional.empty() : key.maxLen(),
+                    key == null ? Optional.empty() : key.unsignedBits(),
                     List.of()));
         }
-        return TrixResultSet.inMemory(this, cols, rows);
+        return TrixResultSet.inMemory(this, columns, keys.rows());
+    }
+
+    static KeyRequest keyRequest(int autoGeneratedKeys) throws SQLException {
+        return switch (autoGeneratedKeys) {
+            case NO_GENERATED_KEYS -> KeyRequest.None.INSTANCE;
+            case RETURN_GENERATED_KEYS -> KeyRequest.Identity.INSTANCE;
+            default -> throw new SQLException("Invalid autoGeneratedKeys: " + autoGeneratedKeys, "HY024");
+        };
+    }
+
+    /** MySQL's protocol only reports the {@code AUTO_INCREMENT} column, so its driver ignores the names. */
+    static KeyRequest keyRequest(SqlDialect dialect, String[] columnNames) {
+        if (columnNames == null || columnNames.length == 0) {
+            return KeyRequest.None.INSTANCE;
+        }
+        return dialect == SqlDialect.MY_SQL
+                ? KeyRequest.Identity.INSTANCE
+                : new KeyRequest.Named(List.of(columnNames));
+    }
+
+    static KeyRequest keyRequest(SqlDialect dialect, int[] columnIndexes) {
+        if (columnIndexes == null || columnIndexes.length == 0) {
+            return KeyRequest.None.INSTANCE;
+        }
+        return dialect == SqlDialect.MY_SQL
+                ? KeyRequest.Identity.INSTANCE
+                : new KeyRequest.Positions(columnIndexes);
     }
 
     @Override
@@ -231,13 +241,27 @@ public class TrixStatement implements Statement {
 
     @Override
     public long executeLargeUpdate(String sql, int autoGeneratedKeys) throws SQLException {
+        return executeLargeUpdate(sql, keyRequest(autoGeneratedKeys));
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql, int[] columnIndexes) throws SQLException {
+        return executeLargeUpdate(sql, keyRequest(connection.dialect(), columnIndexes));
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql, String[] columnNames) throws SQLException {
+        return executeLargeUpdate(sql, keyRequest(connection.dialect(), columnNames));
+    }
+
+    private long executeLargeUpdate(String sql, KeyRequest keys) throws SQLException {
         ensureOpen();
         clearCurrentResults();
         TrixCancellation.Scope scope = beginScope();
         try {
             TrixTransportMetrics.executeCall();
-            TrixExecution exec = connection.session().executeWithCancel(scope.token(), sql, List.of());
-            boolean hasRs = applyExecution(exec, autoGeneratedKeys == RETURN_GENERATED_KEYS, scope);
+            TrixExecution exec = connection.session().executeWithCancel(scope.token(), sql, List.of(), keys);
+            boolean hasRs = applyExecution(exec, keys, scope);
             if (hasRs) {
                 clearCurrentResults();
                 throw new SQLException("Statement returned a ResultSet from executeUpdate", "07000");
@@ -255,12 +279,12 @@ public class TrixStatement implements Statement {
 
     @Override
     public int executeUpdate(String sql, int[] columnIndexes) throws SQLException {
-        return executeUpdate(sql, RETURN_GENERATED_KEYS);
+        return (int) executeLargeUpdate(sql, columnIndexes);
     }
 
     @Override
     public int executeUpdate(String sql, String[] columnNames) throws SQLException {
-        return executeUpdate(sql, RETURN_GENERATED_KEYS);
+        return (int) executeLargeUpdate(sql, columnNames);
     }
 
     @Override
@@ -270,13 +294,17 @@ public class TrixStatement implements Statement {
 
     @Override
     public boolean execute(String sql, int autoGeneratedKeys) throws SQLException {
+        return execute(sql, keyRequest(autoGeneratedKeys));
+    }
+
+    private boolean execute(String sql, KeyRequest keys) throws SQLException {
         ensureOpen();
         clearCurrentResults();
         TrixCancellation.Scope scope = beginScope();
         try {
             TrixTransportMetrics.executeCall();
-            TrixExecution exec = connection.session().executeWithCancel(scope.token(), sql, List.of());
-            return applyExecution(exec, autoGeneratedKeys == RETURN_GENERATED_KEYS, scope);
+            TrixExecution exec = connection.session().executeWithCancel(scope.token(), sql, List.of(), keys);
+            return applyExecution(exec, keys, scope);
         } catch (TrixError err) {
             endScope(scope);
             connection.handleError(err);
@@ -289,12 +317,12 @@ public class TrixStatement implements Statement {
 
     @Override
     public boolean execute(String sql, int[] columnIndexes) throws SQLException {
-        return execute(sql, RETURN_GENERATED_KEYS);
+        return execute(sql, keyRequest(connection.dialect(), columnIndexes));
     }
 
     @Override
     public boolean execute(String sql, String[] columnNames) throws SQLException {
-        return execute(sql, RETURN_GENERATED_KEYS);
+        return execute(sql, keyRequest(connection.dialect(), columnNames));
     }
 
     @Override
@@ -335,8 +363,9 @@ public class TrixStatement implements Statement {
             TrixCancellation.Scope scope = beginScope();
             try {
                 TrixTransportMetrics.executeCall();
-                TrixExecution exec = connection.session().executeWithCancel(scope.token(), batch.get(i), List.of());
-                boolean hasRs = applyExecution(exec, false, scope);
+                TrixExecution exec = connection.session().executeWithCancel(
+                        scope.token(), batch.get(i), List.of(), KeyRequest.None.INSTANCE);
+                boolean hasRs = applyExecution(exec, KeyRequest.None.INSTANCE, scope);
                 if (hasRs) {
                     clearCurrentResults();
                     long[] prefix = new long[i];
@@ -475,10 +504,11 @@ public class TrixStatement implements Statement {
     @Override
     public ResultSet getGeneratedKeys() throws SQLException {
         ensureOpen();
-        if (generatedKeysResultSet != null) {
-            return generatedKeysResultSet;
+        if (generatedKeysResultSet == null || generatedKeysResultSet.isClosed()) {
+            generatedKeysResultSet = buildGeneratedKeys(
+                    generatedKeys != null ? generatedKeys : new KeyRows(List.of(), List.of()));
         }
-        return TrixResultSet.inMemory(this, List.of(), List.of());
+        return generatedKeysResultSet;
     }
 
     @Override public Connection getConnection() throws SQLException { ensureOpen(); return connection; }

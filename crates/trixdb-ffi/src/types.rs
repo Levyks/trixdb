@@ -54,6 +54,7 @@ impl SessionOptions {
         };
         if let Some(ref schema) = self.schema {
             config.schema = schema.clone();
+            config.schema_selected = true;
         }
         if let Some(ref user) = self.user {
             config.user = user.clone();

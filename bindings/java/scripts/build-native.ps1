@@ -59,6 +59,16 @@ function Find-VsDevCmd {
 
 $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
+# Generating, compiling and linking all need the MSVC tools, so a plain shell
+# takes on the environment of the developer prompt once.
+if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    $vsDevCmd = Find-VsDevCmd
+    if (-not $vsDevCmd) { throw "MSVC cl.exe was not found and VsDevCmd.bat could not be located" }
+    & cmd.exe /d /s /c "`"$vsDevCmd`" -arch=amd64 >nul && set" | ForEach-Object {
+        if ($_ -match "^([^=]+)=(.*)$") { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
+    }
+}
+
 Push-Location $crateDir
 try {
     Write-Host "Generating Java bindings with pinned BoltFFI..."
@@ -122,21 +132,10 @@ try {
         $clArgs += "/DEBUG"
     }
 
-    $clPath = (Get-Command cl.exe -ErrorAction SilentlyContinue)
     $ErrorActionPreference = "Continue"
-    if ($clPath) {
-        Write-Host "Linking JNI library with MSVC (no /WHOLEARCHIVE)..."
-        & cl.exe @clArgs
-        $clExit = $LASTEXITCODE
-    } else {
-        $vsDevCmd = Find-VsDevCmd
-        if (-not $vsDevCmd) { throw "MSVC cl.exe was not found and VsDevCmd.bat could not be located" }
-        Write-Host "Linking JNI library with MSVC (no /WHOLEARCHIVE)..."
-        $argList = ($clArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join " "
-        $commandLine = "call `"$vsDevCmd`" -arch=amd64 >nul && cl.exe $argList"
-        & cmd.exe /d /s /c $commandLine
-        $clExit = $LASTEXITCODE
-    }
+    Write-Host "Linking JNI library with MSVC (no /WHOLEARCHIVE)..."
+    & cl.exe @clArgs
+    $clExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     if ($clExit -ne 0) { throw "MSVC JNI link failed with exit code $clExit" }
 

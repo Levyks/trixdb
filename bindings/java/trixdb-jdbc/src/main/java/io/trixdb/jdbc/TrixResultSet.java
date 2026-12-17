@@ -639,6 +639,11 @@ public final class TrixResultSet implements ResultSet {
             FfiValue value = cell(columnIndex);
             if (lastWasNull) return null;
             if (value instanceof FfiValue.Uuid uuid) return type.cast(TrixTypeCodec.toUuid(uuid));
+            // BINARY(16) and RAW(16), where the vendors keep a UUID.
+            byte[] bytes = value instanceof FfiValue.Bytes ? getBytes(columnIndex) : null;
+            if (bytes != null && bytes.length == 16) {
+                return type.cast(TrixTypeCodec.toUuid(new FfiValue.Uuid(bytes)));
+            }
             try {
                 return type.cast(UUID.fromString(getString(columnIndex)));
             } catch (IllegalArgumentException e) {

@@ -33,6 +33,7 @@ public final class TrixDataSource implements DataSource, AutoCloseable {
     private String schema;
     private Boolean autoCommit;
     private Boolean readOnly;
+    private Boolean strictVendor;
     private int fetchSize = 512;
     private int loginTimeout;
     private PrintWriter logWriter;
@@ -81,6 +82,9 @@ public final class TrixDataSource implements DataSource, AutoCloseable {
 
     public Boolean getReadOnly() { return readOnly; }
     public void setReadOnly(Boolean readOnly) { this.readOnly = readOnly; }
+    public Boolean getStrictVendor() { return strictVendor; }
+    /** Hide TrixDB's extensions to the vendor's SQL. */
+    public void setStrictVendor(Boolean strictVendor) { this.strictVendor = strictVendor; }
 
     public int getFetchSize() { return fetchSize; }
     public void setFetchSize(int fetchSize) { this.fetchSize = fetchSize; }
@@ -124,6 +128,9 @@ public final class TrixDataSource implements DataSource, AutoCloseable {
         if (readOnly != null) {
             props.setProperty("readOnly", readOnly.toString());
         }
+        if (strictVendor != null) {
+            props.setProperty("strictVendor", strictVendor.toString());
+        }
         props.setProperty("fetchSize", Integer.toString(fetchSize));
 
         TrixJdbcUrl parsed = TrixJdbcUrl.parse(url, props);
@@ -160,12 +167,13 @@ public final class TrixDataSource implements DataSource, AutoCloseable {
         boolean ro = readOnly != null && readOnly;
         SessionOptions options = new SessionOptions(
                 dialect,
-                Optional.ofNullable(schema),
+                TrixJdbcUrl.initialSchema(dialect, schema),
                 Optional.ofNullable(username),
                 Optional.of(ac),
                 ro,
                 Optional.empty(),
-                Optional.empty());
+                Optional.empty(),
+                strictVendor != null && strictVendor);
         try {
             TrixSession session;
             if (username != null && pwd != null) {

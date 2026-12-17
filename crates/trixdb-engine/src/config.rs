@@ -40,6 +40,7 @@ impl CreationContextExt for CreationContext {
         let mut state = LanguageState::from_config(&SessionConfig {
             dialect: self.dialect,
             schema: self.schema.clone(),
+            schema_selected: true,
             user: self.schema.clone(),
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
@@ -82,6 +83,9 @@ pub struct SessionConfig {
     pub dialect: Dialect,
     /// Initial schema used for unqualified object names.
     pub schema: String,
+    /// The host names `schema` as its database even if it is the default one,
+    /// so `DATABASE()` answers it from the start.
+    pub schema_selected: bool,
     /// The authenticated user. Empty means the schema the session opens with.
     pub user: String,
     /// Oracle-compatible normalization of `''` to SQL NULL.
@@ -378,7 +382,7 @@ impl LanguageState {
             dialect: config.dialect,
             strict_vendor: config.strict_vendor,
             schema: config.schema.clone(),
-            schema_selected: config.schema != "DEFAULT",
+            schema_selected: config.schema_selected || config.schema != "DEFAULT",
             user: config.user.clone(),
             user_id: 0,
             date_format: None,
@@ -467,6 +471,7 @@ impl SessionConfig {
         Self {
             dialect: Dialect::Oracle,
             schema: "DEFAULT".to_string(),
+            schema_selected: false,
             user: String::new(),
             empty_string_as_null: trixdb_ir::dialect::ORACLE_SEMANTICS.empty_string_as_null,
             autocommit: false,
@@ -481,6 +486,7 @@ impl SessionConfig {
         Self {
             dialect: Dialect::MySql,
             schema: "DEFAULT".to_string(),
+            schema_selected: false,
             user: String::new(),
             empty_string_as_null: trixdb_ir::dialect::MYSQL_SEMANTICS.empty_string_as_null,
             autocommit: true,
