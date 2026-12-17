@@ -5925,14 +5925,14 @@
         "wire-prepared"
       ],
       "manual_section": "mysql-8.4/6-2-1-privileges-provided-by-mysql-create-database-statement",
-      "source_ref": "crates/trixdb-sql/src/session/ext.rs:5252",
+      "source_ref": "crates/trixdb-engine/src/account.rs:537",
       "case_ids": [],
       "zero_case": true,
       "evidence": [],
       "implementation_trace": [
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs:5252",
+          "ref": "crates/trixdb-engine/src/account.rs:537",
           "note": "source trace: create/drop use authorize_system with CREATE USER/DROP USER privileges and exclusive schema admission"
         }
       ],
@@ -11216,7 +11216,7 @@
     {
       "id": "source-0113-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/ext.rs:5252",
+      "ref": "crates/trixdb-engine/src/account.rs:537",
       "entry_ids": [
         "MY15.database_permissions_and_two_sessions"
       ],

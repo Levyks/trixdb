@@ -1301,7 +1301,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+          "ref": "crates/trixdb-engine/src/account.rs#alter_session",
           "note": "effective session state transition"
         },
         {
@@ -1345,7 +1345,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+          "ref": "crates/trixdb-engine/src/account.rs#alter_session",
           "note": "effective session state transition"
         },
         {
@@ -1392,7 +1392,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+          "ref": "crates/trixdb-engine/src/account.rs#alter_session",
           "note": "writes display parameter into session"
         },
         {
@@ -1439,7 +1439,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+          "ref": "crates/trixdb-engine/src/account.rs#alter_session",
           "note": "writes display parameter into session"
         },
         {
@@ -1651,7 +1651,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
+          "ref": "crates/trixdb-engine/src/account.rs#execute_account_ddl",
           "note": "DDL transaction boundary"
         }
       ],
@@ -1690,7 +1690,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
+          "ref": "crates/trixdb-engine/src/account.rs#execute_account_ddl",
           "note": "DDL transaction boundary"
         }
       ],
@@ -1724,7 +1724,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
+          "ref": "crates/trixdb-engine/src/account.rs#execute_account_ddl",
           "note": "account DDL authorization"
         },
         {
@@ -1768,7 +1768,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
+          "ref": "crates/trixdb-engine/src/account.rs#execute_account_ddl",
           "note": "account DDL authorization"
         },
         {
@@ -1830,7 +1830,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+          "ref": "crates/trixdb-engine/src/account.rs#alter_session",
           "note": "CURRENT_SCHEMA switch"
         }
       ],
@@ -1882,7 +1882,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+          "ref": "crates/trixdb-engine/src/account.rs#alter_session",
           "note": "CURRENT_SCHEMA switch"
         }
       ],
@@ -10100,7 +10100,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+          "ref": "crates/trixdb-engine/src/account.rs#alter_session",
           "note": "session isolation transition"
         },
         {
@@ -10143,7 +10143,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+          "ref": "crates/trixdb-engine/src/account.rs#alter_session",
           "note": "session isolation transition"
         },
         {
@@ -15728,7 +15728,7 @@
     {
       "id": "source-0194-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/ext.rs#alter_session",
+      "ref": "crates/trixdb-engine/src/account.rs#alter_session",
       "entry_ids": [
         "OR03.alter_session_core.11g",
         "OR03.alter_session_core.23free",
@@ -15745,7 +15745,7 @@
     {
       "id": "source-0195-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/session/ext.rs#execute_account_ddl",
+      "ref": "crates/trixdb-engine/src/account.rs#execute_account_ddl",
       "entry_ids": [
         "OR04.grants_privileges_roles.11g",
         "OR04.grants_privileges_roles.23free",

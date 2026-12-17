@@ -209,9 +209,8 @@ impl EngineAuthExt for Engine {
         }
         let name = crate::dialect::fold_unquoted(trimmed, trixdb_core::Dialect::Oracle);
         let mut owner = self.session(SessionConfig::oracle());
-        let permit = owner.admit(trixdb_frontend_support::classify::Effects::schema())?;
+        let _permit = owner.admit(trixdb_frontend_support::classify::Effects::schema())?;
         owner.execute_account(
-            &permit,
             &AccountStatement::BootstrapAdmin {
                 name,
                 password: trixdb_core::Password::new(password.to_string()),

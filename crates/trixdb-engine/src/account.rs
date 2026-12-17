@@ -15,7 +15,7 @@ use trixdb_catalog::{
     SYS_ID, decode_grant_key, decode_grant_value, encode_grant_value, encode_principal, grant_key,
     principal_key,
 };
-use trixdb_compiler_port::account::{AccountStatement, Item};
+use trixdb_compiler_port::account::{AccountStatement, Item, SessionSetting};
 
 /// Who issues an account statement: the unrestricted owner or a created user.
 struct Issuer<'a> {
@@ -509,6 +509,10 @@ pub trait AccountExecutionFrontend: Sized {
     fn account_snapshot(&self, session: &Session<Self>) -> AccountExecutionSnapshot;
 
     fn account_drop_host(&self) -> &'static dyn AccountDropHost;
+
+    fn definer_frames_empty(&self) -> bool;
+
+    fn clear_plan_caches(&mut self);
 }
 
 /// Host service for the SQL-representation DDL needed when dropping a user
@@ -527,6 +531,63 @@ pub trait AccountDropHost {
 }
 
 impl<F: AccountExecutionFrontend> Session<F> {
+    /// Dispatch one typed account command. ALTER SESSION maps to the shared
+    /// parser-free session-change pipeline; all other forms run engine-owned
+    /// account DDL orchestration.
+    pub fn execute_account(&mut self, statement: &AccountStatement) -> Result<(), DbError> {
+        match statement {
+            AccountStatement::AlterSession(setting) => self.alter_session(setting),
+            _ => self.execute_account_ddl(statement),
+        }
+    }
+
+    /// Apply one parser-free ALTER SESSION setting through the engine
+    /// session-change dispatcher and invalidate frontend plan caches.
+    pub fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
+        use trixdb_compiler_port::account::{IsolationSetting, SessionSetting};
+        use trixdb_compiler_port::SessionChange;
+        let change = match setting {
+            SessionSetting::CurrentSchema(schema) => {
+                if !self.frontend.definer_frames_empty() {
+                    return Err(DbError::Unsupported(
+                        "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit"
+                            .into(),
+                    ));
+                }
+                SessionChange::SetCurrentSchema(schema.clone())
+            }
+            SessionSetting::DateFormat(format) => {
+                SessionChange::SetDateFormat(Some(format.clone()))
+            }
+            SessionSetting::TimestampFormat(format) => {
+                SessionChange::SetTimestampFormat(Some(format.clone()))
+            }
+            SessionSetting::Param(name, value) => SessionChange::SetDisplayParameter {
+                name: name.clone(),
+                value: value.clone(),
+            },
+            SessionSetting::TimeZone(minutes, region) => SessionChange::SetTimeZone {
+                minutes: *minutes,
+                region: region.clone(),
+            },
+            SessionSetting::Isolation(IsolationSetting::Serializable) => {
+                SessionChange::SetIsolation(trixdb_core::IsolationLevel::Snapshot)
+            }
+            SessionSetting::Isolation(IsolationSetting::ReadCommitted) => {
+                SessionChange::SetIsolation(trixdb_core::IsolationLevel::ReadCommitted)
+            }
+        };
+        self.core.apply_session_change(
+            &self.engine,
+            &mut self.txn_manager,
+            change,
+            &(),
+            &(),
+        )?;
+        self.frontend.clear_plan_caches();
+        Ok(())
+    }
+
     /// Apply an account DDL statement under engine-owned exclusive schema
     /// admission, private DDL transaction and publication commit. The
     /// frontend supplies authorization, observation and parser-aware cascade

@@ -58,9 +58,6 @@ use trixdb_dialect_mysql::session::SessionCommand;
 use trixdb_dialect_mysql::session::like_matches;
 use trixdb_dialect_mysql::session::session_command;
 use trixdb_dialect_mysql::session::value_query;
-use trixdb_dialect_oracle::account::AccountStatement;
-use trixdb_dialect_oracle::account::IsolationSetting;
-use trixdb_dialect_oracle::account::SessionSetting;
 use trixdb_dialect_oracle::plsql::VarValue;
 use trixdb_dialect_oracle::plsql::execute_block_with_host;
 use trixdb_engine::SessionChangeAuthorization;
@@ -86,11 +83,6 @@ pub trait SessionExt {
     fn reset(&mut self) -> Result<(), DbError>;
 
 
-    fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError>;
-
-
-    /// Install the per-session admission recorder (test control, no global
-    /// state).
     #[cfg(feature = "test-support")]
     fn set_admission_recorder(&mut self, recorder: Arc<AdmissionRecorder>);
 
@@ -280,56 +272,6 @@ impl SessionExt for Session {
         self.frontend.sequence_currval = trixdb_executor::seqproj::SequenceCurrval::new();
         self.frontend.dbms_output = trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new();
         self.frontend.function_output = Default::default();
-        Ok(())
-    }
-
-    fn alter_session(&mut self, setting: &SessionSetting) -> Result<(), DbError> {
-        let change = match setting {
-            SessionSetting::CurrentSchema(schema) => {
-                // Inside a stored unit the schema is the unit's frame, not the
-                // session's to change: names would resolve against another
-                // schema than the one the statement was authorized on.
-                if !self.frontend.definer_frames.is_empty() {
-                    return Err(DbError::Unsupported(
-                        "ALTER SESSION SET CURRENT_SCHEMA is not allowed inside a stored unit"
-                            .into(),
-                    ));
-                }
-                trixdb_compiler_port::SessionChange::SetCurrentSchema(schema.clone())
-            }
-            SessionSetting::DateFormat(format) => {
-                trixdb_compiler_port::SessionChange::SetDateFormat(Some(format.clone()))
-            }
-            SessionSetting::TimestampFormat(format) => {
-                trixdb_compiler_port::SessionChange::SetTimestampFormat(Some(format.clone()))
-            }
-            SessionSetting::Param(name, value) => {
-                trixdb_compiler_port::SessionChange::SetDisplayParameter {
-                    name: name.clone(),
-                    value: value.clone(),
-                }
-            }
-            SessionSetting::TimeZone(minutes, region) => {
-                trixdb_compiler_port::SessionChange::SetTimeZone {
-                    minutes: *minutes,
-                    region: region.clone(),
-                }
-            }
-            SessionSetting::Isolation(IsolationSetting::Serializable) => {
-                trixdb_compiler_port::SessionChange::SetIsolation(IsolationLevel::Snapshot)
-            }
-            SessionSetting::Isolation(IsolationSetting::ReadCommitted) => {
-                trixdb_compiler_port::SessionChange::SetIsolation(IsolationLevel::ReadCommitted)
-            }
-        };
-        self.core.apply_session_change(
-            &self.engine,
-            &mut self.txn_manager,
-            change,
-            &(),
-            &(),
-        )?;
-        self.clear_plan_caches();
         Ok(())
     }
 
@@ -884,13 +826,6 @@ pub(crate) trait SessionRuntime {
 
 
     fn release_savepoint_inner(&mut self, name: &str) -> Result<(), DbError>;
-
-
-    fn execute_account(
-        &mut self,
-        _permit: &Permit,
-        statement: &AccountStatement,
-    ) -> Result<(), DbError>;
 
 
     fn restricted(&self) -> bool;
@@ -1472,17 +1407,6 @@ impl SessionRuntime for Session {
     fn release_savepoint_inner(&mut self, name: &str) -> Result<(), DbError> {
         self.core
             .release_savepoint_inner(&mut self.txn_manager, name)
-    }
-
-    fn execute_account(
-        &mut self,
-        _permit: &Permit,
-        statement: &AccountStatement,
-    ) -> Result<(), DbError> {
-        match statement {
-            AccountStatement::AlterSession(setting) => self.alter_session(setting),
-            _ => self.execute_account_ddl(statement),
-        }
     }
     /// Whether the session is a created user checked against its grants.
     #[inline]
@@ -2353,7 +2277,7 @@ impl SessionRuntime for Session {
             return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
         }
         if let Some(account) = &parsed.account {
-            self.execute_account(permit, account)?;
+            self.execute_account(account)?;
             return Ok(StatementOutput::Done(DoneOutput::Affected(0)));
         }
 
@@ -5254,5 +5178,13 @@ impl trixdb_engine::account::AccountExecutionFrontend for super::SqlFrontend {
 
     fn account_drop_host(&self) -> &'static dyn trixdb_engine::account::AccountDropHost {
         &crate::account::SQL_ACCOUNT_DROP_HOST
+    }
+
+    fn definer_frames_empty(&self) -> bool {
+        self.definer_frames.is_empty()
+    }
+
+    fn clear_plan_caches(&mut self) {
+        self.text_cache = super::TextCache::new();
     }
 }
