@@ -1223,9 +1223,6 @@ fn transcript(outcome: &Outcome) -> Vec<String> {
                 format!("row {}", cells.join(" | "))
             }))
             .collect(),
-        Outcome::Results { sets, end } => {
-            sets.iter().chain([&**end]).flat_map(transcript).collect()
-        }
         Outcome::Affected(count) => vec![format!("affected {count}")],
         Outcome::Done => vec!["done".to_string()],
         Outcome::Error {

@@ -177,6 +177,22 @@ fn mysql_type_name(data_type: &DataType) -> &'static str {
     }
 }
 
+/// Precision and scale of a MySQL `DECIMAL` that holds every integer an Oracle
+/// `NUMBER` declared this way holds, with as many fraction digits as fit. An
+/// unrestricted `NUMBER` has 38 digits with the point anywhere, which no
+/// `DECIMAL` covers; 38 integer digits leave 27 of the 65 for the fraction.
+fn decimal_digits(precision: Option<u8>, scale: Option<i8>) -> (i64, i64) {
+    match (precision.map(i64::from), scale.map(i64::from)) {
+        (None, _) => (65, 27),
+        // Digits left of the point are rounded away but still counted.
+        (Some(precision), Some(scale)) if scale < 0 => (precision - scale, 0),
+        (Some(precision), scale) => {
+            let scale = scale.unwrap_or(0);
+            (precision.max(scale), scale)
+        }
+    }
+}
+
 /// `COLUMN_TYPE`: the declared MySQL type, else the closest to the canonical one.
 fn column_type_of(column: &trixdb_catalog::ColumnDef) -> String {
     if column.declared.is_empty() {
@@ -211,11 +227,10 @@ fn mysql_column_type(data_type: &DataType) -> String {
         } => "longtext".to_string(),
         DataType::Varchar { max_len: Some(len) } => format!("varchar({len})"),
         DataType::Varchar { max_len: None } => "varchar(65535)".to_string(),
-        DataType::Decimal { precision, scale } => match (precision, scale) {
-            (Some(p), Some(s)) => format!("decimal({p},{s})"),
-            (Some(p), None) => format!("decimal({p})"),
-            _ => "decimal(10,0)".to_string(),
-        },
+        DataType::Decimal { precision, scale } => {
+            let (precision, scale) = decimal_digits(*precision, *scale);
+            format!("decimal({precision},{scale})")
+        }
         DataType::Timestamp { precision } if *precision > 0 => format!("datetime({precision})"),
         DataType::TimestampTz { precision } if *precision > 0 => {
             format!("timestamp({precision})")
@@ -302,6 +317,15 @@ fn build_column_row(
     key: &str,
     auto_increment: bool,
 ) -> Row {
+    // A declared type says its own digits; another dialect's column shows those
+    // of the type it is displayed as.
+    let [_, length, _, precision, scale, ..] = if column.declared.is_empty() {
+        let mut shown = column.clone();
+        shown.declared = mysql_column_type(&column.data_type);
+        crate::stored::dictionary::type_columns(&shown)
+    } else {
+        crate::stored::dictionary::type_columns(column)
+    };
     Row::new(vec![
         v("def"),
         v(shown(schema_name)),
@@ -315,21 +339,9 @@ fn build_column_row(
             .unwrap_or(Value::Null),
         v(if column.nullable { "YES" } else { "NO" }),
         v(data_type_of(column)),
-        match column.data_type {
-            DataType::Varchar { max_len: Some(len) } => Value::Int64(i64::from(len)),
-            _ => Value::Null,
-        },
-        match column.data_type {
-            DataType::Int64 => Value::Int64(19),
-            DataType::Decimal {
-                precision: Some(p), ..
-            } => Value::Int64(i64::from(p)),
-            _ => Value::Null,
-        },
-        match column.data_type {
-            DataType::Decimal { scale: Some(s), .. } => Value::Int64(i64::from(s)),
-            _ => Value::Null,
-        },
+        length,
+        precision,
+        scale,
         v(column_type_of(column)),
         v(key),
         v(if auto_increment { "auto_increment" } else { "" }),
