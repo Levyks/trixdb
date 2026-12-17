@@ -371,8 +371,10 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                 (
                     1062,
                     format!(
-                        "Duplicate entry '{}' for key '{table}.{index}'",
-                        key.values.join("-")
+                        "Duplicate entry '{}' for key '{}.{}'",
+                        key.values.join("-"),
+                        table.to_lowercase(),
+                        index.to_lowercase()
                     ),
                 )
             }

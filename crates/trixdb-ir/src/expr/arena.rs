@@ -740,7 +740,14 @@ impl<'a> ExprRef<'a> {
         });
         match error {
             Some(error) => Err(error),
-            None => Ok(BoundExpr::assemble(op, children)),
+            None => {
+                let built = BoundExpr::assemble(op, children);
+                Ok(if self.1.is_some() {
+                    built.with_env(self.1.cloned())
+                } else {
+                    built
+                })
+            }
         }
     }
 }

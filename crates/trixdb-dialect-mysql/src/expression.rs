@@ -461,11 +461,6 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 return Ok(call(Func::AssignVariable, ty, vec![target, value]));
             }
             Op::And | Op::Or | Op::Xor => {}
-            Op::StringConcat if !pipes => {
-                return Err(DbError::Syntax(
-                    "`||` is not supported in MySQL mode without PIPES_AS_CONCAT".into(),
-                ));
-            }
             Op::Plus | Op::Minus => {
                 if let Expr::Interval(interval) = right {
                     return self.date_add(left, interval, *op == Op::Minus);
@@ -478,7 +473,8 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         }
         let logical = match op {
             Op::And => Some(BinaryOp::And),
-            Op::Or => Some(BinaryOp::Or),
+            // In default MySQL mode `||` is a synonym for logical OR.
+            Op::Or | Op::StringConcat => Some(BinaryOp::Or),
             _ => None,
         };
         if let Some(logical) = logical {
@@ -1007,9 +1003,9 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
     }
 
     fn cast(&mut self, expr: BoundExpr, data_type: &AstDataType) -> Result<BoundExpr> {
-        if let AstDataType::Custom(name, _) = data_type
-            && name.to_string().eq_ignore_ascii_case("UUID")
-        {
+        let uuid = matches!(data_type, AstDataType::Uuid)
+            || matches!(data_type, AstDataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("UUID"));
+        if uuid {
             if self.host.strict_vendor() {
                 return Err(DbError::Unsupported(
                     "UUID requires TrixDB extensions".into(),

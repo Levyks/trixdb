@@ -162,17 +162,15 @@ fn concat_null_semantics_follow_the_dialect() {
     let result = rows(&mut oracle, "SELECT CONCAT(NULL, NULL) FROM dual");
     assert_eq!(result, vec![vec![Value::Null]]);
 
-    // MySQL: CONCAT propagates any NULL; `||` is rejected.
+    // MySQL: CONCAT propagates any NULL; in the default mode `||` is a
+    // logical OR rather than concatenation.
     let mut mysql = engine.session(SessionConfig::mysql());
     let result = rows(&mut mysql, "SELECT CONCAT('a', NULL)");
     assert_eq!(result, vec![vec![Value::Null]]);
     let result = rows(&mut mysql, "SELECT CONCAT('a', 'b', 'c')");
     assert_eq!(result, vec![vec![Value::Varchar("abc".into())]]);
-    let message = err(&mut mysql, "SELECT 'a' || 'b'");
-    assert!(
-        message.contains("not supported in MySQL mode"),
-        "mysql must reject `||`: {message}"
-    );
+    let result = rows(&mut mysql, "SELECT 1 || 0, 'a' || 'b'");
+    assert_eq!(result, vec![vec![Value::Bool(true), Value::Bool(false)]]);
 }
 
 #[test]
