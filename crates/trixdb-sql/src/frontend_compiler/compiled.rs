@@ -48,6 +48,8 @@ pub(crate) struct CompiledQuery {
     pub(super) output_schema: Vec<ColumnMeta>,
     pub(super) sort: Option<CompiledSort>,
     pub(super) carry_input_for_order: bool,
+    pub(super) page_limit: Option<BoundExpr>,
+    pub(super) page_offset: Option<BoundExpr>,
     pub(super) limit: Option<u64>,
     pub(super) offset: u64,
     pub(super) deferred_projection: Option<Vec<BoundExpr>>,
@@ -302,6 +304,15 @@ fn open_clauses(
     ctx: &ReadContext<'_, '_>,
     frame: &Frame<'_>,
 ) -> Result<(Opened, Vec<ColumnMeta>), DbError> {
+    let operand = |expr: &Option<BoundExpr>, context: &str, fallback: u64| {
+        match expr {
+            Some(e) if !frame.describing => super::bind::page_value(
+                frame.expr(e)?.eval(&trixdb_core::Row::new(Vec::new()))?, context),
+            _ => Ok(fallback),
+        }
+    };
+    let limit = operand(&query.page_limit, "LIMIT", query.limit.unwrap_or(u64::MAX))?;
+    let offset = operand(&query.page_offset, "OFFSET", query.offset)?;
     let reorder = query
         .sort
         .as_ref()
@@ -335,7 +346,7 @@ fn open_clauses(
             input: Box::new(plan),
             keys: frame.sort_keys(&sort.keys)?,
             window: sort.window,
-            top: sort.top,
+            top: if query.page_limit.is_some() || query.page_offset.is_some() { query.limit.map(|_| limit.saturating_add(offset)) } else { sort.top },
             output_schema: output_schema.clone(),
         };
     }
@@ -355,11 +366,10 @@ fn open_clauses(
         };
     }
 
-    if query.limit.is_some() || query.offset > 0 {
+    if query.limit.is_some() || offset > 0 {
         plan = PhysicalPlan::Limit {
             input: Box::new(plan),
-            limit: query.limit.unwrap_or(u64::MAX),
-            offset: query.offset,
+            limit, offset,
             output_schema: output_schema.clone(),
         };
     }

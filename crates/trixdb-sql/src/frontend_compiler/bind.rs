@@ -313,9 +313,12 @@ fn bind_query_typed<'t>(
         None
     };
 
-    let (mut limit, mut offset) = limit_offset(query, &mut binder)?;
+    let mut page_limit = None;
+    let mut page_offset = None;
+    let (mut limit, mut offset) = limit_offset(query, &mut binder, &mut page_limit, &mut page_offset)?;
     let window = fetch_window(query, offset, &mut binder)?;
     if window.is_some() {
+        if page_offset.is_some() { binder.template_uncacheable = true; }
         if deferred_exprs_present {
             return Err(DbError::Unsupported(
                 "FETCH WITH TIES/PERCENT over sequence values is not supported".into(),
@@ -338,8 +341,7 @@ fn bind_query_typed<'t>(
             carry_input_for_order: carry_input_for_order && deferred_exprs.is_none(),
             output_schema: bound.output_schema,
             projection: bound.projection,
-            limit,
-            offset,
+            page_limit, page_offset, limit, offset,
             window,
             deferred_projection: bound.deferred_projection,
             used_outer: binder.used_outer,
@@ -506,7 +508,7 @@ fn fetch_window(
     }))
 }
 
-fn limit_offset(query: &Query, binder: &mut Binder<'_>) -> Result<(Option<u64>, u64), DbError> {
+fn limit_offset(query: &Query, binder: &mut Binder<'_>, page_limit: &mut Option<BoundExpr>, page_offset: &mut Option<BoundExpr>) -> Result<(Option<u64>, u64), DbError> {
     let mut limit = None;
     let mut offset = 0;
     if let Some(limit_clause) = &query.limit_clause {
@@ -520,28 +522,37 @@ fn limit_offset(query: &Query, binder: &mut Binder<'_>) -> Result<(Option<u64>, 
                     return Err(DbError::Unsupported("LIMIT BY is not supported".into()));
                 }
                 if let Some(expr) = limit_expr {
-                    limit = Some(eval_u64_constant(expr, binder, "LIMIT")?);
+                    limit = Some(page_operand(expr, binder, "LIMIT", page_limit)?);
                 }
                 if let Some(offset_expr) = offset_expr {
-                    offset = eval_u64_constant(&offset_expr.value, binder, "OFFSET")?;
+                    offset = page_operand(&offset_expr.value, binder, "OFFSET", page_offset)?;
                 }
             }
             LimitClause::OffsetCommaLimit {
                 offset: offset_expr,
                 limit: limit_expr,
             } => {
-                offset = eval_u64_constant(offset_expr, binder, "LIMIT offset")?;
-                limit = Some(eval_u64_constant(limit_expr, binder, "LIMIT")?);
+                offset = page_operand(offset_expr, binder, "LIMIT offset", page_offset)?;
+                limit = Some(page_operand(limit_expr, binder, "LIMIT", page_limit)?);
             }
         }
     }
     if let Some(fetch) = query.fetch.as_ref().filter(|f| !f.with_ties && !f.percent) {
         limit = Some(match &fetch.quantity {
-            Some(expr) => eval_u64_constant(expr, binder, "FETCH FIRST")?,
+            Some(expr) => page_operand(expr, binder, "FETCH FIRST", page_limit)?,
             None => 1,
         });
     }
     Ok((limit, offset))
+}
+
+fn page_operand(expr: &Expr, binder: &mut Binder<'_>, context: &str, slot: &mut Option<BoundExpr>) -> Result<u64, DbError> {
+    let bound = binder.bind(expr, &Scope::default())?;
+    if binder.defer_binds && trixdb_ir::expr::contains_open_value(&bound) {
+        *slot = Some(bound);
+        return Ok(0);
+    }
+    page_value(bound.eval(&Row::new(Vec::new()))?, context)
 }
 
 fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Result<u64, DbError> {
@@ -551,6 +562,10 @@ fn eval_u64_constant(expr: &Expr, binder: &mut Binder<'_>, context: &str) -> Res
         return Ok(0);
     }
     let value = bound.eval(&Row::new(Vec::new()))?;
+    page_value(value, context)
+}
+
+pub(super) fn page_value(value: Value, context: &str) -> Result<u64, DbError> {
     let negative = DbError::TypeMismatch(format!("{context} must be a non-negative integer"));
     match value {
         Value::Int64(v) if v >= 0 => Ok(v as u64),

@@ -52,6 +52,9 @@ pub struct LogicalQuery<P: PlanPayload> {
     pub carry_input_for_order: bool,
     pub output_schema: Vec<ColumnMeta>,
     pub projection: Vec<BoundExpr>,
+    /// Runtime page operands are resolved per open, never during describe.
+    pub page_limit: Option<BoundExpr>,
+    pub page_offset: Option<BoundExpr>,
     pub limit: Option<u64>,
     pub offset: u64,
     /// Row limit that needs the sorted result (`WITH TIES`, `PERCENT`).

@@ -5083,13 +5083,12 @@ pub fn execute_oracle_ddl_command(
                 let def = catalog
                     .table(&schema, &table)
                     .ok_or_else(|| DbError::TableNotFound(format!("{schema}.{table}")))?;
+                txn.lock_relation(def.id, mode, wait)?;
                 let rows = scan_all_table_rows_raw(txn, &def)?;
                 for (part, row_key, _) in rows {
                     txn.lock_key((part, row_key), mode, wait)?;
                 }
-                let mut key = vec![0xFE, b'L'];
-                key.extend_from_slice(&def.id.to_be_bytes());
-                txn.lock_key((0, key), mode, wait)?;
+
             }
             Ok(Vec::new())
         }

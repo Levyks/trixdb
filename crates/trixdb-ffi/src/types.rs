@@ -297,6 +297,8 @@ impl From<&Description> for StatementDescription {
 #[data]
 #[derive(Debug, Clone, PartialEq)]
 pub enum FfiValue {
+    Uuid { value: Vec<u8> },
+    Lob { id: u64, length: u64, text: bool },
     Null,
     Bool { value: bool },
     Int64 { value: i64 },
@@ -314,6 +316,7 @@ pub enum FfiValue {
 impl From<Value> for FfiValue {
     fn from(value: Value) -> Self {
         match value {
+            Value::Uuid(v) => Self::Uuid { value: v.to_vec() },
             Value::Null => Self::Null,
             Value::Bool(v) => Self::Bool { value: v },
             Value::Int64(v) => Self::Int64 { value: v },
@@ -341,6 +344,8 @@ impl From<Value> for FfiValue {
 impl FfiValue {
     pub fn into_engine_value(self) -> Result<Value, TrixError> {
         Ok(match self {
+            Self::Uuid { value } => Value::Uuid(value.try_into().map_err(|_| TrixError::invalid_argument("expected 16 UUID bytes"))?),
+            Self::Lob { .. } => return Err(TrixError::invalid_argument("LOB handles are read-only")),
             Self::Null => Value::Null,
             Self::Bool { value } => Value::Bool(value),
             Self::Int64 { value } => Value::Int64(value),

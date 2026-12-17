@@ -87,6 +87,7 @@ pub fn value_cost(value: &Value) -> usize {
 /// Materialized cursors remain for execution shapes that cannot stream
 /// (simple-path fast executions, sequence-deferred projections).
 pub struct QueryCursor {
+    lobs: std::collections::HashMap<u64, Vec<u8>>,
     schema: Vec<ColumnMeta>,
     source: CursorSource,
     /// Deferred mid-stream error captured after earlier rows were already
@@ -215,6 +216,7 @@ impl std::fmt::Debug for CursorSource {
 impl QueryCursor {
     pub fn from_parts(schema: Vec<ColumnMeta>, rows: Vec<Row>) -> Self {
         Self {
+            lobs: Default::default(),
             schema,
             source: CursorSource::Materialized(rows.into()),
             pending_error: None,
@@ -229,6 +231,7 @@ impl QueryCursor {
         cancel: Option<CursorCancelGuard>,
     ) -> Self {
         Self {
+            lobs: Default::default(),
             schema,
             source: CursorSource::Streaming {
                 exec,
@@ -319,6 +322,7 @@ impl QueryCursor {
     /// dropped.
     pub fn into_rows(self) -> Result<Vec<Row>, DbError> {
         let QueryCursor {
+            lobs: _,
             schema,
             source,
             pending_error,
@@ -371,6 +375,7 @@ impl QueryCursor {
     ///   EOF is reported only by the explicit `fetched.eof` flag, never
     ///   inferred from a short batch under the byte budget.
     pub fn fetch_bounded(&mut self, limits: FetchLimits) -> Result<FetchedBatch, DbError> {
+        self.lobs.clear();
         limits.validate()?;
         if self.cursor_cancelled() {
             return Err(DbError::Cancelled);
@@ -820,3 +825,70 @@ mod tests {
     }
 }
 
+
+/// Cells delivered by the opt-in chunked cursor interface. Lengths and offsets
+/// are bytes, also for UTF-8. A handle expires on release, next fetch or close.
+#[derive(Debug)]
+pub enum CursorCell {
+    Inline(trixdb_core::Value),
+    Lob { id: u64, length: u64, text: bool },
+}
+
+#[derive(Debug)]
+pub struct ChunkedBatch {
+    pub rows: Vec<Vec<CursorCell>>,
+    pub bytes: usize,
+    pub eof: bool,
+}
+
+impl QueryCursor {
+    /// Move oversized buffers into cursor ownership without copying them.
+    /// This bounds transport payloads, not storage decoding of a single row.
+    pub fn fetch_with_lobs(&mut self, limits: FetchLimits, inline: usize) -> Result<ChunkedBatch, DbError> {
+        use trixdb_core::Value;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let batch = self.fetch_bounded(limits)?;
+        let mut bytes = batch.bytes;
+        let rows = batch.rows.into_iter().map(|row| row.values.into_iter().map(|v| {
+            let (data, text) = match v {
+                Value::Varchar(s) if s.len() > inline => (s.into_bytes(), true),
+                Value::Bytes(b) if b.len() > inline => (b, false),
+                other => return CursorCell::Inline(other),
+            };
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let length = data.len() as u64;
+            bytes = bytes.saturating_sub(data.len()).saturating_add(17);
+            self.lobs.insert(id, data);
+            CursorCell::Lob { id, length, text }
+        }).collect()).collect();
+        Ok(ChunkedBatch { rows, bytes, eof: batch.eof })
+    }
+
+    pub fn read_lob(&self, id: u64, offset: u64, max_bytes: usize) -> Result<&[u8], DbError> {
+        if self.cursor_cancelled() { return Err(DbError::Cancelled); }
+        let data = self.lobs.get(&id).ok_or_else(|| DbError::TypeMismatch("expired LOB handle".into()))?;
+        let start = usize::try_from(offset).ok().filter(|&n| n <= data.len() && max_bytes > 0)
+            .ok_or_else(|| DbError::TypeMismatch("invalid LOB range".into()))?;
+        Ok(&data[start..start.saturating_add(max_bytes).min(data.len())])
+    }
+
+    pub fn release_lob(&mut self, id: u64) -> bool {
+        self.lobs.remove(&id).is_some()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lob_offsets_are_bytes_and_handles_expire() {
+    let mut c = QueryCursor::from_parts(vec![], vec![Row::new(vec![Value::Varchar("abcé".into()), Value::Bytes(vec![4; 8192])])]);
+    let limits = FetchLimits::new(std::num::NonZeroUsize::MIN, 256);
+    let b = c.fetch_with_lobs(limits, 2).unwrap();
+    let [CursorCell::Lob {id:a,..}, CursorCell::Lob {id:b,..}] = b.rows[0].as_slice() else { panic!() };
+    assert_eq!(c.read_lob(*a, 3, 1).unwrap(), &[0xc3]);
+    assert_eq!(c.read_lob(*b, 8190, 32).unwrap(), &[4,4]);
+    assert!(c.release_lob(*a));
+    assert!(c.read_lob(*a, 0, 1).is_err());
+    c.fetch_bounded(limits).unwrap();
+    assert!(c.read_lob(*b, 0, 1).is_err());
+}

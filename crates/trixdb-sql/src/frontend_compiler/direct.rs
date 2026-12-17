@@ -230,7 +230,7 @@ impl DirectPlan {
             || logical.locks.is_some()
             || logical.window.is_some()
             || logical.deferred_projection.is_some()
-            || logical.offset != 0
+            || logical.page_limit.is_some() || logical.page_offset.is_some() || logical.offset != 0
         {
             return None;
         }

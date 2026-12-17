@@ -106,6 +106,7 @@ fn compile_block(
         output_schema: logical.output_schema.clone(),
         sort,
         carry_input_for_order: logical.carry_input_for_order,
+        page_limit: logical.page_limit.clone(), page_offset: logical.page_offset.clone(),
         limit: logical.limit,
         offset: logical.offset,
         deferred_projection: logical.deferred_projection.clone(),

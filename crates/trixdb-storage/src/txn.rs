@@ -26,6 +26,8 @@ pub type TxnId = u64;
 /// Row lock strength in the transaction layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {
+    /// Compatible with other writers but conflicts with explicit table locks.
+    WriteIntent,
     Shared,
     Exclusive,
 }
@@ -280,7 +282,7 @@ impl LockTableState {
                     return None;
                 }
                 match (mode, held_mode) {
-                    (LockMode::Shared, LockMode::Shared) => None,
+                    (LockMode::Shared, LockMode::Shared) | (LockMode::WriteIntent, LockMode::WriteIntent) => None,
                     _ => Some(holder),
                 }
             })
@@ -331,11 +333,14 @@ impl LockTable {
                 .get(&key)
                 .and_then(|holders| holders.get(&txn_id).copied());
             if current_mode == Some(LockMode::Exclusive)
-                || (current_mode == Some(LockMode::Shared) && mode == LockMode::Shared)
+                || current_mode == Some(mode)
             {
                 guard.waiting_for.remove(&txn_id);
                 return Ok((true, None));
             }
+            // Owning both a shared table lock and write intent excludes both
+            // other readers of the table lock and other writers.
+            let mode = if current_mode.is_some() { LockMode::Exclusive } else { mode };
             let blockers = guard.blockers(&key, txn_id, mode);
             if blockers.is_empty() {
                 guard.waiting_for.remove(&txn_id);
@@ -1698,6 +1703,12 @@ impl Transaction {
             self.ctx.lock_log.push((key, prev_mode));
         }
         Ok(acquired)
+    }
+
+    pub fn lock_relation(&mut self, id: u32, mode: LockMode, wait: LockWait) -> Result<bool, DbError> {
+        let mut key = vec![0xFE, b'L'];
+        key.extend_from_slice(&id.to_be_bytes());
+        self.lock_key((0, key), mode, wait)
     }
 
     fn restore_locks_to(&mut self, len: usize) {

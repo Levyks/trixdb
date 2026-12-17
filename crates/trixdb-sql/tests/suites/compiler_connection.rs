@@ -341,3 +341,28 @@ fn prepared_program_is_revalidated_reauthorized_and_rebound_on_schema_change() {
 
 
 use trixdb_sql::{EngineAuthExt as _, EngineExt as _};
+
+#[test]
+fn prepared_page_is_resolved_for_each_open() {
+    for (config, sql) in [
+        (SessionConfig::mysql(), "SELECT id FROM page_test ORDER BY id LIMIT ? OFFSET ?"),
+        (SessionConfig::oracle(), "SELECT id FROM page_test ORDER BY id OFFSET :1 ROWS FETCH FIRST :2 ROWS ONLY"),
+    ] {
+        let mysql = sql.contains("LIMIT");
+        let engine = Engine::in_memory().unwrap();
+        let mut s = engine.session(config);
+        s.execute("CREATE TABLE page_test (id INT PRIMARY KEY)", &[]).unwrap();
+        for id in 1..=4 { s.execute(&format!("INSERT INTO page_test VALUES ({id})"), &[]).unwrap(); }
+        let stmt = s.prepare(sql).unwrap();
+        for (count, skip) in [(2,1),(0,1),(1,3),(4,0)] {
+            let mut args = [Value::Int64(count),Value::Int64(skip)];
+            if !mysql { args.reverse(); }
+            let result = rows(s.execute_prepared(&stmt, &args).unwrap().outcome);
+            assert_eq!(result.len(), count as usize);
+            for (i, row) in result.iter().enumerate() {
+                assert_eq!(row[0].as_i64_lossless(), Some(skip + 1 + i as i64));
+            }
+        }
+        assert!(s.execute_prepared(&stmt, &[Value::Int64(-1),Value::Int64(-1)]).is_err());
+    }
+}

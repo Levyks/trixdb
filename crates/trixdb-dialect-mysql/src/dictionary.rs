@@ -293,6 +293,7 @@ fn build_column_row(
     column: &trixdb_catalog::ColumnDef,
     ordinal: i64,
     key: &str,
+    auto_increment: bool,
 ) -> Row {
     Row::new(vec![
         v("def"),
@@ -324,7 +325,7 @@ fn build_column_row(
         },
         v(column_type_of(column)),
         v(key),
-        v(""),
+        v(if auto_increment { "auto_increment" } else { "" }),
     ])
 }
 
@@ -478,7 +479,7 @@ impl MysqlCursor {
                     v("YES"),
                 ]))
             }
-            IsTable::Columns => self.next_column(),
+            IsTable::Columns => self.next_column(catalog),
             IsTable::Statistics => self.next_statistic(),
             IsTable::TableConstraints => self.next_table_constraint(),
             IsTable::KeyColumnUsage => self.next_key_column_usage(catalog),
@@ -486,7 +487,7 @@ impl MysqlCursor {
         Some(row)
     }
 
-    fn next_column(&mut self) -> Option<Row> {
+    fn next_column(&mut self, catalog: &CatalogState) -> Option<Row> {
         loop {
             if self.phase == 0 {
                 if let Some(table) = self.tables.get(self.idx) {
@@ -512,6 +513,7 @@ impl MysqlCursor {
                             column,
                             self.ordinal,
                             key,
+                            catalog.column_identity(table.id, &column.name).is_some_and(|id| id.generation == trixdb_catalog::IdentityGeneration::AutoIncrement),
                         ));
                     }
                     self.idx += 1;
@@ -533,7 +535,7 @@ impl MysqlCursor {
                     view.display_spelling(),
                     column,
                     self.ordinal,
-                    "",
+                    "", false,
                 ));
             }
             self.idx += 1;

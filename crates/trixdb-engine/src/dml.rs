@@ -1104,6 +1104,7 @@ pub struct InsertProgram {
     /// The session time zone, for `WITH LOCAL TIME ZONE` columns.
     offset_minutes: i16,
     /// The `AUTO_INCREMENT` column and its sequence.
+    identity_columns: Vec<bool>,
     auto: Option<(usize, std::sync::Arc<crate::catalog::SequenceDef>)>,
 }
 
@@ -1322,7 +1323,7 @@ impl InsertProgram {
                             .expect("one in one out")
                             .eval(&Row::new(Vec::new()))?;
                         row[index] = coerce_column(value, column)?;
-                        if auto.is_some() && sequence_currval.generated_id.is_none() {
+                        if self.identity_columns[index] && sequence_currval.generated_id.is_none() {
                             sequence_currval.generated_id = row[index]
                                 .as_i64_lossless()
                                 .and_then(|id| u64::try_from(id).ok());
@@ -1953,6 +1954,7 @@ fn compile_insert_program_for_columns(
             Some((index, sequence))
         });
     Ok(InsertProgram {
+        identity_columns: table.columns.iter().map(|column| identity(column).is_some()).collect(),
         auto,
         offset_minutes: 0,
         table,

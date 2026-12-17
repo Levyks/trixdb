@@ -586,7 +586,7 @@ impl SessionCore {
     }
 
     pub fn mysql_database_exists(&self, engine: &Engine, schema: &str) -> bool {
-        schema.eq_ignore_ascii_case("information_schema")
+        schema.eq_ignore_ascii_case("DEFAULT") || schema.eq_ignore_ascii_case("information_schema")
             || schema.eq_ignore_ascii_case(&self.language.schema)
             || self
                 .mysql_database_names(engine)

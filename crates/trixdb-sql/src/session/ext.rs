@@ -3003,6 +3003,7 @@ impl SessionRuntime for Session {
                     }
                     match self.run_batch_row(&permit, authorized, stmt, args) {
                         Ok(row) => {
+                            self.record_batch_count(row.affected);
                             affected_total = affected_total.saturating_add(row.affected);
                             if let Some((matched, changed)) = row.counts {
                                 let total = counts_total.get_or_insert((0, 0));
@@ -3036,6 +3037,7 @@ impl SessionRuntime for Session {
                     self.txn_manager.pending_stat_churn =
                         self.txn_manager.saved_stat_churn.take().unwrap_or(saved_batch_churn);
                     self.discard_opened_transaction(!had_txn);
+                    self.restart_batch_counts();
                     return self.execute_batch(stmt, rows, restarts + 1);
                 }
                 Ok(true) => failure = Some(fail(DbError::SerializationConflict)),
@@ -3250,6 +3252,7 @@ impl SessionRuntime for Session {
                 })();
                 match row_result {
                     Ok(()) => {
+                        self.record_batch_count(1);
                         affected += 1;
                         if first_generated.is_none() {
                             *first_generated = self.frontend.sequence_currval.generated_id.take();
@@ -3311,6 +3314,7 @@ impl SessionRuntime for Session {
                 });
             match row_result {
                 Ok(()) => {
+                    self.record_batch_count(1);
                     affected += 1;
                     if first_generated.is_none() {
                         *first_generated = self.frontend.sequence_currval.generated_id.take();

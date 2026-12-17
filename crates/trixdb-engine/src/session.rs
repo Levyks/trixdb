@@ -40,9 +40,26 @@ pub struct Session<F = ()> {
     pub core: SessionCore,
     pub txn_manager: TransactionManager,
     pub frontend: F,
+    batch_counts: Option<Vec<u64>>,
 }
 
 impl<F> Session<F> {
+    /// Only receipt-requesting callers pay for per-row storage.
+    pub fn record_batch_count(&mut self, affected: u64) {
+        if let Some(counts) = &mut self.batch_counts { counts.push(affected); }
+    }
+
+    pub fn restart_batch_counts(&mut self) {
+        if let Some(counts) = &mut self.batch_counts { counts.clear(); }
+    }
+
+    pub fn with_batch_counts<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> (T, Vec<u64>) {
+        let previous = self.batch_counts.replace(Vec::new());
+        let result = run(self);
+        let counts = std::mem::replace(&mut self.batch_counts, previous);
+        (result, counts.unwrap_or_default())
+    }
+
     pub fn new(
         engine: Engine,
         config: SessionConfig,
@@ -55,7 +72,7 @@ impl<F> Session<F> {
             config,
             core,
             txn_manager,
-            frontend,
+            frontend, batch_counts: None,
         }
     }
 }

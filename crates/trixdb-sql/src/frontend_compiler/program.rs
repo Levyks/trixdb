@@ -135,7 +135,7 @@ impl QueryProgram {
     /// plan. No operator is built. A scalar subquery column is typed by the
     /// plan, not by the logical tree.
     pub(crate) fn describe(&self, ctx: &ReadContext<'_, '_>) -> Result<Vec<ColumnMeta>, DbError> {
-        let physical = self.lower(ctx, &Frame::new(ctx))?;
+        let physical = self.lower(ctx, &Frame { describing: true, ..Frame::new(ctx) })?;
         Ok(if physical.deferred_projection.is_some() {
             physical.output_schema
         } else {
@@ -179,7 +179,7 @@ impl QueryProgram {
                 &captured
             }
         };
-        let frame = Frame {
+        let frame = Frame { describing: false,
             binds: ctx.binds,
             outer: outer_values(ctx),
             config: ctx.config,
@@ -195,6 +195,7 @@ impl QueryProgram {
 
 /// The per-execution values opening fills into a compiled plan's expressions.
 pub(crate) struct Frame<'a> {
+    pub(super) describing: bool,
     binds: &'a [Value],
     /// The enclosing block's row, for a correlated program.
     outer: &'a [Value],
@@ -204,7 +205,7 @@ pub(crate) struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     pub(crate) fn new<'c: 'a>(ctx: &'a ReadContext<'c, '_>) -> Self {
-        Self {
+        Self { describing: false,
             binds: ctx.binds,
             outer: outer_values(ctx),
             config: ctx.config,
@@ -218,7 +219,7 @@ impl<'a> Frame<'a> {
         config: &'a dyn BindConfig,
         slots: &'a trixdb_ir::RuntimeSlotFrame,
     ) -> Self {
-        Self {
+        Self { describing: false,
             binds,
             outer: &[],
             config,

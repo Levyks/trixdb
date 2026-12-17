@@ -965,7 +965,7 @@ fn build_tab_column_row(
 }
 
 fn build_tab_col_row(
-    all: bool,
+    identity: bool, all: bool,
     owner: &str,
     object_name: &str,
     column: &trixdb_catalog::ColumnDef,
@@ -1007,7 +1007,7 @@ fn build_tab_col_row(
         char_len,
         Value::Varchar("NO".into()),
         Value::Varchar(user_generated.into()),
-        Value::Varchar("NO".into()),
+        Value::Varchar(if identity { "YES" } else { "NO" }.into()),
     ]);
     Row::new(values)
 }
@@ -1830,7 +1830,7 @@ impl OracleCursor {
             | VirtualTable::AllTabColumns
             | VirtualTable::DbaTabColumns => self.next_tab_column(all),
             VirtualTable::UserTabCols | VirtualTable::AllTabCols | VirtualTable::DbaTabCols => {
-                self.next_tab_col(all)
+                self.next_tab_col(all, catalog)
             }
             VirtualTable::UserIndexes | VirtualTable::AllIndexes | VirtualTable::DbaIndexes => {
                 loop {
@@ -1999,7 +1999,7 @@ impl OracleCursor {
         }
     }
 
-    fn next_tab_col(&mut self, all: bool) -> Option<Row> {
+    fn next_tab_col(&mut self, all: bool, catalog: &CatalogState) -> Option<Row> {
         loop {
             if self.phase == 0 {
                 if let Some(t) = self.tables.get(self.idx) {
@@ -2009,7 +2009,7 @@ impl OracleCursor {
                             self.visible_col_id += 1;
                         }
                         return Some(build_tab_col_row(
-                            all,
+                            catalog.column_identity(t.id, &col.name).is_some(), all,
                             &t.schema,
                             &t.name,
                             col,
@@ -2042,7 +2042,7 @@ impl OracleCursor {
                     default_creation: col.default_creation.clone(),
                 };
                 return Some(build_tab_col_row(
-                    all, &v.schema, &v.name, &synthetic, col_id,
+                    false, all, &v.schema, &v.name, &synthetic, col_id,
                 ));
             }
             self.idx += 1;
