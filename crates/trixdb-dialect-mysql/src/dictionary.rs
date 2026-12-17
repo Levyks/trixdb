@@ -670,7 +670,7 @@ impl MysqlCursor {
                     v(shown(&view.schema)),
                     v(view.display_spelling()),
                     v(definition),
-                    v("NONE"),
+                    v(view.check_option.mysql_name()),
                     v("YES"),
                 ]))
             }
@@ -1712,11 +1712,31 @@ pub fn execute_show_command(
                 meta("collation_connection", varchar()),
             ];
             let definition = canonical_view_definition(&view.query_sql, &view.schema, false)?;
+            let definer_user = if view.definer_user.is_empty() {
+                host.user().to_lowercase()
+            } else {
+                view.definer_user.to_lowercase()
+            };
+            let security = match view.rights {
+                trixdb_catalog::RightsPolicy::Definer => "DEFINER",
+                trixdb_catalog::RightsPolicy::CurrentUser => "INVOKER",
+            };
+            let check = match view.check_option {
+                trixdb_catalog::ViewCheckOption::None => String::new(),
+                trixdb_catalog::ViewCheckOption::Cascaded => {
+                    " WITH CASCADED CHECK OPTION".to_string()
+                }
+                trixdb_catalog::ViewCheckOption::Local => " WITH LOCAL CHECK OPTION".to_string(),
+            };
             let ddl = format!(
-                "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`%` SQL SECURITY DEFINER VIEW `{}` AS {}",
-                host.user().to_lowercase(),
+                "CREATE ALGORITHM={} DEFINER=`{}`@`{}` SQL SECURITY {} VIEW `{}` AS {}{}",
+                view.algorithm.mysql_name(),
+                definer_user,
+                view.definer_host_name().to_lowercase(),
+                security,
                 view.display_spelling(),
-                definition
+                definition,
+                check
             );
             Ok((
                 columns,

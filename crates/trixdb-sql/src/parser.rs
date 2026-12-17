@@ -48,6 +48,8 @@ pub struct ParsedStatement {
     pub extension: Option<Box<StatementExtension>>,
     /// Set for MySQL statements sqlparser cannot represent.
     pub command: Option<Box<trixdb_dialect_mysql::command::MysqlCommand>>,
+    /// MySQL `CREATE VIEW ... WITH [CASCADED | LOCAL] CHECK OPTION` suffix.
+    pub view_check_option: Option<trixdb_catalog::ViewCheckOption>,
     /// Oracle `CREATE TABLE` clauses the sqlparser AST has no place for.
     pub create_hints: trixdb_dialect_oracle::ddl::OracleCreateHints,
     /// What the statement is, classified once by its frontend.
@@ -83,6 +85,7 @@ impl ParsedStatement {
             for_update_wait: None,
             extension: None,
             command: parsed.command,
+            view_check_option: parsed.view_check_option,
             create_hints: Default::default(),
             class: parsed.class,
         }
@@ -146,6 +149,7 @@ pub fn parse_statement(
                     for_update_wait: parsed.for_update_wait,
                     extension: parsed.extension,
                     command: None,
+                    view_check_option: None,
                     create_hints: parsed.create_hints,
                     class: parsed.class,
                 }

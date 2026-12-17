@@ -164,6 +164,15 @@ pub struct CreateView {
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
     pub query_sql: String,
+    pub algorithm: trixdb_catalog::ViewAlgorithm,
+    pub rights: RightsPolicy,
+    pub check_option: trixdb_catalog::ViewCheckOption,
+    /// MySQL definer account user; empty means the owning schema.
+    pub definer_user: String,
+    /// MySQL definer account host; empty means `%`.
+    pub definer_host: String,
+    /// Principal id of a MySQL definer when known.
+    pub definer_id: u64,
 }
 
 #[derive(Debug, Clone)]

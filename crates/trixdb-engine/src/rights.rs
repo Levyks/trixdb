@@ -401,51 +401,119 @@ fn require(
 }
 
 /// `action` on one object, including the rule that a view's owner has to be
-/// able to pass on what the view reads.
+/// able to pass on what the view reads (definer rights) or that the caller also
+/// holds the privilege on the base objects (invoker rights).
 fn require_object(
     access: &Access<'_>,
     compiler: &dyn Compiler,
     object: &ObjectRef,
     action: Action,
 ) -> Result<(), DbError> {
+    require_object_at(access, compiler, object, action, 0)
+}
+
+fn require_object_at(
+    access: &Access<'_>,
+    compiler: &dyn Compiler,
+    object: &ObjectRef,
+    action: Action,
+    depth: usize,
+) -> Result<(), DbError> {
     access.require_without_view_owner(object, action)?;
-    if object.class == ObjectClass::View && object.owner != access.user() {
-        require_view_owner(access.catalog(), compiler, object, 0)?;
+    if object.class != ObjectClass::View {
+        return Ok(());
     }
-    Ok(())
+    let Some(definition) = access
+        .catalog()
+        .view(&object.owner, &object.name)
+        .filter(|_| depth <= MAX_VIEW_NESTING)
+    else {
+        return if depth > MAX_VIEW_NESTING {
+            Err(DbError::InsufficientPrivileges(format!(
+                "view {}.{}",
+                object.owner, object.name
+            )))
+        } else {
+            Ok(())
+        };
+    };
+    match definition.rights {
+        trixdb_catalog::RightsPolicy::CurrentUser => {
+            let used = compiler
+                .view_access(access.catalog(), &definition)
+                .map_err(|fault| fault.condition)?;
+            for (schema, name) in &used.relations {
+                let Some(base) = access.catalog().relation_ref(schema, name) else {
+                    continue;
+                };
+                require_object_at(access, compiler, &base, action, depth + 1)?;
+            }
+            if used
+                .units
+                .iter()
+                .any(|(unit_owner, unit)| !access.may_execute(unit_owner, unit))
+            {
+                return Err(DbError::InsufficientPrivileges(format!(
+                    "view {}.{}",
+                    object.owner, object.name
+                )));
+            }
+            Ok(())
+        }
+        trixdb_catalog::RightsPolicy::Definer => {
+            let mysql = definition.creation.dialect == Dialect::MySql;
+            if object.owner != access.user()
+                || definition.definer_name() != access.user()
+                || (mysql && action != Action::Select)
+            {
+                require_view_owner(access.catalog(), compiler, object, action, depth)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// A view runs with its owner's rights. An owner that is a created user must
 /// still be able to pass those rights on: `SELECT` on every base object, plus
-/// `EXECUTE` on every stored function the view calls. A write through a view
-/// needs nothing more of the owner: the view is written only through
-/// `INSTEAD OF` triggers, and the trigger's owner performs the base writes.
+/// `EXECUTE` on every stored function the view calls. A MySQL updatable view
+/// additionally needs the matching write privilege on its base tables for
+/// `INSERT`/`UPDATE`/`DELETE`; Oracle writes only run through `INSTEAD OF`
+/// triggers, whose owner performs the base writes.
 fn require_view_owner(
     catalog: &CatalogState,
     compiler: &dyn Compiler,
     view: &ObjectRef,
+    action: Action,
     depth: usize,
 ) -> Result<(), DbError> {
     let denied = || DbError::InsufficientPrivileges(format!("view {}.{}", view.owner, view.name));
-    let Some(owner) = Access::of(catalog, &view.owner) else {
-        return Ok(());
-    };
     let definition = catalog
         .view(&view.owner, &view.name)
         .filter(|_| depth <= MAX_VIEW_NESTING)
         .ok_or_else(denied)?;
+    let owner_name = definition.definer_name();
+    let Some(owner) = Access::of(catalog, owner_name) else {
+        return Ok(());
+    };
     let used = compiler
         .view_access(catalog, &definition)
         .map_err(|fault| fault.condition)?;
+    let mysql = definition.creation.dialect == Dialect::MySql;
+    let required = if mysql { action } else { Action::Select };
     for (schema, name) in &used.relations {
         let Some(base) = catalog.relation_ref(schema, name) else {
             continue;
         };
-        if !owner.may_grant(&base, Action::Select) {
+        let allowed = if mysql {
+            owner.may(&base, required)
+        } else {
+            owner.may_grant(&base, Action::Select)
+        };
+        if !allowed {
             return Err(denied());
         }
-        if base.class == ObjectClass::View && base.owner != view.owner {
-            require_view_owner(catalog, compiler, &base, depth + 1)?;
+        if base.class == ObjectClass::View {
+            require_view_owner(catalog, compiler, &base, required, depth + 1)?;
         }
     }
     if used

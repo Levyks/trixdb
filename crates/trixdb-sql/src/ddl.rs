@@ -9,13 +9,14 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     self, AlterColumnOperation, AlterTable as AstAlterTable, AlterTableOperation,
     CreateIndex as AstCreateIndex, CreateTable as AstCreateTable, CreateTableLikeDefaults,
-    CreateTableLikeKind, CreateTableOptions, CreateView as AstCreateView, DropBehavior, Expr,
-    ForeignKeyConstraint, Ident, ObjectName, ObjectType, OnCommit, ReferentialAction,
-    RenameTableNameKind, SequenceOptions, Statement, visit_expressions,
+    CreateTableLikeKind, CreateTableOptions, CreateView as AstCreateView,
+    CreateViewAlgorithm as AstViewAlgorithm, CreateViewSecurity as AstViewSecurity, DropBehavior,
+    Expr, ForeignKeyConstraint, GranteeName, Ident, ObjectName, ObjectType, OnCommit,
+    ReferentialAction, RenameTableNameKind, SequenceOptions, Statement, visit_expressions,
 };
 use trixdb_catalog::{
     ColumnDef, DeleteRule, FUNCTION_INDEX_PREFIX, IdentityGeneration, Label, ProgramUnitKind,
-    RightsPolicy, TableDef, TempTableScope,
+    RightsPolicy, TableDef, TempTableScope, ViewAlgorithm, ViewCheckOption,
 };
 use trixdb_compiler_port::schema::{
     AlterOperation, AlterTable, ColumnChange, ColumnEdit, ColumnPosition, ColumnRedefinition,
@@ -52,6 +53,8 @@ struct Lowering<'a> {
     frontend: &'static dyn FrontendOps,
     /// The statement as written, for the text of stored expressions.
     source: &'a str,
+    /// MySQL `CREATE VIEW ... WITH [CASCADED | LOCAL] CHECK OPTION`.
+    view_check_option: Option<ViewCheckOption>,
 }
 
 /// The command of a schema, statistics or lock statement; `None` for any other
@@ -65,6 +68,7 @@ pub(crate) fn lower(
         config: input.config,
         frontend: input.config.frontend(),
         source: &parsed.original_sql,
+        view_check_option: parsed.view_check_option,
     };
     if let Some(command) = parsed.command.as_deref() {
         return crate::mysql_ddl::lower(command, input).map(Some);
@@ -639,13 +643,101 @@ impl Lowering<'_> {
             || create.temporary
             || create.copy_grants
             || create.to.is_some()
-            || create.params.is_some()
             || create.options != CreateTableOptions::None
             || !create.cluster_by.is_empty()
             || create.comment.is_some()
             || create.with_no_schema_binding
         {
             return Err(DbError::Unsupported("unsupported CREATE VIEW form".into()));
+        }
+        let mysql = self.config.dialect() == trixdb_core::Dialect::MySql;
+        if !mysql && (create.params.is_some() || self.view_check_option.is_some()) {
+            return Err(DbError::Unsupported("unsupported CREATE VIEW form".into()));
+        }
+        let mut algorithm = ViewAlgorithm::Undefined;
+        let mut rights = RightsPolicy::Definer;
+        let mut check_option = ViewCheckOption::None;
+        let mut definer_user = String::new();
+        let mut definer_host = String::new();
+        let mut definer_id = 0;
+        if mysql {
+            check_option = self.view_check_option.unwrap_or(ViewCheckOption::None);
+            let current_user = || {
+                if self.config.user().is_empty() {
+                    self.config.schema().to_string()
+                } else {
+                    self.config.user().to_string()
+                }
+            };
+            let mut explicit_definer = false;
+            let (user, host) = match create.params.as_ref() {
+                None => (current_user(), "%".to_string()),
+                Some(params) => {
+                    if let Some(algorithm_opt) = &params.algorithm {
+                        algorithm = match algorithm_opt {
+                            AstViewAlgorithm::Undefined => ViewAlgorithm::Undefined,
+                            AstViewAlgorithm::Merge => ViewAlgorithm::Merge,
+                            AstViewAlgorithm::TempTable => ViewAlgorithm::TempTable,
+                        };
+                    }
+                    if let Some(security) = &params.security {
+                        rights = match security {
+                            AstViewSecurity::Definer => RightsPolicy::Definer,
+                            AstViewSecurity::Invoker => RightsPolicy::CurrentUser,
+                        };
+                    }
+                    match &params.definer {
+                        None => (current_user(), "%".to_string()),
+                        Some(GranteeName::UserHost { user, host }) => {
+                            explicit_definer = true;
+                            (user.value.clone(), host.value.clone())
+                        }
+                        Some(GranteeName::ObjectName(name)) => {
+                            let parts = self.frontend.object_name_parts(name)?;
+                            match parts.as_slice() {
+                                [only] if only.eq_ignore_ascii_case("CURRENT_USER") => {
+                                    (current_user(), "%".to_string())
+                                }
+                                [only] => {
+                                    explicit_definer = true;
+                                    let spelling = name
+                                        .0
+                                        .last()
+                                        .and_then(|part| part.as_ident())
+                                        .map(|ident| ident.value.clone())
+                                        .unwrap_or_else(|| only.clone());
+                                    (spelling, "%".to_string())
+                                }
+                                _ => {
+                                    return Err(DbError::Unsupported(
+                                        "unsupported CREATE VIEW definer account".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let caller = current_user();
+            let principal = self
+                .input
+                .catalog
+                .principal(&user)
+                .filter(|principal| principal.kind == trixdb_catalog::PrincipalKind::User);
+            if explicit_definer
+                && !user.eq_ignore_ascii_case(&caller)
+                && principal.is_none()
+            {
+                return Err(DbError::Mysql {
+                    code: 1449,
+                    message: format!(
+                        "The user specified as a definer ('{user}'@'{host}') does not exist"
+                    ),
+                });
+            }
+            definer_id = principal.map(|principal| principal.id).unwrap_or(0);
+            definer_user = user;
+            definer_host = host;
         }
         let name = self.new_object(&create.name)?;
         let catalog = self.input.catalog;
@@ -725,6 +817,12 @@ impl Lowering<'_> {
             if_not_exists: create.if_not_exists,
             columns,
             query_sql: self.frontend.view_query_text(self.source, &create.query),
+            algorithm,
+            rights,
+            check_option,
+            definer_user,
+            definer_host,
+            definer_id,
         })))
     }
 

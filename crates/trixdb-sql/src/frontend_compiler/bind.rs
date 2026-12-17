@@ -3594,12 +3594,17 @@ fn bind_table_factor<'t>(
             for_update: None,
             row_locks: row_lock.as_slice(),
             cte_rows: &[],
-            // A view runs with its owner's rights: stored functions in its
-            // body need EXECUTE for the owner, not for the caller.
-            rights: {
-                ctx.rights
-                    .check_view_owner(&view.schema, view.creation.owner_id)?;
-                ctx.rights.definer(&view.schema, view.creation.owner_id)
+            // A definer-rights view runs with its owner's rights: stored
+            // functions in its body need EXECUTE for the owner, not for the
+            // caller. An invoker-rights view keeps the caller's rights.
+            rights: match view.rights {
+                trixdb_catalog::RightsPolicy::CurrentUser => ctx.rights.clone(),
+                trixdb_catalog::RightsPolicy::Definer => {
+                    ctx.rights
+                        .check_view_owner(view.definer_name(), view.definer_owner_id())?;
+                    ctx.rights
+                        .definer(view.definer_name(), view.definer_owner_id())
+                }
             },
             slots: None,
             virtual_relation: ctx.virtual_relation,
