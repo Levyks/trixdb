@@ -95,14 +95,14 @@ pub fn session_command(sql: &str, modes: SqlModes) -> Option<SessionCommand> {
         }
         "KILL" => {
             parser.next_token();
-            let modifier = match parser.next_token().token {
-                Token::Word(word) => Some(word.value.to_ascii_uppercase()),
-                _ => return None,
+            let modifier = match &parser.peek_token_ref().token {
+                Token::Word(word) if word.quote_style.is_none() => {
+                    Some(word.value.to_ascii_uppercase())
+                }
+                _ => None,
             };
             if matches!(modifier.as_deref(), Some("CONNECTION" | "QUERY")) {
                 parser.next_token();
-            } else {
-                parser.prev_token();
             }
             let id = parser.parse_literal_uint().ok()?;
             let _ = parser.consume_token(&Token::SemiColon);

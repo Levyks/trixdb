@@ -215,6 +215,7 @@ impl<'a> ExprRef<'a> {
             }
             ExprKind::Scalar { func, args } => eval_scalar(*func, args, row, ctx),
             ExprKind::Cast { expr, data_type } => {
+                let source_type = expr.data_type();
                 let value = expr.eval_ctx(row, ctx)?;
                 // BINARY_DOUBLE/BINARY_FLOAT casts accept IEEE specials;
                 // storage and key domains still refuse them afterwards.
@@ -224,6 +225,14 @@ impl<'a> ExprRef<'a> {
                     && !parsed.is_finite()
                 {
                     return Ok(Value::Float64(parsed));
+                }
+                // A MySQL DATE is stored as its midnight instant; writing it
+                // to text keeps the date part only.
+                if source_type == DataType::DateOnly
+                    && matches!(data_type, DataType::Varchar { .. } | DataType::Text(_))
+                    && let Value::Timestamp(micros) = &value
+                {
+                    return Ok(Value::Varchar(trixdb_core::datetime::date_to_string(*micros)));
                 }
                 coerce_value(value, data_type)
             }

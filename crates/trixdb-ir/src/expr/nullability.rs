@@ -150,8 +150,8 @@ impl NullabilityInput<'_> {
                 .aggregates
                 .get(*index)
                 .is_none_or(|spec| self.aggregate(spec)),
+            ExprKind::Outer { nullable, .. } => *nullable,
             ExprKind::BindSlot { .. }
-            | ExprKind::Outer { .. }
             | ExprKind::SequenceRef { .. }
             | ExprKind::ScalarSubquery { .. }
             | ExprKind::ScalarSubqueryEval { .. }

@@ -226,7 +226,9 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
     }
 
     fn last_insert_id(&self) -> u64 {
-        self.last_insert_id
+        self.diagnostics
+            .insert_id()
+            .unwrap_or(self.last_insert_id)
     }
 
     fn row_count(&self) -> i64 {
@@ -386,6 +388,11 @@ impl LanguageState {
 
     /// Start a diagnostics area for a new statement.
     pub fn clear_diagnostics(&mut self) {
+        // A streaming query may evaluate `LAST_INSERT_ID(expr)` while its
+        // rows are fetched, after the statement boundary already settled.
+        if let Some(id) = self.diagnostics.insert_id() {
+            self.last_insert_id = id;
+        }
         self.diagnostics = Arc::new(Diagnostics::new(self.variables.settings().limits));
     }
 
@@ -415,7 +422,10 @@ impl LanguageState {
             session_time_zone,
             time_zone_minutes: self.time_zone_minutes,
             clock_offset_minutes: self.offset_at(clock_micros),
-            last_insert_id: i64::try_from(self.last_insert_id).unwrap_or(i64::MAX),
+            last_insert_id: i64::try_from(
+                self.diagnostics.insert_id().unwrap_or(self.last_insert_id),
+            )
+            .unwrap_or(i64::MAX),
             previous_row_count: self.row_count,
             found_rows: self.found_rows,
             connection_id: i64::try_from(self.connection_id).unwrap_or(i64::MAX),

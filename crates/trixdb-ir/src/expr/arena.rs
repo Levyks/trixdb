@@ -50,6 +50,7 @@ enum Op {
     Outer {
         index: usize,
         data_type: DataType,
+        nullable: bool,
     },
     RuntimeSlot {
         slot: crate::RuntimeSlot,
@@ -294,6 +295,7 @@ pub enum ExprKind<'a> {
     Outer {
         index: &'a usize,
         data_type: &'a DataType,
+        nullable: &'a bool,
     },
     /// Dynamic session value slot resolved per execution from [`crate::RuntimeSlotFrame`]
     /// (G05.C, D10). Never folded into compiled literals, so prepared handles
@@ -597,7 +599,7 @@ impl<'a> ExprRef<'a> {
         match &self.0[self.0.len() - 1].op {
             Op::Literal(value) => ExprKind::Literal(value),
             Op::BindSlot { index, data_type } => ExprKind::BindSlot { index, data_type },
-            Op::Outer { index, data_type } => ExprKind::Outer { index, data_type },
+            Op::Outer { index, data_type, nullable } => ExprKind::Outer { index, data_type, nullable },
             Op::RuntimeSlot { slot, data_type } => ExprKind::RuntimeSlot { slot, data_type },
             Op::SequenceRef {
                 sequence_id,
@@ -966,8 +968,12 @@ impl BoundExpr {
         Self::leaf(Op::BindSlot { index, data_type })
     }
 
-    pub fn outer(index: usize, data_type: DataType) -> Self {
-        Self::leaf(Op::Outer { index, data_type })
+    pub fn outer(index: usize, data_type: DataType, nullable: bool) -> Self {
+        Self::leaf(Op::Outer {
+            index,
+            data_type,
+            nullable,
+        })
     }
 
     pub fn runtime_slot(slot: crate::RuntimeSlot, data_type: DataType) -> Self {

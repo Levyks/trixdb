@@ -1212,6 +1212,42 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             let args = arguments(function);
             return self.form(form, &args).map(Some);
         }
+        // A quoted name is an ordinary function identifier; `INTERVAL` is a
+        // reserved word in this position and MySQL reports the name-parsing
+        // diagnostic instead of resolving the native function.
+        if name == "INTERVAL"
+            && function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .is_some_and(|ident| ident.quote_style.is_some())
+        {
+            let schema = match function.name.0.as_slice() {
+                [qualifier, _] => qualifier.as_ident().map_or_else(
+                    || self.host.schema_name().to_string(),
+                    |ident| ident.value.clone(),
+                ),
+                _ => self
+                    .host
+                    .selected_schema()
+                    .unwrap_or(self.host.schema_name())
+                    .to_string(),
+            };
+            let written = function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map_or_else(String::new, |ident| ident.value.clone());
+            return Err(my(
+                1630,
+                format!(
+                    "FUNCTION {schema}.{written} does not exist. Check the 'Function Name Parsing and \
+                     Resolution' section in the Reference Manual"
+                ),
+            ));
+        }
         if function.over.is_some() || crate::aggregates::is_aggregate(&name) {
             return Ok(None);
         }

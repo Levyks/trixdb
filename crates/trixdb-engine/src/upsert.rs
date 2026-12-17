@@ -18,17 +18,18 @@ use trixdb_rowstore::values::coerce_column;
 /// should insert it (after `REPLACE` removed the rows in its way, with their
 /// number added to `removed`).
 #[allow(clippy::too_many_arguments)]
-pub fn apply(
+pub fn apply<'a>(
     upsert: &Upsert,
     txn: &mut Transaction,
-    env: &WriteEnv<'_>,
-    writer: &mut TableWriter<'_>,
+    env: &WriteEnv<'a>,
+    writer: &mut TableWriter<'a>,
     partition: trixdb_core::PartitionId,
     row: &[Value],
     removed: &mut u64,
     updated: &mut Option<Vec<Value>>,
 ) -> Result<Option<u64>, DbError> {
     let table = std::sync::Arc::clone(writer.table());
+    let mut replaced = false;
     while let Some(found) = find_conflicting_row(txn, env.catalog, &table, partition, row)? {
         writer.lock_existing(txn, env, found.partition, &found.key, &found.values)?;
         match upsert {
@@ -36,11 +37,18 @@ pub fn apply(
             Upsert::Replace => {
                 writer.delete(txn, found.partition, found.key, &found.values)?;
                 *removed += 1;
+                replaced = true;
             }
             Upsert::Update(assignments) => {
                 return update(txn, env, writer, found, row, assignments, updated).map(Some);
             }
         }
+    }
+    // MySQL's REPLACE performs the conflicting DELETE before inserting the
+    // replacement, so a restricted child key fails (1451) even though the new
+    // row would restore the same parent key; cascading rules apply now too.
+    if replaced {
+        writer.finish(txn, env)?;
     }
     Ok(None)
 }

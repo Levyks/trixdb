@@ -516,6 +516,9 @@ pub struct Binder<'a> {
     /// Scalar subqueries captured during binding, in slot order. The planner
     /// drains this table after binding projection expressions.
     pub scalar_subqueries: Vec<ScalarSubqueryCapture>,
+    /// Whether each capture in [`Self::scalar_subqueries`] reads the outer
+    /// query block, in the same slot order.
+    pub scalar_subquery_correlated: Vec<bool>,
     /// Analytic calls captured while binding a select list, with the row
     /// position of the first appended window column. `None` rejects them.
     pub windows: Option<(usize, Vec<WindowSpec>)>,
@@ -594,6 +597,7 @@ impl<'a> Binder<'a> {
             frontend,
             layout,
             scalar_subqueries: Vec::new(),
+            scalar_subquery_correlated: Vec::new(),
             windows: None,
             named_windows: Vec::new(),
             allow_scalar_subqueries: false,
@@ -706,14 +710,17 @@ impl<'a> Binder<'a> {
             Subquery::Exists => DataType::Int64,
             _ => DataType::Varchar { max_len: None },
         };
+        let mut correlated = false;
         if let Some(describe) = self.describe_subquery {
             let (first, reach) = describe(&capture)?;
+            correlated = reach > 0;
             if !capture.first_row_only {
                 data_type = first;
             }
             self.reaches(reach.saturating_sub(1));
         }
         self.scalar_subqueries.push(capture);
+        self.scalar_subquery_correlated.push(correlated);
         Ok(BoundExpr::scalar_subquery(
             self.scalar_subqueries.len() - 1,
             data_type,
@@ -1299,6 +1306,7 @@ impl<'a> Binder<'a> {
             return Ok(Some(BoundExpr::outer(
                 index,
                 outer.columns[index].data_type.clone(),
+                outer.columns[index].nullable,
             )));
         }
         let value = self

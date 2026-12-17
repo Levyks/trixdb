@@ -1544,6 +1544,27 @@ impl InsertProgram {
         for (column_idx, cell) in self.target_columns.iter().zip(input) {
             assignments[*column_idx] = cell.clone();
         }
+        // MySQL rejects an explicitly supplied NULL for a mandatory column
+        // before reporting an omitted column without a default (1048 before
+        // 1364), and only IGNORE turns the NULL into a warning.
+        if mysql.is_some_and(|env| env.strict_write()) {
+            for (index, column) in table.columns.iter().enumerate() {
+                if column.hidden
+                    || column.nullable
+                    || self.virtuals.contains(index)
+                    || self.on_null[index]
+                    || self.auto.as_ref().is_some_and(|(at, _)| *at == index)
+                {
+                    continue;
+                }
+                if matches!(assignments.get(index), Some(InputCell::Supplied(Value::Null))) {
+                    return Err(DbError::NotNullViolation(NotNullColumn {
+                        description: format!("{}.{}", table.qualified_name(), column.name),
+                        column: Some(column.display_spelling().to_string()),
+                    }));
+                }
+            }
+        }
         row.clear();
         row.resize(table.columns.len(), Value::Null);
         for (index, column) in table.columns.iter().enumerate() {

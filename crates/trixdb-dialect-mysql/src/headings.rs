@@ -41,6 +41,14 @@ fn pin_query_headings(query: &mut sqlparser::ast::Query, sources: Option<Vec<Str
     let _ = query.visit(&mut Nested);
 }
 
+/// MySQL keeps result headings in utf8mb3 metadata, so characters outside the
+/// BMP are shown as `?` even though the row value itself keeps the character.
+fn heading_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if (c as u32) > 0xFFFF { '?' } else { c })
+        .collect()
+}
+
 /// Pin one query's own select-list headings. `sources` is the client text of
 /// its select list when the query is the outer statement.
 fn pin_current_headings(
@@ -69,6 +77,7 @@ fn pin_current_headings(
                 // The alias as written; `ORDER BY` below is respelled to match.
                 // MySQL preserves the declared case whether or not the alias
                 // was backtick-quoted, so pin it as an exact alias.
+                alias.value = heading_text(&alias.value);
                 if alias.quote_style != Some('"') {
                     if first_branch {
                         aliases.push(alias.value.clone());
@@ -148,6 +157,7 @@ fn pin_current_headings(
                     _ => continue,
                 },
             };
+            let heading = heading_text(&heading);
             if first_branch {
                 aliases.push(heading.clone());
             }

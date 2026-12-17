@@ -905,6 +905,11 @@ impl Session {
             }
         };
         retype_bound_columns(query.as_ref(), call.binds, &mut output);
+        // A snapshot query wrote no rows, but `LAST_INSERT_ID(expr)` in its
+        // expression tree still changes the session value.
+        if let Some(id) = self.core.language.diagnostics.insert_id() {
+            self.core.language.last_insert_id = id;
+        }
         Ok(Some(output))
     }
 

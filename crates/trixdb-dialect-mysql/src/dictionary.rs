@@ -798,7 +798,7 @@ impl MysqlCursor {
                 }),
                 v(""),
                 v(""),
-                v("YES"),
+                v(if index.attributes.invisible { "NO" } else { "YES" }),
                 Value::Null,
             ]));
         }

@@ -29,6 +29,14 @@ mod wasm_clock {
     }
 }
 
+/// A DATE value without its midnight time-of-day part.
+pub fn date_to_string(micros: i64) -> String {
+    DateTime::from_timestamp_micros(micros).map_or_else(
+        || timestamp_to_string(micros),
+        |dt| dt.format("%Y-%m-%d").to_string(),
+    )
+}
+
 pub fn timestamp_to_string(micros: i64) -> String {
     DateTime::from_timestamp_micros(micros).map_or_else(
         || format!("{micros}us"),

@@ -267,13 +267,62 @@ fn rewrite_mysql_tokens(tokens: &mut [TokenWithSpan]) {
                 Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
         }
     }
+    for token in tokens.iter_mut() {
+        let Token::Word(ident) = &token.token else { continue };
+        if ident.quote_style.is_some()
+            || !(ident.value.starts_with("0b") || ident.value.starts_with("0B"))
+        {
+            continue;
+        }
+        let digits = &ident.value[2..];
+        if !digits.is_empty() && digits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+            token.token = Token::SingleQuotedByteStringLiteral(digits.to_string());
+        }
+    }
     let _ = word;
 }
 
 /// Parse the one statement `sql` holds, without leading comments.
+fn refused_file_io() -> DbError {
+    DbError::Mysql {
+        code: 1290,
+        message: "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement".into(),
+    }
+}
+
+/// Whether `tokens` contain the `LOAD DATA|XML` or `INTO OUTFILE|DUMPFILE`
+/// file-transfer forms, which this server refuses like MySQL with
+/// `secure_file_priv` set.
+fn file_transfer(tokens: &[TokenWithSpan]) -> bool {
+    let words: Vec<String> = tokens
+        .iter()
+        .filter_map(|token| match &token.token {
+            Token::Word(word) if word.quote_style.is_none() => {
+                Some(word.value.to_ascii_uppercase())
+            }
+            Token::Whitespace(_) => None,
+            _ => Some(String::new()),
+        })
+        .collect();
+    if matches!(words.first().map(String::as_str), Some("LOAD"))
+        && matches!(words.get(1).map(String::as_str), Some("DATA" | "XML"))
+    {
+        return true;
+    }
+    words.windows(2).any(|pair| {
+        pair == ["LOAD", "DATA"]
+            || pair == ["LOAD", "XML"]
+            || pair == ["INTO", "OUTFILE"]
+            || pair == ["INTO", "DUMPFILE"]
+    })
+}
+
 pub fn parse(sql: &str, modes: SqlModes) -> Result<MysqlStatement, DbError> {
     let dialect = crate::lexical::grammar(modes);
     reject_reserved_markers(sql, dialect)?;
+    if file_transfer(&scan_statement(sql, dialect, &crate::binds::RULES)?.tokens) {
+        return Err(refused_file_io());
+    }
     if let Some(command) = crate::command::parse(sql, modes)? {
         return Ok(MysqlStatement::of_command(command));
     }

@@ -357,6 +357,7 @@ fn bind_query_typed<'t>(
                     (carry_input_for_order && !bound.distinct).then_some(&bound.input_scope),
                     (carry_input_for_order && bound.distinct)
                         .then_some((&bound.input_scope, bound.projection.as_slice())),
+                    ctx.config.semantics().folds_inferred_names,
                 )?;
                 let expr = if let Some(projection) = deferred_exprs {
                     rebase_order_key(bound_expr, projection, output_width)?
@@ -428,6 +429,160 @@ fn bind_query_typed<'t>(
     )))
 }
 
+/// Whether `expr` contains an aggregate call in this query block, without
+/// descending into a nested subquery (whose aggregate is its own).
+fn expression_has_aggregate_call(
+    expr: &Expr,
+    frontend: &dyn crate::dialect::FrontendOps,
+) -> bool {
+    let is_aggregate = |function: &sqlparser::ast::Function| {
+        let name = function.name.to_string().to_uppercase();
+        function.over.is_none()
+            && (frontend.is_ordered_aggregate(&name)
+                || frontend
+                    .builtin(&name)
+                    .is_some_and(|def| matches!(def.kind, Builtin::Aggregate(_))))
+    };
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
+        Expr::Function(function) => {
+            if is_aggregate(function) {
+                return true;
+            }
+            let sqlparser::ast::FunctionArguments::List(list) = &function.args else {
+                return false;
+            };
+            list.args.iter().any(|arg| match arg {
+                sqlparser::ast::FunctionArg::Unnamed(
+                    sqlparser::ast::FunctionArgExpr::Expr(expr),
+                ) => expression_has_aggregate_call(expr, frontend),
+                _ => false,
+            })
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            expression_has_aggregate_call(left, frontend)
+                || expression_has_aggregate_call(right, frontend)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr) => expression_has_aggregate_call(expr, frontend),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expression_has_aggregate_call(expr, frontend)
+                || expression_has_aggregate_call(low, frontend)
+                || expression_has_aggregate_call(high, frontend)
+        }
+        Expr::InList { expr, list, .. } => {
+            expression_has_aggregate_call(expr, frontend)
+                || list
+                    .iter()
+                    .any(|item| expression_has_aggregate_call(item, frontend))
+        }
+        Expr::Tuple(items) => items
+            .iter()
+            .any(|item| expression_has_aggregate_call(item, frontend)),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|expr| expression_has_aggregate_call(expr, frontend))
+                || conditions.iter().any(|when| {
+                    expression_has_aggregate_call(&when.condition, frontend)
+                        || expression_has_aggregate_call(&when.result, frontend)
+                })
+                || else_result
+                    .as_deref()
+                    .is_some_and(|expr| expression_has_aggregate_call(expr, frontend))
+        }
+        _ => false,
+    }
+}
+
+fn select_is_aggregated(
+    select: &Select,
+    frontend: &dyn crate::dialect::FrontendOps,
+) -> bool {
+    if !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty()) {
+        return true;
+    }
+    let item_expr = |item: &SelectItem| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            expression_has_aggregate_call(expr, frontend)
+        }
+        _ => false,
+    };
+    select.projection.iter().any(item_expr)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|expr| expression_has_aggregate_call(expr, frontend))
+}
+
+fn query_has_aggregate_call(
+    query: &Query,
+    frontend: &dyn crate::dialect::FrontendOps,
+) -> bool {
+    match query.body.as_ref() {
+        SetExpr::Select(select) => select_is_aggregated(select, frontend),
+        SetExpr::Query(inner) => query_has_aggregate_call(inner, frontend),
+        SetExpr::SetOperation { left, right, .. } => {
+            let branch = |body: &SetExpr| match body {
+                SetExpr::Select(select) => select_is_aggregated(select, frontend),
+                SetExpr::Query(inner) => query_has_aggregate_call(inner, frontend),
+                SetExpr::SetOperation { .. } => false,
+                _ => false,
+            };
+            branch(left) || branch(right)
+        }
+        _ => false,
+    }
+}
+
+fn bound_has_correlated_aggregate_subquery(
+    expr: ExprRef<'_>,
+    binder: &Binder<'_>,
+    frontend: &dyn crate::dialect::FrontendOps,
+) -> bool {
+    match expr.node() {
+        ExprKind::ScalarSubquery { slot, .. } => {
+            binder
+                .scalar_subquery_correlated
+                .get(*slot)
+                .copied()
+                .unwrap_or(false)
+                && binder
+                    .scalar_subqueries
+                    .get(*slot)
+                    .is_some_and(|capture| query_has_aggregate_call(&capture.query, frontend))
+        }
+        _ => trixdb_ir::expr::child_exprs(expr)
+            .into_iter()
+            .any(|child| bound_has_correlated_aggregate_subquery(child, binder, frontend)),
+    }
+}
+
+fn bound_references_input_column(expr: ExprRef<'_>) -> bool {
+    match expr.node() {
+        ExprKind::Column { .. } => true,
+        _ => trixdb_ir::expr::child_exprs(expr)
+            .into_iter()
+            .any(bound_references_input_column),
+    }
+}
+
 /// Move `ORDER BY` keys that need the groups, a window or a subquery into the
 /// select list, where those are computed. A key the list already holds names
 /// its column; the others are appended and counted, and the caller drops them
@@ -467,6 +622,21 @@ fn computed_order_keys<'q>(
     ) else {
         return Ok((Cow::Borrowed(query), 0));
     };
+    if ctx.config.dialect() == Dialect::MySql && !select_is_aggregated(select, frontend) {
+        if let Some((position, _)) = keys
+            .iter()
+            .enumerate()
+            .find(|(_, key)| expression_has_aggregate_call(&key.expr, frontend))
+        {
+            return Err(DbError::Mysql {
+                code: 3029,
+                message: format!(
+                    "Expression #{} of ORDER BY contains aggregate function and applies to the result of a non-aggregated query",
+                    position + 1
+                ),
+            });
+        }
+    }
     if !keys.iter().any(|key| computed(&key.expr)) {
         return Ok((Cow::Borrowed(query), 0));
     }
@@ -762,6 +932,7 @@ fn bind_order_expr(
     output_scope: &Scope,
     input_scope: Option<&Scope>,
     distinct_match: Option<(&Scope, &[BoundExpr])>,
+    fold_output: bool,
 ) -> Result<BoundExpr, DbError> {
     if let Some(index) = ordinal {
         let column = output_scope
@@ -785,6 +956,27 @@ fn bind_order_expr(
             Ok(by_enum_position(bound))
         }
         Err(DbError::ColumnNotFound(_)) => {
+            if fold_output {
+                let folded = Scope {
+                    columns: output_scope
+                        .columns
+                        .iter()
+                        .cloned()
+                        .map(|mut column| {
+                            column.name = column.name.to_uppercase();
+                            column
+                        })
+                        .collect(),
+                    fulltext_indexes: output_scope.fulltext_indexes.clone(),
+                };
+                let mut trial = binder.clone();
+                trial.outer_scope = None;
+                if let Ok(bound) = trial.bind(expr, &folded) {
+                    trial.outer_scope = binder.outer_scope.take();
+                    *binder = trial;
+                    return Ok(by_enum_position(bound));
+                }
+            }
             if let Some((distinct_input_scope, projection)) = distinct_match {
                 let mut trial = binder.clone();
                 if let Ok(bound_input) = trial.bind(expr, distinct_input_scope)
@@ -1224,6 +1416,30 @@ fn bind_select<'t>(
         desc_order_hint,
         hidden,
     } = order;
+    if ctx.config.dialect() == Dialect::MySql
+        && select.from.len() == 1
+        && select.from[0].joins.is_empty()
+        && matches!(
+            &select.from[0].relation,
+            TableFactor::Table { name, .. }
+                if name.0.len() == 1
+                    && name.0[0].as_ident().is_some_and(|ident| {
+                        ident.quote_style.is_none()
+                            && ident.value.eq_ignore_ascii_case("DUAL")
+                    })
+        )
+        && select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            )
+        })
+    {
+        return Err(DbError::Mysql {
+            code: 1096,
+            message: "No tables used".into(),
+        });
+    }
     if select.into.is_some()
         || select.prewhere.is_some()
         || !select.lateral_views.is_empty()
@@ -1339,6 +1555,7 @@ fn bind_select<'t>(
                 Err(error) => {
                     binder.allow_scalar_subqueries = false;
                     binder.scalar_subqueries.clear();
+                    binder.scalar_subquery_correlated.clear();
                     return Err(error);
                 }
             }
@@ -1418,6 +1635,10 @@ fn bind_select<'t>(
         .transpose()?;
     binder.grouping_group_exprs = None;
     binder.grouping_is_rollup = false;
+    let mysql_scalar_aggregate_quirk = ctx.config.dialect() == Dialect::MySql
+        && output_exprs.iter().any(|expr| {
+            bound_has_correlated_aggregate_subquery(expr.as_ref(), binder, ctx.config.frontend())
+        });
     let subqueries = take_subqueries(binder);
     let mut windows = windows;
     let mut has_aggregates = output_exprs.iter().any(contains_aggregate)
@@ -1684,7 +1905,7 @@ fn bind_select<'t>(
     }
 
     let projection_snapshot = output_exprs.clone();
-    let output_schema: Vec<ColumnMeta>;
+    let mut output_schema: Vec<ColumnMeta>;
     if has_aggregates {
         if enforce_group_by {
             validate_grouped_references(
@@ -1758,6 +1979,13 @@ fn bind_select<'t>(
                 ColumnMeta::new(name.clone(), expr.data_type(), nullability.nullable(expr))
             })
             .collect();
+        if mysql_scalar_aggregate_quirk && group_exprs.is_empty() {
+            for (column, expr) in output_schema.iter_mut().zip(&output_exprs) {
+                if bound_references_input_column(expr.as_ref()) {
+                    column.nullable = true;
+                }
+            }
+        }
         let physical_schema =
             schema_with_input_carry(&output_schema, &input_scope, carry_input_for_order);
         relation.plan = LogicalPlan::Project {
@@ -3350,9 +3578,9 @@ fn bind_table_with_joins<'t>(
         let (join_type, constraint) = match &join.join_operator {
             JoinOperator::CrossApply => (JoinType::Cross, &no_constraint),
             JoinOperator::OuterApply => (JoinType::Left, &no_constraint),
-            JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
-                (JoinType::Inner, constraint)
-            }
+            JoinOperator::Join(constraint)
+            | JoinOperator::Inner(constraint)
+            | JoinOperator::StraightJoin(constraint) => (JoinType::Inner, constraint),
             JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
                 (JoinType::Left, constraint)
             }
@@ -4176,6 +4404,22 @@ fn bind_table_factor<'t>(
         }));
     }
 
+    if ctx.config.dialect() == Dialect::MySql {
+        if schema.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+            return Err(DbError::Mysql {
+                code: 1109,
+                message: format!(
+                    "Unknown table '{}' in information_schema",
+                    table_name.to_lowercase()
+                ),
+            });
+        }
+        if !schema.eq_ignore_ascii_case("default")
+            && ctx.catalog.namespace_user_id(&schema).is_none()
+        {
+            return Err(DbError::UnknownSchema(schema));
+        }
+    }
     Err(DbError::TableNotFound(format!("{schema}.{table_name}")))
 }
 

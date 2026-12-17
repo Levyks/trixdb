@@ -124,6 +124,8 @@ mod locking_reads;
 mod long_statements;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
+#[path = "suites/mysql_core.rs"]
+mod mysql_core;
 #[path = "suites/mysql_ddl.rs"]
 mod mysql_ddl;
 #[path = "suites/mysql_events.rs"]

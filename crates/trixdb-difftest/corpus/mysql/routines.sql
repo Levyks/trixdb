@@ -183,8 +183,8 @@ SELECT COUNT(*) FROM people
 -- end
 
 -- case: show_events
--- setup: CREATE EVENT ev_show ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 HOUR DO SET @ev = 1
--- clock: 5
+-- setup: CREATE EVENT ev_show ON SCHEDULE EVERY 1 HOUR DO SET @ev = 1
+-- clock: 8
 SHOW EVENTS
 -- differential
 -- end
