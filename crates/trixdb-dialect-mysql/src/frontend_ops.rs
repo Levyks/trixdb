@@ -107,8 +107,6 @@ impl FrontendOps for MysqlProfile {
         crate::lower::ordered_aggregate(host, function, name, scope)
     }
 
-    fn default_arguments(&self, _host: &dyn LowerHost, _name: &str, _args: &mut Vec<BoundExpr>) {}
-
     fn lower_query<'a>(
         &self,
         query: &'a Query,

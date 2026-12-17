@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod binds;
+pub mod builtins;
 pub mod ddl;
 pub mod diagnostic;
 pub mod dictionary;
@@ -27,6 +28,7 @@ pub mod script;
 pub mod statement;
 pub mod table;
 pub mod types;
+pub mod typing;
 
 use trixdb_ir::dialect::DialectSemantics;
 

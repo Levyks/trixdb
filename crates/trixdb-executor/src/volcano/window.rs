@@ -15,10 +15,11 @@ use crate::operators::{
     SpillMerge, SpillRun, SpillRunReader, SpillRunWriter, compact_spill_runs, compare_rows_for_sort,
 };
 use crate::spill::{SpillFile, SpillFileReader, SpillScope};
-use trixdb_ir::expr::{BoundExpr, SortKey};
+use trixdb_ir::expr::{BoundExpr, SortKey, value_to_f64};
 use trixdb_ir::spec::{
     AggregateFunc, AggregateSpec, FrameBound, FrameUnits, WindowFunc, WindowSpec,
 };
+use trixdb_ir::value::{NumericOp, numeric_binary};
 
 pub struct WindowExec<E: VolcanoExpr> {
     input: Option<Box<dyn Executor>>,
@@ -675,8 +676,8 @@ impl<'a, E: VolcanoExpr> Frames<'a, E> {
         let (spec, domains, group) = (self.spec, &self.domains, self.group);
         let units = frame.units;
         let at = |bound: &FrameBound<E>,
-                      edge: &mut Option<FrameEdge<'a>>,
-                      is_start: bool|
+                  edge: &mut Option<FrameEdge<'a>>,
+                  is_start: bool|
          -> Result<usize, DbError> {
             let groups = |away: i64, edge: &mut Option<FrameEdge<'a>>| {
                 let edge = edge
@@ -1472,12 +1473,10 @@ fn partition_values<E: VolcanoExpr>(
                     WindowFunc::<E>::RowNumber => Value::Int64(i as i64 + 1),
                     WindowFunc::<E>::Rank => Value::Int64(peers[i].0 as i64 + 1),
                     WindowFunc::<E>::DenseRank => Value::Int64(dense),
-                    WindowFunc::<E>::PercentRank => Value::Float64(if n == 1 {
-                        0.0
-                    } else {
-                        peers[i].0 as f64 / (n - 1) as f64
-                    }),
-                    _ => Value::Float64(peers[i].1 as f64 / n as f64),
+                    WindowFunc::<E>::PercentRank => {
+                        share_of_rows(&spec.data_type, peers[i].0, n - 1)?
+                    }
+                    _ => share_of_rows(&spec.data_type, peers[i].1, n)?,
                 };
             }
         }
@@ -1538,20 +1537,15 @@ fn partition_values<E: VolcanoExpr>(
             }
         }
         WindowFunc::<E>::RatioToReport => {
-            let mut total = 0.0;
+            let mut total = Value::Int64(0);
             for key in partition {
                 let value = argument(spec, 0, &rows[key.index])?;
-                if !value.is_null() {
-                    total += E::value_to_f64(&value, "RATIO_TO_REPORT")?;
-                }
+                total = add_to_total(total, &value)?;
             }
             for key in partition {
                 tick(1)?;
                 let value = argument(spec, 0, &rows[key.index])?;
-                if !value.is_null() && total != 0.0 {
-                    out[key.index] =
-                        Value::Float64(E::value_to_f64(&value, "RATIO_TO_REPORT")? / total);
-                }
+                out[key.index] = share_of_total(&spec.data_type, &value, &total)?;
             }
         }
         WindowFunc::<E>::Aggregate(aggregate) => {
@@ -1621,11 +1615,9 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
                 let value = match &spec.func {
                     WindowFunc::Rank => Value::Int64(group_start as i64 + 1),
                     WindowFunc::DenseRank => Value::Int64(dense),
-                    WindowFunc::PercentRank => Value::Float64(if total == 1 {
-                        0.0
-                    } else {
-                        group_start as f64 / (total - 1) as f64
-                    }),
+                    WindowFunc::PercentRank => {
+                        share_of_rows(&spec.data_type, group_start, total - 1)?
+                    }
                     _ => unreachable!("ranking window dispatch"),
                 };
                 push_window_result(writer, &stored.values, value)?;
@@ -1642,7 +1634,7 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
                 scope,
                 limits,
                 |_, end, group, limits| {
-                    let value = Value::Float64(end as f64 / total as f64);
+                    let value = share_of_rows(&spec.data_type, end, total)?;
                     group.for_each(|_, stored| {
                         limits.cancel.check()?;
                         push_window_result(writer, &stored.values, value.clone())
@@ -1745,23 +1737,17 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
             resolve_window_lookups(spec, run, stored_width, limits, writer, merge)?;
         }
         WindowFunc::RatioToReport => {
-            let mut total = 0.0;
+            let mut total = Value::Int64(0);
             for_each_run_row(run, stored_width, limits, |_, stored, _limits| {
                 let base = window_base_row(stored);
                 let value = argument(spec, 0, &base)?;
-                if !value.is_null() {
-                    total += E::value_to_f64(&value, "RATIO_TO_REPORT")?;
-                }
+                total = add_to_total(std::mem::replace(&mut total, Value::Null), &value)?;
                 Ok(())
             })?;
             for_each_run_row(run, stored_width, limits, |_, stored, _limits| {
                 let base = window_base_row(stored);
                 let value = argument(spec, 0, &base)?;
-                let result = if !value.is_null() && total != 0.0 {
-                    Value::Float64(E::value_to_f64(&value, "RATIO_TO_REPORT")? / total)
-                } else {
-                    Value::Null
-                };
+                let result = share_of_total(&spec.data_type, &value, &total)?;
                 push_window_result(writer, &stored.values, result)
             })?;
         }
@@ -1770,6 +1756,38 @@ fn evaluate_spilled_partition<E: VolcanoExpr>(
         }
     }
     Ok(())
+}
+
+/// `part` rows of `whole`, exact or binary as the window's type says. The
+/// share of no rows is zero.
+fn share_of_rows(data_type: &DataType, part: usize, whole: usize) -> Result<Value, DbError> {
+    if whole == 0 {
+        return share_of_total(data_type, &Value::Int64(0), &Value::Int64(1));
+    }
+    share_of_total(
+        data_type,
+        &Value::Int64(part as i64),
+        &Value::Int64(whole as i64),
+    )
+}
+
+fn add_to_total(total: Value, value: &Value) -> Result<Value, DbError> {
+    if value.is_null() {
+        return Ok(total);
+    }
+    numeric_binary(&total, value, NumericOp::Add)
+}
+
+/// `value / total`, NULL for a NULL value or a total of zero.
+fn share_of_total(data_type: &DataType, value: &Value, total: &Value) -> Result<Value, DbError> {
+    if value.is_null() || total.truthy() != Some(true) {
+        return Ok(Value::Null);
+    }
+    if data_type.is_decimal() {
+        return numeric_binary(value, total, NumericOp::Div);
+    }
+    let double = |value: &Value| value_to_f64(value, "window fraction");
+    Ok(Value::Float64(double(value)? / double(total)?))
 }
 
 #[allow(clippy::too_many_arguments)]

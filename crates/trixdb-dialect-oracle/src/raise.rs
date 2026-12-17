@@ -80,6 +80,23 @@ pub fn invalid_datatype() -> DbError {
     ora(902, "invalid datatype")
 }
 
+// Builtin calls.
+pub fn mixed_intervals() -> DbError {
+    ora(30081, "invalid data type for datetime/interval arithmetic")
+}
+pub fn unknown_function(name: &str) -> DbError {
+    ora(904, format!("\"{name}\": invalid identifier"))
+}
+pub fn trim_set_too_long() -> DbError {
+    ora(30001, "trim set should have only one character")
+}
+pub fn not_enough_arguments(function: &str) -> DbError {
+    ora(938, format!("not enough arguments for function {function}"))
+}
+pub fn too_many_arguments(function: &str) -> DbError {
+    ora(939, format!("too many arguments for function {function}"))
+}
+
 // PL/SQL runtime and compile conditions. These exist only in the Oracle
 // procedural language; named exceptions map to the numbers below.
 pub fn application_error(code: u32, message: impl Into<String>) -> DbError {

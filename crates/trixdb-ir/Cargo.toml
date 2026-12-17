@@ -16,6 +16,11 @@ trixdb-core.workspace = true
 serde = { workspace = true, features = ["rc"] }
 chrono.workspace = true
 chrono-tz.workspace = true
-regex = "1"
+# STANDARD_HASH.
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+# Transcendental functions to the last digit of a NUMBER.
+num-bigint.workspace = true
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 
