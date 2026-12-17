@@ -4,7 +4,6 @@
 //! constraint at creation; writers never consult the session dialect.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn setup() -> (Engine, trixdb_sql::Session) {

@@ -7,7 +7,6 @@
 //! constraint declared by one language, violated by a client of the other.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::{
     DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, LengthUnit, ObjectKind, Phase,
     RangeDomain, Retry, StaleReason, TemporalFault, Vendor,

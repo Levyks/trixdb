@@ -4,7 +4,6 @@
 //! minimized regression is kept inline beside each characterized edge.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

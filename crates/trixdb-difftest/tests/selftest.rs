@@ -2,7 +2,6 @@
 //! mismatch, omission and harness error, and zero only for a clean run.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::process::Command;
 
 fn run(corpus: &str, extra: &[&str]) -> (i32, String) {

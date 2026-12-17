@@ -12,9 +12,6 @@ use crate::ddl::create_index;
 use crate::ddl::create_view;
 use crate::ddl::drop_object;
 use crate::dialect::BindConfigExt as _;
-use crate::dml::delete_tracked;
-use crate::dml::insert_tracked;
-use crate::dml::update_tracked;
 use crate::frontend_compiler::QueryColumnUsage;
 use crate::frontend_compiler::QueryProgram;
 use crate::frontend_compiler::ReadContext;
@@ -56,9 +53,10 @@ use trixdb_dialect_mysql::session::SessionCommand;
 use trixdb_dialect_mysql::session::like_matches;
 use trixdb_dialect_mysql::session::session_command;
 use trixdb_dialect_mysql::session::value_query;
-use trixdb_dialect_oracle::plsql::VarValue;
 use trixdb_dialect_oracle::plsql::execute_block_with_host;
 use trixdb_engine::SessionChangeAuthorization;
+use trixdb_engine::command::{MutationCommand, execute_mutation};
+use trixdb_engine::program::{MAX_READ_COMMITTED_RESTARTS, lock_new_writes};
 use trixdb_executor::operators::collect;
 use trixdb_frontend_support::classify::Effects;
 use trixdb_frontend_support::script::ProceduralEntry;
@@ -71,240 +69,75 @@ use super::execute::*;
 use super::mysql_stmt::*;
 use super::prepared::*;
 
-pub trait SessionExt {
+impl trixdb_engine::session::SessionFrontend for super::SqlFrontend {
 
 
-    fn last_fault_context(&self) -> trixdb_core::FaultContext;
-
-
-    /// Current mutable session language/state (single owner, G12.A).
-    fn reset(&mut self) -> Result<(), DbError>;
-
-
-    #[cfg(feature = "test-support")]
-    fn set_admission_recorder(&mut self, recorder: Arc<AdmissionRecorder>);
-
-    fn execute(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<crate::prepared::Execution, DbError>;
-
-
-    /// Execute one row-producing statement and return its cursor directly
-    /// (E4): the convenience surface for the dominant embedded case. Kinds
-    /// are validated against the parsed statement BEFORE any execution â€”
-    /// a mutation or command passed here fails without touching data,
-    /// consuming sequences or opening transaction state beyond the parse
-    /// preamble. The cursor is lazy exactly as `execute` cursors are.
-    fn query(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<crate::prepared::QueryCursor, DbError>;
-
-
-    /// Give the next statement of a READ COMMITTED transaction a new snapshot
-    /// and catalog, keeping its writes and locks.
-    /// Execute a prepared handle with argument values (P2). Engine identity,
-    /// context fingerprint and schema generation are validated before any
-    /// data access; a stale handle fails before any side effect and must be
-    /// re-prepared and re-described.
-    fn execute_prepared(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        args: &[Value],
-    ) -> Result<crate::prepared::Execution, DbError>;
-
-
-    /// Execute a prepared handle with owned binds. A NULL keeps the domain
-    /// the caller supplied and is checked against the handle's parameter
-    /// metadata before any side effect. The value stored for the cell is
-    /// still [`Value::Null`].
-    fn execute_prepared_typed(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        args: &[trixdb_core::OwnedBind],
-    ) -> Result<crate::prepared::Execution, DbError>;
-
-
-    /// Execute one mutation shape for many argument rows atomically (P2):
-    /// one statement undo scope across the batch, one commit on complete
-    /// success in autocommit mode, no partial application. On the first
-    /// failure the original error is returned with the zero-based row index
-    /// and every batch effect is undone; independent sequence allocations
-    /// persist, matching ordinary statement atomicity.
-    ///
-    /// The batch is admitted once against the session restrictions (read-only
-    /// session, `READ ONLY` transaction) and authorized once per catalog cut,
-    /// before a transaction is opened or any sequence value, rowid or lock is
-    /// taken; its rows reuse that authorization on the compiled path and on
-    /// the per-row path alike.
-    ///
-    /// An empty batch validates the handle and returns zero affected rows. It
-    /// is not admitted and has no effect: no transaction, namespace write or
-    /// sequence value, and no privilege check.
-    fn execute_many(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        rows: &[Vec<Value>],
-    ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure>;
-
-
-    /// Install the per-session batch observer (test control, no global state).
-    #[cfg(feature = "test-support")]
-    fn set_batch_observer(&mut self, observer: std::sync::Arc<dyn Fn() + Send + Sync>);
-
-
-    fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError>;
-
-
-    /// Prepare with the bind types the caller will declare, given as sample
-    /// parameters (their values are not read). The description then types
-    /// every column computed from a bind, including a bind projected as it is,
-    /// which has no type of its own.
-    fn prepare_typed(
-        &mut self,
-        sql: &str,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::Prepared, DbError>;
-
-
-    /// Execute a prepared handle with explicit bind metadata. Typed NULL
-    /// domains and declared bind types are validated against the compiler's
-    /// parameter description, and each value must be exactly representable in
-    /// its declared type, before the ordinary prepared path runs.
-    fn execute_prepared_bound(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::Execution, DbError>;
-
-
-    /// Execute a prepared row query after row-only preflight, returning its
-    /// cursor directly. A mutation or command handle is refused before any
-    /// execution side effect.
-    fn query_prepared_bound(
-        &mut self,
-        stmt: &crate::prepared::Prepared,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::QueryCursor, DbError>;
-
-
-    /// Execute a [`crate::prepared::StatementRef`] with explicit bind metadata.
-    /// Prepared handles retain full typed validation; raw SQL with typed
-    /// metadata is validated through a prepared descriptor when the statement
-    /// is preparable.
-    fn execute_statement_ref(
-        &mut self,
-        statement: crate::prepared::StatementRef<'_>,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::Execution, DbError>;
-
-
-    /// Execute a [`crate::prepared::StatementRef`] as a row-only query with
-    /// preflight classification and explicit bind metadata validation.
-    fn query_statement_ref(
-        &mut self,
-        statement: crate::prepared::StatementRef<'_>,
-        params: &[crate::prepared::BoundParam],
-    ) -> Result<crate::prepared::QueryCursor, DbError>;
-
-
-
-}
-
-impl SessionExt for Session {
-
-
-    fn last_fault_context(&self) -> trixdb_core::FaultContext {
+    fn last_fault_context(session: &Session) -> trixdb_core::FaultContext {
         let mut context = trixdb_core::FaultContext::in_phase(trixdb_core::Phase::Execute);
-        context.row = self.core.last_fault_row;
-        context.origin = self.frontend.function_output.origin();
+        context.row = session.core.last_fault_row;
+        context.origin = session.frontend.function_output.origin();
         context
     }
 
-    /// Return a pooled session to its opening state.
-    ///
-    /// `InDoubt`, `Invalidated`, and `Committing` are refused by
-    /// [`trixdb_core::TxnState::check_usable`]. An active scope is rolled
-    /// back, which drops its savepoint names. Caller-owned cursors are not
-    /// stored on the session and are not handed to the next borrower; a
-    /// streaming cursor keeps the snapshot it already opened.
-    fn reset(&mut self) -> Result<(), DbError> {
-        self.core
-            .reset(&self.engine, &mut self.txn_manager, &self.config)?;
-        self.frontend.definer_frames.clear();
-        self.clear_plan_caches();
-        self.frontend.sequence_currval = trixdb_executor::seqproj::SequenceCurrval::new();
-        self.frontend.dbms_output = trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new();
-        self.frontend.function_output = Default::default();
-        Ok(())
+    fn reset_frontend(&mut self) {
+        self.definer_frames.clear();
+        self.text_cache = super::TextCache::new();
+        self.sequence_currval = trixdb_executor::seqproj::SequenceCurrval::new();
+        self.dbms_output = trixdb_dialect_oracle::plsql::DbmsOutputBuffer::new();
+        self.function_output = Default::default();
     }
 
-    /// Install the per-session admission recorder (test control, no global
-    /// state).
-    #[cfg(feature = "test-support")]
-    fn set_admission_recorder(&mut self, recorder: Arc<AdmissionRecorder>) {
-        self.frontend.admission_recorder = Some(recorder);
-    }
     fn execute(
-        &mut self,
+        session: &mut Session,
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
-        self.begin_call();
-        self.forget_origin();
+        session.begin_call();
+        session.forget_origin();
         // Blocks and calls leave for the procedural executor before any SQL
         // parsing; the detection is the frontend's and lexical. A stored unit
         // keeps its own language: a caller of another one only names it.
-        let frontend = self.core.language.frontend();
+        let frontend = session.core.language.frontend();
         match frontend.procedural_entry(sql) {
             Some(ProceduralEntry::Block { block, callee }) => {
-                return self.execute_admitted_block(&block, binds, callee);
+                return session.execute_admitted_block(&block, binds, callee);
             }
             Some(ProceduralEntry::StoredCall { block, callee })
-                if self.names_stored_unit(&callee) =>
+                if session.names_stored_unit(&callee) =>
             {
-                return self.execute_admitted_block(&block, binds, Some(callee));
+                return session.execute_admitted_block(&block, binds, Some(callee));
             }
             _ => {}
         }
-        if self.core.language.semantics().session_commands
-            && let Some(execution) = self.try_mysql_session_statement(sql)?
+        if session.core.language.semantics().session_commands
+            && let Some(execution) = session.try_mysql_session_statement(sql)?
         {
             return Ok(execution);
         }
         let (text, parsed, eff_binds, write_program) =
-            self.prepare_execution_with_norm(sql, binds)?;
-        let result = self.execute_parsed_core_with(
+            session.prepare_execution_with_norm(sql, binds)?;
+        let result = session.execute_parsed_core_with(
             &text,
             parsed.clone(),
             &eff_binds,
             Precompiled::default(),
             write_program.as_ref(),
         )?;
-        Ok(self.execution_of(&parsed, result))
+        Ok(session.execution_of(&parsed, result))
     }
 
-    /// Execute one row-producing statement and return its cursor directly
-    /// (E4): the convenience surface for the dominant embedded case. Kinds
-    /// are validated against the parsed statement BEFORE any execution â€”
-    /// a mutation or command passed here fails without touching data,
-    /// consuming sequences or opening transaction state beyond the parse
-    /// preamble. The cursor is lazy exactly as `execute` cursors are.
     fn query(
-        &mut self,
+        session: &mut Session,
         sql: &str,
         binds: &[Value],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
-        self.begin_call();
-        self.forget_origin();
+        session.begin_call();
+        session.forget_origin();
         // MySQL SHOW/DESCRIBE row statements are session read commands that
         // execute before the ordinary parser path. Preflight the keyword
         // first so SET/USE never executes through query(); only a row result
         // is returned, everything else is refused as a command.
-        if self.core.language.semantics().session_commands {
+        if session.core.language.semantics().session_commands {
             let keyword = sql
                 .trim_start()
                 .chars()
@@ -312,7 +145,7 @@ impl SessionExt for Session {
                 .collect::<String>()
                 .to_ascii_uppercase();
             if matches!(keyword.as_str(), "SHOW" | "DESCRIBE" | "DESC")
-                && let Some(execution) = self.try_mysql_session_statement(sql)?
+                && let Some(execution) = session.try_mysql_session_statement(sql)?
             {
                 return match execution.outcome {
                     crate::prepared::Outcome::Rows(cursor) => Ok(cursor),
@@ -323,9 +156,9 @@ impl SessionExt for Session {
             }
         }
         let (text, parsed, eff_binds, write_program) =
-            self.prepare_execution_with_norm(sql, binds)?;
+            session.prepare_execution_with_norm(sql, binds)?;
         let row_producing = matches!(parsed.statement, Statement::Query(_))
-            || (self.core.language.semantics().session_commands
+            || (session.core.language.semantics().session_commands
                 && matches!(
                     parsed.statement,
                     Statement::ShowTables { .. }
@@ -338,7 +171,7 @@ impl SessionExt for Session {
                 statement_kind_name(&parsed.statement),
             )));
         }
-        let result = self.execute_parsed_core_with(
+        let result = session.execute_parsed_core_with(
             &text,
             parsed,
             &eff_binds,
@@ -352,8 +185,8 @@ impl SessionExt for Session {
                 cancel,
             } => Ok(
                 crate::prepared::QueryCursor::streaming(schema, exec, cancel)
-                    .tracked(&self.core.cursor_registry)
-                    .owned_by(self.engine.clone()),
+                    .tracked(&session.core.cursor_registry)
+                    .owned_by(session.engine.clone()),
             ),
             StatementOutput::Done(DoneOutput::Rows { schema, rows }) => {
                 Ok(crate::prepared::QueryCursor::from_parts(schema, rows))
@@ -364,29 +197,19 @@ impl SessionExt for Session {
         }
     }
 
-    /// Give the next statement of a READ COMMITTED transaction a new snapshot
-    /// and catalog, keeping its writes and locks.
-    /// Execute a prepared handle with argument values (P2). Engine identity,
-    /// context fingerprint and schema generation are validated before any
-    /// data access; a stale handle fails before any side effect and must be
-    /// re-prepared and re-described.
     fn execute_prepared(
-        &mut self,
+        session: &mut Session,
         stmt: &crate::prepared::Prepared,
         args: &[Value],
     ) -> Result<crate::prepared::Execution, DbError> {
-        self.begin_call();
-        self.forget_origin();
-        self.repair_pending_statement()?;
-        self.execute_prepared_inner(stmt, args)
+        session.begin_call();
+        session.forget_origin();
+        session.repair_pending_statement()?;
+        session.execute_prepared_inner(stmt, args)
     }
 
-    /// Execute a prepared handle with owned binds. A NULL keeps the domain
-    /// the caller supplied and is checked against the handle's parameter
-    /// metadata before any side effect. The value stored for the cell is
-    /// still [`Value::Null`].
     fn execute_prepared_typed(
-        &mut self,
+        session: &mut Session,
         stmt: &crate::prepared::Prepared,
         args: &[trixdb_core::OwnedBind],
     ) -> Result<crate::prepared::Execution, DbError> {
@@ -395,32 +218,16 @@ impl SessionExt for Session {
             .cloned()
             .map(crate::prepared::BoundParam::from_owned_bind)
             .collect();
-        self.execute_prepared_bound(stmt, &params)
+        session.execute_prepared_bound(stmt, &params)
     }
 
-    /// Execute one mutation shape for many argument rows atomically (P2):
-    /// one statement undo scope across the batch, one commit on complete
-    /// success in autocommit mode, no partial application. On the first
-    /// failure the original error is returned with the zero-based row index
-    /// and every batch effect is undone; independent sequence allocations
-    /// persist, matching ordinary statement atomicity.
-    ///
-    /// The batch is admitted once against the session restrictions (read-only
-    /// session, `READ ONLY` transaction) and authorized once per catalog cut,
-    /// before a transaction is opened or any sequence value, rowid or lock is
-    /// taken; its rows reuse that authorization on the compiled path and on
-    /// the per-row path alike.
-    ///
-    /// An empty batch validates the handle and returns zero affected rows. It
-    /// is not admitted and has no effect: no transaction, namespace write or
-    /// sequence value, and no privilege check.
     fn execute_many(
-        &mut self,
+        session: &mut Session,
         stmt: &crate::prepared::Prepared,
         rows: &[Vec<Value>],
     ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
-        self.begin_call();
-        self.forget_origin();
+        session.begin_call();
+        session.forget_origin();
         stmt.validate_batch_rows(rows)
             .map_err(|failure| crate::prepared::BatchFailure {
                 row: failure.row,
@@ -428,7 +235,7 @@ impl SessionExt for Session {
                 committed_rows: failure.committed_rows,
             })?;
         if rows.is_empty() {
-            self.validate_handle(stmt)
+            session.validate_handle(stmt)
                 .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
             return Ok(crate::prepared::MutationResult {
                 affected: 0,
@@ -438,39 +245,26 @@ impl SessionExt for Session {
                 outputs: Vec::new(),
             });
         }
-        self.repair_pending_statement()
+        session.repair_pending_statement()
             .map_err(|error| crate::prepared::BatchFailure::new(0, error))?;
-        self.execute_batch(stmt, rows, 0)
+        session.execute_batch(stmt, rows, 0)
     }
 
-    /// Install the per-session batch observer (test control, no global state).
-    #[cfg(feature = "test-support")]
-    fn set_batch_observer(&mut self, observer: std::sync::Arc<dyn Fn() + Send + Sync>) {
-        self.frontend.batch_observer = Some(observer);
+
+    fn prepare(session: &mut Session, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
+        session.prepare_declared(sql, Vec::new())
     }
 
-    fn prepare(&mut self, sql: &str) -> Result<crate::prepared::Prepared, DbError> {
-        self.prepare_declared(sql, Vec::new())
-    }
-
-    /// Prepare with the bind types the caller will declare, given as sample
-    /// parameters (their values are not read). The description then types
-    /// every column computed from a bind, including a bind projected as it is,
-    /// which has no type of its own.
     fn prepare_typed(
-        &mut self,
+        session: &mut Session,
         sql: &str,
         params: &[crate::prepared::BoundParam],
     ) -> Result<crate::prepared::Prepared, DbError> {
-        self.prepare_declared(sql, declared_types(params))
+        session.prepare_declared(sql, declared_types(params))
     }
 
-    /// Execute a prepared handle with explicit bind metadata. Typed NULL
-    /// domains and declared bind types are validated against the compiler's
-    /// parameter description, and each value must be exactly representable in
-    /// its declared type, before the ordinary prepared path runs.
     fn execute_prepared_bound(
-        &mut self,
+        session: &mut Session,
         stmt: &crate::prepared::Prepared,
         params: &[crate::prepared::BoundParam],
     ) -> Result<crate::prepared::Execution, DbError> {
@@ -492,17 +286,14 @@ impl SessionExt for Session {
                     .zip(compiled_declared)
                     .any(|(declared, compiled)| declared != compiled));
         if projects && declaration_changed {
-            self.execute_prepared_as(stmt, &values, declared)
+            session.execute_prepared_as(stmt, &values, declared)
         } else {
-            self.execute_prepared(stmt, &values)
+            session.execute_prepared(stmt, &values)
         }
     }
 
-    /// Execute a prepared row query after row-only preflight, returning its
-    /// cursor directly. A mutation or command handle is refused before any
-    /// execution side effect.
     fn query_prepared_bound(
-        &mut self,
+        session: &mut Session,
         stmt: &crate::prepared::Prepared,
         params: &[crate::prepared::BoundParam],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
@@ -512,7 +303,7 @@ impl SessionExt for Session {
                 stmt.describe().kind
             )));
         }
-        let execution = self.execute_prepared_bound(stmt, params)?;
+        let execution = session.execute_prepared_bound(stmt, params)?;
         match execution.outcome {
             crate::prepared::Outcome::Rows(cursor) => Ok(cursor),
             _ => Err(DbError::Internal(
@@ -521,26 +312,22 @@ impl SessionExt for Session {
         }
     }
 
-    /// Execute a [`crate::prepared::StatementRef`] with explicit bind metadata.
-    /// Prepared handles retain full typed validation; raw SQL with typed
-    /// metadata is validated through a prepared descriptor when the statement
-    /// is preparable.
     fn execute_statement_ref(
-        &mut self,
+        session: &mut Session,
         statement: crate::prepared::StatementRef<'_>,
         params: &[crate::prepared::BoundParam],
     ) -> Result<crate::prepared::Execution, DbError> {
         match statement {
             crate::prepared::StatementRef::Prepared(stmt) => {
-                self.execute_prepared_bound(stmt, params)
+                session.execute_prepared_bound(stmt, params)
             }
             crate::prepared::StatementRef::Sql(sql) => {
                 if params
                     .iter()
                     .any(|param| param.null_domain.is_some() || param.data_type.is_some())
                 {
-                    match self.prepare(sql) {
-                        Ok(prepared) => return self.execute_prepared_bound(&prepared, params),
+                    match session.prepare(sql) {
+                        Ok(prepared) => return session.execute_prepared_bound(&prepared, params),
                         // Direct-only statements have no descriptor; their
                         // declared types still apply to the values.
                         Err(DbError::Unsupported(_)) => {}
@@ -551,35 +338,51 @@ impl SessionExt for Session {
                     .iter()
                     .map(declared_value)
                     .collect::<Result<Vec<_>, _>>()?;
-                self.execute(sql, &values)
+                session.execute(sql, &values)
             }
         }
     }
 
-    /// Execute a [`crate::prepared::StatementRef`] as a row-only query with
-    /// preflight classification and explicit bind metadata validation.
     fn query_statement_ref(
-        &mut self,
+        session: &mut Session,
         statement: crate::prepared::StatementRef<'_>,
         params: &[crate::prepared::BoundParam],
     ) -> Result<crate::prepared::QueryCursor, DbError> {
         match statement {
             crate::prepared::StatementRef::Prepared(stmt) => {
-                self.query_prepared_bound(stmt, params)
+                session.query_prepared_bound(stmt, params)
             }
             crate::prepared::StatementRef::Sql(sql) => {
                 if params
                     .iter()
                     .any(|param| param.null_domain.is_some() || param.data_type.is_some())
                 {
-                    let prepared = self.prepare(sql)?;
-                    return self.query_prepared_bound(&prepared, params);
+                    let prepared = session.prepare(sql)?;
+                    return session.query_prepared_bound(&prepared, params);
                 }
                 let values: Vec<Value> = params.iter().map(|param| param.value.clone()).collect();
-                self.query(sql, &values)
+                session.query(sql, &values)
             }
         }
-    }}
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub trait SessionTestControl {
+    fn set_admission_recorder(&mut self, recorder: Arc<AdmissionRecorder>);
+    fn set_batch_observer(&mut self, observer: std::sync::Arc<dyn Fn() + Send + Sync>);
+}
+
+#[cfg(feature = "test-support")]
+impl SessionTestControl for Session {
+    fn set_admission_recorder(&mut self, recorder: Arc<AdmissionRecorder>) {
+        self.frontend.admission_recorder = Some(recorder);
+    }
+
+    fn set_batch_observer(&mut self, observer: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.frontend.batch_observer = Some(observer);
+    }
+}
 
 pub(crate) trait SessionRuntime {
 
@@ -649,7 +452,6 @@ pub(crate) trait SessionRuntime {
     ) -> Result<(), DbError>;
 
 
-    fn release_savepoint_inner(&mut self, name: &str) -> Result<(), DbError>;
 
 
     fn restricted(&self) -> bool;
@@ -853,14 +655,8 @@ pub(crate) trait SessionRuntime {
     fn names_stored_unit(&self, name: &str) -> bool;
 
 
-    fn execute_block(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<Execution, DbError>;
 
 
-    fn release_block_savepoint(&mut self) -> Result<(), DbError>;
 
 
     /// `DBMS_STATS.GATHER_TABLE_STATS`: the same collection and the same
@@ -994,10 +790,8 @@ pub(crate) trait SessionRuntime {
     ) -> Result<BatchRow, DbError>;
 
 
-    /// What a finished batch leaves in the session: the same on every path,
     /// published once. `ROW_COUNT` is the batch's total and `LAST_INSERT_ID`
     /// the first id the batch generated.
-    fn publish_batch_status(&mut self, affected: u64, first_generated: Option<u64>);
 
 
     /// Publish `LAST_INSERT_ID()` without wiping `text_cache`: dynamic session
@@ -1226,16 +1020,6 @@ impl SessionRuntime for Session {
             admission,
             destructive,
         )
-    }
-
-    fn release_savepoint_inner(&mut self, name: &str) -> Result<(), DbError> {
-        self.core
-            .release_savepoint_inner(&mut self.txn_manager, name)
-    }
-    /// Whether the session is a created user checked against its grants.
-    #[inline]
-    fn restricted(&self) -> bool {
-        matches!(self.core.identity, SessionIdentity::Principal(_))
     }
 
     /// The identity privilege checks are made for: the user name together
@@ -1623,7 +1407,16 @@ impl SessionRuntime for Session {
             }
         }
         self.note(AdmissionEvent::Authorized);
-        self.execute_block(sql, binds)
+        self.execute_procedural_block(
+            |frontend| frontend.function_output.clear_origin(),
+            |session, cancel| {
+                let frames = session.frontend.definer_frames.len();
+                let result = execute_block_with_host(&mut SessionHost { session, cancel }, sql, binds);
+                session.unwind_frames(frames);
+                result
+            },
+            session_binds,
+        )
     }
 
     /// Whether `name` is a stored procedure, function or package member as
@@ -1635,108 +1428,6 @@ impl SessionRuntime for Session {
             .unwrap_or_else(|| self.engine.inner.catalog.pin());
         trixdb_dialect_oracle::routine::resolve_callable(&catalog, &self.core.language.schema, name)
             .is_some()
-    }
-
-    fn execute_block(
-        &mut self,
-        sql: &str,
-        binds: &[Value],
-    ) -> Result<Execution, DbError> {
-        self.repair_pending_statement()?;
-        // A block that runs no SQL reaches no privilege check; the identity
-        // rule refuses it here.
-        self.require_live_identity()?;
-        // One cancellation generation covers the whole block; a block run by
-        // EXECUTE IMMEDIATE shares its caller's.
-        let outer = self.core.block_cancel.clone();
-        if outer.is_none() {
-            self.frontend.function_output.clear_origin();
-        }
-        let (cancel, slot_guard) = match &outer {
-            Some(cancel) => (cancel.clone(), CancelSlotGuard::none()),
-            None => self.open_statement_cancel()?,
-        };
-        // A guarded scope must survive a failing block, so the block savepoint
-        // is taken even when the guard has run no statement yet.
-        if self.guarded() {
-            self.ensure_txn()?;
-        }
-        let started_in = self.txn_manager.txn.as_ref().map(|txn| txn.txn_id());
-        if started_in.is_some() {
-            self.savepoint(BLOCK_SAVEPOINT)?;
-        }
-        self.core.block_cancel = Some(cancel.clone());
-        let frames = self.frontend.definer_frames.len();
-        let result = execute_block_with_host(
-            &mut SessionHost {
-                session: self,
-                cancel: cancel.clone(),
-            },
-            sql,
-            binds,
-        );
-        // Whatever the block did, the rights of its stored units end with it.
-        self.unwind_frames(frames);
-        self.core.block_cancel = outer;
-        let out_binds = match result {
-            Ok(out_binds) => {
-                if started_in.is_some() {
-                    self.release_block_savepoint()?;
-                }
-                out_binds
-            }
-            Err(error) => {
-                match started_in {
-                    Some(_) if self.rollback_to_savepoint(BLOCK_SAVEPOINT).is_ok() => {
-                        if let Err(release_error) = self.release_block_savepoint() {
-                            self.invalidate(format!(
-                                "block savepoint release failed: {release_error}"
-                            ));
-                            return Err(release_error);
-                        }
-                    }
-                    // The block rolled back to an earlier savepoint: the
-                    // transaction is the caller's and stays.
-                    Some(id) if self.txn_manager.txn.as_ref().is_some_and(|txn| txn.txn_id() == id) => {}
-                    // What is left is the block's own work, also after it
-                    // committed or rolled back.
-                    _ => self.rollback()?,
-                }
-                return Err(error);
-            }
-        };
-        if self.core.block_cancel.is_none() && self.effective_autocommit() {
-            self.commit()?;
-        }
-        // A returned cursor keeps the block's cancellation generation while
-        // the client fetches from it.
-        let mut slot_guard = Some(slot_guard);
-        let mut out_binds = session_binds(out_binds)?;
-        for bind in &mut out_binds {
-            if let VarValue::Cursor(cursor) = &mut bind.value
-                && self.core.block_cancel.is_none()
-                && let Some(flag) = cancel.flag_arc()
-                && let Some(guard) = slot_guard.take()
-            {
-                cursor.attach_cancel(crate::prepared::CursorCancelGuard::new(
-                    self.core.cancel_handle.clone(),
-                    flag,
-                ));
-                guard.disarm();
-            }
-        }
-        Ok(Execution {
-            outcome: Outcome::Plsql(out_binds),
-            status: SessionStatus {
-                in_transaction: self.txn_manager.txn.is_some(),
-                autocommit: self.effective_autocommit(),
-                warning_count: self.core.language.warning_count,
-            },
-        })
-    }
-
-    fn release_block_savepoint(&mut self) -> Result<(), DbError> {
-        self.release_savepoint_inner(BLOCK_SAVEPOINT)
     }
 
     /// `DBMS_STATS.GATHER_TABLE_STATS`: the same collection and the same
@@ -2819,17 +2510,6 @@ impl SessionRuntime for Session {
         })
     }
 
-    /// What a finished batch leaves in the session: the same on every path,
-    /// published once. `ROW_COUNT` is the batch's total and `LAST_INSERT_ID`
-    /// the first id the batch generated.
-    fn publish_batch_status(&mut self, affected: u64, first_generated: Option<u64>) {
-        self.core.language.row_count = i64::try_from(affected).unwrap_or(i64::MAX);
-        self.core.language.warning_count = self.frontend.sequence_currval.warnings;
-        if let Some(id) = first_generated {
-            self.publish_last_insert_id(id);
-        }
-    }
-
     /// Publish `LAST_INSERT_ID()` without wiping `text_cache`: dynamic session
     /// values evaluate through [`trixdb_ir::RuntimeSlot::LastInsertId`] at
     /// execution time rather than being baked into cached plans (G05.B/C).
@@ -2853,9 +2533,6 @@ impl SessionRuntime for Session {
         // is suppressed for the inner statements so nothing commits
         // mid-batch; the batch commits once at the end when autocommit is
         // effective.
-        let autocommit = self.effective_autocommit();
-        self.frontend.sequence_currval.generated_id = None;
-        self.frontend.sequence_currval.warnings = 0;
         let fail = |error| crate::prepared::BatchFailure::new(0, error);
         // Admission precedes the transaction: a refused batch opens nothing.
         let effects = stmt
@@ -2870,221 +2547,143 @@ impl SessionRuntime for Session {
                     .expect("mutation prepared handle has a parsed statement")
                     .effects()
             });
-        let permit = self.admit(effects).map_err(fail)?;
-        // The namespace registers exactly as the per-statement driver does it:
-        // before the cut for the embedded owner, after authorization for a
-        // restricted user.
-        if !self.restricted() {
-            self.register_namespace(&permit).map_err(fail)?;
-        }
-        let read_committed = self.effective_isolation() == IsolationLevel::ReadCommitted;
-        let had_txn = self.txn_manager.txn.is_some();
-        self.ensure_txn().map_err(fail)?;
-        if had_txn && read_committed {
-            self.core.refresh_read_committed(&self.engine, &mut self.txn_manager).map_err(fail)?;
-        }
-        if self.txn_manager.txn_scope.is_idle() {
-            self.enter_implicit_scope();
-        }
-        let suppress_batch_undo =
-            !had_txn && autocommit && !read_committed && self.core.temp_rows.is_empty();
-        if suppress_batch_undo {
-            self.txn_manager.txn
-                .as_mut()
-                .expect("transaction ensured")
-                .set_suppress_statement_undo(true);
-        }
-        let batch_frame = self
-            .txn_manager.txn
-            .as_mut()
-            .expect("transaction ensured")
-            .push_statement_frame();
-        self.txn_manager.pending_statement_frame = None;
-        self.txn_manager.batch_scope = Some(batch_frame);
-        let saved_batch_churn = self.txn_manager.pending_stat_churn.clone();
-        self.txn_manager.saved_stat_churn = Some(saved_batch_churn.clone());
-        let mut affected_total = 0u64;
-        // Matched and changed totals, for statements that report them.
-        let mut counts_total: Option<(u64, u64)> = None;
-        let mut first_generated: Option<u64> = None;
-        let mut failure: Option<crate::prepared::BatchFailure> = None;
-        // The same handle checks as a single execution, then one privilege
-        // check for the batch's catalog cut. Both execution paths below run
-        // under it, so a concurrent revoke gives the same result on either.
-        // Staleness is judged after authorization, as it always was for
-        // batches: a REVOKE makes every handle stale, and the revoked user
-        // must be told it lost access, not that its handle is old.
-        if let Err(error) = self.validate_handle_identity(stmt) {
-            failure = Some(fail(error));
-        }
-        let pinned = self
-            .txn_manager.pinned_catalog
-            .clone()
-            .unwrap_or_else(|| self.engine.inner.catalog.pin());
-        let authorized = if failure.is_none() {
-            let parsed = stmt
-                .inner
-                .parsed
-                .as_ref()
-                .expect("mutation prepared handle has a parsed statement");
-            match self.authorize(&permit, &pinned, parsed) {
-                Ok(token) => match self.validate_handle_generation(stmt) {
-                    Ok(()) => Some(token),
+        self.execute_atomic_batch(restarts, |session| {
+            let permit = session.admit(effects)?;
+            // The namespace registers exactly as the per-statement driver does it:
+            // before the cut for the embedded owner, after authorization for a
+            // restricted user.
+            if !session.restricted() {
+                session.register_namespace(&permit)?;
+            }
+            Ok(permit)
+        }, |session, pinned, permit| {
+            let mut affected_total = 0u64;
+            // Matched and changed totals, for statements that report them.
+            let mut counts_total: Option<(u64, u64)> = None;
+            let mut first_generated: Option<u64> = None;
+            let mut failure: Option<crate::prepared::BatchFailure> = None;
+            // The same handle checks as a single execution, then one privilege
+            // check for the batch's catalog cut. Both execution paths below run
+            // under it, so a concurrent revoke gives the same result on either.
+            // Staleness is judged after authorization, as it always was for
+            // batches: a REVOKE makes every handle stale, and the revoked user
+            // must be told it lost access, not that its handle is old.
+            if let Err(error) = session.validate_handle_identity(stmt) {
+                failure = Some(fail(error));
+            }
+            let authorized = if failure.is_none() {
+                let parsed = stmt
+                    .inner
+                    .parsed
+                    .as_ref()
+                    .expect("mutation prepared handle has a parsed statement");
+                match session.authorize(permit, pinned, parsed) {
+                    Ok(token) => match session.validate_handle_generation(stmt) {
+                        Ok(()) => Some(token),
+                        Err(error) => {
+                            failure = Some(fail(error));
+                            None
+                        }
+                    },
                     Err(error) => {
                         failure = Some(fail(error));
                         None
                     }
-                },
-                Err(error) => {
-                    failure = Some(fail(error));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if authorized.is_some()
-            && self.restricted()
-            && let Err(error) = self.register_namespace(&permit)
-        {
-            failure = Some(fail(error));
-        }
-        if failure.is_none()
-            && let Some(authorized) = &authorized
-        {
-            // E9d fast path: a single-row VALUES insert drives the whole batch
-            // through one compiled program: table resolution, target columns
-            // and default expressions compile once, and rows share one
-            // statement scope instead of a full prepared dispatch per row.
-            // Eligibility is exact; every other shape falls back to per-row
-            // dispatch.
-            let parsed = stmt
-                .inner
-                .parsed
-                .as_ref()
-                .expect("mutation prepared handle has a parsed statement");
-            let insert_ast = match &parsed.statement {
-                Statement::Insert(insert)
-                    if batch_insert_eligible(insert)
-                        && insert.returning.is_none()
-                        && !insert_target_triggered(&pinned, &self.core.language, insert) =>
-                {
-                    Some(insert.clone())
-                }
-                _ => None,
-            };
-            if let Some(insert) = insert_ast {
-                let layout = stmt.inner.layout.clone();
-                match self.drive_insert_batch(
-                    &permit,
-                    authorized,
-                    parsed,
-                    &insert,
-                    rows,
-                    &layout,
-                    &mut first_generated,
-                ) {
-                    // Plain inserts: every row is matched and changed.
-                    Ok(affected) => {
-                        affected_total = affected;
-                        counts_total = Some((affected, affected));
-                    }
-                    Err(batch_failure) => failure = Some(batch_failure),
                 }
             } else {
-                for (index, args) in rows.iter().enumerate() {
-                    // Executor fairness across long batches (G): each row is
-                    // one statement generation, so cancellation is observed
-                    // inside the row in flight when the break lands, but the
-                    // loop itself must yield or the wire task never gets to
-                    // read the break packet off the socket in the first place.
-                    if index % 256 == 0 && index != 0 {
-                        std::thread::yield_now();
+                None
+            };
+            if authorized.is_some()
+                && session.restricted()
+                && let Err(error) = session.register_namespace(permit)
+            {
+                failure = Some(fail(error));
+            }
+            if failure.is_none()
+                && let Some(authorized) = &authorized
+            {
+                // E9d fast path: a single-row VALUES insert drives the whole batch
+                // through one compiled program: table resolution, target columns
+                // and default expressions compile once, and rows share one
+                // statement scope instead of a full prepared dispatch per row.
+                // Eligibility is exact; every other shape falls back to per-row
+                // dispatch.
+                let parsed = stmt
+                    .inner
+                    .parsed
+                    .as_ref()
+                    .expect("mutation prepared handle has a parsed statement");
+                let insert_ast = match &parsed.statement {
+                    Statement::Insert(insert)
+                        if batch_insert_eligible(insert)
+                            && insert.returning.is_none()
+                            && !insert_target_triggered(pinned, &session.core.language, insert) =>
+                    {
+                        Some(insert.clone())
                     }
-                    match self.run_batch_row(&permit, authorized, stmt, args) {
-                        Ok(row) => {
-                            self.record_batch_count(row.affected);
-                            affected_total = affected_total.saturating_add(row.affected);
-                            if let Some((matched, changed)) = row.counts {
-                                let total = counts_total.get_or_insert((0, 0));
-                                total.0 = total.0.saturating_add(matched);
-                                total.1 = total.1.saturating_add(changed);
-                            }
-                            if first_generated.is_none() {
-                                first_generated = row.generated;
-                            }
-                            self.notify_first_batch_write(index);
+                    _ => None,
+                };
+                if let Some(insert) = insert_ast {
+                    let layout = stmt.inner.layout.clone();
+                    match session.drive_insert_batch(
+                        permit,
+                        authorized,
+                        parsed,
+                        &insert,
+                        rows,
+                        &layout,
+                        &mut first_generated,
+                    ) {
+                        // Plain inserts: every row is matched and changed.
+                        Ok(affected) => {
+                            affected_total = affected;
+                            counts_total = Some((affected, affected));
                         }
-                        Err(error) => {
-                            failure = Some(crate::prepared::BatchFailure::new(index, error));
-                            break;
+                        Err(batch_failure) => failure = Some(batch_failure),
+                    }
+                } else {
+                    for (index, args) in rows.iter().enumerate() {
+                        // Executor fairness across long batches (G): each row is
+                        // one statement generation, so cancellation is observed
+                        // inside the row in flight when the break lands, but the
+                        // loop itself must yield or the wire task never gets to
+                        // read the break packet off the socket in the first place.
+                        if index % 256 == 0 && index != 0 {
+                            std::thread::yield_now();
+                        }
+                        match session.run_batch_row(permit, authorized, stmt, args) {
+                            Ok(row) => {
+                                session.record_batch_count(row.affected);
+                                affected_total = affected_total.saturating_add(row.affected);
+                                if let Some((matched, changed)) = row.counts {
+                                    let total = counts_total.get_or_insert((0, 0));
+                                    total.0 = total.0.saturating_add(matched);
+                                    total.1 = total.1.saturating_add(changed);
+                                }
+                                if first_generated.is_none() {
+                                    first_generated = row.generated;
+                                }
+                                session.notify_first_batch_write(index);
+                            }
+                            Err(error) => {
+                                failure = Some(crate::prepared::BatchFailure::new(index, error));
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
-        self.txn_manager.batch_scope = None;
-        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
-        txn.set_suppress_statement_undo(false);
-        if read_committed && failure.is_none() {
-            match lock_new_writes(txn, &self.engine.inner, batch_frame) {
-                Ok(false) => {}
-                Ok(true) if restarts < MAX_READ_COMMITTED_RESTARTS => {
-                    if let Err(error) = txn.rollback_statement_frame(batch_frame) {
-                        self.txn_manager.poisoned = true;
-                        return Err(fail(error));
-                    }
-                    self.txn_manager.pending_stat_churn =
-                        self.txn_manager.saved_stat_churn.take().unwrap_or(saved_batch_churn);
-                    self.discard_opened_transaction(!had_txn);
-                    self.restart_batch_counts();
-                    return self.execute_batch(stmt, rows, restarts + 1);
-                }
-                Ok(true) => failure = Some(fail(DbError::SerializationConflict)),
-                Err(error) => failure = Some(fail(error)),
-            }
-        }
-        match failure {
-            Some(failure) => {
-                if !suppress_batch_undo
-                    && let Err(undo_error) = txn.rollback_statement_frame(batch_frame)
-                {
-                    self.txn_manager.poisoned = true;
-                    return Err(crate::prepared::BatchFailure {
-                        row: failure.row,
-                        error: undo_error,
-                        committed_rows: 0,
-                    });
-                }
-                self.txn_manager.pending_stat_churn = self.txn_manager.saved_stat_churn.take().unwrap_or(saved_batch_churn);
-                // Rolling back the batch frame leaves the transaction empty; one
-                // this batch opened has no reason to exist, whether or not
-                // autocommit is on. A transaction that was open before the
-                // batch keeps its work.
-                self.discard_opened_transaction(!had_txn);
-                Err(failure)
-            }
-            None => {
-                if let Err(error) = txn.commit_statement_frame(batch_frame) {
-                    self.txn_manager.poisoned = true;
-                    return Err(crate::prepared::BatchFailure::new(0, error));
-                }
-                self.txn_manager.saved_stat_churn = None;
-                self.note(AdmissionEvent::Executed);
-                self.publish_batch_status(affected_total, first_generated);
-                if autocommit && let Err(error) = self.commit() {
-                    return Err(crate::prepared::BatchFailure::new(0, error));
-                }
-                Ok(crate::prepared::MutationResult {
+            match failure {
+                Some(failure) => Err(failure),
+                None => Ok(crate::prepared::MutationResult {
                     affected: affected_total,
-                    // Paths that count neither wrote only new rows.
                     matched: Some(counts_total.map_or(affected_total, |counts| counts.0)),
                     changed: Some(counts_total.map_or(affected_total, |counts| counts.1)),
                     generated_id: first_generated,
                     outputs: Vec::new(),
-                })
+                }),
             }
-        }
+        })
     }
 
     /// E9d batch driver: compile the insert program once, allocate hidden
@@ -3958,12 +3557,13 @@ impl SessionRuntime for Session {
             }
             Statement::Insert(statement) => {
                 let source = crate::frontend_compiler::dml::InsertLowering::new(statement);
-                let (table_id, counts) = insert_tracked(
+                let (table_id, counts) = execute_mutation(
                     txn,
                     &write_env,
                     config,
-                    trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
-                    &source,
+                    trixdb_compiler_port::BindInputs::new(binds, &parsed.bind_layout),
+                    MutationCommand::Insert(&source),
+                    write_program,
                     sequence_currval,
                 )?;
                 give_back(env, returned, &returned_schema);
@@ -4009,12 +3609,12 @@ impl SessionRuntime for Session {
             }
             Statement::Update(statement) => {
                 let source = crate::frontend_compiler::dml::UpdateLowering::new(statement);
-                let (table_id, counts) = update_tracked(
+                let (table_id, counts) = execute_mutation(
                     txn,
                     &write_env,
                     config,
-                    trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
-                    &source,
+                    trixdb_compiler_port::BindInputs::new(binds, &parsed.bind_layout),
+                    MutationCommand::Update(&source),
                     write_program,
                     sequence_currval,
                 )?;
@@ -4051,13 +3651,14 @@ impl SessionRuntime for Session {
             }
             Statement::Delete(statement) => {
                 let source = crate::frontend_compiler::dml::DeleteLowering::new(statement);
-                let (table_id, counts) = delete_tracked(
+                let (table_id, counts) = execute_mutation(
                     txn,
                     &write_env,
                     config,
-                    trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
-                    &source,
+                    trixdb_compiler_port::BindInputs::new(binds, &parsed.bind_layout),
+                    MutationCommand::Delete(&source),
                     write_program,
+                    sequence_currval,
                 )?;
                 give_back(env, returned, &returned_schema);
                 stat_churn_out.push((table_id, counts.affected));
@@ -4072,12 +3673,13 @@ impl SessionRuntime for Session {
             }
             Statement::Merge(merge) => {
                 let source = crate::frontend_compiler::dml::MergeLowering::new(merge);
-                let (table_id, counts) = crate::dml::merge_tracked(
+                let (table_id, counts) = execute_mutation(
                     txn,
                     &write_env,
                     config,
-                    trixdb_frontend_support::bind::BindInputs::new(binds, &parsed.bind_layout),
-                    &source,
+                    trixdb_compiler_port::BindInputs::new(binds, &parsed.bind_layout),
+                    MutationCommand::Merge(&source),
+                    write_program,
                     sequence_currval,
                 )?;
                 give_back(env, returned, &returned_schema);
@@ -4213,7 +3815,27 @@ impl SessionRuntime for Session {
                 ))
             }
             Statement::RenameTable(renames) => {
-                crate::ddl::rename_tables(txn, catalog_state, config, renames)?;
+                let frontend = config.frontend();
+                let commands = renames
+                    .iter()
+                    .map(|rename| {
+                        let old_parts = frontend.object_name_parts(&rename.old_name)?;
+                        let (old_schema, old_name) =
+                            frontend.resolve_schema_name(&old_parts, &config.schema);
+                        let new_parts = frontend.object_name_parts(&rename.new_name)?;
+                        let (new_schema, new_name) =
+                            frontend.resolve_schema_name(&new_parts, &config.schema);
+                        Ok(trixdb_compiler_port::RenameTable {
+                            old_schema,
+                            old_name,
+                            new_schema,
+                            new_name,
+                            spelling: crate::parser::raw_object_spelling(&rename.new_name)
+                                .unwrap_or_default(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, DbError>>()?;
+                trixdb_engine::command::execute_rename_tables(txn, catalog_state, &commands)?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             Statement::Truncate(truncate) => {
@@ -5032,7 +4654,7 @@ impl trixdb_engine::PreparedBatchFrontend for super::SqlFrontend {
         stmt: &crate::prepared::Prepared,
         rows: &[Vec<Value>],
     ) -> Result<crate::prepared::MutationResult, crate::prepared::BatchFailure> {
-        crate::session::SessionExt::execute_many(session, stmt, rows)
+        session.execute_many(stmt, rows)
     }
 
     fn admit_bound_row(

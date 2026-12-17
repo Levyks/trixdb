@@ -2,7 +2,6 @@
 //! staleness validation, per-execution semantics, batch atomicity.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::Value;
 use trixdb_sql::Engine;
 use trixdb_sql::prepared::{Outcome, StatementKind};

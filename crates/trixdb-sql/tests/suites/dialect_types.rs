@@ -1,7 +1,6 @@
 //! JSON, UUID, unsigned, ENUM, MySQL upserts and `WITH LOCAL TIME ZONE`.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
 

@@ -11,16 +11,16 @@ use trixdb_ir::controls::PlanInstrumentation;
 use trixdb_catalog::{
     BUILTIN_ROLES, CatalogDiff, PrincipalKind, TempTableScope, ensure_namespace_registered,
 };
-use trixdb_core::{DbError, IdentityFault, IsolationLevel, Rule, ScopeId, TxnEvent, TxnState};
+use trixdb_core::{DbError, IdentityFault, IsolationLevel, Rule, ScopeId, TxnEvent, TxnState, Value};
 use trixdb_compiler_port::TxnAction;
 use trixdb_storage::{ConflictKey, StatementFrameToken, Transaction, WriteOp};
 
 use crate::config::{LanguageState, SessionConfig};
 use crate::engine::{Engine, WriteAdmissionGuard};
 use crate::transaction::{CommitSettlement, TransactionManager};
-use crate::cursor::CursorRegistry;
-use crate::prepared::{Prepared, PreparedArtifacts};
-use crate::result::ContextFingerprint;
+use crate::cursor::{BatchFailure, CursorRegistry, QueryCursor};
+use crate::prepared::{Prepared, PreparedArtifacts, StatementRef};
+use crate::result::{BoundParam, ContextFingerprint, Execution, MutationResult, Outcome, SessionStatus};
 
 /// The identity a session was opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1261,5 +1261,312 @@ impl<F> Session<F> {
 
     pub fn current_schema(&self) -> &str {
         &self.core.language.schema
+    }
+}
+
+/// Source-language entry points supplied by the frontend for the engine session.
+pub trait SessionFrontend: crate::program::PreparedBatchFrontend {
+    fn last_fault_context(session: &Session<Self>) -> trixdb_core::FaultContext;
+
+    fn reset_frontend(&mut self);
+
+    fn execute(
+        session: &mut Session<Self>,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<Execution, DbError>;
+
+    fn query(
+        session: &mut Session<Self>,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<QueryCursor, DbError>;
+
+    fn execute_prepared(
+        session: &mut Session<Self>,
+        stmt: &Prepared<Self::Artifacts>,
+        args: &[Value],
+    ) -> Result<Execution, DbError>;
+
+    fn execute_prepared_typed(
+        session: &mut Session<Self>,
+        stmt: &Prepared<Self::Artifacts>,
+        args: &[trixdb_core::OwnedBind],
+    ) -> Result<Execution, DbError>;
+
+    fn execute_many(
+        session: &mut Session<Self>,
+        stmt: &Prepared<Self::Artifacts>,
+        rows: &[Vec<Value>],
+    ) -> Result<MutationResult, BatchFailure>;
+
+    fn prepare(session: &mut Session<Self>, sql: &str) -> Result<Prepared<Self::Artifacts>, DbError>;
+
+    fn prepare_typed(
+        session: &mut Session<Self>,
+        sql: &str,
+        params: &[BoundParam],
+    ) -> Result<Prepared<Self::Artifacts>, DbError>;
+
+    fn execute_prepared_bound(
+        session: &mut Session<Self>,
+        stmt: &Prepared<Self::Artifacts>,
+        params: &[BoundParam],
+    ) -> Result<Execution, DbError>;
+
+    fn query_prepared_bound(
+        session: &mut Session<Self>,
+        stmt: &Prepared<Self::Artifacts>,
+        params: &[BoundParam],
+    ) -> Result<QueryCursor, DbError>;
+
+    fn execute_statement_ref(
+        session: &mut Session<Self>,
+        statement: StatementRef<'_, Self::Artifacts>,
+        params: &[BoundParam],
+    ) -> Result<Execution, DbError>;
+
+    fn query_statement_ref(
+        session: &mut Session<Self>,
+        statement: StatementRef<'_, Self::Artifacts>,
+        params: &[BoundParam],
+    ) -> Result<QueryCursor, DbError>;
+}
+
+impl<F: SessionFrontend> Session<F> {
+    pub fn last_fault_context(&self) -> trixdb_core::FaultContext {
+        F::last_fault_context(self)
+    }
+
+    /// Return a pooled session to its opening state, rolling back an active
+    /// transaction. Any open cursor retains its own snapshot.
+    pub fn reset(&mut self) -> Result<(), DbError> {
+        self.core.reset(&self.engine, &mut self.txn_manager, &self.config)?;
+        self.frontend.reset_frontend();
+        Ok(())
+    }
+
+    pub fn execute(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<Execution, DbError> {
+        F::execute(self, sql, binds)
+    }
+
+    /// Execute one row-producing statement and return its cursor directly
+    /// (E4): the convenience surface for the dominant embedded case. Kinds
+    /// are validated against the parsed statement BEFORE any execution â€”
+    /// a mutation or command passed here fails without touching data,
+    /// consuming sequences or opening transaction state beyond the parse
+    /// preamble. The cursor is lazy exactly as `execute` cursors are.
+    pub fn query(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+    ) -> Result<QueryCursor, DbError> {
+        F::query(self, sql, binds)
+    }
+
+    /// Execute a prepared handle with argument values (P2). Engine identity,
+    /// context fingerprint and schema generation are validated before any
+    /// data access; a stale handle fails before any side effect and must be
+    /// re-prepared and re-described.
+    pub fn execute_prepared(
+        &mut self,
+        stmt: &Prepared<F::Artifacts>,
+        args: &[Value],
+    ) -> Result<Execution, DbError> {
+        F::execute_prepared(self, stmt, args)
+    }
+
+    /// Execute a prepared handle with owned binds. A NULL keeps the domain
+    /// the caller supplied and is checked against the handle's parameter
+    /// metadata before any side effect. The value stored for the cell is
+    /// still [`Value::Null`].
+    pub fn execute_prepared_typed(
+        &mut self,
+        stmt: &Prepared<F::Artifacts>,
+        args: &[trixdb_core::OwnedBind],
+    ) -> Result<Execution, DbError> {
+        F::execute_prepared_typed(self, stmt, args)
+    }
+
+    /// Execute one mutation shape for many argument rows atomically (P2):
+    /// one statement undo scope across the batch, one commit on complete
+    /// success in autocommit mode, no partial application. On the first
+    /// failure the original error is returned with the zero-based row index
+    /// and every batch effect is undone; independent sequence allocations
+    /// persist, matching ordinary statement atomicity.
+    ///
+    /// The batch is admitted once against the session restrictions (read-only
+    /// session, `READ ONLY` transaction) and authorized once per catalog cut,
+    /// before a transaction is opened or any sequence value, rowid or lock is
+    /// taken; its rows reuse that authorization on the compiled path and on
+    /// the per-row path alike.
+    ///
+    /// An empty batch validates the handle and returns zero affected rows. It
+    /// is not admitted and has no effect: no transaction, namespace write or
+    /// sequence value, and no privilege check.
+    pub fn execute_many(
+        &mut self,
+        stmt: &Prepared<F::Artifacts>,
+        rows: &[Vec<Value>],
+    ) -> Result<MutationResult, BatchFailure> {
+        F::execute_many(self, stmt, rows)
+    }
+
+    pub fn prepare(&mut self, sql: &str) -> Result<Prepared<F::Artifacts>, DbError> {
+        F::prepare(self, sql)
+    }
+
+    /// Prepare with the bind types the caller will declare, given as sample
+    /// parameters (their values are not read). The description then types
+    /// every column computed from a bind, including a bind projected as it is,
+    /// which has no type of its own.
+    pub fn prepare_typed(
+        &mut self,
+        sql: &str,
+        params: &[BoundParam],
+    ) -> Result<Prepared<F::Artifacts>, DbError> {
+        F::prepare_typed(self, sql, params)
+    }
+
+    /// Execute a prepared handle with explicit bind metadata. Typed NULL
+    /// domains and declared bind types are validated against the compiler's
+    /// parameter description, and each value must be exactly representable in
+    /// its declared type, before the ordinary prepared path runs.
+    pub fn execute_prepared_bound(
+        &mut self,
+        stmt: &Prepared<F::Artifacts>,
+        params: &[BoundParam],
+    ) -> Result<Execution, DbError> {
+        F::execute_prepared_bound(self, stmt, params)
+    }
+
+    /// Execute a prepared row query after row-only preflight, returning its
+    /// cursor directly. A mutation or command handle is refused before any
+    /// execution side effect.
+    pub fn query_prepared_bound(
+        &mut self,
+        stmt: &Prepared<F::Artifacts>,
+        params: &[BoundParam],
+    ) -> Result<QueryCursor, DbError> {
+        F::query_prepared_bound(self, stmt, params)
+    }
+
+    /// Execute a [`crate::prepared::StatementRef`] with explicit bind metadata.
+    /// Prepared handles retain full typed validation; raw SQL with typed
+    /// metadata is validated through a prepared descriptor when the statement
+    /// is preparable.
+    pub fn execute_statement_ref(
+        &mut self,
+        statement: StatementRef<'_, F::Artifacts>,
+        params: &[BoundParam],
+    ) -> Result<Execution, DbError> {
+        F::execute_statement_ref(self, statement, params)
+    }
+
+    /// Execute a [`crate::prepared::StatementRef`] as a row-only query with
+    /// preflight classification and explicit bind metadata validation.
+    pub fn query_statement_ref(
+        &mut self,
+        statement: StatementRef<'_, F::Artifacts>,
+        params: &[BoundParam],
+    ) -> Result<QueryCursor, DbError> {
+        F::query_statement_ref(self, statement, params)
+    }
+}
+
+impl<F> Session<F> {
+    /// Run an interpreted block with a single cancellation scope and savepoint.
+    pub fn execute_procedural_block<T>(
+        &mut self,
+        clear_origin: impl FnOnce(&mut F),
+        run: impl FnOnce(&mut Self, Cancel) -> Result<T, DbError>,
+        convert_output: impl FnOnce(T) -> Result<Vec<trixdb_compiler_port::PlsqlOutBind<QueryCursor>>, DbError>,
+    ) -> Result<Execution, DbError> {
+        const BLOCK_SAVEPOINT: &str = "TRIXDB$BLOCK";
+        self.core.repair_pending_statement(&mut self.txn_manager)?;
+        // A block that runs no SQL reaches no privilege check; the identity
+        // rule refuses it here.
+        self.core.require_live_identity(&self.engine, &mut self.txn_manager)?;
+        // One cancellation generation covers the whole block; a block run by
+        // EXECUTE IMMEDIATE shares its caller's.
+        let outer = self.core.block_cancel.clone();
+        if outer.is_none() {
+            clear_origin(&mut self.frontend);
+        }
+        let (cancel, slot_guard) = match &outer {
+            Some(cancel) => (cancel.clone(), CancelSlotGuard::none()),
+            None => self.core.open_statement_cancel()?,
+        };
+        // A guarded scope must survive a failing block, so the block savepoint
+        // is taken even when the guard has run no statement yet.
+        if self.core.guarded(&self.txn_manager) {
+            self.core.ensure_txn(&self.engine, &mut self.txn_manager)?;
+        }
+        let started_in = self.txn_manager.txn.as_ref().map(|txn| txn.txn_id());
+        if started_in.is_some() {
+            self.savepoint(BLOCK_SAVEPOINT)?;
+        }
+        self.core.block_cancel = Some(cancel.clone());
+        let result = run(self, cancel.clone());
+        self.core.block_cancel = outer;
+        let out_binds = match result {
+            Ok(out_binds) => {
+                if started_in.is_some() {
+                    self.core.release_savepoint_inner(&mut self.txn_manager, BLOCK_SAVEPOINT)?;
+                }
+                out_binds
+            }
+            Err(error) => {
+                match started_in {
+                    Some(_) if self.rollback_to_savepoint(BLOCK_SAVEPOINT).is_ok() => {
+                        if let Err(release_error) = self.core.release_savepoint_inner(&mut self.txn_manager, BLOCK_SAVEPOINT) {
+                            self.invalidate(format!(
+                                "block savepoint release failed: {release_error}"
+                            ));
+                            return Err(release_error);
+                        }
+                    }
+                    // The block rolled back to an earlier savepoint: the
+                    // transaction is the caller's and stays.
+                    Some(id) if self.txn_manager.txn.as_ref().is_some_and(|txn| txn.txn_id() == id) => {}
+                    // What is left is the block's own work, also after it
+                    // committed or rolled back.
+                    _ => self.rollback()?,
+                }
+                return Err(error);
+            }
+        };
+        if self.core.block_cancel.is_none() && self.autocommit() {
+            self.commit()?;
+        }
+        // A returned cursor keeps the block's cancellation generation while
+        // the client fetches from it.
+        let mut slot_guard = Some(slot_guard);
+        let mut out_binds = convert_output(out_binds)?;
+        for bind in &mut out_binds {
+            if let trixdb_compiler_port::VarValue::Cursor(cursor) = &mut bind.value
+                && self.core.block_cancel.is_none()
+                && let Some(flag) = cancel.flag_arc()
+                && let Some(guard) = slot_guard.take()
+            {
+                cursor.attach_cancel(crate::cursor::CursorCancelGuard::new(
+                    self.core.cancel_handle.clone(),
+                    flag,
+                ));
+                guard.disarm();
+            }
+        }
+        Ok(Execution {
+            outcome: Outcome::Plsql(out_binds),
+            status: SessionStatus {
+                in_transaction: self.txn_manager.txn.is_some(),
+                autocommit: self.autocommit(),
+                warning_count: self.core.language.warning_count,
+            },
+        })
     }
 }

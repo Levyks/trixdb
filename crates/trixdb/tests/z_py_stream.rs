@@ -1,6 +1,5 @@
 #![cfg(feature = "tns")]
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 #[path = "support/facade.rs"]
 mod facade;
 

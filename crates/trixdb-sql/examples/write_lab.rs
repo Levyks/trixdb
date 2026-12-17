@@ -7,7 +7,6 @@
 //!        write_lab retention memory|file [TXNS]
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::time::{Duration, Instant};
 
 use trixdb_core::{DbError, Value};

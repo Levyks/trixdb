@@ -1272,7 +1272,6 @@ pub(super) fn compile_direct_plan(
 mod tests {
     use super::*;
     use crate::EngineExt as _;
-    use crate::session::SessionExt as _;
     use crate::parser::parse_statement;
     use trixdb_core::Dialect;
 

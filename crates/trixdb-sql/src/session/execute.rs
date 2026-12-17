@@ -1001,7 +1001,6 @@ pub(crate) struct BatchRow {
 
 /// Statement restarts after a concurrent commit overtook it. Each one means
 /// another transaction committed, so this only bounds a pathological hot row.
-pub(super) const MAX_READ_COMMITTED_RESTARTS: usize = 256;
 
 /// READ COMMITTED writers hold an exclusive lock on every key they write:
 /// rows, but also unique guards and index entries, so that a later statement's
@@ -1062,45 +1061,6 @@ pub(super) fn compile_batch_insert_cells(
         return None;
     }
     Some(compiled)
-}
-
-pub(super) fn lock_new_writes(
-    txn: &mut Transaction,
-    engine: &crate::session::EngineInner,
-    token: trixdb_storage::StatementFrameToken,
-) -> Result<bool, DbError> {
-    let keys = txn.statement_new_keys(token);
-    if keys.is_empty() {
-        return Ok(false);
-    }
-    // Temporary table rows are private: every key of theirs starts with the
-    // table id in partition 0.
-    let temporary: Vec<u32> = engine
-        .catalog
-        .pin()
-        .temporary_tables()
-        .map(|(table_id, _)| table_id)
-        .collect();
-    let mut stale = false;
-    for key in keys {
-        if key.0 == 0
-            && temporary
-                .iter()
-                .any(|table_id| key.1.starts_with(&table_id.to_be_bytes()))
-        {
-            continue;
-        }
-        txn.lock_key(
-            key.clone(),
-            trixdb_storage::LockMode::Exclusive,
-            trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
-        )?;
-        if engine.storage.current_seq() > txn.snapshot_seq() {
-            let (_, committed) = engine.storage.committed_get(key.0, &key.1)?;
-            stale |= committed != txn.snapshot_raw_get(key.0, &key.1)?;
-        }
-    }
-    Ok(stale)
 }
 
 /// Hand the collected `RETURNING` rows back to the caller that asked.

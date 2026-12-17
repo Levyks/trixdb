@@ -10,7 +10,7 @@
 //! parent:
 //!
 //! ```rust
-//! use trixdb::{Database, DbError, Outcome, SessionExt, Value};
+//! use trixdb::{Database, DbError, Outcome, Value};
 //!
 //! # fn main() -> Result<(), DbError> {
 //! let db = Database::in_memory()?;
@@ -131,7 +131,6 @@ pub use trixdb_sql::Durability;
 pub use trixdb_sql::LayoutMigrationReport;
 #[cfg(any(feature = "tns", feature = "tns-smol", feature = "mysql"))]
 pub use trixdb_sql::ListenerAuth;
-pub use trixdb_sql::SessionExt;
 
 pub use trixdb_engine::cursor::{ChunkedBatch, CursorCell};
 

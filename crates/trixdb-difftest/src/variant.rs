@@ -16,7 +16,6 @@
 //! `tests::controls_move_the_counters`.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::collections::BTreeMap;
 
 use trixdb_sql::controls::PlanControls;

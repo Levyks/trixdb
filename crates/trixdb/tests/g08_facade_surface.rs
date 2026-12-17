@@ -1,7 +1,6 @@
 //! The facade exports items, never the internals behind them (G08.C).
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 const FACADE: &str = include_str!("../src/lib.rs");
 
 /// Every `pub use ...;` statement of the facade root, on one line each.

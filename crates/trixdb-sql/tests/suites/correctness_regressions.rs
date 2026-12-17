@@ -1,5 +1,4 @@
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::{DataType, DbError, Value};
 use trixdb_engine::result::{Execution};
 use trixdb_sql::{Engine, EngineOptions, SessionConfig, prepared::Outcome};

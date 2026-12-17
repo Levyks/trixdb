@@ -1,7 +1,6 @@
 #![cfg(feature = "runtime-tokio")]
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 

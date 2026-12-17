@@ -2,7 +2,6 @@
 //! source-only campaign; deferred to stabilization).
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::num::NonZeroUsize;
 
 use trixdb::{

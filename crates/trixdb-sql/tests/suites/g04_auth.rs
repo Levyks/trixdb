@@ -2,7 +2,6 @@
 //! and atomic idempotent bootstrap admin.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Barrier};
 

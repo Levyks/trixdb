@@ -72,7 +72,6 @@ pub use trixdb_engine::result::{
 pub use config::{EngineOptions, LanguageState, SessionConfig, SpillPolicy};
 pub use prepared::{Prepared, StatementRef};
 pub use session::prepared::validate_bound_params;
-pub use session::SessionExt;
 pub use session::{
     Engine, EngineAuthExt, EngineExt, IsolationLevel, Session, SweepReport,
 };
@@ -150,3 +149,6 @@ pub mod mysql {
 pub fn inspect_database_catalog(storage: &Storage) -> Result<CatalogInspection, DbError> {
     trixdb_catalog::inspect_catalog(storage)
 }
+
+#[cfg(feature = "test-support")]
+pub use session::SessionTestControl;

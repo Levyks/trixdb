@@ -3,7 +3,6 @@
 //! async runtime (`SmolRuntime`) without any Tokio runtime driving the server.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::sync::mpsc;
 use std::time::Duration;
 

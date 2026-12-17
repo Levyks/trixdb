@@ -4,7 +4,6 @@
 //! - G04 CatalogOnly default and loopback bind validation on MySQL listener
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb::{Database, TransactionGuard, Value, query_one, query_optional};
 
 #[test]

@@ -2,7 +2,6 @@
 #![cfg(feature = "redb")]
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::collections::BTreeMap;
 use std::path::Path;
 

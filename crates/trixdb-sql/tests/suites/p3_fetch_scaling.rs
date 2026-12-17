@@ -3,7 +3,6 @@
 //! size Ã¢â‚¬â€ the streaming cursor touches only what it returns.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::time::Instant;
 use trixdb_core::Value;
 use trixdb_sql::prepared::Outcome;

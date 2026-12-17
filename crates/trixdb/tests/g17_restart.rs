@@ -2,7 +2,6 @@
 //! Not executed during the source-only campaign.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::time::Duration;
 
 use trixdb::{Database, Outcome, Session, SessionConfig, Value};

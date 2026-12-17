@@ -9,7 +9,8 @@ mod ext;
 mod mysql_stmt;
 pub mod prepared;
 
-pub use ext::SessionExt;
+#[cfg(feature = "test-support")]
+pub use ext::SessionTestControl;
 pub(crate) use ext::SessionRuntime;
 
 #[cfg(feature = "test-support")]

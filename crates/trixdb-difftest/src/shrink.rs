@@ -8,7 +8,6 @@
 //! fixed, so the same failure always shrinks to the same case.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use crate::case::{Case, Group, Step, render_corpus};
 use crate::observe::{Profile, Stage};
 use crate::run::run_group;

@@ -826,3 +826,153 @@ impl<F: PreparedBatchFrontend> Session<F> {
         self.execute_many_stream(stmt, mapped, mode)
     }
 }
+
+pub const MAX_READ_COMMITTED_RESTARTS: usize = 256;
+
+pub fn lock_new_writes(
+    txn: &mut Transaction,
+    engine: &crate::engine::EngineInner,
+    token: trixdb_storage::StatementFrameToken,
+) -> Result<bool, DbError> {
+    let keys = txn.statement_new_keys(token);
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    // Temporary table rows are private: every key of theirs starts with the
+    // table id in partition 0.
+    let temporary: Vec<u32> = engine
+        .catalog
+        .pin()
+        .temporary_tables()
+        .map(|(table_id, _)| table_id)
+        .collect();
+    let mut stale = false;
+    for key in keys {
+        if key.0 == 0
+            && temporary
+                .iter()
+                .any(|table_id| key.1.starts_with(&table_id.to_be_bytes()))
+        {
+            continue;
+        }
+        txn.lock_key(
+            key.clone(),
+            trixdb_storage::LockMode::Exclusive,
+            trixdb_storage::LockWait::Wait(std::time::Duration::from_secs(5)),
+        )?;
+        if engine.storage.current_seq() > txn.snapshot_seq() {
+            let (_, committed) = engine.storage.committed_get(key.0, &key.1)?;
+            stale |= committed != txn.snapshot_raw_get(key.0, &key.1)?;
+        }
+    }
+    Ok(stale)
+}
+
+impl<F: CompiledProgramFrontend> Session<F> {
+    /// Run an admitted prepared mutation batch in one engine statement frame.
+    pub fn execute_atomic_batch<P>(
+        &mut self,
+        restarts: usize,
+        admit: impl Fn(&mut Self) -> Result<P, DbError>,
+        run: impl Fn(&mut Self, &CatalogState, &P) -> Result<MutationResult, BatchFailure>,
+    ) -> Result<MutationResult, BatchFailure> {
+        let autocommit = self.autocommit();
+        let currval = self.frontend.sequence_currval_mut();
+        currval.generated_id = None;
+        currval.warnings = 0;
+        let observer = self.frontend.compiled_program_observer();
+        let fail = |error| BatchFailure::new(0, error);
+        let permit = admit(self).map_err(fail)?;
+        let read_committed = self.isolation_level() == IsolationLevel::ReadCommitted;
+        let had_txn = self.txn_manager.txn.is_some();
+        self.core.ensure_txn(&self.engine, &mut self.txn_manager).map_err(fail)?;
+        if had_txn && read_committed {
+            self.core.refresh_read_committed(&self.engine, &mut self.txn_manager).map_err(fail)?;
+        }
+        if self.txn_manager.txn_scope.is_idle() {
+            self.core.enter_implicit_scope(&mut self.txn_manager);
+        }
+        let suppress_batch_undo =
+            !had_txn && autocommit && !read_committed && self.core.temp_rows.is_empty();
+        if suppress_batch_undo {
+            self.txn_manager.txn
+                .as_mut()
+                .expect("transaction ensured")
+                .set_suppress_statement_undo(true);
+        }
+        let batch_frame = self
+            .txn_manager.txn
+            .as_mut()
+            .expect("transaction ensured")
+            .push_statement_frame();
+        self.txn_manager.pending_statement_frame = None;
+        self.txn_manager.batch_scope = Some(batch_frame);
+        let saved_batch_churn = self.txn_manager.pending_stat_churn.clone();
+        self.txn_manager.saved_stat_churn = Some(saved_batch_churn.clone());
+        let pinned = self
+            .txn_manager.pinned_catalog
+            .clone()
+            .unwrap_or_else(|| self.engine.inner.catalog.pin());
+        let (result, mut failure) = match run(self, &pinned, &permit) {
+            Ok(result) => (Some(result), None),
+            Err(error) => (None, Some(error)),
+        };
+        self.txn_manager.batch_scope = None;
+        let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
+        txn.set_suppress_statement_undo(false);
+        if read_committed && failure.is_none() {
+            match lock_new_writes(txn, &self.engine.inner, batch_frame) {
+                Ok(false) => {}
+                Ok(true) if restarts < MAX_READ_COMMITTED_RESTARTS => {
+                    if let Err(error) = txn.rollback_statement_frame(batch_frame) {
+                        self.txn_manager.poisoned = true;
+                        return Err(fail(error));
+                    }
+                    self.txn_manager.pending_stat_churn =
+                        self.txn_manager.saved_stat_churn.take().unwrap_or(saved_batch_churn);
+                    self.core.discard_opened_transaction(&mut self.txn_manager, !had_txn);
+                    self.restart_batch_counts();
+                    return self.execute_atomic_batch(restarts + 1, admit, run);
+                }
+                Ok(true) => failure = Some(fail(DbError::SerializationConflict)),
+                Err(error) => failure = Some(fail(error)),
+            }
+        }
+        match failure {
+            Some(mut failure) => {
+                if !suppress_batch_undo
+                    && let Err(undo_error) = txn.rollback_statement_frame(batch_frame)
+                {
+                    self.txn_manager.poisoned = true;
+                    failure.error = undo_error;
+                    return Err(failure);
+                }
+                self.txn_manager.pending_stat_churn = self.txn_manager.saved_stat_churn.take().unwrap_or(saved_batch_churn);
+                // Rolling back the batch frame leaves the transaction empty; one
+                // this batch opened has no reason to exist, whether or not
+                // autocommit is on. A transaction that was open before the
+                // batch keeps its work.
+                self.core.discard_opened_transaction(&mut self.txn_manager, !had_txn);
+                Err(failure)
+            }
+            None => {
+                if let Err(error) = txn.commit_statement_frame(batch_frame) {
+                    self.txn_manager.poisoned = true;
+                    return Err(BatchFailure::new(0, error));
+                }
+                self.txn_manager.saved_stat_churn = None;
+                let result = result.expect("successful batch has a mutation result");
+                observer.executed();
+                self.core.language.row_count = i64::try_from(result.affected).unwrap_or(i64::MAX);
+                self.core.language.warning_count = self.frontend.sequence_currval_mut().warnings;
+                if let Some(id) = result.generated_id {
+                    self.core.language.last_insert_id = id;
+                }
+                if autocommit && let Err(error) = self.commit() {
+                    return Err(BatchFailure::new(0, error));
+                }
+                Ok(result)
+            }
+        }
+    }
+}

@@ -4,7 +4,6 @@
 //! target. Nothing here runs a case.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 

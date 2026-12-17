@@ -3,7 +3,6 @@
 //! owners from reclaimable retired-owner debt.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_sql::keyutil::{decode_guard_owner, encode_guard_owner, unique_index_guard_key};
 use trixdb_sql::{Engine, SessionConfig};
 

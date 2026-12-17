@@ -2,7 +2,6 @@
 //! iterator and cardinality-checked query helpers (G19).
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionExt as _;
 use trixdb_core::domain::Domain;
 use trixdb_core::{ColumnMeta, DataType, DbError, Decimal, OwnedBind, Row, Value};
 use trixdb_engine::cursor::{FetchLimits, FetchedBatch, QueryCursor};
