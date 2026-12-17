@@ -166,6 +166,7 @@ impl<'a> ExprRef<'a> {
             ExprKind::InSubquery {
                 expr,
                 list,
+                test,
                 negated,
             } => {
                 let ExprKind::ScalarSubqueryEval {
@@ -175,24 +176,18 @@ impl<'a> ExprRef<'a> {
                     return Err(DbError::Internal("IN subquery was not planned".into()));
                 };
                 let candidates = evaluator.0.eval_list(*slot, row)?;
-                if candidates.is_empty() {
-                    return Ok(Value::Bool(*negated));
-                }
-                let domain = column_domain(expr);
-                let needle = expr.eval_ctx(row, ctx)?;
-                let mut saw_null = needle.is_null();
-                for candidate in candidates.iter() {
-                    match compare_in_domain(domain.as_ref(), &needle, candidate)? {
-                        Some(std::cmp::Ordering::Equal) => return Ok(Value::Bool(!*negated)),
-                        None => saw_null = true,
-                        _ => {}
-                    }
-                }
-                Ok(if saw_null {
+                let needle = if candidates.is_empty() {
                     Value::Null
                 } else {
-                    Value::Bool(*negated)
-                })
+                    expr.eval_ctx(row, ctx)?
+                };
+                let domain = column_domain(expr);
+                let holds = test.holds(
+                    candidates
+                        .iter()
+                        .map(|candidate| compare_in_domain(domain.as_ref(), &needle, candidate)),
+                )?;
+                Ok(holds.map_or(Value::Null, |holds| Value::Bool(holds != *negated)))
             }
             ExprKind::Like {
                 expr,
@@ -649,7 +644,6 @@ pub fn collect_aggregates<'a>(
             specs.push(spec);
             BoundExpr::aggregate_ref(specs.len() - 1)
         }
-        ExprKind::InSubquery { .. } => expr.to_expr(),
         _ => {
             let rebuilt = expr.try_rebuild(|child| Ok(collect_aggregates(child, specs)));
             rebuilt.unwrap_or_else(|_| expr.to_expr())
@@ -726,8 +720,9 @@ pub fn materialize_sequence_refs<'a>(
         ExprKind::InSubquery {
             expr: needle,
             list,
+            test,
             negated,
-        } => BoundExpr::in_subquery(m(needle)?, list, *negated),
+        } => BoundExpr::in_subquery(m(needle)?, list, *test, *negated),
         ExprKind::SequenceRef {
             sequence_id,
             schema,

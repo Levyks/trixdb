@@ -45,7 +45,7 @@ use trixdb_executor::{
 use trixdb_frontend_support::CatalogScope;
 use trixdb_planner::logical::{self, PlanPayload};
 
-pub(crate) use program::QueryProgram;
+pub(crate) use program::{QueryProgram, outer_values};
 use trixdb_ir::expr::map_bound_children;
 
 /// What this frontend plans after binding: captured subquery syntax, the
@@ -157,7 +157,7 @@ pub struct ReadContext<'a, 't> {
     /// Correlation observation channel: when planning a subquery body, the
     /// binder's outer-resolution hits are mirrored here so the caller can
     /// distinguish correlated from uncorrelated captures (cache eligibility).
-    pub outer_used_out: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub outer_used_out: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// Storage handle for scalar-subquery runtime construction: the
     /// evaluation operator owns a dedicated read transaction because the
     /// planner's read context requires one for partition metadata

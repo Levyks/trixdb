@@ -10,6 +10,7 @@ mod functions;
 pub(crate) mod json;
 mod mysql;
 mod mysql_basic;
+mod nullability;
 mod oracle;
 mod transform;
 
@@ -22,6 +23,7 @@ pub use functions::scalar_data_type;
 pub use json::JsonFunc;
 pub use mysql::{MySqlFunc, TimeUnit};
 pub use mysql_basic::Basic as MySqlBasic;
+pub use nullability::{NullabilityInput, NullabilityRule};
 pub use transform::*;
 
 use std::sync::Arc;
@@ -29,7 +31,7 @@ use std::sync::Arc;
 use trixdb_core::{DbError, Row, Value};
 
 use crate::SortSpec;
-pub use crate::spec::{AggregateFunc, FrameBound, KeepInner, WindowFrame};
+pub use crate::spec::{AggregateFunc, FrameUnits, KeepInner};
 
 /// The one resolved ORDER BY key shared by the planner and the executor.
 pub type SortKey = SortSpec<BoundExpr>;
@@ -63,6 +65,8 @@ pub enum SequenceOp {
 }
 
 pub type WindowSpec = crate::spec::WindowSpec<BoundExpr>;
+pub type WindowFrame = crate::spec::WindowFrame<BoundExpr>;
+pub type FrameBound = crate::spec::FrameBound<BoundExpr>;
 pub type WindowOrderKey = crate::spec::WindowOrderKey<BoundExpr>;
 pub type WindowFunc = crate::spec::WindowFunc<BoundExpr>;
 pub type AggregateSpec = crate::spec::AggregateSpec<BoundExpr>;

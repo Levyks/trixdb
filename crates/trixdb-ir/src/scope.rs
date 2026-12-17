@@ -19,11 +19,23 @@ pub struct ScopeColumn {
     /// MySQL `COLUMN_TYPE` (`year`, `tinyint`, `float`, …). Empty when the
     /// column has no declaration beyond [`DataType`].
     pub declared: String,
+    /// Whether the rows of this scope can hold NULL here: the column allows
+    /// it, or an outer join puts NULL where it has no match.
+    pub nullable: bool,
+    /// How many query blocks out from the nearest enclosing one this column
+    /// is, in the outer scope of a subquery. A nearer block hides the names
+    /// of a farther one.
+    pub depth: u16,
 }
 
 impl ScopeColumn {
     pub fn with_spelling(mut self, spelling: &str) -> Self {
         self.spelling = Some(spelling.to_string());
+        self
+    }
+
+    pub fn with_nullable(mut self, nullable: bool) -> Self {
+        self.nullable = nullable;
         self
     }
 
@@ -46,6 +58,8 @@ impl ScopeColumn {
             join_key: None,
             spelling: None,
             declared: String::new(),
+            nullable: true,
+            depth: 0,
         }
     }
 }
@@ -58,6 +72,50 @@ pub struct Scope {
 impl Scope {
     pub fn empty_row() -> Self {
         Self::default()
+    }
+
+    /// The outer scope of a subquery written in this block: this block's
+    /// columns, then those of the blocks around it.
+    pub fn enclosed_by(mut self, enclosing: Option<&Self>) -> Self {
+        if let Some(enclosing) = enclosing {
+            self.columns
+                .extend(enclosing.columns.iter().cloned().map(|mut column| {
+                    column.depth += 1;
+                    column
+                }));
+        }
+        self
+    }
+
+    /// The columns of the nearest block of an outer scope.
+    pub fn nearest_width(&self) -> usize {
+        self.columns
+            .iter()
+            .take_while(|column| column.depth == 0)
+            .count()
+    }
+
+    /// The values behind an outer scope: the current `row` of the nearest
+    /// block and the values of the blocks around it.
+    pub fn outer_values(
+        &self,
+        row: &[trixdb_core::Value],
+        enclosing: &[trixdb_core::Value],
+    ) -> Vec<trixdb_core::Value> {
+        let own = self.nearest_width();
+        let mut values = Vec::with_capacity(self.columns.len());
+        values.extend(row.iter().take(own).cloned());
+        values.resize(own, trixdb_core::Value::Null);
+        values.extend_from_slice(enclosing);
+        values
+    }
+
+    /// The columns of the side an outer join extends with NULL.
+    pub fn null_extended(mut self) -> Self {
+        for column in &mut self.columns {
+            column.nullable = true;
+        }
+        self
     }
 
     pub fn merge(&self, other: &Self) -> Self {
@@ -78,6 +136,9 @@ impl Scope {
                 continue;
             }
             matches.push(idx);
+        }
+        if let Some(nearest) = matches.iter().map(|index| self.columns[*index].depth).min() {
+            matches.retain(|index| self.columns[*index].depth == nearest);
         }
         // Hidden columns (merged USING-key copies, internal identity) lose
         // ties against visible ones: the visible shape is what unqualified
@@ -121,7 +182,13 @@ impl Scope {
         self.columns
             .iter()
             .filter(|column| include_hidden || !column.hidden)
-            .map(|column| ColumnMeta::new(column.name.clone(), column.data_type.clone(), true))
+            .map(|column| {
+                ColumnMeta::new(
+                    column.name.clone(),
+                    column.data_type.clone(),
+                    column.nullable,
+                )
+            })
             .collect()
     }
 }

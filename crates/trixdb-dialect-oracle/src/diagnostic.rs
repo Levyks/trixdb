@@ -7,8 +7,9 @@
 //! made.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, FunctionFault, IdentityFault, LengthUnit, ObjectKind,
-    RangeDomain, ReferencedTarget, Rule, SequenceFault, StaleReason, TemporalFault, Vendor,
+    DbError, Diagnostic, Fault, FaultContext, FunctionFault, IdentityFault, LengthUnit,
+    NamedWindowFault, ObjectKind, RangeDomain, ReferencedTarget, Rule, SequenceFault, StaleReason,
+    TemporalFault, Vendor, WindowFrameFault,
 };
 
 /// Version and mode inputs of the Oracle renderer. Empty today; every Oracle
@@ -143,15 +144,33 @@ fn classify(error: &DbError) -> (u32, String) {
             Rule::SysConnectByPathArguments => 909,
             Rule::SysConnectByPathSeparator => 30003,
             Rule::SelectNotGrouped | Rule::HavingNotGrouped => 979,
+            Rule::SelectNotSingleGroup => 937,
             Rule::AliasColumnCount => 32038,
             Rule::AmbiguousColumn(_) => 918,
             Rule::JoinColumnQualifier { natural: true } => 25155,
             Rule::JoinColumnQualifier { natural: false } => 25154,
             Rule::FunctionArgumentCount(_) => 909,
             Rule::PercentileFraction(_) => 30493,
-            Rule::WindowNotAllowed => 30483,
-            Rule::WindowFrame(_) => 30486,
+            Rule::WindowNotAllowed(_) => 30483,
+            Rule::WindowOrderNotAllowed => 30487,
+            Rule::WindowFrame(fault) => match fault {
+                WindowFrameFault::Unordered => 30485,
+                WindowFrameFault::OrderKeyType => 902,
+                WindowFrameFault::Offset => 1428,
+                WindowFrameFault::LoneFollowing => 2000,
+                WindowFrameFault::OrderKeys
+                | WindowFrameFault::Reversed
+                | WindowFrameFault::StartsAtEnd
+                | WindowFrameFault::EndsAtStart => 30486,
+            },
             Rule::WindowRequiresOrder(_) => 30485,
+            Rule::NamedWindow(fault, _) => match fault {
+                NamedWindowFault::Duplicate => 32782,
+                NamedWindowFault::Partitioned => 32783,
+                NamedWindowFault::Undefined | NamedWindowFault::Circular => 32784,
+                NamedWindowFault::Ordered => 32786,
+                NamedWindowFault::Framed => 30485,
+            },
             Rule::CurrvalBeforeNextval { .. } => 8002,
             Rule::PivotAggregate => 56902,
             Rule::RecursionDepth(_) => 36,
@@ -315,7 +334,9 @@ fn classify(error: &DbError) -> (u32, String) {
             TemporalFault::YearOutOfRange => ora(1841, error),
             TemporalFault::DayInvalidForMonth => ora(1839, error),
         },
-        DbError::InvalidBucketCount { .. } => ora(30483, "window bucket count must be positive"),
+        DbError::WindowArgument { requested, .. } => {
+            ora(1428, format!("argument {requested} is out of range"))
+        }
         DbError::ColumnCountMismatch { found, expected } => {
             if found < expected {
                 ora(947, "not enough values")

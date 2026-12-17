@@ -1,6 +1,7 @@
 //! Subquery AST detection and runtime evaluator construction.
 
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use trixdb_core::{DataType, DbError, Domain};
@@ -156,18 +157,79 @@ impl Deref for PlannedSubqueryCapture {
     }
 }
 
+/// The read that binds the body of `capture` without an outer row.
+fn probe_context<'a, 't>(
+    capture: &ScalarSubqueryCapture,
+    ctx: &'a ReadContext<'_, 't>,
+    reach: Arc<AtomicUsize>,
+) -> ReadContext<'a, 't> {
+    ReadContext {
+        explain_only: true,
+        view_path: ctx.view_path,
+        subquery_outer: Some((capture.outer_scope.clone(), None)),
+        outer_used_out: Some(reach),
+        storage: ctx.storage.clone(),
+        catalog_pin: ctx.catalog_pin.clone(),
+        pending_stat_churn: ctx.pending_stat_churn,
+        virtual_relation: ctx.virtual_relation,
+        subquery_runner: ctx.subquery_runner,
+        cte_rows: ctx.cte_rows,
+        ..ReadContext::new(
+            ctx.txn,
+            ctx.frozen,
+            ctx.catalog,
+            ctx.config,
+            (ctx.binds, ctx.layout),
+            ctx.rights.clone(),
+            ctx.cancel.clone(),
+        )
+    }
+}
+
+/// The type of the first column of `capture` and how many query blocks out its
+/// body reads.
+pub(super) fn describe(
+    capture: &ScalarSubqueryCapture,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<(DataType, usize), DbError> {
+    let routine = crate::routine::split_marker(&capture.query);
+    let query = match &routine {
+        Some((_, args)) => args,
+        None => &*capture.query,
+    };
+    let probe = probe_context(capture, ctx, Arc::new(AtomicUsize::new(0)));
+    let usage = analyze_query_column_usage(query, ctx.config.dialect());
+    let logical = match bind::bind_query_template(query, &probe, &usage) {
+        Ok(Some(logical)) => logical,
+        _ => bind::bind_query(query, &probe, &usage)?,
+    };
+    if let Some((name, _)) = &routine {
+        let data_type =
+            crate::routine::return_type(ctx.catalog, ctx.config.schema(), name)?;
+        return Ok((data_type, logical.outer_reach));
+    }
+    if !capture.first_row_only && logical.output_schema.len() != 1 {
+        return Err(DbError::SubqueryTooManyColumns {
+            found: logical.output_schema.len(),
+        });
+    }
+    Ok((
+        logical.output_schema[0].data_type.clone(),
+        logical.outer_reach,
+    ))
+}
+
 /// Probe-bind captured scalar/EXISTS subqueries for shape validation and
 /// runtime specification without constructing executors.
 pub(crate) fn build_subquery_specs(
     captures: &[PlannedSubqueryCapture],
     ctx: &ReadContext<'_, '_>,
 ) -> Result<(Vec<Arc<ScalarSubquerySpec>>, Vec<DataType>), DbError> {
-    let storage = ctx.storage.clone().ok_or_else(|| {
-        DbError::Unsupported("subqueries are not supported in this execution context".into())
-    })?;
-    let catalog_pin = ctx.catalog_pin.clone().ok_or_else(|| {
-        DbError::Unsupported("subqueries are not supported in this execution context".into())
-    })?;
+    if ctx.storage.is_none() || ctx.catalog_pin.is_none() {
+        return Err(DbError::Unsupported(
+            "subqueries are not supported in this execution context".into(),
+        ));
+    }
     let mut specs = Vec::with_capacity(captures.len());
     let mut slot_types = Vec::with_capacity(captures.len());
     let generation = ctx.catalog.generation();
@@ -200,27 +262,8 @@ pub(crate) fn build_subquery_specs(
         if capture.query.body.as_ref().to_string().is_empty() {
             return Err(DbError::Internal("empty scalar subquery".into()));
         }
-        let used_outer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let probe_ctx = ReadContext {
-            explain_only: true,
-            view_path: ctx.view_path,
-            subquery_outer: Some((capture.outer_scope.clone(), None)),
-            outer_used_out: Some(used_outer.clone()),
-            storage: Some(storage.clone()),
-            catalog_pin: Some(catalog_pin.clone()),
-            pending_stat_churn: ctx.pending_stat_churn,
-            virtual_relation: ctx.virtual_relation,
-            subquery_runner: ctx.subquery_runner,
-            ..ReadContext::new(
-                ctx.txn,
-                ctx.frozen,
-                ctx.catalog,
-                ctx.config,
-                (ctx.binds, ctx.layout),
-                ctx.rights.clone(),
-                ctx.cancel.clone(),
-            )
-        };
+        let used_outer = Arc::new(AtomicUsize::new(0));
+        let probe_ctx = probe_context(capture, ctx, used_outer.clone());
         let probe_usage = analyze_query_column_usage(&capture.query, ctx.config.dialect());
         let cache_disabled = ctx.instr.as_ref().is_some_and(|i| i.controls.disable_cache);
         // A bind error here is reported by the ordinary probe below.
@@ -241,7 +284,7 @@ pub(crate) fn build_subquery_specs(
             Some(program) => (program.output_schema().to_vec(), program.is_correlated()),
             None => {
                 let logical = bind::bind_query(&capture.query, &probe_ctx, &probe_usage)?;
-                let outer_read = used_outer.load(std::sync::atomic::Ordering::Relaxed);
+                let outer_read = used_outer.load(Ordering::Relaxed) > 0;
                 (logical.output_schema, outer_read)
             }
         };

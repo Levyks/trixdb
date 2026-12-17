@@ -194,9 +194,12 @@ pub enum DbError {
     /// A value cannot be converted to, or is not valid as, a temporal value.
     #[error("{}", temporal_text(.fault, .text))]
     InvalidTemporal { fault: TemporalFault, text: String },
-    /// A window or bucketing function was given a non-positive bucket count.
-    #[error("window bucket count must be positive")]
-    InvalidBucketCount { requested: i64 },
+    /// A window function was given a count or position below one.
+    #[error("{function} takes a positive argument, got {requested}")]
+    WindowArgument {
+        function: &'static str,
+        requested: i64,
+    },
     /// A row supplies a different number of values than its target columns.
     #[error("column count does not match value count (found {found}, expected {expected})")]
     ColumnCountMismatch { found: usize, expected: usize },
@@ -426,6 +429,30 @@ pub enum WriteKind {
     Update,
 }
 
+/// What is wrong with a window frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameFault {
+    Unordered,
+    OrderKeys,
+    OrderKeyType,
+    Offset,
+    Reversed,
+    StartsAtEnd,
+    EndsAtStart,
+    LoneFollowing,
+}
+
+/// What is wrong with a reference to a named window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedWindowFault {
+    Undefined,
+    Circular,
+    Duplicate,
+    Partitioned,
+    Framed,
+    Ordered,
+}
+
 /// A rule of a SQL language violated by a statement. Structured so that no
 /// shared module chooses a vendor number; each renderer decides how (and
 /// whether) its language reports the rule.
@@ -479,6 +506,8 @@ pub enum Rule {
     SysConnectByPathArguments,
     SysConnectByPathSeparator,
     SelectNotGrouped,
+    /// A column beside an aggregate in a query without `GROUP BY`.
+    SelectNotSingleGroup,
     HavingNotGrouped,
     AliasColumnCount,
     AmbiguousColumn(String),
@@ -487,9 +516,14 @@ pub enum Rule {
     },
     FunctionArgumentCount(String),
     PercentileFraction(String),
-    WindowNotAllowed,
-    WindowFrame(String),
+    /// The window function, outside a select list or `ORDER BY`.
+    WindowNotAllowed(String),
+    WindowFrame(WindowFrameFault),
+    /// An `OVER` clause with an `ORDER BY` for a function that has its own.
+    WindowOrderNotAllowed,
     WindowRequiresOrder(String),
+    /// A reference to a named window that does not hold, and the name.
+    NamedWindow(NamedWindowFault, String),
     CurrvalBeforeNextval {
         schema: String,
         name: String,
@@ -622,7 +656,7 @@ impl std::fmt::Display for Rule {
             Self::SysConnectByPathSeparator => {
                 f.write_str("the SYS_CONNECT_BY_PATH separator must be a literal")
             }
-            Self::SelectNotGrouped => {
+            Self::SelectNotGrouped | Self::SelectNotSingleGroup => {
                 f.write_str("SELECT expression must be grouped or wrapped in an aggregate function")
             }
             Self::HavingNotGrouped => {
@@ -640,8 +674,47 @@ impl std::fmt::Display for Rule {
             }
             Self::FunctionArgumentCount(n) => write!(f, "invalid number of arguments to {n}"),
             Self::PercentileFraction(n) => write!(f, "{n} takes a constant between 0 and 1"),
-            Self::WindowNotAllowed => f.write_str("window functions are not allowed here"),
-            Self::WindowFrame(m) => f.write_str(m),
+            Self::WindowNotAllowed(name) => {
+                write!(f, "the window function {name} is not allowed here")
+            }
+            Self::WindowFrame(fault) => f.write_str(match fault {
+                WindowFrameFault::Unordered => "a window frame requires ORDER BY",
+                WindowFrameFault::OrderKeys => {
+                    "RANGE with an offset requires exactly one ORDER BY expression"
+                }
+                WindowFrameFault::OrderKeyType => {
+                    "RANGE with an offset requires a numeric or temporal ORDER BY expression"
+                }
+                WindowFrameFault::Offset => "the frame offset is negative or NULL",
+                WindowFrameFault::Reversed => "the window frame ends before it starts",
+                WindowFrameFault::StartsAtEnd => "a frame cannot start UNBOUNDED FOLLOWING",
+                WindowFrameFault::EndsAtStart => "a frame cannot end UNBOUNDED PRECEDING",
+                WindowFrameFault::LoneFollowing => {
+                    "a frame that starts FOLLOWING needs BETWEEN and an end"
+                }
+            }),
+            Self::WindowOrderNotAllowed => {
+                f.write_str("ORDER BY is not allowed in this OVER clause")
+            }
+            Self::NamedWindow(fault, name) => match fault {
+                NamedWindowFault::Undefined => write!(f, "window `{name}` is not defined"),
+                NamedWindowFault::Circular => {
+                    write!(f, "window `{name}` is defined in terms of itself")
+                }
+                NamedWindowFault::Duplicate => write!(f, "window `{name}` is defined twice"),
+                NamedWindowFault::Partitioned => {
+                    write!(f, "a window based on `{name}` cannot define partitioning")
+                }
+                NamedWindowFault::Framed => {
+                    write!(
+                        f,
+                        "window `{name}` has a frame, so no window can be based on it"
+                    )
+                }
+                NamedWindowFault::Ordered => {
+                    write!(f, "a window based on `{name}` cannot override its ORDER BY")
+                }
+            },
             Self::WindowRequiresOrder(n) => {
                 write!(f, "{n} requires ORDER BY in the window specification")
             }

@@ -7,8 +7,8 @@
 //! carries the nested cause text, never a guessed number.
 
 use trixdb_core::{
-    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, ObjectKind,
-    RangeDomain, ReferencedTarget, Rule, StaleReason, Vendor,
+    DbError, Diagnostic, Fault, FaultContext, ForeignKeyRef, IdentityFault, NamedWindowFault,
+    ObjectKind, RangeDomain, ReferencedTarget, Rule, StaleReason, Vendor, WindowFrameFault,
 };
 
 /// Mode inputs of the MySQL renderer. Empty today: strict-versus-warning
@@ -277,8 +277,73 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
                 1582,
                 format!("Incorrect parameter count in the call to native function '{name}'"),
             ),
+            // ER_WINDOW_INVALID_WINDOW_FUNC_USE.
+            Rule::WindowNotAllowed(name) => (
+                3593,
+                format!(
+                    "You cannot use the window function '{}' in this context.'",
+                    name.to_lowercase()
+                ),
+            ),
+            Rule::WindowFrame(fault) => {
+                let window = "Window '<unnamed window>'";
+                match fault {
+                    WindowFrameFault::Unordered
+                    | WindowFrameFault::OrderKeys
+                    | WindowFrameFault::OrderKeyType => (
+                        3587,
+                        format!(
+                            "{window} with RANGE N PRECEDING/FOLLOWING frame requires exactly one ORDER BY expression, of numeric or temporal type"
+                        ),
+                    ),
+                    WindowFrameFault::Reversed => (
+                        3586,
+                        format!(
+                            "{window}: frame start or end is negative, NULL or of non-integral type"
+                        ),
+                    ),
+                    WindowFrameFault::StartsAtEnd => (
+                        3584,
+                        format!("{window}: frame start cannot be UNBOUNDED FOLLOWING."),
+                    ),
+                    WindowFrameFault::EndsAtStart => (
+                        3585,
+                        format!("{window}: frame end cannot be UNBOUNDED PRECEDING."),
+                    ),
+                    // The grammar takes neither form.
+                    WindowFrameFault::Offset | WindowFrameFault::LoneFollowing => {
+                        (1064, rule.to_string())
+                    }
+                }
+            }
+            Rule::NamedWindow(fault, name) => match fault {
+                NamedWindowFault::Undefined => {
+                    (3579, format!("Window name '{name}' is not defined."))
+                }
+                NamedWindowFault::Circular => (
+                    3580,
+                    "There is a circularity in the window dependency graph.".to_string(),
+                ),
+                NamedWindowFault::Partitioned => (
+                    3581,
+                    "A window which depends on another cannot define partitioning.".to_string(),
+                ),
+                NamedWindowFault::Framed => (
+                    3582,
+                    format!(
+                        "Window '{name}' has a frame definition, so cannot be referenced by another window."
+                    ),
+                ),
+                NamedWindowFault::Ordered => (
+                    3583,
+                    format!(
+                        "Window '<unnamed window>' cannot inherit '{name}' since both contain an ORDER BY clause."
+                    ),
+                ),
+                NamedWindowFault::Duplicate => (3591, format!("Window '{name}' is defined twice.")),
+            },
             // ER_WRONG_FIELD_WITH_GROUP.
-            Rule::SelectNotGrouped => (
+            Rule::SelectNotGrouped | Rule::SelectNotSingleGroup => (
                 1055,
                 "SELECT list is not in GROUP BY clause and contains nonaggregated column; this is incompatible with sql_mode=only_full_group_by".to_string(),
             ),
@@ -458,7 +523,11 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             (1292, format!("Truncated incorrect datetime value: '{text}'"))
         }
         // No MySQL number is established for a bucket count; needs evidence.
-        DbError::InvalidBucketCount { .. } => generic(error.to_string()),
+        // ER_WRONG_ARGUMENTS.
+        DbError::WindowArgument { function, .. } => (
+            1210,
+            format!("Incorrect arguments to {}", function.to_lowercase()),
+        ),
         DbError::ColumnCountMismatch { .. } => (
             1136,
             format!("Column count doesn't match value count at row {row}"),

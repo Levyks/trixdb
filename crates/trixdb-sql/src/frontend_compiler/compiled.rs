@@ -94,6 +94,7 @@ pub(super) enum Node {
         input_width: usize,
         group_exprs: Vec<BoundExpr>,
         specs: Vec<AggregateSpec>,
+        subqueries: Option<LogicalSubqueryBatch>,
         output_exprs: Vec<BoundExpr>,
         having: Option<BoundExpr>,
         schema: Vec<ColumnMeta>,
@@ -214,6 +215,7 @@ pub(super) struct GeneralJoin {
     pub(super) right: Node,
     pub(super) join_type: JoinType,
     pub(super) predicate: Option<BoundExpr>,
+    pub(super) subqueries: Option<LogicalSubqueryBatch>,
     pub(super) keys: Option<(Vec<usize>, Vec<usize>, Option<BoundExpr>)>,
     pub(super) joined_schema: Vec<ColumnMeta>,
     pub(super) coalesce_pairs: Vec<(usize, usize)>,
@@ -479,17 +481,38 @@ fn open_node(
             input_width,
             group_exprs,
             specs,
+            subqueries,
             output_exprs,
             having,
             schema,
             carry_input_for_order,
         } => {
             let child = open_node(input, ctx, frame, None)?;
-            let group_exprs = frame.exprs(group_exprs)?;
-            let specs = specs
+            let mut group_exprs = frame.exprs(group_exprs)?;
+            let mut specs = specs
                 .iter()
                 .map(|spec| frame.aggregate(spec))
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(LogicalSubqueryBatch { captures }) = subqueries {
+                let (evaluator, slot_types) = build_subquery_evaluator(captures, ctx)?;
+                let computed = group_exprs
+                    .iter_mut()
+                    .chain(specs.iter_mut().flat_map(|spec| {
+                        let AggregateSpec { arg, ordered, .. } = spec;
+                        arg.as_deref_mut().into_iter().chain(
+                            ordered
+                                .iter_mut()
+                                .flat_map(|o| o.keys.iter_mut().map(|key| &mut key.expr)),
+                        )
+                    }));
+                for expr in computed {
+                    *expr = trixdb_ir::expr::rewrite_scalar_subqueries_lazy(
+                        &*expr,
+                        &slot_types,
+                        &evaluator,
+                    )?;
+                }
+            }
             let output_exprs = frame.exprs(output_exprs)?;
             let having = frame.option(having)?;
             child.wrap(|input| PhysicalPlan::HashAggregate {
@@ -623,7 +646,11 @@ fn open_lateral(
     let mut joined = Vec::new();
     for left_row in left_rows {
         ctx.cancel.check()?;
-        let outer = Arc::new(left_row.values.clone());
+        let outer = Arc::new(
+            lateral
+                .left_scope
+                .outer_values(&left_row.values, super::program::outer_values(ctx)),
+        );
         let row_ctx = ctx.with_subquery_outer(Some((lateral.left_scope.clone(), Some(outer))));
         let mut matched = false;
         for right_row in lateral.right.rows(&row_ctx)? {
@@ -1062,6 +1089,21 @@ fn open_general(
     frame: &Frame<'_>,
 ) -> Result<Opened, DbError> {
     let right = open_node(&join.right, ctx, frame, None)?;
+    let evaluator = join
+        .subqueries
+        .as_ref()
+        .map(|batch| build_subquery_evaluator(&batch.captures, ctx))
+        .transpose()?;
+    let condition = |expr: &Option<BoundExpr>| -> Result<Option<BoundExpr>, DbError> {
+        let expr = frame.option(expr)?;
+        match (expr, &evaluator) {
+            (Some(expr), Some((evaluator, slot_types))) => {
+                trixdb_ir::expr::rewrite_scalar_subqueries_lazy(&expr, slot_types, evaluator)
+                    .map(Some)
+            }
+            (expr, _) => Ok(expr),
+        }
+    };
     let mut plan = if let Some((left_keys, right_keys, residual)) = &join.keys {
         PhysicalPlan::HashJoin {
             left: Box::new(left.plan),
@@ -1069,7 +1111,7 @@ fn open_general(
             join_type: join.join_type,
             left_keys: left_keys.clone(),
             right_keys: right_keys.clone(),
-            residual: frame.option(residual)?,
+            residual: condition(residual)?,
             schema: join.joined_schema.clone(),
         }
     } else {
@@ -1077,7 +1119,7 @@ fn open_general(
             left: Box::new(left.plan),
             right: Box::new(right.plan),
             join_type: join.join_type,
-            predicate: frame.option(&join.predicate)?,
+            predicate: condition(&join.predicate)?,
             schema: join.joined_schema.clone(),
         }
     };
