@@ -33,7 +33,7 @@ Portable database images, export/import and image build plugins are deferred bey
 
 Refresh both capability inventories against the integrated tree. Capture real vendor behavior before setting expectations. Group failures by semantic cause, implement whole families, then run differential suites in batches. Compare embedded text, prepared, JDBC and wire paths including cross-listener transactions and reopen. Record intentional extensions separately from strict vendor equality. Cover every in-scope family in the [compatibility requirements](#compatibility). Missing reference access leaves an evidence gap.
 
-Known gaps found by Campaign 1. An aggregate in `ORDER BY` that is not a select alias fails with an internal error (accept: `SELECT n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(*) DESC` in both dialects). MySQL has no trigger grammar. Oracle has no `ALTER TRIGGER ... ENABLE|DISABLE`.
+Known gaps found by Campaign 1. An aggregate in `ORDER BY` that is not a select alias fails with an internal error (accept: `SELECT n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(*) DESC` in both dialects). MySQL has no trigger grammar. Oracle has no `ALTER TRIGGER ... ENABLE|DISABLE`, and `FETCH` takes a number or a parameter but no expression.
 
 ## Campaign 3. Performance and storage
 

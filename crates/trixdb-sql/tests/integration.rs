@@ -116,6 +116,10 @@ mod lock_table;
 mod receipts;
 #[path = "suites/uuids.rs"]
 mod uuids;
+#[path = "suites/row_limits.rs"]
+mod row_limits;
+#[path = "suites/long_statements.rs"]
+mod long_statements;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]
@@ -206,3 +210,6 @@ mod txn_state_machine;
 mod unique_build;
 #[path = "suites/unique_nulls.rs"]
 mod unique_nulls;
+#[cfg(feature = "test-support")]
+#[path = "suites/work_counts.rs"]
+mod work_counts;

@@ -1225,6 +1225,7 @@ name = "trixdb-frontend-support"
 version = "0.1.0"
 dependencies = [
  "sqlparser",
+ "stacker",
  "trixdb-catalog",
  "trixdb-compiler-port",
  "trixdb-core",

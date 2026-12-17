@@ -80,6 +80,13 @@ impl<'a> ExprRef<'a> {
             }
             ExprKind::Binary { left, op, right } => {
                 let a = left.eval_ref_ctx(row, ctx)?;
+                // The left side alone can decide, and then guards the right:
+                // `n = 0 OR 1 / n > 2` divides by no zero.
+                match op {
+                    BinaryOp::And if a.truthy() == Some(false) => return Ok(Value::Bool(false)),
+                    BinaryOp::Or if a.truthy() == Some(true) => return Ok(Value::Bool(true)),
+                    _ => {}
+                }
                 let b = right.eval_ref_ctx(row, ctx)?;
                 let domain = if op.is_comparison() {
                     column_domain(left).or_else(|| column_domain(right))
@@ -307,6 +314,8 @@ impl<'a> ExprRef<'a> {
                 | BinaryOp::Multiply
                 | BinaryOp::Divide
                 | BinaryOp::Modulo => {
+                    // Asked for once each: asking again at every level would
+                    // take a time exponential in the depth.
                     let (l, r) = (left.data_type(), right.data_type());
                     let interval = |t: &DataType| {
                         matches!(t, DataType::IntervalYm { .. } | DataType::IntervalDs { .. })
@@ -324,12 +333,11 @@ impl<'a> ExprRef<'a> {
                             precision: None,
                             scale: None,
                         }
-                    } else if matches!(left.data_type(), DataType::Float64)
-                        || matches!(right.data_type(), DataType::Float64)
+                    } else if matches!(l, DataType::Float64) || matches!(r, DataType::Float64)
                     {
                         DataType::Float64
-                    } else if matches!(left.data_type(), DataType::Decimal { .. })
-                        || matches!(right.data_type(), DataType::Decimal { .. })
+                    } else if matches!(l, DataType::Decimal { .. })
+                        || matches!(r, DataType::Decimal { .. })
                         || matches!(op, BinaryOp::Divide)
                     {
                         DataType::Decimal {

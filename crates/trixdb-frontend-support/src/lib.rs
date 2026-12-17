@@ -11,6 +11,7 @@ pub mod expr_utils;
 pub mod lower;
 pub mod origin;
 pub mod script;
+pub mod shape;
 pub mod stored_text;
 pub use catalog_scope::CatalogScope;
 pub use origin::DefinitionNotes;

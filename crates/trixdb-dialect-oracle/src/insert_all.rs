@@ -98,6 +98,7 @@ pub fn parse(sql: &str) -> Result<Option<(MultiTableInsertAst, BindLayout)>, DbE
         return Ok(None);
     }
 
+    trixdb_frontend_support::shape::refuse_long_chains(&scanned.tokens)?;
     let mut parser = Parser::new(&OracleDialect {}).with_tokens_with_locations(scanned.tokens);
     parser
         .expect_keyword(Keyword::INSERT)

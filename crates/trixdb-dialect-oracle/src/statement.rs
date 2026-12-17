@@ -9,6 +9,7 @@ use trixdb_core::DbError;
 use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_statement};
 use trixdb_frontend_support::classify::{Classification, Effects};
 use trixdb_frontend_support::origin::relocate_message;
+use trixdb_frontend_support::shape;
 
 use crate::account::AccountStatement;
 use crate::ddl::{OracleCreateHints, OracleDdlCommand};
@@ -188,14 +189,16 @@ pub fn parse(sql: &str) -> Result<OracleStatement, DbError> {
     // the planner ever visits an expression.
     let parse_with = |text: &str| -> Result<(Vec<Statement>, BindLayout), DbError> {
         let scanned = scan_statement(text, &OracleDialect {}, &crate::binds::RULES)?;
-        Parser::new(&OracleDialect {})
-            .with_tokens_with_locations(scanned.tokens)
-            .parse_statements()
-            .map(|statements| (statements, scanned.layout))
-            .map_err(|error| {
-                // Positions name the text the client sent, not the rewritten one.
-                DbError::Syntax(relocate_message(error.to_string(), text, original))
-            })
+        let statements = shape::parse_with(scanned.tokens, |tokens| {
+            Parser::new(&OracleDialect {})
+                .with_tokens_with_locations(tokens)
+                .parse_statements()
+                .map_err(|error| {
+                    // Positions name the text the client sent, not the rewritten one.
+                    DbError::Syntax(relocate_message(error.to_string(), text, original))
+                })
+        })?;
+        Ok((statements, scanned.layout))
     };
     let parsed = grammar::parse_statements(sql, plain, parse_with, |text| {
         Ok(scan_statement(text, &OracleDialect {}, &crate::binds::RULES)?.layout)

@@ -239,22 +239,50 @@ pub fn collect_expr_columns<'a>(expr: impl Into<ExprRef<'a>>, out: &mut Vec<usiz
     }
 }
 
-/// Counts of the nodes executions rewrite, so a test can hold instantiation to
-/// one visit per node.
+/// Work done on this thread, so a test can tell what an execution repeats from
+/// what its compilation did once.
 #[cfg(feature = "test-support")]
 pub mod work {
     use std::cell::Cell;
 
+    /// Work since the last [`take`].
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Work {
+        /// Texts parsed into syntax trees.
+        pub parses: u64,
+        /// Query blocks bound to the catalog.
+        pub binds: u64,
+        /// Expression nodes copied to fill in an execution's values.
+        pub filled_nodes: u64,
+    }
+
     thread_local! {
-        static FILLED: Cell<u64> = const { Cell::new(0) };
+        static WORK: Cell<Work> = const {
+            Cell::new(Work { parses: 0, binds: 0, filled_nodes: 0 })
+        };
+    }
+
+    fn add(change: impl FnOnce(&mut Work)) {
+        WORK.with(|cell| {
+            let mut work = cell.get();
+            change(&mut work);
+            cell.set(work);
+        });
+    }
+
+    pub fn parsed() {
+        add(|work| work.parses += 1);
+    }
+
+    pub fn bound() {
+        add(|work| work.binds += 1);
     }
 
     pub(super) fn filled(nodes: usize) {
-        FILLED.with(|count| count.set(count.get() + nodes as u64));
+        add(|work| work.filled_nodes += nodes as u64);
     }
 
-    /// Nodes visited on this thread since the last call.
-    pub fn take_filled_nodes() -> u64 {
-        FILLED.with(|count| count.replace(0))
+    pub fn take() -> Work {
+        WORK.with(Cell::take)
     }
 }

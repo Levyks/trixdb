@@ -111,6 +111,8 @@ fn bind_query_impl<'t>(
     column_usage: &QueryColumnUsage,
     defer_binds: bool,
 ) -> Result<Option<LogicalQuery>, DbError> {
+    #[cfg(feature = "test-support")]
+    trixdb_ir::expr::work::bound();
     Ok(bind_query_typed(query, ctx, column_usage, defer_binds)?.map(|(query, _)| query))
 }
 
@@ -420,13 +422,17 @@ fn bind_order_expr(
             column.declared.clone(),
         ));
     }
+    // A name of this block hides the same name of an enclosing one, so the
+    // enclosing block is out of reach until the input columns were tried too.
     let mut output_binder = binder.clone();
+    output_binder.outer_scope = None;
     match output_binder.bind(expr, output_scope) {
         Ok(bound) => {
+            output_binder.outer_scope = binder.outer_scope.take();
             *binder = output_binder;
             Ok(by_enum_position(bound))
         }
-        Err(error @ DbError::ColumnNotFound(_)) => {
+        Err(DbError::ColumnNotFound(_)) => {
             if let Some((distinct_input_scope, projection)) = distinct_match {
                 let mut trial = binder.clone();
                 if let Ok(bound_input) = trial.bind(expr, distinct_input_scope)
@@ -443,7 +449,7 @@ fn bind_order_expr(
                 return Err(DbError::DistinctOrderByNotSelected(format!("{expr}")));
             }
             let Some(input_scope) = input_scope else {
-                return Err(error);
+                return binder.bind(expr, output_scope).map(by_enum_position);
             };
             let combined = output_scope.merge(input_scope);
             binder.bind(expr, &combined).map(by_enum_position)

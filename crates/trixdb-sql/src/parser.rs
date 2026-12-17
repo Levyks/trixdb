@@ -102,6 +102,8 @@ impl ParsedStatement {
 /// Compile one statement's text with the frontend of `dialect` (G14.B). The
 /// closed dispatch happens once, here.
 pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
+    #[cfg(feature = "test-support")]
+    trixdb_ir::expr::work::parsed();
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Parse);
     let sql = skip_leading_comments(sql);
     let original_sql: Arc<str> = Arc::from(sql);

@@ -227,6 +227,7 @@ pub fn parse_oracle_ddl_statement(sql: &str) -> Result<Option<OracleDdlCommand>,
             return parse_alter_sequence(&tokens).map(Some);
         }
         if tok_is_kw(tokens.get(1), Keyword::TABLE) {
+            trixdb_frontend_support::shape::refuse_long_chains(&tokens)?;
             return parse_oracle_alter_table(&tokens);
         }
     }

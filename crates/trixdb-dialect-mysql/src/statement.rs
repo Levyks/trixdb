@@ -8,6 +8,7 @@ use trixdb_core::DbError;
 use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_statement};
 use trixdb_frontend_support::classify::Classification;
 use trixdb_frontend_support::origin::relocate_message;
+use trixdb_frontend_support::shape;
 
 /// A parsed MySQL statement.
 #[derive(Debug)]
@@ -56,12 +57,14 @@ pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
     reject_reserved_markers(sql, &MySqlDialect {})?;
     let (mut statements, bind_layout) = crate::grammar::parse_statements(sql, |text| {
         let scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;
-        Parser::new(&MySqlDialect {})
-            .with_tokens_with_locations(scanned.tokens)
-            .parse_statements()
-            .map(|statements| (statements, scanned.layout))
-            // Positions name the text the client sent, not the rewritten one.
-            .map_err(|error| DbError::Syntax(relocate_message(error.to_string(), text, sql)))
+        let statements = shape::parse_with(scanned.tokens, |tokens| {
+            Parser::new(&MySqlDialect {})
+                .with_tokens_with_locations(tokens)
+                .parse_statements()
+                // Positions name the text the client sent, not the rewritten one.
+                .map_err(|error| DbError::Syntax(relocate_message(error.to_string(), text, sql)))
+        })?;
+        Ok((statements, scanned.layout))
     })?;
     if statements.len() != 1 {
         return Err(DbError::Syntax(format!(

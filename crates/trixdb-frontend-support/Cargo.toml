@@ -12,3 +12,5 @@ trixdb-catalog.workspace = true
 trixdb-ir.workspace = true
 trixdb-compiler-port.workspace = true
 sqlparser.workspace = true
+# Already built for sqlparser's own recursion guard.
+stacker = "0.1"

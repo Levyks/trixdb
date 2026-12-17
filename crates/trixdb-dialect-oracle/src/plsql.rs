@@ -947,7 +947,19 @@ mod staged {
         pos: usize,
         /// Set while parsing a stored function body, where `RETURN` carries a value.
         in_function: bool,
+        /// Statements open around the current position.
+        open_statements: usize,
+        /// Operators and nested expressions read for the outermost expression
+        /// open now, which its tree cannot be deeper than.
+        expression_size: usize,
+        open_expressions: usize,
     }
+
+    /// Operations of one expression.
+    const MAX_EXPRESSION_SIZE: usize = 2 * trixdb_frontend_support::shape::MAX_DEPTH;
+
+    /// Statements nested in each other, where Oracle allows 255 blocks.
+    const MAX_OPEN_STATEMENTS: usize = 64;
 
     impl<'a> StagedParser<'a> {
         fn new(sql: &'a str) -> Result<Self, DbError> {
@@ -957,6 +969,9 @@ mod staged {
                 tokens,
                 pos: 0,
                 in_function: false,
+                open_statements: 0,
+                expression_size: 0,
+                open_expressions: 0,
             })
         }
 
@@ -1648,6 +1663,18 @@ mod staged {
         }
 
         fn parse_stmt(&mut self) -> Result<StagedStmt, DbError> {
+            if self.open_statements == MAX_OPEN_STATEMENTS {
+                return Err(DbError::ResourceExceeded(format!(
+                    "more than {MAX_OPEN_STATEMENTS} nested PL/SQL statements"
+                )));
+            }
+            self.open_statements += 1;
+            let parsed = self.parse_open_stmt();
+            self.open_statements -= 1;
+            parsed
+        }
+
+        fn parse_open_stmt(&mut self) -> Result<StagedStmt, DbError> {
             let label = self.try_eat_label()?;
             if let Some(lbl) = label {
                 return match self.peek_word() {
@@ -2489,12 +2516,29 @@ mod staged {
         // ---- Expression parser ----
 
         fn parse_expr(&mut self) -> Result<PlsqlExpr, DbError> {
-            self.parse_or()
+            if self.open_expressions == 0 {
+                self.expression_size = 0;
+            }
+            self.open_expressions += 1;
+            let parsed = self.grow_expression().and_then(|()| self.parse_or());
+            self.open_expressions -= 1;
+            parsed
+        }
+
+        /// Count one more operation of the current expression. Parsing, running
+        /// and dropping the tree recurse as deep as it is.
+        fn grow_expression(&mut self) -> Result<(), DbError> {
+            self.expression_size += 1;
+            if self.expression_size > MAX_EXPRESSION_SIZE {
+                return Err(trixdb_frontend_support::shape::too_deep());
+            }
+            Ok(())
         }
 
         fn parse_or(&mut self) -> Result<PlsqlExpr, DbError> {
             let mut lhs = self.parse_and()?;
             while self.eat_word("OR") {
+                self.grow_expression()?;
                 let rhs = self.parse_and()?;
                 lhs = PlsqlExpr::Binary(BinOp::Or, Box::new(lhs), Box::new(rhs));
             }
@@ -2504,6 +2548,7 @@ mod staged {
         fn parse_and(&mut self) -> Result<PlsqlExpr, DbError> {
             let mut lhs = self.parse_not()?;
             while self.eat_word("AND") {
+                self.grow_expression()?;
                 let rhs = self.parse_not()?;
                 lhs = PlsqlExpr::Binary(BinOp::And, Box::new(lhs), Box::new(rhs));
             }
@@ -2512,6 +2557,7 @@ mod staged {
 
         fn parse_not(&mut self) -> Result<PlsqlExpr, DbError> {
             if self.eat_word("NOT") {
+                self.grow_expression()?;
                 let inner = self.parse_not()?;
                 return Ok(PlsqlExpr::Unary(UnOp::Not, Box::new(inner)));
             }
@@ -2520,7 +2566,11 @@ mod staged {
 
         fn parse_cmp(&mut self) -> Result<PlsqlExpr, DbError> {
             let mut lhs = self.parse_add()?;
+            let mut chained = false;
             loop {
+                if std::mem::replace(&mut chained, true) {
+                    self.grow_expression()?;
+                }
                 match self.peek().map(|t| &t.kind) {
                     Some(STokKind::Eq) => {
                         self.pos += 1;
@@ -2647,16 +2697,19 @@ mod staged {
                 match self.peek().map(|t| &t.kind) {
                     Some(STokKind::Plus) => {
                         self.pos += 1;
+                        self.grow_expression()?;
                         let rhs = self.parse_mul()?;
                         lhs = PlsqlExpr::Binary(BinOp::Add, Box::new(lhs), Box::new(rhs));
                     }
                     Some(STokKind::Minus) => {
                         self.pos += 1;
+                        self.grow_expression()?;
                         let rhs = self.parse_mul()?;
                         lhs = PlsqlExpr::Binary(BinOp::Sub, Box::new(lhs), Box::new(rhs));
                     }
                     Some(STokKind::Concat) => {
                         self.pos += 1;
+                        self.grow_expression()?;
                         let rhs = self.parse_mul()?;
                         lhs = PlsqlExpr::Binary(BinOp::Concat, Box::new(lhs), Box::new(rhs));
                     }
@@ -2676,16 +2729,19 @@ mod staged {
                             break;
                         }
                         self.pos += 1;
+                        self.grow_expression()?;
                         let rhs = self.parse_pow()?;
                         lhs = PlsqlExpr::Binary(BinOp::Mul, Box::new(lhs), Box::new(rhs));
                     }
                     Some(STokKind::Slash) => {
                         self.pos += 1;
+                        self.grow_expression()?;
                         let rhs = self.parse_pow()?;
                         lhs = PlsqlExpr::Binary(BinOp::Div, Box::new(lhs), Box::new(rhs));
                     }
                     Some(STokKind::Word { upper, .. }) if upper == "MOD" => {
                         self.pos += 1;
+                        self.grow_expression()?;
                         let rhs = self.parse_pow()?;
                         lhs = PlsqlExpr::Binary(BinOp::Mod, Box::new(lhs), Box::new(rhs));
                     }
@@ -2701,6 +2757,7 @@ mod staged {
                 && matches!(self.peek_at(1).map(|t| &t.kind), Some(STokKind::Star))
             {
                 self.pos += 2;
+                self.grow_expression()?;
                 let rhs = self.parse_pow()?;
                 return Ok(PlsqlExpr::Binary(BinOp::Pow, Box::new(lhs), Box::new(rhs)));
             }
@@ -2711,10 +2768,12 @@ mod staged {
             match self.peek().map(|t| &t.kind) {
                 Some(STokKind::Minus) => {
                     self.pos += 1;
+                    self.grow_expression()?;
                     Ok(PlsqlExpr::Unary(UnOp::Neg, Box::new(self.parse_unary()?)))
                 }
                 Some(STokKind::Plus) => {
                     self.pos += 1;
+                    self.grow_expression()?;
                     Ok(PlsqlExpr::Unary(UnOp::Pos, Box::new(self.parse_unary()?)))
                 }
                 _ => self.parse_primary(),
