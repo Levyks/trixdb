@@ -1,6 +1,14 @@
 # Working on TrixDB
 
-[ROADMAP.md](ROADMAP.md) owns execution order, [workstream assignments](ROADMAP.md#parallel-execution) and the one current handoff. [README.md](README.md) describes the product. Read the current code and applicable specifications before editing.
+The [engine roadmap](ROADMAP.md) owns engine waves and their handoff. The [bindings plan](BINDINGS.md#independent-campaign) owns B1–B8 and the bindings handoff. [README.md](README.md) describes the product. Read the current code and applicable specifications before editing.
+
+## Bindings campaign
+
+When assigned to `bindings` or its workers, follow [B1–B8](BINDINGS.md#milestones) independently of the engine waves. The branch name and wave numbers are unrelated. Start against the current public facade. Keep implementation in the bindings checkout and merge reviewed worker commits there. Never change the engine checkout, wire library, frozen benchmark inputs or engine handoff. The bindings plan governs scheduling and scope for this campaign. The engineering and verification rules below still apply.
+
+- Use one bindings lead. After agreeing on the first working Rust-to-Java contract, delegate isolated Java, native, application-test and packaging work as useful. The lead owns shared build files, generated-interface changes, integration and review. Assign one writer per path. Use worker branches such as `bind-jdbc`. Git cannot create `bindings/jdbc` while `bindings` exists.
+- Only the public `trixdb` crate is an engine dependency of the bridge. Raise missing operations with a failing consumer example and a proposed facade contract through the [request process](BINDINGS.md#ownership-and-integration). No internal imports, duplicated engine logic or temporary forks.
+- Update only the [bindings handoff](BINDINGS.md#current-position) with the latest integrated milestone, tested revisions, evidence and blockers. Commit locally. Do not push, publish packages or merge back into `v2` without explicit authorization.
 
 ## Coordinated parallel work
 
@@ -32,7 +40,7 @@ Before adding a parser, subsystem, custom algorithm or dependency, find the exis
 
 ## Verification cadence
 
-The supervisor schedules **one Cargo command at a time per host** across all workers, worktrees and repositories. Prefer a shared integration checkout for builds. Workers submit narrow requests and continue independent source work. Batch related requests. Include Cargo invoked by checkers and scripts. Ordinary compiler parallelism and concurrent database workloads are fine. Reserve the host exclusively for benchmark timing. Run Cargo from the TrixDB root using `python -B review/roadmap/check.py <root|bench|wire> <seconds> <subcommand> ...`. The wrapper enforces a timeout, not mutual exclusion. Respect locked builds once the dependency graph is reconciled.
+The supervisor schedules **one Cargo command at a time per campaign** across workers and scripts, including Cargo invoked by BoltFFI, Gradle or checkers. The bindings checkout may use its own queue alongside the engine only with separate target directories, adequate memory and coordination with the engine lead. Otherwise share one host queue. Ordinary compiler parallelism and independent Java checks are fine. Reserve the entire host exclusively for benchmark timing and final endurance runs. Run Cargo from the TrixDB root using `python -B review/roadmap/check.py <root|bench|wire> <seconds> <subcommand> ...`. The wrapper enforces a timeout. The leads coordinate scheduling. Respect locked builds once the dependency graph is reconciled.
 
 1. **Baseline.** Confirm the matching sibling first. When locks are stale, use the first two checks below without `--locked` once. Inspect both lockfile diffs. Fix related compiler errors as a batch before repeating a failed command. No routine clean builds or wholesale dependency upgrades.
 2. **Implementation.** Write regressions alongside changes. Run the narrowest relevant test target once per coherent behavior change. Let the test build cover compilation. Use a targeted check for major interface moves or an uncertain integration boundary. No automatic commands after individual files or commits. Re-run a failure after a substantive fix. Prefer short reports over repeated full logs.

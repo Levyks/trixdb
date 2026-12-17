@@ -1,0 +1,32 @@
+B6 BoltFFI MSVC /WHOLEARCHIVE wrapper verification (Windows x86_64, 2026-12-16)
+==============================================================================
+
+Host: Windows NT 10.0.26300, x86_64, MSVC 14.44 / VS 2022 Build Tools
+Toolchain: rustc 1.98.0, BoltFFI 0.32.1, JDK 21.0.11 Temurin
+
+Unmodified generation + pack through local cl.exe shim (no LINK override):
+
+  powershell -NoProfile -ExecutionPolicy Bypass -File bindings/java/scripts/boltffi-pack-clean.ps1
+  Running pinned boltffi pack java --deny-skipped with local cl.exe /WHOLEARCHIVE filter...
+  ...
+  C:\...\crates\trixdb-ffi\target\x86_64-pc-windows-msvc\debug\trixdb_ffi.lib
+  ...
+  Creating library jni_glue.lib and object jni_glue.exp
+  LINK : warning LNK4098: defaultlib 'LIBCMT' conflicts with use of other libs; use /NODEFAULTLIB:library
+  ✓ Compiling JNI library for windows-x86_64
+  ✨ Done in 9.6s
+  exit=0
+
+The shim (`bindings/java/scripts/msvc-cl-shim.c`) forwards all arguments to the
+real cl.exe later in PATH and converts `/WHOLEARCHIVE:<lib>` to an ordinary
+archive input `<lib>`. It does not inject `/FORCE:MULTIPLE`; the script rejects
+LINK containing `FORCE:MULTIPLE`. Generated output:
+  bindings/java/trixdb-native/generated/native/windows-x86_64/trixdb_ffi_jni.dll
+  bindings/java/trixdb-native/generated/trixdb_ffi_jni.dll
+
+Optimized release build (`build-native.ps1 -Release`) remains the measured
+packaging path: 48,265,728 byte DLL; `/OPT:REF /OPT:ICF`, no `/DEBUG`/`/PDB`.
+
+Upstream defect report: https://github.com/boltffi/boltffi/issues/1116
+Local request record: bindings/requests/boltffi-wholearchive/README.md
+Reproducer of raw pack failure without shim: bindings/requests/boltffi-wholearchive/reproduce.ps1

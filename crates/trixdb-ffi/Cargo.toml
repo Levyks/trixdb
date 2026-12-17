@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "trixdb-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "BoltFFI native bridge over the public trixdb embedded facade"
+
+[lib]
+name = "trixdb_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+boltffi = "=0.32.1"
+trixdb = { path = "../trixdb" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"

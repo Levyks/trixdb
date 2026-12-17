@@ -1,0 +1,106 @@
+B8 integrated Linux + real vendor qualification (2026-12-16)
+===========================================================
+
+Linux container image built locally from:
+  eclipse-temurin:21-jdk-jammy (/opt/java/openjdk)
+  rust:1-bookworm (rustc 1.100.1, cargo 1.100.1)
+  Debian clang 14.0.6 + Maven 3.9.16 (downloaded; system Maven 3.8.7
+  failed only on trixdb-migrations-example because exec-maven-plugin 3.7.0
+  requires Maven >=3.9.0)
+
+Source: git archive of bindings HEAD, sibling tnswire checkout placed at
+/work/tnswire; /work/trixdb mounted in disposable Docker volume. No existing
+container or user data was touched.
+
+1. Unmodified BoltFFI pack on Linux
+------------------------------------
+cd /work/trixdb/crates/trixdb-ffi
+boltffi pack java --deny-skipped
+  ☕ Packing Java
+  ✓ Validating JVM toolchains
+  ✓ Generating Java bindings through Binding IR
+  ✓ Building Rust library for linux-x86_64
+  ✓ Compiling JNI library for linux-x86_64
+  ✨ Done in 386.5s (first cold dependency build; clang required)
+exit=0
+Generated:
+  bindings/java/trixdb-native/generated/native/linux-x86_64/libtrixdb_ffi_jni.so
+  bindings/java/trixdb-native/generated/libtrixdb_ffi_jni.so
+  bindings/java/trixdb-native/generated/jni/jni_glue.c
+
+2. Rust tests on Linux
+----------------------
+cargo test --locked --manifest-path crates/trixdb-ffi/Cargo.toml
+  1 passed; 0 failed
+cargo test --locked --workspace --manifest-path bindings/rust/trixdb-migrations/Cargo.toml
+  9 passed; 0 failed + consumer test 1 passed; 0 failed
+
+3. Full Java Maven suite on Linux
+---------------------------------
+cd /work/trixdb/bindings/java
+mvn39 test -DfailIfNoTests=false
+  BUILD SUCCESS
+  Tests run: 85, Failures: 0, Errors: 0, Skipped: 3
+  (B1 5, B2 40, B4 4, Flyway parser 3, Spring/Flyway 26 with 3 disabled
+   B3 reproducers, bench B8 2 + B6 4, B7 loader 4 + Maven example 1)
+
+4. External packaged Spring Boot + JAR qualification on Linux
+-------------------------------------------------------------
+cd /work/trixdb/bindings/java && mvn39 package -DskipTests
+./scripts/qualify-b8.sh
+  packaged-spring-boot run=1 exit=0
+  packaged-spring-boot run=2 exit=0
+  packaged-spring-boot-file-reopen=ok (2 independent JVM launches, migrated+persisted rows=3)
+  external-jdbc=ok
+  external-jdbc-jar=ok
+exit=0
+
+5. Cold-start probe on Linux (debug pack DLL)
+---------------------------------------------
+java -cp "trixdb-bench/target/classes:trixdb-jdbc/target/classes:trixdb-native/target/classes" \
+     io.trixdb.bench.ColdStartProbe
+  abi=1 engine=0.1.0 nativeLoadMs=304.693 openConnectMs=8.340 firstQueryMs=7.757 totalMs=320.790
+  (two subsequent runs: nativeLoadMs 487.751 / 632.947; warm host noise)
+
+6. Real vendor MySQL 8.4.13 container/client comparison
+-------------------------------------------------------
+Disposable container: mysql:8.4 (unique name trixdb-mysql-qual, removed after)
+Client in container: mysql 8.4.13 for Linux on x86_64
+Driver used by comparison: com.mysql:mysql-connector-j:8.4.0
+Server identity: MySQL 8.4.13 / MySQL Community Server - GPL
+Same JDBC workflow: VendorCompare (bindings/java/trixdb-bench/src/main/java/io/trixdb/bench/VendorCompare.java)
+against trixdb embedded MySQL profile and real server:
+  profile=mysql
+  typed_match=true trix=[1,alpha,12345.67,true,2026-12-16,2026-12-16T12:34:56.123456,01020304|2,null,null,false,null,null,null] vendor=[same]
+  transaction_match=true trix=[rollbackAbsent=true commitPresent=true] vendor=[same]
+  batch_match=true trix=[[1,1]] vendor=[[1,1]]
+  pagination_trix=[error state=22000 code=1366 message=type mismatch: LIMIT must be a non-negative integer]
+  pagination_vendor=[ok rows=1]
+  schema_expr_trix=[null] vendor=[trixdb_compare]   (SELECT DATABASE())
+  identity_trix=[TrixDB/0.1.0] vendor=[MySQL/8.4.13]
+
+7. Real vendor Oracle Free container/client comparison
+------------------------------------------------------
+Disposable container: gvenzl/oracle-free:23-slim-faststart (unique name
+trixdb-oracle-qual, removed after)
+Client in container: sqlplus (image reports Oracle AI Database 26ai Free
+Release 23.26.4.0.0)
+Driver used by comparison: com.oracle.database.jdbc:ojdbc11:23.5.0.24.07
+Same JDBC workflow:
+  profile=oracle
+  typed_match=true trix=[1,alpha,12345.67,true,2026-12-16,2026-12-16T12:34:56.123456,01020304|2,null,null,false,null,null,null] vendor=[same]
+  transaction_match=true trix=[rollbackAbsent=true commitPresent=true] vendor=[same]
+  batch_match=true trix=[[1,1]] vendor=[[1,1]]
+  pagination_trix=[error state=22000 code=932 message=type mismatch: FETCH FIRST must be a non-negative integer]
+  pagination_vendor=[ok rows=1]
+  schema_expr_trix=[DEFAULT] vendor=[SYSTEM]   (SYS_CONTEXT CURRENT_SCHEMA)
+  identity_trix=[TrixDB/0.1.0] vendor=[Oracle/Oracle AI Database 26ai Free Release 23.26.4.0.0 - Develop, Learn, and Run for Free Version 23.26.4.0.0]
+
+Cleanup: docker rm -f trixdb-mysql-qual trixdb-oracle-qual trixdb-linux-qual;
+docker network rm trixdb-vendor-net; docker volume rm trixdb-linux-qual-work;
+removed temporary source tarballs. No unrelated container was touched.
+
+Remaining open items are recorded in bindings/requests/environment-blockers.md
+and BINDINGS.md (macOS host, engine requests #2-#5, B7 image exchange, upstream
+BoltFFI issue #1116 pending, TrixDB network-listener/vendor-wire matrix not
+part of embedded bindings).

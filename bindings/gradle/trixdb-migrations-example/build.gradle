@@ -1,0 +1,75 @@
+plugins {
+    id 'java'
+}
+
+group = 'io.trixdb'
+version = '0.1.0-SNAPSHOT'
+
+def migrationsToolManifest = file('../../rust/trixdb-migrations/Cargo.toml')
+def migrationsToolDir = file('../../rust/trixdb-migrations')
+def generatedResourcesDir = layout.buildDirectory.dir('generated-resources')
+def migrationsSource = file('src/main/migrations')
+def seedsSource = file('src/main/seeds')
+def configFile = file('src/main/config/migrations.properties')
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+sourceSets {
+    main {
+        java {
+            // The standalone example compiles the JDK-only loader directly so
+            // the Gradle build does not depend on a prebuilt Maven artifact.
+            srcDir '../../java/trixdb-migrations/src/main/java'
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 21
+}
+
+def packageMigrationResources = tasks.register('packageMigrationResources', Exec) {
+    group = 'build'
+    description = 'Package migration resources with the Rust trixdb-migrations tool'
+
+    inputs.dir(migrationsSource)
+    inputs.dir(seedsSource)
+    inputs.file(configFile)
+    inputs.file(migrationsToolManifest)
+    inputs.file(new File(migrationsToolDir, 'Cargo.lock'))
+    inputs.dir(new File(migrationsToolDir, 'src'))
+    outputs.dir(generatedResourcesDir)
+
+    workingDir projectDir
+    commandLine 'cargo', 'run', '--quiet', '--locked',
+            '--manifest-path', migrationsToolManifest.absolutePath,
+            '--', 'package',
+            '--migrations-dir', migrationsSource.absolutePath,
+            '--dialect', 'oracle',
+            '--seed-dir', seedsSource.absolutePath,
+            '--config-file', configFile.absolutePath,
+            '--format-dep', 'trixdb.manifest=1',
+            '--output-dir', generatedResourcesDir.get().asFile.absolutePath,
+            '--root', 'trixdb/migrations'
+}
+
+tasks.named('processResources') {
+    dependsOn packageMigrationResources
+    from(generatedResourcesDir)
+}
+
+def verifyMigrationResources = tasks.register('verifyMigrationResources', JavaExec) {
+    group = 'verification'
+    description = 'Loads and validates packaged migration resources from the built JAR'
+
+    dependsOn tasks.named('jar')
+    classpath = files(tasks.named('jar').flatMap { it.archiveFile })
+    mainClass = 'io.trixdb.migrations.example.VerifyPackagedMigrations'
+}
+
+tasks.named('check') {
+    dependsOn verifyMigrationResources
+}

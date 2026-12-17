@@ -1,0 +1,2 @@
+# Preserve exact fixture bytes: the committed manifest pins SHA-256 values.
+* -text
