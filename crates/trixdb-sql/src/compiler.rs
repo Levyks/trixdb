@@ -40,11 +40,11 @@ impl Compiler for SqlCompiler {
     }
 
     fn parse(&self, source: &Source<'_>) -> Result<Arc<Statement>, Fault> {
-        crate::statement::parse(source.text, source.dialect, source.modes).map_err(prepare_fault)
+        crate::statement::parse(source.text, source.language).map_err(prepare_fault)
     }
 
     fn procedural_entry(&self, source: &Source<'_>) -> Option<ProceduralEntry> {
-        let entry = Frontend::for_dialect(source.dialect).procedural_entry(source.text)?;
+        let entry = Frontend::for_dialect(source.language.dialect).procedural_entry(source.text)?;
         Some(ProceduralEntry {
             block: entry.block.into_owned(),
             callee: entry.callee,
@@ -54,15 +54,19 @@ impl Compiler for SqlCompiler {
     fn normalize(&self, source: &Source<'_>, empty_string_as_null: bool) -> Option<NormalizedText> {
         crate::normalize::literals(
             source.text,
-            source.dialect,
-            source.modes,
+            source.language.dialect,
+            source.language.modes,
             empty_string_as_null,
         )
         .map(|(text, binds)| NormalizedText { text, binds })
     }
 
     fn analyze_source(&self, source: &Source<'_>) -> Result<ScriptAnalysis, Fault> {
-        Ok(analyze(source.text, source.dialect, source.modes))
+        Ok(analyze(
+            source.text,
+            source.language.dialect,
+            source.language.modes,
+        ))
     }
 
     fn view_access(&self, catalog: &CatalogState, view: &ViewDef) -> Result<ViewAccess, Fault> {
@@ -211,13 +215,18 @@ fn analyze(sql: &str, dialect: Dialect, modes: SqlModes) -> ScriptAnalysis {
             false,
         ),
     };
-    let read_only = |sql: &str| match crate::statement::parse(sql, dialect, modes) {
+    let language = trixdb_core::Language {
+        dialect,
+        release: trixdb_core::Release::default(),
+        modes,
+    };
+    let read_only = |sql: &str| match crate::statement::parse(sql, language) {
         Ok(statement) => !statement.class.effects.refused_by_read_only_session(),
         Err(_) => !looks_mutating(sql),
     };
     ScriptAnalysis {
         needs_raw_binds,
-        has_returning: parse_statement(sql, dialect, modes)
+        has_returning: parse_statement(sql, language)
             .is_ok_and(|parsed| parsed.has_returning()),
         read_only: plsql_block
             || match Frontend::for_dialect(dialect).split_statements(sql) {
@@ -290,8 +299,7 @@ mod tests {
         let statement = SqlCompiler
             .parse(&Source {
                 text: "SELECT 1 FROM dual",
-                dialect: Dialect::Oracle,
-                modes: SqlModes::DEFAULT,
+                language: Dialect::Oracle.into(),
             })
             .unwrap();
         assert!(statement.class.query && statement.preparable);

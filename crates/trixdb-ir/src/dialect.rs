@@ -204,6 +204,19 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     bounded_recursion: true,
 };
 
+impl DialectSemantics {
+    /// The same dialect as `release` of it behaves.
+    pub fn at(self, release: trixdb_core::Release) -> Self {
+        match release {
+            trixdb_core::Release::Current => self,
+            trixdb_core::Release::Oracle11 => Self {
+                distinct_orders_by_unselected: true,
+                ..self
+            },
+        }
+    }
+}
+
 /// Semantics for `dialect`, without parser or frontend dispatch.
 pub fn semantics_for(dialect: Dialect) -> DialectSemantics {
     match dialect {

@@ -300,8 +300,7 @@ impl TriggerHost<'_, '_> {
             .compiler
             .parse(&Source {
                 text: sql,
-                dialect: config.dialect,
-                modes: config.variables.settings().modes,
+                language: config.source_language(),
             })
             .map_err(|fault| fault.condition)?;
         if statement.source.as_ref() == sql

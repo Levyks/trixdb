@@ -136,7 +136,6 @@ mod stored_text_tests {
         let parsed = crate::parser::parse_statement(
             "CREATE VIEW v (x) AS select   '\u{fffd}',  q'[;]' /* kept */ from dual",
             Dialect::Oracle,
-            SqlModes::DEFAULT,
         )
         .unwrap();
         let sqlparser::ast::Statement::CreateView(view) = &parsed.statement else {

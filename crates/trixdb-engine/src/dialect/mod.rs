@@ -62,8 +62,12 @@ impl BindConfig for CreationBinding {
         self.context.strict_vendor
     }
 
+    fn release(&self) -> trixdb_core::Release {
+        self.context.release
+    }
+
     fn semantics(&self) -> DialectSemantics {
-        semantics_for(self.context.dialect)
+        semantics_for(self.context.dialect).at(self.context.release)
     }
 
     fn mysql(&self) -> &trixdb_ir::mysql::Settings {

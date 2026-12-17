@@ -5,7 +5,7 @@ use std::sync::Arc;
 use trixdb_catalog::{
     CatalogState, CheckDef, CompiledSlot, CreationContext, ProgramUnitDef, TableDef, ViewDef,
 };
-use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Fault, Span};
+use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Fault, Language, Span};
 use trixdb_ir::Validity;
 use trixdb_ir::expr::BoundExpr;
 
@@ -23,9 +23,7 @@ use crate::trigger::TriggerCompiler;
 #[derive(Debug, Clone, Copy)]
 pub struct Source<'a> {
     pub text: &'a str,
-    pub dialect: Dialect,
-    /// The SQL mode a MySQL text is read under.
-    pub modes: trixdb_core::SqlModes,
+    pub language: Language,
 }
 
 /// One compilation against one catalog cut. Every borrow lives only for the

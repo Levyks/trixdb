@@ -422,8 +422,7 @@ impl Engine {
             .compiler
             .analyze_source(&Source {
                 text: source,
-                dialect,
-                modes: trixdb_core::SqlModes::DEFAULT,
+                language: dialect.into(),
             })
             .map_err(|fault| fault.condition)
     }

@@ -2273,6 +2273,7 @@ impl OracleCursor {
                             DeleteRule::NoAction => "NO ACTION",
                             DeleteRule::Cascade => "CASCADE",
                             DeleteRule::SetNull => "SET NULL",
+                            DeleteRule::Restrict => "RESTRICT",
                         };
                         return Some(build_constraint_row(
                             all,

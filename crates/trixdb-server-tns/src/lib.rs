@@ -81,6 +81,8 @@ pub struct TnsOptions {
     pub read_only: bool,
     /// Serve Oracle without TrixDB's extensions (`UUID` columns, `UUID_V7()`).
     pub strict_vendor: bool,
+    /// The Oracle release whose language sessions speak; 23 by default.
+    pub release: trixdb_core::Release,
     /// Optional Docker-style bootstrap admin `(user, password)`. Created with
     /// `DBA` privileges only if `user` does not yet exist in the catalog;
     /// existing users and rotated passwords are never overwritten.
@@ -107,6 +109,7 @@ impl Default for TnsOptions {
             service_name: "TRIXDB".into(),
             read_only: false,
             strict_vendor: false,
+            release: trixdb_core::Release::default(),
             bootstrap_admin: None,
         }
     }
@@ -130,6 +133,7 @@ impl std::fmt::Debug for TnsOptions {
             .field("handshake_timeout", &self.handshake_timeout)
             .field("read_only", &self.read_only)
             .field("strict_vendor", &self.strict_vendor)
+            .field("release", &self.release)
             .field(
                 "bootstrap_admin",
                 &self.bootstrap_admin.as_ref().map(|(user, _)| user),
@@ -458,6 +462,7 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
         TrixdbBackendFactory::with_runtime(engine, runtime.clone())
             .read_only(options.read_only)
             .strict_vendor(options.strict_vendor)
+            .release(options.release)
             .auth(options.auth)
             .limits(limits),
     );

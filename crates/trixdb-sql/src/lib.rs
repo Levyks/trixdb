@@ -42,7 +42,7 @@ pub mod planner {
             sql: &str,
             dialect: trixdb_core::Dialect,
         ) -> Result<Self, trixdb_core::DbError> {
-            crate::parser::parse_statement(sql, dialect, trixdb_core::SqlModes::DEFAULT).map(Self)
+            crate::parser::parse_statement(sql, dialect).map(Self)
         }
 
         pub fn layout(&self) -> &trixdb_compiler_port::BindLayout {

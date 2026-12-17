@@ -108,8 +108,7 @@ impl Session {
             .compiler
             .parse(&Source {
                 text,
-                dialect: self.core.language.dialect,
-                modes: self.core.language.variables.settings().modes,
+                language: self.core.language.source_language(),
             })
             .map_err(|fault| fault.condition)?;
         let allowed = match &statement.action {

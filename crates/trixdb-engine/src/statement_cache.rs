@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use trixdb_compiler_port::{Program, Statement};
-use trixdb_core::{Dialect, Value};
+use trixdb_core::{Language, Value};
 use trixdb_ir::Validity;
 
 use crate::config::LanguageState;
@@ -23,17 +23,15 @@ use crate::cursor::value_cost;
 /// have two parses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ParseLanguage {
-    dialect: Dialect,
+    language: Language,
     empty_string_as_null: bool,
-    modes: trixdb_core::SqlModes,
 }
 
 impl ParseLanguage {
     pub(crate) fn of(config: &LanguageState) -> Self {
         Self {
-            dialect: config.dialect,
+            language: config.source_language(),
             empty_string_as_null: config.empty_string_as_null,
-            modes: config.variables.settings().modes.lexical(),
         }
     }
 }
@@ -315,8 +313,11 @@ mod tests {
     use trixdb_compiler_port::{BindLayout, StatementAction, StatementClass, TxnAction};
 
     const LANGUAGE: ParseLanguage = ParseLanguage {
-        dialect: Dialect::Oracle,
-        modes: trixdb_core::SqlModes::DEFAULT,
+        language: Language {
+            dialect: trixdb_core::Dialect::Oracle,
+            release: trixdb_core::Release::Current,
+            modes: trixdb_core::SqlModes::DEFAULT,
+        },
         empty_string_as_null: true,
     };
 
@@ -394,8 +395,11 @@ mod tests {
         let mut cache = StatementCache::default();
         cache.store("a", LANGUAGE, &statement("a"));
         let mysql = ParseLanguage {
-            dialect: Dialect::MySql,
-            modes: trixdb_core::SqlModes::DEFAULT,
+            language: Language {
+                dialect: trixdb_core::Dialect::MySql,
+                release: trixdb_core::Release::Current,
+                modes: trixdb_core::SqlModes::DEFAULT,
+            },
             empty_string_as_null: false,
         };
         assert!(cache.resolve("a", mysql).is_none());

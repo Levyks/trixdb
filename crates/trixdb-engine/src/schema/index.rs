@@ -24,6 +24,7 @@ pub(super) fn create_index(
     env: &SchemaEnv<'_>,
     create: &CreateIndex,
 ) -> Result<(), DbError> {
+    let spec = &create.index;
     let target = &create.table;
     let mut table = env
         .catalog
@@ -31,9 +32,21 @@ pub(super) fn create_index(
         .ok_or_else(|| DbError::TableNotFound(format!("{}.{}", target.schema, target.name)))?
         .as_ref()
         .clone();
+    let fallback_name = spec
+        .keys
+        .first()
+        .and_then(|(key, _)| match key {
+            IndexKey::Column { name, .. } => Some(name.clone()),
+            IndexKey::Expression { .. } => None,
+        })
+        .ok_or_else(|| DbError::Syntax("CREATE INDEX requires a name".into()))?;
+    let (index_name, index_spelling) = match &spec.name {
+        Some(label) => (label.key.clone(), label.spelling.clone()),
+        None => (fallback_name, String::new()),
+    };
     if env
         .catalog
-        .find_index(&target.schema, &create.name.name)
+        .find_index(&target.schema, &index_name)
         .is_some()
     {
         if create.if_not_exists {
@@ -41,7 +54,7 @@ pub(super) fn create_index(
         }
         return Err(DbError::IndexAlreadyExists(format!(
             "{}.{}",
-            target.schema, create.name.name
+            target.schema, index_name
         )));
     }
     let mut extras = env
@@ -49,32 +62,34 @@ pub(super) fn create_index(
         .table_extras(table.id)
         .cloned()
         .unwrap_or_default();
-    let mut expressions = create.existing_expressions.clone();
-    let mut names = Vec::with_capacity(create.keys.len());
+    let mut expressions = spec.existing_expressions.clone();
+    let mut keys = Vec::with_capacity(spec.keys.len());
     let mut added_expression = false;
-    for (key, desc) in &create.keys {
-        let name = match key {
-            IndexKey::Column(name) => name.clone(),
+    for (key, desc) in &spec.keys {
+        let (name, prefix) = match key {
+            IndexKey::Column { name, prefix } => (name.clone(), *prefix),
             IndexKey::Expression { sql, canonical } => {
-                match expressions.iter().find(|(known, _)| known == canonical) {
+                let column = match expressions.iter().find(|(known, _)| known == canonical) {
                     Some((_, column)) => column.clone(),
                     None => {
-                        let column = add_expression_column(txn, env, &mut table, &mut extras, sql)?;
+                        let column =
+                            add_expression_column(txn, env, &mut table, &mut extras, sql)?;
                         expressions.push((canonical.clone(), column.clone()));
                         added_expression = true;
                         column
                     }
-                }
+                };
+                (column, None)
             }
         };
-        names.push((name, *desc));
+        keys.push((name, *desc, prefix));
     }
     if added_expression {
         persist_table_extras(txn, &table.schema, table.id, &extras)?;
     }
-    let columns = names
+    let columns = keys
         .iter()
-        .map(|(name, desc)| {
+        .map(|(name, desc, prefix)| {
             let slot = table
                 .column_index(name)
                 .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
@@ -87,26 +102,26 @@ pub(super) fn create_index(
             Ok(IndexColumnDef {
                 column_idx: slot,
                 desc: *desc,
-                prefix: None,
+                prefix: *prefix,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if create.unique {
+    if spec.unique {
         super::table::reject_zoned_key(&table.columns, columns.iter().map(|c| c.column_idx))?;
     }
     let index = IndexDef {
         id: next_index_id(&table),
-        name: create.name.name.clone(),
+        name: index_name,
         columns,
-        unique: create.unique,
+        unique: spec.unique,
         kind: IndexKind::Secondary,
         nulls: env.config.semantics().unique_nulls,
-        spelling: create.name.spelling.clone(),
+        spelling: index_spelling,
         // A standalone CREATE [UNIQUE] INDEX is never a constraint: Oracle and
         // MySQL agree that only in-table declarations produce constraint rows.
         constraint: None,
         state: ConstraintState::ENABLED_VALIDATED,
-        attributes: Default::default(),
+        attributes: spec.attributes.clone(),
         key_index: None,
     };
     table.indexes.push(index.clone());
@@ -114,7 +129,7 @@ pub(super) fn create_index(
         txn,
         &table,
         &index,
-        create.unique,
+        spec.unique,
         env.cancel,
         env.unique_build_budget,
     )

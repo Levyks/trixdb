@@ -80,6 +80,9 @@ pub struct CreationContext {
     /// has none either, whoever uses the object.
     #[serde(default)]
     pub strict_vendor: bool,
+    /// The release the text was written for.
+    #[serde(default)]
+    pub release: trixdb_core::Release,
     /// Creation-captured binding settings (G13.A). Older catalog objects
     /// without the field decode to defaults.
     #[serde(default)]
@@ -108,6 +111,7 @@ impl CreationContext {
             schema: schema.into(),
             empty_string_as_null,
             strict_vendor: false,
+            release: trixdb_core::Release::default(),
             settings: BindSettings::default(),
             mysql: MySqlLanguage::default(),
             owner_id: 0,
@@ -122,15 +126,26 @@ pub struct DefinitionLanguage {
     pub dialect: Dialect,
     pub empty_string_as_null: bool,
     pub strict_vendor: bool,
+    pub release: trixdb_core::Release,
     pub mysql: MySqlLanguage,
 }
 
 impl CreationContext {
+    /// What the stored text parses as.
+    pub fn source_language(&self) -> trixdb_core::Language {
+        trixdb_core::Language {
+            dialect: self.dialect,
+            release: self.release,
+            modes: self.mysql.modes,
+        }
+    }
+
     pub fn language(&self) -> DefinitionLanguage {
         DefinitionLanguage {
             dialect: self.dialect,
             empty_string_as_null: self.empty_string_as_null,
             strict_vendor: self.strict_vendor,
+            release: self.release,
             mysql: self.mysql,
         }
     }
@@ -139,6 +154,7 @@ impl CreationContext {
         self.dialect = language.dialect;
         self.empty_string_as_null = language.empty_string_as_null;
         self.strict_vendor = language.strict_vendor;
+        self.release = language.release;
         self.mysql = language.mysql;
     }
 }

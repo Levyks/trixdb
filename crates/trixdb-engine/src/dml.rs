@@ -817,7 +817,7 @@ fn apply_referential_actions<'a>(
                 continue;
             }
             let (event, changed): (TriggerEvent, &[usize]) = match key.on_delete {
-                DeleteRule::NoAction => return Err(refused()),
+                DeleteRule::NoAction | DeleteRule::Restrict => return Err(refused()),
                 DeleteRule::Cascade => (TriggerEvent::Delete, &[]),
                 DeleteRule::SetNull => (TriggerEvent::Update, &key.columns),
             };

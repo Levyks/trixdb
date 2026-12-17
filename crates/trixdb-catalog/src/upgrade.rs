@@ -568,6 +568,11 @@ pub mod tag_registry {
             name: "client",
             note: "u32 default collation of character_set_client; present with sql_mode",
         },
+        TagDoc {
+            tag: 10,
+            name: "release",
+            note: "byte 11; absent = the current release",
+        },
     ];
 
     pub const BIND_SETTINGS_FIELDS: &[TagDoc] = &[

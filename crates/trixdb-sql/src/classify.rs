@@ -32,7 +32,14 @@ pub fn classify_for_guard(sql: &str, dialect: Dialect) -> Result<GuardSqlClass, 
             return Ok(GuardSqlClass::Ordinary);
         }
     }
-    let parsed = crate::parser::parse_statement(sql, dialect, modes)?;
+    let parsed = crate::parser::parse_statement(
+        sql,
+        trixdb_core::Language {
+            dialect,
+            release: trixdb_core::Release::default(),
+            modes,
+        },
+    )?;
     if parsed.is_tx_control() {
         return Ok(GuardSqlClass::TxControl);
     }

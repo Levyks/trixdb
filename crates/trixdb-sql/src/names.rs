@@ -194,7 +194,7 @@ mod tests {
     use trixdb_core::Dialect;
 
     fn named(sql: &str) -> Vec<String> {
-        let parsed = parse_statement(sql, Dialect::Oracle, trixdb_core::SqlModes::DEFAULT).unwrap();
+        let parsed = parse_statement(sql, Dialect::Oracle).unwrap();
         relations(&parsed.statement, &crate::config::LanguageState::oracle())
             .iter()
             .map(ToString::to_string)

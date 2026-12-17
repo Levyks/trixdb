@@ -11,7 +11,6 @@ use std::ops::ControlFlow;
 use trixdb_core::DbError;
 use trixdb_ir::mysql::SqlModes;
 
-use crate::headings::respell_mod;
 use crate::lexical::form;
 /// Parse one MySQL statement. `parse_with` tokenizes and parses one text
 /// variant and returns the bind layout alongside.
@@ -19,16 +18,7 @@ pub fn parse_statements<L>(
     sql: &str,
     parse_with: impl Fn(&str) -> Result<(Vec<Statement>, L), DbError>,
 ) -> Result<(Vec<Statement>, L), DbError> {
-    let (mut statements, layout) = match parse_with(sql) {
-        Ok(parsed) => parsed,
-        // `a MOD b` is MySQL's spelling of `a % b`; sqlparser reads the
-        // keyword as an alias. Same-width respelling keeps the error positions
-        // and the bind layout.
-        Err(first_error) => match respell_mod(sql) {
-            Some(respelled) => parse_with(&respelled)?,
-            None => return Err(first_error),
-        },
-    };
+    let (mut statements, layout) = parse_with(sql)?;
     if sql.contains("->") {
         let _: std::ops::ControlFlow<()> =
             sqlparser::ast::visit_expressions_mut(&mut statements, |expr| {
@@ -189,12 +179,6 @@ mod tests {
         Parser::parse_sql(&MySqlDialect {}, sql)
             .map(|statements| (statements, ()))
             .map_err(|error| DbError::Syntax(error.to_string()))
-    }
-
-    #[test]
-    fn mod_keyword_is_respelled_on_retry() {
-        let (statements, ()) = parse_statements("SELECT 7 MOD 3", parse).unwrap();
-        assert!(statements[0].to_string().contains('%'), "{}", statements[0]);
     }
 }
 

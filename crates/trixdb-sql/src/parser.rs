@@ -8,7 +8,7 @@ use trixdb_core::DbError;
 
 use trixdb_catalog::{CatalogState, DefinitionKey, ViewDef};
 use trixdb_core::sqltext::skip_leading_comments;
-use trixdb_core::{Dialect, SqlModes};
+use trixdb_core::{Dialect, Language};
 use trixdb_dialect_oracle::partition::PartitionClause;
 pub(crate) use trixdb_dialect_oracle::statement::StatementExtension;
 use trixdb_frontend_support::bind::BindLayout;
@@ -64,11 +64,7 @@ pub(crate) fn view_statement(
         version: view.definition_version,
     };
     catalog.definitions().get_or_try_init(key, || {
-        parse_statement(
-            &view.query_sql,
-            view.creation.dialect,
-            view.creation.mysql.modes,
-        )
+        parse_statement(&view.query_sql, view.creation.source_language())
     })
 }
 
@@ -128,35 +124,38 @@ impl ParsedStatement {
 /// closed dispatch happens once, here.
 pub fn parse_statement(
     sql: &str,
-    dialect: Dialect,
-    modes: SqlModes,
+    language: impl Into<Language>,
 ) -> Result<ParsedStatement, DbError> {
+    let language = language.into();
     #[cfg(feature = "test-support")]
     trixdb_ir::expr::work::parsed();
     let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Parse);
     let sql = skip_leading_comments(sql);
     let original_sql: Arc<str> = Arc::from(sql);
-    Ok(match Frontend::configured(dialect, false, modes) {
-        crate::dialect::Frontend::Oracle(_) => {
-            let parsed = trixdb_dialect_oracle::statement::parse(sql)?;
-            ParsedStatement {
-                statement: parsed.statement,
-                partition_clause: parsed.partition_clause,
-                original_sql,
-                bind_layout: parsed.bind_layout,
-                account: parsed.account,
-                for_update_wait: parsed.for_update_wait,
-                extension: parsed.extension,
-                command: None,
-                create_hints: parsed.create_hints,
-                class: parsed.class,
+    Ok(
+        match Frontend::configured(language.dialect, false, language.modes) {
+            crate::dialect::Frontend::Oracle(_) => {
+                let parsed =
+                    trixdb_dialect_oracle::statement::parse(sql, language.release)?;
+                ParsedStatement {
+                    statement: parsed.statement,
+                    partition_clause: parsed.partition_clause,
+                    original_sql,
+                    bind_layout: parsed.bind_layout,
+                    account: parsed.account,
+                    for_update_wait: parsed.for_update_wait,
+                    extension: parsed.extension,
+                    command: None,
+                    create_hints: parsed.create_hints,
+                    class: parsed.class,
+                }
             }
-        }
-        crate::dialect::Frontend::MySql(_, modes) => ParsedStatement::of_mysql(
-            trixdb_dialect_mysql::statement::parse(sql, modes)?,
-            original_sql,
-        ),
-    })
+            crate::dialect::Frontend::MySql(_, modes) => ParsedStatement::of_mysql(
+                trixdb_dialect_mysql::statement::parse(sql, modes)?,
+                original_sql,
+            ),
+        },
+    )
 }
 
 impl Frontend {
@@ -365,6 +364,25 @@ impl Frontend {
         }?;
         self.check_declared_type(spec.data_type.as_ref())?;
         Ok(spec)
+    }
+
+    /// What a table's option list declares under this frontend.
+    pub fn table_options(
+        &self,
+        options: &sqlparser::ast::CreateTableOptions,
+    ) -> Result<trixdb_compiler_port::schema::TableOptions, trixdb_core::DbError> {
+        match self {
+            Self::Oracle(_) => {
+                if matches!(options, sqlparser::ast::CreateTableOptions::None) {
+                    Ok(Default::default())
+                } else {
+                    Err(trixdb_core::DbError::Unsupported(
+                        "table options are not supported in Oracle".into(),
+                    ))
+                }
+            }
+            Self::MySql(..) => trixdb_dialect_mysql::table_options::of_statement(options),
+        }
     }
 
     /// What a table constraint declares under this frontend.
@@ -662,6 +680,13 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::lower_change(self, column, data_type, options, default_on_null)
     }
 
+    fn table_options(
+        &self,
+        options: &sqlparser::ast::CreateTableOptions,
+    ) -> Result<trixdb_compiler_port::schema::TableOptions, DbError> {
+        crate::dialect::Frontend::table_options(self, options)
+    }
+
     fn temporal_arithmetic(
         &self,
         written: (&Expr, &Expr),
@@ -774,10 +799,10 @@ pub fn raw_object_spelling(name: &ObjectName) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trixdb_core::{Dialect, SqlModes};
+    use trixdb_core::Dialect;
 
     fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, DbError> {
-        super::parse_statement(sql, dialect, SqlModes::DEFAULT)
+        super::parse_statement(sql, dialect)
     }
 
     #[test]

@@ -35,7 +35,14 @@ impl StatementCompiler for BodySql {
     }
 
     fn text(&self, sql: &str) -> Result<Arc<Statement>, DbError> {
-        crate::statement::parse(sql, Dialect::MySql, self.0)
+        crate::statement::parse(
+            sql,
+            trixdb_core::Language {
+                dialect: Dialect::MySql,
+                release: trixdb_core::Release::default(),
+                modes: self.0,
+            },
+        )
     }
 
     fn tree(&self, parsed: MysqlStatement, source: &str) -> Result<Arc<Statement>, DbError> {

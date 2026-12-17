@@ -1466,6 +1466,10 @@ fn encode_creation(creation: &crate::creation::CreationContext) -> Vec<u8> {
         w.u32f(8, u32::from(creation.mysql.collation.id()));
         w.u32f(9, u32::from(creation.mysql.client.id()));
     }
+    match creation.release {
+        trixdb_core::Release::Current => {}
+        trixdb_core::Release::Oracle11 => w.raw(10, &[11]),
+    }
     w.out
 }
 
@@ -1500,7 +1504,7 @@ fn decode_bind_settings(data: &[u8]) -> Result<crate::creation::BindSettings, Db
 
 fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
     let dialect = match r.required(1)? {
         [1] => trixdb_core::Dialect::Oracle,
         [2] => trixdb_core::Dialect::MySql,
@@ -1538,8 +1542,14 @@ fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbEr
             client: collation(9)?,
         },
     };
+    let release = match r.fields.get(&10).map(|payload| &**payload) {
+        None => trixdb_core::Release::Current,
+        Some([11]) => trixdb_core::Release::Oracle11,
+        Some(_) => return Err(corrupt("unknown release byte")),
+    };
     Ok(crate::creation::CreationContext {
         mysql,
+        release,
         strict_vendor,
         dialect,
         schema: r.strf(2)?,

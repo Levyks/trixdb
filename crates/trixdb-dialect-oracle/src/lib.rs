@@ -22,6 +22,7 @@ pub mod pivot;
 pub mod plsql;
 pub mod raise;
 pub mod relations;
+mod release;
 pub mod rowid;
 pub mod script;
 pub mod set_order;

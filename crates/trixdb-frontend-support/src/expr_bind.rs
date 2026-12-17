@@ -92,6 +92,18 @@ pub trait FrontendOps: Send + Sync {
         options: &[&sqlparser::ast::ColumnOption],
         default_on_null: bool,
     ) -> Result<crate::ddl::ColumnChange, DbError>;
+    fn table_options(
+        &self,
+        options: &sqlparser::ast::CreateTableOptions,
+    ) -> Result<trixdb_compiler_port::schema::TableOptions, DbError> {
+        if matches!(options, sqlparser::ast::CreateTableOptions::None) {
+            Ok(Default::default())
+        } else {
+            Err(DbError::Unsupported(format!(
+                "table options `{options}` are not supported"
+            )))
+        }
+    }
     fn temporal_arithmetic(
         &self,
         written: (&Expr, &Expr),
@@ -2113,6 +2125,10 @@ impl LowerHost for Binder<'_> {
 
     fn altered_parameter(&self, name: &str) -> Option<&str> {
         self.config.display_params().get(name).map(String::as_str)
+    }
+
+    fn release(&self) -> trixdb_core::Release {
+        self.config.release()
     }
 
     fn time_zone(&self) -> String {

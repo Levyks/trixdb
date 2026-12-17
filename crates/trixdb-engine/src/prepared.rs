@@ -500,8 +500,7 @@ impl Session {
         let compiler = Arc::clone(&self.engine.inner.compiler);
         let source = Source {
             text: sql,
-            dialect: self.core.language.dialect,
-            modes: self.core.language.variables.settings().modes,
+            language: self.core.language.source_language(),
         };
         if compiler
             .procedural_entry(&source)

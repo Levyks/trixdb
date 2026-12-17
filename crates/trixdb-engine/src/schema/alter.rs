@@ -119,7 +119,7 @@ impl Alteration<'_> {
                 self.drop_constraint(txn, &name, false, *cascade)
             }
             AlterOperation::SetConstraintState { name, state } => {
-                self.set_constraint_state(txn, name, state.normalized())
+                self.set_constraint_state(txn, name, *state)
             }
             AlterOperation::ValidateConstraint(name) => {
                 // Validation checks stored rows; it does not turn on a
@@ -134,6 +134,56 @@ impl Alteration<'_> {
                 self.rename_column(txn, from, to, spelling)
             }
             AlterOperation::RenameTable(name) => self.rename_table(txn, name),
+            AlterOperation::RenameIndex { from, to } => {
+                let table = &mut self.table;
+                let index = table
+                    .indexes
+                    .iter_mut()
+                    .find(|index| index.name == *from)
+                    .ok_or_else(|| DbError::DropTargetMissing {
+                        kind: trixdb_core::ObjectKind::Index,
+                        name: from.clone(),
+                    })?;
+                index.name.clone_from(&to.key);
+                index.spelling.clone_from(&to.spelling);
+                Ok(())
+            }
+            AlterOperation::SetIndexVisible { name, visible } => {
+                let index = self
+                    .table
+                    .indexes
+                    .iter_mut()
+                    .find(|index| index.name == *name)
+                    .ok_or_else(|| DbError::DropTargetMissing {
+                        kind: trixdb_core::ObjectKind::Index,
+                        name: name.clone(),
+                    })?;
+                index.attributes.invisible = !*visible;
+                Ok(())
+            }
+            AlterOperation::SetColumnVisible { name, visible } => {
+                let slot = super::visible_column(&self.table, name)?;
+                self.table.columns[slot].invisible = !*visible;
+                Ok(())
+            }
+            AlterOperation::SetOptions(options) => {
+                self.extras.options = options.recorded.clone();
+                match &options.comment {
+                    Some(comment) => {
+                        persist_table_comment(
+                            txn,
+                            &self.table.schema,
+                            &self.table.name,
+                            comment,
+                        )?;
+                    }
+                    None => {}
+                }
+                if let Some(next) = options.next_key {
+                    self.restart_keys(txn, next)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -241,6 +291,7 @@ impl Alteration<'_> {
                 declared_type: None,
                 edits,
                 default_on_null: false,
+                options: None,
             },
         )?;
         if redefinition.position.is_some() {
@@ -480,14 +531,20 @@ impl Alteration<'_> {
     ) -> Result<(), DbError> {
         let env = self.env;
         let nulls = env.config.semantics().unique_nulls;
-        let index = |table: &TableDef, name, key: &[usize], kind, constraint, state| IndexDef {
+        let index = |table: &TableDef,
+                     name,
+                     spelling: String,
+                     key: &[usize],
+                     kind,
+                     constraint,
+                     state| IndexDef {
             id: next_index_id(table),
             name,
             columns: key_columns(key),
             unique: true,
             kind,
             nulls,
-            spelling: String::new(),
+            spelling,
             constraint: Some(constraint),
             state,
             attributes: Default::default(),
@@ -507,7 +564,11 @@ impl Alteration<'_> {
                 {
                     return Err(DbError::PrimaryKeyExists);
                 }
-                let state = state.normalized();
+                let state = *state;
+                let spelling = name
+                    .as_ref()
+                    .map(|label| label.spelling.clone())
+                    .unwrap_or_default();
                 let key = self.key_slots(columns)?;
                 reject_zoned_key(&self.table.columns, key.iter().copied())?;
                 let name = self.key_name(name, |table| format!("SYS_C{}_PK", table.id))?;
@@ -515,6 +576,7 @@ impl Alteration<'_> {
                     let index = index(
                         &self.table,
                         name,
+                        spelling,
                         &key,
                         IndexKind::Secondary,
                         ConstraintProvenance::PrimaryKey,
@@ -531,6 +593,7 @@ impl Alteration<'_> {
                 let index = index(
                     &self.table,
                     name,
+                    spelling,
                     &key,
                     IndexKind::PrimaryAlias,
                     ConstraintProvenance::PrimaryKey,
@@ -544,7 +607,11 @@ impl Alteration<'_> {
                 columns,
                 state,
             } => {
-                let state = state.normalized();
+                let state = *state;
+                let spelling = name
+                    .as_ref()
+                    .map(|label| label.spelling.clone())
+                    .unwrap_or_default();
                 let key = self.key_slots(columns)?;
                 reject_zoned_key(&self.table.columns, key.iter().copied())?;
                 let name = self.key_name(name, |table| {
@@ -553,6 +620,7 @@ impl Alteration<'_> {
                 let index = index(
                     &self.table,
                     name,
+                    spelling,
                     &key,
                     IndexKind::Secondary,
                     ConstraintProvenance::Unique,
@@ -585,7 +653,7 @@ impl Alteration<'_> {
                 self.table.foreign_keys.push(key);
                 Ok(())
             }
-            TableConstraint::Index { .. } => Err(DbError::Unsupported(
+            TableConstraint::Index(_) => Err(DbError::Unsupported(
                 "index constraints are not supported in ALTER TABLE".into(),
             )),
         }
@@ -601,13 +669,13 @@ impl Alteration<'_> {
     /// The name of a new key constraint, which is also its index's name.
     fn key_name(
         &self,
-        name: &Option<String>,
+        name: &Option<trixdb_catalog::Label>,
         generated: impl FnOnce(&TableDef) -> String,
     ) -> Result<String, DbError> {
         if let Some(name) = name
-            && self.table.indexes.iter().any(|index| index.name == *name)
+            && self.table.indexes.iter().any(|index| index.name == name.key)
         {
-            return Err(DbError::ConstraintNameInUse(name.clone()));
+            return Err(DbError::ConstraintNameInUse(name.key.clone()));
         }
         constraint_name(self.env.catalog, &self.table, name, || {
             generated(&self.table)
@@ -1362,6 +1430,21 @@ impl Alteration<'_> {
                 .entry(change.name.clone())
                 .or_default()
                 .default_on_null = true;
+        }
+        if let Some(options) = &change.options {
+            self.table.columns[slot].invisible = options.invisible;
+            let extra = self.extras.columns.entry(change.name.clone()).or_default();
+            extra.stored = options.stored;
+            extra.on_update_now = options.on_update_now;
+            if let Some(comment) = &options.comment {
+                persist_column_comment(
+                    txn,
+                    &self.table.schema,
+                    &self.table.name,
+                    &change.name,
+                    comment,
+                )?;
+            }
         }
         Ok(())
     }

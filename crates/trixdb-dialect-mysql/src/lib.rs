@@ -22,6 +22,7 @@ pub mod sqlstate;
 pub mod statement;
 pub mod stored;
 pub mod table;
+pub mod table_options;
 pub mod transaction;
 pub mod types;
 pub mod upsert;

@@ -19,7 +19,7 @@ mod types;
 
 pub use collation::{CharsetId, CollationId};
 pub use constraint::ConstraintState;
-pub use dialect::{Dialect, UniqueNulls};
+pub use dialect::{Dialect, Language, Release, UniqueNulls};
 pub use domain::{
     CoercionPlan, Comparison, ComparisonDomain, Domain, DomainProvenance, OwnedBind,
     probe_domain_key,

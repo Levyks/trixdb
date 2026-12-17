@@ -1,7 +1,7 @@
 //! The scalar builtins of Oracle SQL: spellings, argument counts and the types
 //! their arguments are converted to.
 
-use trixdb_core::{DataType, DbError, Rule, Value};
+use trixdb_core::{DataType, DbError, Release, Rule, Value};
 use trixdb_frontend_support::lower::{LowerHost, string_literal};
 use trixdb_ir::expr::{
     BoundExpr, ConcatMode, ExprKind, ExtremumNullMode, MathFunc, ModZeroMode, OracleFunc,
@@ -345,7 +345,11 @@ fn build<H: LowerHost + ?Sized>(
     builtin: &Builtin,
     args: Vec<BoundExpr>,
 ) -> Result<BoundExpr, DbError> {
-    check_count(builtin, args.len())?;
+    // 11g concatenates exactly two.
+    let many = builtin.name == "CONCAT" && host.release() == Release::Current && args.len() > 2;
+    if !many {
+        check_count(builtin, args.len())?;
+    }
     let mut args: Vec<BoundExpr> = args
         .into_iter()
         .enumerate()

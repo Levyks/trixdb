@@ -130,6 +130,8 @@ mod oracle_builtins;
 mod oracle_ddl_ext;
 #[path = "suites/oracle_functions.rs"]
 mod oracle_functions;
+#[path = "suites/oracle_releases.rs"]
+mod oracle_releases;
 #[path = "suites/oracle_wiring.rs"]
 mod oracle_wiring;
 #[path = "suites/order_by_nulls.rs"]

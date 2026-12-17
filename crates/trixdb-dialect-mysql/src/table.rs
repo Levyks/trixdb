@@ -6,6 +6,7 @@ use sqlparser::ast::{
     Ident, ObjectName, SqlOption, Statement, TableConstraint,
 };
 use sqlparser::tokenizer::Token;
+use trixdb_catalog::Label;
 use trixdb_core::{CollationId, DataType, DbError};
 use trixdb_frontend_support::ddl::{
     ColumnChange, ColumnSpec, ConstraintSpec, DdlRules, lower_change, lower_column,
@@ -19,6 +20,36 @@ pub struct Rules;
 impl DdlRules for Rules {
     fn name(&self, ident: &Ident) -> String {
         crate::naming::normalize_ident(ident)
+    }
+
+    fn label(&self, ident: &Ident) -> Label {
+        Label {
+            key: self.name(ident),
+            spelling: ident.value.clone(),
+        }
+    }
+
+    fn unique_is_index(&self) -> bool {
+        true
+    }
+
+    fn updates_to_now(&self, expr: &Expr, _data_type: Option<&DataType>) -> Result<bool, DbError> {
+        let name = match expr {
+            Expr::Identifier(ident) => ident.value.to_ascii_uppercase(),
+            Expr::Function(call) => call.name.to_string().to_ascii_uppercase(),
+            other => other.to_string().to_ascii_uppercase(),
+        };
+        if matches!(
+            name.as_str(),
+            "CURRENT_TIMESTAMP" | "CURRENT_TIMESTAMP()" | "LOCALTIME" | "LOCALTIME()"
+                | "LOCALTIMESTAMP" | "LOCALTIMESTAMP()" | "NOW" | "NOW()"
+        ) {
+            Ok(true)
+        } else {
+            Err(DbError::Unsupported(format!(
+                "column option `ON UPDATE {expr}` is not supported"
+            )))
+        }
     }
 
     fn data_type(&self, ast: &AstDataType) -> Result<DataType, DbError> {

@@ -188,6 +188,7 @@ pub struct ContextFingerprint {
     pub schema_selected: bool,
     pub empty_string_as_null: bool,
     pub strict_vendor: bool,
+    pub release: trixdb_core::Release,
     pub nls_date_format: Option<String>,
     pub nls_timestamp_format: Option<String>,
     /// The session parameters the session has altered.
@@ -210,6 +211,7 @@ impl ContextFingerprint {
             config.schema_selected,
             config.empty_string_as_null,
             config.strict_vendor,
+            config.release,
             config.date_format.clone(),
             config.timestamp_format.clone(),
             config.display_params.clone(),
@@ -228,6 +230,7 @@ impl ContextFingerprint {
         schema_selected: bool,
         empty_string_as_null: bool,
         strict_vendor: bool,
+        release: trixdb_core::Release,
         nls_date_format: Option<String>,
         nls_timestamp_format: Option<String>,
         parameters: BTreeMap<String, String>,
@@ -242,6 +245,7 @@ impl ContextFingerprint {
             schema_selected,
             empty_string_as_null,
             strict_vendor,
+            release,
             nls_date_format,
             nls_timestamp_format,
             parameters,
@@ -262,6 +266,7 @@ impl ContextFingerprint {
             config.selected_schema().is_some(),
             config.empty_string_as_null(),
             config.strict_vendor(),
+            config.release(),
             config.date_format().map(str::to_string),
             config.timestamp_format().map(str::to_string),
             config.display_params().clone(),
@@ -291,6 +296,10 @@ impl ContextFingerprint {
                 [
                     (self.strict_vendor, trixdb_ir::ModeBits::STRICT_VENDOR),
                     (self.schema_selected, trixdb_ir::ModeBits::SCHEMA_SELECTED),
+                    (
+                        self.release == trixdb_core::Release::Oracle11,
+                        trixdb_ir::ModeBits::ORACLE_11,
+                    ),
                 ]
                 .into_iter()
                 .filter(|(set, _)| *set)

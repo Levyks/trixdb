@@ -75,6 +75,10 @@ conditions! {
     event_in_past() = 1588, "Event execution time is in the past and ON COMPLETION NOT PRESERVE is set. The event was dropped immediately after creation.";
     event_past_disabled() = 1544, "Event execution time is in the past. Event has been disabled";
     stacked_outside_handler() = 3004, "GET STACKED DIAGNOSTICS when handler not active";
+    unknown_charset(charset) = 1115, "Unknown character set: '{charset}'";
+    unknown_collation(collation) = 1273, "Unknown collation: '{collation}'";
+    unknown_engine(engine) = 1286, "Unknown storage engine '{engine}'";
+    collation_mismatch(collation, charset) = 1253, "COLLATION '{collation}' is not valid for CHARACTER SET '{charset}'";
 }
 
 /// `RESIGNAL` outside a handler; its SQLSTATE is not derived from the number.

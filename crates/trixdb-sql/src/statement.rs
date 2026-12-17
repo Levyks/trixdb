@@ -13,7 +13,7 @@ use trixdb_compiler_port::{
     SettingScope, Statement, StatementAction, StatementClass, StatementSource, TxnAction,
 };
 use trixdb_core::sqltext::skip_leading_comments;
-use trixdb_core::{DbError, Dialect, IsolationLevel, SqlModes, Value};
+use trixdb_core::{DbError, Dialect, IsolationLevel, Language, SqlModes, Value};
 use trixdb_dialect_mysql::command::MysqlCommand;
 use trixdb_dialect_mysql::session::{SessionCommand, session_command, value_query};
 use trixdb_dialect_oracle::ddl::OracleDdlCommand;
@@ -28,11 +28,10 @@ use crate::parser::{ParsedStatement, StatementExtension, object_last_name, parse
 use crate::query;
 
 /// Parse the one statement in `sql`.
-pub(crate) fn parse(
-    sql: &str,
-    dialect: Dialect,
-    modes: SqlModes,
-) -> Result<Arc<Statement>, DbError> {
+pub(crate) fn parse(sql: &str, language: impl Into<Language>) -> Result<Arc<Statement>, DbError> {
+    let language = language.into();
+    let dialect = language.dialect;
+    let modes = language.modes;
     if semantics_for(dialect).session_commands
         && let Some(command) = session_command(skip_leading_comments(sql), modes)
     {
@@ -58,7 +57,7 @@ pub(crate) fn parse(
     {
         return Ok(Arc::new(program));
     }
-    from_parsed(parse_statement(sql, dialect, modes)?)
+    from_parsed(parse_statement(sql, language)?)
 }
 
 /// The engine's form of a statement a frontend read.

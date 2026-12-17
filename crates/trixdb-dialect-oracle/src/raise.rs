@@ -17,6 +17,12 @@ fn ora(code: u32, message: impl Into<String>) -> DbError {
     }
 }
 
+/// A clause or name an older release does not have, with the number and text it
+/// gives there.
+pub fn refused(code: u32, message: &str) -> DbError {
+    ora(code, message)
+}
+
 // Session and storage objects.
 pub fn set_transaction_not_first() -> DbError {
     ora(

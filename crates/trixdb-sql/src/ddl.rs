@@ -14,14 +14,14 @@ use sqlparser::ast::{
     RenameTableNameKind, SequenceOptions, Statement, visit_expressions,
 };
 use trixdb_catalog::{
-    ColumnDef, DeleteRule, FUNCTION_INDEX_PREFIX, IdentityGeneration, ProgramUnitKind,
+    ColumnDef, DeleteRule, FUNCTION_INDEX_PREFIX, IdentityGeneration, Label, ProgramUnitKind,
     RightsPolicy, TableDef, TempTableScope,
 };
 use trixdb_compiler_port::schema::{
     AlterOperation, AlterTable, ColumnChange, ColumnEdit, ColumnPosition, ColumnRedefinition,
     CreateIndex, CreateProgramUnit, CreateTable, CreateView, DropKind, DropObjects, IdentityColumn,
-    IndexKey, InitialPartition, NewObject, ObjectTarget, Partitioning, SequenceChange, TableColumn,
-    TableConstraint, TableSource,
+    IndexKey, InitialPartition, NewIndex, NewObject, ObjectTarget, Partitioning, SequenceChange,
+    TableColumn, TableConstraint, TableOptions, TableSource,
 };
 use trixdb_compiler_port::{
     AnalyzeTable, BindLayout, Command, CompileInput, CreateSequence, LockTables, RenameTable,
@@ -36,6 +36,7 @@ use trixdb_dialect_oracle::partition::PartitionClause;
 use trixdb_dialect_oracle::raise;
 use trixdb_frontend_support::ddl::{
     ColumnChange as ChangeSpec, ColumnEdit as EditSpec, ColumnSpec, ConstraintSpec, IdentityKind,
+    IndexSpec, KeySpec, index_attributes,
 };
 use trixdb_frontend_support::expr_bind::Binder;
 use trixdb_ir::Scope;
@@ -200,6 +201,45 @@ impl Lowering<'_> {
         self.frontend.normalize_ident(ident)
     }
 
+    /// A constraint or index name with its declared spelling.
+    fn label(&self, ident: &Ident) -> Label {
+        Label {
+            key: self.name(ident),
+            spelling: if self.config.semantics().session_commands {
+                raw_spelling(ident)
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    fn new_index(&self, spec: IndexSpec) -> Result<NewIndex, DbError> {
+        let keys = spec
+            .keys
+            .into_iter()
+            .map(|(key, desc)| {
+                let key = match key {
+                    KeySpec::Column { name, prefix } => IndexKey::Column { name, prefix },
+                    KeySpec::Expression(expr) => {
+                        self.check_pure(&expr, Purity::Deterministic)?;
+                        IndexKey::Expression {
+                            sql: self.text(None, &expr),
+                            canonical: canonical(&expr),
+                        }
+                    }
+                };
+                Ok((key, desc))
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        Ok(NewIndex {
+            name: spec.name,
+            unique: spec.unique,
+            keys,
+            existing_expressions: Vec::new(),
+            attributes: spec.attributes,
+        })
+    }
+
     fn target(&self, name: &ObjectName) -> Result<ObjectTarget, DbError> {
         names::object(name, self.config).map(|(schema, name)| ObjectTarget { schema, name })
     }
@@ -345,6 +385,7 @@ impl Lowering<'_> {
             generated,
             identity,
             constraints,
+            options,
         } = self.frontend.lower_column(ast, hints)?;
         let written = Some(ast.name.value.as_str());
         if let Some(expr) = &generated {
@@ -381,6 +422,7 @@ impl Lowering<'_> {
                 default_on_null,
                 generated: generated.as_ref().map(|expr| self.text(written, expr)),
                 identity,
+                options,
             },
             constraints,
         ))
@@ -395,7 +437,7 @@ impl Lowering<'_> {
             } => TableConstraint::PrimaryKey {
                 name,
                 columns,
-                state: state.normalized(),
+                state,
             },
             ConstraintSpec::Unique {
                 name,
@@ -404,9 +446,9 @@ impl Lowering<'_> {
             } => TableConstraint::Unique {
                 name,
                 columns,
-                state: state.normalized(),
+                state,
             },
-            ConstraintSpec::Index { name, columns } => TableConstraint::Index { name, columns },
+            ConstraintSpec::Index(spec) => TableConstraint::Index(Box::new(self.new_index(*spec)?)),
             ConstraintSpec::Check {
                 name,
                 column,
@@ -416,12 +458,15 @@ impl Lowering<'_> {
                 self.check_pure(&check.expr, Purity::Check)?;
                 // The text is looked for under the constraint's name, or the
                 // column that declares it.
-                let written = name.as_deref().or(column.as_deref());
+                let written = name
+                    .as_ref()
+                    .map(|label| label.key.as_str())
+                    .or(column.as_deref());
                 TableConstraint::Check {
                     sql: self.text(written, &check.expr),
                     name,
                     column,
-                    state: state.normalized(),
+                    state,
                 }
             }
             ConstraintSpec::ForeignKey {
@@ -435,18 +480,26 @@ impl Lowering<'_> {
 
     fn foreign_key(
         &self,
-        name: Option<String>,
+        name: Option<Label>,
         columns: Vec<String>,
         key: &ForeignKeyConstraint,
         state: ConstraintState,
     ) -> Result<TableConstraint, DbError> {
-        if key.on_update.is_some() || key.match_kind.is_some() || key.characteristics.is_some() {
+        if key.match_kind.is_some() {
             return Err(DbError::Unsupported(
-                "ON UPDATE, MATCH and deferrable foreign keys are not supported".into(),
+                "MATCH and deferrable foreign keys are not supported".into(),
             ));
         }
+        let rule = |action: Option<ReferentialAction>| match action {
+            None | Some(ReferentialAction::NoAction) => Ok(DeleteRule::NoAction),
+            Some(ReferentialAction::Cascade) => Ok(DeleteRule::Cascade),
+            Some(ReferentialAction::SetNull) => Ok(DeleteRule::SetNull),
+            Some(ReferentialAction::Restrict) => Ok(DeleteRule::Restrict),
+            Some(_) => Err(DbError::Rule(Rule::ForeignKeyAction)),
+        };
         Ok(TableConstraint::ForeignKey {
             name,
+            index: key.index_name.as_ref().map(|ident| self.label(ident)),
             columns,
             parent: self.target(&key.foreign_table)?,
             parent_columns: key
@@ -454,13 +507,9 @@ impl Lowering<'_> {
                 .iter()
                 .map(|ident| self.name(ident))
                 .collect(),
-            on_delete: match key.on_delete {
-                None | Some(ReferentialAction::NoAction) => DeleteRule::NoAction,
-                Some(ReferentialAction::Cascade) => DeleteRule::Cascade,
-                Some(ReferentialAction::SetNull) => DeleteRule::SetNull,
-                Some(_) => return Err(DbError::Rule(Rule::ForeignKeyAction)),
-            },
-            state: state.normalized(),
+            on_delete: rule(key.on_delete)?,
+            on_update: rule(key.on_update)?,
+            state,
         })
     }
 
@@ -518,6 +567,7 @@ impl Lowering<'_> {
                     .collect(),
             }),
             source: self.table_source(create)?,
+            options: self.frontend.table_options(&create.table_options)?,
         })
     }
 
@@ -576,6 +626,7 @@ impl Lowering<'_> {
             constraints: Vec::new(),
             partitioning: None,
             source: self.query_source(&create.query, Some(text)),
+            options: TableOptions::default(),
         })
     }
 
@@ -701,16 +752,43 @@ impl Lowering<'_> {
             .map(|key| {
                 let descending = key.column.options.asc == Some(false);
                 let key = match &key.column.expr {
-                    Expr::Identifier(ident) => IndexKey::Column(self.name(ident)),
-                    Expr::CompoundIdentifier(parts) if parts.len() == 1 => {
-                        IndexKey::Column(self.name(&parts[0]))
-                    }
+                    Expr::Identifier(ident) => IndexKey::Column {
+                        name: self.name(ident),
+                        prefix: None,
+                    },
+                    Expr::CompoundIdentifier(parts) if parts.len() == 1 => IndexKey::Column {
+                        name: self.name(&parts[0]),
+                        prefix: None,
+                    },
                     Expr::CompoundIdentifier(_) => {
                         return Err(DbError::Unsupported(format!(
                             "index expression `{}` is not supported",
                             key.column.expr
                         )));
                     }
+                    Expr::Function(call) => match prefix_length(call) {
+                        Some(prefix) => {
+                            let name = call
+                                .name
+                                .0
+                                .last()
+                                .and_then(|part| part.as_ident())
+                                .ok_or_else(|| {
+                                    DbError::Syntax(format!("index key `{call}`"))
+                                })?;
+                            IndexKey::Column {
+                                name: self.name(name),
+                                prefix: Some(prefix),
+                            }
+                        }
+                        None => {
+                            self.check_pure(&key.column.expr, Purity::Deterministic)?;
+                            IndexKey::Expression {
+                                sql: self.text(None, &key.column.expr),
+                                canonical: canonical(&key.column.expr),
+                            }
+                        }
+                    },
                     expr => {
                         self.check_pure(expr, Purity::Deterministic)?;
                         IndexKey::Expression {
@@ -726,19 +804,19 @@ impl Lowering<'_> {
             Some(table) => self.indexed_expressions(&table),
             None => Vec::new(),
         };
-        // An index lives in the schema of its table, whatever schema its name
-        // was written with.
-        let name = NewObject {
-            schema: table.schema.clone(),
-            ..self.new_object(name)?
+        let Some(ident) = name.0.last().and_then(|part| part.as_ident()) else {
+            return Err(DbError::Syntax("CREATE INDEX requires a name".into()));
         };
         Ok(CreateIndex {
-            name,
             table,
-            unique: create.unique,
             if_not_exists: create.if_not_exists,
-            keys,
-            existing_expressions,
+            index: NewIndex {
+                name: Some(self.label(ident)),
+                unique: create.unique,
+                keys,
+                existing_expressions,
+                attributes: index_attributes(&create.index_options),
+            },
         })
     }
 
@@ -981,22 +1059,25 @@ impl Lowering<'_> {
     }
 
     fn modify(&self, change: ChangeSpec) -> AlterOperation {
+        let written = Some(change.written.value.clone());
+        let edits = change
+            .edits
+            .iter()
+            .map(|edit| match edit {
+                EditSpec::NotNull => ColumnEdit::NotNull,
+                EditSpec::Null => ColumnEdit::Null,
+                EditSpec::Default(expr) => {
+                    ColumnEdit::Default(self.text(written.as_deref(), expr))
+                }
+            })
+            .collect();
         AlterOperation::ModifyColumn(ColumnChange {
-            edits: change
-                .edits
-                .iter()
-                .map(|edit| match edit {
-                    EditSpec::NotNull => ColumnEdit::NotNull,
-                    EditSpec::Null => ColumnEdit::Null,
-                    EditSpec::Default(expr) => {
-                        ColumnEdit::Default(self.text(Some(&change.written.value), expr))
-                    }
-                })
-                .collect(),
+            edits,
             name: change.name,
             data_type: change.data_type,
             declared_type: change.declared_type,
             default_on_null: change.default_on_null,
+            options: Some(change.options),
         })
     }
 
@@ -1012,6 +1093,7 @@ impl Lowering<'_> {
                 declared_type: None,
                 edits: vec![edit],
                 default_on_null: false,
+                options: None,
             })
         };
         Ok(match operation {
@@ -1054,7 +1136,7 @@ impl Lowering<'_> {
                 OracleAlterTableOp::SetConstraintState { name, state } => {
                     AlterOperation::SetConstraintState {
                         name: self.name(name),
-                        state: state.normalized(),
+                        state: *state,
                     }
                 }
                 OracleAlterTableOp::ModifyColumns(changes) => {
@@ -1294,6 +1376,20 @@ fn canonical(expr: &Expr) -> String {
         .collect()
 }
 
+fn prefix_length(call: &ast::Function) -> Option<u32> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments, Value as AstValue};
+    let FunctionArguments::List(list) = &call.args else {
+        return None;
+    };
+    match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))] => match &value.value {
+            AstValue::Number(digits, _) => digits.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn temporary_scope(create: &AstCreateTable) -> Result<Option<TempTableScope>, DbError> {
     if !create.temporary {
         if create.on_commit.is_some() {
@@ -1340,11 +1436,12 @@ fn apply_constraint_states(specs: &mut [ConstraintSpec], hints: &OracleCreateHin
                 state,
                 ..
             } => (OracleConstraintKind::ForeignKey, name, only(columns), state),
-            ConstraintSpec::Index { .. } => continue,
+            ConstraintSpec::Index(_) => continue,
         };
+        let name = name.as_ref().map(|name| name.key.as_str());
         let matching = hints.iter().position(|hint| {
             hint.kind == kind
-                && match (name.as_deref(), hint.name.as_deref()) {
+                && match (name, hint.name.as_deref()) {
                     (Some(name), Some(hinted)) => hinted.eq_ignore_ascii_case(name),
                     (None, None) => match (&hint.column, column) {
                         (Some(hinted), Some(column)) => hinted.eq_ignore_ascii_case(column),
@@ -1355,7 +1452,7 @@ fn apply_constraint_states(specs: &mut [ConstraintSpec], hints: &OracleCreateHin
                 }
         });
         if let Some(at) = matching {
-            *state = hints.remove(at).state.normalized();
+            *state = hints.remove(at).state;
         }
     }
 }

@@ -1196,6 +1196,7 @@ pub fn execute_show(
                     DeleteRule::NoAction => {}
                     DeleteRule::Cascade => line.push_str(" ON DELETE CASCADE"),
                     DeleteRule::SetNull => line.push_str(" ON DELETE SET NULL"),
+                    DeleteRule::Restrict => line.push_str(" ON DELETE RESTRICT"),
                 }
                 lines.push(line);
             }

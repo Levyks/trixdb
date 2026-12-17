@@ -6,14 +6,15 @@ use std::sync::Arc;
 
 use trixdb_catalog::{
     CatalogState, CheckDef, ColumnDef, ConstraintProvenance, CreationContext, ForeignKeyDef,
-    IdentityDef, IndexColumnDef, IndexDef, IndexKind, MAX_TABLE_ID, TableDef, TableExtras,
-    allocate_counter_range, allocate_table_rowids, ensure_namespace_in_txn, persist_partition,
-    persist_sequence, persist_table, persist_table_extras, write_partition_bucket_guard,
+    IdentityDef, IndexColumnDef, IndexDef, IndexKind, Label, MAX_TABLE_ID, TableDef, TableExtras,
+    allocate_counter_range, allocate_table_rowids, ensure_namespace_in_txn, persist_column_comment,
+    persist_partition, persist_sequence, persist_table, persist_table_comment,
+    persist_table_extras, write_partition_bucket_guard,
 };
 use trixdb_compiler_port::dml::{DmlSourceQuery, SourceQuery};
 use trixdb_compiler_port::schema::{
-    CreateTable, IdentityColumn, ObjectTarget, Partitioning, TableColumn, TableConstraint,
-    TableSource,
+    CreateTable, IdentityColumn, IndexKey, NewIndex, ObjectTarget, Partitioning, TableColumn,
+    TableConstraint, TableSource,
 };
 use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
 use trixdb_core::{
@@ -69,7 +70,7 @@ pub(super) fn create_table(
             if create
                 .constraints
                 .iter()
-                .any(|constraint| matches!(constraint, TableConstraint::Index { .. }))
+                .any(|constraint| matches!(constraint, TableConstraint::Index(_)))
             {
                 return Err(DbError::Unsupported(
                     "indexes are not supported in CREATE TABLE ... AS".into(),
@@ -167,6 +168,7 @@ fn derived_columns(
                 default_on_null: false,
                 generated: None,
                 identity: None,
+                options: Default::default(),
             })
         })
         .collect()
@@ -219,6 +221,7 @@ pub(super) fn column_def(
     })?;
     let mut def = ColumnDef::visible(column.name.clone(), data_type, column.nullable)?;
     def.spelling.clone_from(&column.spelling);
+    def.invisible = column.options.invisible;
     if let Some(declared) = &column.declared_type {
         def.set_declared(declared.clone())?;
     }
@@ -330,7 +333,7 @@ pub(super) fn reject_zoned_key(
 }
 
 /// The name a key was declared with, its slots and its enforcement state.
-type DeclaredKey = (Option<String>, Vec<usize>, ConstraintState);
+type DeclaredKey = (Option<Label>, Vec<usize>, ConstraintState);
 
 fn define_table(
     txn: &mut Transaction,
@@ -345,24 +348,32 @@ fn define_table(
         temporary: create.temporary,
         columns: BTreeMap::new(),
         materialized_query,
+        options: create.options.recorded.clone(),
+        created: trixdb_core::datetime::now_micros(),
     };
+    let mut column_comments = Vec::new();
     for column in declared {
         if columns.iter().any(|known| known.name == column.name) {
             return Err(DbError::ColumnAlreadyExists(column.name.clone()));
         }
         columns.push(column_def(column, &creation)?);
-        if column.default_on_null {
-            extras
-                .columns
-                .entry(column.name.clone())
-                .or_default()
-                .default_on_null = true;
+        if let Some(comment) = &column.options.comment {
+            column_comments.push((column.name.clone(), comment.clone()));
+        }
+        if column.default_on_null
+            || column.options.stored
+            || column.options.on_update_now
+        {
+            let extra = extras.columns.entry(column.name.clone()).or_default();
+            extra.default_on_null |= column.default_on_null;
+            extra.stored |= column.options.stored;
+            extra.on_update_now |= column.options.on_update_now;
         }
     }
 
     let mut primary: Option<DeclaredKey> = None;
     let mut unique: Vec<DeclaredKey> = Vec::new();
-    let mut plain: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+    let mut plain: Vec<NewIndex> = Vec::new();
     for constraint in &create.constraints {
         match constraint {
             TableConstraint::PrimaryKey {
@@ -374,17 +385,14 @@ fn define_table(
                 if primary.is_some() {
                     return Err(DbError::PrimaryKeyExists);
                 }
-                primary = Some((name.clone(), key, state.normalized()));
+                primary = Some((name.clone(), key, *state));
             }
             TableConstraint::Unique {
                 name,
                 columns: names,
                 state,
-            } => unique.push((name.clone(), slots(&columns, names)?, state.normalized())),
-            TableConstraint::Index {
-                name,
-                columns: names,
-            } => plain.push((name.clone(), slots(&columns, names)?)),
+            } => unique.push((name.clone(), slots(&columns, names)?, *state)),
+            TableConstraint::Index(spec) => plain.push((**spec).clone()),
             TableConstraint::Check { .. } | TableConstraint::ForeignKey { .. } => {}
         }
     }
@@ -434,6 +442,7 @@ fn define_table(
         }
     }
 
+    let indexes = declared_indexes(table_id, env, &columns, primary, unique, plain)?;
     let mut table = TableDef {
         id: table_id,
         schema: create.name.schema.clone(),
@@ -441,7 +450,7 @@ fn define_table(
         name: create.name.name.clone(),
         columns,
         primary_key,
-        indexes: declared_indexes(table_id, env, primary, unique, plain),
+        indexes,
         partition,
         creation: creation.clone(),
         checks: Vec::new(),
@@ -481,6 +490,12 @@ fn define_table(
     ensure_namespace_in_txn(txn, &table.schema)?;
     persist_table(txn, &table)?;
     persist_table_extras(txn, &table.schema, table.id, &extras)?;
+    if let Some(comment) = &create.options.comment {
+        persist_table_comment(txn, &table.schema, &table.name, comment)?;
+    }
+    for (column, comment) in &column_comments {
+        persist_column_comment(txn, &table.schema, &table.name, column, comment)?;
+    }
     let partitions = match &create.partitioning {
         Some(clause) => create_partitions(txn, env.storage, table_id, clause)?,
         None => Vec::new(),
@@ -491,31 +506,45 @@ fn define_table(
 fn declared_indexes(
     table: u32,
     env: &SchemaEnv<'_>,
+    columns: &[ColumnDef],
     primary: Option<DeclaredKey>,
     unique: Vec<DeclaredKey>,
-    plain: Vec<(Option<String>, Vec<usize>)>,
-) -> Vec<IndexDef> {
+    plain: Vec<NewIndex>,
+) -> Result<Vec<IndexDef>, DbError> {
     let nulls = env.config.semantics().unique_nulls;
     let mut indexes: Vec<IndexDef> = Vec::new();
-    let mut add = |name: String, key: Vec<usize>, kind, constraint: Option<_>, state| {
+    let mut add = |label: Option<Label>,
+                   fallback: String,
+                   columns: Vec<IndexColumnDef>,
+                   unique: bool,
+                   kind,
+                   constraint: Option<_>,
+                   state,
+                   attributes| {
+        let (name, spelling) = match label {
+            Some(label) => (label.key, label.spelling),
+            None => (fallback, String::new()),
+        };
         indexes.push(IndexDef {
             id: indexes.len() as u32 + 1,
             name,
-            columns: key_columns(&key),
-            unique: constraint.is_some(),
+            columns,
+            unique,
             kind,
             nulls,
-            spelling: String::new(),
+            spelling,
             constraint,
             state,
-            attributes: Default::default(),
+            attributes,
             key_index: None,
         });
     };
     if let Some((name, key, state)) = primary {
         add(
-            name.unwrap_or_else(|| format!("SYS_C{table}_PK")),
-            key,
+            name,
+            format!("SYS_C{table}_PK"),
+            key_columns(&key),
+            true,
             if state.enabled {
                 IndexKind::PrimaryAlias
             } else {
@@ -523,27 +552,59 @@ fn declared_indexes(
             },
             Some(ConstraintProvenance::PrimaryKey),
             state,
+            Default::default(),
         );
     }
     for (ordinal, (name, key, state)) in unique.into_iter().enumerate() {
         add(
-            name.unwrap_or_else(|| format!("SYS_C{table}_U{ordinal}")),
-            key,
+            name,
+            format!("SYS_C{table}_U{ordinal}"),
+            key_columns(&key),
+            true,
             IndexKind::Secondary,
             Some(ConstraintProvenance::Unique),
             state,
+            Default::default(),
         );
     }
-    for (ordinal, (name, key)) in plain.into_iter().enumerate() {
+    for (ordinal, spec) in plain.into_iter().enumerate() {
+        let mut resolved = Vec::with_capacity(spec.keys.len());
+        for (key, desc) in &spec.keys {
+            let IndexKey::Column { name, prefix } = key else {
+                return Err(DbError::Unsupported(
+                    "expression keys in a table index require a standalone CREATE INDEX".into(),
+                ));
+            };
+            let slot = columns
+                .iter()
+                .position(|column| !column.hidden && column.name == *name)
+                .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
+            resolved.push(IndexColumnDef {
+                column_idx: slot,
+                desc: *desc,
+                prefix: *prefix,
+            });
+        }
+        let fallback = spec
+            .keys
+            .first()
+            .and_then(|(key, _)| match key {
+                IndexKey::Column { name, .. } => Some(name.clone()),
+                IndexKey::Expression { .. } => None,
+            })
+            .unwrap_or_else(|| format!("IX_{table}_{ordinal}"));
         add(
-            name.unwrap_or_else(|| format!("IX_{table}_{ordinal}")),
-            key,
+            spec.name,
+            fallback,
+            resolved,
+            spec.unique,
             IndexKind::Secondary,
             None,
             ConstraintState::ENABLED_VALIDATED,
+            spec.attributes,
         );
     }
-    indexes
+    Ok(indexes)
 }
 
 fn partition_spec(
@@ -846,9 +907,10 @@ pub(super) fn has_constraint(table: &TableDef, name: &str) -> bool {
 pub(super) fn constraint_name(
     catalog: &CatalogState,
     table: &TableDef,
-    name: &Option<String>,
+    name: &Option<Label>,
     generated: impl FnOnce() -> String,
 ) -> Result<String, DbError> {
+    let name = name.as_ref().map(|label| &label.key);
     let Some(name) = name else {
         return Ok(generated());
     };
@@ -868,11 +930,15 @@ pub(super) fn constraint_name(
 pub(super) fn define_check(
     env: &SchemaEnv<'_>,
     table: &TableDef,
-    name: &Option<String>,
+    name: &Option<Label>,
     column: Option<&str>,
     sql: &str,
     state: ConstraintState,
 ) -> Result<CheckDef, DbError> {
+    let spelling = name
+        .as_ref()
+        .map(|label| label.spelling.clone())
+        .unwrap_or_default();
     let name = constraint_name(env.catalog, table, name, || {
         format!("SYS_C{}_C{}", table.id, table.checks.len())
     })?;
@@ -888,9 +954,10 @@ pub(super) fn define_check(
     }
     Ok(CheckDef {
         name,
+        spelling,
         expr_sql: sql.to_string(),
         creation: Some(creation),
-        state: state.normalized(),
+        state,
     })
 }
 
@@ -934,15 +1001,21 @@ pub(super) fn define_foreign_key(
 ) -> Result<ForeignKeyDef, DbError> {
     let TableConstraint::ForeignKey {
         name,
+        index: _,
         columns,
         parent: target,
         parent_columns,
         on_delete,
+        on_update,
         state,
     } = constraint
     else {
         return Err(DbError::Internal("expected a foreign key".into()));
     };
+    let spelling = name
+        .as_ref()
+        .map(|label| label.spelling.clone())
+        .unwrap_or_default();
     let name = constraint_name(catalog, table, name, || {
         format!("SYS_C{}_F{}", table.id, table.foreign_keys.len())
     })?;
@@ -1023,11 +1096,13 @@ pub(super) fn define_foreign_key(
     }
     Ok(ForeignKeyDef {
         name,
+        spelling,
         columns,
         parent_schema: target.schema.clone(),
         parent_table: target.name.clone(),
         parent_columns: key,
         on_delete: *on_delete,
-        state: state.normalized(),
+        on_update: *on_update,
+        state: *state,
     })
 }
