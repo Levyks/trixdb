@@ -1245,17 +1245,6 @@ pub(crate) trait SessionRuntime {
     /// transaction/statement frames, autocommit, deferred projection and
     /// cursor lifetime; the SQL frontend only derives the rights snapshot and
     /// access-plan authorization from the session's parser-aware rights model.
-    fn execute_compiled_program(
-        &mut self,
-        program: &Arc<trixdb_compiler_port::Program>,
-        args: &[Value],
-    ) -> Result<crate::prepared::Execution, DbError>;
-
-
-    /// The checks every prepared execution shares, single or batched: the
-    /// handle belongs to this engine, was compiled under this session's
-    /// context and matches the catalog generation the transaction (or the next
-    /// one) pins. A failing handle fails before any side effect.
     fn execute_prepared_inner(
         &mut self,
         stmt: &crate::prepared::Prepared,
@@ -3033,40 +3022,6 @@ impl SessionRuntime for Session {
         self.forget_origin();
         self.repair_pending_statement()?;
         self.execute_prepared_declared(stmt, args, declared)
-    }
-
-    /// Execute one compiler-port owned query program against this session's
-    /// pinned state. The engine owns admission, authorization hand-off,
-    /// transaction/statement frames, autocommit, deferred projection and
-    /// cursor lifetime; the SQL frontend only derives the rights snapshot and
-    /// access-plan authorization from the session's parser-aware rights model.
-    fn execute_compiled_program(
-        &mut self,
-        program: &Arc<trixdb_compiler_port::Program>,
-        args: &[Value],
-    ) -> Result<crate::prepared::Execution, DbError> {
-        self.repair_pending_statement()?;
-        let observer = SqlProgramObserver::new(
-            #[cfg(feature = "test-support")]
-            self.frontend.admission_recorder.clone(),
-        );
-        let authorization = CompiledProgramAuthorization {
-            rights: self.effective_rights(),
-            output: Arc::clone(&self.frontend.function_output),
-            live: self.engine.inner.catalog.pin(),
-        };
-        let request = trixdb_engine::CompiledProgramRequest {
-            engine: &self.engine,
-            program,
-            args,
-            authorization: &authorization,
-        };
-        self.core.execute_compiled_program(
-            &mut self.txn_manager,
-            &mut self.frontend.sequence_currval,
-            request,
-            &observer,
-        )
     }
 
     /// The repair-free interior of execute_prepared. `execute_many` drives
@@ -5356,3 +5311,31 @@ impl SessionRuntime for Session {
             },
         }))
     }}
+
+impl trixdb_engine::CompiledProgramFrontend for super::SqlFrontend {
+    type Authorization = CompiledProgramAuthorization;
+    type Observer = SqlProgramObserver;
+
+    fn compiled_program_authorization(&self, session: &Session) -> Self::Authorization {
+        CompiledProgramAuthorization {
+            rights: session.effective_rights(),
+            output: Arc::clone(&session.frontend.function_output),
+            live: session.engine.inner.catalog.pin(),
+        }
+    }
+
+    fn compiled_program_observer(&self) -> Self::Observer {
+        #[cfg(feature = "test-support")]
+        {
+            SqlProgramObserver::new(self.admission_recorder.clone())
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            SqlProgramObserver::new()
+        }
+    }
+
+    fn sequence_currval_mut(&mut self) -> &mut trixdb_executor::seqproj::SequenceCurrval {
+        &mut self.sequence_currval
+    }
+}

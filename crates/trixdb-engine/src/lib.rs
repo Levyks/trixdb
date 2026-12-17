@@ -45,7 +45,7 @@ pub use db_upgrade::{
 pub use dialect::fold_unquoted;
 pub use prepared::{Prepared, PreparedArtifacts, PreparedInner, StatementRef};
 pub use program::{
-    AdmissionObserver, CompiledProgramRequest, ProgramAuthorization,
+    AdmissionObserver, CompiledProgramFrontend, CompiledProgramRequest, ProgramAuthorization,
     SessionChangeAuthorization, stale_program_validity_error,
 };
 pub use session::{CancelSlotGuard, Session, SessionCore, SessionIdentity, TempRows};

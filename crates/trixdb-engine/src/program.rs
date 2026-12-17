@@ -19,7 +19,7 @@ use crate::engine::Engine;
 use trixdb_catalog::{commit_metadata_mutation, delete_namespace_in_txn, ensure_namespace_registered};
 use crate::prepared::object_version_matches;
 use crate::result::{ContextFingerprint, Execution, Outcome, SessionStatus};
-use crate::session::SessionCore;
+use crate::session::{Session, SessionCore};
 use crate::transaction::TransactionManager;
 
 /// Admission and completion observations from one compiled program execution.
@@ -68,6 +68,21 @@ pub trait ProgramAuthorization {
         cut: &CatalogState,
         program: &Program,
     ) -> Result<Arc<dyn PlanRights>, DbError>;
+}
+
+/// Frontend hooks for engine-owned compiled program execution. The engine
+/// builds the authorization decision and admission observer from the
+/// frontend's parser-aware rights snapshot, then owns the entire execution
+/// lifecycle on the engine `Session<F>`.
+pub trait CompiledProgramFrontend: Sized {
+    type Authorization: ProgramAuthorization;
+    type Observer: AdmissionObserver;
+
+    fn compiled_program_authorization(&self, session: &Session<Self>) -> Self::Authorization;
+
+    fn compiled_program_observer(&self) -> Self::Observer;
+
+    fn sequence_currval_mut(&mut self) -> &mut trixdb_executor::seqproj::SequenceCurrval;
 }
 
 /// One compiled program execution request. The frontend supplies the owned
@@ -594,6 +609,36 @@ impl SessionCore {
             observer.namespace_write();
         }
         Ok(())
+    }
+}
+
+impl<F: CompiledProgramFrontend> Session<F> {
+    /// Execute one compiler-port owned program against this session's pinned
+    /// state. The engine owns admission, transaction/statement frames,
+    /// autocommit, deferred projection, cursor lifetime and failure settlement;
+    /// the frontend supplies only the compiled program and authorization
+    /// decision through its frontend hooks.
+    pub fn execute_compiled_program(
+        &mut self,
+        program: &Arc<Program>,
+        args: &[Value],
+    ) -> Result<Execution, DbError> {
+        self.core
+            .repair_pending_statement(&mut self.txn_manager)?;
+        let authorization = self.frontend.compiled_program_authorization(self);
+        let observer = self.frontend.compiled_program_observer();
+        let request = CompiledProgramRequest {
+            engine: &self.engine,
+            program,
+            args,
+            authorization: &authorization,
+        };
+        self.core.execute_compiled_program(
+            &mut self.txn_manager,
+            self.frontend.sequence_currval_mut(),
+            request,
+            &observer,
+        )
     }
 }
 

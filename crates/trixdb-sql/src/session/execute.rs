@@ -740,7 +740,7 @@ pub(crate) fn statement_kind_name(statement: &Statement) -> &'static str {
 /// dispatch.
 /// Test-support admission observer adapted to the engine's compiled-program
 /// orchestration port.
-pub(crate) struct SqlProgramObserver {
+pub struct SqlProgramObserver {
     #[cfg(feature = "test-support")]
     recorder: Option<Arc<crate::session::AdmissionRecorder>>,
 }
@@ -797,7 +797,7 @@ impl trixdb_engine::AdmissionObserver for SqlProgramObserver {
 }
 
 /// Parser-aware rights snapshot for one compiled program execution.
-pub(super) struct CompiledProgramAuthorization {
+pub struct CompiledProgramAuthorization {
     pub(super) rights: crate::rights::EffectiveRights,
     pub(super) output: Arc<crate::rights::FunctionOutput>,
     pub(super) live: Arc<crate::catalog::CatalogState>,
