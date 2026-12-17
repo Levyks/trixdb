@@ -505,11 +505,13 @@ impl Drop for Session {
 #[async_trait]
 impl Conn for Session {
     fn caps(&self) -> Caps {
-        // JDBC separates prepare and execute; the driver prefetches rows
-        // with the execute and hides fetch boundaries (failures carry the
-        // count of rows delivered, which is all the harness can know).
+        // JDBC thin sends the parse with the execute, so a statement the
+        // server refuses to parse fails there and `prepareStatement` says
+        // nothing. The driver also prefetches rows with the execute and hides
+        // fetch boundaries (failures carry the count of rows delivered, which
+        // is all the harness can know).
         Caps {
-            prepare: true,
+            prepare: false,
             first_fetch: false,
             later_fetch: false,
             fetch_rows: None,

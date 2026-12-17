@@ -494,9 +494,7 @@ impl Alteration<'_> {
                 let rows = stored_rows(txn, &self.table)?;
                 self.refuse_nulls(&rows, &key)?;
                 let old = self.table.clone();
-                for slot in &key {
-                    self.table.columns[*slot].nullable = false;
-                }
+                self.require_key_columns(&key);
                 self.table.primary_key.clone_from(&key);
                 let index = index(
                     &self.table,
@@ -789,6 +787,7 @@ impl Alteration<'_> {
                 let mut rows = stored_rows(txn, &old)?;
                 remove_rows(txn, &old, &rows)?;
                 self.table.indexes[at].kind = IndexKind::Secondary;
+                self.release_key_columns();
                 let slot = rowid_slot(&mut self.table);
                 self.table.primary_key = vec![slot];
                 self.assign_rowids(&mut rows, slot)?;
@@ -819,9 +818,7 @@ impl Alteration<'_> {
                         values.truncate(slot);
                     }
                 }
-                for slot in &key {
-                    self.table.columns[*slot].nullable = false;
-                }
+                self.require_key_columns(&key);
                 self.table.primary_key = key;
                 self.table.indexes[at].kind = IndexKind::PrimaryAlias;
                 self.table.indexes[at].state = state;
@@ -930,6 +927,7 @@ impl Alteration<'_> {
         remove_rows(txn, &old, &rows)?;
         self.table.indexes.remove(at);
         if index.kind == IndexKind::PrimaryAlias {
+            self.release_key_columns();
             let slot = rowid_slot(&mut self.table);
             self.table.primary_key = vec![slot];
             self.assign_rowids(&mut rows, slot)?;
@@ -1260,6 +1258,20 @@ impl Alteration<'_> {
         Ok(())
     }
 
+    fn require_key_columns(&mut self, key: &[usize]) {
+        for slot in key {
+            self.table.columns[*slot].require_for_key();
+        }
+    }
+
+    /// The table loses its primary key, and with it what only the key required.
+    fn release_key_columns(&mut self) {
+        let declares = self.env.config.semantics().key_declares_not_null;
+        for slot in &self.table.primary_key {
+            self.table.columns[*slot].release_from_key(declares);
+        }
+    }
+
     fn modify_column(
         &mut self,
         txn: &mut Transaction,
@@ -1285,6 +1297,7 @@ impl Alteration<'_> {
                         return Err(DbError::Rule(Rule::ConstraintNullValues));
                     }
                     self.table.columns[slot].nullable = false;
+                    self.table.columns[slot].not_null_from_key = false;
                 }
                 ColumnEdit::Null => {
                     if self.table.primary_key.contains(&slot) {

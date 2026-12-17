@@ -22,11 +22,11 @@ pub use domain::{
     probe_domain_key,
 };
 pub use error::{
-    ConstraintAction, DbError, DefinitionFrame, DevelopmentRefusal, Diagnostic, Fault,
-    FaultContext, ForeignKeyRef, FunctionFault, IdentityFault, LengthUnit, MAX_DEFINITION_FRAMES,
-    NamedWindowFault, NotNullColumn, ObjectKind, Phase, RaisedCondition, RangeDomain,
-    ReferencedTarget, Retry, Rule, SequenceFault, Span, StaleReason, TemporalFault, UniqueKey,
-    Vendor, WindowFrameFault, WriteKind, definition_suffix,
+    ConstraintAction, DatetimeFault, DbError, DefinitionFrame, DevelopmentRefusal, Diagnostic,
+    Fault, FaultContext, ForeignKeyRef, FunctionFault, IdentityFault, LengthUnit,
+    MAX_DEFINITION_FRAMES, NamedWindowFault, NotNullColumn, ObjectKind, Phase, RaisedCondition,
+    RangeDomain, ReferencedTarget, Retry, Rule, SequenceFault, Span, StaleReason, TemporalFault,
+    UniqueKey, Vendor, WindowFrameFault, WriteKind, definition_suffix,
 };
 pub use partition::{IntervalUnit, PartitionId, PartitionMeta, PartitionSpec};
 pub use password::Password;
@@ -34,9 +34,11 @@ pub use txn_state::{
     ActiveCut, EventKind, IsolationLevel, Scope, ScopeId, StateKind, TransitionEffect,
     TransitionRow, TxnEvent, TxnState, transition_table,
 };
-pub use types::{ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, Value};
+pub use types::{
+    ColumnMeta, DEFAULT_TIMESTAMP_PRECISION, DataType, Row, TextKind, TextType, Value,
+};
 
-pub use number::{MAX_DIGITS, Number, NumberError, RoundingStrategy};
+pub use number::{MAX_DIGITS, MAX_PRECISION, Number, NumberError, RoundingStrategy, Wide};
 /// The exact decimal carried by `Value::Decimal`.
 pub type Decimal = Number;
 
