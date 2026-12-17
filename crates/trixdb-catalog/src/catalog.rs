@@ -620,6 +620,8 @@ pub enum ProgramUnitKind {
     PackageSpec,
     PackageBody,
     Trigger,
+    /// A scheduled event.
+    Event,
 }
 
 impl ProgramUnitKind {
@@ -630,6 +632,7 @@ impl ProgramUnitKind {
             Self::PackageSpec => 3,
             Self::PackageBody => 4,
             Self::Trigger => 5,
+            Self::Event => 6,
         }
     }
 
@@ -640,6 +643,7 @@ impl ProgramUnitKind {
             3 => Self::PackageSpec,
             4 => Self::PackageBody,
             5 => Self::Trigger,
+            6 => Self::Event,
             _ => return None,
         })
     }
@@ -652,6 +656,7 @@ impl ProgramUnitKind {
             Self::PackageSpec => "PACKAGE",
             Self::PackageBody => "PACKAGE BODY",
             Self::Trigger => "TRIGGER",
+            Self::Event => "EVENT",
         }
     }
 }
@@ -681,6 +686,8 @@ pub struct ProgramUnitDef {
     /// `INVALID` until it exists again.
     #[serde(default)]
     pub references: Vec<(String, String)>,
+    #[serde(default)]
+    pub attributes: crate::unit::UnitAttributes,
     /// The interpreter's compiled form of `source`.
     #[serde(skip)]
     pub compiled: crate::creation::CompiledSlot,

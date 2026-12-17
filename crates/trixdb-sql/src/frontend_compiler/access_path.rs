@@ -102,7 +102,6 @@ fn compile_block(
     Ok(CompiledQuery {
         recursion: logical.recursion.clone(),
         body: body.node,
-        locks: logical.locks,
         output_schema: logical.output_schema.clone(),
         sort,
         carry_input_for_order: logical.carry_input_for_order,
@@ -142,7 +141,7 @@ fn order_from_scan(
     let mut node = node;
     loop {
         match node {
-            Node::Project { input, .. } => node = input,
+            Node::Project { input, .. } | Node::LockRows { input, .. } => node = input,
             Node::Selection(selection) => {
                 if selection.has_rownum {
                     // A row-number filter depends on the order rows arrive in,
@@ -395,6 +394,16 @@ fn compile_node(
                     subqueries: subqueries.clone(),
                     has_rownum: *has_rownum,
                 })),
+                scan_ordering: child.scan_ordering,
+            }
+        }
+        LogicalPlan::LockRows { input, targets } => {
+            let child = compile_node(input, ctx, false)?;
+            Lowered {
+                node: Node::LockRows {
+                    input: Box::new(child.node),
+                    targets: targets.clone(),
+                },
                 scan_ordering: child.scan_ordering,
             }
         }

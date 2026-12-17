@@ -471,6 +471,10 @@ fn outcome_class(o: &Outcome) -> String {
         Outcome::Rows { rows, .. } => format!("rows({})", rows.len()),
         Outcome::Affected(n) => format!("affected({n})"),
         Outcome::Done => "done".into(),
+        Outcome::Results { sets, end } => {
+            let sets: Vec<String> = sets.iter().map(outcome_class).collect();
+            format!("results({};{})", sets.join(","), outcome_class(end))
+        }
         Outcome::Error { code, .. } => format!("error({code})"),
         Outcome::Fault { stage, .. } => format!("fault({})", stage.label()),
     }
@@ -478,6 +482,14 @@ fn outcome_class(o: &Outcome) -> String {
 
 pub fn describe(o: &Outcome, label: impl Fn(u32) -> String) -> String {
     match o {
+        Outcome::Results { sets, end } => {
+            let sets: Vec<String> = sets.iter().map(outcome_class).collect();
+            let end = match end.as_ref() {
+                Outcome::Error { code, message, .. } => format!("{}: {message}", label(*code)),
+                end => outcome_class(end),
+            };
+            format!("result sets [{}] ending in {end}", sets.join(", "))
+        }
         Outcome::Rows { rows, .. } => format!("{} rows", rows.len()),
         Outcome::Affected(n) => format!("{n} rows affected"),
         Outcome::Done => "success".into(),
@@ -615,6 +627,25 @@ pub fn compare_outcomes(
         return out;
     }
     match (want.outcome, got.outcome) {
+        (Outcome::Results { sets: ws, end: we }, Outcome::Results { sets: gs, end: ge })
+            if ws.len() == gs.len() =>
+        {
+            for (w, g) in ws
+                .iter()
+                .zip(gs)
+                .chain(std::iter::once((we.as_ref(), ge.as_ref())))
+            {
+                out.extend(compare_outcomes(
+                    order,
+                    dialect,
+                    OutcomeSide { outcome: w, ..want },
+                    OutcomeSide { outcome: g, ..got },
+                    strict,
+                    used,
+                    label,
+                ));
+            }
+        }
         (
             Outcome::Rows {
                 columns: wc,

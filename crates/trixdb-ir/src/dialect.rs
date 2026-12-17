@@ -44,6 +44,8 @@ pub struct DialectSemantics {
     pub folds_inferred_names: bool,
     /// `UPDATE` and `DELETE` take `ORDER BY` and `LIMIT`.
     pub ordered_dml: bool,
+    /// The victim of a deadlock loses its whole transaction, not the statement.
+    pub deadlock_ends_transaction: bool,
     /// A row limit clamps negative counts to zero, cuts fractions off and reads
     /// `NULL` as no rows, instead of refusing them.
     pub clamps_row_limit: bool,
@@ -84,6 +86,16 @@ pub struct DialectSemantics {
     pub extended_windows: bool,
     /// A named window may build on one defined after it.
     pub windows_refer_ahead: bool,
+    /// `FOR UPDATE OF` names columns, only table rows can be locked, and the
+    /// rows of an inline view count as those of its tables. Otherwise it names
+    /// tables, any query may lock what it reads, and an inline view keeps its
+    /// rows unlocked.
+    pub locks_by_column: bool,
+    /// Set operations convert columns of unrelated types to text.
+    pub set_operations_convert: bool,
+    /// Recursive `WITH` may drop duplicates and stop at a row limit, and runs
+    /// to a depth the session sets.
+    pub bounded_recursion: bool,
 }
 
 impl DialectSemantics {
@@ -118,6 +130,7 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     upper_cases_view_columns: true,
     folds_inferred_names: false,
     ordered_dml: false,
+    deadlock_ends_transaction: false,
     clamps_row_limit: true,
     sequential_assignment: false,
     counts_changed_rows: false,
@@ -137,6 +150,9 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     windows_need_order: true,
     extended_windows: true,
     windows_refer_ahead: false,
+    locks_by_column: true,
+    set_operations_convert: false,
+    bounded_recursion: false,
 };
 
 /// MySQL compile-time semantics, shared by the parser-free engine and the
@@ -147,7 +163,7 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     null_ordering_descending: NullPlacement::Last,
     unique_nulls: UniqueNulls::ExemptAnyNull,
     empty_string_as_null: false,
-    default_isolation: IsolationLevel::Snapshot,
+    default_isolation: IsolationLevel::RepeatableRead,
     date_values_are_date: false,
     variables: true,
     sequences: false,
@@ -159,6 +175,7 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     upper_cases_view_columns: false,
     folds_inferred_names: true,
     ordered_dml: true,
+    deadlock_ends_transaction: true,
     clamps_row_limit: false,
     sequential_assignment: true,
     counts_changed_rows: true,
@@ -178,6 +195,9 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     windows_need_order: false,
     extended_windows: false,
     windows_refer_ahead: true,
+    locks_by_column: false,
+    set_operations_convert: true,
+    bounded_recursion: true,
 };
 
 /// Semantics for `dialect`, without parser or frontend dispatch.

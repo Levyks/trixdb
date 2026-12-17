@@ -158,6 +158,11 @@ impl SequenceCurrval {
         self.generated_column = Some(column);
     }
 
+    /// The identity column the current row got a generated value in.
+    pub fn generated_column(&self) -> Option<usize> {
+        self.generated_column
+    }
+
     /// The current row was stored as `row`: report its keys. `identity` is the
     /// table's identity column, `auto` whether it is an `AUTO_INCREMENT` one.
     pub fn stored(

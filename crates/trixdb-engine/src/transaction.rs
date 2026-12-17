@@ -46,7 +46,20 @@ pub struct TransactionManager {
     pub stat_savepoints: Vec<(String, BTreeMap<u32, u64>)>,
     pub session_isolation: IsolationLevel,
     pub txn_isolation: Option<IsolationLevel>,
-    pub txn_read_only: bool,
+    /// The access mode chosen for this transaction; `None` takes the session's.
+    pub txn_read_only: Option<bool>,
+    pub session_read_only: bool,
+    /// What plain reads of a `REPEATABLE READ` transaction see.
+    pub read_view: Option<ReadView>,
+}
+
+/// The committed state plain reads of one transaction keep.
+#[derive(Clone)]
+pub struct ReadView {
+    txn: u64,
+    pub view: trixdb_storage::FrozenReadView,
+    pub catalog: Arc<CatalogState>,
+    pub generation: u64,
 }
 
 impl TransactionManager {
@@ -74,7 +87,34 @@ impl TransactionManager {
             stat_savepoints: Vec::new(),
             session_isolation,
             txn_isolation: None,
-            txn_read_only: false,
+            txn_read_only: None,
+            session_read_only: false,
+            read_view: None,
+        }
+    }
+
+    /// Whether the transaction may not change data.
+    pub fn read_only(&self) -> bool {
+        self.txn_read_only.unwrap_or(self.session_read_only)
+    }
+
+    /// The view the running transaction has taken, if it has.
+    pub fn current_read_view(&self) -> Option<&ReadView> {
+        let running = self.txn.as_ref()?.txn_id();
+        self.read_view.as_ref().filter(|view| view.txn == running)
+    }
+
+    /// Make what the transaction sees now the view of its plain reads.
+    pub fn take_read_view(&mut self) {
+        if self.current_read_view().is_none()
+            && let (Some(txn), Some(catalog)) = (&self.txn, &self.pinned_catalog)
+        {
+            self.read_view = Some(ReadView {
+                txn: txn.txn_id(),
+                view: trixdb_storage::FrozenReadView::capture(txn),
+                catalog: Arc::clone(catalog),
+                generation: self.txn_generation,
+            });
         }
     }
 
@@ -156,7 +196,7 @@ impl TransactionManager {
             .apply_event(TxnEvent::BeginExplicit {
                 scope_id: ScopeId(self.scope_seq),
                 isolation: self.effective_isolation(),
-                read_only: self.txn_read_only,
+                read_only: self.read_only(),
             })
             .map(|_| ())
     }
@@ -233,7 +273,8 @@ impl TransactionManager {
         self.stat_savepoints.clear();
         self.end_txn_scope();
         self.txn_isolation = None;
-        self.txn_read_only = false;
+        self.txn_read_only = None;
+        self.read_view = None;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }
@@ -260,7 +301,8 @@ impl TransactionManager {
         self.ddl_private_txn = false;
         self.batch_scope = None;
         self.txn_isolation = None;
-        self.txn_read_only = false;
+        self.txn_read_only = None;
+        self.read_view = None;
         if let Some(txn) = self.txn.take() {
             txn.rollback();
         }

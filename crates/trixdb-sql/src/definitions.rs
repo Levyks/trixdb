@@ -266,23 +266,15 @@ pub(crate) fn unit_is_valid(catalog: &CatalogState, unit: &Arc<ProgramUnitDef>) 
     }
     match unit.kind {
         ProgramUnitKind::Trigger => {
-            crate::trigger::header(unit, &crate::trigger_compiler::SqlTriggerCompiler).is_ok_and(
-                |trigger| {
-                    trigger
-                        .target(&unit.creation.schema)
-                        .is_some_and(|(schema, name)| {
-                            catalog.table(&schema, &name).is_some()
-                                || catalog.view(&schema, &name).is_some()
-                        })
-                },
-            )
+            crate::trigger::header(unit, &crate::stored::SqlTriggerCompiler).is_ok_and(|trigger| {
+                trigger
+                    .target(&unit.creation.schema)
+                    .is_some_and(|(schema, name)| {
+                        catalog.table(&schema, &name).is_some()
+                            || catalog.view(&schema, &name).is_some()
+                    })
+            })
         }
-        ProgramUnitKind::Procedure | ProgramUnitKind::Function => {
-            trixdb_dialect_oracle::plsql::compile_subprogram(unit).is_ok()
-        }
-        ProgramUnitKind::PackageBody => {
-            trixdb_dialect_oracle::plsql::compile_package_body(unit).is_ok()
-        }
-        ProgramUnitKind::PackageSpec => true,
+        _ => crate::stored::unit_compiles(unit),
     }
 }

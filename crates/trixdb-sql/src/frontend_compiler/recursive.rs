@@ -7,7 +7,13 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use sqlparser::ast::{Cte, Query, SetExpr, SetOperator, SetQuantifier};
-use trixdb_core::{ColumnMeta, DbError, Row, Rule};
+use trixdb_core::{ColumnMeta, DbError, Row, Rule, Value};
+use trixdb_executor::operators::DistinctRows;
+use trixdb_frontend_support::expr_bind::Binder;
+use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::spec::{FetchCount, RowLimit};
+
+use crate::dialect::BindConfigExt as _;
 
 use super::{
     CteRows, QueryColumnUsage, QueryProgram, ReadContext, analyze_query_column_usage, bind, drain,
@@ -19,26 +25,47 @@ use super::{
 /// recursions that grow without ever repeating.
 const ROW_LIMIT: usize = 1_000_000;
 
+/// How deep a bounded recursion runs when the session does not say.
+const DEFAULT_DEPTH: u64 = 1000;
+
+/// Drop the rows of `level` the recursion has produced before.
+fn keep_new(known: &mut DistinctRows, level: &mut Vec<Row>) -> Result<(), DbError> {
+    let mut kept = Vec::with_capacity(level.len());
+    for row in level.drain(..) {
+        if known.insert(&row.values)? {
+            kept.push(row);
+        }
+    }
+    *level = kept;
+    Ok(())
+}
+
 fn cycle() -> DbError {
     DbError::Rule(Rule::RecursiveCycle)
 }
 
-/// The branches of a `UNION ALL` tree, left to right.
-fn branches<'q>(body: &'q SetExpr, out: &mut Vec<&'q SetExpr>) -> Result<(), DbError> {
+/// The branches of a `UNION` tree, left to right, and whether one of the
+/// unions drops duplicates.
+fn branches<'q>(
+    body: &'q SetExpr,
+    may_drop: bool,
+    out: &mut Vec<&'q SetExpr>,
+) -> Result<bool, DbError> {
     match body {
         SetExpr::SetOperation {
             op: SetOperator::Union,
-            set_quantifier: SetQuantifier::All,
+            set_quantifier,
             left,
             right,
-        } => {
-            branches(left, out)?;
-            branches(right, out)
+        } if may_drop || matches!(set_quantifier, SetQuantifier::All) => {
+            let left = branches(left, may_drop, out)?;
+            let right = branches(right, may_drop, out)?;
+            Ok(left || right || !matches!(set_quantifier, SetQuantifier::All))
         }
         SetExpr::SetOperation { .. } => Err(DbError::Rule(Rule::RecursiveWithoutUnionAll)),
         other => {
             out.push(other);
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -109,6 +136,9 @@ pub(crate) struct RecursiveTable {
     anchors: Vec<Member>,
     recursive: Vec<Member>,
     outer_reach: usize,
+    /// Rows the result already has are dropped, and recurse no further.
+    distinct: bool,
+    limit: Option<RowLimit<BoundExpr>>,
 }
 
 impl std::fmt::Debug for RecursiveTable {
@@ -147,8 +177,9 @@ pub(super) fn compile(
 ) -> Result<(RecursiveTable, CteRows), DbError> {
     let dialect = ctx.config.dialect();
     let name = normalize_ident(&cte.alias.name, dialect);
+    let bounded = ctx.config.semantics().bounded_recursion;
     if cte.query.order_by.is_some()
-        || cte.query.limit_clause.is_some()
+        || (cte.query.limit_clause.is_some() && !bounded)
         || cte.query.fetch.is_some()
         || cte.query.with.is_some()
     {
@@ -157,7 +188,7 @@ pub(super) fn compile(
         ));
     }
     let mut all = Vec::new();
-    branches(&cte.query.body, &mut all)?;
+    let distinct = branches(&cte.query.body, bounded, &mut all)?;
     let (recursive, anchors): (Vec<_>, Vec<_>) = all.into_iter().partition(|branch| {
         sqlparser::ast::visit_relations(*branch, |relation| {
             let found = relation.0.len() == 1
@@ -177,6 +208,7 @@ pub(super) fn compile(
     }
     let branch_query = |branch: &SetExpr| Query {
         body: Box::new(branch.clone()),
+        limit_clause: None,
         ..cte.query.as_ref().clone()
     };
     let mut table = RecursiveTable {
@@ -185,6 +217,17 @@ pub(super) fn compile(
         anchors: Vec::with_capacity(anchors.len()),
         recursive: Vec::with_capacity(recursive.len()),
         outer_reach: 0,
+        distinct,
+        limit: {
+            let mut binder = Binder::new(ctx.binds, ctx.config, ctx.config.frontend(), ctx.layout);
+            binder.defer_binds = true;
+            binder.capture_bind_slots = true;
+            bind::bind_row_limit(
+                &cte.query,
+                &mut binder,
+                ctx.config.semantics().clamps_row_limit,
+            )?
+        },
     };
     for branch in anchors {
         let (member, columns, outer_reach) =
@@ -230,21 +273,55 @@ pub(super) fn materialize(
     visible: &[CteRows],
     ctx: &ReadContext<'_, '_>,
 ) -> Result<CteRows, DbError> {
+    let bounded = ctx.config.semantics().bounded_recursion;
+    let frame = super::program::frame_of(ctx);
+    let empty = Row::new(Vec::new());
+    let window = table
+        .limit
+        .as_ref()
+        .map(|limit| limit.resolve(|operand| frame.expr(operand)?.eval(&empty)))
+        .transpose()?;
+    let count = match window.as_ref().and_then(|window| window.count.as_ref()) {
+        Some(FetchCount::Rows(count)) => Some(*count),
+        _ => None,
+    };
+    let offset = window.as_ref().map_or(0, |window| window.offset);
+    let wanted = count.map(|count| offset.saturating_add(count));
+    let depth = if bounded {
+        match ctx.config.system_variable("cte_max_recursion_depth") {
+            Ok(Value::Int64(depth)) => u64::try_from(depth).unwrap_or(0),
+            _ => DEFAULT_DEPTH,
+        }
+    } else {
+        u64::MAX
+    };
+
+    let mut known = table.distinct.then(|| DistinctRows::new(&table.columns));
     let mut level: Vec<Row> = Vec::new();
     for member in &table.anchors {
         level.extend(member.rows(&ctx.with_cte_rows(visible))?);
+    }
+    if let Some(known) = &mut known {
+        keep_new(known, &mut level)?;
     }
     let mut tables = visible.to_vec();
     tables.push(table.holding(Vec::new()));
     let working = tables.len() - 1;
     let mut result = level.clone();
     let mut seen = std::collections::HashSet::new();
-    while !level.is_empty() {
+    let mut steps = 0u64;
+    while !level.is_empty() && wanted.is_none_or(|wanted| (result.len() as u64) < wanted) {
         ctx.cancel.check()?;
-        let mut signature = std::hash::DefaultHasher::new();
-        format!("{level:?}").hash(&mut signature);
-        if !seen.insert(signature.finish()) {
-            return Err(cycle());
+        steps += 1;
+        if steps > depth {
+            return Err(DbError::Rule(Rule::RecursionTooDeep(steps)));
+        }
+        if !bounded {
+            let mut signature = std::hash::DefaultHasher::new();
+            format!("{level:?}").hash(&mut signature);
+            if !seen.insert(signature.finish()) {
+                return Err(cycle());
+            }
         }
         tables[working].rows = Arc::new(level);
         level = Vec::new();
@@ -254,7 +331,18 @@ pub(super) fn materialize(
                 return Err(cycle());
             }
         }
+        if let Some(known) = &mut known {
+            keep_new(known, &mut level)?;
+        }
         result.extend_from_slice(&level);
+    }
+    if window.is_some() {
+        let rows = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+        result = result
+            .into_iter()
+            .skip(rows(offset))
+            .take(count.map_or(usize::MAX, rows))
+            .collect();
     }
     Ok(table.holding(result))
 }

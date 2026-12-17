@@ -34,6 +34,8 @@ pub struct SchemaEnv<'a> {
     pub unique_build_budget: usize,
 }
 
+pub(crate) use objects::move_triggers;
+
 /// The outcome of one schema command.
 #[derive(Debug, Default)]
 pub struct SchemaReceipt {
@@ -109,8 +111,13 @@ pub fn execute(
             if_exists,
             name,
         } => objects::drop_synonym(txn, catalog, *public, *if_exists, name)?,
-        SchemaCommand::DropProgramUnit { kind, target } => {
+        SchemaCommand::DropProgramUnit {
+            kind,
+            target,
+            reordered,
+        } => {
             objects::drop_program_unit(txn, catalog, *kind, target)?;
+            objects::reorder_units(txn, catalog, &target.schema, *kind, reordered)?;
         }
         SchemaCommand::CommentOnTable { target, comment } => {
             objects::comment_on_table(txn, catalog, target, comment)?;

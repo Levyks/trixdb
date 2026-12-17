@@ -32,12 +32,12 @@ use trixdb_ir::{Scope, ScopeColumn};
 use super::map_bound_children;
 use super::{
     LogicalPlan, LogicalQuery, LogicalSubqueryBatch, LogicalViewScan, QueryColumnUsage,
-    ReadContext, analyze_query_column_usage, needed_columns_for_table,
+    ReadContext, RowLock, analyze_query_column_usage, needed_columns_for_table,
     output_reachability_for_table,
 };
 use trixdb_planner::logical::{
-    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalRightJoinCandidate, LogicalSysRelScan,
-    LogicalTableScan, RowLockWait,
+    ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalLockTarget, LogicalRightJoinCandidate,
+    LogicalSysRelScan, LogicalTableScan, RowLockWait,
 };
 
 struct BoundRelation {
@@ -168,7 +168,7 @@ fn bind_query_typed<'t>(
     let query = &*pin_headings(query, ctx);
     let query = &*super::rewrite::lower_query(query, ctx.config.dialect())?;
     let query = &*ctx.config.frontend().lower_query(query, ctx)?;
-    let query = &*trixdb_dialect_oracle::routine::lower_query(
+    let query = &*crate::routine::lower_query(
         query,
         ctx.catalog,
         ctx.config.dialect(),
@@ -180,21 +180,25 @@ fn bind_query_typed<'t>(
             "FOR XML/JSON and pipe operators are not supported".into(),
         ));
     }
-    // A `WAIT n` clause is not part of the syntax tree; lowering applies it
-    // from the executing statement.
-    let locks = query.locks.first().map(|lock| LogicalLockSpec {
-        exclusive: matches!(lock.lock_type, sqlparser::ast::LockType::Update),
-        wait: match lock.nonblock {
-            Some(sqlparser::ast::NonBlock::Nowait) => RowLockWait::NoWait,
-            Some(sqlparser::ast::NonBlock::SkipLocked) => RowLockWait::SkipLocked,
-            None => RowLockWait::Wait(std::time::Duration::from_secs(5)),
-        },
-    });
+    let written = row_locks(query, ctx)?;
+    let locked;
+    let locked_usage;
+    let (ctx, column_usage) = if written.is_empty() {
+        (ctx, column_usage)
+    } else {
+        // The key that finds a row again may be a column nothing else reads.
+        locked_usage = QueryColumnUsage {
+            all_columns: true,
+            ..column_usage.clone()
+        };
+        locked = ctx.with_row_locks(&written);
+        (&locked, &locked_usage)
+    };
     // A parenthesised query block is that block; clauses written outside the
     // parentheses apply to it.
     if let SetExpr::Query(inner) = query.body.as_ref()
         && query.with.is_none()
-        && locks.is_none()
+        && query.locks.is_empty()
     {
         let outer_bare =
             query.order_by.is_none() && query.limit_clause.is_none() && query.fetch.is_none();
@@ -239,6 +243,9 @@ fn bind_query_typed<'t>(
         return Ok(Some((bound, null_columns)));
     }
     let is_set_operation = matches!(query.body.as_ref(), SetExpr::SetOperation { .. });
+    if is_set_operation && !ctx.row_locks.is_empty() && ctx.config.semantics().locks_by_column {
+        return Err(locking_read(ctx));
+    }
     if !is_set_operation && !matches!(query.body.as_ref(), SetExpr::Select(_)) {
         return Err(DbError::Unsupported(
             "only SELECT and set-operation query bodies are supported".into(),
@@ -407,7 +414,6 @@ fn bind_query_typed<'t>(
             row_limit,
             deferred_projection: bound.deferred_projection,
             outer_reach: binder.outer_reach,
-            locks,
         },
         untyped_null_columns,
     )))
@@ -533,6 +539,136 @@ fn computed_order_keys<'q>(
     Ok((Cow::Owned(query), hidden))
 }
 
+/// The locking clauses of `query`.
+fn row_locks(query: &Query, ctx: &ReadContext<'_, '_>) -> Result<Vec<RowLock>, DbError> {
+    query
+        .locks
+        .iter()
+        .map(|lock| {
+            Ok(RowLock {
+                of: lock
+                    .of
+                    .as_ref()
+                    .map(|name| ctx.config.object_name_parts(name))
+                    .transpose()?,
+                spec: LogicalLockSpec {
+                    exclusive: matches!(lock.lock_type, sqlparser::ast::LockType::Update),
+                    // A `WAIT n` clause is not part of the syntax tree; lowering
+                    // applies it from the executing statement.
+                    wait: match lock.nonblock {
+                        Some(sqlparser::ast::NonBlock::Nowait) => RowLockWait::NoWait,
+                        Some(sqlparser::ast::NonBlock::SkipLocked) => RowLockWait::SkipLocked,
+                        None => RowLockWait::Wait(std::time::Duration::from_secs(5)),
+                    },
+                },
+            })
+        })
+        .collect()
+}
+
+fn locking_read(ctx: &ReadContext<'_, '_>) -> DbError {
+    DbError::Rule(trixdb_core::Rule::LockingRead {
+        in_view: !ctx.view_path.is_empty(),
+    })
+}
+
+/// The clause that locks the rows of the view or inline view `qualifier`.
+fn lock_of_view(qualifier: &str, ctx: &ReadContext<'_, '_>) -> Option<RowLock> {
+    ctx.row_locks
+        .iter()
+        .find(|lock| match &lock.of {
+            None => true,
+            // An unqualified column may be the view's.
+            Some(name) if ctx.config.semantics().locks_by_column => {
+                name.len() < 2 || name[name.len() - 2] == qualifier
+            }
+            Some(name) => name.last().is_some_and(|name| name == qualifier),
+        })
+        .map(|lock| RowLock {
+            of: None,
+            spec: lock.spec,
+        })
+}
+
+/// The base tables of one query block, with the names their columns carry.
+fn base_tables<'p>(plan: &'p LogicalPlan, out: &mut Vec<(&'p str, &'p std::sync::Arc<TableDef>)>) {
+    match plan {
+        LogicalPlan::TableScan(scan) => out.push((&scan.qualifier, &scan.table)),
+        LogicalPlan::Join { left, right, .. } => {
+            base_tables(left, out);
+            base_tables(right, out);
+        }
+        LogicalPlan::Lateral { left: input, .. }
+        | LogicalPlan::ConnectBy { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Selection { input, .. } => base_tables(input, out),
+        _ => {}
+    }
+}
+
+/// The table rows the locking clauses of this block hold for each input row.
+fn lock_targets(
+    relation: &BoundRelation,
+    ctx: &ReadContext<'_, '_>,
+) -> Result<Vec<LogicalLockTarget>, DbError> {
+    use trixdb_core::Rule;
+    let columns = &relation.scope.columns;
+    let mut tables = Vec::new();
+    base_tables(&relation.plan, &mut tables);
+    let mut targets = Vec::new();
+    let mut named: Vec<String> = Vec::new();
+    for lock in ctx.row_locks {
+        let only = match &lock.of {
+            None => None,
+            Some(name) if ctx.config.semantics().locks_by_column => {
+                let (column, qualifier) = name
+                    .split_last()
+                    .ok_or_else(|| DbError::Internal("empty name after OF".into()))?;
+                let index = relation
+                    .scope
+                    .resolve(qualifier.last().map(String::as_str), column)?;
+                columns[index].qualifier.clone()
+            }
+            Some(name) => {
+                let name = name.last().cloned().unwrap_or_default();
+                if !columns
+                    .iter()
+                    .any(|column| column.qualifier.as_ref() == Some(&name))
+                {
+                    return Err(DbError::Rule(Rule::LockTableUnknown(name)));
+                }
+                if named.contains(&name) {
+                    return Err(DbError::Rule(Rule::LockTableRepeated(name)));
+                }
+                named.push(name.clone());
+                Some(name)
+            }
+        };
+        for (qualifier, table) in &tables {
+            if only.as_ref().is_some_and(|only| only != qualifier) {
+                continue;
+            }
+            let positions: Vec<usize> = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| column.qualifier.as_deref() == Some(*qualifier))
+                .map(|(index, _)| index)
+                .collect();
+            if positions.len() != table.columns.len() {
+                return Err(DbError::Internal(format!(
+                    "the columns of {qualifier} are not all in the joined row"
+                )));
+            }
+            targets.push(LogicalLockTarget {
+                table: std::sync::Arc::clone(table),
+                columns: positions,
+                spec: lock.spec,
+            });
+        }
+    }
+    Ok(targets)
+}
+
 fn rebase_order_key(
     expr: BoundExpr,
     projection: &[BoundExpr],
@@ -639,6 +775,44 @@ fn bind_order_expr(
     }
 }
 
+/// A branch of a set operation whose columns become text where the operation
+/// made them text. Writing a value out takes its own type, which the operation
+/// no longer has; what is left in `targets` it converts itself.
+fn with_text_columns(
+    plan: LogicalPlan,
+    schema: &[ColumnMeta],
+    targets: &mut [Option<DataType>],
+) -> LogicalPlan {
+    let is_text = |data_type: &DataType| matches!(data_type, DataType::Varchar { .. });
+    let mut converts = false;
+    let mut physical_schema = schema.to_vec();
+    let exprs = schema
+        .iter()
+        .zip(targets)
+        .enumerate()
+        .map(|(index, (column, target))| {
+            let read = BoundExpr::column(index, column.data_type.clone(), String::new());
+            if is_text(&column.data_type) || !target.as_ref().is_some_and(is_text) {
+                return read;
+            }
+            converts = true;
+            let text = target.take().expect("checked above");
+            physical_schema[index].data_type = text.clone();
+            BoundExpr::cast(read, text)
+        })
+        .collect();
+    if !converts {
+        return plan;
+    }
+    LogicalPlan::Project {
+        input: Box::new(plan),
+        exprs,
+        subqueries: None,
+        physical_schema,
+        carry_input_for_order: false,
+    }
+}
+
 /// Whether a FROM item names a materialized recursive `WITH` entry, which
 /// has no table scan to own the selection.
 fn names_cte_rows(relation: &TableFactor, ctx: &ReadContext<'_, '_>) -> bool {
@@ -657,7 +831,7 @@ fn names_cte_rows(relation: &TableFactor, ctx: &ReadContext<'_, '_>) -> bool {
 /// The row limiting clause of a query block. An operand that is a constant is
 /// checked here, so that preparing the statement reports it; a parameter is
 /// read by each execution.
-fn bind_row_limit(
+pub(super) fn bind_row_limit(
     query: &Query,
     binder: &mut Binder<'_>,
     clamped: bool,
@@ -721,6 +895,7 @@ fn unify_branch_type(
     right: &DataType,
     left_null: bool,
     right_null: bool,
+    converts: bool,
 ) -> Result<(DataType, bool, bool), DbError> {
     use trixdb_core::DataType as T;
     if left_null && right_null {
@@ -765,6 +940,10 @@ fn unify_branch_type(
             T::Varchar { max_len }
         }
         (T::Bytes, T::Blob) | (T::Blob, T::Bytes) => T::Blob,
+        (a, b) if a.is_temporal() && b.is_temporal() => T::Timestamp {
+            precision: trixdb_core::DEFAULT_TIMESTAMP_PRECISION,
+        },
+        _ if converts => T::Varchar { max_len: None },
         _ => {
             return Err(DbError::SetOperationTypeMismatch {
                 left: format!("{left:?}"),
@@ -868,14 +1047,11 @@ fn bind_set_operation_body<'t>(
             )));
         }
     }
-    if matches!(set_quantifier, SetQuantifier::All) && !matches!(op, SetOperator::Union) {
-        return Err(DbError::Unsupported(
-            "ALL quantifier is only valid for UNION in Oracle".into(),
-        ));
-    }
 
+    // A locking clause after a set operation belongs to its last branch.
+    let unlocked = ctx.with_row_locks(&[]);
     let Some((left_plan, left_schema, left_nulls)) =
-        bind_set_branch(left, ctx, binder, column_usage)?
+        bind_set_branch(left, &unlocked, binder, column_usage)?
     else {
         return Ok(None);
     };
@@ -898,8 +1074,13 @@ fn bind_set_operation_body<'t>(
     for (index, (l, r)) in left_schema.iter().zip(&right_schema).enumerate() {
         let left_null = left_nulls.get(index).copied().unwrap_or(false);
         let right_null = right_nulls.get(index).copied().unwrap_or(false);
-        let (unified, lc, rc) =
-            unify_branch_type(&l.data_type, &r.data_type, left_null, right_null)?;
+        let (unified, lc, rc) = unify_branch_type(
+            &l.data_type,
+            &r.data_type,
+            left_null,
+            right_null,
+            ctx.config.semantics().set_operations_convert,
+        )?;
         left_targets.push((lc && !left_null).then_some(unified.clone()));
         right_targets.push((rc && !right_null).then_some(unified.clone()));
         unified_types.push(unified);
@@ -932,6 +1113,8 @@ fn bind_set_operation_body<'t>(
             None
         }
     };
+    let left_plan = with_text_columns(left_plan, &left_schema, &mut left_targets);
+    let right_plan = with_text_columns(right_plan, &right_schema, &mut right_targets);
     let left_coercions = to_coerced(left_targets);
     let right_coercions = to_coerced(right_targets);
 
@@ -959,7 +1142,11 @@ fn bind_set_operation_body<'t>(
         SetOperator::Intersect => LogicalPlan::SetOp {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
-            op: trixdb_ir::spec::SetOperator::Intersect,
+            op: if distinct_default {
+                trixdb_ir::spec::SetOperator::Intersect
+            } else {
+                trixdb_ir::spec::SetOperator::IntersectAll
+            },
             left_coercions,
             right_coercions,
             output_schema: output_schema.clone(),
@@ -967,7 +1154,11 @@ fn bind_set_operation_body<'t>(
         SetOperator::Except | SetOperator::Minus => LogicalPlan::SetOp {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
-            op: trixdb_ir::spec::SetOperator::Except,
+            op: if distinct_default {
+                trixdb_ir::spec::SetOperator::Except
+            } else {
+                trixdb_ir::spec::SetOperator::ExceptAll
+            },
             left_coercions,
             right_coercions,
             output_schema: output_schema.clone(),
@@ -1045,7 +1236,15 @@ fn bind_select<'t>(
     } else {
         let mut bound: Option<BoundRelation> = None;
         for table_with_joins in &select.from {
+            // A lateral body reads the items written before it, so it joins
+            // them instead of its own list item alone.
+            let before = if reads_sideways(table_with_joins) {
+                bound.take()
+            } else {
+                None
+            };
             let Some(one) = bind_table_with_joins(
+                before,
                 table_with_joins,
                 ctx,
                 binder,
@@ -1130,6 +1329,15 @@ fn bind_select<'t>(
 
     let input_scope = relation.scope.clone();
     let input_width = input_scope.columns.len();
+    if !ctx.row_locks.is_empty() {
+        let targets = lock_targets(&relation, ctx)?;
+        if !targets.is_empty() {
+            relation.plan = LogicalPlan::LockRows {
+                input: Box::new(relation.plan),
+                targets,
+            };
+        }
+    }
     let group_exprs = match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) => {
             if !modifiers.is_empty() {
@@ -1188,6 +1396,12 @@ fn bind_select<'t>(
     let mut input_scope = input_scope;
     let rule = ctx.config.semantics().nullability;
     let grouped = has_aggregates;
+    if !ctx.row_locks.is_empty()
+        && ctx.config.semantics().locks_by_column
+        && (grouped || select.distinct.is_some())
+    {
+        return Err(locking_read(ctx));
+    }
     if grouped
         && group_exprs.is_empty()
         && ctx.config.semantics().grouped_list_subqueries
@@ -2585,7 +2799,25 @@ fn bind_right_join_candidate(
     }
 }
 
+fn is_lateral(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::Derived { lateral: true, .. })
+}
+
+/// Whether a FROM item has a lateral body that can be joined to what precedes
+/// the item. A RIGHT or FULL join keeps the item apart.
+fn reads_sideways(table: &sqlparser::ast::TableWithJoins) -> bool {
+    (is_lateral(&table.relation) || table.joins.iter().any(|join| is_lateral(&join.relation)))
+        && !table.joins.iter().any(|join| {
+            matches!(
+                join.join_operator,
+                JoinOperator::Right(_) | JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_)
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn bind_table_with_joins<'t>(
+    before: Option<BoundRelation>,
     table: &sqlparser::ast::TableWithJoins,
     ctx: &ReadContext<'_, 't>,
     binder: &mut Binder<'_>,
@@ -2594,6 +2826,7 @@ fn bind_table_with_joins<'t>(
     column_usage: &QueryColumnUsage,
 ) -> Result<Option<BoundRelation>, DbError> {
     if !mode.below_hierarchy
+        && before.is_none()
         && let Some(plan) = join_order_plan(table, selection, ctx)
     {
         return bind_table_with_joins_ordered(
@@ -2614,18 +2847,43 @@ fn bind_table_with_joins<'t>(
             )
         })
     });
-    let Some(mut left) = bind_table_factor(
-        &table.relation,
-        ctx,
-        binder,
-        scan_selection,
-        mode,
-        column_usage,
-    )?
-    else {
-        return Ok(None);
-    };
     let no_constraint = JoinConstraint::None;
+    let mut left = match (before, &table.relation) {
+        (
+            Some(before),
+            TableFactor::Derived {
+                lateral: true,
+                subquery,
+                alias,
+                ..
+            },
+        ) => {
+            let Some(joined) = bind_lateral_join(
+                before,
+                subquery,
+                alias.as_ref(),
+                JoinType::Cross,
+                &no_constraint,
+                ctx,
+                binder,
+            )?
+            else {
+                return Ok(None);
+            };
+            joined
+        }
+        (before, relation) => {
+            let Some(first) =
+                bind_table_factor(relation, ctx, binder, scan_selection, mode, column_usage)?
+            else {
+                return Ok(None);
+            };
+            match before {
+                Some(before) => cross_join_relation(before, first),
+                None => first,
+            }
+        }
+    };
     for join in &table.joins {
         let (join_type, constraint) = match &join.join_operator {
             JoinOperator::CrossApply => (JoinType::Cross, &no_constraint),
@@ -2647,12 +2905,18 @@ fn bind_table_with_joins<'t>(
                 )));
             }
         };
+        // The right side of APPLY reads the left without saying LATERAL.
+        let applied = matches!(
+            join.join_operator,
+            JoinOperator::CrossApply | JoinOperator::OuterApply
+        );
         if let TableFactor::Derived {
-            lateral: true,
+            lateral,
             subquery,
             alias,
             ..
         } = &join.relation
+            && (*lateral || applied)
         {
             let Some(joined) = bind_lateral_join(
                 left,
@@ -2945,6 +3209,7 @@ fn build_using_predicate(
 fn invalid_view_error(view: &ViewDef, error: DbError) -> DbError {
     match error {
         DbError::InvalidObject(_)
+        | DbError::Rule(trixdb_core::Rule::LockingRead { .. })
         | DbError::Storage(_)
         | DbError::Internal(_)
         | DbError::SerializationConflict
@@ -3091,22 +3356,21 @@ fn bind_table_factor<'t>(
         return bind_table_factor(&derived, ctx, binder, selection, mode, column_usage);
     }
     if let TableFactor::Derived {
-        subquery,
-        alias,
-        lateral,
-        ..
+        subquery, alias, ..
     } = factor
     {
-        if *lateral {
-            return Err(DbError::Unsupported(
-                "LATERAL is only supported as the right side of a join".into(),
-            ));
-        }
         let qualifier = alias
             .as_ref()
             .map(|alias| normalize_ident(&alias.name, ctx.config.dialect()));
-        let usage = analyze_query_column_usage(subquery, ctx.config.dialect());
-        let Some(inner) = bind_query_impl(subquery, ctx, &usage, binder.defer_binds)? else {
+        let mut usage = analyze_query_column_usage(subquery, ctx.config.dialect());
+        let row_lock = qualifier
+            .as_deref()
+            .or(Some(""))
+            .filter(|_| ctx.config.semantics().locks_by_column)
+            .and_then(|qualifier| lock_of_view(qualifier, ctx));
+        usage.all_columns |= row_lock.is_some();
+        let inner_ctx = ctx.with_row_locks(row_lock.as_slice());
+        let Some(inner) = bind_query_impl(subquery, &inner_ctx, &usage, binder.defer_binds)? else {
             binder.template_uncacheable = true;
             return Ok(None);
         };
@@ -3286,6 +3550,7 @@ fn bind_table_factor<'t>(
                 view.qualified_name()
             )));
         };
+        let row_lock = lock_of_view(&qualifier, ctx);
         let mut view_path = ctx.view_path.to_vec();
         view_path.push(key);
         let child_ctx = ReadContext {
@@ -3306,6 +3571,7 @@ fn bind_table_factor<'t>(
             catalog_pin: ctx.catalog_pin.clone(),
             pending_stat_churn: ctx.pending_stat_churn,
             for_update: None,
+            row_locks: row_lock.as_slice(),
             cte_rows: &[],
             // A view runs with its owner's rights: stored functions in its
             // body need EXECUTE for the owner, not for the caller.
@@ -3318,7 +3584,8 @@ fn bind_table_factor<'t>(
             virtual_relation: ctx.virtual_relation,
             subquery_runner: ctx.subquery_runner,
         };
-        let view_usage = analyze_query_column_usage(query, child_ctx.config.dialect());
+        let mut view_usage = analyze_query_column_usage(query, child_ctx.config.dialect());
+        view_usage.all_columns |= !child_ctx.row_locks.is_empty();
         let Some(inner) = bind_query_impl(query, &child_ctx, &view_usage, binder.defer_binds)
             .map_err(|error| {
                 // Every kind of failure names the view it came out of.
@@ -3652,7 +3919,7 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
     let mentions_with = sqlparser::ast::Visit::visit(query, &mut FindWith).is_break();
     if !mentions_rowid
         && !mentions_with
-        && !trixdb_dialect_oracle::routine::mentions_stored_function(
+        && !crate::routine::mentions_stored_function(
             query,
             ctx.catalog,
             ctx.config.dialect(),

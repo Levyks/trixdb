@@ -10,7 +10,8 @@ use trixdb_catalog::{
     persist_table_extras, read_column_comment,
 };
 use trixdb_compiler_port::schema::{
-    AlterOperation, AlterTable, ColumnChange, ColumnEdit, NewObject, TableColumn, TableConstraint,
+    AlterOperation, AlterTable, ColumnChange, ColumnEdit, ColumnPosition, ColumnRedefinition,
+    NewObject, TableColumn, TableConstraint,
 };
 use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
 use trixdb_core::{ConstraintAction, ConstraintState, DbError, ReferencedTarget, Row, Rule, Value};
@@ -23,7 +24,8 @@ use trixdb_rowstore::values::coerce_column;
 use trixdb_storage::{Transaction, key_codec};
 
 use super::index::{
-    build_index, clear_index, fill_generated, insert_position, next_index_id, shift_slots,
+    build_index, clear_index, fill_generated, insert_position, next_index_id, remap_slots,
+    shift_slots,
 };
 use super::table::{
     column_def, constraint_name, create_identity, define_check, define_foreign_key, has_constraint,
@@ -74,6 +76,8 @@ impl Alteration<'_> {
                 column,
                 constraints,
                 if_not_exists,
+                position,
+                implicit_default,
             } => {
                 if visible_column(&self.table, &column.name).is_ok() {
                     if *if_not_exists {
@@ -81,11 +85,13 @@ impl Alteration<'_> {
                     }
                     return Err(DbError::ColumnAlreadyExists(column.name.clone()));
                 }
-                self.add_column(txn, column)?;
+                self.add_column(txn, column, position.as_ref(), *implicit_default)?;
                 constraints
                     .iter()
                     .try_for_each(|constraint| self.add_constraint(txn, constraint))
             }
+            AlterOperation::RedefineColumn(redefinition) => self.redefine_column(txn, redefinition),
+            AlterOperation::DropIndex(name) => self.drop_index(txn, name),
             AlterOperation::AddConstraint(constraint) => self.add_constraint(txn, constraint),
             AlterOperation::DropColumns {
                 names,
@@ -130,7 +136,174 @@ impl Alteration<'_> {
         }
     }
 
-    fn add_column(&mut self, txn: &mut Transaction, column: &TableColumn) -> Result<(), DbError> {
+    /// The slot a column at `position` gets, counted without the column `moving`.
+    fn slot_at(
+        &self,
+        position: Option<&ColumnPosition>,
+        moving: Option<usize>,
+    ) -> Result<usize, DbError> {
+        let end = insert_position(&self.table) - usize::from(moving.is_some());
+        Ok(match position {
+            None => end,
+            Some(ColumnPosition::First) => 0,
+            Some(ColumnPosition::After(name)) => {
+                let slot = visible_column(&self.table, name)?;
+                slot + usize::from(moving.is_none_or(|from| from > slot))
+            }
+        })
+    }
+
+    /// Put the column in `from` at `to`, in the definition and in every row.
+    fn move_column(
+        &mut self,
+        txn: &mut Transaction,
+        from: usize,
+        to: usize,
+    ) -> Result<(), DbError> {
+        if from == to {
+            return Ok(());
+        }
+        let old = self.table.clone();
+        let column = self.table.columns.remove(from);
+        self.table.columns.insert(to, column);
+        let moved = |slot: usize| {
+            if slot == from {
+                to
+            } else {
+                let closed = slot - usize::from(slot > from);
+                closed + usize::from(closed >= to)
+            }
+        };
+        remap_slots(&mut self.table, moved);
+        let map: Vec<Option<usize>> = (0..old.columns.len())
+            .map(|slot| Some(moved(slot)))
+            .collect();
+        self.remap_references(txn, &old, &map, false)?;
+        for (partition, key, mut values) in stored_rows(txn, &old)? {
+            let value = values.remove(from);
+            values.insert(to, value);
+            rewrite_visible_payload(txn, &self.table, partition, key, &values)?;
+        }
+        Ok(())
+    }
+
+    fn redefine_column(
+        &mut self,
+        txn: &mut Transaction,
+        redefinition: &ColumnRedefinition,
+    ) -> Result<(), DbError> {
+        let change = &redefinition.change;
+        let slot = visible_column(&self.table, &change.name)?;
+        let extras = self.extras.columns.get(&change.name);
+        if extras.is_some_and(|extras| extras.generated_expr_sql.is_some()) {
+            return Err(DbError::Unsupported("redefining a generated column".into()));
+        }
+        let identity = extras.is_some_and(|extras| extras.identity.is_some());
+        if identity != redefinition.auto_increment {
+            return Err(DbError::Unsupported(
+                "adding or removing AUTO_INCREMENT on an existing column".into(),
+            ));
+        }
+        if let Some(data_type) = &change.data_type {
+            self.change_type(
+                txn,
+                slot,
+                data_type.clone(),
+                change.declared_type.clone(),
+                true,
+            )?;
+        }
+        let says = |edit: fn(&ColumnEdit) -> bool| change.edits.iter().any(edit);
+        let key = self.table.primary_key.contains(&slot);
+        let mut edits = Vec::new();
+        if says(|edit| matches!(edit, ColumnEdit::NotNull)) {
+            edits.push(ColumnEdit::NotNull);
+        } else if !key || says(|edit| matches!(edit, ColumnEdit::Null)) {
+            // A key column stays mandatory unless the statement insists.
+            edits.push(ColumnEdit::Null);
+        }
+        if !identity {
+            edits.push(
+                change
+                    .edits
+                    .iter()
+                    .find(|edit| matches!(edit, ColumnEdit::Default(_)))
+                    .cloned()
+                    .unwrap_or(ColumnEdit::DropDefault),
+            );
+        }
+        self.modify_column(
+            txn,
+            &ColumnChange {
+                name: change.name.clone(),
+                data_type: None,
+                declared_type: None,
+                edits,
+                default_on_null: false,
+            },
+        )?;
+        if redefinition.position.is_some() {
+            let to = self.slot_at(redefinition.position.as_ref(), Some(slot))?;
+            self.move_column(txn, slot, to)?;
+        }
+        match &redefinition.rename {
+            Some((name, spelling)) => self.rename_column(txn, &change.name, name, spelling),
+            None => Ok(()),
+        }
+    }
+
+    fn drop_index(&mut self, txn: &mut Transaction, name: &str) -> Result<(), DbError> {
+        let at = self
+            .table
+            .indexes
+            .iter()
+            .position(|index| index.name == name)
+            .ok_or_else(|| DbError::DropTargetMissing {
+                kind: trixdb_core::ObjectKind::Index,
+                name: name.to_lowercase(),
+            })?;
+        let index = self.table.indexes[at].clone();
+        let covers = |index: &IndexDef, columns: &[usize]| {
+            index.columns.len() >= columns.len()
+                && index
+                    .columns
+                    .iter()
+                    .zip(columns)
+                    .all(|(column, slot)| column.column_idx == *slot)
+        };
+        // A foreign key keeps an index that starts with its columns.
+        let needed = self.table.foreign_keys.iter().any(|key| {
+            covers(&index, &key.columns)
+                && !self.table.primary_key.starts_with(&key.columns)
+                && !self
+                    .table
+                    .indexes
+                    .iter()
+                    .enumerate()
+                    .any(|(other, index)| other != at && covers(index, &key.columns))
+        });
+        if needed {
+            return Err(DbError::ReferencedKeyInUse {
+                target: ReferencedTarget::Key,
+                name: name.to_lowercase(),
+                referencing: None,
+            });
+        }
+        if index.constraint.is_some() {
+            return self.drop_constraint(txn, name, false, false);
+        }
+        clear_index(txn, &self.table, &index)?;
+        self.table.indexes.remove(at);
+        Ok(())
+    }
+
+    fn add_column(
+        &mut self,
+        txn: &mut Transaction,
+        column: &TableColumn,
+        position: Option<&ColumnPosition>,
+        implicit_default: bool,
+    ) -> Result<(), DbError> {
         let env = self.env;
         let creation = env.creation();
         let mut def = column_def(column, &creation)?;
@@ -140,10 +313,11 @@ impl Alteration<'_> {
             && column.identity.is_none()
             && column.generated.is_none()
             && has_rows
+            && !(implicit_default && zero_value(&def.data_type).is_some())
         {
             return Err(DbError::Rule(Rule::MandatoryColumnNeedsEmptyTable));
         }
-        let at = insert_position(&self.table);
+        let at = self.slot_at(position, None)?;
         if let Some(identity) = &column.identity {
             let (identity, default) = create_identity(
                 txn,
@@ -174,8 +348,15 @@ impl Alteration<'_> {
             extras.generated_expr_sql = Some(sql.clone());
             extras.generated_creation = Some(creation.clone());
         }
+        let old = self.table.clone();
         shift_slots(&mut self.table, at);
         self.table.columns.insert(at, def);
+        if position.is_some() {
+            let map: Vec<Option<usize>> = (0..old.columns.len())
+                .map(|slot| Some(slot + usize::from(slot >= at)))
+                .collect();
+            self.remap_references(txn, &old, &map, false)?;
+        }
         if column.default.is_some() {
             env.check_default(&self.table, at)?;
         }
@@ -230,6 +411,7 @@ impl Alteration<'_> {
                 Some(DefaultSource::NewIdentity(sequence)) => {
                     Value::Int64(trixdb_catalog::next_sequence_value_in_txn(txn, sequence)?)
                 }
+                None if !column.nullable => zero_value(&column.data_type).unwrap_or(Value::Null),
                 None => Value::Null,
             };
             values.insert(slot, coerce_column(value, column)?);
@@ -1097,7 +1279,13 @@ impl Alteration<'_> {
     ) -> Result<(), DbError> {
         let slot = visible_column(&self.table, &change.name)?;
         if let Some(data_type) = &change.data_type {
-            self.change_type(txn, slot, data_type.clone(), change.declared_type.clone())?;
+            self.change_type(
+                txn,
+                slot,
+                data_type.clone(),
+                change.declared_type.clone(),
+                false,
+            )?;
         }
         for edit in &change.edits {
             match edit {
@@ -1154,6 +1342,7 @@ impl Alteration<'_> {
         slot: usize,
         data_type: trixdb_core::DataType,
         declared: Option<String>,
+        converts: bool,
     ) -> Result<(), DbError> {
         let current = &self.table.columns[slot];
         let same_type = data_type == current.data_type;
@@ -1180,7 +1369,10 @@ impl Alteration<'_> {
             ));
         }
         let mut rows = stored_rows(txn, &self.table)?;
-        if !rows.is_empty() && type_family(&current.data_type) != type_family(&data_type) {
+        if !converts
+            && !rows.is_empty()
+            && type_family(&current.data_type) != type_family(&data_type)
+        {
             return Err(DbError::Rule(Rule::ModifyTypeNeedsEmptyColumn));
         }
         let mut target = current.clone();
@@ -1289,6 +1481,9 @@ impl Alteration<'_> {
                 persist_table(txn, &updated)?;
             }
         }
+        super::objects::move_triggers(txn, catalog, |table| {
+            (table.0 == schema && table.1 == from).then(|| (schema.clone(), to.name.clone()))
+        })?;
         if let Some(comment) = catalog.table_comment(&schema, &from) {
             delete_table_comment(txn, &schema, &from);
             persist_table_comment(txn, &schema, &to.name, comment)?;
@@ -1308,6 +1503,21 @@ impl Alteration<'_> {
 enum DefaultSource {
     Expression(Vec<BoundExpr>),
     NewIdentity(std::sync::Arc<trixdb_catalog::SequenceDef>),
+}
+
+/// What MySQL stores in old rows for a mandatory column without a default.
+/// `None` for a type whose zero value strict mode refuses.
+fn zero_value(data_type: &trixdb_core::DataType) -> Option<Value> {
+    use trixdb_core::DataType;
+    Some(match data_type {
+        DataType::Int64 | DataType::Unsigned { .. } | DataType::Decimal { .. } | DataType::Bool => {
+            Value::Int64(0)
+        }
+        DataType::Float64 => Value::Float64(0.0),
+        DataType::Varchar { .. } => Value::Varchar(String::new()),
+        DataType::Bytes | DataType::Blob => Value::Bytes(Vec::new()),
+        _ => return None,
+    })
 }
 
 fn remove_rows(txn: &mut Transaction, table: &TableDef, rows: &[RawRow]) -> Result<(), DbError> {

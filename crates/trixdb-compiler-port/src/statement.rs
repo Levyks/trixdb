@@ -51,6 +51,9 @@ pub enum StatementAction {
     Transaction(TxnAction),
     Account(AccountStatement),
     Session(SessionStatement),
+    /// A statement the interpreter of the stored language runs, such as a call;
+    /// the frontend's runtime knows the program.
+    Program(Arc<dyn std::any::Any + Send + Sync>),
     /// Compiled against the catalog cut it runs on.
     Compiled(Arc<dyn StatementSource>),
 }
@@ -62,6 +65,7 @@ impl std::fmt::Debug for StatementAction {
             // Account statements may hold a password.
             Self::Account(_) => "Account",
             Self::Session(_) => "Session",
+            Self::Program(_) => "Program",
             Self::Compiled(_) => "Compiled",
         })
     }
@@ -121,17 +125,12 @@ impl Statement {
     }
 }
 
-/// How one request text enters execution.
+/// A request text that enters execution as a block instead of a statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProceduralEntry {
-    /// Block text, or a call that is always procedural.
-    Block {
-        block: String,
-        /// The catalog key of the unit a call statement names.
-        callee: Option<String>,
-    },
-    /// A call that is procedural only when `callee` names a stored unit.
-    StoredCall { block: String, callee: String },
+pub struct ProceduralEntry {
+    pub block: String,
+    /// The catalog key of the unit a call statement names.
+    pub callee: Option<String>,
 }
 
 /// A query whose literals were replaced by binds, so texts that differ only in

@@ -438,6 +438,11 @@ pub enum Outcome {
     },
     Affected(u64),
     Done,
+    /// The result sets a call sent, in order, and how it ended.
+    Results {
+        sets: Vec<Outcome>,
+        end: Box<Outcome>,
+    },
     /// A statement failure the server reported, with its vendor code.
     Error {
         code: u32,
@@ -466,7 +471,11 @@ impl Outcome {
     }
 
     pub fn is_fault(&self) -> bool {
-        matches!(self, Outcome::Fault { .. })
+        match self {
+            Outcome::Fault { .. } => true,
+            Outcome::Results { sets, end } => end.is_fault() || sets.iter().any(Self::is_fault),
+            _ => false,
+        }
     }
 }
 

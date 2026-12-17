@@ -292,6 +292,8 @@ pub fn execute_rename_tables(
         })
         .collect();
 
+    crate::schema::move_triggers(txn, catalog, |table| mapping.get(table).cloned())?;
+
     // Rewrite foreign-key parent names. Renamed tables are updated in place
     // below; other tables that reference them are persisted here.
     for existing in catalog.tables() {
