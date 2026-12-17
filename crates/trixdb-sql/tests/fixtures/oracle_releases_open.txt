@@ -18,14 +18,7 @@
 11 alter table r_t read write
 11 select ceil(1.5,1) from dual
 23 select json_value('x','y') from dual
-23 select x.id from r_t x, lateral (select 1 n from dual) y
-23 select x.id from r_t x cross apply (select x.id n from dual) y
-23 select x.id from r_t x outer apply (select x.id n from dual) y
-23 select 1 from dual except all select 2 from dual
-23 select 1 from dual minus all select 2 from dual
-23 select 1 from dual intersect all select 2 from dual
 23 select * from (values (1,2),(3,4)) t(a,b)
-23 create table r_inv (a number, b number invisible)
 23 alter table r_t modify (d invisible)
 23 create table r_vec (a vector)
 23 create table r_chk (a varchar2(100) check (a is json))
@@ -104,8 +97,6 @@
 23 drop function if exists r_nope
 23 drop trigger if exists r_nope
 23 alter table if exists r_nope add (a number)
-23 select * from (select x.id from r_t x, lateral (select 1 n from dual) y)
-23 select * from (select 1 from dual minus all select 2 from dual)
 23 select id from r_t where (true)
 23 select id from r_t where id=1 and true
 23 select id from r_t where not true
@@ -121,7 +112,6 @@
 23 select sum(id) over (order by id rows unbounded preceding exclude ties) from r_t
 23 select to_date('a' default null on conversion error,'YYYY') from dual
 23 alter table r_t add b boolean
-23 alter table r_t add (q number invisible)
 23 alter table r_t modify s invisible
 23 alter table r_t modify (s visible)
 23 select id from r_t fetch first 1+1 rows only

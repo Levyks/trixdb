@@ -234,6 +234,7 @@ impl Lowering<'_> {
         Ok(NewIndex {
             name: spec.name,
             unique: spec.unique,
+            declared_constraint: spec.declared_constraint,
             keys,
             existing_expressions: Vec::new(),
             attributes: spec.attributes,
@@ -813,6 +814,7 @@ impl Lowering<'_> {
             index: NewIndex {
                 name: Some(self.label(ident)),
                 unique: create.unique,
+                declared_constraint: false,
                 keys,
                 existing_expressions,
                 attributes: index_attributes(&create.index_options),

@@ -498,7 +498,7 @@ fn whole(func: Func, args: &Args<'_>) -> Result<Value> {
                     RoundingStrategy::ToNegativeInfinity
                 };
                 let value = value.round_to_scale(0, strategy).unwrap_or(value);
-                value.to_i64().map_or(Value::Decimal(value), Value::Int64)
+                Value::Decimal(value)
             }
             None => Value::Null,
         },

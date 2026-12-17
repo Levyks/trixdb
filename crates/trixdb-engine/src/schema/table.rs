@@ -593,13 +593,18 @@ fn declared_indexes(
                 IndexKey::Expression { .. } => None,
             })
             .unwrap_or_else(|| format!("IX_{table}_{ordinal}"));
+        let constraint = if spec.declared_constraint && spec.unique {
+            Some(ConstraintProvenance::Unique)
+        } else {
+            None
+        };
         add(
             spec.name,
             fallback,
             resolved,
             spec.unique,
             IndexKind::Secondary,
-            None,
+            constraint,
             ConstraintState::ENABLED_VALIDATED,
             spec.attributes,
         );

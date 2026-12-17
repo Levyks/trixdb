@@ -32,17 +32,19 @@ pub(super) fn create_index(
         .ok_or_else(|| DbError::TableNotFound(format!("{}.{}", target.schema, target.name)))?
         .as_ref()
         .clone();
-    let fallback_name = spec
-        .keys
-        .first()
-        .and_then(|(key, _)| match key {
-            IndexKey::Column { name, .. } => Some(name.clone()),
-            IndexKey::Expression { .. } => None,
-        })
-        .ok_or_else(|| DbError::Syntax("CREATE INDEX requires a name".into()))?;
     let (index_name, index_spelling) = match &spec.name {
         Some(label) => (label.key.clone(), label.spelling.clone()),
-        None => (fallback_name, String::new()),
+        None => {
+            let fallback_name = spec
+                .keys
+                .first()
+                .and_then(|(key, _)| match key {
+                    IndexKey::Column { name, .. } => Some(name.clone()),
+                    IndexKey::Expression { .. } => None,
+                })
+                .ok_or_else(|| DbError::Syntax("CREATE INDEX requires a name".into()))?;
+            (fallback_name, String::new())
+        }
     };
     if env
         .catalog

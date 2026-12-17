@@ -953,11 +953,7 @@ pub fn result_type(
                 Class::Int | Class::Year | Class::Bit => ty,
                 Class::Decimal => {
                     let whole = ty.digits() - u32::from(ty.dec);
-                    if whole < 18 {
-                        Ty::int(whole + 1)
-                    } else {
-                        Ty::decimal(whole + 1, 0)
-                    }
+                    Ty::decimal(whole + 1, 0)
                 }
                 _ if ty.is_temporal() => Ty::INT,
                 _ => Ty {

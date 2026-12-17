@@ -2045,6 +2045,10 @@ impl LowerHost for Binder<'_> {
         }
     }
 
+    fn strict_vendor(&self) -> bool {
+        self.config.strict_vendor()
+    }
+
     fn user_name(&self) -> &str {
         self.config.user()
     }

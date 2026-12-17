@@ -143,6 +143,9 @@ pub enum ConstraintSpec {
 pub struct IndexSpec {
     pub name: Option<Label>,
     pub unique: bool,
+    /// The index was declared by a `UNIQUE` constraint inside a table
+    /// definition and so also has a constraint row.
+    pub declared_constraint: bool,
     /// Keys with their descending flag.
     pub keys: Vec<(KeySpec, bool)>,
     pub attributes: IndexAttributes,
@@ -352,6 +355,7 @@ pub fn lower_column(rules: &impl DdlRules, column: &AstColumn) -> Result<ColumnS
                 spec.constraints.push(ConstraintSpec::Index(Box::new(IndexSpec {
                     name: named(None),
                     unique: true,
+                    declared_constraint: true,
                     keys: vec![(
                         KeySpec::Column {
                             name: spec.name.clone(),
@@ -417,6 +421,7 @@ pub fn lower_constraint(
             ConstraintSpec::Index(Box::new(IndexSpec {
                 name: name(unique.index_name.as_ref().or(unique.name.as_ref())),
                 unique: true,
+                declared_constraint: true,
                 keys: index_keys(rules, &unique.columns)?,
                 attributes: index_attributes(&unique.index_options),
             }))
@@ -432,6 +437,7 @@ pub fn lower_constraint(
         TableConstraint::Index(index) => ConstraintSpec::Index(Box::new(IndexSpec {
             name: name(index.name.as_ref()),
             unique: false,
+            declared_constraint: false,
             keys: index_keys(rules, &index.columns)?,
             attributes: index_attributes(&index.index_options),
         })),

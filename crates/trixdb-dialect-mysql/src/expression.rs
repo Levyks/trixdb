@@ -461,7 +461,11 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 return Ok(call(Func::AssignVariable, ty, vec![target, value]));
             }
             Op::And | Op::Or | Op::Xor => {}
-            Op::StringConcat if !pipes => {}
+            Op::StringConcat if !pipes => {
+                return Err(DbError::Syntax(
+                    "`||` is not supported in MySQL mode without PIPES_AS_CONCAT".into(),
+                ));
+            }
             Op::Plus | Op::Minus => {
                 if let Expr::Interval(interval) = right {
                     return self.date_add(left, interval, *op == Op::Minus);
@@ -475,7 +479,6 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         let logical = match op {
             Op::And => Some(BinaryOp::And),
             Op::Or => Some(BinaryOp::Or),
-            Op::StringConcat if !pipes => Some(BinaryOp::Or),
             _ => None,
         };
         if let Some(logical) = logical {
@@ -716,6 +719,12 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         }
         let literal = match (of.class, &value) {
             (Class::Int | Class::Year | Class::Decimal, _) if yields_truth(column.as_ref()) => None,
+            (Class::Year, Value::Int64(v)) => match *v {
+                1..=69 => Some(Value::Int64(2000 + *v)),
+                70..=99 => Some(Value::Int64(1900 + *v)),
+                0 | 100..=2155 => Some(Value::Int64(*v)),
+                _ => None,
+            },
             (Class::Int | Class::Year | Class::Decimal, Value::Bool(flag)) => {
                 Some(Value::Int64(i64::from(*flag)))
             }
@@ -998,6 +1007,16 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
     }
 
     fn cast(&mut self, expr: BoundExpr, data_type: &AstDataType) -> Result<BoundExpr> {
+        if let AstDataType::Custom(name, _) = data_type
+            && name.to_string().eq_ignore_ascii_case("UUID")
+        {
+            if self.host.strict_vendor() {
+                return Err(DbError::Unsupported(
+                    "UUID requires TrixDB extensions".into(),
+                ));
+            }
+            return Ok(BoundExpr::cast(expr, DataType::Uuid));
+        }
         let from = ty(&expr);
         let target = self.cast_target(&from, data_type)?;
         // `JSON_VALUE(... RETURNING type)` converts itself.
@@ -1166,6 +1185,24 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
         if let Some(result) = self.session_call(&name, &args)? {
             return Ok(Some(result));
         }
+        if qualifier.is_none() && matches!(name.as_str(), "UUID_V4" | "UUID_V7") {
+            if self.host.strict_vendor() {
+                return Err(DbError::Unsupported(format!(
+                    "unsupported scalar function `{name}`"
+                )));
+            }
+            if written != 0 {
+                return Err(DbError::TypeMismatch(format!(
+                    "wrong number of arguments to `{name}`"
+                )));
+            }
+            let func = if name == "UUID_V4" {
+                ScalarFunc::UuidV4
+            } else {
+                ScalarFunc::UuidV7
+            };
+            return Ok(Some(BoundExpr::scalar(func, Vec::new())));
+        }
         let wrong_count = || {
             my(
                 1582,
@@ -1173,20 +1210,15 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
             )
         };
         let Some(signature) = function_of(&name).filter(|_| qualifier.is_none()) else {
-            let schema = qualifier
-                .map(str::to_string)
-                .or_else(|| self.host.selected_schema().map(str::to_lowercase));
-            let Some(schema) = schema else {
-                return Err(my(1046, "No database selected"));
-            };
-            let written = function.name.0.last().map(ToString::to_string);
-            return Err(my(
-                1305,
-                format!(
-                    "FUNCTION {schema}.{} does not exist",
-                    written.unwrap_or_default()
-                ),
-            ));
+            let written = function
+                .name
+                .0
+                .last()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            return Err(DbError::Unsupported(format!(
+                "unsupported scalar function `{written}`"
+            )));
         };
         if written != args.len() || !(signature.min..=signature.max).contains(&written) {
             return Err(wrong_count());
@@ -1754,7 +1786,7 @@ fn clock_digits(argument: &Expr, name: &str) -> Result<u8> {
         return Err(my(
             1426,
             format!(
-                "Too-big precision {digits} specified for '{}'. Maximum is 6.",
+                "Too-big precision {digits} specified for '{}'. maximum is 6",
                 name.to_ascii_lowercase()
             ),
         ));

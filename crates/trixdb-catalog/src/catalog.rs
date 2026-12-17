@@ -201,6 +201,22 @@ impl ColumnDef {
     /// declaration still carry the canonical effective domain.
     pub fn validate_domain(&self) -> Result<(), DbError> {
         self.domain.validate()?;
+        // The pre-collation catalog compared operator keys as raw bytes, so a
+        // legacy migrated column must not carry a case-insensitive collation.
+        if self.domain_provenance == DomainProvenance::LegacyUnknown
+            && matches!(
+                self.domain,
+                Domain::Text {
+                    collation: trixdb_core::CollationId::UTF8MB4_GENERAL_CI,
+                    ..
+                }
+            )
+        {
+            return Err(DbError::Storage(format!(
+                "legacy column {} carries a case-insensitive collation",
+                self.name
+            )));
+        }
         let expected = if self.declared.trim().is_empty() {
             Domain::from_data_type(&self.data_type)?
         } else {

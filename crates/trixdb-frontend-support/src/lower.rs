@@ -38,6 +38,9 @@ pub trait LowerHost {
 
     fn session_value(&mut self, value: SessionValue) -> BoundExpr;
 
+    /// Whether the vendor extensions of the language are hidden.
+    fn strict_vendor(&self) -> bool;
+
     /// The session user's name, for a value composed at bind time.
     fn user_name(&self) -> &str;
 

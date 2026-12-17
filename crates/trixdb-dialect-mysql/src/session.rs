@@ -192,10 +192,20 @@ fn eat(parser: &mut Parser, wanted: &str) -> bool {
 /// `SET`, unless it is one of the statements that only share the keyword.
 fn set(parser: &mut Parser) -> Option<SessionCommand> {
     parser.next_token();
-    if matches!(
-        word(parser).as_deref(),
-        Some("TRANSACTION" | "PASSWORD" | "ROLE" | "RESOURCE")
-    ) {
+    let next_word = |parser: &Parser, at: usize| match &parser.peek_nth_token_ref(at).token {
+        Token::Word(word) if word.quote_style.is_none() => {
+            Some(word.value.to_ascii_uppercase())
+        }
+        _ => None,
+    };
+    let transaction = match word(parser).as_deref() {
+        Some("TRANSACTION" | "PASSWORD" | "ROLE" | "RESOURCE") => true,
+        Some("SESSION" | "LOCAL" | "GLOBAL") => {
+            next_word(parser, 1).as_deref() == Some("TRANSACTION")
+        }
+        _ => false,
+    };
+    if transaction {
         return None;
     }
     let parsed = parser

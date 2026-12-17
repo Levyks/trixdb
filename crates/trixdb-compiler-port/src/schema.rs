@@ -187,6 +187,9 @@ pub struct NewIndex {
     /// `None` takes a name from the first key.
     pub name: Option<Label>,
     pub unique: bool,
+    /// The index was declared by a `UNIQUE` constraint inside a table
+    /// definition and so also has a constraint row.
+    pub declared_constraint: bool,
     /// Keys with their descending flag.
     pub keys: Vec<(IndexKey, bool)>,
     /// Hidden columns of the table that already hold an indexed expression, by

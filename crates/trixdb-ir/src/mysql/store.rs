@@ -546,6 +546,30 @@ pub fn assign(value: Value, target: &Target<'_>, env: &Env) -> Result<Value> {
             super::geometry::check_stored(&value, *shape, *srid, target.name)?;
             value
         }
+        DataType::Uuid => match value {
+            Value::Uuid(id) => Value::Uuid(id),
+            Value::Varchar(text) => trixdb_core::Uuid::try_parse(&text)
+                .map(|id| Value::Uuid(id.into_bytes()))
+                .map_err(|_| {
+                    DbError::TypeMismatch(format!(
+                        "value Varchar({text:?}) does not belong to stored domain Uuid"
+                    ))
+                })?,
+            Value::Bytes(bytes) => {
+                let id: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {
+                    DbError::TypeMismatch(format!(
+                        "value Bytes({}) does not belong to stored domain Uuid",
+                        bytes.len()
+                    ))
+                })?;
+                Value::Uuid(id)
+            }
+            other => {
+                return Err(DbError::TypeMismatch(format!(
+                    "value {other:?} does not belong to stored domain Uuid"
+                )));
+            }
+        },
         _ => value,
     })
 }

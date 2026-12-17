@@ -188,6 +188,7 @@ pub fn bit_bytes(value: u64, ty: &Ty) -> Vec<u8> {
 pub fn to_bytes(value: &Value, ty: &Ty) -> Option<Vec<u8>> {
     Some(match value {
         Value::Bytes(bytes) => bytes.clone(),
+        Value::Uuid(id) => id.to_vec(),
         Value::Int64(v) if ty.class == Class::Bit => bit_bytes(*v as u64, ty),
         Value::Decimal(v) if ty.class == Class::Bit => bit_bytes(v.to_u64().unwrap_or(0), ty),
         _ => {

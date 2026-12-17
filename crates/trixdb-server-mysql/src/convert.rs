@@ -122,6 +122,31 @@ pub(crate) enum Cell {
     Time(i64, u8),
 }
 
+/// Whether a decimal type has no declared precision or scale and so shows
+/// values in their canonical form rather than padded to a fixed scale.
+fn unbounded_decimal(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Decimal {
+            precision: None,
+            scale: None
+        } | DataType::BinaryDecimal { .. }
+    )
+}
+
+fn decimal_text(value: &Value, data_type: &DataType, ty: &Ty) -> Option<String> {
+    if !unbounded_decimal(data_type) {
+        return convert::to_text(value, ty);
+    }
+    Some(match value {
+        Value::Decimal(v) => v.to_string(),
+        Value::Int64(v) => v.to_string(),
+        Value::Bool(flag) => i64::from(*flag).to_string(),
+        Value::Float64(v) if v.is_finite() => trixdb_ir::mysql::double_text(*v),
+        _ => return None,
+    })
+}
+
 pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
     let ty = value_type(data_type);
     match value {
@@ -136,8 +161,13 @@ pub(crate) fn cell(value: Value, data_type: &DataType) -> Cell {
         Value::Int64(v) => Cell::Int(v),
         Value::Float64(v) if ty.class == Class::Float => Cell::Single(v),
         Value::Float64(v) => Cell::Float(v),
-        Value::Decimal(_) => Cell::Text(convert::to_text(&value, &ty).unwrap_or_default()),
-        Value::Varchar(s) => Cell::Text(s),
+        Value::Decimal(_) => {
+            Cell::Text(decimal_text(&value, data_type, &ty).unwrap_or_default())
+        }
+        Value::Varchar(s) => Cell::Text(match data_type {
+            DataType::Text(text) if text.is_fixed() => s.trim_end_matches(' ').to_string(),
+            _ => s,
+        }),
         Value::Uuid(id) => Cell::Text(trixdb_core::Uuid::from_bytes(id).to_string()),
         Value::Bytes(b) => Cell::Bytes(b),
         Value::Timestamp(micros) => {
@@ -171,7 +201,13 @@ impl Cell {
             Cell::Float(v) => trixdb_ir::mysql::double_text(*v),
             Cell::Single(v) => trixdb_ir::mysql::float_text(*v),
             Cell::Text(s) => s.clone(),
-            Cell::DateTime(fields, decimals) => fields.text(*decimals),
+            Cell::DateTime(fields, decimals) => {
+                if fields.micros == 0 {
+                    fields.text(0)
+                } else {
+                    fields.text(*decimals)
+                }
+            }
             Cell::Time(micros, decimals) => Fields::from_time(*micros).text(*decimals),
         })
     }
@@ -370,13 +406,9 @@ impl ColumnEncoder {
         Some(match self.column.coltype {
             MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_LONG | MYSQL_TYPE_LONGLONG
             | MYSQL_TYPE_YEAR => self.integer(value)?,
-            MYSQL_TYPE_NEWDECIMAL => Cell::Text(match value {
-                Value::Decimal(_) | Value::Int64(_) | Value::Bool(_) => {
-                    convert::to_text(&value, &ty)?
-                }
-                Value::Float64(v) if v.is_finite() => trixdb_ir::mysql::double_text(v),
-                _ => return None,
-            }),
+            MYSQL_TYPE_NEWDECIMAL => {
+                Cell::Text(decimal_text(&value, &self.data_type, &ty)?)
+            }
             MYSQL_TYPE_DOUBLE | MYSQL_TYPE_FLOAT => {
                 let number = match value {
                     Value::Float64(v) => v,
