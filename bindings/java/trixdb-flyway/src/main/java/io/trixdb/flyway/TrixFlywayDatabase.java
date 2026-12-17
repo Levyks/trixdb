@@ -106,7 +106,7 @@ final class TrixFlywayDatabase extends Database<TrixFlywayConnection> {
     public String getRawCreateScript(Table table, boolean baseline) {
         String tablespace = configuration.getTablespace() == null
                 ? ""
-                : " TABLESPACE \"" + configuration.getTablespace() + "\"";
+                : " TABLESPACE " + quote(configuration.getTablespace());
         if (oracleDialect) {
             return "CREATE TABLE " + table + " (\n"
                     + "    \"installed_rank\" INT NOT NULL,\n"
@@ -119,11 +119,11 @@ final class TrixFlywayDatabase extends Database<TrixFlywayConnection> {
                     + "    \"installed_on\" TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,\n"
                     + "    \"execution_time\" INT NOT NULL,\n"
                     + "    \"success\" NUMBER(1) NOT NULL,\n"
-                    + "    CONSTRAINT \"" + table.getName() + "_pk\" PRIMARY KEY (\"installed_rank\")\n"
+                    + "    CONSTRAINT " + quote(table.getName() + "_pk") + " PRIMARY KEY (\"installed_rank\")\n"
                     + ")" + tablespace + ";\n"
                     + (baseline ? getBaselineStatement(table) + ";\n" : "")
-                    + "CREATE INDEX \"" + table.getSchema().getName() + "\".\""
-                    + table.getName() + "_s_idx\" ON " + table + " (\"success\");\n";
+                    + "CREATE INDEX " + quote(table.getSchema().getName(), table.getName() + "_s_idx")
+                    + " ON " + table + " (\"success\");\n";
         }
         // MySQL profile: keep Flyway's standard history shape; TrixDB's
         // parser accepts ENGINE=InnoDB and the secondary index statement.
@@ -139,9 +139,9 @@ final class TrixFlywayDatabase extends Database<TrixFlywayConnection> {
                 + "    `installed_on` TIMESTAMP NOT NULL DEFAULT NOW(),\n"
                 + "    `execution_time` INT NOT NULL,\n"
                 + "    `success` BOOL NOT NULL,\n"
-                + "    CONSTRAINT `" + table.getName() + "_pk` PRIMARY KEY (`installed_rank`)\n"
+                + "    CONSTRAINT " + quote(table.getName() + "_pk") + " PRIMARY KEY (`installed_rank`)\n"
                 + ")" + tablespace + " ENGINE=InnoDB" + baselineMarker + ";\n"
-                + "CREATE INDEX `" + table.getName() + "_s_idx` ON " + table + " (`success`);";
+                + "CREATE INDEX " + quote(table.getName() + "_s_idx") + " ON " + table + " (`success`);";
     }
 
     Connection openLockConnection() {

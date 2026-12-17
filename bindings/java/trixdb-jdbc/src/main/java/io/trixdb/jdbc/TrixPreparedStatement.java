@@ -497,12 +497,16 @@ public final class TrixPreparedStatement extends TrixStatement implements Prepar
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
-        setParam(parameterIndex, TrixTypeCodec.toParam(x, targetSqlType));
+        if (x == null) {
+            setNull(parameterIndex, targetSqlType);
+        } else {
+            setParam(parameterIndex, TrixTypeCodec.toParam(x, targetSqlType));
+        }
     }
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
-        setParam(parameterIndex, TrixTypeCodec.toParam(x, targetSqlType));
+        setObject(parameterIndex, x, targetSqlType);
     }
 
     @Override

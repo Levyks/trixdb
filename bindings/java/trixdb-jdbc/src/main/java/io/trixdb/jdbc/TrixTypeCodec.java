@@ -7,6 +7,7 @@ import io.trixdb.nativeffi.SqlTypeTag;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
@@ -58,7 +59,8 @@ public final class TrixTypeCodec {
             case UNSIGNED -> Types.NUMERIC;
             case FLOAT64 -> Types.DOUBLE;
             case DECIMAL -> Types.DECIMAL;
-            case VARCHAR, ENUM, JSON, UUID -> Types.VARCHAR;
+            case VARCHAR, ENUM, JSON -> Types.VARCHAR;
+            case UUID -> Types.OTHER;
             case BYTES -> Types.VARBINARY;
             case BLOB -> Types.BLOB;
             case DATE, DATE_ONLY -> Types.DATE;
@@ -104,7 +106,8 @@ public final class TrixTypeCodec {
             case INT64 -> Long.class.getName();
             case UNSIGNED, DECIMAL -> BigDecimal.class.getName();
             case FLOAT64 -> Double.class.getName();
-            case VARCHAR, ENUM, JSON, UUID -> String.class.getName();
+            case VARCHAR, ENUM, JSON -> String.class.getName();
+            case UUID -> UUID.class.getName();
             case BYTES, BLOB -> byte[].class.getName();
             case DATE, DATE_ONLY -> Date.class.getName();
             case TIME -> Time.class.getName();
@@ -185,7 +188,15 @@ public final class TrixTypeCodec {
             return new FfiParam(new FfiValue.Bytes(bytes.clone()), hint);
         }
         if (x instanceof UUID uuid) {
-            return new FfiParam(new FfiValue.Varchar(uuid.toString()), hint);
+            if (targetSqlType != null && sqlTypeToTag(targetSqlType) == SqlTypeTag.VARCHAR
+                    && targetSqlType != Types.OTHER) {
+                return new FfiParam(new FfiValue.Varchar(uuid.toString()), hint);
+            }
+            byte[] bytes = ByteBuffer.allocate(16)
+                    .putLong(uuid.getMostSignificantBits())
+                    .putLong(uuid.getLeastSignificantBits())
+                    .array();
+            return new FfiParam(new FfiValue.Uuid(bytes), hint);
         }
         if (x instanceof Date d) {
             return new FfiParam(new FfiValue.Timestamp(localDateToMicros(d.toLocalDate())), hint);
@@ -250,6 +261,11 @@ public final class TrixTypeCodec {
         return LocalTime.ofNanoOfDay(dayMicros * NANOS_PER_MICRO);
     }
 
+    static UUID toUuid(FfiValue.Uuid uuid) {
+        ByteBuffer bytes = ByteBuffer.wrap(uuid.value);
+        return new UUID(bytes.getLong(), bytes.getLong());
+    }
+
     public static Object toJavaObject(FfiValue value, SqlTypeTag typeTag) {
         if (value == null || value instanceof FfiValue.Null) {
             return null;
@@ -268,6 +284,9 @@ public final class TrixTypeCodec {
         }
         if (value instanceof FfiValue.Varchar s) {
             return s.value;
+        }
+        if (value instanceof FfiValue.Uuid uuid) {
+            return toUuid(uuid);
         }
         if (value instanceof FfiValue.Bytes b) {
             return b.value.clone();

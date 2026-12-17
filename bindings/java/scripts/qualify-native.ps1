@@ -51,7 +51,7 @@ public final class NativeProbe {
     Write-Host "== packaged native jar loading =="
     $loaded = Invoke-Probe "$work;$NativeJar"
     Write-Host ("exit={0} {1}" -f $loaded.ExitCode, $loaded.Output)
-    if ($loaded.ExitCode -ne 0 -or $loaded.Output -notmatch "abi=1") { throw "packaged native jar failed to load" }
+    if ($loaded.ExitCode -ne 0 -or $loaded.Output -notmatch "abi=2") { throw "packaged native jar failed to load" }
 
     Write-Host "== missing native library =="
     $stripped = Join-Path $work "stripped-native"
