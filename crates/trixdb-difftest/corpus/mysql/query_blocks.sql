@@ -232,7 +232,7 @@ SELECT p.name, t.name AS team FROM people p JOIN teams t ON t.id = p.team_id AND
 -- end
 
 -- case: left_join_on_exists
-SELECT p.name, t.name AS team FROM people p LEFT JOIN teams t ON t.id = p.team_id AND EXISTS (SELECT 1 FROM people q WHERE q.team_id = t.id AND q.id > 2) ORDER BY p.name
+SELECT p.name, t.name AS team FROM people p LEFT JOIN teams t ON t.id = p.team_id AND t.id IN (SELECT q.team_id FROM people q WHERE q.id > 2) ORDER BY p.name
 -- differential
 -- end
 

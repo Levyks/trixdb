@@ -98,6 +98,7 @@ ALTER TABLE ddl_null MODIFY v INT NOT NULL
 
 -- case: alter_default_current_timestamp
 -- setup: ALTER TABLE teams ADD COLUMN created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+-- clock: teams.created_at
 SELECT COUNT(*) FROM teams WHERE created_at IS NOT NULL
 -- differential
 -- end
@@ -113,6 +114,7 @@ SELECT * FROM ddl_defexpr
 -- setup: CREATE TABLE ddl_ts (id INT PRIMARY KEY, v INT, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)
 -- setup: INSERT INTO ddl_ts VALUES (1, 1, '2024-01-01 00:00:00')
 -- setup: UPDATE ddl_ts SET v = 2 WHERE id = 1
+-- clock: ddl_ts.at
 SELECT COUNT(*) FROM ddl_ts WHERE at > '2024-01-01 00:00:00'
 -- differential
 -- end
@@ -216,7 +218,7 @@ CREATE INDEX ix_dup ON ddl_dupix (a)
 -- setup: CREATE TABLE ddl_rb (id INT PRIMARY KEY)
 -- setup: INSERT INTO ddl_ra VALUES (1)
 -- setup: INSERT INTO ddl_rb VALUES (2)
--- setup: RENAME TABLE ddl_ra TO ddl_rb, ddl_rb TO ddl_ra
+-- setup: RENAME TABLE ddl_ra TO ddl_tmp, ddl_rb TO ddl_ra, ddl_tmp TO ddl_rb
 SELECT (SELECT id FROM ddl_ra), (SELECT id FROM ddl_rb)
 -- differential
 -- end
@@ -231,14 +233,14 @@ SELECT id, v FROM ddl_tr
 -- end
 
 -- case: partition_range_query
--- setup: CREATE TABLE ddl_pr (id INT PRIMARY KEY, d DATE) PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALUES LESS THAN (2020), PARTITION p1 VALUES LESS THAN (2030), PARTITION pm VALUES LESS THAN MAXVALUE)
+-- setup: CREATE TABLE ddl_pr (id INT, d DATE, PRIMARY KEY (id, d)) PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALUES LESS THAN (2020), PARTITION p1 VALUES LESS THAN (2030), PARTITION pm VALUES LESS THAN MAXVALUE)
 -- setup: INSERT INTO ddl_pr VALUES (1, '2019-05-01'), (2, '2024-05-01')
 SELECT id FROM ddl_pr ORDER BY id
 -- differential
 -- end
 
 -- case: partition_range_metadata
--- setup: CREATE TABLE ddl_prm (id INT PRIMARY KEY, d DATE) PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALUES LESS THAN (2020), PARTITION p1 VALUES LESS THAN (2030), PARTITION pm VALUES LESS THAN MAXVALUE)
+-- setup: CREATE TABLE ddl_prm (id INT, d DATE, PRIMARY KEY (id, d)) PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALUES LESS THAN (2020), PARTITION p1 VALUES LESS THAN (2030), PARTITION pm VALUES LESS THAN MAXVALUE)
 SELECT PARTITION_NAME, PARTITION_METHOD, PARTITION_DESCRIPTION FROM information_schema.partitions WHERE table_schema = DATABASE() AND table_name = 'ddl_prm' ORDER BY PARTITION_ORDINAL_POSITION
 -- differential
 -- end

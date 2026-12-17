@@ -87,6 +87,7 @@ fn wire_family(kind: ColumnType, flags: ColumnFlags, charset: u16) -> Family {
         | MYSQL_TYPE_TIMESTAMP2
         | MYSQL_TYPE_DATETIME2 => Family::Datetime,
         MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => Family::Time,
+        MYSQL_TYPE_GEOMETRY => Family::Raw,
         MYSQL_TYPE_TINY_BLOB
         | MYSQL_TYPE_MEDIUM_BLOB
         | MYSQL_TYPE_LONG_BLOB

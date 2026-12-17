@@ -36,7 +36,8 @@ EXPLAIN people
 -- end
 
 -- case: show_index
-SHOW INDEX FROM teams
+-- setup: CREATE TABLE md_idx (id INT PRIMARY KEY, v INT, KEY k (v))
+SHOW INDEX FROM md_idx
 -- differential
 -- end
 
@@ -76,7 +77,7 @@ SHOW VARIABLES LIKE 'version'
 
 -- case: show_status_like_uptime
 SHOW STATUS LIKE 'Uptime'
--- differential
+-- expect-regex: (?m)^Uptime \| \d+$
 -- end
 
 -- case: show_grants_current_user
@@ -100,16 +101,19 @@ SHOW ENGINES
 -- end
 
 -- case: show_table_status
+-- clock: 11
 SHOW TABLE STATUS LIKE 'teams'
 -- differential
 -- end
 
 -- case: show_procedure_status_any
-SHOW PROCEDURE STATUS
+-- setup: CREATE PROCEDURE p_any() SELECT 1
+SHOW PROCEDURE STATUS WHERE Db = DATABASE()
 -- differential
 -- end
 
 -- case: information_schema_tables_engine_rows
+-- clock: 2
 SELECT ENGINE, TABLE_ROWS, CREATE_TIME FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'teams'
 -- differential
 -- end

@@ -304,7 +304,7 @@ pub fn tables(group: &Group, case: &Case, dialect: Dialect) -> BTreeSet<String> 
     static CREATE: OnceLock<regex::Regex> = OnceLock::new();
     let create = CREATE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?is)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?("(?:[^"]|"")+"|`[^`]+`|[\w$#.]+)"#,
+            r#"(?is)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?("(?:[^"]|"")+"|`(?:[^`]|``)+`|[\w$#.]+)"#,
         )
         .expect("static pattern")
     });
@@ -354,7 +354,11 @@ async fn snapshot(conn: &mut dyn Conn, names: &BTreeSet<String>, dialect: Dialec
         // CURRENT_SCHEMA; qualify the probe so state verification does not
         // depend on unqualified name resolution.
         let table = if dialect.is_mysql() {
-            name.clone()
+            if name.contains('.') {
+                name.clone()
+            } else {
+                format!("corpus.{name}")
+            }
         } else {
             format!("\"CORPUS\".{name}")
         };
@@ -855,6 +859,31 @@ fn outcome_canon(o: &Outcome) -> String {
 fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
     let mut out = Vec::new();
     let removes = removes_tables(case);
+    let failed_create = |table: &str, pass: &Observed| -> bool {
+        let name_matches = |sql: &str| -> bool {
+            let upper = sql.to_ascii_uppercase();
+            let Some(at) = upper.find("CREATE TABLE") else {
+                return false;
+            };
+            let rest = sql[at + "CREATE TABLE".len()..].trim_start();
+            let lower = rest.to_ascii_lowercase();
+            let rest = if lower.starts_with("if not exists") {
+                rest["if not exists".len()..].trim_start()
+            } else {
+                rest
+            };
+            let rest = rest.trim_start_matches(['`', '"']);
+            let ident: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            let table_ident = table.trim_matches(['`', '"']).to_ascii_lowercase();
+            !ident.is_empty() && ident == table_ident
+        };
+        pass.setup_error.as_ref().is_some_and(|(sql, _)| name_matches(sql))
+            || (matches!(pass.outcome, Outcome::Error { .. } | Outcome::Fault { .. })
+                && name_matches(&case.sql))
+    };
     for pass in std::iter::once(&seen.rollback).chain(seen.commit.as_ref()) {
         // Faults of the harness or its drivers, wherever they surfaced.
         let states: [(&str, Option<&State>); 4] = [
@@ -883,10 +912,12 @@ fn own_checks(seen: &Observation, case: &Case) -> Vec<Mismatch> {
                     format!("{what}:{message}"),
                 ));
             }
-            // A failed snapshot is a difference unless the case removed tables.
+            // A failed snapshot is a difference unless the case removed tables
+            // or a failed CREATE TABLE explains the absent table.
             if let Outcome::Error { code, .. } = outcome
                 && what.contains(' ')
                 && !removes
+                && !failed_create(what.split_once(' ').map_or("", |(_, table)| table), pass)
             {
                 out.push(Mismatch::new(
                     Stage::Execute,

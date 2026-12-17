@@ -133,6 +133,7 @@ SHOW CREATE PROCEDURE p_show
 
 -- case: show_procedure_status
 -- setup: CREATE PROCEDURE p_status() SELECT 1
+-- clock: 5, 6
 SHOW PROCEDURE STATUS LIKE 'p_status'
 -- differential
 -- end
@@ -170,6 +171,7 @@ DROP TRIGGER no_such_trigger
 
 -- case: show_triggers
 -- setup: CREATE TRIGGER trg_show BEFORE INSERT ON teams FOR EACH ROW SET NEW.name = NEW.name
+-- clock: 5
 SHOW TRIGGERS
 -- differential
 -- end
@@ -181,7 +183,8 @@ SELECT COUNT(*) FROM people
 -- end
 
 -- case: show_events
--- setup: CREATE EVENT ev_show ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 HOUR DO 1
+-- setup: CREATE EVENT ev_show ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 HOUR DO SET @ev = 1
+-- clock: 5
 SHOW EVENTS
 -- differential
 -- end

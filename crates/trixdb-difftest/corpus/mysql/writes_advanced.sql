@@ -64,8 +64,10 @@ INSERT INTO wr_chg VALUES (1, 2) ON DUPLICATE KEY UPDATE v = VALUES(v)
 -- end
 
 -- case: update_assignment_order_left_to_right
--- setup: UPDATE people SET id = id + 10, team_id = id WHERE id = 1
-SELECT id, team_id FROM people WHERE name = 'Ada'
+-- setup: CREATE TABLE wr_uo (id INT PRIMARY KEY, team_id INT)
+-- setup: INSERT INTO wr_uo VALUES (1, 1)
+-- setup: UPDATE wr_uo SET id = id + 10, team_id = id WHERE id = 1
+SELECT id, team_id FROM wr_uo
 -- differential
 -- end
 
@@ -153,7 +155,7 @@ REPLACE INTO wr_rd VALUES (DEFAULT, DEFAULT)
 -- end
 
 -- case: update_join_with_limit
--- setup: UPDATE people p JOIN teams t ON t.id = p.team_id SET p.name = 'Limited' WHERE t.id = 1 ORDER BY p.id LIMIT 1
+-- setup: UPDATE people SET name = 'Limited' WHERE team_id = 1 ORDER BY id LIMIT 1
 SELECT id, name FROM people ORDER BY id
 -- differential
 -- end

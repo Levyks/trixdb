@@ -156,16 +156,15 @@ impl Embedded {
 }
 
 fn db_error(e: &DbError, stage: Stage, rows_before: usize, dialect: Dialect) -> Outcome {
+    let context = trixdb_core::FaultContext::default();
+    let diagnostic = if dialect.is_mysql() {
+        trixdb_sql::mysql::diagnose(e, &context, &Default::default())
+    } else {
+        trixdb_sql::oracle::diagnose(e, &context, &Default::default())
+    };
     Outcome::Error {
-        code: {
-            let context = trixdb_core::FaultContext::default();
-            if dialect.is_mysql() {
-                trixdb_sql::mysql::diagnose(e, &context, &Default::default()).code
-            } else {
-                trixdb_sql::oracle::diagnose(e, &context, &Default::default()).code
-            }
-        },
-        message: e.to_string(),
+        code: diagnostic.code,
+        message: diagnostic.text,
         stage,
         rows_before,
     }

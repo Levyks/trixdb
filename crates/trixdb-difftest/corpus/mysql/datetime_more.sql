@@ -81,6 +81,7 @@ SELECT CONVERT_TZ('2024-03-10 01:30:00', 'UTC', 'America/New_York')
 -- end
 
 -- case: now_precision_argument
+-- clock: 0, 1
 SELECT NOW(6), CURRENT_TIMESTAMP(3)
 -- differential
 -- end
