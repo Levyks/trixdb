@@ -183,6 +183,12 @@ pub fn select_item_sources(sql: &str) -> Option<Vec<String>> {
 pub const INTERVAL_YM_TYPE: &str = "TRIX$IYM";
 pub const INTERVAL_DS_TYPE: &str = "TRIX$IDS";
 pub const LOCAL_TIMESTAMP_TYPE: &str = "TRIX$LTZ";
+pub const LONG_RAW_TYPE: &str = "TRIX$LRW";
+/// `NUMBER(*, s)`, written with precision zero.
+pub const STAR_NUMBER_TYPE: &str = "TRIX$N";
+/// `NUMBER(p, -s)`, written with the scale's magnitude; precision zero again
+/// stands for `*`.
+pub const NEGATIVE_SCALE_TYPE: &str = "TRIX$M";
 
 #[cfg(test)]
 mod tests {

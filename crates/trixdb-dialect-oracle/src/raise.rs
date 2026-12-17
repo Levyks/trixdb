@@ -51,6 +51,35 @@ pub fn statistics_unavailable(schema: &str, name: &str) -> DbError {
     )
 }
 
+// Declared types.
+pub fn number_precision_out_of_range() -> DbError {
+    ora(
+        1727,
+        "numeric precision specifier is out of range (1 to 38)",
+    )
+}
+pub fn number_scale_out_of_range() -> DbError {
+    ora(1728, "numeric scale specifier is out of range (-84 to 127)")
+}
+pub fn float_precision_out_of_range() -> DbError {
+    ora(1724, "floating point precision is out of range (1 to 126)")
+}
+pub fn zero_length_column() -> DbError {
+    ora(1723, "zero-length columns are not allowed")
+}
+pub fn length_too_long() -> DbError {
+    ora(910, "specified length too long for its datatype")
+}
+pub fn missing_length() -> DbError {
+    ora(906, "missing left parenthesis")
+}
+pub fn datetime_precision_out_of_range() -> DbError {
+    ora(30088, "datetime/interval precision is out of range")
+}
+pub fn invalid_datatype() -> DbError {
+    ora(902, "invalid datatype")
+}
+
 // PL/SQL runtime and compile conditions. These exist only in the Oracle
 // procedural language; named exceptions map to the numbers below.
 pub fn application_error(code: u32, message: impl Into<String>) -> DbError {

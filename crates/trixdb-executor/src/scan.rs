@@ -441,6 +441,8 @@ fn exact_reconstruction_type(data_type: &trixdb_core::DataType) -> bool {
             | trixdb_core::DataType::Date
             | trixdb_core::DataType::Bool
             | trixdb_core::DataType::Varchar { .. }
+            | trixdb_core::DataType::Text(_)
+            | trixdb_core::DataType::Raw { .. }
             | trixdb_core::DataType::Bytes
             | trixdb_core::DataType::Blob
             | trixdb_core::DataType::Decimal { .. }
@@ -664,7 +666,7 @@ fn compile_raw_preds(expr: &BoundExpr) -> Option<Vec<RawSlicePred>> {
                 out.push(RawSlicePred::Timestamp { col, op, rhs: *rhs });
                 true
             }
-            (DataType::Varchar { .. }, Value::Varchar(rhs)) => {
+            (DataType::Varchar { .. } | DataType::Text(_), Value::Varchar(rhs)) => {
                 out.push(RawSlicePred::Varchar {
                     col,
                     op,

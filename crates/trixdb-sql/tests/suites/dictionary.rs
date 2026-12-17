@@ -581,7 +581,8 @@ fn v_dollar_views_and_view_column_metadata_are_accurate() {
     assert_eq!(varchar(&cols[0][0]), "ID");
     assert_eq!(varchar(&cols[0][1]), "NUMBER");
     assert_eq!(cols[0][2], Value::Int64(10));
-    assert!(matches!(cols[0][3], Value::Null));
+    // `NUMBER(10)` is `NUMBER(10,0)`.
+    assert_eq!(cols[0][3], Value::Int64(0));
     assert_eq!(varchar(&cols[1][0]), "TOTAL_AMT");
     assert_eq!(varchar(&cols[1][1]), "NUMBER");
     assert_eq!(cols[1][2], Value::Int64(12));

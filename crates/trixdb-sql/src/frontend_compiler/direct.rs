@@ -988,15 +988,17 @@ fn eval_conjunct_raw(
                 RawCol::Fallback => Ok(RawEvalResult::Fallback),
             }
         }
-        (DataType::Varchar { .. }, Value::Varchar(r)) => match raw.col_str(col_idx)? {
-            RawCol::Null => Ok(RawEvalResult::Reject),
-            RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r.as_str())) {
-                RawEvalResult::Accept
-            } else {
-                RawEvalResult::Reject
-            }),
-            RawCol::Fallback => Ok(RawEvalResult::Fallback),
-        },
+        (DataType::Varchar { .. } | DataType::Text(_), Value::Varchar(r)) => {
+            match raw.col_str(col_idx)? {
+                RawCol::Null => Ok(RawEvalResult::Reject),
+                RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r.as_str())) {
+                    RawEvalResult::Accept
+                } else {
+                    RawEvalResult::Reject
+                }),
+                RawCol::Fallback => Ok(RawEvalResult::Fallback),
+            }
+        }
         (DataType::Bool, Value::Bool(r)) => match raw.col_bool(col_idx)? {
             RawCol::Null => Ok(RawEvalResult::Reject),
             RawCol::Value(v) => Ok(if raw_op.holds(v.cmp(r)) {

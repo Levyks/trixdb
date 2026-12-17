@@ -32,6 +32,9 @@ pub struct ColumnDef {
     pub name: String,
     pub data_type: DataType,
     pub nullable: bool,
+    /// The column is `NOT NULL` only as part of the primary key. Whether that
+    /// outlives the key, or is copied with the column, is the dialect's rule.
+    pub not_null_from_key: bool,
     pub hidden: bool,
     /// SQL expression text captured from DDL. It is parsed and bound at insert
     /// time so deterministic literals and SYSDATE-style defaults both work.
@@ -87,6 +90,7 @@ impl ColumnDef {
             name: name.into(),
             data_type,
             nullable,
+            not_null_from_key: false,
             hidden: false,
             default_sql: None,
             spelling: String::new(),
@@ -159,6 +163,28 @@ impl ColumnDef {
         Ok(())
     }
 
+    /// Whether the column carries a `NOT NULL` of its own.
+    pub fn declares_not_null(&self) -> bool {
+        !self.nullable && !self.not_null_from_key
+    }
+
+    /// Make the column mandatory as part of the primary key.
+    pub fn require_for_key(&mut self) {
+        if self.nullable {
+            self.nullable = false;
+            self.not_null_from_key = true;
+        }
+    }
+
+    /// The column left the primary key. Where the key `declares` its columns
+    /// `NOT NULL`, they stay so.
+    pub fn release_from_key(&mut self, declares: bool) {
+        if self.not_null_from_key {
+            self.nullable = !declares;
+            self.not_null_from_key = false;
+        }
+    }
+
     /// The declared spelling when captured, else the canonical key. Oracle
     /// dictionary representations display the canonical key (correct per
     /// Oracle semantics); MySQL representations display this spelling.
@@ -175,6 +201,7 @@ impl ColumnDef {
             name: "_ROWID".into(),
             data_type: DataType::Int64,
             nullable: false,
+            not_null_from_key: false,
             hidden: true,
             default_sql: None,
             spelling: String::new(),

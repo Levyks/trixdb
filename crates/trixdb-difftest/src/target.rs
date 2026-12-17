@@ -13,7 +13,7 @@ use trixdb::{
     Database, DbError, MemoryTemplate, Outcome as DbOutcome, Session, SessionConfig, TnsHandle,
     Value,
 };
-use trixdb_core::{ColumnMeta, DataType};
+use trixdb_core::{ColumnMeta, DataType, TextKind};
 
 use crate::case::{Bind, is_query};
 use crate::observe::*;
@@ -164,15 +164,19 @@ fn embedded_family(data_type: &DataType, dialect: Dialect) -> Family {
         return crate::mysql::embedded_family(data_type);
     }
     match data_type {
-        DataType::Decimal { .. } | DataType::Int64 | DataType::Float64 => Family::Number,
-        DataType::Varchar { .. } => Family::Char,
+        DataType::Decimal { .. }
+        | DataType::BinaryDecimal { .. }
+        | DataType::Int64
+        | DataType::Float64
+        | DataType::Float32 => Family::Number,
+        DataType::Varchar { .. } | DataType::Text(_) => Family::Char,
         DataType::Date | DataType::DateOnly => Family::Date,
         DataType::Timestamp { .. } | DataType::TimestampLtz { .. } => Family::Timestamp,
         DataType::TimestampTz { .. } => Family::TimestampTz,
         DataType::Time { .. } => Family::Time,
         DataType::IntervalYm { .. } => Family::IntervalYm,
         DataType::IntervalDs { .. } => Family::IntervalDs,
-        DataType::Bytes | DataType::Blob => Family::Raw,
+        DataType::Bytes | DataType::Blob | DataType::Raw { .. } | DataType::LongRaw => Family::Raw,
         DataType::Bool => Family::Bool,
         #[allow(unreachable_patterns)]
         _ => Family::Other,
@@ -186,8 +190,20 @@ fn embedded_class(data_type: &DataType, dialect: Dialect) -> &'static str {
         return "";
     }
     match data_type {
-        DataType::Decimal { .. } | DataType::Int64 => "NUMBER",
+        DataType::Decimal { .. } | DataType::BinaryDecimal { .. } | DataType::Int64 => "NUMBER",
         DataType::Float64 => "FLOAT64",
+        DataType::Float32 => "BINARY_FLOAT",
+        DataType::Text(text) => match text.kind {
+            TextKind::Varchar2 => "VARCHAR2",
+            TextKind::Char => "CHAR",
+            TextKind::Nvarchar2 => "NVARCHAR2",
+            TextKind::Nchar => "NCHAR",
+            TextKind::Long => "LONG",
+            TextKind::Nclob => "NCLOB",
+        },
+        DataType::Raw { .. } => "RAW",
+        DataType::LongRaw => "LONG RAW",
+        DataType::RowId { .. } => "ROWID",
         DataType::Varchar {
             max_len: Some(DataType::CLOB_LENGTH),
         } => "CLOB",
@@ -265,6 +281,7 @@ fn embedded_cell(value: &Value, data_type: &DataType, dialect: Dialect) -> Cell 
         Value::Null => Cell::Null,
         Value::Bool(b) => Cell::Bool(*b),
         Value::Int64(v) => Cell::Exact(Decimal::from_i64(*v)),
+        Value::Float64(v) if *data_type == DataType::Float32 => Cell::Float(Float::f32(*v as f32)),
         Value::Float64(v) => Cell::Float(Float::f64(*v)),
         Value::Decimal(n) => Cell::Exact(embedded_decimal(n, data_type, dialect)),
         Value::Uuid(id) => Cell::Text(trixdb_core::Uuid::from_bytes(*id).to_string()),
@@ -836,6 +853,9 @@ fn wire_bind(bind: &Bind) -> WireValue {
     }
 }
 
+/// The character-set form of a column in the national character set.
+const NATIONAL_FORM: u8 = 2;
+
 /// The type class of an oracle-rs column type, by the driver's variant name;
 /// empty for a type this harness has no model of.
 fn wire_class(debug: &str) -> &'static str {
@@ -994,7 +1014,11 @@ impl Wire {
             .iter()
             .map(|c| {
                 let native = format!("{:?}", c.oracle_type);
-                let class = wire_class(&native);
+                let class = match (wire_class(&native), c.csfrm) {
+                    ("VARCHAR2", NATIONAL_FORM) => "NVARCHAR2",
+                    ("CHAR", NATIONAL_FORM) => "NCHAR",
+                    (class, _) => class,
+                };
                 let mut d =
                     Descriptor::new(&c.name, class_family(class), &native).with_class(class);
                 // Only a constrained NUMBER reports a precision and scale.

@@ -66,8 +66,8 @@ fn parse_column_info(buf: &mut ReadBuffer, caps: &Capabilities) -> Result<Column
     buf.skip(1)?;
 
     // Precision and scale
-    let precision = buf.read_u8()? as i16;
-    let scale = buf.read_u8()? as i16;
+    let precision = buf.read_u8()? as i8 as i16;
+    let scale = buf.read_u8()? as i8 as i16;
 
     // Buffer size
     let buffer_size = buf.read_ub4()?;
