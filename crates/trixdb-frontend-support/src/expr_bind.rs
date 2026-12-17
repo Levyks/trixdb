@@ -66,6 +66,17 @@ pub trait FrontendOps: Send + Sync {
     fn complete(&self, _host: &dyn LowerHost, expr: BoundExpr) -> Result<BoundExpr, DbError> {
         Ok(expr)
     }
+    /// The type a projected expression is described as. Dialect result rules
+    /// (Oracle fixed-length CHAR expressions) refine the shared expression
+    /// type without changing evaluation domains.
+    fn result_type(&self, expr: &BoundExpr) -> DataType {
+        expr.data_type()
+    }
+    /// A bound value read as the frontend describes variables: Oracle binds
+    /// are character variables even when their text is a string literal value.
+    fn bind_value(&self, value: Value, declared: Option<&DataType>) -> BoundExpr {
+        typed_bind(value, declared)
+    }
     fn lower_query<'a>(
         &self,
         query: &'a sqlparser::ast::Query,
@@ -1464,7 +1475,7 @@ impl<'a> Binder<'a> {
                         vec![literal],
                     ));
                 }
-                return Ok(typed_bind(value, declared));
+                return Ok(self.frontend.bind_value(value, declared));
             }
             other => {
                 return Err(DbError::Unsupported(format!(

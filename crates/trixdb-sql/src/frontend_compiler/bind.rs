@@ -1889,7 +1889,11 @@ fn bind_select<'t>(
             .iter()
             .zip(&output_names)
             .map(|(expr, name)| {
-                ColumnMeta::new(name.clone(), expr.data_type(), nullability.nullable(expr))
+                ColumnMeta::new(
+                    name.clone(),
+                    ctx.config.frontend().result_type(expr),
+                    nullability.nullable(expr),
+                )
             })
             .collect();
         return Ok(Some(BoundSelect {
@@ -1947,7 +1951,7 @@ fn bind_select<'t>(
             .map(|(expr, name)| {
                 ColumnMeta::new(
                     name.clone(),
-                    aggregate_aware_type(expr, &specs),
+                    aggregate_aware_type(expr, &specs, ctx.config.frontend()),
                     nullability.nullable(expr),
                 )
             })
@@ -1976,7 +1980,11 @@ fn bind_select<'t>(
             .iter()
             .zip(&output_names)
             .map(|(expr, name)| {
-                ColumnMeta::new(name.clone(), expr.data_type(), nullability.nullable(expr))
+                ColumnMeta::new(
+                    name.clone(),
+                    ctx.config.frontend().result_type(expr),
+                    nullability.nullable(expr),
+                )
             })
             .collect();
         if mysql_scalar_aggregate_quirk && group_exprs.is_empty() {
@@ -2049,13 +2057,17 @@ fn schema_with_input_carry(
     schema
 }
 
-fn aggregate_aware_type(expr: &BoundExpr, specs: &[AggregateSpec]) -> DataType {
+fn aggregate_aware_type(
+    expr: &BoundExpr,
+    specs: &[AggregateSpec],
+    frontend: &dyn crate::dialect::FrontendOps,
+) -> DataType {
     if let ExprKind::AggregateRef(index) = expr.node()
         && let Some(spec) = specs.get(*index)
     {
-        return BoundExpr::aggregate(spec.clone()).data_type();
+        return frontend.result_type(&BoundExpr::aggregate(spec.clone()));
     }
-    expr.data_type()
+    frontend.result_type(expr)
 }
 
 /// The expressions a window evaluates for each row.

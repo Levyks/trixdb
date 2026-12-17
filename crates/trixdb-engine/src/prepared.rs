@@ -697,7 +697,7 @@ impl Session {
             StatementRef::Sql(sql) => sql,
         };
         if has_bind_metadata(params) {
-            match self.prepare(sql) {
+            match self.prepare_typed(sql, params) {
                 Ok(prepared) => return self.execute_prepared_bound(&prepared, params),
                 // Direct-only statements have no description; their declared
                 // types still apply to the values.
@@ -722,7 +722,7 @@ impl Session {
         match statement {
             StatementRef::Prepared(stmt) => self.query_prepared_bound(stmt, params),
             StatementRef::Sql(sql) if has_bind_metadata(params) => {
-                let prepared = self.prepare(sql)?;
+                let prepared = self.prepare_typed(sql, params)?;
                 self.query_prepared_bound(&prepared, params)
             }
             StatementRef::Sql(sql) => {

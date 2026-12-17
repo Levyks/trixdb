@@ -31,7 +31,7 @@ use super::subquery::SemiJoinPlan;
 use super::subquery::build_subquery_evaluator;
 use super::{LogicalSubqueryBatch, PartitionScanTrace, ReadContext};
 use crate::catalog::{TableDef, ViewDef, scan_partitions_visible};
-use crate::dialect::BindConfig;
+use crate::dialect::{BindConfig, BindConfigExt as _};
 use trixdb_compiler_port::Frame;
 
 /// Outer rows a semi-join answers with per-row index probes before reading the
@@ -546,6 +546,14 @@ fn open_node(
             carry_input_for_order,
         } => {
             let child = open_node(input, ctx, frame, reorder)?;
+            // Runtime values can change a projection's type (an untyped bind
+            // multiplied by a number); constant folding can only widen the
+            // value, so keep the described type for closed expressions.
+            let open: Vec<bool> = exprs.iter().map(|expr| {
+                trixdb_ir::expr::contains_open_value(expr)
+                    || matches!(expr.node(), ExprKind::RuntimeSlot { .. }
+                        | ExprKind::ScalarSubquery { .. })
+            }).collect();
             let mut exprs = frame.exprs(exprs)?;
             let mut schema = schema.clone();
             if let Some(LogicalSubqueryBatch { captures }) = subqueries {
@@ -561,8 +569,10 @@ fn open_node(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
             }
-            for (column, expr) in schema.iter_mut().zip(&exprs) {
-                column.data_type = expr.data_type();
+            for ((column, expr), open) in schema.iter_mut().zip(&exprs).zip(&open) {
+                if *open || column.data_type == (DataType::Varchar { max_len: None }) {
+                    column.data_type = ctx.config.frontend().result_type(expr);
+                }
             }
             child.wrap(|input| {
                 if *carry_input_for_order {

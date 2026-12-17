@@ -111,6 +111,24 @@ impl FrontendOps for OracleProfile {
         crate::typing::complete(host, expr)
     }
 
+    fn result_type(&self, expr: &BoundExpr) -> DataType {
+        crate::typing::result_type(expr)
+    }
+
+    fn bind_value(
+        &self,
+        value: trixdb_core::Value,
+        declared: Option<&DataType>,
+    ) -> BoundExpr {
+        if matches!(value, trixdb_core::Value::Varchar(_)) {
+            let ty = declared
+                .cloned()
+                .unwrap_or(DataType::Varchar { max_len: None });
+            return BoundExpr::cast(BoundExpr::literal(value), ty);
+        }
+        trixdb_ir::expr::typed_bind(value, declared)
+    }
+
     fn lower_query<'a>(
         &self,
         query: &'a Query,

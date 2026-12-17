@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use oracle_rs::types::{LobData, LobValue};
 use oracle_rs::{Config, Connection, Value as WireValue};
 use trixdb::{
-    Database, DbError, MemoryTemplate, Outcome as DbOutcome, Session, SessionConfig, TnsHandle,
-    Value,
+    BoundParam, Database, DbError, Decimal as CoreDecimal, MemoryTemplate, Outcome as DbOutcome,
+    Session, SessionConfig, StatementRef, TnsHandle, Value,
 };
 use trixdb_core::{ColumnMeta, DataType, TextKind};
 
@@ -365,17 +365,31 @@ fn embedded_cell(value: &Value, data_type: &DataType, dialect: Dialect) -> Cell 
     }
 }
 
-fn embedded_bind(bind: &Bind) -> Value {
+fn embedded_bind(bind: &Bind, dialect: Dialect) -> BoundParam {
+    let oracle = !dialect.is_mysql();
     match bind {
-        Bind::Null => Value::Null,
-        Bind::Int(v) => Value::Int64(*v),
-        Bind::Float(v) => Value::Float64(*v),
-        Bind::Str(s) => Value::Varchar(s.clone()),
-        Bind::Bytes(b) => Value::Bytes(b.clone()),
+        Bind::Null => BoundParam::value(Value::Null),
+        Bind::Int(v) => BoundParam::value(Value::Int64(*v)),
+        // Oracle JDBC setDouble binds a NUMBER, not a binary float.
+        Bind::Float(v) if oracle => {
+            let exact = CoreDecimal::try_from(*v).unwrap_or_else(|_| CoreDecimal::from(0));
+            BoundParam::value(Value::Decimal(exact)).with_data_type(DataType::Decimal {
+                precision: None,
+                scale: None,
+            })
+        }
+        Bind::Float(v) => BoundParam::value(Value::Float64(*v)),
+        Bind::Str(s) => BoundParam::value(Value::Varchar(s.clone())),
+        Bind::Bytes(b) => BoundParam::value(Value::Bytes(b.clone())),
         Bind::Date(y, mo, d, h, mi, s) => {
             let days = days_from_civil(i64::from(*y), u32::from(*mo), u32::from(*d));
             let secs = days * 86_400 + i64::from(*h) * 3600 + i64::from(*mi) * 60 + i64::from(*s);
-            Value::Timestamp(secs * 1_000_000)
+            let value = Value::Timestamp(secs * 1_000_000);
+            if oracle {
+                BoundParam::value(value).with_data_type(DataType::Date)
+            } else {
+                BoundParam::value(value)
+            }
         }
     }
 }
@@ -385,27 +399,27 @@ fn run_embedded(
     spec: &Spec,
     dialect: Dialect,
     sql: &str,
-    binds: &[Value],
+    binds: &[BoundParam],
 ) -> Outcome {
     let Inner { session, tally } = inner;
     let execution = if spec.prepared {
         // Statements the prepare surface does not take run as text, counted
         // as such so the variant reports it did not exercise its path.
-        match session.prepare(sql) {
+        match session.prepare_typed(sql, binds) {
             Ok(prepared) => {
                 tally.prepared += 1;
-                session.execute_prepared(&prepared, binds)
+                session.execute_prepared_bound(&prepared, binds)
             }
             Err(DbError::Unsupported(_)) => {
                 tally.fallbacks += 1;
                 tally.text += 1;
-                session.execute(sql, binds)
+                session.execute_statement_ref(StatementRef::Sql(sql), binds)
             }
             Err(e) => return db_error(&e, Stage::Prepare, 0, dialect),
         }
     } else {
         tally.text += 1;
-        session.execute(sql, binds)
+        session.execute_statement_ref(StatementRef::Sql(sql), binds)
     };
     let execution = match execution {
         Ok(e) => e,
@@ -547,7 +561,7 @@ impl Conn for Embedded {
             .cancellation();
         let (spec, dialect) = (self.spec.clone(), self.dialect);
         let sql = sql.to_string();
-        let binds: Vec<Value> = binds.iter().map(embedded_bind).collect();
+        let binds: Vec<BoundParam> = binds.iter().map(|b| embedded_bind(b, dialect)).collect();
         let work = tokio::task::spawn_blocking(move || {
             let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
             run_embedded(&mut inner, &spec, dialect, &sql, &binds)

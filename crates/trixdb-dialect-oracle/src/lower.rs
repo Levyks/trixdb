@@ -3,9 +3,9 @@
 //! ordered aggregates, `AT TIME ZONE` and `DATE` arithmetic.
 
 use sqlparser::ast::{
-    BinaryOperator, DataType as AstDataType, DateTimeField, Expr, Function, Ident, Interval,
+    BinaryOperator, DataType as AstDataType, DateTimeField, Expr, Function, Ident, Interval, Value as AstValue,
 };
-use trixdb_core::{DataType, DatetimeFault, DbError, FunctionFault, Release, Value};
+use trixdb_core::{DataType, DatetimeFault, DbError, FunctionFault, Release, TextKind, TextType, Value};
 use trixdb_frontend_support::lower::{
     LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call, reject_json_clauses,
     string_literal,
@@ -122,6 +122,13 @@ pub fn expression<H: LowerHost + ?Sized>(
             };
             Ok(Some(BoundExpr::cast(BoundExpr::literal(value), data_type)))
         }
+        Expr::Value(value) => match &value.value {
+            AstValue::NationalStringLiteral(text) => Ok(Some(national_literal(text))),
+            AstValue::NationalQuoteDelimitedStringLiteral(text) => {
+                Ok(Some(national_literal(&text.value)))
+            }
+            _ => Ok(None),
+        },
         Expr::Interval(interval) => interval_expression(interval).map(Some),
         Expr::Extract { field, expr, .. } => {
             let value = host.bind(expr, scope)?;
@@ -158,6 +165,19 @@ pub fn expression<H: LowerHost + ?Sized>(
         }
         _ => Ok(None),
     }
+}
+
+/// A national literal is an `NCHAR` value; keep its character-set form in the
+/// expression's described type without changing its text.
+fn national_literal(text: &str) -> BoundExpr {
+    let len = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+    let ty = DataType::Text(TextType::new(TextKind::Nchar, Some(len), false));
+    let value = if text.is_empty() {
+        Value::Null
+    } else {
+        Value::Varchar(text.to_string())
+    };
+    BoundExpr::cast(BoundExpr::literal(value), ty)
 }
 
 fn call<H: LowerHost + ?Sized>(

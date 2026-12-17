@@ -2,10 +2,10 @@
 //! type and convert the others with the session's formats; this decides the
 //! conversions when an expression is bound, so evaluation never guesses.
 
-use trixdb_core::{DataType, DbError, Row, Value};
+use trixdb_core::{DataType, DbError, Row, TextKind, TextType, Value};
 use trixdb_frontend_support::lower::{LowerHost, string_literal};
 use trixdb_ir::BinaryOp;
-use trixdb_ir::expr::{BoundExpr, ExprKind, OracleFunc, ScalarFunc};
+use trixdb_ir::expr::{BoundExpr, ExprKind, ExprRef, OracleFunc, ScalarFunc};
 
 /// The families conversion tells apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +84,148 @@ pub(crate) fn kind(expr: &BoundExpr) -> Kind {
     }
 }
 
+/// The text type a fixed-length Oracle expression is described with.
+fn char_text(kind: TextKind, len: Option<u32>) -> DataType {
+    DataType::Text(TextType::new(kind, len, false))
+}
+
+fn fixed_kind(ty: &DataType) -> Option<TextKind> {
+    match ty {
+        DataType::Text(text) if matches!(text.kind, TextKind::Char | TextKind::Nchar) => {
+            Some(text.kind)
+        }
+        _ => None,
+    }
+}
+
+fn fixed_len(ty: &DataType) -> Option<u32> {
+    match ty {
+        DataType::Text(text) => text.max_len,
+        _ => None,
+    }
+}
+
+fn is_null_literal(expr: ExprRef<'_>) -> bool {
+    matches!(expr.node(), ExprKind::Literal(Value::Null))
+}
+
+/// Combine result types of alternatives: all fixed CHAR/NCHAR of one kind stay
+/// fixed with the widest length, any variable text makes the result variable.
+fn combine_text(types: &[DataType], concat: bool) -> Option<DataType> {
+    let mut kind: Option<TextKind> = None;
+    let mut len: Option<u32> = Some(0);
+    let mut seen = false;
+    for ty in types {
+        let this = fixed_kind(ty)?;
+        seen = true;
+        match kind {
+            Some(previous) if previous != this => return None,
+            None => kind = Some(this),
+            _ => {}
+        }
+        len = match (len, fixed_len(ty)) {
+            (Some(a), Some(b)) if concat => Some(a.saturating_add(b)),
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
+    }
+    seen.then(|| char_text(kind.unwrap_or(TextKind::Char), len))
+}
+
+fn result_type_ref(expr: ExprRef<'_>) -> DataType {
+    let default = expr.data_type();
+    match expr.node() {
+        ExprKind::Literal(Value::Varchar(text)) => {
+            let len = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+            char_text(TextKind::Char, Some(len))
+        }
+        ExprKind::Cast { data_type, .. } => data_type.clone(),
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::StringConcat,
+            right,
+        } => {
+            let types = [result_type_ref(left), result_type_ref(right)];
+            combine_text(&types, true).unwrap_or(default)
+        }
+        ExprKind::Scalar { func, args } => match func {
+            ScalarFunc::Upper | ScalarFunc::Lower | ScalarFunc::Reverse => {
+                let Some(first) = args.first() else {
+                    return default;
+                };
+                let ty = result_type_ref(first);
+                if fixed_kind(&ty).is_some() {
+                    ty
+                } else {
+                    default
+                }
+            }
+            ScalarFunc::Concat(_) => {
+                let types: Vec<DataType> = args
+                    .iter()
+                    .filter(|arg| !is_null_literal(*arg))
+                    .map(result_type_ref)
+                    .collect();
+                if types.is_empty() {
+                    default
+                } else {
+                    combine_text(&types, true).unwrap_or(default)
+                }
+            }
+            ScalarFunc::Coalesce | ScalarFunc::NullIf => {
+                let types: Vec<DataType> = args
+                    .iter()
+                    .filter(|arg| !is_null_literal(*arg))
+                    .map(result_type_ref)
+                    .collect();
+                if types.is_empty() {
+                    default
+                } else {
+                    combine_text(&types, false).unwrap_or(default)
+                }
+            }
+            _ => default,
+        },
+        ExprKind::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            let types: Vec<DataType> = conditions
+                .iter()
+                .map(|(_, result)| result)
+                .filter(|result| !is_null_literal(*result))
+                .chain(else_result.filter(|result| !is_null_literal(*result)))
+                .map(result_type_ref)
+                .collect();
+            if types.is_empty() {
+                default
+            } else {
+                combine_text(&types, false).unwrap_or(default)
+            }
+        }
+        ExprKind::Aggregate(spec) => {
+            if matches!(
+                spec.func,
+                trixdb_ir::expr::AggregateFunc::Min | trixdb_ir::expr::AggregateFunc::Max
+            ) && let Some(arg) = spec.arg.as_deref()
+            {
+                return result_type_ref(arg.as_ref());
+            }
+            default
+        }
+        _ => default,
+    }
+}
+
+/// The Oracle result descriptor type of a projected expression: string
+/// literals are fixed-length `CHAR`, and the string functions that preserve
+/// their argument's fixed/character-set form keep it. Evaluation domains stay
+/// the shared expression type.
+pub fn result_type(expr: &BoundExpr) -> DataType {
+    result_type_ref(expr.as_ref())
+}
+
 const DATE_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS";
 const TIMESTAMP_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.FF";
 const TIMESTAMP_TZ_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.FF TZH:TZM";
@@ -143,6 +285,10 @@ fn settle(expr: BoundExpr) -> BoundExpr {
         return expr;
     }
     match expr.eval(&Row::new(Vec::new())) {
+        Ok(value @ Value::Varchar(_)) => BoundExpr::cast(
+            BoundExpr::literal(value),
+            DataType::Varchar { max_len: None },
+        ),
         Ok(value) => BoundExpr::literal(value),
         Err(_) => expr,
     }

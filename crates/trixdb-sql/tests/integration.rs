@@ -134,6 +134,8 @@ mod mysql_events;
 mod mysql_views;
 #[path = "suites/oracle_builtins.rs"]
 mod oracle_builtins;
+#[path = "suites/oracle_core.rs"]
+mod oracle_core;
 #[path = "suites/oracle_ddl_ext.rs"]
 mod oracle_ddl_ext;
 #[path = "suites/oracle_functions.rs"]

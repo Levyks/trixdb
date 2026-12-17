@@ -14,9 +14,6 @@ use crate::properties::unique_keys;
 pub fn optimize_logical<P: PlanPayload>(mut query: LogicalQuery<P>) -> LogicalQuery<P> {
     query.body = Box::new(optimize_node(*query.body));
     query.body = Box::new(drop_redundant_distinct(*query.body));
-    query.deferred_projection = query
-        .deferred_projection
-        .map(|exprs| exprs.into_iter().map(fold_constants).collect());
     query
 }
 
@@ -174,11 +171,11 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
         } => LogicalPlan::Aggregate {
             input: Box::new(optimize_node(*input)),
             input_width,
-            group_exprs: group_exprs.into_iter().map(fold_constants).collect(),
+            group_exprs,
             grouping_sets,
             specs,
             subqueries,
-            output_exprs: output_exprs.into_iter().map(fold_constants).collect(),
+            output_exprs,
             having: having.map(fold_constants),
             physical_schema,
             carry_input_for_order,
@@ -191,7 +188,9 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             carry_input_for_order,
         } => LogicalPlan::Project {
             input: Box::new(optimize_node(*input)),
-            exprs: exprs.into_iter().map(fold_constants).collect(),
+            // Keep projected expressions: constant folding would erase the
+            // expression shape from which frontends derive result metadata.
+            exprs,
             subqueries,
             physical_schema,
             carry_input_for_order,

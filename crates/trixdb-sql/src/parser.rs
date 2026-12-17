@@ -323,6 +323,34 @@ impl Frontend {
         }
     }
 
+    /// The described type of an expression under this frontend's result rules.
+    pub fn result_type(&self, expr: &BoundExpr) -> trixdb_core::DataType {
+        match self {
+            Self::Oracle(_) => trixdb_dialect_oracle::typing::result_type(expr),
+            Self::MySql(..) => expr.data_type(),
+        }
+    }
+
+    /// A bound value under this frontend's variable typing rules.
+    pub fn bind_value(
+        &self,
+        value: trixdb_core::Value,
+        declared: Option<&trixdb_core::DataType>,
+    ) -> BoundExpr {
+        match self {
+            Self::Oracle(_) => {
+                if matches!(value, trixdb_core::Value::Varchar(_)) {
+                    let ty = declared
+                        .cloned()
+                        .unwrap_or(trixdb_core::DataType::Varchar { max_len: None });
+                    return BoundExpr::cast(BoundExpr::literal(value), ty);
+                }
+                trixdb_ir::expr::typed_bind(value, declared)
+            }
+            Self::MySql(..) => trixdb_ir::expr::typed_bind(value, declared),
+        }
+    }
+
     /// The rewrites this frontend applies to a query before binding.
     pub fn lower_query<'a>(
         &self,
@@ -641,6 +669,18 @@ impl FrontendOps for crate::dialect::Frontend {
 
     fn complete(&self, host: &dyn LowerHost, expr: BoundExpr) -> Result<BoundExpr, DbError> {
         crate::dialect::Frontend::complete(self, host, expr)
+    }
+
+    fn result_type(&self, expr: &BoundExpr) -> trixdb_core::DataType {
+        crate::dialect::Frontend::result_type(self, expr)
+    }
+
+    fn bind_value(
+        &self,
+        value: trixdb_core::Value,
+        declared: Option<&trixdb_core::DataType>,
+    ) -> BoundExpr {
+        crate::dialect::Frontend::bind_value(self, value, declared)
     }
 
     fn lower_query<'a>(
