@@ -47,8 +47,10 @@ pub use profile::{
     AnalyzeTable, Command, CreateSequence, DialectPolicy, DialectPolicyOp, DialectPolicyResult,
     RenameTable, SessionChange, SettingScope, Target, TruncateTable, TxnAction, VariableScope,
 };
-pub use query::{QueryContext, QueryOutput, QueryProgram, SnapshotRead};
-pub use schema::{LockTables, SchemaCommand, SessionLockTables, SessionTableLock};
+pub use query::{QueryContext, QueryOutput, QueryProgram, QueryRoutineHost, SnapshotRead};
+pub use schema::{
+    LockTables, SchemaCommand, SessionLockTables, SessionTableLock,
+};
 pub use scope::{CatalogScope, DefinitionNotes};
 pub use statement::{
     Assigned, NormalizedText, ProceduralEntry, SessionStatement, Statement, StatementAction,

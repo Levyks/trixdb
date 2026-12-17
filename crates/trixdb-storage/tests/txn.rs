@@ -284,6 +284,35 @@ fn coordinator_applies_partition_zero_after_data_partitions() {
 }
 
 #[test]
+fn branch_writes_merge_or_discard_without_undoing_owner_changes() {
+    let storage = Storage::in_memory().unwrap();
+    let mut owner = storage.begin().unwrap();
+    owner.savepoint("outer");
+    owner.put(0, b"p".to_vec(), b"before".to_vec());
+
+    let mut discarded = owner.branch();
+    discarded.put(0, b"discarded".to_vec(), b"x".to_vec());
+    discarded.discard();
+    assert_eq!(owner.get(0, b"discarded").unwrap(), None);
+
+    let mut branch = owner.branch();
+    let frame = owner.push_statement_frame();
+    branch.put(0, b"from_branch".to_vec(), b"yes".to_vec());
+    // The owner changes another key while the branch exists.
+    owner.put(0, b"p".to_vec(), b"owner".to_vec());
+    owner.merge_branch(branch).unwrap();
+    assert_eq!(owner.get(0, b"from_branch").unwrap(), Some(b"yes".to_vec()));
+    assert_eq!(owner.get(0, b"p").unwrap(), Some(b"owner".to_vec()));
+
+    owner.rollback_statement_frame(frame).unwrap();
+    assert_eq!(owner.get(0, b"from_branch").unwrap(), None);
+    assert_eq!(owner.get(0, b"p").unwrap(), Some(b"before".to_vec()));
+    owner.rollback_to_savepoint("outer").unwrap();
+    assert_eq!(owner.get(0, b"p").unwrap(), None);
+    owner.rollback();
+}
+
+#[test]
 fn release_savepoint_releases_nested_savepoints_and_preserves_writes() {
     let storage = Storage::in_memory().unwrap();
     let mut txn = storage.begin().unwrap();

@@ -132,6 +132,8 @@ mod mysql_ddl;
 mod mysql_events;
 #[path = "suites/mysql_multitable_write.rs"]
 mod mysql_multitable_write;
+#[path = "suites/mysql_stored.rs"]
+mod mysql_stored;
 #[path = "suites/mysql_views.rs"]
 mod mysql_views;
 #[path = "suites/oracle_builtins.rs"]

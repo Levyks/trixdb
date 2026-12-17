@@ -559,6 +559,11 @@ impl LanguageState {
         self.user_variables.set(name, value, ty);
     }
 
+    /// Assign the MySQL user variable `name` with a declared source type.
+    pub fn set_user_variable_typed(&mut self, name: &str, value: Value, ty: Ty) {
+        self.user_variables.set(name, value, ty);
+    }
+
     /// Start with the global values of the MySQL variables.
     /// Returns the transaction isolation they set.
     pub fn inherit(&mut self, globals: &Arc<Globals>) -> Option<trixdb_core::IsolationLevel> {

@@ -281,6 +281,19 @@ impl ProceduralHost for SessionHost<'_> {
         Ok(())
     }
 
+    fn set_user_variable_typed(
+        &mut self,
+        name: &str,
+        value: Value,
+        ty: trixdb_ir::mysql::Ty,
+    ) -> Result<(), DbError> {
+        self.session
+            .core
+            .language
+            .set_user_variable_typed(name, value, ty);
+        Ok(())
+    }
+
     fn system_variable(&mut self, name: &str) -> Result<Value, DbError> {
         self.session.core.language.system_variable(name)
     }

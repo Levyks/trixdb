@@ -120,5 +120,6 @@ pub trait TriggerCompiler: Send + Sync {
         &self,
         unit: &ProgramUnitDef,
         header: &TriggerHeader,
+        columns: Option<&[trixdb_catalog::ColumnDef]>,
     ) -> Result<CompiledTrigger, Fault>;
 }

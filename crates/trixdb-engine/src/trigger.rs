@@ -106,18 +106,20 @@ pub fn header(
     Ok(Arc::clone(&runtime(unit, compiler)?.header))
 }
 
-/// Compile and cache the body of a stored trigger on first use.
+/// Compile and cache the body of a stored trigger on first use. `columns` are
+/// the target's columns, which give row pseudocolumn reads their domains.
 #[allow(clippy::result_large_err)]
 pub fn body(
     unit: &ProgramUnitDef,
     compiler: &dyn TriggerCompiler,
+    columns: Option<&[trixdb_catalog::ColumnDef]>,
 ) -> Result<Arc<CompiledTrigger>, DbError> {
     let runtime = runtime(unit, compiler)?;
     let cached = runtime.header.clone();
     let compiled = runtime.body.get_or_init(|| {
         #[cfg(feature = "test-support")]
         stats::body_compiled();
-        compiler.compile_body(unit, &cached).map(Arc::new)
+        compiler.compile_body(unit, &cached, columns).map(Arc::new)
     });
     match compiled {
         Ok(trigger) => Ok(Arc::clone(trigger)),
@@ -286,7 +288,7 @@ impl<'a> TableTriggers<'a> {
                 && header.timing == timing
                 && Self::matches(header, table, event, changed)
             {
-                let trigger = body(unit, self.compiler)?;
+                let trigger = body(unit, self.compiler, Some(&table.columns))?;
                 self.driver.run(txn, unit, &trigger, event, None, None)?;
             }
         }
@@ -334,7 +336,7 @@ impl<'a> TableTriggers<'a> {
             };
             let old_image = old.map(|values| image(values, None));
             let new_image = new.as_deref().map(|values| image(values, hidden));
-            let trigger = body(unit, self.compiler)?;
+            let trigger = body(unit, self.compiler, Some(&table.columns))?;
             let result = self
                 .driver
                 .run(txn, unit, &trigger, fire.event, old_image, new_image)?;
@@ -456,6 +458,7 @@ impl DmlTriggerHost for dyn TriggerDriver + '_ {
                 &self,
                 _unit: &ProgramUnitDef,
                 _header: &TriggerHeader,
+                _columns: Option<&[trixdb_catalog::ColumnDef]>,
             ) -> Result<CompiledTrigger, Fault> {
                 Err(Fault::new(
                     DbError::Unsupported(

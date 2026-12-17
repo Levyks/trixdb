@@ -295,6 +295,7 @@ pub struct DmlEvaluatorRequest<'a> {
     pub cancel: &'a Cancel,
     pub slots: &'a RuntimeSlotFrame,
     pub rights: Arc<dyn PlanRights>,
+    pub routine_host: Option<Arc<dyn crate::QueryRoutineHost>>,
 }
 
 /// Bound expression evaluator that resolves captured subqueries per row.

@@ -79,6 +79,8 @@ pub struct WriteEnv<'a> {
     pub returning: Option<&'a std::cell::RefCell<Vec<Row>>>,
     /// Descriptors of the collected `RETURNING` columns.
     pub returning_schema: &'a std::cell::RefCell<Vec<ColumnMeta>>,
+    /// Engine service for MySQL stored functions that may change data.
+    pub routine_host: Option<std::sync::Arc<dyn trixdb_compiler_port::QueryRoutineHost>>,
 }
 
 impl<'a> WriteEnv<'a> {
@@ -121,6 +123,7 @@ impl<'a> WriteEnv<'a> {
                         cancel: &self.cancel,
                         slots: self.slots,
                         rights: self.services.plan_rights(),
+                        routine_host: self.routine_host.clone(),
                     },
                 )
             })
