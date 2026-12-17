@@ -1256,40 +1256,6 @@ pub(crate) trait SessionRuntime {
     /// handle belongs to this engine, was compiled under this session's
     /// context and matches the catalog generation the transaction (or the next
     /// one) pins. A failing handle fails before any side effect.
-    fn validate_handle(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError>;
-
-
-    /// Whose handle it is: this engine, compiled under this session context.
-    fn validate_handle_identity(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError>;
-
-
-    /// Whether a compiled artifact's validity proof still matches `cut`.
-    fn validity_matches_cut(
-        &self,
-        validity: &trixdb_ir::Validity,
-        cut: &crate::catalog::CatalogState,
-    ) -> bool;
-
-
-    /// Typed stale-handle error for a proof that no longer matches `cut`.
-    fn stale_validity_error(
-        &self,
-        validity: &trixdb_ir::Validity,
-        cut: &crate::catalog::CatalogState,
-    ) -> Option<DbError>;
-
-
-    /// Whether the catalog the handle was compiled against is still the one the
-    /// transaction (or the next one after an RC refresh) pins, and every
-    /// recorded object dependency still matches that pinned cut (G05.B).
-    fn validate_handle_generation(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError>;
-
-
-    /// The repair-free interior of execute_prepared. `execute_many` drives
-    /// its rows through this path: repair exists for futures DROPPED between
-    /// operations, and a live batch driving its own statements is precisely
-    /// not that â€” re-entering repair here would destroy the batch's own
-    /// undo scope while the batch is still running (E2).
     fn execute_prepared_inner(
         &mut self,
         stmt: &crate::prepared::Prepared,
@@ -3101,90 +3067,6 @@ impl SessionRuntime for Session {
             request,
             &observer,
         )
-    }
-
-    /// The checks every prepared execution shares, single or batched: the
-    /// handle belongs to this engine, was compiled under this session's
-    /// context and matches the catalog generation the transaction (or the next
-    /// one) pins. A failing handle fails before any side effect.
-    fn validate_handle(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
-        self.validate_handle_identity(stmt)?;
-        self.validate_handle_generation(stmt)
-    }
-
-    /// Whose handle it is: this engine, compiled under this session context.
-    fn validate_handle_identity(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
-        let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        if let Err(error) = stmt.validate_identity(&self.engine, &bind) {
-            self.core.instrumentation
-                .stats
-                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Whether a compiled artifact's validity proof still matches `cut`.
-    fn validity_matches_cut(
-        &self,
-        validity: &trixdb_ir::Validity,
-        cut: &crate::catalog::CatalogState,
-    ) -> bool {
-        let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        validity.matches_with_objects(
-            self.engine.inner.engine_id,
-            &bind,
-            cut.generation(),
-            |object| trixdb_engine::prepared::object_version_matches(object, cut),
-        )
-    }
-
-    /// Typed stale-handle error for a proof that no longer matches `cut`.
-    fn stale_validity_error(
-        &self,
-        validity: &trixdb_ir::Validity,
-        cut: &crate::catalog::CatalogState,
-    ) -> Option<DbError> {
-        if self.validity_matches_cut(validity, cut) {
-            return None;
-        }
-        let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        if !validity.bind.same_context(&bind) {
-            Some(DbError::StaleStatement(
-                trixdb_core::StaleReason::ContextChanged,
-            ))
-        } else {
-            Some(DbError::StaleStatement(
-                trixdb_core::StaleReason::CatalogChanged {
-                    compiled: validity.catalog_generation,
-                    pinned: cut.generation(),
-                },
-            ))
-        }
-    }
-
-    /// Whether the catalog the handle was compiled against is still the one the
-    /// transaction (or the next one after an RC refresh) pins, and every
-    /// recorded object dependency still matches that pinned cut (G05.B).
-    fn validate_handle_generation(&self, stmt: &crate::prepared::Prepared) -> Result<(), DbError> {
-        let cut = if self.txn_manager.txn.is_some()
-            && self.effective_isolation() == IsolationLevel::ReadCommitted
-            && self.txn_manager.batch_scope.is_none()
-        {
-            self.engine.inner.catalog.pin()
-        } else {
-            self.txn_manager.pinned_catalog
-                .clone()
-                .unwrap_or_else(|| self.engine.inner.catalog.pin())
-        };
-        let bind = crate::prepared::ContextFingerprint::from_config(&self.core.language).to_bind_key();
-        if let Err(error) = stmt.validate_cut(&bind, self.engine.inner.engine_id, &cut) {
-            self.core.instrumentation
-                .stats
-                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
-            return Err(error);
-        }
-        Ok(())
     }
 
     /// The repair-free interior of execute_prepared. `execute_many` drives

@@ -19,6 +19,8 @@ use crate::config::{LanguageState, SessionConfig};
 use crate::engine::{Engine, WriteAdmissionGuard};
 use crate::transaction::{CommitSettlement, TransactionManager};
 use crate::cursor::CursorRegistry;
+use crate::prepared::{Prepared, PreparedArtifacts};
+use crate::result::ContextFingerprint;
 
 /// The identity a session was opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1138,6 +1140,102 @@ impl<F> Session<F> {
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
         self.core
             .release_savepoint(&mut self.txn_manager, name)
+    }
+
+    /// The checks every prepared execution shares, single or batched: the
+    /// handle belongs to this engine, was compiled under this session's
+    /// context and matches the catalog generation the transaction (or the next
+    /// one) pins. A failing handle fails before any side effect.
+    pub fn validate_handle<T: PreparedArtifacts>(
+        &self,
+        stmt: &Prepared<T>,
+    ) -> Result<(), DbError> {
+        self.validate_handle_identity(stmt)?;
+        self.validate_handle_generation(stmt)
+    }
+
+    /// Whose handle it is: this engine, compiled under this session context.
+    pub fn validate_handle_identity<T: PreparedArtifacts>(
+        &self,
+        stmt: &Prepared<T>,
+    ) -> Result<(), DbError> {
+        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        if let Err(error) = stmt.validate_identity(&self.engine, &bind) {
+            self.core
+                .instrumentation
+                .stats
+                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Whether a compiled artifact's validity proof still matches `cut`.
+    pub fn validity_matches_cut(
+        &self,
+        validity: &trixdb_ir::Validity,
+        cut: &trixdb_catalog::CatalogState,
+    ) -> bool {
+        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        validity.matches_with_objects(
+            self.engine.inner.engine_id,
+            &bind,
+            cut.generation(),
+            |object| crate::prepared::object_version_matches(object, cut),
+        )
+    }
+
+    /// Typed stale-handle error for a proof that no longer matches `cut`.
+    pub fn stale_validity_error(
+        &self,
+        validity: &trixdb_ir::Validity,
+        cut: &trixdb_catalog::CatalogState,
+    ) -> Option<DbError> {
+        if self.validity_matches_cut(validity, cut) {
+            return None;
+        }
+        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        if !validity.bind.same_context(&bind) {
+            Some(DbError::StaleStatement(
+                trixdb_core::StaleReason::ContextChanged,
+            ))
+        } else {
+            Some(DbError::StaleStatement(
+                trixdb_core::StaleReason::CatalogChanged {
+                    compiled: validity.catalog_generation,
+                    pinned: cut.generation(),
+                },
+            ))
+        }
+    }
+
+    /// Whether the catalog the handle was compiled against is still the one the
+    /// transaction (or the next one after an RC refresh) pins, and every
+    /// recorded object dependency still matches that pinned cut (G05.B).
+    pub fn validate_handle_generation<T: PreparedArtifacts>(
+        &self,
+        stmt: &Prepared<T>,
+    ) -> Result<(), DbError> {
+        let cut = if self.txn_manager.txn.is_some()
+            && self.core.effective_isolation(&self.txn_manager) == IsolationLevel::ReadCommitted
+            && self.txn_manager.batch_scope.is_none()
+        {
+            self.engine.inner.catalog.pin()
+        } else {
+            self.txn_manager
+                .pinned_catalog
+                .clone()
+                .unwrap_or_else(|| self.engine.inner.catalog.pin())
+        };
+        let bind = ContextFingerprint::from_config(&self.core.language).to_bind_key();
+        if let Err(error) = stmt.validate_cut(&bind, self.engine.inner.engine_id, &cut) {
+            self.core
+                .instrumentation
+                .stats
+                .count(&self.core.instrumentation.stats.program_validation_failures, 1);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn user(&self) -> &str {
