@@ -7,7 +7,7 @@ use trixdb_catalog::{CatalogState, allocate_table_rowids};
 use trixdb_compiler_port::dml::{BoundInsertInputs, InsertPlanSource, Mutation, ValuesCell};
 use trixdb_compiler_port::frame::Frame;
 use trixdb_compiler_port::{BindInputs, Command, Program};
-use trixdb_core::{DbError, IsolationLevel, Row, Value};
+use trixdb_core::{DbError, Row, Value};
 use trixdb_executor::seqproj::KeyColumns;
 use trixdb_ir::expr::ExprKind;
 
@@ -151,6 +151,7 @@ impl Session {
         let whole = |error| BatchFailure::new(0, error);
         let autocommit = self.core.effective_autocommit(&self.txn_manager);
         self.sequences.generated_id = None;
+        self.sequences.series = self.core.language.key_series();
         self.sequences.supplied_id = None;
         self.sequences.warnings = 0;
         // The namespace registers exactly as the statement driver does it:

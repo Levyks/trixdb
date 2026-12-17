@@ -2338,6 +2338,33 @@ pub fn next_sequence_value_committed(
     storage: &Storage,
     sequence: &SequenceDef,
 ) -> Result<i64, DbError> {
+    next_sequence_value_adjusted(storage, sequence, Some)
+}
+
+/// Allocate the first value of the series `offset`, `offset + increment`, ...
+/// the sequence has not passed. Sessions that share the sequence under
+/// different series never get the same value.
+pub fn next_sequence_value_in_series(
+    storage: &Storage,
+    sequence: &SequenceDef,
+    increment: i64,
+    offset: i64,
+) -> Result<i64, DbError> {
+    next_sequence_value_adjusted(storage, sequence, |next| {
+        let steps = next.checked_sub(offset)?.max(0);
+        steps
+            .checked_add(increment - 1)?
+            .checked_div(increment)?
+            .checked_mul(increment)?
+            .checked_add(offset)
+    })
+}
+
+fn next_sequence_value_adjusted(
+    storage: &Storage,
+    sequence: &SequenceDef,
+    adjust: impl Fn(i64) -> Option<i64>,
+) -> Result<i64, DbError> {
     commit_metadata_mutation(storage, None, |txn| {
         // Identity revalidation under the mini-transaction's own committed
         // read (C3 B6): mere name existence is not enough — a DROP plus
@@ -2368,6 +2395,10 @@ pub fn next_sequence_value_committed(
         // lock-only — it never creates a version of its own.
         txn.context_mut().conflict_keys.push((0, catalog_key));
         let next = advance_sequence_value(read_sequence_state(txn, sequence.id)?, sequence)?;
+        let next = adjust(next).ok_or_else(|| DbError::Sequence {
+            name: sequence.name.clone(),
+            fault: trixdb_core::SequenceFault::CounterOverflow,
+        })?;
         write_sequence_state(txn, sequence.id, next);
         Ok(next)
     })

@@ -131,6 +131,9 @@ pub struct SequenceCurrval {
     /// generated. The row may still be skipped or changed by a trigger.
     generated_column: Option<usize>,
     keys: Option<KeyCollector>,
+    /// `auto_increment_increment` and `auto_increment_offset` of the session,
+    /// when they are not both one.
+    pub series: Option<(i64, i64)>,
     /// Warnings the current statement or batch raised.
     pub warnings: u32,
     /// Values allocated since triggers last saw them.

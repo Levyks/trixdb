@@ -212,6 +212,8 @@ pub enum AlterOperation {
         implicit_default: bool,
     },
     RedefineColumn(Box<ColumnRedefinition>),
+    /// The next generated key is this one, or the one after the largest stored.
+    RestartKeys(i64),
     /// Drop an index of this table by its name, whatever made it.
     DropIndex(String),
     AddConstraint(TableConstraint),

@@ -176,3 +176,73 @@ REPLACE INTO wr_rm VALUES (9, 'new')
 INSERT INTO wr_od VALUES (1, 0) ON DUPLICATE KEY UPDATE hits = wr_od.hits + 1
 -- differential
 -- end
+
+-- case: insert_set_expression_and_default
+-- setup: CREATE TABLE wr_s (id INT AUTO_INCREMENT PRIMARY KEY, a INT DEFAULT 7, b VARCHAR(9))
+-- setup: INSERT INTO wr_s SET b = CONCAT('x', 1 + 1)
+SELECT * FROM wr_s
+-- differential
+-- end
+
+-- case: insert_set_column_twice
+-- setup: CREATE TABLE wr_s (a INT, b INT)
+INSERT INTO wr_s SET a = 1, a = 2
+-- differential
+-- end
+
+-- case: insert_set_on_duplicate
+-- setup: CREATE TABLE wr_s (id INT PRIMARY KEY, n INT)
+-- setup: INSERT INTO wr_s VALUES (1, 1)
+INSERT INTO wr_s SET id = 1, n = 5 ON DUPLICATE KEY UPDATE n = n + VALUES(n)
+-- differential
+-- end
+
+-- case: insert_empty_rows_take_defaults
+-- setup: CREATE TABLE wr_e (id INT AUTO_INCREMENT PRIMARY KEY, a INT DEFAULT 7)
+INSERT INTO wr_e VALUES (), ()
+-- differential
+-- end
+
+-- case: insert_empty_row_mandatory_column
+-- setup: CREATE TABLE wr_e (a INT NOT NULL)
+INSERT INTO wr_e VALUES ()
+-- differential
+-- end
+
+-- case: auto_increment_series_after_explicit_key
+-- setup: CREATE TABLE wr_k (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+-- setup: INSERT INTO wr_k VALUES (6, 0)
+-- setup: SET SESSION auto_increment_increment = 10
+-- setup: SET SESSION auto_increment_offset = 3
+-- setup: INSERT INTO wr_k (v) VALUES (1), (2)
+SELECT id FROM wr_k ORDER BY id
+-- differential
+-- end
+
+-- case: auto_increment_offset_past_increment
+-- setup: SET SESSION auto_increment_increment = 2
+-- setup: SET SESSION auto_increment_offset = 5
+-- setup: CREATE TABLE wr_k (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+-- setup: INSERT INTO wr_k (v) VALUES (1), (2)
+SELECT id FROM wr_k ORDER BY id
+-- differential
+-- end
+
+-- case: auto_increment_lowered_below_largest
+-- setup: CREATE TABLE wr_k (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+-- setup: INSERT INTO wr_k VALUES (50, 0)
+-- setup: ALTER TABLE wr_k AUTO_INCREMENT = 10
+-- setup: INSERT INTO wr_k (v) VALUES (1)
+SELECT id FROM wr_k ORDER BY id
+-- differential
+-- end
+
+-- case: auto_increment_lowered_after_delete
+-- setup: CREATE TABLE wr_k (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+-- setup: INSERT INTO wr_k VALUES (50, 0)
+-- setup: DELETE FROM wr_k
+-- setup: ALTER TABLE wr_k AUTO_INCREMENT = 10
+-- setup: INSERT INTO wr_k (v) VALUES (1)
+SELECT id FROM wr_k ORDER BY id
+-- differential
+-- end

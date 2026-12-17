@@ -91,6 +91,7 @@ impl Alteration<'_> {
                     .try_for_each(|constraint| self.add_constraint(txn, constraint))
             }
             AlterOperation::RedefineColumn(redefinition) => self.redefine_column(txn, redefinition),
+            AlterOperation::RestartKeys(next) => self.restart_keys(txn, *next),
             AlterOperation::DropIndex(name) => self.drop_index(txn, name),
             AlterOperation::AddConstraint(constraint) => self.add_constraint(txn, constraint),
             AlterOperation::DropColumns {
@@ -250,6 +251,34 @@ impl Alteration<'_> {
             Some((name, spelling)) => self.rename_column(txn, &change.name, name, spelling),
             None => Ok(()),
         }
+    }
+
+    fn restart_keys(&self, txn: &mut Transaction, next: i64) -> Result<(), DbError> {
+        let Some((slot, identity)) =
+            self.table
+                .columns
+                .iter()
+                .enumerate()
+                .find_map(|(slot, column)| {
+                    let extras = self.extras.columns.get(&column.name)?;
+                    Some((slot, extras.identity.as_ref()?))
+                })
+        else {
+            // A table without such a column accepts the option and ignores it.
+            return Ok(());
+        };
+        let largest = stored_rows(txn, &self.table)?
+            .iter()
+            .filter_map(|(_, _, values)| values.get(slot)?.as_i64_lossless())
+            .max()
+            .unwrap_or(0);
+        let sequence = self
+            .env
+            .catalog
+            .sequence(&identity.sequence_schema, &identity.sequence_name)
+            .ok_or_else(|| DbError::Internal("identity without its sequence".into()))?;
+        trixdb_catalog::write_sequence_state(txn, sequence.id, largest.max(next - 1));
+        Ok(())
     }
 
     fn drop_index(&mut self, txn: &mut Transaction, name: &str) -> Result<(), DbError> {

@@ -1070,6 +1070,7 @@ impl Session {
     }
 
     /// One execution of the program in its own statement frame.
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &mut self,
         call: &Call<'_>,
@@ -1086,6 +1087,7 @@ impl Session {
         }
         let slots = self.core.language.capture_runtime_frame();
         let lock_wait = self.core.language.lock_wait();
+        self.sequences.series = self.core.language.key_series();
         // Outside stored code the client itself receives the rows.
         let client_returning = self.returning.is_none() && call.statement.class.returning;
         // Only trigger bodies read the session's `CURRVAL` through here.
