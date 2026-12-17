@@ -43,6 +43,7 @@ impl CreationContextExt for CreationContext {
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
             read_only: false,
+            strict_vendor: false,
             operator_budget_bytes: 1 << 30,
             spill: None,
         });
@@ -89,6 +90,8 @@ pub struct SessionConfig {
     /// Refuse every statement that would change data or definitions. A host
     /// restriction: `Session::reset` keeps it.
     pub read_only: bool,
+    /// Reject TrixDB extensions to the vendor SQL dialect.
+    pub strict_vendor: bool,
     /// Byte budget for one blocking operator's materialization. The estimate
     /// counts value payload bytes plus per-row overhead and is deliberately
     /// conservative.
@@ -104,6 +107,7 @@ pub struct SessionConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LanguageState {
     pub dialect: Dialect,
+    pub strict_vendor: bool,
     /// Current schema used for unqualified object names.
     pub schema: String,
     /// Authenticated user name (`USER`).
@@ -145,6 +149,10 @@ pub struct LanguageState {
 impl trixdb_compiler_port::BindConfig for LanguageState {
     fn dialect(&self) -> Dialect {
         self.dialect
+    }
+
+    fn strict_vendor(&self) -> bool {
+        self.strict_vendor
     }
 
     fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics {
@@ -272,6 +280,7 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
             empty_string_as_null: creation.empty_string_as_null,
             autocommit: false,
             read_only: false,
+            strict_vendor: false,
             operator_budget_bytes: 1 << 30,
             spill: None,
         });
@@ -382,6 +391,7 @@ impl LanguageState {
     pub fn from_config(config: &SessionConfig) -> Self {
         Self {
             dialect: config.dialect,
+            strict_vendor: config.strict_vendor,
             schema: config.schema.clone(),
             user: config.user.clone(),
             user_id: 0,
@@ -475,6 +485,7 @@ impl SessionConfig {
             empty_string_as_null: trixdb_ir::dialect::ORACLE_SEMANTICS.empty_string_as_null,
             autocommit: false,
             read_only: false,
+            strict_vendor: false,
             operator_budget_bytes: 1 << 30,
             spill: None,
         }
@@ -488,6 +499,7 @@ impl SessionConfig {
             empty_string_as_null: trixdb_ir::dialect::MYSQL_SEMANTICS.empty_string_as_null,
             autocommit: true,
             read_only: false,
+            strict_vendor: false,
             operator_budget_bytes: 1 << 30,
             spill: None,
         }

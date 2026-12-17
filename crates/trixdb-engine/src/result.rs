@@ -184,6 +184,7 @@ pub struct ContextFingerprint {
     pub dialect: Dialect,
     pub schema: String,
     pub empty_string_as_null: bool,
+    pub strict_vendor: bool,
     pub nls_date_format: Option<String>,
     pub nls_timestamp_format: Option<String>,
     pub time_zone_minutes: i16,
@@ -200,6 +201,7 @@ impl ContextFingerprint {
             config.dialect,
             config.schema.clone(),
             config.empty_string_as_null,
+            config.strict_vendor,
             config.date_format.clone(),
             config.timestamp_format.clone(),
             config.time_zone_minutes,
@@ -214,6 +216,7 @@ impl ContextFingerprint {
         dialect: Dialect,
         schema: String,
         empty_string_as_null: bool,
+        strict_vendor: bool,
         nls_date_format: Option<String>,
         nls_timestamp_format: Option<String>,
         time_zone_minutes: i16,
@@ -224,6 +227,7 @@ impl ContextFingerprint {
             dialect,
             schema,
             empty_string_as_null,
+            strict_vendor,
             nls_date_format,
             nls_timestamp_format,
             time_zone_minutes,
@@ -247,7 +251,11 @@ impl ContextFingerprint {
             routine_package: self.routine_package.clone(),
             semantics_version: self.semantics_version,
             language_epoch: 1,
-            modes: trixdb_ir::ModeBits(0),
+            modes: trixdb_ir::ModeBits(if self.strict_vendor {
+                u64::from(trixdb_ir::ModeBits::STRICT_VENDOR)
+            } else {
+                0
+            }),
             collation: 0,
             bind_types: Vec::new(),
         }

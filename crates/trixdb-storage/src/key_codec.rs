@@ -92,6 +92,7 @@ pub fn encode_key_component_into(value: &Value, desc: bool, out: &mut Vec<u8>) {
             out.push(KEY_TAG_NON_NULL);
             encode_terminated_bytes(v.as_bytes(), out);
         }
+        Value::Uuid(id) => { out.push(KEY_TAG_NON_NULL); out.extend_from_slice(id); }
         Value::Bytes(v) => {
             out.push(KEY_TAG_NON_NULL);
             encode_terminated_bytes(v, out);
@@ -487,6 +488,7 @@ fn encode_value_into(val: &Value, out: &mut Vec<u8>) {
             out.push(6);
             push_zigzag_i64(out, *v);
         }
+        Value::Uuid(id) => { out.push(12); out.extend_from_slice(id); }
         Value::Bytes(b) => {
             out.push(7);
             push_varint_u64(out, b.len() as u64);
@@ -1236,6 +1238,7 @@ impl PostcardValueCursor<'_> {
             },
             2 | 6 | 9 | 10 | 11 => self.skip_varint(),
             3 => self.take(8).map(drop),
+            12 => self.take(16).map(drop),
             4 => std::str::from_utf8(self.bytes_with_len()?)
                 .map(drop)
                 .map_err(|_| DbError::Storage("decimal row value is not valid UTF-8".into())),
@@ -1367,6 +1370,7 @@ impl PostcardValueCursor<'_> {
                     Value::Null
                 })
             }
+            12 => { let id = self.take(16)?; Ok(if decode {Value::Uuid(id.try_into().expect("16 bytes"))} else {Value::Null}) }
             11 => {
                 let value = self.zigzag_i64()?;
                 Ok(if decode {
@@ -1780,6 +1784,7 @@ mod tests {
             Value::Time(456),
             Value::IntervalYm(14),
             Value::IntervalDs(-999),
+            Value::Uuid([0x42;16]),
         ];
         let v1 = encode_row_v1(&values).unwrap();
         let v2 = encode_row(&values).unwrap();

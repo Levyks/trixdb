@@ -175,8 +175,8 @@ impl Frontend {
 
     pub fn diagnose(&self, fault: &trixdb_core::Fault) -> trixdb_core::Diagnostic {
         match self {
-            Self::Oracle(p) => trixdb_dialect_oracle::render(fault, p),
-            Self::MySql(p) => trixdb_dialect_mysql::render(fault, p),
+            Self::Oracle(_) => trixdb_dialect_oracle::render(fault, &Default::default()),
+            Self::MySql(_) => trixdb_dialect_mysql::render(fault, &Default::default()),
         }
     }
 
@@ -243,6 +243,9 @@ impl Frontend {
 
     /// Resolve an upper-cased builtin function name of this frontend.
     pub fn builtin(&self, name: &str) -> Option<BuiltinDef> {
+        if self.strict_vendor() && matches!(name, "UUID_V4" | "UUID_V7") {
+            return None;
+        }
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::functions::lookup(name),
             Self::MySql(_) => trixdb_dialect_mysql::functions::lookup(name),
@@ -352,10 +355,12 @@ impl Frontend {
         column: &sqlparser::ast::ColumnDef,
         hints: Option<&trixdb_dialect_oracle::ddl::OracleCreateHints>,
     ) -> Result<ColumnSpec, trixdb_core::DbError> {
-        match self {
+        let spec = match self {
             Self::Oracle(_) => trixdb_dialect_oracle::table::column(column, hints),
             Self::MySql(_) => trixdb_dialect_mysql::table::column(column),
-        }
+        }?;
+        self.check_declared_type(spec.data_type.as_ref())?;
+        Ok(spec)
     }
 
     /// What a table constraint declares under this frontend.
@@ -377,7 +382,7 @@ impl Frontend {
         options: &[&sqlparser::ast::ColumnOption],
         default_on_null: bool,
     ) -> Result<ColumnChange, trixdb_core::DbError> {
-        match self {
+        let change = match self {
             Self::Oracle(_) => trixdb_dialect_oracle::table::change(
                 column,
                 data_type,
@@ -390,7 +395,9 @@ impl Frontend {
                 options.iter().copied(),
                 default_on_null,
             ),
-        }
+        }?;
+        self.check_declared_type(change.data_type.as_ref())?;
+        Ok(change)
     }
 
     /// Arithmetic this frontend gives dates; the operands are returned when
@@ -456,10 +463,19 @@ impl Frontend {
         &self,
         ast: &sqlparser::ast::DataType,
     ) -> Result<trixdb_core::DataType, trixdb_core::DbError> {
-        match self {
+        let data_type = match self {
             Self::Oracle(_) => trixdb_dialect_oracle::types::convert_data_type(ast),
             Self::MySql(_) => trixdb_dialect_mysql::types::convert_data_type(ast),
+        }?;
+        self.check_declared_type(Some(&data_type))?;
+        Ok(data_type)
+    }
+
+    fn check_declared_type(&self, data_type: Option<&trixdb_core::DataType>) -> Result<(), DbError> {
+        if self.strict_vendor() && matches!(data_type, Some(trixdb_core::DataType::Uuid)) {
+            return Err(DbError::Unsupported("UUID requires TrixDB extensions".into()));
         }
+        Ok(())
     }
 
     /// The statements of a script, split by this frontend's lexical rules.

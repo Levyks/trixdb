@@ -268,6 +268,7 @@ fn embedded_cell(value: &Value, data_type: &DataType, dialect: Dialect) -> Cell 
         Value::Int64(v) => Cell::Exact(Decimal::from_i64(*v)),
         Value::Float64(v) => Cell::Float(Float::f64(*v)),
         Value::Decimal(n) => Cell::Exact(embedded_decimal(n, data_type, dialect)),
+        Value::Uuid(id) => Cell::Text(trixdb_core::Uuid::from_bytes(*id).to_string()),
         Value::Varchar(s) => Cell::Text(s.clone()),
         Value::Bytes(b) => Cell::Bytes(b.clone()),
         Value::Timestamp(micros) => {

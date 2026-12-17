@@ -252,7 +252,7 @@ impl UpdatePlanSource for UpdateLowering<'_> {
             _ => None,
         };
         let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
-        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
         binder.defer_binds = deferred;
         binder.capture_bind_slots = deferred;
         binder.allow_sequence_refs = true;
@@ -392,7 +392,7 @@ impl DeletePlanSource for DeleteLowering<'_> {
             _ => None,
         };
         let rowid_address = trixdb_frontend_support::lower::table_row_address(catalog, &table);
-        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
         binder.defer_binds = deferred;
         binder.capture_bind_slots = deferred;
         binder.allow_scalar_subqueries = true;
@@ -563,7 +563,7 @@ impl InsertPlanSource for InsertLowering<'_> {
                     && source.limit_clause.is_none()
                     && source.fetch.is_none() =>
             {
-                let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
+                let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
                 binder.allow_sequence_refs = true;
                 binder.allow_scalar_subqueries = true;
                 let empty_scope = Scope::default();
@@ -654,7 +654,7 @@ impl InsertPlanSource for InsertLowering<'_> {
             column.hidden = true;
         }
         let scope = existing.merge(&rejected);
-        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
         let mut bound = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let column = table
@@ -677,7 +677,7 @@ impl InsertPlanSource for InsertLowering<'_> {
             return Ok(None);
         };
         let scope = table.scope(None);
-        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
         let exprs = bind_returning_exprs(&mut binder, &scope, Some(items))?;
         let names = returning_names(items, &exprs);
         Ok(Some(BoundReturning { exprs, names }))
@@ -742,7 +742,7 @@ impl MergePlanSource for MergeLowering<'_> {
         let Some(items) = self.returning_items()? else {
             return Ok(None);
         };
-        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
         let exprs = bind_returning_exprs(&mut binder, target_scope, Some(items))?;
         let names = returning_names(items, &exprs);
         Ok(Some(BoundReturning { exprs, names }))
@@ -796,7 +796,7 @@ impl MergePlanSource for MergeLowering<'_> {
         let merge = self.merge;
         let combined_scope = target_scope.merge(source_scope);
         let target_width = target_scope.columns.len();
-        let mut binder = Binder::new(inputs.values, config, crate::dialect::frontend_ops_static(config.dialect()), inputs.layout);
+        let mut binder = Binder::new(inputs.values, config, config.frontend(), inputs.layout);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
         let on_cond = bind_dml_expr(
@@ -1091,7 +1091,7 @@ impl InsertAllPlanSource for InsertAllLowering {
         layout: &BindLayout,
         source_scope: &Scope,
     ) -> Result<BoundInsertAllLowered, DbError> {
-        let mut binder = Binder::new(binds, config, crate::dialect::frontend_ops_static(config.dialect()), layout);
+        let mut binder = Binder::new(binds, config, config.frontend(), layout);
         binder.allow_sequence_refs = true;
         binder.allow_scalar_subqueries = true;
         let plan = match &self.shape {

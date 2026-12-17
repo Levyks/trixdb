@@ -123,6 +123,8 @@ pub enum ScalarFunc {
     /// `timestamp - timestamp`: a day-to-second interval.
     TimestampDiff,
     Oracle(OracleFunc),
+    UuidV4,
+    UuidV7,
 }
 
 /// Oracle-only builtins evaluated by the `oracle` module.

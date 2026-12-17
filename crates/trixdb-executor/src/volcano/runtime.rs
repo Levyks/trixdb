@@ -220,7 +220,8 @@ pub fn estimate_row_bytes(row: &Row) -> u64 {
                 | Value::IntervalYm(_)
                 | Value::IntervalDs(_) => 16,
                 Value::Varchar(text) => 24 + text.len() as u64,
-                Value::Bytes(bytes) => 24 + bytes.len() as u64,
+                Value::Uuid(_) => 16,
+        Value::Bytes(bytes) => 24 + bytes.len() as u64,
             })
             .sum::<u64>()
 }

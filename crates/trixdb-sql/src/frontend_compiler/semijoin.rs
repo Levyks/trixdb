@@ -108,7 +108,7 @@ fn derive(
         if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             return None;
         }
-        let bound = Binder::new(ctx.binds, ctx.config, crate::dialect::frontend_ops_static(ctx.config.dialect()), ctx.layout)
+        let bound = Binder::new(ctx.binds, ctx.config, ctx.config.frontend(), ctx.layout)
             .bind(expr, scope)
             .ok()?;
         match bound.node() {
@@ -134,7 +134,7 @@ fn derive(
         }
         // Names resolve inner first, so a conjunct that binds against the
         // inner table alone does not correlate.
-        if Binder::new(ctx.binds, ctx.config, crate::dialect::frontend_ops_static(ctx.config.dialect()), ctx.layout)
+        if Binder::new(ctx.binds, ctx.config, ctx.config.frontend(), ctx.layout)
             .bind(conjunct, &inner)
             .is_ok()
         {

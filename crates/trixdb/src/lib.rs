@@ -113,6 +113,7 @@ use std::path::Path;
 
 /// Approved semantic error and diagnostic exports (G09, G18).
 /// Internal dialect renderer modules are NOT re-exported on the public facade.
+pub use trixdb_core::Uuid;
 pub use trixdb_core::{
     ColumnMeta, DataType, DbError, Decimal, DefinitionFrame, Diagnostic, Dialect, Domain, Fault,
     FaultContext, OwnedBind, Phase, Retry, Row, Value, Vendor,

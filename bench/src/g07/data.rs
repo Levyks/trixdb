@@ -53,6 +53,7 @@ pub fn fold_value(v: &Value) -> u64 {
         Value::Varchar(s) => fnv(s.as_bytes()),
         Value::Timestamp(t) | Value::Time(t) | Value::IntervalDs(t) => *t as u64,
         Value::Bytes(b) => fnv(b),
+        Value::Uuid(id) => fnv(id),
         Value::TimestampTz { utc_micros, .. } => *utc_micros as u64,
         Value::IntervalYm(m) => *m as i64 as u64,
     }

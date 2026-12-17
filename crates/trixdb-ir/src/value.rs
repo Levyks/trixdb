@@ -39,22 +39,12 @@ fn coerce_unsigned(value: Value, bits: u8, target: &DataType) -> Result<Value, D
 }
 
 fn coerce_uuid(value: Value, target: &DataType) -> Result<Value, DbError> {
-    let hex = match &value {
-        Value::Varchar(text) => text.replace('-', "").to_ascii_lowercase(),
-        Value::Bytes(bytes) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
-        _ => return type_err(&value, target),
-    };
-    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return type_err(&value, target);
+    match &value {
+        Value::Uuid(_) => Ok(value),
+        Value::Varchar(s) => trixdb_core::Uuid::try_parse(s).map(|id| Value::Uuid(id.into_bytes())).or_else(|_| type_err(&value, target)),
+        Value::Bytes(bytes) => bytes.as_slice().try_into().map(Value::Uuid).or_else(|_| type_err(&value, target)),
+        _ => type_err(&value, target),
     }
-    Ok(Value::Varchar(format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )))
 }
 
 /// The session-local reading a zone-less value written to a `WITH LOCAL TIME
@@ -148,6 +138,7 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
         }
         DataType::Varchar { max_len } => {
             let s = match value {
+                Value::Uuid(id) => trixdb_core::Uuid::from_bytes(id).to_string(),
                 Value::Varchar(s) => s,
                 Value::Int64(v) => v.to_string(),
                 Value::Decimal(v) => v.to_string(),
@@ -272,6 +263,7 @@ pub fn coerce_value(value: Value, target: &DataType) -> Result<Value, DbError> {
             Value::Timestamp(round_to_precision(utc, *precision)?)
         }
         DataType::Bytes | DataType::Blob => match value {
+            Value::Uuid(id) => Value::Bytes(id.to_vec()),
             Value::Bytes(v) => Value::Bytes(v),
             Value::Varchar(s) => Value::Bytes(s.into_bytes()),
             other => return type_err(&other, target),
@@ -357,6 +349,7 @@ pub fn value_to_display_string(value: &Value) -> String {
         Value::Time(v) => trixdb_core::datetime::time_to_string(*v),
         Value::IntervalYm(v) => trixdb_core::datetime::interval_ym_to_string(*v),
         Value::IntervalDs(v) => trixdb_core::datetime::interval_ds_to_string(*v),
+        Value::Uuid(id) => trixdb_core::Uuid::from_bytes(*id).to_string(),
         Value::Bytes(v) => hex_encode(v),
     }
 }

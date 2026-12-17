@@ -280,7 +280,8 @@ impl<'a> ExprRef<'a> {
                     day_precision: 9,
                     fraction_precision: 6,
                 },
-                Value::Bytes(_) => DataType::Bytes,
+                Value::Uuid(_) => DataType::Uuid,
+        Value::Bytes(_) => DataType::Bytes,
             },
             ExprKind::Column { data_type, .. }
             | ExprKind::BindSlot { data_type, .. }

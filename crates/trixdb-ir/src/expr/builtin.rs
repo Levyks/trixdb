@@ -132,7 +132,10 @@ impl ScalarFunc {
     pub fn effects(self) -> Effects {
         let draws_entropy = matches!(
             self,
-            Self::Oracle(OracleFunc::SysGuid) | Self::MySql(MySqlFunc::Uuid)
+            Self::Oracle(OracleFunc::SysGuid)
+                | Self::MySql(MySqlFunc::Uuid)
+                | Self::UuidV4
+                | Self::UuidV7
         );
         let can_fail = !matches!(
             self,
@@ -146,7 +149,7 @@ impl ScalarFunc {
                 | Self::Concat(_)
         );
         Effects {
-            reads_clock: false,
+            reads_clock: matches!(self, Self::UuidV7),
             draws_entropy,
             can_fail,
         }

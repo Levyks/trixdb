@@ -42,6 +42,13 @@ pub fn compare_sql_values(
         return Ok(None);
     }
 
+    if matches!(left, Value::Uuid(_)) {
+        return Ok(left.cmp_sql(&crate::value::coerce_value(right.clone(), &DataType::Uuid)?));
+    }
+    if matches!(right, Value::Uuid(_)) {
+        return Ok(crate::value::coerce_value(left.clone(), &DataType::Uuid)?.cmp_sql(right));
+    }
+
     let numeric_kind = |value: &Value| {
         matches!(
             value,
