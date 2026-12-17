@@ -37,7 +37,11 @@ use super::{
 };
 use trixdb_planner::logical::{
     ConjunctId, LogicalConjunct, LogicalLockSpec, LogicalLockTarget, LogicalRightJoinCandidate,
-    LogicalSysRelScan, LogicalTableScan, RowLockWait,
+    LogicalSysRelScan, LogicalTableFunction, LogicalTableScan, RowLockWait,
+};
+use trixdb_ir::table_function::{
+    JsonFallback, JsonTableColumnSpec, JsonTableFunction, TableFunctionKind, TableFunctionPlan,
+    XmlTableColumnSpec, XmlTableFunction,
 };
 
 struct BoundRelation {
@@ -4033,6 +4037,249 @@ fn extract_scan_pushdown(
     (extracted, only.filter(|_| taken == 1))
 }
 
+fn table_function_relation(
+    plan: TableFunctionPlan,
+    args: Vec<BoundExpr>,
+    columns: Vec<ColumnMeta>,
+    qualifier: Option<String>,
+) -> BoundRelation {
+    let scope = Scope {
+        columns: columns
+            .iter()
+            .map(|column| {
+                ScopeColumn::new(
+                    column.name.clone(),
+                    qualifier.clone(),
+                    column.data_type.clone(),
+                    false,
+                )
+                .with_nullable(column.nullable)
+            })
+            .collect(),
+        fulltext_indexes: Vec::new(),
+    };
+    BoundRelation {
+        plan: LogicalPlan::TableFunction(Box::new(LogicalTableFunction {
+            plan,
+            args,
+            scope: scope.clone(),
+            output_schema: columns.clone(),
+        })),
+        scope,
+        filter: None,
+        output_schema: columns,
+    }
+}
+
+fn json_table_fallback(
+    handling: Option<&sqlparser::ast::JsonTableColumnErrorHandling>,
+    binder: &mut Binder<'_>,
+    args: &mut Vec<BoundExpr>,
+) -> Result<JsonFallback, DbError> {
+    Ok(match handling {
+        None | Some(sqlparser::ast::JsonTableColumnErrorHandling::Null) => JsonFallback::Null,
+        Some(sqlparser::ast::JsonTableColumnErrorHandling::Error) => JsonFallback::Error,
+        Some(sqlparser::ast::JsonTableColumnErrorHandling::Default(value)) => {
+            let expr = Expr::Value(value.clone());
+            let bound = binder.bind(&expr, &Scope::empty_row())?;
+            let index = args.len();
+            args.push(bound);
+            JsonFallback::Default(index)
+        }
+    })
+}
+
+fn bind_json_table_columns(
+    columns: &[sqlparser::ast::JsonTableColumn],
+    ctx: &ReadContext<'_, '_>,
+    binder: &mut Binder<'_>,
+    args: &mut Vec<BoundExpr>,
+    spec: &mut Vec<JsonTableColumnSpec>,
+    output: &mut Vec<ColumnMeta>,
+) -> Result<(), DbError> {
+    for column in columns {
+        match column {
+            sqlparser::ast::JsonTableColumn::ForOrdinality(ident) => {
+                let name = normalize_ident(ident, ctx.config.dialect());
+                spec.push(JsonTableColumnSpec::Ordinality { name: name.clone() });
+                output.push(ColumnMeta::new(name, DataType::Int64, true));
+            }
+            sqlparser::ast::JsonTableColumn::Named(named) => {
+                let name = normalize_ident(&named.name, ctx.config.dialect());
+                let data_type = ctx.config.frontend().data_type(&named.r#type)?;
+                let path = named
+                    .path
+                    .value
+                    .clone()
+                    .into_string()
+                    .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+                let on_empty = json_table_fallback(named.on_empty.as_ref(), binder, args)?;
+                let on_error = json_table_fallback(named.on_error.as_ref(), binder, args)?;
+                spec.push(JsonTableColumnSpec::Path {
+                    name: name.clone(),
+                    path,
+                    data_type: data_type.clone(),
+                    exists: named.exists,
+                    on_empty,
+                    on_error,
+                });
+                output.push(ColumnMeta::new(name, data_type, true));
+            }
+            sqlparser::ast::JsonTableColumn::Nested(nested) => {
+                let path = nested
+                    .path
+                    .value
+                    .clone()
+                    .into_string()
+                    .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+                let mut nested_spec = Vec::new();
+                bind_json_table_columns(
+                    &nested.columns,
+                    ctx,
+                    binder,
+                    args,
+                    &mut nested_spec,
+                    output,
+                )?;
+                spec.push(JsonTableColumnSpec::Nested {
+                    path,
+                    columns: nested_spec,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bind_json_table(
+    json_expr: &Expr,
+    json_path: &sqlparser::ast::ValueWithSpan,
+    columns: &[sqlparser::ast::JsonTableColumn],
+    alias: Option<&sqlparser::ast::TableAlias>,
+    ctx: &ReadContext<'_, '_>,
+    binder: &mut Binder<'_>,
+) -> Result<Option<BoundRelation>, DbError> {
+    let document = binder.bind(json_expr, &Scope::empty_row())?;
+    let path = json_path
+        .value
+        .clone()
+        .into_string()
+        .ok_or_else(|| DbError::Syntax("JSON_TABLE path must be a string".into()))?;
+    let mut args = vec![document];
+    let mut specs = Vec::new();
+    let mut output = Vec::new();
+    bind_json_table_columns(columns, ctx, binder, &mut args, &mut specs, &mut output)?;
+    let qualifier = alias.map(|alias| normalize_ident(&alias.name, ctx.config.dialect()));
+    if let Some(alias) = alias
+        && !alias.columns.is_empty()
+    {
+        if alias.columns.len() != output.len() {
+            return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
+        }
+        for (column, name) in output.iter_mut().zip(&alias.columns) {
+            column.name = normalize_ident(&name.name, ctx.config.dialect());
+        }
+    }
+    let plan = TableFunctionPlan {
+        kind: TableFunctionKind::Json(JsonTableFunction {
+            document_arg: 0,
+            path,
+            columns: specs,
+        }),
+    };
+    Ok(Some(table_function_relation(plan, args, output, qualifier)))
+}
+
+fn bind_xml_table(
+    namespaces: &[sqlparser::ast::XmlNamespaceDefinition],
+    row_expression: &Expr,
+    passing: &sqlparser::ast::XmlPassingClause,
+    columns: &[sqlparser::ast::XmlTableColumn],
+    alias: Option<&sqlparser::ast::TableAlias>,
+    ctx: &ReadContext<'_, '_>,
+    binder: &mut Binder<'_>,
+) -> Result<Option<BoundRelation>, DbError> {
+    if !namespaces.is_empty() {
+        return Err(DbError::Unsupported(
+            "XMLTABLE XMLNAMESPACES is not supported".into(),
+        ));
+    }
+    let Some(passing_arg) = passing.arguments.first() else {
+        return Err(DbError::Syntax(
+            "XMLTABLE requires a PASSING document".into(),
+        ));
+    };
+    if passing.arguments.len() > 1 {
+        return Err(DbError::Unsupported(
+            "XMLTABLE supports one PASSING argument".into(),
+        ));
+    }
+    let passing = binder.bind(&passing_arg.expr, &Scope::empty_row())?;
+    let row_path = binder.bind(row_expression, &Scope::empty_row())?;
+    let mut args = vec![passing, row_path];
+    let mut specs = Vec::with_capacity(columns.len());
+    let mut output = Vec::with_capacity(columns.len());
+    for column in columns {
+        let name = normalize_ident(&column.name, ctx.config.dialect());
+        match &column.option {
+            sqlparser::ast::XmlTableColumnOption::ForOrdinality => {
+                specs.push(XmlTableColumnSpec::Ordinality { name: name.clone() });
+                output.push(ColumnMeta::new(name, DataType::Int64, true));
+            }
+            sqlparser::ast::XmlTableColumnOption::NamedInfo {
+                r#type,
+                path,
+                default,
+                nullable,
+            } => {
+                let data_type = ctx.config.frontend().data_type(r#type)?;
+                let path = match path {
+                    Some(expr) => binder.bind(expr, &Scope::empty_row())?,
+                    None => BoundExpr::literal(Value::Varchar(name.clone())),
+                };
+                let path_arg = args.len();
+                args.push(path);
+                let default_arg = match default {
+                    Some(expr) => {
+                        let bound = binder.bind(expr, &Scope::empty_row())?;
+                        let index = args.len();
+                        args.push(bound);
+                        Some(index)
+                    }
+                    None => None,
+                };
+                specs.push(XmlTableColumnSpec::Path {
+                    name: name.clone(),
+                    path_arg,
+                    data_type: data_type.clone(),
+                    default_arg,
+                    nullable: *nullable,
+                });
+                output.push(ColumnMeta::new(name, data_type, *nullable));
+            }
+        }
+    }
+    let qualifier = alias.map(|alias| normalize_ident(&alias.name, ctx.config.dialect()));
+    if let Some(alias) = alias
+        && !alias.columns.is_empty()
+    {
+        if alias.columns.len() != output.len() {
+            return Err(DbError::Rule(trixdb_core::Rule::AliasColumnCount));
+        }
+        for (column, name) in output.iter_mut().zip(&alias.columns) {
+            column.name = normalize_ident(&name.name, ctx.config.dialect());
+        }
+    }
+    let plan = TableFunctionPlan {
+        kind: TableFunctionKind::Xml(XmlTableFunction {
+            passing_arg: 0,
+            row_path_arg: 1,
+            columns: specs,
+        }),
+    };
+    Ok(Some(table_function_relation(plan, args, output, qualifier)))
+}
+
 fn bind_table_factor<'t>(
     factor: &TableFactor,
     ctx: &ReadContext<'_, 't>,
@@ -4104,6 +4351,35 @@ fn bind_table_factor<'t>(
             filter: None,
             output_schema,
         }));
+    }
+
+    match factor {
+        TableFactor::JsonTable {
+            json_expr,
+            json_path,
+            columns,
+            alias,
+        } => {
+            return bind_json_table(json_expr, json_path, columns, alias.as_ref(), ctx, binder);
+        }
+        TableFactor::XmlTable {
+            namespaces,
+            row_expression,
+            passing,
+            columns,
+            alias,
+        } => {
+            return bind_xml_table(
+                namespaces,
+                row_expression,
+                passing,
+                columns,
+                alias.as_ref(),
+                ctx,
+                binder,
+            );
+        }
+        _ => {}
     }
 
     let TableFactor::Table {
@@ -4527,7 +4803,7 @@ fn expand_projection(
         match item {
             SelectItem::Wildcard(_) => {
                 for (index, column) in scope.columns.iter().enumerate() {
-                    if column.hidden {
+                    if column.hidden || column.invisible {
                         continue;
                     }
                     out.push((
@@ -4553,7 +4829,10 @@ fn expand_projection(
                 };
                 let mut matched = false;
                 for (index, column) in scope.columns.iter().enumerate() {
-                    if column.hidden || column.qualifier.as_deref() != Some(qualifier.as_str()) {
+                    if column.hidden
+                        || column.invisible
+                        || column.qualifier.as_deref() != Some(qualifier.as_str())
+                    {
                         continue;
                     }
                     matched = true;

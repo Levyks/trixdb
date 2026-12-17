@@ -149,6 +149,16 @@ pub struct LogicalSysRelScan {
     pub filters: Vec<trixdb_catalog::ColumnFilter>,
 }
 
+/// A `JSON_TABLE` or `XMLTABLE` row source. The arguments are evaluated once
+/// when the statement opens the function; columns and paths live in `plan`.
+#[derive(Debug, Clone)]
+pub struct LogicalTableFunction {
+    pub plan: trixdb_ir::table_function::TableFunctionPlan,
+    pub args: Vec<BoundExpr>,
+    pub scope: Scope,
+    pub output_schema: Vec<ColumnMeta>,
+}
+
 /// Expanded view metadata.
 #[derive(Debug, Clone)]
 pub struct LogicalViewScan<P: PlanPayload> {
@@ -173,6 +183,7 @@ pub enum LogicalPlan<P: PlanPayload> {
     },
     TableScan(Box<LogicalTableScan>),
     SysRelScan(LogicalSysRelScan),
+    TableFunction(Box<LogicalTableFunction>),
     /// The rows a recursive `WITH` name stands for in this execution.
     WorkingTable {
         name: String,
@@ -297,6 +308,7 @@ impl<P: PlanPayload> LogicalPlan<P> {
             | Self::SetOp { output_schema, .. } => output_schema,
             Self::TableScan(scan) => &scan.scan_schema,
             Self::SysRelScan(sys) => &sys.columns,
+            Self::TableFunction(function) => &function.output_schema,
             Self::View(v) => &v.query.output_schema,
             Self::Selection { input, .. } | Self::LockRows { input, .. } => input.output_schema(),
             Self::Aggregate {

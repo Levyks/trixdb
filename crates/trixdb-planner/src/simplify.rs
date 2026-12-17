@@ -58,6 +58,10 @@ fn optimize_node<P: PlanPayload>(plan: LogicalPlan<P>) -> LogicalPlan<P> {
             sys.bound_filter = sys.bound_filter.map(fold_constants);
             LogicalPlan::SysRelScan(sys)
         }
+        LogicalPlan::TableFunction(mut function) => {
+            function.args = function.args.into_iter().map(fold_constants).collect();
+            LogicalPlan::TableFunction(function)
+        }
         LogicalPlan::Derived {
             query,
             output_schema,

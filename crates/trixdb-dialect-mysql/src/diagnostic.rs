@@ -350,6 +350,7 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
             // ER_GIS_INVALID_DATA is 3037; these two are index-definition errors.
             Rule::SpatialIndexGeometry => (1687, rule.to_string()),
             Rule::SpatialIndexNotNull => (1252, rule.to_string()),
+            Rule::ConstraintNotDeferrable => (1064, rule.to_string()),
             // Every other rule is Oracle-only or has no MySQL number
             // established; needs reference evidence.
             _ => generic(error.to_string()),

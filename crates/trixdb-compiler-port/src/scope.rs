@@ -33,6 +33,7 @@ impl CatalogScope for TableDef {
                     )
                     .with_spelling(column.display_spelling())
                     .with_declared(&column.declared)
+                    .with_invisible(column.invisible)
                     .with_nullable(column.nullable)
                 })
                 .collect(),

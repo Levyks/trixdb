@@ -424,3 +424,237 @@ fn alter_sequence_comments_and_synonyms() {
         }
     ));
 }
+
+
+#[test]
+fn oracle_json_constructors_and_json_table() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT JSON_OBJECT('a' VALUE 1), JSON_OBJECT(KEY 'b' VALUE 2), JSON_ARRAY(1, 2) FROM DUAL"
+        ),
+        vec![vec![
+            Value::Varchar("{\"a\":1}".into()),
+            Value::Varchar("{\"b\":2}".into()),
+            Value::Varchar("[1,2]".into()),
+        ]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT JSON_OBJECT('a' VALUE NULL), JSON_OBJECT('a' VALUE NULL ABSENT ON NULL), JSON_ARRAY(1, NULL, 2), JSON_ARRAY(1, NULL, 2 NULL ON NULL) FROM DUAL"
+        ),
+        vec![vec![
+            Value::Varchar("{\"a\":null}".into()),
+            Value::Varchar("{}".into()),
+            Value::Varchar("[1,2]".into()),
+            Value::Varchar("[1,null,2]".into()),
+        ]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT JSON_OBJECT('a' VALUE JSON_ARRAY(1, 2)) FROM DUAL"
+        ),
+        vec![vec![Value::Varchar("{\"a\":[1,2]}".into())]]
+    );
+
+    run(&mut session, "CREATE TABLE jt_src (a NUMBER, b VARCHAR2(20))");
+    run(&mut session, "INSERT INTO jt_src VALUES (1, 'x')");
+    assert_eq!(
+        rows(&mut session, "SELECT JSON_OBJECT(*) FROM jt_src"),
+        vec![vec![Value::Varchar("{\"A\":1,\"B\":\"x\"}".into())]]
+    );
+
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT x FROM JSON_TABLE('{\"a\":1}', '$' COLUMNS (x NUMBER PATH '$.a')) jt"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT a, b, n FROM JSON_TABLE('{\"a\":1,\"b\":\"x\"}', '$' COLUMNS (a NUMBER PATH '$.a', b VARCHAR2(10) PATH '$.b', n FOR ORDINALITY)) jt"
+        ),
+        vec![vec![
+            Value::Int64(1),
+            Value::Varchar("x".into()),
+            Value::Int64(1)
+        ]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT x FROM JSON_TABLE('[1,2]', '$[*]' COLUMNS (x NUMBER PATH '$')) jt ORDER BY x"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT x FROM JSON_TABLE('{\"a\":[1,2]}', '$' COLUMNS (NESTED PATH '$.a[*]' COLUMNS (x NUMBER PATH '$'))) jt ORDER BY x"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT x FROM JSON_TABLE('{\"a\":1}', '$' COLUMNS (x NUMBER PATH '$.b' DEFAULT 9 ON EMPTY)) jt"
+        ),
+        vec![vec![Value::Int64(9)]]
+    );
+}
+
+#[test]
+fn oracle_json_value_default_must_be_constant() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    let error = session
+        .execute("SELECT JSON_VALUE('{}', '$.a' DEFAULT (1 + 2) ON EMPTY) FROM DUAL", &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::oracle::code(&error), 40455, "{error}");
+    let error = session
+        .execute("SELECT JSON_VALUE('{}', '$.a' DEFAULT NULL ON EMPTY) FROM DUAL", &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::oracle::code(&error), 40455, "{error}");
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT JSON_VALUE('{}', '$.a' DEFAULT 'none' ON EMPTY), JSON_VALUE('{}', '$.a' RETURNING NUMBER DEFAULT 3 ON EMPTY) FROM DUAL"
+        ),
+        vec![vec![Value::Varchar("none".into()), Value::Int64(3)]]
+    );
+}
+
+#[test]
+fn oracle_xmltable_basic() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT x FROM XMLTABLE('/a' PASSING XMLTYPE('<a>7</a>') COLUMNS x NUMBER PATH '.') xt"
+        ),
+        vec![vec![Value::Int64(7)]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT x FROM XMLTABLE('/a/b' PASSING XMLTYPE('<a><b>7</b><b>8</b></a>') COLUMNS x NUMBER PATH '.') xt ORDER BY x"
+        ),
+        vec![vec![Value::Int64(7)], vec![Value::Int64(8)]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT x, v FROM XMLTABLE('/a' PASSING XMLTYPE('<a v=\"5\">7</a>') COLUMNS x NUMBER PATH '.', v NUMBER PATH '@v') xt"
+        ),
+        vec![vec![Value::Int64(7), Value::Int64(5)]]
+    );
+}
+
+#[test]
+fn oracle_invisible_columns_hide_from_wildcard_and_columnless_insert() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE inv_t (a NUMBER, b NUMBER INVISIBLE)");
+    run(&mut session, "INSERT INTO inv_t (a, b) VALUES (1, 2)");
+    assert_eq!(
+        rows(&mut session, "SELECT * FROM inv_t"),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT b FROM inv_t"),
+        vec![vec![Value::Int64(2)]]
+    );
+    let metadata = rows(
+        &mut session,
+        "SELECT column_name, hidden_column, column_id FROM user_tab_cols WHERE table_name = 'INV_T' ORDER BY column_name",
+    );
+    assert_eq!(metadata.len(), 2, "{metadata:?}");
+    assert_eq!(
+        metadata[0],
+        vec![
+            Value::Varchar("A".into()),
+            Value::Varchar("NO".into()),
+            Value::Int64(1)
+        ]
+    );
+    assert_eq!(
+        metadata[1],
+        vec![
+            Value::Varchar("B".into()),
+            Value::Varchar("YES".into()),
+            Value::Null
+        ]
+    );
+    assert!(
+        session
+            .execute("INSERT INTO inv_t VALUES (3, 4)", &[])
+            .is_err()
+    );
+
+    let eleven = Engine::in_memory().unwrap();
+    let mut old = eleven.session(SessionConfig {
+        release: trixdb_core::Release::Oracle11,
+        ..SessionConfig::oracle()
+    });
+    let error = old
+        .execute("CREATE TABLE inv_old (a NUMBER, b NUMBER INVISIBLE)", &[])
+        .unwrap_err();
+    assert_eq!(trixdb_sql::oracle::code(&error), 907, "{error}");
+}
+
+#[test]
+fn oracle_deferrable_constraint_metadata_and_state() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE defer_t (id NUMBER CONSTRAINT defer_pk PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT deferrable, deferred FROM user_constraints WHERE constraint_name = 'DEFER_PK'"
+        ),
+        vec![vec![
+            Value::Varchar("DEFERRABLE".into()),
+            Value::Varchar("DEFERRED".into())
+        ]]
+    );
+    let table = engine.catalog().table("DEFAULT", "DEFER_T").unwrap();
+    let index = table
+        .indexes
+        .iter()
+        .find(|index| index.name == "DEFER_PK")
+        .unwrap();
+    assert!(index.state.deferrable && index.state.deferred);
+
+    run(
+        &mut session,
+        "CREATE TABLE defer_imm (id NUMBER CONSTRAINT defer_imm_pk PRIMARY KEY DEFERRABLE INITIALLY IMMEDIATE)",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT deferrable, deferred FROM user_constraints WHERE constraint_name = 'DEFER_IMM_PK'"
+        ),
+        vec![vec![
+            Value::Varchar("DEFERRABLE".into()),
+            Value::Varchar("IMMEDIATE".into())
+        ]]
+    );
+    let error = session
+        .execute(
+            "CREATE TABLE defer_bad (id NUMBER CONSTRAINT defer_bad_pk PRIMARY KEY NOT DEFERRABLE INITIALLY DEFERRED)",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(trixdb_sql::oracle::code(&error), 2447, "{error}");
+}

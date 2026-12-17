@@ -3,7 +3,9 @@
 //! ordered aggregates, `AT TIME ZONE` and `DATE` arithmetic.
 
 use sqlparser::ast::{
-    BinaryOperator, DataType as AstDataType, DateTimeField, Expr, Function, Ident, Interval,
+    BinaryOperator, DataType as AstDataType, DateTimeField, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, Ident,
+    Interval, JsonNullClause,
 };
 use trixdb_core::{DataType, DatetimeFault, DbError, FunctionFault, Release, Value};
 use trixdb_frontend_support::lower::{
@@ -12,8 +14,9 @@ use trixdb_frontend_support::lower::{
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
-    AggregateFunc, AggregateSpec, BoundExpr, ExprKind, ExtractField, IntervalField, KeepInner,
-    OracleFunc, OrderedAggregate, ScalarFunc, WindowOrderKey, datetime_literal, interval_literal,
+    AggregateFunc, AggregateSpec, BoundExpr, CONSTRUCTOR_MARK, ExprKind, ExtractField,
+    IntervalField, JsonFunc, KeepInner, OracleFunc, OrderedAggregate, ScalarFunc, WindowOrderKey,
+    datetime_literal, interval_literal,
 };
 
 use crate::raise;
@@ -171,6 +174,14 @@ fn call<H: LowerHost + ?Sized>(
     if let Some(bound) = json(host, function, &name, scope)? {
         return Ok(Some(bound));
     }
+    // `XMLTYPE(text)` is the text-valued XML document used by XMLTABLE.
+    if name == "XMLTYPE" {
+        let mut args = host.arguments(function, scope)?;
+        if args.len() != 1 {
+            return Err(DbError::TypeMismatch("XMLTYPE expects 1 argument".into()));
+        }
+        return Ok(Some(args.remove(0)));
+    }
     if qualifier.is_some_and(|q| q.eq_ignore_ascii_case("DBMS_LOB")) {
         return dbms_lob(host, function, &name, scope).map(Some);
     }
@@ -209,6 +220,9 @@ fn json<H: LowerHost + ?Sized>(
     name: &str,
     scope: &Scope,
 ) -> Result<Option<BoundExpr>, DbError> {
+    if name == "JSON_OBJECT" || name == "JSON_ARRAY" {
+        return json_constructor(host, function, name, scope).map(Some);
+    }
     let Some((func, min, max)) = crate::functions::json_function(name) else {
         return Ok(None);
     };
@@ -230,6 +244,173 @@ fn json<H: LowerHost + ?Sized>(
         }));
     }
     json_call(func, (min, max), name, args).map(Some)
+}
+
+fn json_constructor<H: LowerHost + ?Sized>(
+    host: &mut H,
+    function: &Function,
+    name: &str,
+    scope: &Scope,
+) -> Result<BoundExpr, DbError> {
+    let object = name == "JSON_OBJECT";
+    let FunctionArguments::List(list) = &function.args else {
+        return Err(DbError::Unsupported(format!("{name} requires an argument list")));
+    };
+    if list.duplicate_treatment.is_some() {
+        return Err(DbError::Unsupported(format!(
+            "{name} does not support DISTINCT or ALL"
+        )));
+    }
+    let mut absent_on_null = !object;
+    let mut returning = None;
+    for clause in &list.clauses {
+        match clause {
+            FunctionArgumentClause::JsonNullClause(JsonNullClause::AbsentOnNull) => {
+                absent_on_null = true;
+            }
+            FunctionArgumentClause::JsonNullClause(JsonNullClause::NullOnNull) => {
+                absent_on_null = false;
+            }
+            FunctionArgumentClause::JsonReturningClause(clause) => {
+                returning = Some(crate::types::convert_data_type(&clause.data_type)?);
+            }
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "{name} clause `{other}` is not supported"
+                )));
+            }
+        }
+    }
+    let mut args = vec![string_literal(format!(
+        "{CONSTRUCTOR_MARK}{}",
+        if absent_on_null { "ABSENT" } else { "NULL" }
+    ))];
+    for arg in &list.args {
+        match arg {
+            FunctionArg::Named {
+                name: key,
+                arg,
+                operator,
+            } => {
+                if !object {
+                    return Err(DbError::Unsupported(
+                        "JSON_ARRAY does not accept named arguments".into(),
+                    ));
+                }
+                if *operator != FunctionArgOperator::Value {
+                    return Err(DbError::Unsupported(
+                        "JSON_OBJECT requires the VALUE keyword".into(),
+                    ));
+                }
+                let FunctionArgExpr::Expr(value) = arg else {
+                    return Err(DbError::Unsupported(
+                        "JSON_OBJECT VALUE must be an expression".into(),
+                    ));
+                };
+                let key_expr = if key.quote_style == Some('\'') {
+                    string_literal(key.value.clone())
+                } else {
+                    host.bind(&Expr::Identifier(key.clone()), scope)?
+                };
+                args.push(key_expr);
+                args.push(host.bind(value, scope)?);
+            }
+            FunctionArg::ExprNamed {
+                name: key,
+                arg,
+                operator,
+            } => {
+                if !object || *operator != FunctionArgOperator::Value {
+                    return Err(DbError::Unsupported(
+                        "JSON_OBJECT requires KEY expression VALUE expression".into(),
+                    ));
+                }
+                let FunctionArgExpr::Expr(value) = arg else {
+                    return Err(DbError::Unsupported(
+                        "JSON_OBJECT VALUE must be an expression".into(),
+                    ));
+                };
+                args.push(host.bind(key, scope)?);
+                args.push(host.bind(value, scope)?);
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                if object {
+                    let key = match expr {
+                        Expr::Identifier(ident) => Some(ident.value.clone()),
+                        Expr::CompoundIdentifier(parts) => {
+                            parts.last().map(|ident| ident.value.clone())
+                        }
+                        _ => None,
+                    };
+                    let Some(key) = key else {
+                        return Err(crate::raise::refused(2000, "missing VALUE keyword"));
+                    };
+                    args.push(string_literal(key));
+                    args.push(host.bind(expr, scope)?);
+                } else {
+                    args.push(host.bind(expr, scope)?);
+                }
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {
+                if !object {
+                    return Err(crate::raise::refused(936, "missing expression"));
+                }
+                add_wildcard_columns(&mut args, scope, None);
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(object_name)) => {
+                if !object {
+                    return Err(crate::raise::refused(936, "missing expression"));
+                }
+                let Some(ident) = object_name.0.last().and_then(|part| part.as_ident()) else {
+                    return Err(DbError::Unsupported(
+                        "JSON_OBJECT wildcard qualifier".into(),
+                    ));
+                };
+                let qualifier = crate::naming::normalize_ident(ident);
+                let before = args.len();
+                add_wildcard_columns(&mut args, scope, Some(&qualifier));
+                if args.len() == before {
+                    return Err(DbError::TableNotFound(format!(
+                        "wildcard qualifier `{qualifier}`"
+                    )));
+                }
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(_)) => {
+                return Err(DbError::Unsupported(
+                    "JSON_OBJECT wildcard options are not supported".into(),
+                ));
+            }
+        }
+    }
+    let call = BoundExpr::scalar(
+        ScalarFunc::Json(if object {
+            JsonFunc::Object
+        } else {
+            JsonFunc::Array
+        }),
+        args,
+    );
+    Ok(match returning {
+        Some(data_type) => BoundExpr::cast(call, data_type),
+        None => call,
+    })
+}
+
+fn add_wildcard_columns(args: &mut Vec<BoundExpr>, scope: &Scope, qualifier: Option<&str>) {
+    for (index, column) in scope.columns.iter().enumerate() {
+        if column.depth != 0 || column.hidden || column.invisible {
+            continue;
+        }
+        if qualifier.is_some_and(|qualifier| column.qualifier.as_deref() != Some(qualifier)) {
+            continue;
+        }
+        args.push(string_literal(column.name.clone()));
+        args.push(BoundExpr::column(
+            index,
+            column.data_type.clone(),
+            column.declared.clone(),
+        ));
+    }
 }
 
 /// The `DBMS_LOB` readers, which are the string builtins on this engine's

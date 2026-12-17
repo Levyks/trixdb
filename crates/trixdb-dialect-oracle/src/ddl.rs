@@ -1141,6 +1141,8 @@ fn collect_constraint_state_hints(
         default_enabled: bool,
         enabled: Option<bool>,
         validated: Option<bool>,
+        deferrable: Option<bool>,
+        deferred: bool,
         saw_state: bool,
     }
 
@@ -1219,6 +1221,8 @@ fn collect_constraint_state_hints(
                         default_enabled,
                         enabled: None,
                         validated: None,
+                        deferrable: None,
+                        deferred: false,
                         saw_state: false,
                     });
                 }
@@ -1259,6 +1263,40 @@ fn collect_constraint_state_hints(
                         i += 1;
                         continue;
                     }
+                    "DEFERRABLE" => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.deferrable = Some(true);
+                            anchor.saw_state = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    "NOT"
+                        if next.is_some_and(|n| !n.quoted && n.upper == "DEFERRABLE") =>
+                    {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.deferrable = Some(false);
+                            anchor.saw_state = true;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    "INITIALLY" if next.is_some_and(|n| !n.quoted && n.upper == "DEFERRED") => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.deferred = true;
+                            anchor.saw_state = true;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    "INITIALLY" if next.is_some_and(|n| !n.quoted && n.upper == "IMMEDIATE") => {
+                        if let Some(anchor) = anchors.last_mut() {
+                            anchor.deferred = false;
+                            anchor.saw_state = true;
+                        }
+                        i += 2;
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -1276,11 +1314,20 @@ fn collect_constraint_state_hints(
                 }
                 continue;
             }
+            if anchor.deferrable == Some(false) && anchor.deferred {
+                return Err(DbError::Rule(
+                    trixdb_core::Rule::ConstraintNotDeferrable,
+                ));
+            }
             let enabled = anchor.enabled.unwrap_or(anchor.default_enabled);
             let validated = if !enabled {
                 false
             } else {
                 anchor.validated.unwrap_or(true)
+            };
+            let deferrable = match anchor.deferrable {
+                Some(explicit) => explicit,
+                None => anchor.deferred,
             };
             out.push(OracleConstraintStateHint {
                 kind: anchor.kind,
@@ -1289,8 +1336,8 @@ fn collect_constraint_state_hints(
                 state: ConstraintState {
                     enabled,
                     validated,
-                    deferrable: false,
-                    deferred: false,
+                    deferrable,
+                    deferred: anchor.deferred && deferrable,
                     rely: false,
                 },
             });
@@ -1377,6 +1424,33 @@ pub fn preprocess_oracle_ddl(sql: &str) -> Result<Option<PreprocessedOracleDdl>,
                 current_col = None;
             } else {
                 current_col = Some(w.upper.clone());
+            }
+        }
+        if depth == 1 && !w.quoted {
+            let blank = |bytes: &mut [u8], start: usize, end: usize| {
+                for byte in bytes.iter_mut().take(end).skip(start) {
+                    *byte = b' ';
+                }
+            };
+            if w.upper == "DEFERRABLE" {
+                blank(&mut bytes, w.start, w.end);
+                changed = true;
+                i += 1;
+                continue;
+            }
+            if w.upper == "NOT" && kw(i + 1, "DEFERRABLE") {
+                blank(&mut bytes, w.start, words[i + 1].end);
+                changed = true;
+                i += 2;
+                continue;
+            }
+            if w.upper == "INITIALLY"
+                && (kw(i + 1, "DEFERRED") || kw(i + 1, "IMMEDIATE"))
+            {
+                blank(&mut bytes, w.start, words[i + 1].end);
+                changed = true;
+                i += 2;
+                continue;
             }
         }
         if depth == 1 && !w.quoted && w.upper == "DEFAULT" && kw(i + 1, "ON") && kw(i + 2, "NULL") {

@@ -76,6 +76,14 @@ fn fold_call(func: ScalarFunc, call: ExprRef<'_>) -> Option<BoundExpr> {
     if matches!(func, ScalarFunc::MySql(_)) {
         return None;
     }
+    // JSON constructors keep their structured arguments so an enclosing
+    // constructor can embed the result as JSON rather than as a string.
+    if matches!(
+        func,
+        ScalarFunc::Json(super::JsonFunc::Object | super::JsonFunc::Array)
+    ) {
+        return None;
+    }
     let effects = func.effects();
     if effects.draws_entropy || effects.reads_clock {
         return None;

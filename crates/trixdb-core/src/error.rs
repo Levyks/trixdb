@@ -520,6 +520,8 @@ pub enum FunctionFault {
     JsonNonScalar(String),
     JsonMultipleValues(String),
     JsonWrapperRequired,
+    /// A `DEFAULT ... ON EMPTY|ERROR` clause does not hold a constant value.
+    JsonDefaultNotConstant,
 }
 
 impl std::fmt::Display for FunctionFault {
@@ -565,6 +567,9 @@ impl std::fmt::Display for FunctionFault {
             Self::JsonMultipleValues(name) => write!(f, "{name} evaluated to multiple values"),
             Self::JsonWrapperRequired => {
                 f.write_str("result of JSON_QUERY cannot be returned without array wrapper")
+            }
+            Self::JsonDefaultNotConstant => {
+                f.write_str("value for DEFAULT clause not a constant")
             }
         }
     }
@@ -783,6 +788,8 @@ pub enum Rule {
     SpatialIndexGeometry,
     /// A SPATIAL index names a column that may hold NULL.
     SpatialIndexNotNull,
+    /// `INITIALLY DEFERRED` on a constraint declared `NOT DEFERRABLE`.
+    ConstraintNotDeferrable,
 }
 
 impl std::fmt::Display for Rule {
@@ -1018,6 +1025,9 @@ impl std::fmt::Display for Rule {
             }
             Self::SpatialIndexNotNull => {
                 f.write_str("All parts of a SPATIAL index must be NOT NULL")
+            }
+            Self::ConstraintNotDeferrable => {
+                f.write_str("cannot defer a constraint that is not deferrable")
             }
         }
     }
