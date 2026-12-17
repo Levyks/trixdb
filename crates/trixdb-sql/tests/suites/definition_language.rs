@@ -246,7 +246,7 @@ fn wrong_dialect_function_is_rejected_by_frontend_binding() {
         .execute("SELECT NVL(NULL, 1)", &[])
         .unwrap_err()
         .to_string();
-    assert!(error.contains("unsupported scalar function"), "{error}");
+    assert!(error.contains("does not exist"), "{error}");
 }
 
 /// A check or generated column may not call a function whose result can change

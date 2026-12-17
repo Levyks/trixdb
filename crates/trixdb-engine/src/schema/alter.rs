@@ -11,7 +11,7 @@ use trixdb_catalog::{
 };
 use trixdb_compiler_port::schema::{
     AlterOperation, AlterTable, ColumnChange, ColumnEdit, ColumnPosition, ColumnRedefinition,
-    NewObject, TableColumn, TableConstraint,
+    IndexKey, NewObject, TableColumn, TableConstraint,
 };
 use trixdb_compiler_port::{DefinitionExpr, DefinitionRole};
 use trixdb_core::{ConstraintAction, ConstraintState, DbError, ReferencedTarget, Row, Rule, Value};
@@ -30,7 +30,7 @@ use super::index::{
 use super::table::{
     backing_foreign_key_index, column_def, constraint_name, create_identity, define_check,
     define_foreign_key, has_constraint,
-    key_columns, reject_zoned_key, type_family,
+    key_columns, reject_zoned_key, type_family, validate_spatial_index,
 };
 use super::{RawRow, SchemaEnv, is_rowid, rowid_slot, stored_rows, visible_column};
 use crate::constraints::{referencing, validate_foreign_key_rows};
@@ -659,6 +659,48 @@ impl Alteration<'_> {
                     env.config.semantics().unique_nulls,
                 );
                 self.table.foreign_keys.push(key);
+                Ok(())
+            }
+            TableConstraint::Index(spec) if spec.attributes.spatial => {
+                validate_spatial_index(&self.table.columns, spec)?;
+                let (IndexKey::Column { name, .. }, _) = &spec.keys[0] else {
+                    return Err(DbError::Unsupported(
+                        "expression keys in a table index require a standalone CREATE INDEX"
+                            .into(),
+                    ));
+                };
+                let slot = visible_column(&self.table, name)?;
+                let (name, spelling) = match &spec.name {
+                    Some(label) => (label.key.clone(), label.spelling.clone()),
+                    None => (name.clone(), String::new()),
+                };
+                if self
+                    .table
+                    .indexes
+                    .iter()
+                    .any(|index| index.name == name)
+                    || env.catalog.find_index(&self.table.schema, &name).is_some()
+                {
+                    return Err(DbError::IndexAlreadyExists(format!(
+                        "{}.{}",
+                        self.table.schema, name
+                    )));
+                }
+                let index = IndexDef {
+                    id: next_index_id(&self.table),
+                    name,
+                    columns: key_columns(&[slot]),
+                    unique: false,
+                    kind: IndexKind::Secondary,
+                    nulls,
+                    spelling,
+                    constraint: None,
+                    state: ConstraintState::ENABLED_VALIDATED,
+                    attributes: spec.attributes.clone(),
+                    key_index: None,
+                };
+                self.build(txn, &index, false)?;
+                self.table.indexes.push(index);
                 Ok(())
             }
             TableConstraint::Index(_) => Err(DbError::Unsupported(

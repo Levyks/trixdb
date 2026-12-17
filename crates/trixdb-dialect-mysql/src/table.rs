@@ -283,4 +283,29 @@ mod tests {
             [trixdb_frontend_support::ddl::ConstraintSpec::PrimaryKey { .. }]
         ));
     }
+
+    #[test]
+    fn spatial_index_lowers_with_spatial_attribute() {
+        let statement = sqlparser::parser::Parser::parse_sql(
+            &sqlparser::dialect::MySqlDialect {},
+            "CREATE TABLE t (g POINT NOT NULL, SPATIAL INDEX sp_g (g))",
+        )
+        .unwrap()
+        .remove(0);
+        let sqlparser::ast::Statement::CreateTable(create) = statement else {
+            panic!("expected CREATE TABLE");
+        };
+        let spec = constraint(&create.constraints[0]).unwrap();
+        let ConstraintSpec::Index(index) = spec else {
+            panic!("expected an index spec");
+        };
+        assert!(index.attributes.spatial);
+        assert!(!index.unique);
+        assert!(!index.declared_constraint);
+        assert_eq!(
+            index.name.as_ref().map(|label| label.key.to_ascii_lowercase()),
+            Some("sp_g".into())
+        );
+        assert_eq!(index.keys.len(), 1);
+    }
 }

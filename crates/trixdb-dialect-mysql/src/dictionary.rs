@@ -777,10 +777,14 @@ impl MysqlCursor {
                 v(column.display_spelling()),
                 v(if index_column.desc { "D" } else { "A" }),
                 Value::Null,
-                index_column.prefix.map(|p| Value::Int64(i64::from(p))).unwrap_or(Value::Null),
+                if index.attributes.spatial {
+                    Value::Int64(32)
+                } else {
+                    index_column.prefix.map(|p| Value::Int64(i64::from(p))).unwrap_or(Value::Null)
+                },
                 Value::Null,
                 v(if column.nullable { "YES" } else { "" }),
-                v("BTREE"),
+                v(if index.attributes.spatial { "SPATIAL" } else { "BTREE" }),
                 v(""),
                 v(""),
                 v("YES"),
@@ -1492,7 +1496,13 @@ pub fn execute_show(
                         )
                     })
                     .collect();
-                let keyword = if index.unique { "UNIQUE KEY" } else { "KEY" };
+                let keyword = if index.attributes.spatial {
+                    "SPATIAL KEY"
+                } else if index.unique {
+                    "UNIQUE KEY"
+                } else {
+                    "KEY"
+                };
                 let display = if index.spelling.is_empty() {
                     &index.name
                 } else {
@@ -1632,13 +1642,17 @@ pub fn execute_show_command(
                         v(column.display_spelling()),
                         v(if index_column.desc { "D" } else { "A" }),
                         cardinality.clone(),
-                        index_column
-                            .prefix
-                            .map(|p| Value::Int64(i64::from(p)))
-                            .unwrap_or(Value::Null),
+                        if index.attributes.spatial {
+                            Value::Int64(32)
+                        } else {
+                            index_column
+                                .prefix
+                                .map(|p| Value::Int64(i64::from(p)))
+                                .unwrap_or(Value::Null)
+                        },
                         Value::Null,
                         v(if column.nullable { "YES" } else { "" }),
-                        v("BTREE"),
+                        v(if index.attributes.spatial { "SPATIAL" } else { "BTREE" }),
                         v(""),
                         v(""),
                         v(if index.attributes.invisible { "NO" } else { "YES" }),

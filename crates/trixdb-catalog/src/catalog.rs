@@ -323,6 +323,8 @@ pub struct IndexAttributes {
     /// Made for a foreign key that had no index; a declared index that covers
     /// the key takes its place.
     pub supports_key: bool,
+    /// MySQL `SPATIAL` index: geometry keys with R-tree kind metadata.
+    pub spatial: bool,
 }
 
 /// Logical kind of an index definition (K3). A `PrimaryAlias` is the catalog

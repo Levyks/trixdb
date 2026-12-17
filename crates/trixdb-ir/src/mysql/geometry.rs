@@ -79,6 +79,7 @@ pub enum Geo {
     DistanceSphere,
     ConvexHull,
     Simplify,
+    Buffer,
     MakeEnvelope,
     Validate,
     GeoHash,
@@ -175,6 +176,7 @@ pub(super) fn function(name: &str) -> Option<(Geo, usize, usize)> {
         "ST_DISTANCE_SPHERE" => (DistanceSphere, 2, 3),
         "ST_CONVEXHULL" => (ConvexHull, 1, 1),
         "ST_SIMPLIFY" => (Simplify, 2, 2),
+        "ST_BUFFER" => (Buffer, 2, 5),
         "ST_MAKEENVELOPE" => (MakeEnvelope, 2, 2),
         "ST_VALIDATE" => (Validate, 1, 1),
         "ST_GEOHASH" => (GeoHash, 2, 3),
@@ -476,9 +478,120 @@ impl Shape {
     }
 }
 
-/// The text of a coordinate.
+/// The text of a coordinate, in MySQL's WKT notation.
+///
+/// MySQL's WKT writer gives my_gcvt 25 characters: the shorter layout wins,
+/// except that tiny values stay fractional only while their whole fixed text
+/// fits. A `SELECT` of a DOUBLE uses a different width and is not this.
 fn number(value: f64) -> String {
-    super::convert::double_text(if value == 0.0 { 0.0 } else { value })
+    let value = if value == 0.0 { 0.0 } else { value };
+    const WIDTH: i32 = 25;
+    const MAX_DECPT_FOR_F_FORMAT: i32 = 15;
+    let scientific = format!("{value:e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa),
+    };
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let digits = digits.trim_end_matches('0');
+    if digits.is_empty() {
+        return "0".into();
+    }
+    let decpt = exponent + 1;
+    let len = i32::try_from(digits.len()).unwrap_or(i32::MAX);
+    let width = WIDTH - i32::from(!sign.is_empty());
+    let exp_len = 1
+        + i32::from(decpt >= 101 || decpt <= -99)
+        + i32::from(decpt >= 11 || decpt <= -9);
+    let fixed_len = if decpt <= 0 {
+        len - decpt + 2
+    } else if decpt < len {
+        len + 1
+    } else {
+        decpt
+    };
+    let have_space = fixed_len <= width;
+    let force_e = decpt <= 0 && width <= 2 - decpt && width >= 3 + exp_len;
+    let fractional = (have_space
+        || ((decpt <= width
+            && (decpt >= -1 || (decpt == -2 && (len > 1 || !force_e))))
+            && !force_e))
+        && (!have_space
+            || (decpt >= -MAX_DECPT_FOR_F_FORMAT + 1
+                && (decpt <= MAX_DECPT_FOR_F_FORMAT || len > decpt)));
+    if !fractional {
+        let rest = &digits[1..];
+        let dot = if rest.is_empty() { "" } else { "." };
+        return format!("{sign}{}{dot}{rest}e{exponent}", &digits[..1]);
+    }
+    let body = if decpt <= 0 {
+        format!("0.{}{digits}", "0".repeat(decpt.unsigned_abs() as usize))
+    } else if i32::try_from(digits.len()).unwrap_or(i32::MAX) <= decpt {
+        format!(
+            "{digits}{}",
+            "0".repeat((decpt - len).max(0) as usize)
+        )
+    } else {
+        let (whole, rest) = digits.split_at(decpt as usize);
+        format!("{whole}.{rest}")
+    };
+    format!("{sign}{body}")
+}
+
+/// The 32-gon Boost.Geometry draws around a point and MySQL returns, in the
+/// counterclockwise order Boost's ring correction produces.
+///
+/// The directions are the correctly rounded cosines and sines of
+/// `-k * 2*pi / 32` for the `k` Boost's decrementing angle reaches. They are
+/// written here because C math libraries differ in the last bit at two of
+/// these angles, and MySQL's WKT output is compared as text.
+fn point_circle((x, y): Point, distance: f64) -> Vec<Point> {
+    #[rustfmt::skip]
+    const DIRECTIONS: [(f64, f64); 32] = [
+        (1.0, 0.0),
+        (0.9807852804032304, -0.19509032201612825),
+        (0.9238795325112867, -0.3826834323650898),
+        (0.8314696123025452, -0.5555702330196022),
+        (0.7071067811865476, -0.7071067811865475),
+        (0.5555702330196023, -0.8314696123025452),
+        (0.38268343236508984, -0.9238795325112867),
+        (0.19509032201612833, -0.9807852804032304),
+        (6.123233995736766e-17, -1.0),
+        (-0.1950903220161282, -0.9807852804032304),
+        (-0.3826834323650897, -0.9238795325112867),
+        (-0.555570233019602, -0.8314696123025455),
+        (-0.7071067811865475, -0.7071067811865476),
+        (-0.8314696123025453, -0.5555702330196022),
+        (-0.9238795325112868, -0.38268343236508945),
+        (-0.9807852804032305, -0.19509032201612772),
+        (-1.0, 7.657137397853899e-16),
+        (-0.9807852804032302, 0.19509032201612922),
+        (-0.9238795325112863, 0.3826834323650909),
+        (-0.8314696123025445, 0.5555702330196034),
+        (-0.7071067811865464, 0.7071067811865487),
+        (-0.5555702330196007, 0.8314696123025462),
+        (-0.3826834323650879, 0.9238795325112875),
+        (-0.19509032201612606, 0.9807852804032309),
+        (2.4808382392282726e-15, 1.0),
+        (0.1950903220161309, 0.9807852804032299),
+        (0.38268343236509245, 0.9238795325112856),
+        (0.5555702330196048, 0.8314696123025435),
+        (0.7071067811865499, 0.7071067811865451),
+        (0.8314696123025472, 0.5555702330195993),
+        (0.9238795325112882, 0.3826834323650863),
+        (0.9807852804032312, 0.19509032201612436),
+    ];
+    let at = |(cos, sin): (f64, f64)| (x + distance * cos, y + distance * sin);
+    let first = at(DIRECTIONS[0]);
+    let mut ring = Vec::with_capacity(DIRECTIONS.len() + 1);
+    ring.push(first);
+    for &direction in DIRECTIONS[1..].iter().rev() {
+        ring.push(at(direction));
+    }
+    ring.push(first);
+    ring
 }
 
 fn wkt(shape: &Shape, out: &mut String, named: bool) {
@@ -1982,6 +2095,40 @@ pub(super) fn call(geo: Geo, args: &Args<'_>) -> Result<Value> {
                 Value::Null
             }
         }
+        Buffer => {
+            let Some(distance) = args.double(1)? else {
+                return Ok(Value::Null);
+            };
+            if args.len() > 2 {
+                return Err(super::wrong_arguments(name));
+            }
+            if is_geographic(srid) {
+                return Err(not_planar(name, &first));
+            }
+            if distance < 0.0 {
+                return Err(super::wrong_arguments(name));
+            }
+            if distance == 0.0 {
+                return Ok(first.to_value());
+            }
+            match first.shape {
+                Shape::Point(center) => shape_value(srid, Shape::Polygon(vec![point_circle(center, distance)])),
+                Shape::Points(points) => shape_value(
+                    srid,
+                    Shape::Polygons(
+                        points
+                            .into_iter()
+                            .map(|center| vec![point_circle(center, distance)])
+                            .collect(),
+                    ),
+                ),
+                _ => {
+                    return Err(DbError::Unsupported(
+                        "ST_Buffer is only implemented for points and multipoints".into(),
+                    ));
+                }
+            }
+        }
         GeoHash => {
             let Shape::Point(p) = first.shape else {
                 return Err(unexpected(&first.shape, name));
@@ -2208,6 +2355,7 @@ fn name_of(geo: Geo) -> String {
         }
         Collection => "geometrycollection".into(),
         AsBinary => "st_aswkb".into(),
+        Buffer => "st_buffer".into(),
         DistanceSphere => "st_distance_sphere".into(),
         NumInteriorRings => "st_numinteriorring".into(),
         Mbr(relation) => format!("mbr{relation:?}").to_ascii_lowercase(),
@@ -2287,5 +2435,26 @@ mod tests {
         assert_eq!(geohash(180.0, 0.0, 10), "xbpbpbpbpb");
         assert!(is_simple(&read("LINESTRING(0 0,1 1,2 0)")));
         assert!(!is_simple(&read("LINESTRING(0 0,2 2,0 2,2 0)")));
+    }
+
+    #[test]
+    fn point_buffer_matches_mysql_8_4() {
+        let shape = Shape::Polygon(vec![point_circle((0.0, 0.0), 1.0)]);
+        let mut out = String::new();
+        wkt(&shape, &mut out, true);
+        assert_eq!(
+            out,
+            "POLYGON((1 0,0.9807852804032312 0.19509032201612436,0.9238795325112882 0.3826834323650863,0.8314696123025472 0.5555702330195993,0.7071067811865499 0.7071067811865451,0.5555702330196048 0.8314696123025435,0.38268343236509245 0.9238795325112856,0.1950903220161309 0.9807852804032299,2.4808382392282726e-15 1,-0.19509032201612606 0.9807852804032309,-0.3826834323650879 0.9238795325112875,-0.5555702330196007 0.8314696123025462,-0.7071067811865464 0.7071067811865487,-0.8314696123025445 0.5555702330196034,-0.9238795325112863 0.3826834323650909,-0.9807852804032302 0.19509032201612922,-1 7.657137397853899e-16,-0.9807852804032305 -0.19509032201612772,-0.9238795325112868 -0.38268343236508945,-0.8314696123025453 -0.5555702330196022,-0.7071067811865475 -0.7071067811865476,-0.555570233019602 -0.8314696123025455,-0.3826834323650897 -0.9238795325112867,-0.1950903220161282 -0.9807852804032304,6.123233995736766e-17 -1,0.19509032201612833 -0.9807852804032304,0.38268343236508984 -0.9238795325112867,0.5555702330196023 -0.8314696123025452,0.7071067811865476 -0.7071067811865475,0.8314696123025452 -0.5555702330196022,0.9238795325112867 -0.3826834323650898,0.9807852804032304 -0.19509032201612825,1 0))"
+        );
+    }
+
+    #[test]
+    fn wkt_numbers_follow_mysql_width() {
+        assert_eq!(number(1e-15), "0.000000000000001");
+        assert_eq!(number(2.4808382392282726e-15), "2.4808382392282726e-15");
+        assert_eq!(number(-1.2345678901234566e-7), "-1.2345678901234566e-7");
+        assert_eq!(number(0.00000012345678901234566), "0.00000012345678901234566");
+        assert_eq!(number(12345678901234567.0), "1.2345678901234568e16");
+        assert_eq!(number(-0.0), "0");
     }
 }

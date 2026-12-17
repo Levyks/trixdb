@@ -441,6 +441,18 @@ pub fn lower_constraint(
             keys: index_keys(rules, &index.columns)?,
             attributes: index_attributes(&index.index_options),
         })),
+        TableConstraint::FulltextOrSpatial(index) if !index.fulltext => {
+            ConstraintSpec::Index(Box::new(IndexSpec {
+                name: name(index.opt_index_name.as_ref()),
+                unique: false,
+                declared_constraint: false,
+                keys: index_keys(rules, &index.columns)?,
+                attributes: IndexAttributes {
+                    spatial: true,
+                    ..Default::default()
+                },
+            }))
+        }
         TableConstraint::Check(check) => ConstraintSpec::Check {
             name: name(check.name.as_ref()),
             column: None,
