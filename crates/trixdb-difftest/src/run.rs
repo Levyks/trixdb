@@ -840,6 +840,7 @@ fn outcome_canon(o: &Outcome) -> String {
         Outcome::Error { code, .. } => format!("error({code})"),
         Outcome::Rows { rows, .. } => format!("rows({})", rows.len()),
         Outcome::Affected(n) => format!("affected({n})"),
+        Outcome::Results { sets, .. } => format!("{} result sets", sets.len()),
         Outcome::Done => "done".into(),
         Outcome::Fault { stage, .. } => format!("fault({})", stage.label()),
     }

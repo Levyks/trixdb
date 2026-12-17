@@ -30,7 +30,9 @@ pub trait BindConfig: std::fmt::Debug + Send + Sync {
     fn spill(&self) -> Option<trixdb_ir::SpillPolicy>;
     fn system_variable(&self, name: &str) -> Result<Value, DbError>;
     fn user_variable(&self, name: &str) -> Value;
-    fn user_variables(&self) -> &BTreeMap<String, Value>;
+
+    /// Assign a user variable, which later statements of the session read.
+    fn set_user_variable(&self, name: &str, value: Value);
     fn system_variables(&self) -> &BTreeMap<String, Value>;
     fn display_params(&self) -> &BTreeMap<String, String>;
     fn display_parameter(&self, name: &str) -> Option<&str>;

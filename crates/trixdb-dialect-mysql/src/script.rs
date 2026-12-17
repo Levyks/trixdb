@@ -2,7 +2,7 @@
 
 use trixdb_core::DbError;
 use trixdb_core::sqltext::skip_leading_comments;
-use trixdb_frontend_support::script::{ProceduralEntry, ScriptLexis, split};
+use trixdb_frontend_support::script::{ScriptLexis, split};
 
 const LEXIS: ScriptLexis = ScriptLexis {
     q_quotes: false,
@@ -11,63 +11,47 @@ const LEXIS: ScriptLexis = ScriptLexis {
     hash_comments: true,
 };
 
-/// Whether this creates a stored routine or trigger, whose body's semicolons
-/// do not end the statement.
+/// Whether this creates a stored routine, trigger or event, whose body's
+/// semicolons do not end the statement.
 pub fn is_program_unit_ddl(sql: &str) -> bool {
-    let mut words = skip_leading_comments(sql)
-        .split_whitespace()
-        .map(str::to_ascii_uppercase);
-    if words.next().as_deref() != Some("CREATE") {
-        return false;
-    }
-    let mut next = words.next();
-    if next.as_deref() == Some("OR") {
-        words.next();
-        next = words.next();
-    }
-    matches!(next.as_deref(), Some("PROCEDURE" | "FUNCTION" | "TRIGGER"))
+    crate::stored::is_definition(skip_leading_comments(sql))
 }
 
+/// Split a script into its statements. A definition with a compound body ends
+/// where its outermost block does.
 pub fn split_statements(sql: &str) -> Result<Vec<String>, DbError> {
-    if is_program_unit_ddl(sql) {
-        let body = sql.trim().trim_end_matches('/').trim();
-        return Ok(vec![body.to_string()]);
-    }
-    split(sql, LEXIS)
-}
-
-/// MySQL `CALL [schema.]name[(args)]` as the block that runs the same call,
-/// with the catalog key of the callee. Arguments are read as PL/SQL
-/// expressions. `None` for any other statement or name.
-pub fn procedural_entry(sql: &str) -> Option<ProceduralEntry<'_>> {
-    let rest = trixdb_core::sqltext::skip_leading_comments(sql).trim_end();
-    let rest = rest.trim_end_matches(';').trim_end();
-    let word_end = rest.find(char::is_whitespace)?;
-    if !rest[..word_end].eq_ignore_ascii_case("CALL") {
-        return None;
-    }
-    let call = rest[word_end..].trim_start();
-    let name_end = call
-        .find(|c: char| c == '(' || c.is_whitespace())
-        .unwrap_or(call.len());
-    let mut parts = Vec::new();
-    for part in call[..name_end].split('.') {
-        let part = part.trim_matches('`');
-        let plain = !part.is_empty()
-            && part
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'));
-        if !plain {
-            return None;
+    let mut statements = Vec::new();
+    let mut rest = sql;
+    loop {
+        rest = skip_leading_comments(rest);
+        while let Some(after) = rest.strip_prefix(';') {
+            rest = skip_leading_comments(after);
         }
-        parts.push(part.to_uppercase());
+        if rest.is_empty() {
+            return Ok(statements);
+        }
+        if is_program_unit_ddl(rest) {
+            let end = crate::stored::definition_end(rest)?;
+            statements.push(rest[..end].trim_end().to_string());
+            rest = &rest[end..];
+            continue;
+        }
+        // Everything up to the next definition is split lexically; a statement
+        // that starts one is found again at the top of the loop.
+        let parts = split(rest, LEXIS)?;
+        let Some(first) = parts.first() else {
+            return Ok(statements);
+        };
+        let at = rest
+            .find(first.as_str())
+            .ok_or_else(|| DbError::Internal("a statement outside its script".into()))?;
+        statements.push(first.clone());
+        rest = &rest[at + first.len()..];
+        if !parts.iter().skip(1).any(|part| is_program_unit_ddl(part)) {
+            statements.extend(parts.into_iter().skip(1));
+            return Ok(statements);
+        }
     }
-    let name = parts.join(".");
-    let block = format!("BEGIN {name}{}; END;", &call[name_end..]);
-    Some(ProceduralEntry::StoredCall {
-        block,
-        callee: name,
-    })
 }
 
 #[cfg(test)]
@@ -81,14 +65,16 @@ mod tests {
     }
 
     #[test]
-    fn call_is_procedural_only_for_a_stored_unit() {
-        assert_eq!(
-            procedural_entry("CALL `db`.p(1)"),
-            Some(ProceduralEntry::StoredCall {
-                block: "BEGIN DB.P(1); END;".into(),
-                callee: "DB.P".into(),
-            })
-        );
-        assert_eq!(procedural_entry("BEGIN"), None);
+    fn a_definition_ends_with_its_outermost_block() {
+        let parts = split_statements(
+            "CREATE TABLE t (a INT); \
+             CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT CASE 1 WHEN 1 THEN 2 END; END IF; END; \
+             CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1; \
+             SELECT 'end; '",
+        )
+        .unwrap();
+        assert_eq!(parts.len(), 4, "{parts:?}");
+        assert!(parts[1].ends_with("END"));
+        assert!(parts[2].ends_with("NEW.a = 1"));
     }
 }

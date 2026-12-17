@@ -480,16 +480,21 @@ impl Session {
             text: sql,
             dialect: self.core.language.dialect,
         };
-        if matches!(
-            compiler.procedural_entry(&source),
-            Some(trixdb_compiler_port::ProceduralEntry::Block { callee: None, .. })
-        ) {
+        if compiler
+            .procedural_entry(&source)
+            .is_some_and(|entry| entry.callee.is_none())
+        {
             return Err(DbError::Unsupported(
                 "PL/SQL blocks are direct-only and cannot be prepared; execute them as text".into(),
             ));
         }
         let statement = self.parse_cached(sql)?;
         self.compile_handle(&statement, declared)
+    }
+
+    /// Check that `statement` compiles now and that the session may run it.
+    pub(crate) fn describe_statement(&self, statement: &Arc<Statement>) -> Result<(), DbError> {
+        self.compile_handle(statement, Vec::new()).map(|_| ())
     }
 
     /// Compile a handle for `statement` on the live catalog. Describing a

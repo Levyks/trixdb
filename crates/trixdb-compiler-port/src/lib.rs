@@ -15,6 +15,7 @@ pub mod bind;
 pub mod bind_config;
 pub mod compiler;
 pub mod cursor;
+pub mod diagnostics;
 pub mod dml;
 pub mod effects;
 pub mod frame;

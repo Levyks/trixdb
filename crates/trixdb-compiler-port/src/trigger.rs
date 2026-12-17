@@ -43,6 +43,10 @@ pub struct TriggerHeader {
     pub new_alias: String,
     pub when: Option<String>,
     pub body: String,
+    /// The place among the triggers of the same table, event and timing.
+    pub order: u32,
+    /// The body may read the table whose rows fire it.
+    pub reads_own_table: bool,
 }
 
 impl TriggerHeader {

@@ -35,6 +35,36 @@ SELECT x, y FROM ddl_ctas2
 -- differential
 -- end
 
+-- case: create_table_as_select_orders_by_derived_column
+-- setup: CREATE TABLE ddl_ctas3 AS SELECT name, id + 1 AS n FROM people
+SELECT * FROM ddl_ctas3 ORDER BY name
+-- differential
+-- end
+
+-- case: create_table_as_select_names_ignore_case
+-- setup: CREATE TABLE ddl_ctas4 AS SELECT id AS Mixed, name FROM teams
+SELECT MIXED, NAME FROM ddl_ctas4 WHERE mixed > 1 ORDER BY mIxEd
+-- differential
+-- end
+
+-- case: create_table_as_select_duplicate_name_ignores_case
+-- setup?: CREATE TABLE ddl_ctas5 AS SELECT id AS a, name AS A FROM teams
+SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'ddl_ctas5'
+-- differential
+-- end
+
+-- case: create_table_as_select_keeps_not_null
+-- setup: CREATE TABLE ddl_ctas6 AS SELECT id, name, id + 1 AS n FROM teams
+INSERT INTO ddl_ctas6 (name, n) VALUES (NULL, 1)
+-- differential
+-- end
+
+-- case: create_table_as_select_merges_declared_columns_by_name
+-- setup: CREATE TABLE ddl_ctas7 (z INT, name VARCHAR(50)) AS SELECT name, id FROM teams
+SELECT * FROM ddl_ctas7 ORDER BY id
+-- differential
+-- end
+
 -- case: alter_add_column_first
 -- setup: ALTER TABLE teams ADD COLUMN note VARCHAR(5) DEFAULT 'n' FIRST
 SELECT * FROM teams ORDER BY id

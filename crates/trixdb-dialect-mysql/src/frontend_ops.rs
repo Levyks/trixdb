@@ -185,8 +185,8 @@ impl FrontendOps for MysqlProfile {
         crate::script::split_statements(sql)
     }
 
-    fn procedural_entry<'a>(&self, sql: &'a str) -> Option<ProceduralEntry<'a>> {
-        crate::script::procedural_entry(sql)
+    fn procedural_entry<'a>(&self, _sql: &'a str) -> Option<ProceduralEntry<'a>> {
+        None
     }
 
     fn supports_account_statements(&self) -> bool {

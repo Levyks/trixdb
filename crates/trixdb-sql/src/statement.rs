@@ -33,7 +33,16 @@ pub(crate) fn parse(sql: &str, dialect: Dialect) -> Result<Arc<Statement>, DbErr
     {
         return session_statement(sql, dialect, command).map(Arc::new);
     }
-    let parsed = parse_statement(sql, dialect)?;
+    if dialect == Dialect::MySql
+        && let Some(program) = crate::stored::client_statement(skip_leading_comments(sql))?
+    {
+        return Ok(Arc::new(program));
+    }
+    from_parsed(parse_statement(sql, dialect)?)
+}
+
+/// The engine's form of a statement a frontend read.
+pub(crate) fn from_parsed(parsed: ParsedStatement) -> Result<Arc<Statement>, DbError> {
     if let Some(account) = &parsed.account {
         let action = StatementAction::Account(account.as_ref().clone());
         return Ok(Arc::new(described(&parsed, "account", action)));
@@ -53,7 +62,10 @@ fn compiled(parsed: ParsedStatement) -> Statement {
     let family = match parsed.extension.as_deref() {
         Some(StatementExtension::InsertAll(_)) => "INSERT ALL",
         Some(StatementExtension::Ddl(command)) => command_family(command),
-        None => family(&parsed.statement),
+        None => match &parsed.command {
+            Some(command) => command.family(),
+            None => family(&parsed.statement),
+        },
     };
     let parsed = Arc::new(parsed);
     let source = Arc::new(SqlStatement {
@@ -83,6 +95,7 @@ fn described(parsed: &ParsedStatement, family: &'static str, action: StatementAc
             dml: parsed.is_dml(),
             returning: parsed.has_returning(),
             query: parsed.extension.is_none()
+                && parsed.command.is_none()
                 && matches!(
                     parsed.statement,
                     Ast::Query(_)
@@ -351,6 +364,7 @@ fn used(
             (named, Vec::new())
         }
         Some(StatementExtension::Ddl(_)) => Default::default(),
+        None if parsed.command.is_some() => Default::default(),
         None => (
             names::relations(&parsed.statement, config),
             names::sequences(&parsed.statement, config),
@@ -397,6 +411,7 @@ impl StatementSource for SqlStatement {
                     .map(|column| column.name.len() + 64)
                     .sum::<usize>(),
             output,
+            notes: input.notes.take(),
             command,
             compiled: Default::default(),
         })
@@ -424,6 +439,7 @@ impl ParsedStatement {
             account: None,
             for_update_wait: None,
             extension: None,
+            command: None,
             create_hints: Default::default(),
         }
     }

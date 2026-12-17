@@ -3531,6 +3531,8 @@ mod staged {
             for_each_row,
             when,
             body: source[start..].trim().to_string(),
+            order: 0,
+            reads_own_table: false,
         })
     }
 

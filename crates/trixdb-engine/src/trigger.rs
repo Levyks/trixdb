@@ -188,7 +188,10 @@ impl TriggerIndex {
                 .map(|(schema, tables)| {
                     let tables = tables
                         .into_iter()
-                        .map(|(name, list)| (name, Arc::new(list)))
+                        .map(|(name, mut list): (String, Triggers)| {
+                            list.sort_by_key(|(header, _)| header.order);
+                            (name, Arc::new(list))
+                        })
                         .collect();
                     (schema, tables)
                 })

@@ -122,9 +122,8 @@ impl BindConfig for CreationBinding {
         Value::Null
     }
 
-    fn user_variables(&self) -> &BTreeMap<String, Value> {
-        &EMPTY_VALUES
-    }
+    /// A definition's own binding belongs to no session.
+    fn set_user_variable(&self, _name: &str, _value: Value) {}
 
     fn system_variables(&self) -> &BTreeMap<String, Value> {
         &EMPTY_VALUES

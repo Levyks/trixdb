@@ -5,6 +5,8 @@ use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use trixdb_core::DbError;
+
+use crate::command::MysqlCommand;
 use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_statement};
 use trixdb_frontend_support::classify::Classification;
 use trixdb_frontend_support::origin::relocate_message;
@@ -16,6 +18,9 @@ pub struct MysqlStatement {
     pub statement: Statement,
     pub bind_layout: BindLayout,
     pub class: Classification,
+    /// Set for a statement `sqlparser` cannot represent; the tree is then a
+    /// placeholder that nothing executes.
+    pub command: Option<Box<MysqlCommand>>,
 }
 
 /// Parse `sql` as a single query statement.
@@ -55,6 +60,20 @@ pub fn parse_scalar_expression(sql: &str) -> Result<Expr, DbError> {
 /// Parse the one statement `sql` holds, without leading comments.
 pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
     reject_reserved_markers(sql, &MySqlDialect {})?;
+    if let Some(command) = crate::command::parse(sql)? {
+        return Ok(MysqlStatement {
+            statement: Statement::Discard {
+                object_type: sqlparser::ast::DiscardObject::ALL,
+            },
+            bind_layout: BindLayout::default(),
+            class: Classification {
+                effects: trixdb_compiler_port::Effects::schema(),
+                ddl: true,
+                ..Classification::default()
+            },
+            command: Some(Box::new(command)),
+        });
+    }
     let (mut statements, bind_layout) = crate::grammar::parse_statements(sql, |text| {
         let scanned = scan_statement(text, &MySqlDialect {}, &crate::binds::RULES)?;
         let statements = shape::parse_with(scanned.tokens, |tokens| {
@@ -79,5 +98,6 @@ pub fn parse(sql: &str) -> Result<MysqlStatement, DbError> {
         statement,
         bind_layout,
         class,
+        command: None,
     })
 }

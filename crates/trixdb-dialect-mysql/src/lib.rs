@@ -3,6 +3,7 @@
 //! virtual dictionary metadata (G09, G10, G14, T13).
 
 pub mod binds;
+pub mod command;
 pub mod diagnostic;
 pub mod dictionary;
 pub mod frontend_ops;
@@ -17,6 +18,7 @@ pub mod relations;
 pub mod script;
 pub mod session;
 pub mod statement;
+pub mod stored;
 pub mod table;
 pub mod types;
 pub mod variables;

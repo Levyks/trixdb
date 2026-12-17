@@ -42,6 +42,7 @@ impl<'a> ProceduralHost for SessionHost<'a> {
     ) -> Result<(Vec<ColumnMeta>, Vec<Row>), DbError> {
         let exec = self.session.execute(sql, binds)?;
         match exec.outcome {
+            Outcome::Call(_) => panic!("expected a PL/SQL outcome"),
             Outcome::Rows(cursor) => {
                 let schema = cursor.schema().to_vec();
                 let rows = cursor.into_rows()?;
@@ -59,7 +60,7 @@ impl<'a> ProceduralHost for SessionHost<'a> {
             Outcome::Mutation(m) => Ok(m.affected),
             Outcome::Command => Ok(0),
             Outcome::Rows(c) => Ok(c.into_rows()?.len() as u64),
-            Outcome::Plsql(_) => Ok(0),
+            Outcome::Plsql(_) | Outcome::Call(_) => Ok(0),
         }
     }
 

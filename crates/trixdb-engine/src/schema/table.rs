@@ -55,11 +55,11 @@ pub(super) fn create_table(
         TableSource::Like(source) => create_like(txn, env, create, source).map(Some),
         TableSource::Query {
             query,
-            upper_case_names,
+            fold_names,
             materialized,
         } => {
             let (headings, rows) = source_rows(txn, env, query)?;
-            let columns = derived_columns(create, &headings, *upper_case_names)?;
+            let columns = derived_columns(create, &headings, *fold_names)?;
             if create
                 .constraints
                 .iter()
@@ -113,7 +113,7 @@ fn source_rows(
 fn derived_columns(
     create: &CreateTable,
     headings: &[ColumnMeta],
-    upper_case_names: bool,
+    fold_names: bool,
 ) -> Result<Vec<TableColumn>, DbError> {
     if headings.is_empty() {
         return Err(DbError::Syntax(
@@ -143,7 +143,7 @@ fn derived_columns(
                     .get_or_insert_with(|| heading.data_type.clone());
                 return Ok(column);
             }
-            let name = if upper_case_names {
+            let name = if fold_names {
                 heading.name.to_uppercase()
             } else {
                 heading.name.clone()

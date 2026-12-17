@@ -30,6 +30,10 @@ impl CreationContextExt for CreationContext {
                 timestamp_format: config.timestamp_format.clone(),
                 time_zone_minutes: config.time_zone_minutes,
                 time_zone_region: config.time_zone_region.clone(),
+                sql_mode: config.assigned_text("SQL_MODE"),
+                client_encoding: config
+                    .assigned_text("CHARACTER_SET_CLIENT")
+                    .zip(config.assigned_text("COLLATION_CONNECTION")),
             },
             // The catalog stamps the owner when the record is persisted.
             owner_id: 0,
@@ -53,6 +57,11 @@ impl CreationContextExt for CreationContext {
         state.timestamp_format = self.settings.timestamp_format.clone();
         state.time_zone_minutes = self.settings.time_zone_minutes;
         state.time_zone_region = self.settings.time_zone_region.clone();
+        if let Some(mode) = &self.settings.sql_mode {
+            state
+                .system_variables
+                .insert("SQL_MODE".into(), Value::Varchar(mode.clone()));
+        }
         state
     }
 
@@ -69,6 +78,53 @@ impl CreationContextExt for CreationContext {
             system_variables: caller.system_variables.clone(),
             ..self.binding_config()
         }
+    }
+}
+
+/// The user variables of one session. Every copy of the session's settings
+/// shares them: a trigger or function that assigns one is seen by the
+/// statements after it, whatever settings those run under.
+#[derive(Debug, Clone, Default)]
+pub struct UserVariables(std::sync::Arc<std::sync::Mutex<BTreeMap<String, Value>>>);
+
+impl PartialEq for UserVariables {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.lock() == *other.lock()
+    }
+}
+
+impl UserVariables {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Value>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn key(name: &str) -> String {
+        name.trim_start_matches('@').to_uppercase()
+    }
+
+    /// The value of `name`, `NULL` when it was never assigned.
+    pub fn get(&self, name: &str) -> Value {
+        self.lock()
+            .get(&Self::key(name))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub fn set(&self, name: &str, value: Value) {
+        self.lock().insert(Self::key(name), value);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    fn all(&self) -> std::collections::HashMap<String, Value> {
+        self.lock()
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
     }
 }
 
@@ -148,8 +204,8 @@ pub struct LanguageState {
     pub spill: Option<SpillPolicy>,
     /// Qualifier of the package whose member is running SQL.
     pub routine_package: Option<String>,
-    /// MySQL user variables (`@name`), typed values keyed by upper-case name.
-    pub user_variables: BTreeMap<String, Value>,
+    /// MySQL user variables (`@name`).
+    pub user_variables: UserVariables,
     /// MySQL system variables explicitly assigned with `SET @@name = value`.
     pub system_variables: BTreeMap<String, Value>,
 }
@@ -227,8 +283,8 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
         LanguageState::user_variable(self, name)
     }
 
-    fn user_variables(&self) -> &BTreeMap<String, Value> {
-        &self.user_variables
+    fn set_user_variable(&self, name: &str, value: Value) {
+        self.user_variables.set(name, value);
     }
 
     fn system_variables(&self) -> &BTreeMap<String, Value> {
@@ -333,12 +389,6 @@ impl LanguageState {
                 format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
             }
         };
-        let mut user_variables = std::collections::HashMap::new();
-        for (name, value) in &self.user_variables {
-            if let Some(variable) = name.strip_prefix('@') {
-                user_variables.insert(variable.to_string(), value.clone());
-            }
-        }
         let mut system_variables = std::collections::HashMap::new();
         for (name, value) in &self.system_variables {
             system_variables.insert(name.clone(), value.clone());
@@ -354,7 +404,7 @@ impl LanguageState {
             clock_offset_minutes: self.offset_at(clock_micros),
             last_insert_id: i64::try_from(self.last_insert_id).unwrap_or(i64::MAX),
             previous_row_count: self.row_count,
-            user_variables,
+            user_variables: self.user_variables.all(),
             system_variables,
         }
     }
@@ -369,6 +419,14 @@ impl LanguageState {
             },
             name,
         )
+    }
+
+    /// The text a system variable was given, when it was assigned.
+    fn assigned_text(&self, name: &str) -> Option<String> {
+        match self.system_variables.get(name) {
+            Some(Value::Varchar(text)) => Some(text.clone()),
+            _ => None,
+        }
     }
 
     /// The semantics of the frontend this state speaks.
@@ -398,7 +456,7 @@ impl LanguageState {
             operator_budget_bytes: config.operator_budget_bytes,
             spill: config.spill.clone(),
             routine_package: None,
-            user_variables: BTreeMap::new(),
+            user_variables: UserVariables::default(),
             system_variables: BTreeMap::new(),
         }
     }
@@ -441,17 +499,12 @@ impl LanguageState {
 
     /// Store a typed MySQL user variable; `name` may carry its leading `@`.
     pub fn set_user_variable(&mut self, name: &str, value: Value) {
-        let key = format!("@{}", name.trim_start_matches('@').to_uppercase());
-        self.user_variables.insert(key, value);
+        self.user_variables.set(name, value);
     }
 
     /// Read a typed MySQL user variable, `NULL` when never assigned.
     pub fn user_variable(&self, name: &str) -> Value {
-        let key = format!("@{}", name.trim_start_matches('@').to_uppercase());
-        self.user_variables
-            .get(&key)
-            .cloned()
-            .unwrap_or(Value::Null)
+        self.user_variables.get(name)
     }
 
     /// Assign a typed MySQL system variable (upper-case without `@@`).

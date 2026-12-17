@@ -112,7 +112,7 @@ fn bind_dml_expr(
     config: &dyn BindConfig,
     rowid: Option<(&trixdb_frontend_support::lower::RowAddress, Option<&str>)>,
 ) -> Result<BoundExpr, DbError> {
-    let routine_lowered = trixdb_dialect_oracle::routine::lower_expr(
+    let routine_lowered = crate::routine::lower_expr(
         expr,
         catalog,
         config.dialect(),

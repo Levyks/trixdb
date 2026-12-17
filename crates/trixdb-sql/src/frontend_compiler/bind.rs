@@ -126,7 +126,7 @@ fn bind_query_typed<'t>(
     let query = &*pin_headings(query, ctx);
     let query = &*super::rewrite::lower_query(query, ctx.config.dialect())?;
     let query = &*ctx.config.frontend().lower_query(query, ctx)?;
-    let query = &*trixdb_dialect_oracle::routine::lower_query(
+    let query = &*crate::routine::lower_query(
         query,
         ctx.catalog,
         ctx.config.dialect(),
@@ -3193,7 +3193,7 @@ fn pin_headings<'a>(query: &'a Query, ctx: &ReadContext<'_, '_>) -> std::borrow:
     let mentions_with = sqlparser::ast::Visit::visit(query, &mut FindWith).is_break();
     if !mentions_rowid
         && !mentions_with
-        && !trixdb_dialect_oracle::routine::mentions_stored_function(
+        && !crate::routine::mentions_stored_function(
             query,
             ctx.catalog,
             ctx.config.dialect(),

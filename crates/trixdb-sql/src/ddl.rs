@@ -65,6 +65,9 @@ pub(crate) fn lower(
         frontend: input.config.frontend(),
         source: &parsed.original_sql,
     };
+    if let Some(command) = parsed.command.as_deref() {
+        return crate::mysql_ddl::lower(command, input).map(Some);
+    }
     match parsed.extension.as_deref() {
         Some(StatementExtension::Ddl(command)) => {
             return lowering.oracle_command(command).map(Some);
@@ -538,7 +541,12 @@ impl Lowering<'_> {
     fn query_source(&self, query: &ast::Query, materialized: Option<String>) -> TableSource {
         TableSource::Query {
             query: crate::subquery_runner::source_query(query.clone(), self.config),
-            upper_case_names: self.config.semantics().upper_cases_view_columns,
+            // Both languages find a column by its folded key; the spelling of the
+            // heading is kept beside it.
+            fold_names: {
+                let semantics = self.config.semantics();
+                semantics.upper_cases_view_columns || semantics.folds_inferred_names
+            },
             materialized,
         }
     }
@@ -1137,11 +1145,17 @@ impl Lowering<'_> {
                         source,
                         self.config.schema(),
                     ),
+                    name_scope: self.config.schema().to_string(),
+                    exclusive_name: true,
+                    attributes: Default::default(),
+                    reordered: Vec::new(),
+                    renamed_from: None,
                 }))
             }
             OracleDdlCommand::DropProgramUnit { kind, name } => SchemaCommand::DropProgramUnit {
                 kind: *kind,
                 target: self.target(name)?,
+                reordered: Vec::new(),
             },
         }))
     }
@@ -1176,6 +1190,9 @@ impl Lowering<'_> {
             } else {
                 RightsPolicy::Definer
             }),
+            ProgramUnitKind::Event => Err(DbError::Unsupported(
+                "scheduled events are defined in the MySQL dialect".into(),
+            )),
             ProgramUnitKind::Trigger => {
                 let header = plsql::parse_trigger(source)?;
                 let (schema, table) = header

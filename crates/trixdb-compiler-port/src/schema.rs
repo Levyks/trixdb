@@ -112,7 +112,7 @@ pub enum TableSource {
     Query {
         query: SourceQuery,
         /// Fold the headings the query inferred.
-        upper_case_names: bool,
+        fold_names: bool,
         /// Stored query text of a materialized view.
         materialized: Option<String>,
     },
@@ -262,6 +262,17 @@ pub struct CreateProgramUnit {
     pub source: String,
     pub rights: RightsPolicy,
     pub references: Vec<(String, String)>,
+    /// The schema unqualified names of the unit resolve in.
+    pub name_scope: String,
+    /// No relation and no other kind of callable unit may have the name.
+    pub exclusive_name: bool,
+    /// Times left at zero are set when the unit is stored.
+    pub attributes: trixdb_catalog::UnitAttributes,
+    /// Other units of which only the attributes change with this one, such as
+    /// the triggers a new one is placed before.
+    pub reordered: Vec<(String, trixdb_catalog::UnitAttributes)>,
+    /// The unit this one takes the place of under a new name.
+    pub renamed_from: Option<ObjectTarget>,
 }
 
 /// One schema change, resolved against the catalog cut it was compiled on.
@@ -299,6 +310,8 @@ pub enum SchemaCommand {
     DropProgramUnit {
         kind: ProgramUnitKind,
         target: ObjectTarget,
+        /// See [`CreateProgramUnit::reordered`].
+        reordered: Vec<(String, trixdb_catalog::UnitAttributes)>,
     },
     CommentOnTable {
         target: ObjectTarget,

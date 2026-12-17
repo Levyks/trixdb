@@ -47,6 +47,8 @@ pub enum SessionIdentity {
 pub(crate) struct DefinerFrame {
     rights: EffectiveRights,
     outer: NameScope,
+    /// Owner and name of the unit.
+    unit: (String, String),
 }
 
 /// One connection's state. It owns no data: storage, the catalog and the
@@ -72,6 +74,12 @@ pub struct Session {
     /// What functions called from queries wrote, and where a failure came from.
     pub(crate) function_output: Arc<FunctionOutput>,
     pub(crate) batch_counts: Option<Vec<u64>>,
+    /// The diagnostics area of the last statement.
+    pub(crate) conditions: Vec<trixdb_compiler_port::diagnostics::Condition>,
+    /// Result sets the running call has sent so far.
+    pub(crate) results: Vec<QueryCursor>,
+    /// Statements prepared by name.
+    pub(crate) named: std::collections::HashMap<String, Arc<Statement>>,
     #[cfg(feature = "test-support")]
     pub(crate) observers: crate::admission::Observers,
 }
@@ -100,6 +108,9 @@ pub struct SessionCore {
     pub temp_rows: BTreeMap<ConflictKey, Vec<u8>>,
     /// Set while an anonymous block runs: the token all its statements share.
     pub block_cancel: Option<Cancel>,
+    /// The statements of the running block end their own transactions, as they
+    /// would outside it.
+    pub block_commits: bool,
     /// The caller's token for the request being run.
     pub request_cancel: Option<Cancel>,
     /// Refuse every statement that would change data or definitions.
@@ -123,6 +134,7 @@ impl SessionCore {
             instrumentation,
             temp_rows: BTreeMap::new(),
             block_cancel: None,
+            block_commits: false,
             request_cancel: None,
             read_only,
         }
@@ -474,7 +486,7 @@ impl SessionCore {
         self.language.autocommit
             && !txn_manager.txn_scope.is_explicit()
             && txn_manager.batch_scope.is_none()
-            && self.block_cancel.is_none()
+            && (self.block_cancel.is_none() || self.block_commits)
     }
 
     pub fn effective_isolation(&self, txn_manager: &TransactionManager) -> IsolationLevel {
@@ -993,6 +1005,9 @@ impl Session {
             returning: None,
             output: OutputBuffer::new(),
             batch_counts: None,
+            conditions: Vec::new(),
+            results: Vec::new(),
+            named: Default::default(),
             #[cfg(feature = "test-support")]
             observers: crate::admission::Observers::default(),
         }
@@ -1188,6 +1203,9 @@ impl Session {
         self.output = OutputBuffer::new();
         self.function_output = FunctionOutput::new(Arc::clone(&self.engine.inner.compiler));
         self.batch_counts = None;
+        self.conditions.clear();
+        self.results.clear();
+        self.named.clear();
         Ok(())
     }
 }
@@ -1235,12 +1253,24 @@ impl Session {
     /// A stored unit starts running with `rights`: its SQL is checked against
     /// them, parses in the language the unit was created in and resolves names
     /// in the frame's schema.
-    pub(crate) fn push_frame(&mut self, rights: EffectiveRights) {
+    pub(crate) fn push_frame(&mut self, rights: EffectiveRights, unit: (String, String)) {
         let outer = NameScope::of(&self.core.language);
         if let Some(scope) = rights.scope_change(&self.core.language) {
             scope.apply(&mut self.core.language);
         }
-        self.frames.push(DefinerFrame { rights, outer });
+        self.frames.push(DefinerFrame {
+            rights,
+            outer,
+            unit,
+        });
+    }
+
+    /// How many calls of the unit are running.
+    pub(crate) fn unit_depth(&self, owner: &str, name: &str) -> usize {
+        self.frames
+            .iter()
+            .filter(|frame| frame.unit.0 == owner && frame.unit.1 == name)
+            .count()
     }
 
     /// Drop every frame above `depth`, whatever way they were left, and give
@@ -1353,22 +1383,20 @@ impl Session {
             text: sql,
             dialect: self.core.language.dialect,
         });
-        match entry {
-            Some(ProceduralEntry::Block { block, callee }) => {
-                return self.execute_block(&block, binds, callee.as_deref());
-            }
-            Some(ProceduralEntry::StoredCall { block, callee })
-                if self.names_stored_unit(&callee) =>
-            {
-                return self.execute_block(&block, binds, Some(&callee));
-            }
-            _ => {}
+        if let Some(ProceduralEntry { block, callee }) = entry {
+            return self.execute_block(&block, binds, callee.as_deref());
         }
         let Resolved {
             statement,
             literals,
         } = self.resolve_text(sql, binds)?;
-        self.execute_statement(&statement, literals.as_deref(), binds)
+        let executed = self.execute_statement(&statement, literals.as_deref(), binds);
+        if let Err(error) = &executed
+            && !matches!(statement.action, StatementAction::Program(_))
+        {
+            self.report_failure(error);
+        }
+        executed
     }
 
     /// Execute one row-producing statement and return its cursor directly. The
@@ -1401,7 +1429,7 @@ impl Session {
         }
     }
 
-    fn execute_statement(
+    pub(crate) fn execute_statement(
         &mut self,
         statement: &Arc<Statement>,
         literals: Option<&[Value]>,
@@ -1415,6 +1443,9 @@ impl Session {
         self.txn_manager.repair_pending_statement()?;
         if let StatementAction::Session(session) = &statement.action {
             return self.execute_session_statement(session);
+        }
+        if let StatementAction::Program(program) = &statement.action {
+            return self.execute_program(statement, program, binds);
         }
         let output = self.run(&Call {
             statement,

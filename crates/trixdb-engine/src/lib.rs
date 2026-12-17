@@ -28,6 +28,7 @@ mod login;
 pub mod password;
 pub mod prepared;
 mod procedure;
+mod program;
 pub mod result;
 pub mod rights;
 pub mod rowstore;

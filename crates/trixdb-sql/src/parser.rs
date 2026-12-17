@@ -46,6 +46,8 @@ pub struct ParsedStatement {
     /// Set for Oracle statements sqlparser cannot represent; `statement` is
     /// then a placeholder that nothing executes.
     pub extension: Option<Box<StatementExtension>>,
+    /// Set for MySQL statements sqlparser cannot represent.
+    pub command: Option<Box<trixdb_dialect_mysql::command::MysqlCommand>>,
     /// Oracle `CREATE TABLE` clauses the sqlparser AST has no place for.
     pub create_hints: trixdb_dialect_oracle::ddl::OracleCreateHints,
     /// What the statement is, classified once by its frontend.
@@ -67,6 +69,25 @@ pub(crate) fn view_statement(
 }
 
 impl ParsedStatement {
+    /// A statement the MySQL frontend read from `source`.
+    pub(crate) fn of_mysql(
+        parsed: trixdb_dialect_mysql::statement::MysqlStatement,
+        source: Arc<str>,
+    ) -> Self {
+        Self {
+            statement: parsed.statement,
+            partition_clause: None,
+            original_sql: source,
+            bind_layout: parsed.bind_layout,
+            account: None,
+            for_update_wait: None,
+            extension: None,
+            command: parsed.command,
+            create_hints: Default::default(),
+            class: parsed.class,
+        }
+    }
+
     pub fn is_ddl(&self) -> bool {
         self.class.ddl
     }
@@ -118,23 +139,13 @@ pub fn parse_statement(sql: &str, dialect: Dialect) -> Result<ParsedStatement, D
                 account: parsed.account,
                 for_update_wait: parsed.for_update_wait,
                 extension: parsed.extension,
+                command: None,
                 create_hints: parsed.create_hints,
                 class: parsed.class,
             }
         }
         crate::dialect::Frontend::MySql(_) => {
-            let parsed = trixdb_dialect_mysql::statement::parse(sql)?;
-            ParsedStatement {
-                statement: parsed.statement,
-                partition_clause: None,
-                original_sql,
-                bind_layout: parsed.bind_layout,
-                account: None,
-                for_update_wait: None,
-                extension: None,
-                create_hints: Default::default(),
-                class: parsed.class,
-            }
+            ParsedStatement::of_mysql(trixdb_dialect_mysql::statement::parse(sql)?, original_sql)
         }
     })
 }
@@ -477,7 +488,7 @@ impl Frontend {
     pub fn procedural_entry<'a>(&self, sql: &'a str) -> Option<ProceduralEntry<'a>> {
         match self {
             Self::Oracle(_) => trixdb_dialect_oracle::script::procedural_entry(sql),
-            Self::MySql(_) => trixdb_dialect_mysql::script::procedural_entry(sql),
+            Self::MySql(_) => None,
         }
     }
 

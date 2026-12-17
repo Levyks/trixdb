@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use trixdb_catalog::{
-    Catalog, CatalogState, DependencyKind, ObjectClass, ObjectDependency, PrincipalKind,
-    ProgramUnitDef, ProgramUnitKind, SynonymDef, TableDef, ViewDef, allocate_counter_range,
-    delete_column_comment, delete_comments_for_table, delete_partition_bucket_guard,
-    delete_partition_metadata, delete_program_unit, delete_sequence_catalog_entry,
-    delete_synonym_catalog_entry, delete_table_catalog_entry, delete_table_comment,
-    delete_table_extras, delete_view_catalog_entry, ensure_namespace_in_txn,
+    Catalog, CatalogState, CreationContext, DependencyKind, ObjectClass, ObjectDependency,
+    PrincipalKind, ProgramUnitDef, ProgramUnitKind, SynonymDef, TableDef, ViewDef,
+    allocate_counter_range, delete_column_comment, delete_comments_for_table,
+    delete_partition_bucket_guard, delete_partition_metadata, delete_program_unit,
+    delete_sequence_catalog_entry, delete_synonym_catalog_entry, delete_table_catalog_entry,
+    delete_table_comment, delete_table_extras, delete_view_catalog_entry, ensure_namespace_in_txn,
     persist_column_comment, persist_program_unit, persist_sequence, persist_synonym, persist_table,
     persist_table_comment, persist_table_dependencies, persist_view, read_sequence_state,
     scan_partitions,
@@ -257,21 +257,29 @@ pub(super) fn create_program_unit(
         ProgramUnitKind::PackageSpec,
     ];
     let replaced = catalog.program_unit(schema, create.kind, name).is_some();
-    let other_callable = CALLABLE.contains(&create.kind)
+    let other_callable = create.exclusive_name
+        && CALLABLE.contains(&create.kind)
         && CALLABLE.iter().any(|kind| {
             *kind != create.kind && catalog.program_unit(schema, *kind, name).is_some()
         });
-    let relation = matches!(
-        create.kind,
-        ProgramUnitKind::Procedure | ProgramUnitKind::Function
-    ) && (catalog.table(schema, name).is_some()
-        || catalog.view(schema, name).is_some());
+    let relation = create.exclusive_name
+        && matches!(
+            create.kind,
+            ProgramUnitKind::Procedure | ProgramUnitKind::Function
+        )
+        && (catalog.table(schema, name).is_some() || catalog.view(schema, name).is_some());
     if (replaced && !create.or_replace) || other_callable || relation {
         return Err(DbError::TableAlreadyExists(format!(
             "name is already used by an existing object: {schema}.{name}"
         )));
     }
     ensure_namespace_in_txn(txn, schema)?;
+    if let Some(old) = &create.renamed_from {
+        delete_program_unit(txn, &old.schema, create.kind, &old.name);
+    }
+    reorder_units(txn, catalog, schema, create.kind, &create.reordered)?;
+    let now = trixdb_core::datetime::now_micros();
+    let stamp = |at: i64| if at == 0 { now } else { at };
     persist_program_unit(
         txn,
         &ProgramUnitDef {
@@ -281,7 +289,10 @@ pub(super) fn create_program_unit(
             source: create.source.clone(),
             // The definition keeps the language, settings and name scope it was
             // created in, never passwords or transaction options.
-            creation: env.creation(),
+            creation: CreationContext {
+                schema: create.name_scope.clone(),
+                ..env.creation()
+            },
             rights: create.rights,
             // Only a user principal can be a definer; the embedded owner's
             // schemas have none.
@@ -291,9 +302,32 @@ pub(super) fn create_program_unit(
                 .map_or(0, |principal| principal.id),
             definition_version: 0,
             references: create.references.clone(),
+            attributes: trixdb_catalog::UnitAttributes {
+                created: stamp(create.attributes.created),
+                altered: stamp(create.attributes.altered),
+                ..create.attributes.clone()
+            },
             compiled: Default::default(),
         },
     )
+}
+
+/// Store new attributes for units that keep their text.
+pub(super) fn reorder_units(
+    txn: &mut Transaction,
+    catalog: &CatalogState,
+    schema: &str,
+    kind: ProgramUnitKind,
+    changed: &[(String, trixdb_catalog::UnitAttributes)],
+) -> Result<(), DbError> {
+    for (name, attributes) in changed {
+        if let Some(unit) = catalog.program_unit(schema, kind, name) {
+            let mut unit = (*unit).clone();
+            unit.attributes = attributes.clone();
+            persist_program_unit(txn, &unit)?;
+        }
+    }
+    Ok(())
 }
 
 fn unit_object_kind(kind: ProgramUnitKind) -> ObjectKind {
@@ -303,6 +337,7 @@ fn unit_object_kind(kind: ProgramUnitKind) -> ObjectKind {
         ProgramUnitKind::PackageSpec => ObjectKind::Package,
         ProgramUnitKind::PackageBody => ObjectKind::PackageBody,
         ProgramUnitKind::Trigger => ObjectKind::Trigger,
+        ProgramUnitKind::Event => ObjectKind::Event,
     }
 }
 

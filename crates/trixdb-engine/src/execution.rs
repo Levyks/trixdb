@@ -517,6 +517,7 @@ pub(crate) fn compile_input<'a>(
         storage: &engine.inner.storage,
         rights: as_plan_rights(Arc::clone(rights)),
         instr,
+        notes: Default::default(),
     }
 }
 
@@ -845,7 +846,7 @@ impl Session {
                 self.execute_account(account)?;
                 Ok(Output::Command)
             }
-            StatementAction::Session(_) => Err(DbError::Internal(
+            StatementAction::Session(_) | StatementAction::Program(_) => Err(DbError::Internal(
                 "session statements do not reach the statement driver".into(),
             )),
             StatementAction::Compiled(source) => {
@@ -928,6 +929,7 @@ impl Session {
         {
             self.core.language.row_count = -1;
             self.core.language.warning_count = 0;
+            self.conditions.clear();
             self.attach_cancel(&mut output, &cancel, slot_guard);
             return Ok(output);
         }
@@ -1204,7 +1206,11 @@ impl Session {
             if let Some(id) = self.sequences.generated_id {
                 self.core.language.last_insert_id = id;
             }
-            self.core.language.warning_count = self.sequences.warnings;
+            self.core.language.warning_count = self
+                .sequences
+                .warnings
+                .saturating_add(u32::try_from(program.notes.len()).unwrap_or(u32::MAX));
+            self.conditions.clone_from(&program.notes);
         }
         if let Command::Query(query) = &program.command {
             retype_bound_columns(query.as_ref(), call.binds, &mut output);
@@ -1255,6 +1261,7 @@ impl Session {
         frame: StatementFrameToken,
         churn: BTreeMap<u32, u64>,
     ) -> Result<Output, DbError> {
+        self.core.language.row_count = -1;
         let _ = self
             .txn_manager
             .txn_scope

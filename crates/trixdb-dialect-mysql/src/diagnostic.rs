@@ -26,12 +26,20 @@ pub fn render(fault: &Fault, profile: &MysqlProfile) -> Diagnostic {
 pub fn diagnose(error: &DbError, context: &FaultContext, _profile: &MysqlProfile) -> Diagnostic {
     // MySQL numbers rows from one in message text; the context is zero-based.
     let row = context.row.map_or(1, |row| row.saturating_add(1));
+    if let DbError::Raised(raised) = error {
+        return Diagnostic {
+            vendor: Vendor::Mysql,
+            code: raised.code,
+            state: Some(raised.state.clone().into()),
+            text: raised.message.clone(),
+        };
+    }
     let (code, mut text) = classify(error, row);
     text.push_str(&trixdb_core::definition_suffix(&text, &context.origin));
     Diagnostic {
         vendor: Vendor::Mysql,
         code: u32::from(code),
-        state: Some(sqlstate(code)),
+        state: Some(sqlstate(code).into()),
         text,
     }
 }
@@ -54,6 +62,31 @@ pub const EMITTED_CODES: &[u16] = &[
 /// SQLSTATE of each number this renderer can emit.
 pub fn sqlstate(code: u16) -> &'static str {
     match code {
+        1303 => "2F003",
+        1321 => "2F005",
+        1325 | 1326 => "24000",
+        1329 | 1643 => "02000",
+        1642 => "01000",
+        1644 => "45000",
+        1339 => "20000",
+        1314 | 1336 | 1415 | 1295 => "0A000",
+        3004 => "0Z002",
+        1304
+        | 1308..=1310
+        | 1313
+        | 1318..=1320
+        | 1323
+        | 1324
+        | 1327
+        | 1330..=1333
+        | 1337
+        | 1338
+        | 1407
+        | 1413
+        | 1414
+        | 1172
+        | 1231
+        | 1044 => "42000",
         1064 | 1142 | 1141 | 1235 | 1049 | 1110 | 1091 | 1305 | 1068 | 1090 | 1061 | 1701 => {
             "42000"
         }
@@ -205,6 +238,31 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
         // a query; needs reference evidence.
         DbError::DmlInQuery => generic(error.to_string()),
         DbError::Rule(rule) => match rule {
+            // ER_UNSUPPORTED_PS.
+            Rule::NotPreparable => (
+                1295,
+                "This command is not supported in the prepared statement protocol yet".to_string(),
+            ),
+            // ER_UNKNOWN_STMT_HANDLER.
+            Rule::UnknownPreparedStatement { name, verb } => (
+                1243,
+                format!("Unknown prepared statement handler ({name}) given to {verb}"),
+            ),
+            // ER_SP_NO_RECURSION.
+            Rule::RecursiveFunction => (
+                1424,
+                "Recursive stored functions and triggers are not allowed.".to_string(),
+            ),
+            // ER_WRONG_ARGUMENTS.
+            Rule::ExecuteArguments => (1210, "Incorrect arguments to EXECUTE".to_string()),
+            // ER_CANT_UPDATE_USED_TABLE_IN_SF_OR_TRG.
+            Rule::MutatingTable(table) => (
+                1442,
+                format!(
+                    "Can't update table '{}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.",
+                    table.rsplit('.').next().unwrap_or(table).to_lowercase()
+                ),
+            ),
             // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN.
             Rule::VirtualColumnWrite(_) => (
                 3105,
@@ -344,6 +402,7 @@ fn classify(error: &DbError, row: u64) -> (u16, String) {
 
         // Frontend-owned raw errors.
         DbError::Mysql { code, .. } => plain(*code),
+        DbError::Raised(raised) => plain(u16::try_from(raised.code).unwrap_or(u16::MAX)),
         // An Oracle-language error has no MySQL number; never guess one.
         DbError::Oracle { .. } => generic(format!("error raised by the Oracle dialect: {error}")),
 
