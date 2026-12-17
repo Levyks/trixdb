@@ -71,6 +71,15 @@ pub trait LowerHost {
     /// The session's `TIMESTAMP` conversion format, when altered.
     fn timestamp_format(&self) -> Option<&str>;
 
+    /// A session parameter, or its default.
+    fn parameter(&self, name: &str) -> Option<&str>;
+
+    /// A session parameter the session has altered.
+    fn altered_parameter(&self, name: &str) -> Option<&str>;
+
+    /// The session time zone as it is written: a region or an offset.
+    fn time_zone(&self) -> String;
+
     /// The positional arguments of a call; `*` is skipped.
     fn arguments(&mut self, function: &Function, scope: &Scope) -> Result<Vec<BoundExpr>, DbError> {
         let FunctionArguments::List(list) = &function.args else {

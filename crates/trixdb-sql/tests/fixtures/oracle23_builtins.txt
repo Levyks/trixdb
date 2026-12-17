@@ -1,0 +1,686 @@
+## dates
+to_char(date '2024-02-29','YYYY-MM-DD HH24:MI:SS') ==> 2024-02-29 00:00:00
+to_char(date '2024-02-29','Day, DD Month YYYY') ==> Thursday , 29 February  2024
+to_char(date '2024-02-29','FMDay, DD Month YYYY') ==> Thursday, 29 February 2024
+to_char(date '2024-02-29','FMDDth "of" Month, YYYY') ==> 29TH of February, 2024
+to_char(date '2024-02-29','DDTH DdTh ddSP DDSPTH DdSpTh YYYYSP') ==> 29TH 29th twenty-nine TWENTY-NINTH Twenty-Ninth TWO THOUSAND TWENTY-FOUR
+to_char(date '2024-02-29','YEAR Year year SYEAR') ==> TWENTY TWENTY-FOUR Twenty Twenty-Four twenty twenty-four  TWENTY TWENTY-FOUR
+to_char(date '2024-02-29','Y,YYY RM rm FMRM CC SCC') ==> 2,024 II   ii   II 21  21
+to_char(date '2024-02-29','J D DDD W WW IW Q I IY IYY IYYY') ==> 2460370 5 060 5 09 09 1 4 24 024 2024
+to_char(date '2024-02-29','DL') ==> Thursday, February 29, 2024
+to_char(date '2024-02-29','DS TS') ==> 2/29/2024 12:00:00 AM
+to_char(date '2024-02-29','AD B.C. bc a.d.') ==> AD A.D. ad a.d.
+to_char(date '2024-02-29','SYYYY BC') ==> 2024 AD
+to_char(to_date('-0044-03-15','SYYYY-MM-DD'),'SYYYY-MM-DD BC YYYY') ==> -0044-03-15 BC 0044
+to_char(date '2024-02-29','TZH') ==> ORA-01821
+to_char(timestamp '2024-02-29 13:14:15.123456789','HH:MI:SS.FF AM FF3 FF9 SSSSS') ==> 01:14:15.123456789 PM 123 123456789 47655
+to_char(timestamp '2024-02-29 13:14:15.123456789','HH24MISSXFF') ==> 131415.123456789
+to_char(timestamp '2024-02-29 13:14:15.1','FF FF1 FF6') ==> 100000000 1 100000
+to_char(date '2024-02-29','FF') ==> ORA-01821
+to_char(date '2024-02-29','abc') ==> ORA-01821
+to_char(date '2024-02-29','YYYY-MM-DD"T"HH24 "x') ==> 2024-02-29T00 x
+to_char(date '2024-02-29','YYYY!MM@DD') ==> 2024!02@29
+to_char(timestamp '2024-02-29 13:14:15 +02:00','TZH:TZM TZR TZD') ==> +02:00 +02:00
+to_char(timestamp '2024-07-01 13:14:15 Europe/Paris','TZH:TZM TZR TZD') ==> +02:00 EUROPE/PARIS CEST
+to_char(timestamp '2024-02-29 13:14:15 US/Eastern','TZH:TZM TZR TZD') ==> -05:00 US/EASTERN EST
+to_date('2024-02-30','YYYY-MM-DD') ==> ORA-01839
+to_date('2024-13-30','YYYY-MM-DD') ==> ORA-01843
+to_date('2024-00-30','YYYY-MM-DD') ==> ORA-01843
+to_date('2024-01-00','YYYY-MM-DD') ==> ORA-01847
+to_date('2024-01-32','YYYY-MM-DD') ==> ORA-01847
+to_date('2024-01','YYYY-MM-DD') ==> ORA-01840
+to_date('2024','YYYY-MM-DD') ==> ORA-01840
+to_date('2024-01-01 10','YYYY-MM-DD HH24:MI:SS') ==> 2024-01-01 10:00:00
+to_date('2024-01-01 10:11','YYYY-MM-DD HH24:MI:SS') ==> 2024-01-01 10:11:00
+to_date('2024-01-01x','YYYY-MM-DD') ==> ORA-01830
+to_date('2024-01-01 10','YYYY-MM-DD') ==> ORA-01830
+to_date('abc','YYYY-MM-DD') ==> ORA-01841
+to_date('2024-ab-01','YYYY-MM-DD') ==> ORA-01858
+to_date('2024-Feb-01','YYYY-MM-DD') ==> 2024-02-01 00:00:00
+to_date('2024-Feb-01','YYYY-MON-DD') ==> 2024-02-01 00:00:00
+to_date('2024-February-01','YYYY-MON-DD') ==> 2024-02-01 00:00:00
+to_date('2024-Feb-01','YYYY-MONTH-DD') ==> 2024-02-01 00:00:00
+to_date('2024-Foo-01','YYYY-MON-DD') ==> ORA-01843
+to_date('20240201','YYYYMMDD') ==> 2024-02-01 00:00:00
+to_date('20240201','YYYY-MM-DD') ==> 2024-02-01 00:00:00
+to_date('2024/02/01','YYYY-MM-DD') ==> 2024-02-01 00:00:00
+to_date('2024 02 01','YYYY-MM-DD') ==> 2024-02-01 00:00:00
+to_date('24-2-1','YYYY-MM-DD') ==> 0024-02-01 00:00:00
+to_date('24-2-1','YY-MM-DD') ==> 2024-02-01 00:00:00
+to_date('95-2-1','YY-MM-DD') ==> 2095-02-01 00:00:00
+to_date('95-2-1','RR-MM-DD') ==> 1995-02-01 00:00:00
+to_date('95-2-1','RRRR-MM-DD') ==> 1995-02-01 00:00:00
+to_date('25:00','HH24:MI') ==> ORA-01850
+to_date('2024-01-01 25:00','YYYY-MM-DD HH24:MI') ==> ORA-01850
+to_date('2024-01-01 13:00','YYYY-MM-DD HH:MI') ==> ORA-01849
+to_date('2024-01-01 11:60','YYYY-MM-DD HH:MI') ==> ORA-01851
+to_date('2024-01-01 11:59:60','YYYY-MM-DD HH:MI:SS') ==> ORA-01852
+to_date('2024-01-01 11:30 PM','YYYY-MM-DD HH:MI AM') ==> 2024-01-01 23:30:00
+to_date('2024-01-01 11:30 XM','YYYY-MM-DD HH:MI AM') ==> ORA-01855
+to_date('2024-01-01 13:30 PM','YYYY-MM-DD HH24:MI AM') ==> ORA-01818
+to_date('2024-060','YYYY-DDD') ==> 2024-02-29 00:00:00
+to_date('2024-366','YYYY-DDD') ==> 2024-12-31 00:00:00
+to_date('2023-366','YYYY-DDD') ==> ORA-01848
+to_date('2460370','J') ==> 2024-02-29 00:00:00
+to_date('0','J') ==> ORA-01854
+to_date('2024-02-29 86400','YYYY-MM-DD SSSSS') ==> ORA-01853
+to_date('Thu 2024-02-29','DY YYYY-MM-DD') ==> 2024-02-29 00:00:00
+to_date('Fri 2024-02-29','DY YYYY-MM-DD') ==> ORA-01835
+to_date('Xyz 2024-02-29','DY YYYY-MM-DD') ==> ORA-01846
+to_date('2024-02-29','YYYY-MM-DD YYYY') ==> ORA-01810
+to_date('2024-02-29 5','YYYY-MM-DD Q') ==> ORA-01820
+to_date('2024-02-29 5','YYYY-MM-DD FF') ==> ORA-01821
+to_date('2024-02-29','foo') ==> ORA-01821
+to_date('2024-02-29','FXYYYY-MM-DD') ==> 2024-02-29 00:00:00
+to_date('2024-2-29','FXYYYY-MM-DD') ==> ORA-01862
+to_date('2024/02/29','FXYYYY-MM-DD') ==> ORA-01861
+to_date('  2024-02-29  ','YYYY-MM-DD') ==> 2024-02-29 00:00:00
+to_date('2024-02-29T10','YYYY-MM-DD"T"HH24') ==> 2024-02-29 10:00:00
+to_date('2024-02-29X10','YYYY-MM-DD"T"HH24') ==> ORA-01861
+to_date('XII-2024','RM-YYYY') ==> 2024-12-01 00:00:00
+to_date('0000-01-01','YYYY-MM-DD') ==> ORA-01841
+to_date('-4713-01-01','SYYYY-MM-DD') ==> ORA-01841
+to_date('-4712-01-01','SYYYY-MM-DD') ==> 4712-01-01 00:00:00
+to_date('9999-12-31','YYYY-MM-DD')+1 ==> ORA-01841
+to_date('10000-12-31','YYYY-MM-DD') ==> ORA-01861
+to_date(20240229,'YYYYMMDD') ==> 2024-02-29 00:00:00
+to_date('','YYYY') ==> 
+to_date('44-03-15 BC','YY-MM-DD BC') ==> 2044-03-15 00:00:00
+to_timestamp('2024-02-29 10:11:12.5','YYYY-MM-DD HH24:MI:SS.FF') ==> 2024-02-29 10:11:12.500000000
+to_timestamp('2024-02-29 10:11:12.1234567891','YYYY-MM-DD HH24:MI:SS.FF') ==> ORA-01830
+to_timestamp('2024-02-29 10:11:12.1234','YYYY-MM-DD HH24:MI:SS.FF3') ==> ORA-01830
+to_timestamp('2024-02-29 10:11:12','YYYY-MM-DD HH24:MI:SS.FF') ==> 2024-02-29 10:11:12.000000000
+to_timestamp('2024-02-29','YYYY-MM-DD') ==> 2024-02-29 00:00:00.000000000
+to_timestamp_tz('2024-02-29 10:11:12 +05:30','YYYY-MM-DD HH24:MI:SS TZH:TZM') ==> 2024-02-29 10:11:12.000000000 +05:30
+to_timestamp_tz('2024-02-29 10:11:12 -5:00','YYYY-MM-DD HH24:MI:SS TZH:TZM') ==> 2024-02-29 10:11:12.000000000 -05:00
+to_timestamp_tz('2024-07-29 10:11:12 America/New_York','YYYY-MM-DD HH24:MI:SS TZR') ==> 2024-07-29 10:11:12.000000000 -04:00
+to_timestamp_tz('2024-07-29 10:11:12 Foo/Bar','YYYY-MM-DD HH24:MI:SS TZR') ==> ORA-01882
+to_timestamp_tz('2024-07-29 10:11:12 +25:00','YYYY-MM-DD HH24:MI:SS TZH:TZM') ==> ORA-01874
+to_timestamp_tz('2024-07-29 10:11:12 +10:70','YYYY-MM-DD HH24:MI:SS TZH:TZM') ==> ORA-01875
+to_timestamp_tz('2024-07-29 10:11:12','YYYY-MM-DD HH24:MI:SS') ==> 2024-07-29 10:11:12.000000000 +00:00
+to_dsinterval('10 11:12:13.5') ==> +000000010 11:12:13.500000000
+to_dsinterval('P10DT11H12M13.5S') ==> +000000010 11:12:13.500000000
+to_dsinterval('-1 1:1:1') ==> -000000001 01:01:01.000000000
+to_dsinterval('x') ==> ORA-01867
+to_yminterval('1-6') ==> +000000001-06
+to_yminterval('P1Y6M') ==> +000000001-06
+to_yminterval('1-13') ==> ORA-01843
+trunc(date '2024-05-17','Q') ==> 2024-04-01 00:00:00
+trunc(date '2024-05-17','IW') ==> 2024-05-13 00:00:00
+trunc(date '2024-05-17','WW') ==> 2024-05-13 00:00:00
+trunc(date '2024-05-17','W') ==> 2024-05-15 00:00:00
+trunc(date '2024-05-17','D') ==> 2024-05-12 00:00:00
+trunc(date '2024-05-17','DAY') ==> 2024-05-12 00:00:00
+trunc(date '2024-05-17','CC') ==> 2001-01-01 00:00:00
+trunc(date '2024-05-17','IYYY') ==> 2024-01-01 00:00:00
+trunc(date '2024-05-17','FOO') ==> ORA-01821
+round(date '2024-05-17','CC') ==> 2001-01-01 00:00:00
+round(date '2024-07-01','YYYY') ==> 2025-01-01 00:00:00
+round(date '2024-05-16','Q') ==> 2024-07-01 00:00:00
+round(date '2024-05-15','Q') ==> 2024-04-01 00:00:00
+round(date '2024-05-16','MM') ==> 2024-06-01 00:00:00
+round(to_date('2024-05-16 12:00:00','YYYY-MM-DD HH24:MI:SS')) ==> 2024-05-17 00:00:00
+round(to_date('2024-05-16 11:59:59','YYYY-MM-DD HH24:MI:SS')) ==> 2024-05-16 00:00:00
+round(date '2024-05-16','DAY') ==> 2024-05-19 00:00:00
+round(date '2024-05-15','DAY') ==> 2024-05-12 00:00:00
+months_between(date '2024-03-31',date '2024-02-29') ==> 1
+months_between(date '2024-03-30',date '2024-02-29') ==> 1.03225806
+months_between(to_date('2024-03-30 12','YYYY-MM-DD HH24'),date '2024-02-29') ==> 1.0483871
+add_months(date '2024-01-31',1) ==> 2024-02-29 00:00:00
+add_months(date '2024-02-29',12) ==> 2025-02-28 00:00:00
+add_months(date '2024-02-29',-1.9) ==> 2024-01-31 00:00:00
+add_months(timestamp '2024-01-31 10:11:12.5',1) ==> 2024-02-29 10:11:12
+last_day(to_date('2024-02-10 12','YYYY-MM-DD HH24')) ==> 2024-02-29 12:00:00
+next_day(date '2024-02-29','FRIDAY') ==> 2024-03-01 00:00:00
+next_day(date '2024-02-29','fri') ==> 2024-03-01 00:00:00
+next_day(date '2024-02-29','5') ==> ORA-01846
+next_day(date '2024-02-29',5) ==> 2024-03-07 00:00:00
+next_day(date '2024-02-29','Frx') ==> ORA-01846
+next_day(date '2024-02-29','xyz') ==> ORA-01846
+new_time(to_date('2024-02-29 12','YYYY-MM-DD HH24'),'EST','PST') ==> 2024-02-29 09:00:00
+new_time(to_date('2024-02-29 12','YYYY-MM-DD HH24'),'XXX','PST') ==> ORA-01857
+from_tz(timestamp '2024-02-29 10:00:00','+03:00') ==> 2024-02-29 10:00:00.000000000 +03:00
+from_tz(timestamp '2024-02-29 10:00:00','Europe/Paris') ==> 2024-02-29 10:00:00.000000000 +01:00
+sys_extract_utc(timestamp '2024-02-29 10:00:00 +03:00') ==> 2024-02-29 07:00:00.000000000
+tz_offset('US/Eastern') ==> -05:00
+tz_offset('+05:00') ==> +05:00
+timestamp '2024-02-29 10:00:00 +03:00' at time zone 'UTC' ==> 2024-02-29 07:00:00.000000000 +00:00
+timestamp '2024-02-29 10:00:00 +03:00' at local ==> 2024-02-29 07:00:00.000000000 +00:00
+timestamp '2024-02-29 10:00:00' at time zone '+02:00' ==> 2024-02-29 12:00:00.000000000 +02:00
+cast(timestamp '2024-02-29 10:00:00.6' as date) ==> 2024-02-29 10:00:00
+cast(timestamp '2024-02-29 10:00:00.123456789' as timestamp(3)) ==> 2024-02-29 10:00:00.123
+cast(date '2024-02-29' as timestamp) ==> 2024-02-29 00:00:00.000000
+extract(year from date '2024-02-29') ==> 2024
+extract(hour from date '2024-02-29') ==> ORA-30076
+extract(hour from timestamp '2024-02-29 10:11:12.5') ==> 10
+extract(second from timestamp '2024-02-29 10:11:12.5') ==> 12.5
+extract(timezone_hour from timestamp '2024-02-29 10:11:12.5 +05:30') ==> 5
+extract(timezone_minute from timestamp '2024-02-29 10:11:12.5 +05:30') ==> 30
+extract(timezone_region from timestamp '2024-02-29 10:11:12.5 Europe/Paris') ==> Europe/Paris
+extract(timezone_abbr from timestamp '2024-02-29 10:11:12.5 Europe/Paris') ==> CET
+extract(day from interval '3 04:05:06' day to second) ==> 3
+extract(year from interval '3' day) ==> ORA-30076
+extract(hour from timestamp '2024-02-29 10:11:12.5 +05:30') ==> 4
+date '2024-02-29' + interval '1' year ==> ORA-01839
+date '2024-01-31' + interval '1' month ==> ORA-01839
+date '2024-02-29' + interval '1 2:3:4' day to second ==> 2024-03-01 02:03:04
+date '2024-02-29' - interval '90' minute ==> 2024-02-28 22:30:00
+timestamp '2024-02-29 10:00:00' - timestamp '2024-02-28 09:00:00' ==> +000000001 01:00:00.000000000
+timestamp '2024-02-29 10:00:00' - date '2024-02-28' ==> +000000001 10:00:00.000000000
+date '2024-03-01' - date '2024-02-28' ==> 2
+timestamp '2024-02-29 10:00:00.5' + 1 ==> 2024-03-01 10:00:00
+interval '1' day * 1.5 ==> +000000001 12:00:00.000000000
+interval '1' day / 3 ==> +000000000 08:00:00.000000000
+interval '1-6' year to month * 2 ==> +000000003-00
+interval '1' day + interval '1' hour ==> +000000001 01:00:00.000000000
+interval '1' day - interval '1' month ==> ORA-30081
+2 * interval '1' hour ==> +000000000 02:00:00.000000000
+-interval '1' day ==> ORA-00932
+interval '100' day ==> ORA-01873
+interval '100' day(3) ==> +100 00:00:00
+interval '1.5' second ==> +00 00:00:01.500000
+interval '61' minute ==> +00 01:01:00
+interval '25' hour ==> +01 01:00:00
+interval '1:30' hour to minute ==> +00 01:30:00
+interval '30:15.5' minute to second ==> +00 00:30:15.500000
+interval '1 25:00' day to minute ==> ORA-01850
+interval '1-12' year to month ==> ORA-01843
+interval '13' month ==> +01-01
+interval '1000' year(4) ==> +1000-00
+numtodsinterval(1.5,'day') ==> +000000001 12:00:00.000000000
+numtodsinterval(90,'minute') ==> +000000000 01:30:00.000000000
+numtodsinterval(1,'x') ==> ORA-01760
+numtoyminterval(1.5,'year') ==> +000000001-06
+numtoyminterval(18,'month') ==> +000000001-06
+date '2024-13-01' ==> ORA-01843
+date '2023-02-29' ==> ORA-01847
+date '2024-2-9' ==> 2024-02-09 00:00:00
+date '2024-02-29 10:00:00' ==> ORA-01861
+date 'abc' ==> ORA-01841
+timestamp '2024-02-29' ==> ORA-01861
+timestamp '2024-02-29 10:11' ==> ORA-01861
+timestamp '2024-02-29 25:11:12' ==> ORA-01850
+timestamp '2024-02-29 10:11:12 Foo' ==> ORA-01882
+## nums
+'['||to_char(1234.5,'9999.99')||']' ==> [ 1234.50]
+'['||to_char(-1234.5,'9999.99')||']' ==> [-1234.50]
+'['||to_char(1234.5,'99,999.00')||']' ==> [  1,234.50]
+'['||to_char(0,'999')||']' ==> [   0]
+'['||to_char(0,'999.99')||']' ==> [    .00]
+'['||to_char(0.5,'999.99')||']' ==> [    .50]
+'['||to_char(0.5,'990.99')||']' ==> [   0.50]
+'['||to_char(0.5,'.99')||']' ==> [ .50]
+'['||to_char(12345,'999')||']' ==> [####]
+'['||to_char(1234.567,'FM9999.0099')||']' ==> [1234.567]
+'['||to_char(1234.5,'FM9999.99')||']' ==> [1234.5]
+'['||to_char(1234,'FM9999.99')||']' ==> [1234.]
+'['||to_char(-5,'999MI')||']' ==> [  5-]
+'['||to_char(5,'999MI')||']' ==> [  5 ]
+'['||to_char(-5,'999PR')||']' ==> [  <5>]
+'['||to_char(5,'999PR')||']' ==> [   5 ]
+'['||to_char(-5,'S999')||']' ==> [  -5]
+'['||to_char(5,'999S')||']' ==> [  5+]
+'['||to_char(1234.5,'$9,999.99')||']' ==> [ $1,234.50]
+'['||to_char(-1234.5,'$9,999.99')||']' ==> [-$1,234.50]
+'['||to_char(1234.5,'L9G999D99')||']' ==> [          $1,234.50]
+'['||to_char(1234.5,'9G999D99','NLS_NUMERIC_CHARACTERS='',.''')||']' ==> [ 1.234,50]
+'['||to_char(1234.5,'L9G999D99','NLS_CURRENCY=''EUR'' NLS_NUMERIC_CHARACTERS='',.''')||']' ==> [        EUR1.234,50]
+'['||to_char(1234.5,'C9G999D99')||']' ==> [     USD1,234.50]
+'['||to_char(1234.5,'U9G999D99')||']' ==> [          $1,234.50]
+'['||to_char(1234.5,'9.99EEEE')||']' ==> [  1.23E+03]
+'['||to_char(0.00012,'9.99EEEE')||']' ==> [  1.20E-04]
+'['||to_char(-1e100,'9.9EEEE')||']' ==> [-1.0E+100]
+'['||to_char(255,'XXXX')||']' ==> [   FF]
+'['||to_char(255,'xxxx')||']' ==> [   ff]
+'['||to_char(255,'0XXX')||']' ==> [ 00FF]
+'['||to_char(255,'FMXXXX')||']' ==> [FF]
+'['||to_char(-1,'XX')||']' ==> [###]
+'['||to_char(255.5,'XXX')||']' ==> [ 100]
+'['||to_char(65536,'XXXX')||']' ==> [#####]
+'['||to_char(12,'RN')||']' ==> [            XII]
+'['||to_char(12,'FMRN')||']' ==> [XII]
+'['||to_char(12,'FMrn')||']' ==> [xii]
+'['||to_char(4000,'RN')||']' ==> [###############]
+'['||to_char(3999,'FMRN')||']' ==> [MMMCMXCIX]
+'['||to_char(0,'RN')||']' ==> [###############]
+'['||to_char(123.456,'TM')||']' ==> [123.456]
+'['||to_char(123.456,'TM9')||']' ==> [123.456]
+'['||to_char(123.456,'TMe')||']' ==> [1.23456E+02]
+'['||to_char(1e70,'TM9')||']' ==> [1E+70]
+'['||to_char(12.3,'999V99')||']' ==> [  1230]
+'['||to_char(0,'B999')||']' ==> [    ]
+'['||to_char(5,'B999')||']' ==> [   5]
+'['||to_char(5,'0999')||']' ==> [ 0005]
+'['||to_char(5,'9990')||']' ==> [    5]
+'['||to_char(5,'9909')||']' ==> [   05]
+'['||to_char(5,'9,999')||']' ==> [     5]
+'['||to_char(5,'0,999')||']' ==> [ 0,005]
+'['||to_char(1234567,'9,99,999')||']' ==> [#########]
+'['||to_char(5,'abc')||']' ==> ORA-01481
+'['||to_char(5,'9.9.9')||']' ==> ORA-01481
+'['||to_char(5,'$$9')||']' ==> ORA-01481
+'['||to_char(5,'9$')||']' ==> [ $5]
+'['||to_char(5,'S9S')||']' ==> ORA-01481
+'['||to_char(5,'')||']' ==> [#]
+'['||to_char(1.005,'9.99')||']' ==> [ 1.01]
+'['||to_char(9.999,'9.99')||']' ==> [#####]
+'['||to_char(99.5,'99')||']' ==> [###]
+'['||to_char(1.5d,'9.99')||']' ==> [ 1.50]
+'['||to_char(1/3,'0.99999999999999999999999999999999999999999999')||']' ==> [ 0.33333333333333333333333333333333333333330000]
+'['||to_char(-0.4,'9')||']' ==> [-0]
+'['||to_char(-0.4,'FM990')||']' ==> [-0]
+to_number('1,234.50','9,999.99') ==> 1234.5
+to_number('1.234,50','9G999D99','NLS_NUMERIC_CHARACTERS='',.''') ==> 1234.5
+to_number('$1,234.50','$9,999.99') ==> 1234.5
+to_number('$1,234.50','L9,999.99') ==> 1234.5
+to_number('1234.50','9,999.99') ==> ORA-01722
+to_number('-5','S9') ==> -5
+to_number('5-','9MI') ==> -5
+to_number('<5>','9PR') ==> -5
+to_number('5-','9S') ==> -5
+to_number('FF','XX') ==> 255
+to_number('ff','XX') ==> 255
+to_number('FFF','XX') ==> ORA-01722
+to_number('GG','XX') ==> ORA-01722
+to_number('12345','999') ==> ORA-01722
+to_number('12.345','99.99') ==> ORA-01722
+to_number('1.5E3','9.9EEEE') ==> 1500
+to_number('x','9') ==> ORA-01722
+to_number('XII','RN') ==> ORA-01722
+to_number('abc','foo') ==> ORA-01481
+to_number(5) ==> 5
+to_number('0x10') ==> ORA-01722
+to_number('1_000') ==> ORA-01722
+to_number('1e') ==> ORA-01722
+to_number('-') ==> ORA-01722
+to_number('.') ==> ORA-01722
+to_number('+.5e-3') ==> .0005
+to_number('1d') ==> ORA-01722
+to_number('abc' default 5 on conversion error) ==> 5
+to_date('abc' default '2024-01-01 00:00:00' on conversion error) ==> 2024-01-01 00:00:00
+cast('abc' as number default 7 on conversion error) ==> 7
+cast('abc' as date default null on conversion error) ==> 
+validate_conversion('1' as number) ==> 1
+validate_conversion('x' as number) ==> 0
+to_char(round(2.5)) ==> 3
+to_char(round(-2.5)) ==> -3
+round(2.5d) ==> 2.0E+000
+round(3.5d) ==> 4.0E+000
+round(-2.5d) ==> -2.0E+000
+round(1234.567,-2) ==> 1200
+round(1234.567,1.9) ==> 1234.6
+trunc(-1234.567,1) ==> -1234.5
+trunc(1234.567,-5) ==> 0
+ceil(-1.5) ==> -1
+ceil(1.1d) ==> 2.0E+000
+floor(-1.5) ==> -2
+mod(7,-3) ==> 1
+mod(-7,3) ==> -1
+mod(7.5,2) ==> 1.5
+mod(7,0) ==> 7
+mod(7d,0) ==> 7.0E+000
+remainder(7,4) ==> -1
+remainder(6,4) ==> -2
+remainder(5,2) ==> 1
+remainder(7,0) ==> ORA-01476
+remainder(7d,2) ==> -1.0E+000
+sign(-0.0d) ==> 1
+sign(binary_double_nan) ==> 1
+abs(-5.5f) ==> 5.5E+000
+power(2,-1) ==> .5
+power(0,0) ==> 1
+power(0,-1) ==> ORA-01426
+power(-8,1/3) ==> ORA-01428
+power(-2,3) ==> -8
+power(2,0.5d) ==> 1.414E+000
+sqrt(-1) ==> ORA-01428
+sqrt(-1d) ==> Nan
+sqrt(16) ==> 4
+ln(0) ==> ORA-01428
+ln(-1) ==> ORA-01428
+log(2,8) ==> 3
+log(1,8) ==> ORA-01428
+log(0,8) ==> ORA-01428
+log(10,0) ==> ORA-01428
+exp(0) ==> 1
+exp(1000) ==> ORA-01426
+sin(0) ==> 0
+cos(0) ==> 1
+tan(0) ==> 0
+acos(2) ==> ORA-01428
+acos(1) ==> 0
+asin(1) ==> 1.57079633
+atan(1) ==> .785398163
+atan2(1,-1) ==> 2.35619449
+atan2(0,0) ==> ORA-01426
+sinh(1) ==> 1.17520119
+cosh(1) ==> 1.54308063
+tanh(1) ==> .761594156
+bitand(12,10) ==> 8
+bitand(-1,255) ==> 255
+bitand(5.7,3) ==> 1
+bitand(5,null) ==> 
+width_bucket(5,0,10,5) ==> 3
+width_bucket(-1,0,10,5) ==> 0
+width_bucket(10,0,10,5) ==> 6
+width_bucket(5,10,0,5) ==> 3
+width_bucket(5,0,10,0) ==> ORA-30494
+bin_to_num(1,0,1) ==> 5
+bin_to_num(2) ==> ORA-01428
+nanvl(binary_double_nan,5) ==> 5.0E+000
+nanvl(1,5) ==> 1
+nanvl('1.5',5) ==> 1.5
+greatest(1,2.5,binary_float_nan) ==> Nan
+least(3,1,2) ==> 1
+greatest(1,null) ==> 
+ora_hash('abc') ==> 1194017796
+ora_hash('abc',9) ==> 6
+ora_hash(1) ==> 2342552567
+ora_hash('a',4294967295,1) ==> 2757258121
+vsize(12345) ==> 4
+vsize('abc') ==> 3
+1/3*3 ==> 1
+1-1/3-1/3-1/3 ==> 1.0000E-40
+2/3 ==> .666666667
+100/7 ==> 14.2857143
+1e20/3 ==> 3.3333E+19
+0.1+0.2 ==> .3
+0.1d+0.2d ==> 3.0E-001
+12345678901234567890123456789012345678901234567890 ==> 1.2346E+49
+1.23456789012345678901234567890123456789012345678 ==> 1.23456789
+1e-130 ==> 1.000E-130
+1e-131 ==> 0
+1e126 ==> ORA-01426
+9.99e125 ==> 9.990E+125
+-5/2 ==> -2.5
+5 mod 3 ==> ORA-00923
+10/4d ==> 2.5E+000
+1.0f ==> 1.0E+000
+1.5e2 ==> 150
+.5 ==> .5
+5. ==> 5
+to_char(5.00) ==> 5
+to_char(1.10) ==> 1.1
+## text
+'['||lpad('abc',5)||']' ==> [  abc]
+'['||lpad('abc',2)||']' ==> [ab]
+'['||lpad('abc',5,'')||']' ==> []
+'['||lpad('abc',0)||']' ==> []
+'['||lpad('abc',-1)||']' ==> []
+'['||rpad('abc',8,'xy')||']' ==> [abcxyxyx]
+lpad(5,3,0) ==> 005
+'['||substr('abcdef',0,2)||']' ==> [ab]
+'['||substr('abcdef',-3,2)||']' ==> [de]
+'['||substr('abcdef',-10,2)||']' ==> []
+'['||substr('abcdef',2,0)||']' ==> []
+'['||substr('abcdef',2,-1)||']' ==> []
+'['||substr('abcdef',2.9,1.9)||']' ==> [b]
+'['||substr('abcdef',10)||']' ==> []
+'['||substrb('éab',1,1)||']' ==> [ ]
+substrb('éab',1,2) ==> é
+substrc('éab',1,2) ==> éa
+lengthb('éab') ==> 4
+lengthc('éab') ==> 3
+length2('éab') ==> 3
+length4('éab') ==> 3
+length('') ==> 
+length(null) ==> 
+instr('abcabc','c',-1) ==> 6
+instr('abcabc','c',-1,2) ==> 3
+instr('abcabc','c',1,3) ==> 0
+instr('abcabc','',1) ==> 
+instr('abc','b',0) ==> 0
+instr('abc','b',1,0) ==> ORA-01428
+instrb('éab','a') ==> 3
+initcap('hello wORLD o''brien a1b2_c3-d4') ==> Hello World O'Brien A1b2_C3-D4
+upper('straße') ==> STRAßE
+lower('ÀÉ') ==> àé
+nls_upper('große','NLS_SORT=XGerman') ==> GROSSE
+nls_initcap('ijsland','NLS_SORT=XDutch') ==> IJsland
+nls_lower('ABC') ==> abc
+trim('  ab ')||'|' ==> ab|
+trim(leading 'x' from 'xxabxx') ==> abxx
+trim(trailing 'x' from 'xxabxx') ==> xxab
+trim('xy' from 'xyab') ==> ORA-30001
+trim(both from '  ab ')||'|' ==> ab|
+trim('') ==> 
+ltrim('xyxab','xy') ==> ab
+rtrim('abxyx','yx') ==> ab
+ltrim('abc','') ==> 
+replace('abcabc','b') ==> acac
+replace('abcabc','b','XX') ==> aXXcaXXc
+replace('abc','','x') ==> abc
+replace('abc',null) ==> abc
+translate('abcabc','ab','x') ==> xcxc
+translate('abc','abc','') ==> 
+translate('abc','','x') ==> 
+translate('a1b2','0123456789abc','0123456789') ==> 12
+translate('abc' using nchar_cs) ==> abc
+chr(65) ==> A
+chr(0) ==> 
+dump(chr(0)) ==> Typ=1 Len=1: 0
+chr(256) ==> 
+dump(chr(50089)) ==> Typ=1 Len=2: 195,169
+chr(-1) ==> ORA-01426
+chr(8364 using nchar_cs) ==> €
+nchr(233) ==> é
+ascii('A') ==> 65
+ascii('é') ==> 50089
+ascii('') ==> 
+concat('a',null) ==> a
+concat(null,null) ==> 
+concat('a','b','c') ==> abc
+'a'||null||'b' ==> ab
+reverse('abc') ==> cba
+soundex('Smith') ==> S530
+soundex('Smythe') ==> S530
+soundex('123') ==> 
+soundex('') ==> 
+dump('abc') ==> Typ=96 Len=3: 97,98,99
+dump('abc',16) ==> Typ=96 Len=3: 61,62,63
+dump('abc',17) ==> Typ=96 Len=3: a,b,c
+dump('abc',8) ==> Typ=96 Len=3: 141,142,143
+dump('abc',1016) ==> Typ=96 Len=3 CharacterSet=AL32UTF8: 61,62,63
+dump('abc',10,2,1) ==> Typ=96 Len=3: 98
+dump(123) ==> Typ=2 Len=3: 194,2,24
+dump(-123.45) ==> Typ=2 Len=5: 61,100,78,56,102
+dump(0) ==> Typ=2 Len=1: 128
+dump(null) ==> NULL
+dump(date '2024-02-29') ==> Typ=13 Len=8: 232,7,2,29,0,0,0,0
+dump(timestamp '2024-02-29 10:11:12.5') ==> Typ=187 Len=20: 232,7,2,29,10,11,12,0,0,101,205,29,0,0,3,0,0,0,0,0
+dump(1.5f) ==> Typ=100 Len=4: 191,192,0,0
+dump(1.5d) ==> Typ=101 Len=8: 191,248,0,0,0,0,0,0
+dump(n'ab') ==> Typ=96 Len=4: 0,97,0,98
+dump(hextoraw('0A')) ==> Typ=23 Len=1: 10
+dump(interval '1' day) ==> Typ=190 Len=24: 1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,10,0,0,0
+dump(cast('a' as varchar2(3))) ==> Typ=1 Len=1: 97
+asciistr('aé€') ==> a\00E9\20AC
+unistr('a\00e9\\') ==> aé\
+unistr('a\00') ==> ORA-30186
+compose('e'||unistr('\0301')) ==> é
+decompose('é') ==> é
+convert('é','US7ASCII') ==> e
+convert('é','WE8ISO8859P1') ==> 
+hextoraw('0a1') ==> 00A1
+hextoraw('zz') ==> ORA-01465
+rawtohex(hextoraw('0a1b')) ==> 0A1B
+rawtohex('ab') ==> 6162
+to_char(hextoraw('0a1b')) ==> ORA-00932
+rawtonhex(hextoraw('0a')) ==> 0A
+standard_hash('abc','MD5') ==> 900150983CD24FB0D6963F7D28E17F72
+standard_hash('abc') ==> A9993E364706816ABA3E25717850C26C9CD0D89D
+standard_hash('abc','SHA256') ==> BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD
+to_single_byte('Ａ') ==> A
+to_multi_byte('A') ==> Ａ
+nlssort('abc') ==> 61626300
+nlssort('Abc','NLS_SORT=BINARY_CI') ==> 61626300
+nlssort('Ábc','NLS_SORT=BINARY_AI') ==> 61626300
+to_clob('abc')||'d' ==> abcd
+length(empty_clob()) ==> 0
+empty_clob() ==> ORA-22275
+to_nchar(5) ==> 5
+to_nchar('é') ==> é
+n'é'||'a' ==> éa
+case when 'a' = 'a ' then 1 else 0 end ==> 0
+case when cast('a' as varchar2(2)) = 'a ' then 1 else 0 end ==> 0
+case when 'a' < 'B' then 1 else 0 end ==> 0
+case when 'a' like 'A' then 1 else 0 end ==> 0
+case when 'a_b' like 'a\_b' escape '\' then 1 else 0 end ==> 1
+case when 'a%' like 'a\%' escape '\' then 1 else 0 end ==> 1
+case when 'ab' like 'a\b' escape '\' then 1 else 0 end ==> ORA-01424
+case when 'ab' like 'ab' escape 'xx' then 1 else 0 end ==> ORA-01425
+case when 123 like '1%' then 1 else 0 end ==> 1
+case when null like '%' then 1 else 0 end ==> 0
+case when 'abc' like '%' then 1 else 0 end ==> 1
+case when 'é' like '_' then 1 else 0 end ==> 1
+case when 'é' likeb '__' then 1 else 0 end ==> ORA-02000
+case when 'abc' likec 'a%' then 1 else 0 end ==> 1
+left('abc',1) ==> ORA-00904
+right('abc',1) ==> ORA-00904
+pow(2,3) ==> ORA-00904
+ceiling(1.2) ==> ORA-00904
+substring('abc',1,1) ==> ORA-00904
+position('b' in 'abc') ==> ORA-00904
+nosuchfn(1) ==> ORA-00904
+upper() ==> ORA-00909
+upper('a','b') ==> ORA-00909
+nvl(1) ==> ORA-00909
+substr('abc') ==> ORA-00938
+decode(1) ==> ORA-00938
+coalesce(1) ==> ORA-00938
+greatest() ==> ORA-00938
+## regex
+regexp_substr('foobar','foo|foobar') ==> foo
+regexp_substr('aaa','a{2}') ==> aa
+regexp_substr('abc','(b)(c)',1,1,'i',2) ==> c
+regexp_substr('abc','(b)(c)',1,1,'i',3) ==> 
+regexp_substr('abc','z') ==> 
+regexp_substr('a1b22','[0-9]+',1,2) ==> 22
+regexp_substr('a,b,,c','[^,]+',1,3) ==> c
+regexp_substr('abc','(') ==> ORA-12725
+regexp_substr('abc','[') ==> ORA-12726
+regexp_substr('abc','a{2,1}') ==> ORA-12732
+regexp_substr('abc','*') ==> 
+regexp_substr('abc','a**') ==> a
+regexp_substr('abc','[[:foo:]]') ==> ORA-12729
+regexp_substr('abc','[z-a]') ==> ORA-12728
+regexp_substr('abc','\1') ==> ORA-12727
+regexp_substr('abcabc','(abc)\1') ==> abcabc
+regexp_substr('abc','a','x') ==> ORA-01722
+regexp_substr('abc','a',0) ==> ORA-01428
+regexp_substr('abc','a',1,0) ==> ORA-01428
+regexp_substr('abc','a',1,1,'q') ==> ORA-01760
+regexp_substr('abc','a',1,1,'i',-1) ==> ORA-01428
+regexp_substr('a.b','a\.b') ==> a.b
+regexp_substr('ABC','b',1,1,'ic') ==> 
+regexp_substr('abc','(?i)B') ==> 
+regexp_substr('abc','(?:b)c') ==> 
+regexp_substr('abc','b(?=c)') ==> 
+regexp_substr('ab\c','\\') ==> \
+regexp_substr('abc','a|') ==> a
+regexp_substr('abc','^$') ==> 
+regexp_substr(null,'a') ==> 
+regexp_substr('a',null) ==> 
+regexp_substr('héllo','é') ==> é
+regexp_substr('abc','.{2}') ==> ab
+regexp_substr('a{2}','a\{2\}') ==> a{2}
+regexp_substr('a{x}','a{x}') ==> a{x}
+regexp_substr('aXbX','.*?X') ==> aX
+regexp_substr('abc',')') ==> ORA-12725
+regexp_substr('abc','a(b|)c') ==> abc
+regexp_substr('abc','[[.a.]]') ==> a
+regexp_substr('abc','[[=a=]]') ==> a
+regexp_substr('abc','[[.ch.]]') ==> ORA-12731
+regexp_substr('a-b','[a-]+') ==> a-
+regexp_substr('abc','\A.') ==> a
+regexp_substr('abc','.\Z') ==> c
+regexp_substr('abc','a+?') ==> a
+regexp_substr('a'||chr(10)||'b','a.b') ==> 
+regexp_substr('a'||chr(10)||'b','^b',1,1,'m') ==> b
+regexp_instr('abcabc','c') ==> 3
+regexp_instr('abcabc','c',1,2) ==> 6
+regexp_instr('abcabc','c',1,1,1) ==> 4
+regexp_instr('abcabc','c',1,1,2) ==> 4
+regexp_instr('abcabc','(a)(b)',1,1,0,'i',2) ==> 2
+regexp_instr('abc','z') ==> 0
+regexp_instr('abc','a',5) ==> 0
+regexp_instr(null,'a') ==> 
+regexp_replace('abc','b','[\0]') ==> a[\0]c
+regexp_replace('abc','(b)','[\1]') ==> a[b]c
+regexp_replace('abc','(b)','[\2]') ==> a[]c
+regexp_replace('abc','b') ==> ac
+regexp_replace('abcabc','b','X',1,2) ==> abcaXc
+regexp_replace('abcabc','b','X',3) ==> abcaXc
+regexp_replace('abc','','X') ==> abc
+regexp_replace('abc','x*','-') ==> -a-b-c-
+regexp_replace('a b  c',' +',' ') ==> a b c
+regexp_replace('abc','B','x',1,0,'i') ==> axc
+regexp_replace(null,'a','b') ==> 
+regexp_replace('abc',null,'b') ==> abc
+regexp_replace('abc','(a)(b)(c)','\3\2\1') ==> cba
+regexp_replace('abc','b','\\') ==> a\c
+regexp_replace('abc','b','\n') ==> a\nc
+regexp_replace('abc','b','$1') ==> a$1c
+regexp_replace('abc','b','&') ==> a&c
+regexp_replace('John Smith','(.*) (.*)','\2, \1') ==> Smith, John
+regexp_count('abcabc','b') ==> 2
+regexp_count('abcabc','b',3) ==> 1
+regexp_count('aaa','aa') ==> 1
+regexp_count('abc','') ==> 
+regexp_count('abc','x*') ==> 4
+regexp_count('ABC','b',1,'i') ==> 1
+regexp_count(null,'a') ==> 
+case when regexp_like('abc','^A','i') then 1 else 0 end ==> 1
+case when regexp_like('abc','') then 1 else 0 end ==> 0
+case when regexp_like('abc','a','z') then 1 else 0 end ==> ORA-01760
+case when regexp_like(123,'2') then 1 else 0 end ==> 1
+regexp_replace('1234567','(\d{3})(\d{3})(\d)','\1-\2-\3') ==> 123-456-7
+regexp_substr('2024-02-29','\d{4}-(\d{2})-(\d{2})',1,1,null,1) ==> 02
+regexp_substr('abc def','\w+$') ==> def
+regexp_substr('abcdef','[^[:alpha:]]') ==> 
+regexp_substr('a]b','[]]') ==> ]
+regexp_substr('a^b','[\^]') ==> ^
+regexp_substr('a\b','[\]') ==> \
+regexp_substr('ab','[\w]+') ==> 
+## arity
+exp() ==> ORA-00909
+exp(1,2) ==> ORA-00909
+power(1) ==> ORA-00909
+power(1,2,3) ==> ORA-00909
+sin('a') ==> ORA-01722
+to_char() ==> ORA-00938
+to_char(1,'9','NLS_CURRENCY=x',4) ==> ORA-00939
+to_date() ==> ORA-00938
+to_date('a','b','c','d') ==> ORA-00939
+instr('a') ==> ORA-00938
+instr('a','b',1,1,1) ==> ORA-00939
+substr('a',1,1,1) ==> ORA-00939
+lpad('a') ==> ORA-00938
+lpad('a',1,'b','c') ==> ORA-00939
+replace('a') ==> ORA-00938
+replace('a','b','c','d') ==> ORA-00939
+translate('a','b') ==> ORA-00909
+round() ==> ORA-00938
+round(1,2,3) ==> ORA-00939
+mod(1) ==> ORA-00909
+regexp_replace('a') ==> ORA-00938
+regexp_like('a') ==> ORA-00917
+nvl2(1,2) ==> ORA-00909
+nvl2(1,2,3,4) ==> ORA-00909
+nullif(1) ==> ORA-00909
+nullif(1,2,3) ==> ORA-00909
+decode(1,2) ==> ORA-00938
+greatest(1) ==> 1
+coalesce(null) ==> ORA-00938
+hextoraw() ==> ORA-00909
+dump() ==> ORA-00938
+soundex('a','b') ==> ORA-00909
+bitand(1) ==> ORA-00909
+to_number('1','9','x','y') ==> ORA-00939
+concat('a') ==> ORA-00909
+## null models
+nvl(to_char(5,null),'isnull') ==> isnull
+nvl(to_char(date '2024-01-01',null),'isnull') ==> isnull
+nvl(to_char(to_number('5',null)),'isnull') ==> isnull
+nvl(to_char(to_binary_double('5',null)),'isnull') ==> isnull
+nvl(to_char(to_date('2024-01-01',null)),'isnull') ==> isnull

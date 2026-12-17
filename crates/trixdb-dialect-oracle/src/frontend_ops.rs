@@ -107,8 +107,8 @@ impl FrontendOps for OracleProfile {
         crate::lower::ordered_aggregate(host, function, name, scope)
     }
 
-    fn default_arguments(&self, host: &dyn LowerHost, name: &str, args: &mut Vec<BoundExpr>) {
-        crate::lower::default_arguments(host, name, args)
+    fn complete(&self, host: &dyn LowerHost, expr: BoundExpr) -> Result<BoundExpr, DbError> {
+        crate::typing::complete(host, expr)
     }
 
     fn lower_query<'a>(

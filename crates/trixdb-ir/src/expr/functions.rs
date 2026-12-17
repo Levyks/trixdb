@@ -4,19 +4,18 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Timelike};
 use trixdb_core::{DataType, DbError, Decimal, RoundingStrategy, Row, Value};
 
 use crate::value::{NumericOp, numeric_binary, value_to_display_string};
-use trixdb_core::datetime::parse_timestamp_with_format;
 
 use super::JsonFunc;
+use super::MySqlFunc;
 use super::coerce::{
-    common_extremum_type, compare_sql_values, parse_oracle_number, trunc_digit_count, value_to_f64,
-    value_to_i64, value_to_timestamp_micros, widened_numeric_type,
+    common_extremum_type, compare_sql_values, trunc_digit_count, value_to_f64, value_to_i64,
+    value_to_timestamp_micros, widened_numeric_type,
 };
-use super::oracle::{self, trunc_datetime};
+use super::oracle;
 use super::{
     ConcatMode, ExprList, ExprRef, ExtractField, ExtremumNullMode, ModZeroMode, ReplaceMode,
     ScalarFunc, SqrtNegativeMode, TrimSide,
 };
-use super::{MySqlFunc, OracleFunc};
 
 const MICROS_PER_DAY: i128 = 86_400_000_000;
 
@@ -29,7 +28,6 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         ScalarFunc::Upper
         | ScalarFunc::Lower
         | ScalarFunc::Concat(_)
-        | ScalarFunc::ToChar
         | ScalarFunc::Substr
         | ScalarFunc::Trim(_)
         | ScalarFunc::Replace(_)
@@ -49,33 +47,8 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         ScalarFunc::Length | ScalarFunc::Ascii | ScalarFunc::Instr | ScalarFunc::Sign => {
             DataType::Int64
         }
-        ScalarFunc::ToDate | ScalarFunc::AddMonths => DataType::Date,
-        ScalarFunc::Oracle(func) => match func {
-            OracleFunc::NumToDsInterval => DataType::IntervalDs {
-                day_precision: 9,
-                fraction_precision: 6,
-            },
-            OracleFunc::NumToYmInterval => DataType::IntervalYm { precision: 9 },
-            OracleFunc::AtTimeZone => DataType::TimestampTz { precision: 6 },
-            OracleFunc::ToClob
-            | OracleFunc::RowidEnc
-            | OracleFunc::RowidToChar
-            | OracleFunc::CharToRowid => DataType::Varchar { max_len: None },
-            OracleFunc::RowidDec => DataType::Varchar { max_len: None },
-            OracleFunc::MonthsBetween
-            | OracleFunc::BitAnd
-            | OracleFunc::Remainder
-            | OracleFunc::Nanvl => DataType::number(),
-            OracleFunc::RegexpInstr | OracleFunc::RegexpCount => DataType::Int64,
-            OracleFunc::NextDay => DataType::Date,
-            OracleFunc::RegexpLike | OracleFunc::Lnnvl => DataType::Bool,
-            OracleFunc::HexToRaw | OracleFunc::SysGuid => DataType::Bytes,
-            OracleFunc::Translate
-            | OracleFunc::RegexpReplace
-            | OracleFunc::RegexpSubstr
-            | OracleFunc::RawToHex => DataType::Varchar { max_len: None },
-        },
-        ScalarFunc::ToTimestamp => DataType::timestamp(),
+        ScalarFunc::AddMonths => DataType::Date,
+        ScalarFunc::Oracle(func) => func.data_type(args),
         ScalarFunc::LocalTimestamp(_) => DataType::timestamp(),
         ScalarFunc::EnumOrdinal => DataType::Int64,
         ScalarFunc::UuidV4 | ScalarFunc::UuidV7 => DataType::Uuid,
@@ -141,13 +114,13 @@ pub fn scalar_data_type(func: ScalarFunc, args: ExprList<'_>) -> DataType {
         ScalarFunc::Mod(_) => widened_numeric_type(args.iter().map(ExprRef::data_type)),
         ScalarFunc::Power | ScalarFunc::Sqrt(_) => DataType::Float64,
         ScalarFunc::Greatest(_) | ScalarFunc::Least(_) => common_extremum_type(args),
-        ScalarFunc::ToNumber | ScalarFunc::DateDiffDays => DataType::Decimal {
+        ScalarFunc::DateDiffDays => DataType::Decimal {
             precision: None,
             scale: None,
         },
         ScalarFunc::TimestampDiff => DataType::IntervalDs {
             day_precision: 9,
-            fraction_precision: 6,
+            fraction_precision: 9,
         },
         ScalarFunc::Extract(ExtractField::Second) => DataType::Decimal {
             precision: None,
@@ -302,41 +275,7 @@ pub(super) fn eval_scalar(
                 Ok(Value::Null)
             }
         }
-        ScalarFunc::ToDate | ScalarFunc::ToTimestamp => {
-            let fn_name = if func == ScalarFunc::ToDate {
-                "TO_DATE"
-            } else {
-                "TO_TIMESTAMP"
-            };
-            let value = args.at(0).eval_ctx(row, ctx)?;
-            if value.is_null() {
-                return Ok(Value::Null);
-            }
-            let Value::Varchar(text) = value else {
-                return Err(DbError::TypeMismatch(format!(
-                    "{fn_name} requires a string input"
-                )));
-            };
-            let format = if args.len() == 2 {
-                match args.at(1).eval_ctx(row, ctx)? {
-                    Value::Varchar(format) => Some(format),
-                    Value::Null => None,
-                    other => {
-                        return Err(DbError::TypeMismatch(format!(
-                            "{fn_name} format must be a string, got {other:?}"
-                        )));
-                    }
-                }
-            } else {
-                None
-            };
-            Ok(Value::Timestamp(parse_timestamp_with_format(
-                &text,
-                format.as_deref(),
-            )?))
-        }
         ScalarFunc::Trunc => eval_trunc(args, row, ctx),
-        ScalarFunc::ToChar => eval_to_char(args, row, ctx),
         ScalarFunc::Trim(side) => eval_trim(side, args, row, ctx),
         ScalarFunc::Replace(mode) => eval_replace(mode, args, row, ctx),
         ScalarFunc::Lpad => eval_pad(true, args, row, ctx),
@@ -454,7 +393,6 @@ pub(super) fn eval_scalar(
         ScalarFunc::Sign => eval_sign(args.at(0), row, ctx),
         ScalarFunc::Greatest(mode) => eval_extremum(true, mode, args, row, ctx),
         ScalarFunc::Least(mode) => eval_extremum(false, mode, args, row, ctx),
-        ScalarFunc::ToNumber => eval_to_number(args, row, ctx),
         ScalarFunc::AddMonths => eval_add_months(args, row, ctx),
         ScalarFunc::LastDay { strip_time } => eval_last_day(strip_time, args.at(0), row, ctx),
         ScalarFunc::Extract(field) => eval_extract(field, args.at(0), row, ctx),
@@ -529,31 +467,7 @@ fn eval_trunc(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result
     } else {
         None
     };
-    // Truncating a zone-aware value works on its local reading and yields a
-    // DATE.
-    let value = match value {
-        Value::TimestampTz {
-            utc_micros,
-            offset_minutes,
-        } => Value::Timestamp(trixdb_core::datetime::local_micros(
-            utc_micros,
-            offset_minutes,
-        )),
-        other => other,
-    };
     match value {
-        Value::Timestamp(micros) => {
-            let unit = match &second {
-                None => None,
-                Some(Value::Varchar(unit)) => Some(unit.as_str()),
-                Some(other) => {
-                    return Err(DbError::TypeMismatch(format!(
-                        "TRUNC datetime unit must be a string, got {other:?}"
-                    )));
-                }
-            };
-            Ok(Value::Timestamp(trunc_datetime(micros, unit)?))
-        }
         // TRUNC(number, digits): digits counts fractional digits to
         // keep when positive, positions left of the decimal point
         // when negative; absent digits truncates to an integer.
@@ -610,71 +524,6 @@ fn eval_trunc(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result
             "TRUNC requires a datetime or numeric input, got {other:?}"
         ))),
     }
-}
-
-fn eval_to_char(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
-    let value = args.at(0).eval_ctx(row, ctx)?;
-    if value.is_null() {
-        return Ok(Value::Null);
-    }
-    // Without a format model, numeric values convert to their canonical
-    // decimal text, matching Oracle's TM9-ish default: trailing zeros
-    // stripped.
-    if args.len() == 2 {
-        // Oracle: a NULL format model yields a NULL result.
-        let format = match args.at(1).eval_ctx(row, ctx)? {
-            Value::Null => return Ok(Value::Null),
-            Value::Varchar(format) => format,
-            other => {
-                return Err(DbError::TypeMismatch(format!(
-                    "TO_CHAR format must be a string, got {other:?}"
-                )));
-            }
-        };
-        let text = match value {
-            Value::Timestamp(micros) => oracle::format_datetime(micros, None, &format)?,
-            Value::TimestampTz {
-                utc_micros,
-                offset_minutes,
-            } => oracle::format_datetime(
-                trixdb_core::datetime::local_micros(utc_micros, offset_minutes),
-                Some(offset_minutes),
-                &format,
-            )?,
-            Value::Int64(n) => oracle::format_number(Decimal::from(n), &format)?,
-            Value::Decimal(d) => oracle::format_number(d, &format)?,
-            other => {
-                return Err(DbError::Unsupported(format!(
-                    "TO_CHAR format models do not apply to {other:?}"
-                )));
-            }
-        };
-        return Ok(Value::Varchar(text));
-    }
-    let text = match value {
-        Value::Int64(n) => n.to_string(),
-        Value::Decimal(d) => d.normalize().to_string(),
-        Value::Float64(f) => f.to_string(),
-        Value::Uuid(id) => trixdb_core::Uuid::from_bytes(id).to_string(),
-        Value::Varchar(s) => s,
-        Value::Bool(b) => {
-            return Err(DbError::TypeMismatch(format!(
-                "TO_CHAR does not accept boolean input ({b})"
-            )));
-        }
-        Value::Timestamp(_)
-        | Value::TimestampTz { .. }
-        | Value::Time(_)
-        | Value::IntervalYm(_)
-        | Value::IntervalDs(_)
-        | Value::Bytes(_) => {
-            return Err(DbError::Unsupported(
-                "TO_CHAR for datetime/bytes values without a format is not implemented".into(),
-            ));
-        }
-        Value::Null => unreachable!("null handled above"),
-    };
-    Ok(Value::Varchar(text))
 }
 
 fn eval_trim(
@@ -929,24 +778,6 @@ fn eval_instr(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result
 }
 
 fn eval_round(args: ExprList<'_>, row: &Row, ctx: &crate::EvalCtx<'_>) -> Result<Value, DbError> {
-    if let Value::Timestamp(micros) = args.at(0).eval_ctx(row, ctx)? {
-        let unit = match args.get(1) {
-            None => None,
-            Some(arg) => match arg.eval_ctx(row, ctx)? {
-                Value::Null => return Ok(Value::Null),
-                Value::Varchar(unit) => Some(unit),
-                other => {
-                    return Err(DbError::TypeMismatch(format!(
-                        "ROUND datetime unit must be a string, got {other:?}"
-                    )));
-                }
-            },
-        };
-        return Ok(Value::Timestamp(oracle::round_datetime(
-            micros,
-            unit.as_deref(),
-        )?));
-    }
     let value = args.at(0).eval_ctx(row, ctx)?;
     if value.is_null() {
         return Ok(Value::Null);
@@ -1163,42 +994,6 @@ fn eval_extremum(
         }
     }
     Ok(best.unwrap_or(Value::Null))
-}
-
-fn eval_to_number(
-    args: ExprList<'_>,
-    row: &Row,
-    ctx: &crate::EvalCtx<'_>,
-) -> Result<Value, DbError> {
-    let value = args.at(0).eval_ctx(row, ctx)?;
-    if value.is_null() {
-        return Ok(Value::Null);
-    }
-    let format = if args.len() == 2 {
-        match args.at(1).eval_ctx(row, ctx)? {
-            Value::Null => return Ok(Value::Null),
-            Value::Varchar(s) => Some(s),
-            other => {
-                return Err(DbError::TypeMismatch(format!(
-                    "TO_NUMBER format must be a string, got {other:?}"
-                )));
-            }
-        }
-    } else {
-        None
-    };
-
-    match value {
-        Value::Int64(v) => Ok(Value::Int64(v)),
-        Value::Decimal(d) => Ok(Value::Decimal(d)),
-        Value::Float64(f) => Decimal::try_from(f)
-            .map(Value::Decimal)
-            .map_err(|_| DbError::TypeMismatch(format!("cannot convert float `{f}` to NUMBER"))),
-        Value::Varchar(s) => parse_oracle_number(&s, format.as_deref()),
-        other => Err(DbError::TypeMismatch(format!(
-            "TO_NUMBER requires a string or numeric input, got {other:?}"
-        ))),
-    }
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {

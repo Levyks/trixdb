@@ -122,6 +122,8 @@ mod mysql_audit;
 mod mysql_ddl;
 #[path = "suites/mysql_events.rs"]
 mod mysql_events;
+#[path = "suites/oracle_builtins.rs"]
+mod oracle_builtins;
 #[path = "suites/oracle_ddl_ext.rs"]
 mod oracle_ddl_ext;
 #[path = "suites/oracle_functions.rs"]

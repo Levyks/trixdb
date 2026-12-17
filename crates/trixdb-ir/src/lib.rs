@@ -477,6 +477,8 @@ pub struct BindKey {
     pub empty_string_as_null: bool,
     pub date_format: Option<String>,
     pub timestamp_format: Option<String>,
+    /// The session parameters the session has altered, by name.
+    pub parameters: std::collections::BTreeMap<String, String>,
     pub time_zone_minutes: i16,
     pub time_zone_region: Option<String>,
     pub routine_package: Option<String>,
@@ -503,6 +505,7 @@ impl BindKey {
             && self.empty_string_as_null == other.empty_string_as_null
             && self.date_format == other.date_format
             && self.timestamp_format == other.timestamp_format
+            && self.parameters == other.parameters
             && self.time_zone_minutes == other.time_zone_minutes
             && self.time_zone_region == other.time_zone_region
             && self.routine_package == other.routine_package

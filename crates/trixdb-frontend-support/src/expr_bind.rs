@@ -6,6 +6,7 @@ use sqlparser::ast::{
     Value as AstValue, visit_expressions,
 };
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use trixdb_core::{DataType, DbError, Value, WindowFrameFault};
@@ -60,7 +61,11 @@ pub trait FrontendOps: Send + Sync {
         name: &str,
         scope: &Scope,
     ) -> Result<AggregateSpec, DbError>;
-    fn default_arguments(&self, host: &dyn LowerHost, name: &str, args: &mut Vec<BoundExpr>);
+    /// A bound node with its operands converted the way the frontend's
+    /// operators and functions require.
+    fn complete(&self, _host: &dyn LowerHost, expr: BoundExpr) -> Result<BoundExpr, DbError> {
+        Ok(expr)
+    }
     fn lower_query<'a>(
         &self,
         query: &'a sqlparser::ast::Query,
@@ -131,6 +136,7 @@ struct DefaultSettings {
     user_id: u64,
     date_format: Option<String>,
     timestamp_format: Option<String>,
+    parameters: BTreeMap<String, String>,
     time_zone_minutes: i16,
     time_zone_region: Option<String>,
     /// The MySQL variables the text reads, with their typed values: they are
@@ -217,6 +223,7 @@ pub fn bound_default(
         user_id: config.user_id(),
         date_format: config.date_format().map(str::to_string),
         timestamp_format: config.timestamp_format().map(str::to_string),
+        parameters: config.display_params().clone(),
         time_zone_minutes: config.time_zone_minutes(),
         time_zone_region: config.time_zone_region().map(str::to_string),
     };
@@ -804,6 +811,12 @@ impl<'a> Binder<'a> {
     }
 
     pub fn bind(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
+        let bound = self.bind_node(expr, scope)?;
+        let frontend = self.frontend;
+        frontend.complete(self, bound)
+    }
+
+    fn bind_node(&mut self, expr: &Expr, scope: &Scope) -> Result<BoundExpr, DbError> {
         // Vendor forms belong to the frontend; what it leaves is shared.
         let frontend = self.frontend;
         if let Some(bound) = frontend.lower_expression(self, expr, scope)? {
@@ -1844,7 +1857,15 @@ impl<'a> Binder<'a> {
                 }
                 (
                     kind.func(),
-                    kind.data_type(args.first().map(BoundExpr::data_type)),
+                    match kind.data_type(args.first().map(BoundExpr::data_type)) {
+                        DataType::Float64
+                            if kind.is_fraction()
+                                && self.config.semantics().exact_window_fractions =>
+                        {
+                            DataType::number()
+                        }
+                        data_type => data_type,
+                    },
                 )
             }
             _ => {
@@ -1923,9 +1944,7 @@ impl<'a> Binder<'a> {
             ));
         }
 
-        let mut args = self.arguments(function, scope)?;
-        let frontend = self.frontend;
-        frontend.default_arguments(self, &name, &mut args);
+        let args = self.arguments(function, scope)?;
         let Some(def) = def else {
             return Err(DbError::Unsupported(format!(
                 "unsupported scalar function `{name}`"
@@ -2071,6 +2090,26 @@ impl LowerHost for Binder<'_> {
 
     fn timestamp_format(&self) -> Option<&str> {
         self.config.timestamp_format()
+    }
+
+    fn parameter(&self, name: &str) -> Option<&str> {
+        self.config.display_parameter(name)
+    }
+
+    fn altered_parameter(&self, name: &str) -> Option<&str> {
+        self.config.display_params().get(name).map(String::as_str)
+    }
+
+    fn time_zone(&self) -> String {
+        match self.config.time_zone_region() {
+            Some(region) => region.to_string(),
+            None => {
+                let minutes = self.config.time_zone_minutes();
+                let sign = if minutes < 0 { '-' } else { '+' };
+                let minutes = minutes.unsigned_abs();
+                format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+            }
+        }
     }
 }
 

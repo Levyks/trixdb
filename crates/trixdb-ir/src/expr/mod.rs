@@ -24,6 +24,10 @@ pub use json::JsonFunc;
 pub use mysql::{MySqlFunc, TimeUnit};
 pub use mysql_basic::Basic as MySqlBasic;
 pub use nullability::{NullabilityInput, NullabilityRule};
+pub use oracle::{
+    IntervalField, Language, MathFunc, OracleFunc, Territory, check_datetime_model,
+    datetime_literal, interval_literal, language, numeric_characters, territory,
+};
 pub use transform::*;
 
 use std::sync::Arc;
@@ -87,8 +91,6 @@ pub enum ScalarFunc {
     Upper,
     Lower,
     Length,
-    ToDate,
-    ToChar,
     Concat(ConcatMode),
     Substr,
     Decode,
@@ -116,8 +118,6 @@ pub enum ScalarFunc {
     Greatest(ExtremumNullMode),
     Least(ExtremumNullMode),
     NullIf,
-    ToNumber,
-    ToTimestamp,
     AddMonths,
     LastDay {
         strip_time: bool,
@@ -131,34 +131,6 @@ pub enum ScalarFunc {
     Oracle(OracleFunc),
     UuidV4,
     UuidV7,
-}
-
-/// Oracle-only builtins evaluated by the `oracle` module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OracleFunc {
-    SysGuid,
-    MonthsBetween,
-    NextDay,
-    Translate,
-    RegexpLike,
-    RegexpReplace,
-    RegexpSubstr,
-    RegexpInstr,
-    RegexpCount,
-    BitAnd,
-    Remainder,
-    Nanvl,
-    Lnnvl,
-    HexToRaw,
-    RawToHex,
-    NumToDsInterval,
-    NumToYmInterval,
-    ToClob,
-    RowidEnc,
-    RowidDec,
-    RowidToChar,
-    CharToRowid,
-    AtTimeZone,
 }
 
 /// NULL propagation for the CONCAT builtin, fixed at bind time from the

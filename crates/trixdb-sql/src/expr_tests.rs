@@ -71,13 +71,17 @@ mod builtin_tests {
                 Value::Varchar("hi._.".into())
             );
             assert_eq!(
-                eval_sql(dialect, "SELECT LEFT('abcdef', 3) FROM dual").unwrap(),
+                eval_sql(Dialect::MySql, "SELECT LEFT('abcdef', 3) FROM dual").unwrap(),
                 Value::Varchar("abc".into())
             );
+            // Oracle has no such function: ORA-00904.
+            assert!(eval_sql(Dialect::Oracle, "SELECT LEFT('abcdef', 3) FROM dual").is_err());
             assert_eq!(
-                eval_sql(dialect, "SELECT RIGHT('abcdef', 2) FROM dual").unwrap(),
+                eval_sql(Dialect::MySql, "SELECT RIGHT('abcdef', 2) FROM dual").unwrap(),
                 Value::Varchar("ef".into())
             );
+            // Oracle has no such function: ORA-00904.
+            assert!(eval_sql(Dialect::Oracle, "SELECT RIGHT('abcdef', 2) FROM dual").is_err());
             assert_eq!(
                 eval_sql(dialect, "SELECT INITCAP('hELLO wORLD-test') FROM dual").unwrap(),
                 Value::Varchar("Hello World-Test".into())
@@ -91,8 +95,15 @@ mod builtin_tests {
                 Value::Varchar("desserts".into())
             );
             assert_eq!(
-                eval_sql(dialect, "SELECT POSITION('lo' IN 'hello') FROM dual").unwrap(),
+                eval_sql(Dialect::MySql, "SELECT POSITION('lo' IN 'hello') FROM dual").unwrap(),
                 Value::Int64(4)
+            );
+            assert!(
+                eval_sql(
+                    Dialect::Oracle,
+                    "SELECT POSITION('lo' IN 'hello') FROM dual"
+                )
+                .is_err()
             );
         }
 
@@ -155,9 +166,11 @@ mod builtin_tests {
                 Value::Decimal(Decimal::new(-2, 0))
             );
             assert_eq!(
-                eval_sql(dialect, "SELECT CEILING(2.1) FROM dual").unwrap(),
+                eval_sql(Dialect::MySql, "SELECT CEILING(2.1) FROM dual").unwrap(),
                 Value::Decimal(Decimal::new(3, 0))
             );
+            // Oracle has no such function: ORA-00904.
+            assert!(eval_sql(Dialect::Oracle, "SELECT CEILING(2.1) FROM dual").is_err());
             assert_eq!(
                 eval_sql(dialect, "SELECT ABS(-42) FROM dual").unwrap(),
                 Value::Int64(42)
@@ -168,15 +181,24 @@ mod builtin_tests {
             );
             assert_eq!(
                 eval_sql(dialect, "SELECT POWER(2, 3) FROM dual").unwrap(),
-                Value::Float64(8.0)
+                match dialect {
+                    // An exact NUMBER.
+                    Dialect::Oracle => Value::Int64(8),
+                    Dialect::MySql => Value::Float64(8.0),
+                }
             );
             assert_eq!(
-                eval_sql(dialect, "SELECT POW(3, 2) FROM dual").unwrap(),
+                eval_sql(Dialect::MySql, "SELECT POW(3, 2) FROM dual").unwrap(),
                 Value::Float64(9.0)
             );
+            // Oracle has no such function: ORA-00904.
+            assert!(eval_sql(Dialect::Oracle, "SELECT POW(3, 2) FROM dual").is_err());
             assert_eq!(
                 eval_sql(dialect, "SELECT SQRT(9) FROM dual").unwrap(),
-                Value::Float64(3.0)
+                match dialect {
+                    Dialect::Oracle => Value::Int64(3),
+                    Dialect::MySql => Value::Float64(3.0),
+                }
             );
             assert_eq!(
                 eval_sql(dialect, "SELECT SIGN(-7) FROM dual").unwrap(),
