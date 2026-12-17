@@ -4,24 +4,26 @@
 
 use crate::dialect::BindConfigExt as _;
 use sqlparser::ast::{
-    AssignmentTarget, Delete, Expr, FromTable, Insert, Merge, MergeAction, MergeClauseKind,
-    MergeInsertKind, ObjectName, OutputClause, SelectItem, SetExpr, TableFactor, TableObject,
-    TableWithJoins, Update, visit_expressions,
+    AssignmentTarget, Delete, Expr, FromTable, Insert, JoinConstraint, JoinOperator, Merge,
+    MergeAction, MergeClauseKind, MergeInsertKind, ObjectName, OutputClause, SelectItem, SetExpr,
+    TableFactor, TableObject, TableWithJoins, Update, visit_expressions,
 };
 use trixdb_catalog::{CatalogState, TableDef};
 use trixdb_compiler_port::BindConfig;
 use trixdb_compiler_port::dml::{
     BoundInsertAllLowered, BoundInsertAllPlan, BoundInsertAllTarget, BoundInsertInputs,
-    BoundInsertTarget, BoundMergeBody, BoundMergeClause, BoundMergeSource, BoundReturning,
-    BoundTable, BoundUpsert, BoundWritePlan, DeletePlanSource, InsertAllPlanSource,
-    InsertPlanSource, LowerContext, MergePlanSource, Mutation, SourceQuery, UpdatePlanSource,
-    ValuesCell, ViewRowCheck, WriteExprs, insert_arity_error, resolve_dml_sequence_refs,
+    BoundInsertTarget, BoundJoinTarget, BoundJoinWrite, BoundMergeBody, BoundMergeClause,
+    BoundMergeSource, BoundReturning, BoundSingleWrite, BoundTable, BoundUpsert, BoundWritePlan,
+    DeletePlanSource, InsertAllPlanSource, InsertPlanSource, LowerContext, MergePlanSource,
+    Mutation, SourceQuery, UpdatePlanSource, ValuesCell, ViewRowCheck, WriteExprs,
+    insert_arity_error, resolve_dml_sequence_refs,
 };
-use trixdb_core::DbError;
+use trixdb_core::{DbError, Dialect};
 use trixdb_frontend_support::CatalogScope;
 use trixdb_frontend_support::expr_bind::{Binder, bind_order_limit};
 use trixdb_ir::Scope;
 use trixdb_ir::expr::BoundExpr;
+use trixdb_ir::spec::JoinType;
 
 const NEW_ROW: &str = "__NEW_ROW";
 
@@ -33,7 +35,7 @@ use trixdb_dialect_oracle::insert_all::{
 };
 
 use crate::parser::ParsedStatement;
-use crate::subquery_runner::{source_query, subquery_plan};
+use crate::subquery_runner::{join_source_query, source_query, subquery_plan};
 use crate::view_write::{BoundViewDml, ViewDmlEvent};
 
 /// The lowering of a write to a table, refusing forms no execution could run.
@@ -50,24 +52,73 @@ pub(crate) fn lower(
         Ast::Update(update) => {
             if update.from.is_some()
                 || update.output.is_some()
-                || update.or.is_some()
+                || update
+                    .or
+                    .as_ref()
+                    .is_some_and(|or| *or != sqlparser::ast::SqliteOnConflict::Ignore)
                 || (!config.semantics().ordered_dml
                     && (!update.order_by.is_empty() || update.limit.is_some()))
             {
                 return Err(DbError::Unsupported("unsupported UPDATE form".into()));
             }
-            Mutation::Update(Arc::new(UpdateLowering(parsed)))
+            if !update.table.joins.is_empty() {
+                if config.dialect() != Dialect::MySql {
+                    return Err(DbError::Unsupported(
+                        "joined UPDATE targets are not supported".into(),
+                    ));
+                }
+                if !update.order_by.is_empty() {
+                    return Err(DbError::Mysql {
+                        code: 1221,
+                        message: "Incorrect usage of UPDATE and ORDER BY".into(),
+                    });
+                }
+                if update.limit.is_some() {
+                    return Err(DbError::Mysql {
+                        code: 1221,
+                        message: "Incorrect usage of UPDATE and LIMIT".into(),
+                    });
+                }
+                Mutation::Update(Arc::new(MultiUpdateLowering(parsed)))
+            } else {
+                Mutation::Update(Arc::new(UpdateLowering(parsed)))
+            }
         }
         Ast::Delete(delete) => {
-            if delete.output.is_some()
-                || delete.using.is_some()
-                || (!config.semantics().ordered_dml
-                    && (!delete.order_by.is_empty() || delete.limit.is_some()))
-                || !delete.tables.is_empty()
-            {
+            if delete.output.is_some() {
                 return Err(DbError::Unsupported("unsupported DELETE form".into()));
             }
-            Mutation::Delete(Arc::new(DeleteLowering(parsed)))
+            let from = match &delete.from {
+                FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+            };
+            let simple = delete.tables.is_empty()
+                && delete.using.is_none()
+                && from.len() == 1
+                && from[0].joins.is_empty()
+                && matches!(from[0].relation, TableFactor::Table { .. });
+            if !simple {
+                if config.dialect() != Dialect::MySql {
+                    return Err(DbError::Unsupported(
+                        "multi-table DELETE is not supported".into(),
+                    ));
+                }
+                if !delete.order_by.is_empty() || delete.limit.is_some() {
+                    // MySQL rejects ORDER BY/LIMIT on a multi-table DELETE as
+                    // syntax, before any semantic check.
+                    return Err(DbError::Mysql {
+                        code: 1064,
+                        message: "You have an error in your SQL syntax; multi-table DELETE does not accept ORDER BY or LIMIT".into(),
+                    });
+                }
+                Mutation::Delete(Arc::new(MultiDeleteLowering(parsed)))
+            } else {
+                if !config.semantics().ordered_dml
+                    && (!delete.order_by.is_empty() || delete.limit.is_some())
+                {
+                    return Err(DbError::Unsupported("unsupported DELETE form".into()));
+                }
+                Mutation::Delete(Arc::new(DeleteLowering(parsed)))
+            }
         }
         Ast::Merge(merge) => {
             if merge.clauses.is_empty() {
@@ -107,7 +158,10 @@ pub(crate) fn lower_view(
         Ast::Update(update) => {
             if update.from.is_some()
                 || update.output.is_some()
-                || update.or.is_some()
+                || update
+                    .or
+                    .as_ref()
+                    .is_some_and(|or| *or != sqlparser::ast::SqliteOnConflict::Ignore)
                 || !update.table.joins.is_empty()
                 || !matches!(update.table.relation, TableFactor::Table { .. })
                 || (!_config.semantics().ordered_dml
@@ -429,7 +483,7 @@ impl UpdatePlanSource for ViewUpdateLowering {
             selection_predicates: bound.visible_predicates.clone(),
             row_checks: view_row_checks(&bound, bound.check_predicates.clone()),
         };
-        Ok(BoundWritePlan {
+        Ok(BoundWritePlan::Single(BoundSingleWrite {
             table: BoundTable {
                 schema: bound.table.schema.clone(),
                 name: bound.table.name.clone(),
@@ -438,7 +492,7 @@ impl UpdatePlanSource for ViewUpdateLowering {
             captures,
             exprs,
             ignore,
-        })
+        }))
     }
 }
 
@@ -509,7 +563,7 @@ impl DeletePlanSource for ViewDeleteLowering {
             selection_predicates: bound.visible_predicates.clone(),
             row_checks: Vec::new(),
         };
-        Ok(BoundWritePlan {
+        Ok(BoundWritePlan::Single(BoundSingleWrite {
             table: BoundTable {
                 schema: bound.table.schema.clone(),
                 name: bound.table.name.clone(),
@@ -518,7 +572,7 @@ impl DeletePlanSource for ViewDeleteLowering {
             captures,
             exprs,
             ignore: false,
-        })
+        }))
     }
 }
 
@@ -839,12 +893,12 @@ impl UpdatePlanSource for UpdateLowering {
             selection_predicates: Vec::new(),
             row_checks: Vec::new(),
         };
-        Ok(BoundWritePlan {
+        Ok(BoundWritePlan::Single(BoundSingleWrite {
             table: bound_table,
             captures,
             exprs,
             ignore,
-        })
+        }))
     }
 }
 
@@ -922,12 +976,508 @@ impl DeletePlanSource for DeleteLowering {
             selection_predicates: Vec::new(),
             row_checks: Vec::new(),
         };
-        Ok(BoundWritePlan {
+        Ok(BoundWritePlan::Single(BoundSingleWrite {
             table: bound_table,
             captures,
             exprs,
             ignore: false,
+        }))
+    }
+}
+
+/// One table factor of a multi-table write, with the source-row positions of
+/// its physical columns.
+struct JoinSourceTable {
+    qualifier: String,
+    bound: BoundTable,
+    table: Option<Arc<TableDef>>,
+    columns: Vec<usize>,
+}
+
+struct JoinSourceLayout {
+    scope: Scope,
+    tables: Vec<JoinSourceTable>,
+}
+
+fn add_join_factor(
+    factor: &TableFactor,
+    catalog: &CatalogState,
+    config: &dyn BindConfig,
+    tables: &mut Vec<JoinSourceTable>,
+) -> Result<Scope, DbError> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        partitions,
+        index_hints,
+        ..
+    } = factor
+    else {
+        return Err(DbError::Unsupported(
+            "joined UPDATE/DELETE FROM requires base tables".into(),
+        ));
+    };
+    if args.is_some() || !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty()
+    {
+        return Err(DbError::Unsupported(
+            "table functions, hints, and partition selection are not supported".into(),
+        ));
+    }
+    let parts = config.object_name_parts(name)?;
+    let (schema, table_name) = config.resolve_schema_name(&parts);
+    let qualifier = alias
+        .as_ref()
+        .map(|alias| config.frontend().normalize_ident(&alias.name))
+        .unwrap_or_else(|| table_name.clone());
+    let (object_schema, object_name) = catalog.resolve_object_name(&schema, &table_name);
+    if let Some(table) = catalog.table(&object_schema, &object_name) {
+        let scope = table.scope(Some(qualifier.clone()));
+        tables.push(JoinSourceTable {
+            qualifier: qualifier.clone(),
+            bound: BoundTable {
+                schema: object_schema,
+                name: object_name,
+                qualifier,
+            },
+            table: Some(Arc::clone(&table)),
+            columns: Vec::new(),
+        });
+        Ok(scope)
+    } else if let Some(view) = catalog.view(&object_schema, &object_name) {
+        let scope = view.scope(Some(qualifier.clone()));
+        tables.push(JoinSourceTable {
+            qualifier: qualifier.clone(),
+            bound: BoundTable {
+                schema: object_schema,
+                name: object_name,
+                qualifier,
+            },
+            table: None,
+            columns: Vec::new(),
+        });
+        Ok(scope)
+    } else {
+        Err(DbError::TableNotFound(format!("{schema}.{table_name}")))
+    }
+}
+
+/// The scope of one joined relation, matching the SELECT binder's layout.
+fn merge_join_source_scope(
+    left: &Scope,
+    right: &Scope,
+    join_type: JoinType,
+    constraint: &JoinConstraint,
+    config: &dyn BindConfig,
+) -> Result<Scope, DbError> {
+    let left_width = left.columns.len();
+    let (left_rows, right_rows) = match join_type {
+        JoinType::Left => (left.clone(), right.clone().null_extended()),
+        JoinType::Right => (left.clone().null_extended(), right.clone()),
+        JoinType::Full => (left.clone().null_extended(), right.clone().null_extended()),
+        _ => (left.clone(), right.clone()),
+    };
+    let mut merged = left_rows.merge(&right_rows);
+    let using_columns: Vec<String> = match constraint {
+        JoinConstraint::Using(columns) => columns
+            .iter()
+            .filter_map(|object| {
+                config
+                    .object_name_parts(object)
+                    .ok()
+                    .and_then(|mut parts| parts.pop())
+            })
+            .collect(),
+        JoinConstraint::Natural => left
+            .columns
+            .iter()
+            .filter(|column| !column.hidden)
+            .filter(|column| {
+                right
+                    .columns
+                    .iter()
+                    .any(|right| !right.hidden && right.name == column.name)
+            })
+            .map(|column| column.name.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut coalesce_pairs = Vec::new();
+    for name in &using_columns {
+        let right_index = right
+            .columns
+            .iter()
+            .position(|column| column.name == *name);
+        let left_index = left
+            .columns
+            .iter()
+            .position(|column| column.name == *name);
+        if let (Some(left_index), Some(right_index)) = (left_index, right_index) {
+            coalesce_pairs.push((left_index, left_width + right_index));
+        }
+    }
+    if !coalesce_pairs.is_empty() {
+        let insert_before: std::collections::BTreeMap<usize, (usize, usize)> =
+            coalesce_pairs.iter().map(|(l, r)| (*l, (*l, *r))).collect();
+        let mut columns = Vec::with_capacity(merged.columns.len() + coalesce_pairs.len());
+        for index in 0..merged.columns.len() {
+            if let Some((left_index, right_index)) = insert_before.get(&index) {
+                let mut common = merged.columns[*left_index].clone();
+                common.nullable &= merged.columns[*right_index].nullable;
+                common.qualifier = None;
+                common.hidden = false;
+                if config.semantics().natural_join_key_unqualified
+                    && matches!(constraint, JoinConstraint::Natural)
+                {
+                    common.join_key = Some(true);
+                }
+                columns.push(common);
+            }
+            let mut physical = merged.columns[index].clone();
+            if insert_before.contains_key(&index)
+                || coalesce_pairs.iter().any(|(_, r)| *r == index)
+            {
+                physical.hidden = true;
+            }
+            columns.push(physical);
+        }
+        merged.columns = columns;
+    }
+    Ok(merged)
+}
+
+fn join_source_layout(
+    from: &[TableWithJoins],
+    catalog: &CatalogState,
+    config: &dyn BindConfig,
+) -> Result<JoinSourceLayout, DbError> {
+    let mut tables = Vec::new();
+    let mut combined: Option<Scope> = None;
+    for item in from {
+        let mut local = add_join_factor(&item.relation, catalog, config, &mut tables)?;
+        for join in &item.joins {
+            let right = add_join_factor(&join.relation, catalog, config, &mut tables)?;
+            let (join_type, constraint): (JoinType, &JoinConstraint) = match &join.join_operator {
+                JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
+                    (JoinType::Inner, constraint)
+                }
+                JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
+                    (JoinType::Left, constraint)
+                }
+                JoinOperator::Right(constraint) | JoinOperator::RightOuter(constraint) => {
+                    (JoinType::Right, constraint)
+                }
+                JoinOperator::FullOuter(constraint) => (JoinType::Full, constraint),
+                JoinOperator::CrossJoin(constraint) => (JoinType::Cross, constraint),
+                other => {
+                    return Err(DbError::Unsupported(format!(
+                        "join operator `{other:?}` is not supported"
+                    )));
+                }
+            };
+            local = merge_join_source_scope(&local, &right, join_type, constraint, config)?;
+        }
+        combined = Some(match combined {
+            None => local,
+            Some(existing) => existing.merge(&local),
+        });
+    }
+    let scope = combined.ok_or_else(|| DbError::Syntax("joined write requires a table".into()))?;
+    for (index, factor) in tables.iter().enumerate() {
+        if tables[..index]
+            .iter()
+            .any(|earlier| earlier.qualifier == factor.qualifier)
+        {
+            return Err(DbError::Mysql {
+                code: 1066,
+                message: format!("Not unique table/alias: '{}'", factor.qualifier),
+            });
+        }
+    }
+    for factor in &mut tables {
+        let Some(table) = &factor.table else {
+            continue;
+        };
+        let mut columns = Vec::with_capacity(table.columns.len());
+        for column in &table.columns {
+            let position = scope
+                .columns
+                .iter()
+                .position(|source| {
+                    source.qualifier.as_deref() == Some(factor.qualifier.as_str())
+                        && source.name == column.name
+                })
+                .ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "column {} of {} is missing from the joined source scope",
+                        column.name, table.name
+                    ))
+                })?;
+            columns.push(position);
+        }
+        factor.columns = columns;
+    }
+    Ok(JoinSourceLayout { scope, tables })
+}
+
+fn resolve_join_update_target(
+    layout: &JoinSourceLayout,
+    qualifier: Option<&str>,
+    column: &str,
+) -> Result<(usize, usize, Arc<TableDef>), DbError> {
+    let index = layout.scope.resolve(qualifier, column)?;
+    let scope_column = &layout.scope.columns[index];
+    let target_qualifier = scope_column.qualifier.as_deref().ok_or_else(|| {
+        DbError::Unsupported("UPDATE of a coalesced join column is not supported".into())
+    })?;
+    let factor_index = layout
+        .tables
+        .iter()
+        .position(|factor| factor.qualifier == target_qualifier)
+        .ok_or_else(|| DbError::ColumnNotFound(column.to_string()))?;
+    let table = layout.tables[factor_index]
+        .table
+        .as_ref()
+        .ok_or_else(|| DbError::Unsupported("joined UPDATE of a view is not supported".into()))?
+        .clone();
+    let column_idx = table
+        .columns
+        .iter()
+        .position(|candidate| !candidate.hidden && candidate.name == scope_column.name)
+        .ok_or_else(|| DbError::ColumnNotFound(column.to_string()))?;
+    Ok((factor_index, column_idx, table))
+}
+
+fn delete_target_name(
+    name: &ObjectName,
+    config: &dyn BindConfig,
+) -> Result<String, DbError> {
+    let mut parts = &name.0[..];
+    if parts
+        .last()
+        .and_then(|part| part.as_ident())
+        .is_some_and(|ident| ident.value == "*")
+    {
+        parts = &parts[..parts.len() - 1];
+    }
+    let Some(ident) = parts.last().and_then(|part| part.as_ident()) else {
+        return Err(DbError::Unsupported(
+            "DELETE target must name a table or alias".into(),
+        ));
+    };
+    Ok(config.frontend().normalize_ident(ident))
+}
+
+fn delete_using_target_names(
+    delete: &Delete,
+    config: &dyn BindConfig,
+) -> Result<Vec<String>, DbError> {
+    let from = match &delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    let mut names = Vec::with_capacity(from.len());
+    for item in from {
+        if !item.joins.is_empty() {
+            return Err(DbError::Syntax(
+                "DELETE ... USING target list names tables".into(),
+            ));
+        }
+        let TableFactor::Table { name, alias, .. } = &item.relation else {
+            return Err(DbError::Unsupported(
+                "DELETE target must name a table or alias".into(),
+            ));
+        };
+        if let Some(alias) = alias {
+            names.push(config.frontend().normalize_ident(&alias.name));
+        } else {
+            names.push(delete_target_name(name, config)?);
+        }
+    }
+    if names.is_empty() {
+        return Err(DbError::Syntax("DELETE ... USING requires a target".into()));
+    }
+    Ok(names)
+}
+
+struct MultiUpdateLowering(Arc<ParsedStatement>);
+
+impl MultiUpdateLowering {
+    fn update(&self) -> Result<&Update, DbError> {
+        match &self.0.statement {
+            Ast::Update(update) => Ok(update),
+            _ => Err(not_a_write()),
+        }
+    }
+}
+
+impl UpdatePlanSource for MultiUpdateLowering {
+    fn returning_requested(&self) -> bool {
+        self.update().is_ok_and(|update| update.returning.is_some())
+    }
+
+    fn ignore(&self) -> bool {
+        self.update().is_ok_and(|update| {
+            update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore)
         })
+    }
+
+    fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
+        let (catalog, config) = (context.catalog, context.config);
+        let update = self.update()?;
+        if update.returning.is_some() {
+            return Err(DbError::Unsupported(
+                "RETURNING is not supported for a multi-table UPDATE".into(),
+            ));
+        }
+        let layout = join_source_layout(std::slice::from_ref(&update.table), catalog, config)?;
+        let ignore = update.or == Some(sqlparser::ast::SqliteOnConflict::Ignore);
+        let mut binder = binder_of(context);
+        binder.allow_sequence_refs = true;
+        binder.allow_scalar_subqueries = true;
+        let mut grouped: Vec<Vec<(usize, BoundExpr)>> =
+            (0..layout.tables.len()).map(|_| Vec::new()).collect();
+        for assignment in &update.assignments {
+            let AssignmentTarget::ColumnName(object) = &assignment.target else {
+                return Err(DbError::Unsupported(
+                    "tuple UPDATE assignments are not supported".into(),
+                ));
+            };
+            let parts = config.object_name_parts(object)?;
+            let Some(column) = parts.last() else {
+                return Err(DbError::Syntax("empty UPDATE column name".into()));
+            };
+            let qualifier = (parts.len() >= 2).then(|| parts[parts.len() - 2].clone());
+            let (factor_index, column_idx, table) =
+                resolve_join_update_target(&layout, qualifier.as_deref(), column)?;
+            check_assignable(catalog, &table, column_idx)?;
+            let expr = bind_dml_expr(
+                &mut binder,
+                &assignment.value,
+                &layout.scope,
+                catalog,
+                config,
+                None,
+            )?;
+            grouped[factor_index].push((column_idx, expr));
+        }
+        binder.allow_sequence_refs = false;
+        binder.allow_scalar_subqueries = false;
+        let captures = subquery_plan(std::mem::take(&mut binder.scalar_subqueries));
+        settle(context, &binder);
+        let mut targets = Vec::new();
+        for (factor, assignments) in layout.tables.into_iter().zip(grouped) {
+            if assignments.is_empty() {
+                continue;
+            }
+            let table = factor.table.ok_or_else(|| {
+                DbError::Unsupported("joined UPDATE of a view is not supported".into())
+            })?;
+            debug_assert_eq!(factor.columns.len(), table.columns.len());
+            let assignments = assignments
+                .into_iter()
+                .map(|(column, expr)| {
+                    Ok::<(usize, BoundExpr), DbError>((
+                        column,
+                        resolve_dml_sequence_refs(vec![expr], catalog)?
+                            .into_iter()
+                            .next()
+                            .expect("one in one out"),
+                    ))
+                })
+                .collect::<Result<Vec<_>, DbError>>()?;
+            targets.push(BoundJoinTarget {
+                table: factor.bound,
+                columns: factor.columns,
+                assignments,
+            });
+        }
+        let source = join_source_query(vec![update.table.clone()], update.selection.clone());
+        Ok(BoundWritePlan::Join(BoundJoinWrite {
+            source,
+            targets,
+            captures,
+            ignore,
+        }))
+    }
+}
+
+struct MultiDeleteLowering(Arc<ParsedStatement>);
+
+impl MultiDeleteLowering {
+    fn delete(&self) -> Result<&Delete, DbError> {
+        match &self.0.statement {
+            Ast::Delete(delete) => Ok(delete),
+            _ => Err(not_a_write()),
+        }
+    }
+}
+
+impl DeletePlanSource for MultiDeleteLowering {
+    fn returning_requested(&self) -> bool {
+        self.delete().is_ok_and(|delete| delete.returning.is_some())
+    }
+
+    fn lower(&self, context: &LowerContext<'_>) -> Result<BoundWritePlan, DbError> {
+        let (catalog, config) = (context.catalog, context.config);
+        let delete = self.delete()?;
+        if delete.returning.is_some() {
+            return Err(DbError::Unsupported(
+                "RETURNING is not supported for a multi-table DELETE".into(),
+            ));
+        }
+        let from = match &delete.from {
+            FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+        };
+        let (references, names): (Vec<TableWithJoins>, Vec<String>) = match &delete.using {
+            Some(using) => (using.clone(), delete_using_target_names(delete, config)?),
+            None => {
+                let names = delete
+                    .tables
+                    .iter()
+                    .map(|name| delete_target_name(name, config))
+                    .collect::<Result<Vec<_>, _>>()?;
+                (from.clone(), names)
+            }
+        };
+        if names.is_empty() {
+            return Err(DbError::Syntax(
+                "multi-table DELETE requires a target table".into(),
+            ));
+        }
+        let layout = join_source_layout(&references, catalog, config)?;
+        let mut targets = Vec::with_capacity(names.len());
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            let (index, factor) = layout
+                .tables
+                .iter()
+                .enumerate()
+                .find(|(_, factor)| factor.qualifier == name)
+                .ok_or_else(|| DbError::TableNotFound(name.clone()))?;
+            let table = factor.table.as_ref().ok_or_else(|| {
+                DbError::Unsupported("joined DELETE of a view is not supported".into())
+            })?;
+            if !seen.insert(index) {
+                return Err(DbError::Mysql {
+                    code: 1066,
+                    message: format!("Not unique table/alias: '{name}'"),
+                });
+            }
+            debug_assert_eq!(factor.columns.len(), table.columns.len());
+            targets.push(BoundJoinTarget {
+                table: factor.bound.clone(),
+                columns: factor.columns.clone(),
+                assignments: Vec::new(),
+            });
+        }
+        let source = join_source_query(references, delete.selection.clone());
+        Ok(BoundWritePlan::Join(BoundJoinWrite {
+            source,
+            targets,
+            captures: None,
+            ignore: false,
+        }))
     }
 }
 

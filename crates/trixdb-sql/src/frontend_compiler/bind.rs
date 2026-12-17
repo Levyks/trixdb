@@ -16,7 +16,8 @@ use trixdb_ir::spec::RowLimit;
 use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator,
     LimitClause, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, SetQuantifier, TableFactor, Value as AstValue, visit_expressions,
+    SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as AstValue,
+    visit_expressions,
 };
 use trixdb_core::{ColumnMeta, DataType, DbError, Row, Value};
 
@@ -148,6 +149,118 @@ pub(crate) fn bind_query_template<'t>(
     column_usage: &QueryColumnUsage,
 ) -> Result<Option<LogicalQuery>, DbError> {
     bind_query_impl(query, ctx, column_usage, true)
+}
+
+/// Bind the joined row source of a multi-table UPDATE or DELETE. Its output
+/// is the complete physical row of every source table, in table-reference
+/// order, including hidden columns.
+pub(crate) fn bind_write_source<'t>(
+    from: &[TableWithJoins],
+    selection: Option<&Expr>,
+    ctx: &ReadContext<'_, 't>,
+    column_usage: &QueryColumnUsage,
+    defer_binds: bool,
+) -> Result<Option<LogicalQuery>, DbError> {
+    #[cfg(feature = "test-support")]
+    trixdb_ir::expr::work::bound();
+    let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Binding);
+    let mut binder = Binder::new(ctx.binds, ctx.config, ctx.config.frontend(), ctx.layout);
+    let describe = |capture: &ScalarSubqueryCapture| super::subquery::describe(capture, ctx);
+    binder.describe_subquery = Some(&describe);
+    binder.defer_binds = defer_binds;
+    binder.capture_bind_slots = defer_binds;
+    if let Some((outer_scope, outer_values)) = &ctx.subquery_outer {
+        binder.outer_scope = Some(outer_scope.clone());
+        binder.outer_values = outer_values.clone();
+    }
+    let mut bound: Option<BoundRelation> = None;
+    for table_with_joins in from {
+        let before = if reads_sideways(table_with_joins) {
+            bound.take()
+        } else {
+            None
+        };
+        let Some(one) = bind_table_with_joins(
+            before,
+            table_with_joins,
+            ctx,
+            &mut binder,
+            selection,
+            ScanSelectionMode {
+                whole_selection_in_scope: false,
+                owns_selection: false,
+                needs_rownum: false,
+                desc_order_hint: false,
+                below_hierarchy: false,
+            },
+            column_usage,
+        )?
+        else {
+            return Ok(None);
+        };
+        bound = Some(match bound {
+            None => one,
+            Some(left) => cross_join_relation(left, one),
+        });
+    }
+    let mut relation = bound.ok_or_else(|| DbError::Syntax("joined write requires a table".into()))?;
+    let (direct_filter, post_conjuncts, subqueries) = if let Some(filter) = relation.filter.take() {
+        (Some(filter), Vec::new(), None)
+    } else if let Some(selection) = selection {
+        binder.allow_scalar_subqueries = true;
+        let mut ast_conjuncts = Vec::new();
+        collect_ast_conjuncts(selection, &mut ast_conjuncts);
+        let mut bound_conjuncts = Vec::with_capacity(ast_conjuncts.len());
+        for (position, ast) in ast_conjuncts.into_iter().enumerate() {
+            match binder.bind(ast, &relation.scope) {
+                Ok(expr) => bound_conjuncts.push(LogicalConjunct {
+                    id: ConjunctId(position as u32),
+                    expr,
+                }),
+                Err(error) => {
+                    binder.allow_scalar_subqueries = false;
+                    binder.scalar_subqueries.clear();
+                    return Err(error);
+                }
+            }
+        }
+        binder.allow_scalar_subqueries = false;
+        let subqueries = take_subqueries(&mut binder);
+        (None, bound_conjuncts, subqueries)
+    } else {
+        (None, Vec::new(), None)
+    };
+    let has_rownum = relation
+        .scope
+        .columns
+        .iter()
+        .any(|column| column.name == "ROWNUM");
+    if direct_filter.is_some() || !post_conjuncts.is_empty() || has_rownum {
+        let output_schema = relation.output_schema.clone();
+        relation.plan = LogicalPlan::Selection {
+            input: Box::new(relation.plan),
+            scope: relation.scope.clone(),
+            direct_filter,
+            post_conjuncts,
+            subqueries,
+            has_rownum,
+        };
+        relation.output_schema = output_schema;
+    }
+    if defer_binds && binder.template_uncacheable {
+        return Ok(None);
+    }
+    Ok(Some(LogicalQuery {
+        recursion: Vec::new(),
+        body: Box::new(relation.plan),
+        order_by: None,
+        carry_input_for_order: false,
+        output_schema: relation.output_schema,
+        projection: Vec::new(),
+        row_limit: None,
+        deferred_projection: None,
+        outer_reach: binder.outer_reach,
+    }))
 }
 
 fn bind_query_impl<'t>(

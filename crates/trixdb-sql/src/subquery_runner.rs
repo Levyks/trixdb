@@ -992,6 +992,77 @@ pub(crate) fn source_query(query: sqlparser::ast::Query, config: &dyn BindConfig
     SourceQuery::new(Arc::new(SqlSourceQuery::new(query, config)))
 }
 
+/// The joined physical rows of a multi-table write's table references and
+/// WHERE clause, carrying every source table column including hidden ones.
+struct JoinSourceQuery {
+    from: Vec<sqlparser::ast::TableWithJoins>,
+    selection: Option<sqlparser::ast::Expr>,
+    usage: crate::frontend_compiler::QueryColumnUsage,
+    program: std::sync::OnceLock<Option<QueryProgram>>,
+}
+
+impl std::fmt::Debug for JoinSourceQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinSourceQuery")
+            .field("compiled", &self.program.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DmlSourcePlan for JoinSourceQuery {
+    fn plan(&self, request: DmlSourceQuery<'_>) -> Result<DmlSourceRows, DbError> {
+        let ctx = ReadContext {
+            storage: request.storage.clone(),
+            catalog_pin: request.catalog_pin.clone(),
+            ..ReadContext::new(
+                request.txn,
+                request.frozen,
+                request.catalog,
+                request.config,
+                (request.binds, request.layout),
+                request.rights.clone(),
+                request.cancel.clone(),
+            )
+        };
+        let program = match self.program.get() {
+            Some(program) => program.as_ref(),
+            None => match QueryProgram::compile_write_source(
+                &self.from,
+                self.selection.as_ref(),
+                &ctx,
+                &self.usage,
+            ) {
+                Ok(compiled) => self.program.get_or_init(|| compiled).as_ref(),
+                Err(_) => None,
+            },
+        };
+        match program {
+            Some(program) if program.is_current(ctx.catalog.generation()) => drain(program.open(&ctx)?),
+            _ => crate::frontend_compiler::plan_write_source(
+                &self.from,
+                self.selection.as_ref(),
+                &ctx,
+                &self.usage,
+            ),
+        }
+    }
+}
+
+pub(crate) fn join_source_query(
+    from: Vec<sqlparser::ast::TableWithJoins>,
+    selection: Option<sqlparser::ast::Expr>,
+) -> SourceQuery {
+    SourceQuery::new(Arc::new(JoinSourceQuery {
+        from,
+        selection,
+        usage: crate::frontend_compiler::QueryColumnUsage {
+            all_columns: true,
+            ..Default::default()
+        },
+        program: std::sync::OnceLock::new(),
+    }))
+}
+
 /// The subqueries one write captured, with their compiled plans.
 struct SqlSubqueryPlan {
     captures: Vec<PlannedSubqueryCapture>,

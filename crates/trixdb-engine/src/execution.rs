@@ -410,9 +410,11 @@ impl StatementEnv<'_> {
             returning_schema: &returning_schema,
         };
         use crate::dml;
-        let (table, counts) = match mutation {
+        let (churn, counts) = match mutation {
             Mutation::Insert(source) => {
-                dml::insert_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?
+                let (table, counts) =
+                    dml::insert_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?;
+                (vec![(table, counts.affected)], counts)
             }
             Mutation::Update(source) => {
                 dml::update_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?
@@ -421,7 +423,9 @@ impl StatementEnv<'_> {
                 dml::delete_tracked(txn, &env, self.config, inputs, source.as_ref())?
             }
             Mutation::Merge(source) => {
-                dml::merge_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?
+                let (table, counts) =
+                    dml::merge_tracked(txn, &env, self.config, inputs, source.as_ref(), sequences)?;
+                (vec![(table, counts.affected)], counts)
             }
             Mutation::InsertAll(source) => {
                 let (churn, affected) = dml::insert_all_tracked(
@@ -446,7 +450,7 @@ impl StatementEnv<'_> {
             nested.returning = Some(rows.into_inner());
             nested.returning_schema = returning_schema.into_inner();
         }
-        effect.churn.push((table, counts.affected));
+        effect.churn.extend(churn);
         Ok(Output::Write {
             affected: counts.affected,
             matched: Some(counts.matched),

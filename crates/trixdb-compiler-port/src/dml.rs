@@ -70,12 +70,40 @@ pub struct WriteExprs {
 }
 
 /// A fully bound UPDATE or DELETE statement.
-pub struct BoundWritePlan {
+pub enum BoundWritePlan {
+    Single(BoundSingleWrite),
+    Join(BoundJoinWrite),
+}
+
+/// The direct scan-and-write form of one table.
+pub struct BoundSingleWrite {
     pub table: BoundTable,
     pub captures: Option<Arc<dyn DmlSubqueryPlan>>,
     pub exprs: WriteExprs,
     /// MySQL `UPDATE IGNORE` / `DELETE IGNORE`: row conversion and constraint
     /// failures become warnings and the row is skipped.
+    pub ignore: bool,
+}
+
+/// One target table of a multi-table UPDATE or DELETE.
+pub struct BoundJoinTarget {
+    pub table: BoundTable,
+    /// Source-row position of each physical column of `table`, in the table's
+    /// column order.
+    pub columns: Vec<usize>,
+    /// Target column index and the expression over the joined source row.
+    pub assignments: Vec<(usize, BoundExpr)>,
+}
+
+/// A multi-table UPDATE or DELETE driven by one joined source query.
+pub struct BoundJoinWrite {
+    /// Produces one row per matched join combination, carrying the physical
+    /// columns of every source table.
+    pub source: SourceQuery,
+    pub targets: Vec<BoundJoinTarget>,
+    pub captures: Option<Arc<dyn DmlSubqueryPlan>>,
+    /// MySQL `UPDATE IGNORE`: row conversion and constraint failures become
+    /// warnings and the row is skipped.
     pub ignore: bool,
 }
 

@@ -431,6 +431,23 @@ pub(crate) fn build_operators(
     )
 }
 
+/// Plan and drain the joined source of a multi-table write from its syntax
+/// tree. Used when a template could not keep the shape with parameter slots.
+pub(crate) fn plan_write_source(
+    from: &[sqlparser::ast::TableWithJoins],
+    selection: Option<&sqlparser::ast::Expr>,
+    ctx: &ReadContext<'_, '_>,
+    usage: &QueryColumnUsage,
+) -> Result<MaybeDeferredRows, DbError> {
+    let logical = bind::bind_write_source(from, selection, ctx, usage, false)?
+        .ok_or_else(|| DbError::Internal("uncacheable path hit in query bind".into()))?;
+    let optimized = trixdb_planner::simplify::optimize_logical(logical);
+    let compiled = access_path::compile_query(&optimized, ctx)?;
+    let physical = compiled::open_query(&compiled, ctx, &program::frame_of(ctx))?;
+    let planned = build_operators(physical, ctx)?;
+    drain(planned)
+}
+
 /// The result columns of a query bound afresh, and whether its projection
 /// allocates sequence values. No row is read.
 pub(crate) fn describe_uncompiled(

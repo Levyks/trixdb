@@ -12,10 +12,11 @@ use trixdb_storage::{Storage, Transaction};
 use crate::catalog::{
     ColumnDef, DefinitionKey, DeleteRule, IdentityGeneration, TableDef, allocate_table_rowids,
 };
-use crate::rowstore::find_or_create_partition;
+use crate::rowstore::{find_or_create_partition, row_key_for_pk_values};
 use crate::write_program::{
-    CompiledInsert, CompiledInsertAll, CompiledMerge, CompiledWrite, InsertAllBody, InsertAllPlan,
-    InsertAllTarget, Lowering, MergeBody, MergeClause, fill_cells,
+    CompiledInsert, CompiledInsertAll, CompiledJoinTarget, CompiledMerge, CompiledWrite,
+    CompiledWriteBody, InsertAllBody, InsertAllPlan, InsertAllTarget, Lowering, MergeBody,
+    MergeClause, fill_cells,
 };
 pub use trixdb_compiler_port::dml::*;
 use trixdb_compiler_port::{TriggerEvent, TriggerTiming};
@@ -1116,6 +1117,14 @@ fn ignorable_ignored_row_error(error: &DbError) -> bool {
     )
 }
 
+/// Record a skipped `IGNORE` row as the MySQL condition the frontend renders.
+fn note_ignored_row_error(env: &WriteEnv<'_>, error: &DbError) {
+    if let Some(mysql) = env.mysql() {
+        let (code, message) = env.compiler.mysql_condition(error);
+        mysql.note(trixdb_ir::mysql::Level::Warning, code, message);
+    }
+}
+
 pub fn insert_tracked(
     txn: &mut Transaction,
     env: &WriteEnv<'_>,
@@ -1713,7 +1722,7 @@ pub fn update_tracked(
     inputs: BindInputs<'_>,
     source: &dyn UpdatePlanSource,
     sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
-) -> Result<(u32, DmlCounts), DbError> {
+) -> Result<(Vec<(u32, u64)>, DmlCounts), DbError> {
     let storage = env.storage;
     let catalog = env.catalog;
     let binds = inputs.values;
@@ -1723,6 +1732,27 @@ pub fn update_tracked(
         mysql.set_strict_write(mysql.modes.strict() && !program.ignore);
     }
     let frame = Frame::new(binds, config, Some(env.slots));
+    if let CompiledWriteBody::Join { source, .. } = &program.body {
+        let targets = program.instantiate_join(&frame)?;
+        return update_join_tracked(
+            txn,
+            env,
+            config,
+            inputs,
+            &program,
+            source,
+            targets,
+            sequence_currval,
+        );
+    }
+    let CompiledWriteBody::Single {
+        target,
+        access: access_template,
+        ..
+    } = &program.body
+    else {
+        unreachable!("join writes returned above");
+    };
     let exprs = program.instantiate(&frame)?;
     let WriteExprs {
         assignments,
@@ -1736,18 +1766,18 @@ pub fn update_tracked(
     } = &*exprs;
     let has_subqueries = program.captures.is_some();
     let row_limit = evaluate_limit(exprs.limit.as_ref())?;
-    let table = std::sync::Arc::clone(&program.target.table);
+    let table = std::sync::Arc::clone(&target.table);
     if let Some(names) = returning_names {
         env.describe_returning_bound(names, returning);
     }
-    let mut writer = TableWriter::compiled(env, program.target.clone())?;
+    let mut writer = TableWriter::compiled(env, target.clone())?;
     writer.defer_uniqueness(config.semantics().deferred_uniqueness);
 
     let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
 
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
-    let access = program.access(predicate.as_ref(), &frame)?;
+    let access = program.access(target, access_template, predicate.as_ref(), &frame)?;
     let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
@@ -1913,13 +1943,7 @@ pub fn update_tracked(
                     txn.rollback_statement_frame(token)?;
                 }
                 if program.ignore && ignorable_ignored_row_error(&error) {
-                    if let Some(mysql) = env.mysql() {
-                        mysql.note(
-                            trixdb_ir::mysql::Level::Warning,
-                            1062,
-                            error.to_string(),
-                        );
-                    }
+                    note_ignored_row_error(env, &error);
                     continue;
                 }
                 return Err(error);
@@ -1942,14 +1966,12 @@ pub fn update_tracked(
     } else {
         matched
     };
-    Ok((
-        table.id,
-        DmlCounts {
-            affected,
-            matched,
-            changed: changed_rows,
-        },
-    ))
+    let counts = DmlCounts {
+        affected,
+        matched,
+        changed: changed_rows,
+    };
+    Ok((vec![(table.id, counts.affected)], counts))
 }
 
 pub fn delete_tracked(
@@ -1958,13 +1980,25 @@ pub fn delete_tracked(
     config: &dyn BindConfig,
     inputs: BindInputs<'_>,
     source: &dyn DeletePlanSource,
-) -> Result<(u32, DmlCounts), DbError> {
+) -> Result<(Vec<(u32, u64)>, DmlCounts), DbError> {
     let catalog = env.catalog;
     let cancel = &env.cancel;
     let binds = inputs.values;
     let returned = env.collector(source.returning_requested())?;
     let program = CompiledWrite::delete(env.compiled, &env.lowering(config, inputs), source)?;
     let frame = Frame::new(binds, config, Some(env.slots));
+    if let CompiledWriteBody::Join { source, .. } = &program.body {
+        let targets = program.instantiate_join(&frame)?;
+        return delete_join_tracked(txn, env, config, inputs, source, targets);
+    }
+    let CompiledWriteBody::Single {
+        target,
+        access: access_template,
+        ..
+    } = &program.body
+    else {
+        unreachable!("join deletes returned above");
+    };
     let exprs = program.instantiate(&frame)?;
     let WriteExprs {
         predicate,
@@ -1976,10 +2010,10 @@ pub fn delete_tracked(
     } = &*exprs;
     let has_subqueries = program.captures.is_some();
     let row_limit = evaluate_limit(exprs.limit.as_ref())?;
-    let table = std::sync::Arc::clone(&program.target.table);
+    let table = std::sync::Arc::clone(&target.table);
     // Access-path hint only: the scan narrows candidates, it does not filter
     // them, so the full predicate is still evaluated below.
-    let access = program.access(predicate.as_ref(), &frame)?;
+    let access = program.access(target, access_template, predicate.as_ref(), &frame)?;
     let partitions = partitions_for_scan(txn, catalog, &table, &access.partition_bounds, None)?;
     // Only subqueries keep a view alive across the writes below: a live view
     // makes the first write copy the transaction's write buffer.
@@ -2041,7 +2075,7 @@ pub fn delete_tracked(
     if let Some(names) = returning_names {
         env.describe_returning_bound(names, returning);
     }
-    let mut writer = TableWriter::compiled(env, program.target.clone())?;
+    let mut writer = TableWriter::compiled(env, target.clone())?;
     writer.before_statement(txn, TriggerEvent::Delete, &[])?;
     let mut affected = 0u64;
     for (visited, located) in rows.into_iter().enumerate() {
@@ -2067,12 +2101,334 @@ pub fn delete_tracked(
     env.clear_row();
     writer.finish(txn, env)?;
     writer.after_statement(txn, TriggerEvent::Delete, &[])?;
+    let counts = DmlCounts {
+        affected,
+        matched: affected,
+        changed: affected,
+    };
+    Ok((vec![(writer.table().id, counts.affected)], counts))
+}
+
+/// The target table's physical column values inside one joined source row.
+fn extract_join_target_row(
+    row: &Row,
+    columns: &[usize],
+    width: usize,
+) -> Result<Vec<Value>, DbError> {
+    let mut values = Vec::with_capacity(width);
+    for &position in columns {
+        values.push(
+            row.values
+                .get(position)
+                .cloned()
+                .ok_or_else(|| DbError::Internal("joined row is narrower than its scope".into()))?,
+        );
+    }
+    Ok(values)
+}
+
+/// Replace a target table's physical columns inside one joined source row.
+fn set_join_target_columns(
+    row: &mut [Value],
+    columns: &[usize],
+    values: &[Value],
+) -> Result<(), DbError> {
+    if values.len() != columns.len() {
+        return Err(DbError::Internal("target image width mismatch".into()));
+    }
+    for (&position, value) in columns.iter().zip(values) {
+        let slot = row
+            .get_mut(position)
+            .ok_or_else(|| DbError::Internal("joined row is narrower than its scope".into()))?;
+        *slot = value.clone();
+    }
+    Ok(())
+}
+
+/// A null-extended outer-join row has no target row.
+fn join_row_identity(table: &TableDef, row: &[Value]) -> Result<Option<Vec<u8>>, DbError> {
+    let pk = table.pk_values(row);
+    if pk.iter().any(Value::is_null) {
+        return Ok(None);
+    }
+    row_key_for_pk_values(table, &pk).map(Some)
+}
+
+/// The partition of an existing row, from the row's partition column.
+fn existing_row_partition(
+    txn: &Transaction,
+    catalog: &crate::catalog::CatalogState,
+    table: &TableDef,
+    row: &[Value],
+) -> Result<Option<trixdb_core::PartitionId>, DbError> {
+    let Some(spec) = &table.partition else {
+        return Ok(Some(0));
+    };
+    let Some(Value::Timestamp(timestamp)) = row.get(spec.column_idx) else {
+        return Ok(None);
+    };
+    let parts = crate::catalog::scan_partitions_visible(txn, catalog, table.id)?;
+    Ok(parts
+        .iter()
+        .find(|part| part.low_bound <= *timestamp && *timestamp < part.high_bound)
+        .map(|part| part.id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_join_tracked(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    config: &dyn BindConfig,
+    inputs: BindInputs<'_>,
+    program: &CompiledWrite,
+    source: &SourceQuery,
+    targets: Vec<CompiledJoinTarget>,
+    sequence_currval: &mut trixdb_executor::seqproj::SequenceCurrval,
+) -> Result<(Vec<(u32, u64)>, DmlCounts), DbError> {
+    let catalog = env.catalog;
+    let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
+    let (_headings, mut rows) =
+        env.source_rows(txn, &frozen, source, config, inputs, sequence_currval)?;
+    let mut subq_eval = env.subqueries(txn, &program.captures, &frozen, config, inputs)?;
+    let mut churn = Vec::with_capacity(targets.len());
+    let mut total = DmlCounts {
+        affected: 0,
+        matched: 0,
+        changed: 0,
+    };
+    for target_plan in targets {
+        let CompiledJoinTarget {
+            target,
+            columns,
+            assignments,
+        } = target_plan;
+        let table = std::sync::Arc::clone(&target.table);
+        let changed: Vec<usize> = assignments.iter().map(|(index, _)| *index).collect();
+        let mut writer = TableWriter::compiled(env, target)?;
+        writer.defer_uniqueness(config.semantics().deferred_uniqueness);
+        writer.before_statement(txn, TriggerEvent::Update, &changed)?;
+        let mut processed: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        let mut consumed = vec![false; rows.len()];
+        let mut matched = 0u64;
+        let mut changed_rows = 0u64;
+        for row_index in 0..rows.len() {
+            if consumed[row_index] {
+                continue;
+            }
+            env.note_row(row_index);
+            if row_index.is_multiple_of(256) {
+                env.cancel.check()?;
+                if row_index != 0 {
+                    std::thread::yield_now();
+                }
+            }
+            let extracted =
+                extract_join_target_row(&rows[row_index], &columns, table.columns.len())?;
+            let Some(identity) = join_row_identity(&table, &extracted)? else {
+                consumed[row_index] = true;
+                continue;
+            };
+            if !processed.insert(identity.clone()) {
+                consumed[row_index] = true;
+                continue;
+            }
+            let Some(partition) =
+                existing_row_partition(txn, catalog, &table, &extracted)?
+            else {
+                consumed[row_index] = true;
+                continue;
+            };
+            writer.lock_existing(txn, env, partition, &identity, &extracted)?;
+            let Some(old_values) =
+                writer.current_image(txn, partition, &identity, extracted)?
+            else {
+                consumed[row_index] = true;
+                continue;
+            };
+            let mut eval_values = rows[row_index].values.clone();
+            set_join_target_columns(&mut eval_values, &columns, &old_values)?;
+            let mut eval_row = Row::new(eval_values);
+            let mut new_values = old_values.clone();
+            let exprs: Vec<BoundExpr> = assignments.iter().map(|(_, expr)| expr.clone()).collect();
+            let materialized = trixdb_executor::seqproj::allocate_for_row_exprs(
+                env.storage,
+                catalog,
+                &exprs,
+                sequence_currval,
+            )?;
+            for ((column_idx, _), expr) in assignments.iter().zip(&materialized) {
+                let value = match &mut subq_eval {
+                    Some(eval) => eval.eval(txn, expr, &eval_row)?,
+                    None => expr.eval(&eval_row)?,
+                };
+                let data_type = &table.columns[*column_idx].data_type;
+                let value = localize(value, data_type, config.time_zone_minutes())?;
+                let coerced = coerce_column(value, &table.columns[*column_idx], env.mysql())?;
+                new_values[*column_idx] = coerced.clone();
+                eval_row.values[columns[*column_idx]] = coerced;
+            }
+            if new_values != old_values
+                && let Some(mysql) = env.mysql()
+            {
+                let now = mysql.to_local(mysql.clock);
+                for (idx, column) in table.columns.iter().enumerate() {
+                    if changed.contains(&idx) {
+                        continue;
+                    }
+                    let updating = catalog
+                        .column_extras(table.id, &column.name)
+                        .is_some_and(|extra| extra.on_update_now);
+                    if !updating {
+                        continue;
+                    }
+                    let value = localize(
+                        Value::Timestamp(now),
+                        &column.data_type,
+                        config.time_zone_minutes(),
+                    )?;
+                    new_values[idx] = coerce_column(value, column, Some(mysql))?;
+                }
+            }
+            if let Some(mysql) = env.mysql() {
+                relax_mysql_nulls(&table, &mut new_values, mysql)?;
+            }
+            writer.observe_sequences(sequence_currval);
+            // Every source row carrying this target identity, including
+            // duplicate join matches, is consumed and sees the new image.
+            let mut matching_rows = Vec::new();
+            for (other_index, row) in rows.iter().enumerate() {
+                let current = extract_join_target_row(row, &columns, table.columns.len())?;
+                if join_row_identity(&table, &current)? == Some(identity.clone()) {
+                    matching_rows.push(other_index);
+                }
+            }
+            let row_frame = program.ignore.then(|| txn.push_statement_frame());
+            let updated = writer.update(
+                txn,
+                env,
+                partition,
+                &identity,
+                &old_values,
+                new_values,
+                &changed,
+            );
+            let stored = match updated {
+                Ok(stored) => {
+                    if let Some(token) = row_frame {
+                        txn.commit_statement_frame(token)?;
+                    }
+                    stored
+                }
+                Err(error) => {
+                    if let Some(token) = row_frame {
+                        txn.rollback_statement_frame(token)?;
+                    }
+                    consumed[row_index] = true;
+                    if program.ignore && ignorable_ignored_row_error(&error) {
+                        note_ignored_row_error(env, &error);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            // The joined source rows are one statement-start image: later
+            // targets and duplicate join matches observe this row's new
+            // values, while this target updates each identity once.
+            for duplicate_index in matching_rows {
+                consumed[duplicate_index] = true;
+                set_join_target_columns(
+                    &mut rows[duplicate_index].values,
+                    &columns,
+                    &stored,
+                )?;
+            }
+            matched += 1;
+            if stored != old_values {
+                changed_rows += 1;
+            }
+        }
+        env.clear_row();
+        writer.finish(txn, env)?;
+        writer.after_statement(txn, TriggerEvent::Update, &changed)?;
+        let affected = if config.semantics().counts_changed_rows {
+            changed_rows
+        } else {
+            matched
+        };
+        total.affected += affected;
+        total.matched += matched;
+        total.changed += changed_rows;
+        churn.push((table.id, affected));
+    }
+    Ok((churn, total))
+}
+
+fn delete_join_tracked(
+    txn: &mut Transaction,
+    env: &WriteEnv<'_>,
+    config: &dyn BindConfig,
+    inputs: BindInputs<'_>,
+    source: &SourceQuery,
+    targets: Vec<CompiledJoinTarget>,
+) -> Result<(Vec<(u32, u64)>, DmlCounts), DbError> {
+    let catalog = env.catalog;
+    let frozen = std::sync::Arc::new(FrozenReadView::capture(txn));
+    let mut sequences = trixdb_executor::seqproj::SequenceCurrval::new();
+    let (_headings, rows) =
+        env.source_rows(txn, &frozen, source, config, inputs, &mut sequences)?;
+    let mut churn = Vec::with_capacity(targets.len());
+    let mut total = 0u64;
+    for target_plan in targets {
+        let CompiledJoinTarget {
+            target, columns, ..
+        } = target_plan;
+        let table = std::sync::Arc::clone(&target.table);
+        let mut writer = TableWriter::compiled(env, target)?;
+        writer.defer_uniqueness(config.semantics().deferred_uniqueness);
+        writer.before_statement(txn, TriggerEvent::Delete, &[])?;
+        let mut processed: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        let mut affected = 0u64;
+        for (row_index, row) in rows.iter().enumerate() {
+            env.note_row(row_index);
+            if row_index.is_multiple_of(256) {
+                env.cancel.check()?;
+            }
+            let extracted =
+                extract_join_target_row(row, &columns, table.columns.len())?;
+            let Some(identity) = join_row_identity(&table, &extracted)? else {
+                continue;
+            };
+            if !processed.insert(identity.clone()) {
+                continue;
+            }
+            let Some(partition) =
+                existing_row_partition(txn, catalog, &table, &extracted)?
+            else {
+                continue;
+            };
+            writer.lock_existing(txn, env, partition, &identity, &extracted)?;
+            let Some(old_values) =
+                writer.current_image(txn, partition, &identity, extracted)?
+            else {
+                continue;
+            };
+            writer.delete(txn, partition, identity, &old_values)?;
+            affected += 1;
+        }
+        env.clear_row();
+        writer.finish(txn, env)?;
+        writer.after_statement(txn, TriggerEvent::Delete, &[])?;
+        total += affected;
+        churn.push((table.id, affected));
+    }
     Ok((
-        writer.table().id,
+        churn,
         DmlCounts {
-            affected,
-            matched: affected,
-            changed: affected,
+            affected: total,
+            matched: total,
+            changed: total,
         },
     ))
 }

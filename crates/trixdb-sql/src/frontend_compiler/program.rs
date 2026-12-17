@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use sqlparser::ast::Query;
+use sqlparser::ast::{Query, TableWithJoins};
 use trixdb_compiler_port::Frame;
 use trixdb_core::{ColumnMeta, DbError, Value};
 use trixdb_executor::PlannedQuery;
@@ -66,6 +66,22 @@ impl QueryProgram {
         usage: &QueryColumnUsage,
     ) -> Result<Option<Self>, DbError> {
         let logical = bind::bind_query_template(query, ctx, usage)?;
+        Ok(logical.map(|logical| Self {
+            catalog_generation: ctx.catalog.generation(),
+            logical: simplify::optimize_logical(logical),
+            compiled: Mutex::new(None),
+        }))
+    }
+
+    /// Compile the joined row source of a multi-table write, keeping parameter
+    /// and session slots deferred until each execution.
+    pub(crate) fn compile_write_source(
+        from: &[TableWithJoins],
+        selection: Option<&sqlparser::ast::Expr>,
+        ctx: &ReadContext<'_, '_>,
+        usage: &QueryColumnUsage,
+    ) -> Result<Option<Self>, DbError> {
+        let logical = bind::bind_write_source(from, selection, ctx, usage, true)?;
         Ok(logical.map(|logical| Self {
             catalog_generation: ctx.catalog.generation(),
             logical: simplify::optimize_logical(logical),

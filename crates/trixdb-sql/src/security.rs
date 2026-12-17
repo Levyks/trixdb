@@ -5,8 +5,8 @@
 //! engine decides each of them against the grants current on that cut.
 
 use sqlparser::ast::{
-    CreateTableLikeKind, FromTable, MergeAction, ObjectName, ObjectType, Statement, TableFactor,
-    TableObject, Visit,
+    AssignmentTarget, CreateTableLikeKind, FromTable, MergeAction, ObjectName, ObjectType,
+    Statement, TableFactor, TableObject, TableWithJoins, Visit,
 };
 use trixdb_catalog::{CatalogState, ProgramUnitKind, ViewDef};
 use trixdb_compiler_port::{AccessPlan, AccessRequirement, ViewAccess};
@@ -19,7 +19,7 @@ pub use trixdb_catalog::{
 };
 pub use trixdb_engine::access::{Access, CatalogPrivileges, Subject};
 
-use crate::dialect::{BindConfig, creation_binding};
+use crate::dialect::{BindConfig, BindConfigExt as _, creation_binding};
 use crate::names;
 use crate::parser::{ParsedStatement, StatementExtension};
 
@@ -162,6 +162,211 @@ impl Plan<'_> {
         Ok(())
     }
 
+    /// A write whose targets are resolved by alias from joined table
+    /// references: every target object needs `action`, other referenced objects
+    /// need `SELECT`.
+    fn write_targets(
+        &mut self,
+        statement: &Statement,
+        targets: &std::collections::HashSet<(String, String)>,
+        action: Action,
+        returning: bool,
+    ) -> Result<(), DbError> {
+        let mut named = names::relations(statement, self.config)
+            .iter()
+            .map(|name| names::resolved(name, self.config, self.catalog))
+            .collect::<Result<Vec<_>, _>>()?;
+        if named.iter().any(|target| targets.contains(target)) {
+            for source in named.drain(..) {
+                if targets.contains(&source) {
+                    self.relation_at(source, action);
+                } else {
+                    self.relation_at(source, Action::Select);
+                }
+            }
+        } else {
+            for target in targets {
+                self.relation_at(target.clone(), action);
+            }
+            for source in named {
+                self.relation_at(source, Action::Select);
+            }
+        }
+        for (schema, name) in names::sequences(statement, self.config) {
+            let (schema, name) = self.catalog.resolve_object_name(&schema, &name);
+            self.require(AccessRequirement::Sequence { schema, name });
+        }
+        for (owner, unit) in called_units(statement, self.catalog, self.config) {
+            self.require(AccessRequirement::Execute { owner, unit });
+        }
+        if returning {
+            for target in targets {
+                self.relation_at(target.clone(), Action::Select);
+            }
+        }
+        Ok(())
+    }
+
+    fn table_factor_key(
+        &self,
+        factor: &TableFactor,
+    ) -> Option<(String, ObjectName)> {
+        let TableFactor::Table { name, alias, .. } = factor else {
+            return None;
+        };
+        let parts = self.config.object_name_parts(name).ok()?;
+        let (_, table_name) = self.config.resolve_schema_name(&parts);
+        let qualifier = alias
+            .as_ref()
+            .map(|alias| self.config.frontend().normalize_ident(&alias.name))
+            .unwrap_or(table_name);
+        Some((qualifier, name.clone()))
+    }
+
+    fn collect_join_factor_keys(
+        &self,
+        from: &[TableWithJoins],
+        keys: &mut Vec<(String, (String, String))>,
+    ) -> Result<(), DbError> {
+        for item in from {
+            let factors = std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation));
+            for factor in factors {
+                let Some((qualifier, name)) = self.table_factor_key(factor) else {
+                    continue;
+                };
+                let resolved = names::resolved(&name, self.config, self.catalog)?;
+                keys.push((qualifier, resolved));
+            }
+        }
+        Ok(())
+    }
+
+    fn relation_has_visible_column(
+        &self,
+        (schema, name): &(String, String),
+        column: &str,
+    ) -> bool {
+        if let Some(table) = self.catalog.table(schema, name) {
+            return table
+                .columns
+                .iter()
+                .any(|candidate| !candidate.hidden && candidate.name == column);
+        }
+        if let Some(view) = self.catalog.view(schema, name) {
+            return view
+                .columns
+                .iter()
+                .any(|candidate| candidate.name == column);
+        }
+        false
+    }
+
+    fn update_targets(
+        &self,
+        update: &sqlparser::ast::Update,
+    ) -> Result<Option<std::collections::HashSet<(String, String)>>, DbError> {
+        let mut factors = Vec::new();
+        self.collect_join_factor_keys(
+            std::slice::from_ref(&update.table),
+            &mut factors,
+        )?;
+        let mut targets = std::collections::HashSet::new();
+        for assignment in &update.assignments {
+            let AssignmentTarget::ColumnName(object) = &assignment.target else {
+                continue;
+            };
+            let parts = self.config.object_name_parts(object)?;
+            let Some(column) = parts.last() else {
+                continue;
+            };
+            if parts.len() >= 2 {
+                let qualifier = &parts[parts.len() - 2];
+                if let Some((_, resolved)) =
+                    factors.iter().find(|(alias, _)| alias == qualifier)
+                {
+                    targets.insert(resolved.clone());
+                }
+                continue;
+            }
+            let matching: Vec<_> = factors
+                .iter()
+                .filter(|(_, resolved)| self.relation_has_visible_column(resolved, column))
+                .map(|(_, resolved)| resolved.clone())
+                .collect();
+            if matching.is_empty() {
+                for (_, resolved) in &factors {
+                    targets.insert(resolved.clone());
+                }
+            } else {
+                targets.extend(matching);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(targets))
+    }
+
+    fn delete_targets(
+        &self,
+        delete: &sqlparser::ast::Delete,
+    ) -> Result<Option<std::collections::HashSet<(String, String)>>, DbError> {
+        let (from_tables, references): (&[TableWithJoins], &[TableWithJoins]) =
+            match (&delete.from, &delete.using) {
+                (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from), Some(using)) => {
+                    (from.as_slice(), using.as_slice())
+                }
+                (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from), None) => {
+                    (from.as_slice(), from.as_slice())
+                }
+            };
+        let mut factors = Vec::new();
+        self.collect_join_factor_keys(references, &mut factors)?;
+        let mut targets = std::collections::HashSet::new();
+        if !delete.tables.is_empty() {
+            for name in &delete.tables {
+                let mut object = name.clone();
+                if object
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|ident| ident.value == "*")
+                {
+                    object.0.pop();
+                }
+                let parts = self.config.object_name_parts(&object)?;
+                if let Some(target) = parts.last() {
+                    if let Some((_, resolved)) =
+                        factors.iter().find(|(alias, _)| alias == target)
+                    {
+                        targets.insert(resolved.clone());
+                    } else {
+                        targets.insert(names::resolved(&object, self.config, self.catalog)?);
+                    }
+                }
+            }
+        } else if delete.using.is_some() {
+            for item in from_tables {
+                let Some((qualifier, name)) = self.table_factor_key(&item.relation) else {
+                    continue;
+                };
+                let resolved = factors
+                    .iter()
+                    .find(|(alias, _)| *alias == qualifier)
+                    .map(|(_, resolved)| resolved.clone())
+                    .unwrap_or(names::resolved(&name, self.config, self.catalog)?);
+                targets.insert(resolved);
+            }
+        } else {
+            return Ok(None);
+        }
+        if targets.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(targets))
+        }
+    }
+
     fn create(
         &mut self,
         name: &ObjectName,
@@ -211,15 +416,32 @@ impl Plan<'_> {
                 self.write(statement, name, Action::Insert, insert.returning.is_some())?;
             }
             Statement::Update(update) => {
-                if let Some(name) = self.write_target(Some(&update.table.relation)) {
+                if !update.table.joins.is_empty()
+                    && let Some(targets) = self.update_targets(update)?
+                {
+                    self.write_targets(statement, &targets, Action::Update, update.returning.is_some())?;
+                } else if let Some(name) = self.write_target(Some(&update.table.relation)) {
                     self.write(statement, name, Action::Update, update.returning.is_some())?;
                 }
             }
             Statement::Delete(delete) => {
-                let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
-                    &delete.from;
-                if let Some(name) = self.write_target(tables.first().map(|table| &table.relation)) {
-                    self.write(statement, name, Action::Delete, delete.returning.is_some())?;
+                let multi = !delete.tables.is_empty()
+                    || delete.using.is_some()
+                    || match &delete.from {
+                        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
+                            tables.len() != 1 || !tables[0].joins.is_empty()
+                        }
+                    };
+                if multi && let Some(targets) = self.delete_targets(delete)? {
+                    self.write_targets(statement, &targets, Action::Delete, delete.returning.is_some())?;
+                } else {
+                    let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
+                        &delete.from;
+                    if let Some(name) =
+                        self.write_target(tables.first().map(|table| &table.relation))
+                    {
+                        self.write(statement, name, Action::Delete, delete.returning.is_some())?;
+                    }
                 }
             }
             Statement::Merge(merge) => {
