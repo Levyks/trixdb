@@ -9,6 +9,7 @@
 
 #![allow(clippy::result_large_err)]
 
+pub mod account;
 pub mod bind;
 pub mod bind_config;
 pub mod compiler;

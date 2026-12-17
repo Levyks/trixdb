@@ -1,5 +1,6 @@
 //! Direct and prepared statement execution paths.
 
+use crate::security::AccessRequire as _;
 use crate::dialect::BindConfig as _;
 use std::sync::Arc;
 

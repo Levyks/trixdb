@@ -10,6 +10,8 @@ pub use trixdb_ir as ir;
 pub use trixdb_ir::controls;
 pub use trixdb_rowstore::keyutil;
 
+pub mod access;
+pub mod account;
 pub mod auth;
 pub mod config;
 pub mod constraints;

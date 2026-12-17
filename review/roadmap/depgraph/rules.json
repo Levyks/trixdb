@@ -518,7 +518,9 @@
       "session": "engine",
       "transaction": "engine",
       "prepared": "engine",
-      "program": "engine"
+      "program": "engine",
+      "access": "engine",
+      "account": "engine"
     },
     "patterns": {
       "DbError::Oracle": [

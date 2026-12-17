@@ -2,6 +2,8 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use crate::security::AccessRequire as _;
+
 use super::*;
 use admission::Authorized;
 use admission::Permit;
@@ -1542,6 +1544,7 @@ impl SessionRuntime for Session {
             &issuer_config,
             subject,
             statement,
+            &crate::account::SqlAccountDropHost,
         ) {
             Ok(partitions) => partitions,
             Err(error) => {
