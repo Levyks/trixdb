@@ -12,7 +12,6 @@ use crate::ddl::create_index;
 use crate::ddl::create_sequence;
 use crate::ddl::create_view;
 use crate::ddl::drop_object;
-use crate::ddl::truncate_table_partitions;
 use crate::dialect::BindConfigExt as _;
 use crate::dml::delete_tracked;
 use crate::dml::insert_tracked;
@@ -4393,12 +4392,43 @@ impl SessionRuntime for Session {
                         "TRUNCATE supports exactly one plain table name".into(),
                     ));
                 }
-                let affected = truncate_table_partitions(
+                let table_name = &truncate.table_names[0].name;
+                let frontend = config.frontend();
+                let parts = frontend.object_name_parts(table_name)?;
+                let (schema, name) = frontend.resolve_schema_name(&parts, &config.schema);
+                let partitions = truncate
+                    .partitions
+                    .as_deref()
+                    .map(|exprs| {
+                        let mut selected = Vec::new();
+                        let mut seen = std::collections::HashSet::new();
+                        for expr in exprs {
+                            let partition = match expr {
+                                Expr::Identifier(ident) => {
+                                    crate::parser::normalize_ident(ident, config.dialect)
+                                }
+                                other => {
+                                    return Err(DbError::Unsupported(format!(
+                                        "partition name must be an identifier, got `{other}`"
+                                    )));
+                                }
+                            };
+                            if seen.insert(partition.clone()) {
+                                selected.push(partition);
+                            }
+                        }
+                        Ok::<_, DbError>(selected)
+                    })
+                    .transpose()?;
+                let command = trixdb_compiler_port::TruncateTable {
+                    schema,
+                    name,
+                    partitions,
+                };
+                let affected = trixdb_engine::command::execute_truncate(
                     txn,
                     catalog_state,
-                    config,
-                    &truncate.table_names[0].name,
-                    truncate.partitions.as_deref(),
+                    &command,
                 )?;
                 Ok((
                     StatementOutput::Done(DoneOutput::Affected(affected)),
@@ -4406,53 +4436,21 @@ impl SessionRuntime for Session {
                 ))
             }
             Statement::Analyze(analyze) => {
-                // ANALYZE gathers optimizer statistics. Statistics are cost
-                // inputs only â€” they never change query results â€” and this
-                // engine's planner does not consume them, so the statement
-                // is a semantic no-op here rather than invented data. The
-                // named table must still resolve, exactly like Oracle's
-                // ORA-00942 for a missing object; dictionary statistics
-                // columns honestly remain NULL.
                 let Some(table_name) = &analyze.table_name else {
                     return Err(DbError::Unsupported(
                         "ANALYZE without a table target is not supported".into(),
                     ));
                 };
-                let parts = &table_name.0;
-                let (schema, name) = match parts.as_slice() {
-                    [one] => {
-                        let ident = one.as_ident().ok_or_else(|| {
-                            DbError::Unsupported("dynamic ANALYZE table name".into())
-                        })?;
-                        (
-                            config.schema.clone(),
-                            crate::parser::normalize_ident(ident, config.dialect),
-                        )
-                    }
-                    [schema_part, name_part] => {
-                        let schema_ident = schema_part.as_ident().ok_or_else(|| {
-                            DbError::Unsupported("dynamic ANALYZE table name".into())
-                        })?;
-                        let name_ident = name_part.as_ident().ok_or_else(|| {
-                            DbError::Unsupported("dynamic ANALYZE table name".into())
-                        })?;
-                        (
-                            crate::parser::normalize_ident(schema_ident, config.dialect),
-                            crate::parser::normalize_ident(name_ident, config.dialect),
-                        )
-                    }
-                    _ => {
-                        return Err(DbError::Unsupported(
-                            "too many qualification parts in ANALYZE table name".into(),
-                        ));
-                    }
-                };
-                let Some(table) = catalog_state.table(&schema, &name) else {
-                    return Err(DbError::TableNotFound(format!("{schema}.{name}")));
-                };
-                let gathered =
-                    trixdb_executor::statistics::gather(txn, catalog_state, &table, &env.cancel)?;
-                catalog_state.statistics().publish(table.id, gathered);
+                let frontend = config.frontend();
+                let parts = frontend.object_name_parts(table_name)?;
+                let (schema, name) = frontend.resolve_schema_name(&parts, &config.schema);
+                let command = trixdb_compiler_port::AnalyzeTable { schema, name };
+                trixdb_engine::command::execute_analyze(
+                    txn,
+                    catalog_state,
+                    &env.cancel,
+                    &command,
+                )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }
             other => Err(DbError::Unsupported(format!(

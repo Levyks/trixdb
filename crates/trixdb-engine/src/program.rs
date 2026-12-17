@@ -160,6 +160,11 @@ impl SessionCore {
         self.repair_pending_statement(txn_manager)?;
         let query_program = match &program.command {
             Command::Query(program) => Arc::clone(program),
+            Command::Analyze(_) | Command::Truncate(_) => {
+                return Err(DbError::Unsupported(
+                    "compiled program execution expects a query command".into(),
+                ));
+            }
         };
         // Session restrictions are admitted before any transaction or effect.
         if self.read_only && program.effects.refused_by_read_only_session() {

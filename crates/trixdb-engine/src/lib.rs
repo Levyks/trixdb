@@ -13,6 +13,7 @@ pub use trixdb_rowstore::keyutil;
 pub mod access;
 pub mod account;
 pub mod auth;
+pub mod command;
 pub mod config;
 pub mod constraints;
 pub mod cursor;

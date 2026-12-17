@@ -8,8 +8,24 @@ use trixdb_core::Value;
 use crate::query::QueryProgram;
 
 /// The owned executable command an engine dispatches after compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzeTable {
+    pub schema: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncateTable {
+    pub schema: String,
+    pub name: String,
+    /// Selected partition names, or `None` for every partition.
+    pub partitions: Option<Vec<String>>,
+}
+
 pub enum Command {
     Query(Arc<dyn QueryProgram>),
+    Analyze(AnalyzeTable),
+    Truncate(TruncateTable),
 }
 
 impl std::fmt::Debug for Command {
@@ -19,6 +35,8 @@ impl std::fmt::Debug for Command {
                 .debug_struct("Query")
                 .field("output", &program.output_schema())
                 .finish(),
+            Self::Analyze(command) => f.debug_tuple("Analyze").field(command).finish(),
+            Self::Truncate(command) => f.debug_tuple("Truncate").field(command).finish(),
         }
     }
 }

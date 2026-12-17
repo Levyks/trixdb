@@ -150,6 +150,8 @@ impl<T: PreparedArtifacts> Prepared<T> {
             .collect::<Vec<_>>();
         let kind = match &program.command {
             trixdb_compiler_port::Command::Query(_) => StatementKind::Query,
+            trixdb_compiler_port::Command::Analyze(_) => StatementKind::Command,
+            trixdb_compiler_port::Command::Truncate(_) => StatementKind::Mutation,
         };
         let validity = program.validity.clone();
         let layout = program.layout.clone();

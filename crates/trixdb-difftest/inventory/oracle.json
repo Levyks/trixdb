@@ -8535,7 +8535,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/ddl.rs#truncate_table_partitions",
+          "ref": "crates/trixdb-engine/src/command.rs#execute_truncate",
           "note": "partition truncation"
         }
       ],
@@ -8569,7 +8569,7 @@
         },
         {
           "kind": "callsite",
-          "ref": "crates/trixdb-sql/src/ddl.rs#truncate_table_partitions",
+          "ref": "crates/trixdb-engine/src/command.rs#execute_truncate",
           "note": "partition truncation"
         }
       ],
@@ -15620,7 +15620,7 @@
     {
       "id": "source-0185-parser_branch",
       "kind": "parser_branch",
-      "ref": "crates/trixdb-sql/src/ddl.rs#truncate_table_partitions",
+      "ref": "crates/trixdb-engine/src/command.rs#execute_truncate",
       "entry_ids": [
         "OR18.partition_maintenance.11g",
         "OR18.partition_maintenance.23free"

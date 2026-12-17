@@ -520,7 +520,8 @@
       "prepared": "engine",
       "program": "engine",
       "access": "engine",
-      "account": "engine"
+      "account": "engine",
+      "command": "engine"
     },
     "patterns": {
       "DbError::Oracle": [
