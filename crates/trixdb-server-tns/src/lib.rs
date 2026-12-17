@@ -79,6 +79,8 @@ pub struct TnsOptions {
     /// Enforce a listener-level read-only boundary, rejecting DML, DDL, and
     /// account DDL with `ORA-01031`.
     pub read_only: bool,
+    /// Serve Oracle without TrixDB's extensions (`UUID` columns, `UUID_V7()`).
+    pub strict_vendor: bool,
     /// Optional Docker-style bootstrap admin `(user, password)`. Created with
     /// `DBA` privileges only if `user` does not yet exist in the catalog;
     /// existing users and rotated passwords are never overwritten.
@@ -104,6 +106,7 @@ impl Default for TnsOptions {
             db_unique_name: "TRIXDB".into(),
             service_name: "TRIXDB".into(),
             read_only: false,
+            strict_vendor: false,
             bootstrap_admin: None,
         }
     }
@@ -126,6 +129,7 @@ impl std::fmt::Debug for TnsOptions {
             .field("max_workers", &self.max_workers)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("read_only", &self.read_only)
+            .field("strict_vendor", &self.strict_vendor)
             .field(
                 "bootstrap_admin",
                 &self.bootstrap_admin.as_ref().map(|(user, _)| user),
@@ -453,6 +457,7 @@ pub async fn serve_with_listener_and_runtime<R: AsyncRuntime>(
     let factory = Arc::new(
         TrixdbBackendFactory::with_runtime(engine, runtime.clone())
             .read_only(options.read_only)
+            .strict_vendor(options.strict_vendor)
             .auth(options.auth)
             .limits(limits),
     );

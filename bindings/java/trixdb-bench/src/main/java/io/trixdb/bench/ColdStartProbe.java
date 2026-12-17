@@ -27,7 +27,7 @@ public final class ColdStartProbe {
         try (TrixDatabase db = TrixNative.openInMemory();
              TrixSession session = db.connect(new SessionOptions(
                      SqlDialect.MY_SQL, Optional.empty(), Optional.empty(),
-                     Optional.of(true), false, Optional.empty(), Optional.empty()))) {
+                     Optional.of(true), false, Optional.empty(), Optional.empty(), false))) {
             long opened = System.nanoTime();
             TrixExecution ddl = session.execute("CREATE TABLE probe(id BIGINT PRIMARY KEY, v VARCHAR(32))", List.of());
             ddl.close();

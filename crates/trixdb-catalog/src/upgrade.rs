@@ -18,10 +18,7 @@ pub struct FeatureBits(pub u64);
 impl FeatureBits {
     pub const TYPED_DOMAINS: u64 = 1 << 0;
     pub const DEFINITION_CONTEXTS: u64 = 1 << 1;
-    /// UUID row payloads and ordered keys use sixteen bytes.
-    pub const NATIVE_UUID: u64 = 1 << 2;
-    pub const KNOWN_MASK: u64 =
-        Self::TYPED_DOMAINS | Self::DEFINITION_CONTEXTS | Self::NATIVE_UUID;
+    pub const KNOWN_MASK: u64 = Self::TYPED_DOMAINS | Self::DEFINITION_CONTEXTS;
 
     pub fn has_unknown_required(self) -> bool {
         (self.0 & !Self::KNOWN_MASK) != 0
@@ -128,21 +125,6 @@ pub fn stamp_header_in_txn(txn: &mut Transaction) -> Result<(), DbError> {
             0,
             vec![tag_registry::META_CATALOG_HEADER],
             CatalogHeader::default().encode(),
-        );
-    }
-    Ok(())
-}
-
-/// Mark a catalog that contains a native UUID column in the same commit as
-/// its table definition, so older binaries reject the changed key encoding.
-pub(crate) fn require_native_uuid(txn: &mut Transaction) -> Result<(), DbError> {
-    let mut header = check_header_in_txn(txn)?.unwrap_or_default();
-    if header.required.0 & FeatureBits::NATIVE_UUID == 0 {
-        header.required.0 |= FeatureBits::NATIVE_UUID;
-        txn.put(
-            0,
-            vec![tag_registry::META_CATALOG_HEADER],
-            header.encode(),
         );
     }
     Ok(())
@@ -565,6 +547,11 @@ pub mod tag_registry {
             tag: 5,
             name: "owner_id",
             note: "u64 principal id; absent = none",
+        },
+        TagDoc {
+            tag: 6,
+            name: "strict_vendor",
+            note: "byte 1; absent = false",
         },
     ];
 

@@ -32,7 +32,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
-use trixdb_catalog::{Action, CatalogState, CreationContext, ObjectClass, ObjectRef, PrincipalKind};
+use trixdb_catalog::{DefinitionLanguage, Action, CatalogState, CreationContext, ObjectClass, ObjectRef, PrincipalKind};
 use trixdb_compiler_port::procedure::{OutputBuffer, UnitIdentity};
 use trixdb_compiler_port::{
     AccessPlan, AccessRequirement, BindConfig, Compiler, DefinitionNotes, Effects,
@@ -93,23 +93,24 @@ const MAX_VIEW_NESTING: usize = 32;
 /// where its names resolve. Restored on every exit; nothing else is switched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameScope {
-    dialect: Dialect,
-    empty_string_as_null: bool,
+    language: DefinitionLanguage,
     schema: String,
 }
 
 impl NameScope {
     pub fn of(config: &LanguageState) -> Self {
         Self {
-            dialect: config.dialect,
-            empty_string_as_null: config.empty_string_as_null,
+            language: DefinitionLanguage {
+                dialect: config.dialect,
+                empty_string_as_null: config.empty_string_as_null,
+                strict_vendor: config.strict_vendor,
+            },
             schema: config.schema.clone(),
         }
     }
 
     pub fn apply(self, config: &mut LanguageState) {
-        config.dialect = self.dialect;
-        config.empty_string_as_null = self.empty_string_as_null;
+        config.set_definition_language(self.language);
         config.schema = self.schema;
     }
 }
@@ -127,8 +128,8 @@ pub struct EffectiveRights {
     pub read_only: bool,
     /// The open transaction is `READ ONLY`.
     pub txn_read_only: bool,
-    /// Creation language and empty-string rule of the running stored unit.
-    language: Option<(Dialect, bool)>,
+    /// Creation language of the running stored unit.
+    language: Option<DefinitionLanguage>,
     /// Stored units entered to reach this frame.
     units: u32,
     /// Stored functions entered from SQL to reach this frame.
@@ -169,7 +170,7 @@ impl EffectiveRights {
 
     /// The same rights running text written in the language of `creation`.
     pub fn with_language(mut self, creation: &CreationContext) -> Self {
-        self.language = Some((creation.dialect, creation.empty_string_as_null));
+        self.language = Some(creation.language());
         self
     }
 
@@ -188,9 +189,8 @@ impl EffectiveRights {
     /// how stored text parses and where its names resolve.
     pub fn scope_change(&self, config: &LanguageState) -> Option<NameScope> {
         let mut scope = NameScope::of(config);
-        if let Some((dialect, empty_string_as_null)) = self.language {
-            scope.dialect = dialect;
-            scope.empty_string_as_null = empty_string_as_null;
+        if let Some(language) = self.language {
+            scope.language = language;
         }
         if let Some(schema) = self.frame_schema() {
             scope.schema = schema.to_string();
@@ -213,11 +213,7 @@ impl EffectiveRights {
 
     /// [`Self::scoped_config`] for a host that holds only the binding contract.
     pub fn scoped_dyn(&self, config: &dyn BindConfig) -> Arc<dyn BindConfig> {
-        let (dialect, empty) = match self.language {
-            Some((dialect, empty)) => (Some(dialect), Some(empty)),
-            None => (None, None),
-        };
-        config.scoped_config(dialect, empty, self.frame_schema())
+        config.scoped_config(self.language, self.frame_schema())
     }
 
     /// Whether privileges are checked at all.

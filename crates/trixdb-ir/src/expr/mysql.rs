@@ -263,7 +263,7 @@ pub(super) fn eval(
                 .ok_or_else(out_of_range)?,
         ),
         MySqlFunc::Basic(_) => unreachable!("handled above"),
-        MySqlFunc::Uuid => Value::Varchar(uuid_text(&random_uuid())),
+        MySqlFunc::Uuid => Value::Varchar(version_one_uuid().to_string()),
         MySqlFunc::UuidToBin => {
             let bytes = uuid_bytes(&value_to_display_string(&values[0]))?;
             Value::Bytes(if swap(1)? {
@@ -290,31 +290,17 @@ pub(super) fn eval(
     })
 }
 
-/// A version 4 UUID. The generator mixes a per-process randomized hasher
-/// seed with a monotonic counter and the UTC clock, keeping the IR crate free
-/// of a runtime/OS entropy crate in the wasm memory build.
-pub(super) fn random_uuid() -> [u8; 16] {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = trixdb_core::datetime::now_micros().max(0) as u64;
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u64(sequence);
-    hasher.write_u64(nanos);
-    let mut state = hasher.finish();
-    let mut bytes = [0u8; 16];
-    let (chunks, _) = bytes.as_chunks_mut::<8>();
-    for chunk in chunks {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        *chunk = z.to_le_bytes();
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    bytes
+/// `UUID()`: a version 1 value, as MySQL generates. Like MySQL without a
+/// readable network address, the node is random for the process, marked
+/// multicast so that it can never equal a real one (RFC 9562, 6.10).
+fn version_one_uuid() -> trixdb_core::Uuid {
+    static NODE: std::sync::OnceLock<[u8; 6]> = std::sync::OnceLock::new();
+    let node = NODE.get_or_init(|| {
+        let random = trixdb_core::Uuid::new_v4().into_bytes();
+        let mut node = [0; 6];
+        node.copy_from_slice(&random[..6]);
+        node[0] |= 1;
+        node
+    });
+    trixdb_core::Uuid::now_v1(node)
 }

@@ -1235,13 +1235,11 @@ impl Catalog {
     /// Read the committed catalog contents from an open partition-zero
     /// snapshot into one immutable state.
     fn load_state_checked(txn: &Transaction, check_header: bool) -> Result<CatalogState, DbError> {
-        let native_uuid = if check_header {
-            crate::upgrade::check_header_in_txn(txn)?.is_some_and(|header| {
-                header.required.0 & crate::upgrade::FeatureBits::NATIVE_UUID != 0
-            })
-        } else {
-            false
-        };
+        if check_header {
+            // A newer major or minor version or an unknown required feature
+            // fails closed before any object is decoded.
+            crate::upgrade::check_header_in_txn(txn)?;
+        }
         // A store without the versioned header is the legacy v1 format:
         // its table records predate the trailing field 12 and decode as
         // definition version 0. New-format records require that field so a
@@ -1260,12 +1258,6 @@ impl Catalog {
                 crate::catalog_codec::decode_table(&value)
             }
             .map_err(|e| DbError::Storage(format!("corrupt table catalog entry: {e}")))?;
-            if check_header && !native_uuid && table_has_uuid(&table) {
-                return Err(DbError::Storage(format!(
-                    "table {}.{} uses legacy text UUID storage",
-                    table.schema, table.name
-                )));
-            }
             tables.insert((table.schema.clone(), table.name.clone()), Arc::new(table));
         }
         for (_, value) in scan_prefix(txn, 0, &[META_VIEW_CATALOG])? {
@@ -1504,18 +1496,8 @@ fn next_definition_version(version: u64) -> u64 {
     }
 }
 
-fn table_has_uuid(table: &TableDef) -> bool {
-    table
-        .columns
-        .iter()
-        .any(|column| column.data_type == DataType::Uuid)
-}
-
 pub fn persist_table(txn: &mut Transaction, table: &TableDef) -> Result<(), DbError> {
     crate::upgrade::stamp_header_in_txn(txn)?;
-    if table_has_uuid(table) {
-        crate::upgrade::require_native_uuid(txn)?;
-    }
     let mut record = table.clone();
     stamp_owner(txn, &record.schema, &mut record.creation)?;
     for column in &mut record.columns {

@@ -42,6 +42,7 @@ public final class TrixJdbcUrl {
     private final boolean autoCommit;
     private final boolean readOnly;
     private final Boolean emptyStringAsNull;
+    private final boolean strictVendor;
     private final boolean keepAlive;
     private final boolean immediateDurability;
     private final int fetchSize;
@@ -58,6 +59,7 @@ public final class TrixJdbcUrl {
             boolean autoCommit,
             boolean readOnly,
             Boolean emptyStringAsNull,
+            boolean strictVendor,
             boolean keepAlive,
             boolean immediateDurability,
             int fetchSize,
@@ -72,6 +74,7 @@ public final class TrixJdbcUrl {
         this.autoCommit = autoCommit;
         this.readOnly = readOnly;
         this.emptyStringAsNull = emptyStringAsNull;
+        this.strictVendor = strictVendor;
         this.keepAlive = keepAlive;
         this.immediateDurability = immediateDurability;
         this.fetchSize = fetchSize;
@@ -147,6 +150,7 @@ public final class TrixJdbcUrl {
         Boolean emptyStringAsNull = params.containsKey("emptystringasnull")
                 ? parseBool(params.get("emptystringasnull"), dialect == SqlDialect.ORACLE)
                 : null;
+        boolean strictVendor = parseBool(params.get("strictvendor"), false);
         boolean keepAlive = parseBool(params.get("keepalive"), false);
         boolean immediateDurability = parseDurability(params.get("durability"));
         int fetchSize = parsePositiveInt(params.get("fetchsize"), 512, "fetchSize");
@@ -162,6 +166,7 @@ public final class TrixJdbcUrl {
                 autoCommit,
                 readOnly,
                 emptyStringAsNull,
+                strictVendor,
                 keepAlive,
                 immediateDurability,
                 fetchSize,
@@ -234,6 +239,7 @@ public final class TrixJdbcUrl {
     public boolean autoCommit() { return autoCommit; }
     public boolean readOnly() { return readOnly; }
     public Boolean emptyStringAsNull() { return emptyStringAsNull; }
+    public boolean strictVendor() { return strictVendor; }
     public boolean keepAlive() { return keepAlive; }
     public boolean immediateDurability() { return immediateDurability; }
     public int fetchSize() { return fetchSize; }
@@ -247,6 +253,7 @@ public final class TrixJdbcUrl {
                 Optional.of(autoCommit),
                 readOnly,
                 Optional.ofNullable(emptyStringAsNull),
-                Optional.empty());
+                Optional.empty(),
+                strictVendor);
     }
 }

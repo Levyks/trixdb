@@ -1242,6 +1242,9 @@ fn encode_creation(creation: &crate::creation::CreationContext) -> Vec<u8> {
     if creation.owner_id != 0 {
         w.u64f(5, creation.owner_id);
     }
+    if creation.strict_vendor {
+        w.raw(6, &[1]);
+    }
     w.out
 }
 
@@ -1276,7 +1279,7 @@ fn decode_bind_settings(data: &[u8]) -> Result<crate::creation::BindSettings, Db
 
 fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6])?;
     let dialect = match r.required(1)? {
         [1] => trixdb_core::Dialect::Oracle,
         [2] => trixdb_core::Dialect::MySql,
@@ -1296,7 +1299,13 @@ fn decode_creation(data: &[u8]) -> Result<crate::creation::CreationContext, DbEr
         None => crate::creation::BindSettings::default(),
         Some(payload) => decode_bind_settings(payload)?,
     };
+    let strict_vendor = match r.fields.get(&6).map(|payload| &**payload) {
+        None => false,
+        Some([1]) => true,
+        Some(_) => return Err(corrupt("malformed strict vendor byte")),
+    };
     Ok(crate::creation::CreationContext {
+        strict_vendor,
         dialect,
         schema: r.strf(2)?,
         empty_string_as_null,

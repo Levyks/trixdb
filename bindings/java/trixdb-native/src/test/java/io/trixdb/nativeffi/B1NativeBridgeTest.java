@@ -27,7 +27,8 @@ class B1NativeBridgeTest {
                 Optional.of(false),
                 false,
                 Optional.empty(),
-                Optional.empty()
+                Optional.empty(),
+                false
         );
     }
 

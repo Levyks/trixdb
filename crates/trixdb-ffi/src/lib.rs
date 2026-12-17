@@ -1040,6 +1040,7 @@ mod tests {
             read_only: false,
             empty_string_as_null: None,
             operator_budget_bytes: None,
+            strict_vendor: false,
         }
     }
 

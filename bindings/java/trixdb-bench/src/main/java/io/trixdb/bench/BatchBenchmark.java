@@ -74,7 +74,7 @@ public final class BatchBenchmark {
         try (TrixDatabase db = TrixNative.openInMemory();
              TrixSession session = db.connect(new SessionOptions(
                      SqlDialect.MY_SQL, Optional.empty(), Optional.empty(),
-                     Optional.of(true), false, Optional.empty(), Optional.empty()))) {
+                     Optional.of(true), false, Optional.empty(), Optional.empty(), false))) {
             TrixExecution ddl = session.execute(
                     "CREATE TABLE batch_bench(id BIGINT PRIMARY KEY, label VARCHAR(32))", List.of());
             ddl.close();

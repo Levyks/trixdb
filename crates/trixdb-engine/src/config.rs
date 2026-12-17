@@ -24,6 +24,7 @@ impl CreationContextExt for CreationContext {
             dialect: config.dialect,
             schema: config.schema.clone(),
             empty_string_as_null: config.empty_string_as_null,
+            strict_vendor: config.strict_vendor,
             settings: trixdb_catalog::BindSettings {
                 date_format: config.date_format.clone(),
                 timestamp_format: config.timestamp_format.clone(),
@@ -43,7 +44,7 @@ impl CreationContextExt for CreationContext {
             empty_string_as_null: self.empty_string_as_null,
             autocommit: false,
             read_only: false,
-            strict_vendor: false,
+            strict_vendor: self.strict_vendor,
             operator_budget_bytes: 1 << 30,
             spill: None,
         });
@@ -263,9 +264,8 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
         creation: &trixdb_catalog::CreationContext,
     ) -> std::sync::Arc<dyn trixdb_compiler_port::BindConfig> {
         let mut state = self.clone();
-        state.dialect = creation.dialect;
+        state.set_definition_language(creation.language());
         state.schema = creation.schema.clone();
-        state.empty_string_as_null = creation.empty_string_as_null;
         state.autocommit = false;
         state.last_insert_id = 0;
         state.row_count = -1;
@@ -280,31 +280,7 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
         &self,
         creation: &trixdb_catalog::CreationContext,
     ) -> std::sync::Arc<dyn trixdb_compiler_port::BindConfig> {
-        let mut state = LanguageState::from_config(&SessionConfig {
-            dialect: creation.dialect,
-            schema: creation.schema.clone(),
-            user: creation.schema.clone(),
-            empty_string_as_null: creation.empty_string_as_null,
-            autocommit: false,
-            read_only: false,
-            strict_vendor: false,
-            operator_budget_bytes: 1 << 30,
-            spill: None,
-        });
-        state.date_format = creation.settings.date_format.clone();
-        state.timestamp_format = creation.settings.timestamp_format.clone();
-        state.time_zone_minutes = creation.settings.time_zone_minutes;
-        state.time_zone_region = creation.settings.time_zone_region.clone();
-        state.user = self.user.clone();
-        state.user_id = self.user_id;
-        state.date_format = self.date_format.clone();
-        state.timestamp_format = self.timestamp_format.clone();
-        state.time_zone_minutes = self.time_zone_minutes;
-        state.time_zone_region = self.time_zone_region.clone();
-        state.display_params = self.display_params.clone();
-        state.user_variables = self.user_variables.clone();
-        state.system_variables = self.system_variables.clone();
-        std::sync::Arc::new(state)
+        std::sync::Arc::new(creation.caller_binding_config(self))
     }
 
     fn with_dialect(
@@ -318,16 +294,12 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
 
     fn scoped_config(
         &self,
-        dialect: Option<Dialect>,
-        empty_string_as_null: Option<bool>,
+        language: Option<trixdb_catalog::DefinitionLanguage>,
         schema: Option<&str>,
     ) -> std::sync::Arc<dyn trixdb_compiler_port::BindConfig> {
         let mut state = self.clone();
-        if let Some(dialect) = dialect {
-            state.dialect = dialect;
-        }
-        if let Some(empty) = empty_string_as_null {
-            state.empty_string_as_null = empty;
+        if let Some(language) = language {
+            state.set_definition_language(language);
         }
         if let Some(schema) = schema {
             state.schema = schema.to_string();
@@ -337,6 +309,12 @@ impl trixdb_compiler_port::BindConfig for LanguageState {
 }
 
 impl LanguageState {
+    pub(crate) fn set_definition_language(&mut self, language: trixdb_catalog::DefinitionLanguage) {
+        self.dialect = language.dialect;
+        self.empty_string_as_null = language.empty_string_as_null;
+        self.strict_vendor = language.strict_vendor;
+    }
+
     /// One statement-boundary snapshot of dynamic session values. Prepared
     /// instantiation and nested trigger statements both call this so `USER`,
     /// `LAST_INSERT_ID` and the statement clock do not move mid-statement.

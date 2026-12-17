@@ -42,6 +42,10 @@ impl BindConfig for CreationBinding {
         self.context.dialect
     }
 
+    fn strict_vendor(&self) -> bool {
+        self.context.strict_vendor
+    }
+
     fn semantics(&self) -> DialectSemantics {
         semantics_for(self.context.dialect)
     }
@@ -176,18 +180,16 @@ impl BindConfig for CreationBinding {
 
     fn view_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig> {
         let mut binding = self.clone();
-        binding.context.dialect = creation.dialect;
+        binding.context.set_language(creation.language());
         binding.context.schema = creation.schema.clone();
-        binding.context.empty_string_as_null = creation.empty_string_as_null;
         binding.context.owner_id = creation.owner_id;
         Arc::new(binding)
     }
 
     fn caller_binding(&self, creation: &trixdb_catalog::CreationContext) -> Arc<dyn BindConfig> {
         let mut binding = self.clone();
-        binding.context.dialect = creation.dialect;
+        binding.context.set_language(creation.language());
         binding.context.schema = creation.schema.clone();
-        binding.context.empty_string_as_null = creation.empty_string_as_null;
         binding.context.settings.date_format = self.context.settings.date_format.clone();
         binding.context.settings.timestamp_format = self.context.settings.timestamp_format.clone();
         binding.context.settings.time_zone_minutes = self.context.settings.time_zone_minutes;
@@ -203,16 +205,12 @@ impl BindConfig for CreationBinding {
 
     fn scoped_config(
         &self,
-        dialect: Option<Dialect>,
-        empty_string_as_null: Option<bool>,
+        language: Option<trixdb_catalog::DefinitionLanguage>,
         schema: Option<&str>,
     ) -> Arc<dyn BindConfig> {
         let mut binding = self.clone();
-        if let Some(dialect) = dialect {
-            binding.context.dialect = dialect;
-        }
-        if let Some(empty) = empty_string_as_null {
-            binding.context.empty_string_as_null = empty;
+        if let Some(language) = language {
+            binding.context.set_language(language);
         }
         if let Some(schema) = schema {
             binding.context.schema = schema.to_string();

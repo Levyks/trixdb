@@ -42,6 +42,8 @@ pub struct SessionOptions {
     pub read_only: bool,
     pub empty_string_as_null: Option<bool>,
     pub operator_budget_bytes: Option<u64>,
+    /// Hide TrixDB's extensions to the vendor language.
+    pub strict_vendor: bool,
 }
 
 impl SessionOptions {
@@ -60,6 +62,7 @@ impl SessionOptions {
             config.autocommit = autocommit;
         }
         config.read_only = self.read_only;
+        config.strict_vendor = self.strict_vendor;
         if let Some(empty_as_null) = self.empty_string_as_null {
             config.empty_string_as_null = empty_as_null;
         }

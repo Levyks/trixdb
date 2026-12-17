@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Shared values, exact numeric and temporal types, domains, and structured errors for TrixDB"
 
 [dependencies]
-uuid = { version = "1", default-features = false, features = ["std", "v4", "v7", "js"] }
+uuid = { version = "1", default-features = false, features = ["std", "v1", "v4", "v7", "js"] }
 serde.workspace = true
 thiserror.workspace = true
 chrono.workspace = true

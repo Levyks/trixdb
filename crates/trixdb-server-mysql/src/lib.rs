@@ -63,6 +63,8 @@ pub struct MysqlOptions {
     pub server_version: String,
     /// Reject statements that change data or schema with error 1290.
     pub read_only: bool,
+    /// Serve MySQL without TrixDB's extensions (`UUID` columns, `UUID_V7()`).
+    pub strict_vendor: bool,
     /// Maximum concurrent connections (bounded by default — G20.A).
     pub max_sessions: Option<usize>,
     /// Maximum open prepared statements per connection (G20.A).
@@ -102,6 +104,7 @@ impl Default for MysqlOptions {
             auth: trixdb_sql::ListenerAuth::CatalogOnly,
             server_version: "8.4.0-trixdb".into(),
             read_only: false,
+            strict_vendor: false,
             max_sessions: Some(256),
             max_statements_per_conn: 1024,
             max_statement_bytes: 16 * 1024 * 1024,
@@ -125,6 +128,7 @@ impl std::fmt::Debug for MysqlOptions {
             .field("auth", &self.auth)
             .field("server_version", &self.server_version)
             .field("read_only", &self.read_only)
+            .field("strict_vendor", &self.strict_vendor)
             .field("max_sessions", &self.max_sessions)
             .field("max_statements_per_conn", &self.max_statements_per_conn)
             .field("max_statement_bytes", &self.max_statement_bytes)

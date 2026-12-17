@@ -40,7 +40,7 @@ pub(super) fn eval(
     // LNNVL and NANVL inspect NULL or unknown inputs themselves.
     match func {
         OracleFunc::SysGuid => {
-            return Ok(Value::Bytes(super::mysql::random_uuid().to_vec()));
+            return Ok(Value::Bytes(trixdb_core::Uuid::new_v4().as_bytes().to_vec()));
         }
         OracleFunc::Lnnvl => return Ok(Value::Bool(values[0].truthy() != Some(true))),
         OracleFunc::RowidEnc => return rowid_encode(&values),

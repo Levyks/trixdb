@@ -56,6 +56,10 @@ pub struct CreationContext {
     pub dialect: Dialect,
     pub schema: String,
     pub empty_string_as_null: bool,
+    /// The text was written by a session without TrixDB's extensions, so it
+    /// has none either, whoever uses the object.
+    #[serde(default)]
+    pub strict_vendor: bool,
     /// Creation-captured binding settings (G13.A). Older catalog objects
     /// without the field decode to defaults.
     #[serde(default)]
@@ -80,9 +84,35 @@ impl CreationContext {
             dialect,
             schema: schema.into(),
             empty_string_as_null,
+            strict_vendor: false,
             settings: BindSettings::default(),
             owner_id: 0,
         }
+    }
+}
+
+/// How stored text is read: the part of a [`CreationContext`] that replaces
+/// the caller's own settings while the text runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefinitionLanguage {
+    pub dialect: Dialect,
+    pub empty_string_as_null: bool,
+    pub strict_vendor: bool,
+}
+
+impl CreationContext {
+    pub fn language(&self) -> DefinitionLanguage {
+        DefinitionLanguage {
+            dialect: self.dialect,
+            empty_string_as_null: self.empty_string_as_null,
+            strict_vendor: self.strict_vendor,
+        }
+    }
+
+    pub fn set_language(&mut self, language: DefinitionLanguage) {
+        self.dialect = language.dialect;
+        self.empty_string_as_null = language.empty_string_as_null;
+        self.strict_vendor = language.strict_vendor;
     }
 }
 

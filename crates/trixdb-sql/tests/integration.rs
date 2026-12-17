@@ -114,6 +114,8 @@ mod leading_comments;
 mod lock_table;
 #[path = "suites/receipts.rs"]
 mod receipts;
+#[path = "suites/uuids.rs"]
+mod uuids;
 #[path = "suites/mysql_audit.rs"]
 mod mysql_audit;
 #[path = "suites/oracle_ddl_ext.rs"]

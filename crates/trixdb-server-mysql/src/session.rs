@@ -415,7 +415,10 @@ impl TrixdbShim {
         ))?;
         // The initial database is applied by `on_init` through `USE`, which
         // validates it; a refused name never becomes the session's schema.
-        let config = SessionConfig::mysql();
+        let config = SessionConfig {
+            strict_vendor: self.options.strict_vendor,
+            ..SessionConfig::mysql()
+        };
         // The identity the handshake verified, never a second lookup of the
         // user name: a catalog identity keeps its principal, a development
         // identity is refused once its name is a principal.

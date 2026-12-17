@@ -10,9 +10,8 @@ use trixdb_core::{DbError, Dialect, Value};
 /// of this contract.
 pub trait BindConfig: std::fmt::Debug + Send + Sync {
     fn dialect(&self) -> Dialect;
-    fn strict_vendor(&self) -> bool {
-        false
-    }
+    /// Whether TrixDB's extensions to the vendor language are hidden.
+    fn strict_vendor(&self) -> bool;
     fn semantics(&self) -> trixdb_ir::dialect::DialectSemantics;
     fn offset_at(&self, utc_micros: i64) -> i16;
     fn time_zone_minutes(&self) -> i16;
@@ -45,8 +44,7 @@ pub trait BindConfig: std::fmt::Debug + Send + Sync {
     fn with_dialect(&self, dialect: Dialect) -> Arc<dyn BindConfig>;
     fn scoped_config(
         &self,
-        dialect: Option<Dialect>,
-        empty_string_as_null: Option<bool>,
+        language: Option<trixdb_catalog::DefinitionLanguage>,
         schema: Option<&str>,
     ) -> Arc<dyn BindConfig>;
 }

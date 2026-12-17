@@ -147,7 +147,7 @@ public final class TransportBenchmark {
         try (TrixDatabase db = TrixNative.openInMemory();
              TrixSession session = db.connect(new SessionOptions(
                      SqlDialect.MY_SQL, Optional.empty(), Optional.empty(),
-                     Optional.of(true), false, Optional.empty(), Optional.empty()))) {
+                     Optional.of(true), false, Optional.empty(), Optional.empty(), false))) {
             TrixExecution ddl = session.execute(create, List.of());
             ddl.close();
             TrixPrepared ins = session.prepare(insert);
