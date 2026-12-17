@@ -22,10 +22,26 @@ pub struct TruncateTable {
     pub partitions: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSequence {
+    pub schema: String,
+    pub name: String,
+    pub if_not_exists: bool,
+    pub temporary: bool,
+    pub has_data_type: bool,
+    pub has_owned_by: bool,
+    pub start: i64,
+    pub increment: i64,
+    pub min_value: Option<i64>,
+    pub max_value: Option<i64>,
+    pub cycle: bool,
+}
+
 pub enum Command {
     Query(Arc<dyn QueryProgram>),
     Analyze(AnalyzeTable),
     Truncate(TruncateTable),
+    CreateSequence(CreateSequence),
 }
 
 impl std::fmt::Debug for Command {
@@ -37,6 +53,9 @@ impl std::fmt::Debug for Command {
                 .finish(),
             Self::Analyze(command) => f.debug_tuple("Analyze").field(command).finish(),
             Self::Truncate(command) => f.debug_tuple("Truncate").field(command).finish(),
+            Self::CreateSequence(command) => {
+                f.debug_tuple("CreateSequence").field(command).finish()
+            }
         }
     }
 }

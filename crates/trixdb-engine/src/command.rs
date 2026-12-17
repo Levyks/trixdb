@@ -2,14 +2,16 @@
 //! SQL frontend.
 
 use trixdb_catalog::CatalogState;
-use trixdb_core::{DbError, PartitionMeta, ReferencedTarget};
+use trixdb_core::{DbError, PartitionMeta, ReferencedTarget, SequenceFault};
 use trixdb_storage::key_codec::table_range;
 use trixdb_storage::{Transaction, key_codec};
 use trixdb_executor::remove_visible_row as delete_row_and_indexes;
 
-use crate::catalog::scan_partitions;
+use crate::catalog::{
+    allocate_counter_range, ensure_namespace_in_txn, persist_sequence, scan_partitions, SequenceDef,
+};
 use crate::constraints::referencing;
-use trixdb_compiler_port::{AnalyzeTable, TruncateTable};
+use trixdb_compiler_port::{AnalyzeTable, CreateSequence, TruncateTable};
 
 /// Gather and publish optimizer statistics for one resolved table.
 pub fn execute_analyze(
@@ -97,4 +99,95 @@ pub fn execute_truncate(
     }
     catalog.statistics().invalidate(table.id);
     Ok(affected)
+}
+
+/// Create one Oracle sequence from a resolved compiler command. Returns
+/// `None` when `IF NOT EXISTS` found an existing sequence.
+pub fn execute_create_sequence(
+    txn: &mut Transaction,
+    storage: &trixdb_storage::Storage,
+    catalog: &CatalogState,
+    config: &crate::config::LanguageState,
+    command: &CreateSequence,
+) -> Result<Option<SequenceDef>, DbError> {
+    if !config.semantics().sequences {
+        return Err(DbError::Unsupported(
+            "sequences are Oracle-only syntax in this project subset".into(),
+        ));
+    }
+    if command.temporary || command.has_owned_by || command.has_data_type {
+        return Err(DbError::Unsupported(
+            "temporary/typed/owned sequences are not supported".into(),
+        ));
+    }
+    if catalog.sequence(&command.schema, &command.name).is_some() {
+        if command.if_not_exists {
+            return Ok(None);
+        }
+        return Err(DbError::TableAlreadyExists(format!(
+            "sequence {}.{}",
+            command.schema, command.name
+        )));
+    }
+    Ok(Some(persist_sequence_command(txn, storage, command)?))
+}
+
+/// Create the internal backing sequence of an identity column. It bypasses
+/// the user-facing profile/flag surface but shares validation, allocation and
+/// persistence with [`execute_create_sequence`].
+pub fn execute_create_identity_sequence(
+    txn: &mut Transaction,
+    storage: &trixdb_storage::Storage,
+    command: &CreateSequence,
+) -> Result<SequenceDef, DbError> {
+    persist_sequence_command(txn, storage, command)
+}
+
+fn persist_sequence_command(
+    txn: &mut Transaction,
+    storage: &trixdb_storage::Storage,
+    command: &CreateSequence,
+) -> Result<SequenceDef, DbError> {
+    let start = command.start;
+    let increment = command.increment;
+    let mut min_value = command.min_value;
+    let mut max_value = command.max_value;
+    let cycle = command.cycle;
+    if increment == 0 {
+        return Err(DbError::Sequence {
+            name: format!("{}.{}", command.schema, command.name),
+            fault: SequenceFault::IncrementZero,
+        });
+    }
+    if increment > 0 {
+        min_value = min_value.or(Some(1));
+        max_value = max_value.or(Some(i64::MAX));
+    } else {
+        max_value = max_value.or(Some(-1));
+        min_value = min_value.or(Some(i64::MIN + 1));
+    }
+    if let (Some(min), Some(max)) = (min_value, max_value)
+        && min > max
+    {
+        return Err(DbError::Sequence {
+            name: format!("{}.{}", command.schema, command.name),
+            fault: SequenceFault::MinExceedsMax,
+        });
+    }
+    let id = u32::try_from(allocate_counter_range(storage, "SEQUENCE_ID", 1, 1)?)
+        .map_err(|_| DbError::Internal("sequence id overflow".into()))?;
+    let sequence = SequenceDef {
+        id,
+        schema: command.schema.clone(),
+        name: command.name.clone(),
+        start,
+        increment,
+        min_value,
+        max_value,
+        cycle,
+        definition_version: 0,
+    };
+    ensure_namespace_in_txn(txn, &sequence.schema)?;
+    persist_sequence(txn, &sequence)?;
+    Ok(sequence)
 }

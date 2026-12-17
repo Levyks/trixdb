@@ -160,7 +160,7 @@ impl SessionCore {
         self.repair_pending_statement(txn_manager)?;
         let query_program = match &program.command {
             Command::Query(program) => Arc::clone(program),
-            Command::Analyze(_) | Command::Truncate(_) => {
+            Command::Analyze(_) | Command::Truncate(_) | Command::CreateSequence(_) => {
                 return Err(DbError::Unsupported(
                     "compiled program execution expects a query command".into(),
                 ));

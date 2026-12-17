@@ -9,7 +9,6 @@ use admission::Authorized;
 use admission::Permit;
 use crate::catalog::CatalogState;
 use crate::ddl::create_index;
-use crate::ddl::create_sequence;
 use crate::ddl::create_view;
 use crate::ddl::drop_object;
 use crate::dialect::BindConfigExt as _;
@@ -4325,10 +4324,7 @@ impl SessionRuntime for Session {
                 sequence_options,
                 owned_by,
             } => {
-                create_sequence(
-                    txn,
-                    &engine.inner.storage,
-                    catalog_state,
+                let command = crate::ddl::create_sequence_command(
                     config,
                     *temporary,
                     *if_not_exists,
@@ -4336,6 +4332,13 @@ impl SessionRuntime for Session {
                     data_type.as_ref(),
                     sequence_options,
                     owned_by.as_ref(),
+                )?;
+                trixdb_engine::command::execute_create_sequence(
+                    txn,
+                    &engine.inner.storage,
+                    catalog_state,
+                    config,
+                    &command,
                 )?;
                 Ok((StatementOutput::Done(DoneOutput::Affected(0)), Vec::new()))
             }

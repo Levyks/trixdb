@@ -152,6 +152,7 @@ impl<T: PreparedArtifacts> Prepared<T> {
             trixdb_compiler_port::Command::Query(_) => StatementKind::Query,
             trixdb_compiler_port::Command::Analyze(_) => StatementKind::Command,
             trixdb_compiler_port::Command::Truncate(_) => StatementKind::Mutation,
+            trixdb_compiler_port::Command::CreateSequence(_) => StatementKind::Command,
         };
         let validity = program.validity.clone();
         let layout = program.layout.clone();

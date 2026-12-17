@@ -9,7 +9,7 @@ use trixdb_frontend_support::CatalogScope;
 use sqlparser::ast::{
     AlterColumnOperation, AlterTable, AlterTableOperation, CheckConstraint,
     ColumnDef as AstColumnDef, CommentObject, CreateIndex, CreateTable, CreateTableOptions,
-    CreateView, Expr, ForeignKeyConstraint, Ident, IndexColumn, ObjectName, ObjectType, OnCommit,
+    CreateView, Expr, ForeignKeyConstraint, Ident, IndexColumn, ObjectName, ObjectNamePart, ObjectType, OnCommit,
     ReferentialAction, RenameTableNameKind, SequenceOptions, visit_expressions,
 };
 use trixdb_core::{
@@ -845,14 +845,20 @@ pub fn create_table_with_hints(
     // omitted/DEFAULT inserts allocate from the sequence automatically.
     for pending in pending_identities {
         let seq_name = format!("ISEQ$$_{table_id}_{}", pending.col_idx);
-        let sequence = build_sequence_def(
-            storage,
-            schema.clone(),
-            seq_name.clone(),
-            &pending.sequence_options,
+        let seq_name_object = ObjectName(vec![
+            ObjectNamePart::Identifier(Ident::with_quote('"', &schema)),
+            ObjectNamePart::Identifier(Ident::with_quote('"', &seq_name)),
+        ]);
+        let command = create_sequence_command(
             config,
+            false,
+            false,
+            &seq_name_object,
+            None,
+            &pending.sequence_options,
+            None,
         )?;
-        persist_sequence(txn, &sequence)?;
+        trixdb_engine::command::execute_create_identity_sequence(txn, storage, &command)?;
         columns[pending.col_idx].default_sql =
             Some(format!("\"{}\".\"{}\".NEXTVAL", schema, seq_name));
         table_extras
@@ -2547,14 +2553,17 @@ fn drop_index(txn: &mut Transaction, table: &TableDef, index: &IndexDef) -> Resu
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_sequence_def(
-    storage: &Storage,
-    schema: String,
-    name: String,
-    sequence_options: &[SequenceOptions],
+pub fn create_sequence_command(
     config: &LanguageState,
-) -> Result<SequenceDef, DbError> {
+    temporary: bool,
+    if_not_exists: bool,
+    name_object: &sqlparser::ast::ObjectName,
+    data_type: Option<&sqlparser::ast::DataType>,
+    sequence_options: &[SequenceOptions],
+    owned_by: Option<&sqlparser::ast::ObjectName>,
+) -> Result<trixdb_compiler_port::CreateSequence, DbError> {
+    let parts = object_name_parts(name_object, config)?;
+    let (schema, name) = resolve_schema_name(&parts, config);
     let mut start = 1i64;
     let mut increment = 1i64;
     let mut min_value = None;
@@ -2576,52 +2585,22 @@ fn build_sequence_def(
                     .map(|expr| sequence_i64(expr, config))
                     .transpose()?
             }
-            // In sqlparser this boolean represents the presence of `NO` in
-            // `NO CYCLE`; invert it for the actual cycle permission.
             SequenceOptions::Cycle(no_cycle) => cycle = !*no_cycle,
             SequenceOptions::Cache(_) => {}
         }
     }
-    if increment == 0 {
-        return Err(DbError::Sequence {
-            name: format!("{schema}.{name}"),
-            fault: SequenceFault::IncrementZero,
-        });
-    }
-    // Oracle assigns bounding defaults when the DDL omits them (and
-    // NOMINVALUE/NOMAXVALUE explicitly request these same defaults, not
-    // unboundedness): ascending sequences run 1..=9999999999999999999999999999
-    // (10^28-1), descending -(10^27-1)..=-1. The engine's sequence state is
-    // i64, so the unrepresentable extremes clamp to the i64 range — a
-    // documented representation divergence, never reachable because the
-    // sequence state itself cannot leave i64 either way.
-    if increment > 0 {
-        min_value = min_value.or(Some(1));
-        max_value = max_value.or(Some(i64::MAX));
-    } else {
-        max_value = max_value.or(Some(-1));
-        min_value = min_value.or(Some(i64::MIN + 1));
-    }
-    if let (Some(min), Some(max)) = (min_value, max_value)
-        && min > max
-    {
-        return Err(DbError::Sequence {
-            name: format!("{schema}.{name}"),
-            fault: SequenceFault::MinExceedsMax,
-        });
-    }
-    let id = u32::try_from(allocate_counter_range(storage, "SEQUENCE_ID", 1, 1)?)
-        .map_err(|_| DbError::Internal("sequence id overflow".into()))?;
-    Ok(SequenceDef {
-        id,
+    Ok(trixdb_compiler_port::CreateSequence {
         schema,
         name,
+        if_not_exists,
+        temporary,
+        has_data_type: data_type.is_some(),
+        has_owned_by: owned_by.is_some(),
         start,
         increment,
         min_value,
         max_value,
         cycle,
-        definition_version: 0,
     })
 }
 
@@ -2637,31 +2616,17 @@ pub fn create_sequence(
     data_type: Option<&sqlparser::ast::DataType>,
     sequence_options: &[SequenceOptions],
     owned_by: Option<&sqlparser::ast::ObjectName>,
-) -> Result<Option<SequenceDef>, DbError> {
-    if !config.semantics().sequences {
-        return Err(DbError::Unsupported(
-            "sequences are Oracle-only syntax in this project subset".into(),
-        ));
-    }
-    if temporary || owned_by.is_some() || data_type.is_some() {
-        return Err(DbError::Unsupported(
-            "temporary/typed/owned sequences are not supported".into(),
-        ));
-    }
-    let parts = object_name_parts(name_object, config)?;
-    let (schema, name) = resolve_schema_name(&parts, config);
-    if catalog.sequence(&schema, &name).is_some() {
-        if if_not_exists {
-            return Ok(None);
-        }
-        return Err(DbError::TableAlreadyExists(format!(
-            "sequence {schema}.{name}"
-        )));
-    }
-    let sequence = build_sequence_def(storage, schema, name, sequence_options, config)?;
-    crate::catalog::ensure_namespace_in_txn(txn, &sequence.schema)?;
-    persist_sequence(txn, &sequence)?;
-    Ok(Some(sequence))
+) -> Result<Option<crate::catalog::SequenceDef>, DbError> {
+    let command = create_sequence_command(
+        config,
+        temporary,
+        if_not_exists,
+        name_object,
+        data_type,
+        sequence_options,
+        owned_by,
+    )?;
+    trixdb_engine::command::execute_create_sequence(txn, storage, catalog, config, &command)
 }
 
 fn sequence_i64(expr: &Expr, config: &LanguageState) -> Result<i64, DbError> {
@@ -3676,14 +3641,20 @@ fn alter_add_columns(
 
         if let Some((generation, seq_opts)) = identity_spec {
             let seq_name = format!("ISEQ$$_{}_{}", table.id, insert_pos);
-            let seq = build_sequence_def(
-                storage,
-                table.schema.clone(),
-                seq_name.clone(),
-                &seq_opts,
+            let seq_name_object = ObjectName(vec![
+                ObjectNamePart::Identifier(Ident::with_quote('"', &table.schema)),
+                ObjectNamePart::Identifier(Ident::with_quote('"', &seq_name)),
+            ]);
+            let command = create_sequence_command(
                 config,
+                false,
+                false,
+                &seq_name_object,
+                None,
+                &seq_opts,
+                None,
             )?;
-            persist_sequence(txn, &seq)?;
+            trixdb_engine::command::execute_create_identity_sequence(txn, storage, &command)?;
             default_sql = Some(format!("\"{}\".\"{}\".NEXTVAL", table.schema, seq_name));
             extras.columns.entry(col_name.clone()).or_default().identity = Some(IdentityDef {
                 generation,
