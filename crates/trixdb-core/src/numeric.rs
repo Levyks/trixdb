@@ -28,7 +28,12 @@ pub fn parse_exact_decimal(text: &str) -> Result<Decimal, DbError> {
 /// Parse a decimal literal as Oracle does: digits beyond the ones `NUMBER`
 /// holds are rounded off.
 pub fn parse_rounded_decimal(text: &str) -> Result<Decimal, DbError> {
-    decimal_or_fault(text.trim(), Decimal::parse_rounding)
+    match Decimal::parse_rounding(text.trim()) {
+        Err(NumberError::Range) => Err(DbError::NumericOverflow {
+            operation: "numeric literal".into(),
+        }),
+        _ => decimal_or_fault(text.trim(), Decimal::parse_rounding),
+    }
 }
 
 fn decimal_or_fault(

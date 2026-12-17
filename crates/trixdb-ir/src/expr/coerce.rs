@@ -3,7 +3,6 @@
 use trixdb_core::{DataType, DbError, Decimal, Domain, Value};
 
 use trixdb_core::datetime::{parse_timestamp, parse_timestamp_tz};
-use trixdb_core::numeric::parse_exact_decimal;
 
 use super::{ExprKind, ExprList, ExprRef};
 
@@ -199,109 +198,12 @@ pub(super) fn value_to_timestamp_micros(value: &Value, fn_name: &str) -> Result<
     }
 }
 
-pub(super) fn parse_oracle_number(text: &str, format: Option<&str>) -> Result<Value, DbError> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(DbError::TypeMismatch(
-            "cannot convert empty string to NUMBER".into(),
-        ));
-    }
-
-    let Some(format) = format else {
-        return parse_plain_number(trimmed);
-    };
-
-    let fmt_upper = format.trim().to_uppercase();
-    let fmt_body = fmt_upper.strip_prefix("FM").unwrap_or(&fmt_upper);
-    if fmt_body.is_empty() {
-        return Err(DbError::TypeMismatch(
-            "TO_NUMBER format cannot be empty".into(),
-        ));
-    }
-
-    if fmt_body.bytes().all(|b| b == b'X') {
-        let hex_val = u64::from_str_radix(trimmed, 16).map_err(|_| {
-            DbError::TypeMismatch(format!(
-                "TO_NUMBER input `{trimmed}` does not match hex format `{format}`"
-            ))
-        })?;
-        return match i64::try_from(hex_val) {
-            Ok(v) => Ok(Value::Int64(v)),
-            Err(_) => Ok(Value::Decimal(Decimal::from(hex_val))),
-        };
-    }
-
-    let has_pr = fmt_body.ends_with("PR");
-    let has_mi = fmt_body.ends_with("MI");
-    let has_group = fmt_body.contains(',') || fmt_body.contains('G');
-    let has_currency = fmt_body.contains('$') || fmt_body.contains('L');
-    let core_fmt = fmt_body
-        .strip_suffix("PR")
-        .or_else(|| fmt_body.strip_suffix("MI"))
-        .unwrap_or(fmt_body);
-
-    for ch in core_fmt.chars() {
-        if !matches!(
-            ch,
-            '9' | '0' | '.' | ',' | 'D' | 'G' | '$' | 'L' | 'S' | '+' | '-' | 'B' | 'C' | ' '
-        ) {
-            return Err(DbError::Unsupported(format!(
-                "unsupported TO_NUMBER format element `{ch}` in `{format}`"
-            )));
-        }
-    }
-
-    let mut work = trimmed;
-    let mut negative = false;
-    if has_pr && let Some(inner) = work.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-        negative = true;
-        work = inner.trim();
-    }
-    if has_mi {
-        if let Some(prefix) = work.strip_suffix('-') {
-            negative = true;
-            work = prefix.trim_end();
-        } else if let Some(prefix) = work.strip_suffix('+') {
-            work = prefix.trim_end();
-        }
-    }
-    if has_currency {
-        work = work.trim_start_matches('$').trim();
-    }
-
-    let mut cleaned = String::with_capacity(work.len());
-    if negative {
-        cleaned.push('-');
-    }
-    for ch in work.chars() {
-        if has_group && ch == ',' {
-            continue;
-        }
-        cleaned.push(ch);
-    }
-
-    parse_plain_number(&cleaned).map_err(|_| {
-        DbError::TypeMismatch(format!(
-            "TO_NUMBER input `{trimmed}` does not match format `{format}`"
-        ))
-    })
-}
-
-fn parse_plain_number(text: &str) -> Result<Value, DbError> {
-    if !text.contains(['.', 'e', 'E'])
-        && let Ok(v) = text.parse::<i64>()
-    {
-        return Ok(Value::Int64(v));
-    }
-    parse_exact_decimal(text).map(Value::Decimal)
-}
-
 pub(super) fn widened_numeric_type(types: impl Iterator<Item = DataType>) -> DataType {
     let mut has_decimal = false;
     for ty in types {
         match ty {
-            DataType::Float64 => return DataType::Float64,
-            DataType::Decimal { .. } => has_decimal = true,
+            DataType::Float64 | DataType::Float32 => return DataType::Float64,
+            DataType::Decimal { .. } | DataType::BinaryDecimal { .. } => has_decimal = true,
             _ => {}
         }
     }
@@ -325,12 +227,9 @@ pub(super) fn common_extremum_type(args: ExprList<'_>) -> DataType {
     if non_null_types.is_empty() {
         return DataType::Varchar { max_len: None };
     }
-    let all_numeric = non_null_types.iter().all(|ty| {
-        matches!(
-            ty,
-            DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
-        )
-    });
+    let all_numeric = non_null_types
+        .iter()
+        .all(|ty| *ty == DataType::Int64 || ty.is_decimal() || ty.is_float());
     if all_numeric {
         widened_numeric_type(non_null_types.into_iter())
     } else {

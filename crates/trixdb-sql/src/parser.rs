@@ -301,11 +301,11 @@ impl Frontend {
         }
     }
 
-    /// The arguments this frontend supplies for the ones a builtin call omits.
-    pub fn default_arguments(&self, host: &dyn LowerHost, name: &str, args: &mut Vec<BoundExpr>) {
+    /// A bound node with the implicit conversions of this frontend.
+    pub fn complete(&self, host: &dyn LowerHost, expr: BoundExpr) -> Result<BoundExpr, DbError> {
         match self {
-            Self::Oracle(_) => trixdb_dialect_oracle::lower::default_arguments(host, name, args),
-            Self::MySql(_) => {}
+            Self::Oracle(_) => trixdb_dialect_oracle::typing::complete(host, expr),
+            Self::MySql(_) => Ok(expr),
         }
     }
 
@@ -606,8 +606,8 @@ impl FrontendOps for crate::dialect::Frontend {
         crate::dialect::Frontend::lower_ordered_aggregate(self, host, function, name, scope)
     }
 
-    fn default_arguments(&self, host: &dyn LowerHost, name: &str, args: &mut Vec<BoundExpr>) {
-        crate::dialect::Frontend::default_arguments(self, host, name, args)
+    fn complete(&self, host: &dyn LowerHost, expr: BoundExpr) -> Result<BoundExpr, DbError> {
+        crate::dialect::Frontend::complete(self, host, expr)
     }
 
     fn lower_query<'a>(

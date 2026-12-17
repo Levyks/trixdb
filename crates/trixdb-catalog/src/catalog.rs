@@ -35,6 +35,9 @@ pub struct ColumnDef {
     /// The column is `NOT NULL` only as part of the primary key. Whether that
     /// outlives the key, or is copied with the column, is the dialect's rule.
     pub not_null_from_key: bool,
+    /// The declared `NOT NULL`, a constraint with a name and a state of its
+    /// own. `nullable` is false only while it always holds.
+    pub not_null: Option<Box<NotNullDef>>,
     pub hidden: bool,
     /// Left out of `*` and of an `INSERT` without columns; found by name.
     pub invisible: bool,
@@ -65,7 +68,46 @@ pub struct ColumnDef {
     pub default_creation: Option<crate::creation::CreationContext>,
 }
 
+/// A declared `NOT NULL`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotNullDef {
+    pub name: String,
+    pub state: ConstraintState,
+}
+
 impl ColumnDef {
+    /// Declare the column `NOT NULL`, or change the state of that declaration.
+    pub fn set_not_null(&mut self, name: String, state: ConstraintState) {
+        self.not_null = Some(Box::new(NotNullDef { name, state }));
+        self.settle_nullable();
+    }
+
+    /// Forget the column's own `NOT NULL`. A primary key keeps it mandatory.
+    pub fn drop_not_null(&mut self, in_key: bool) {
+        self.not_null = None;
+        self.nullable = !in_key;
+        self.not_null_from_key = in_key;
+    }
+
+    fn settle_nullable(&mut self) {
+        let declared = self
+            .not_null
+            .as_ref()
+            .is_some_and(|constraint| constraint.state.always_holds());
+        let from_key = self.not_null_from_key || (!self.nullable && self.not_null.is_none());
+        self.nullable = !declared && !from_key;
+        self.not_null_from_key = from_key && !declared;
+    }
+
+    /// New rows may not leave the column NULL.
+    pub fn refuses_null(&self) -> bool {
+        !self.nullable
+            || self
+                .not_null
+                .as_ref()
+                .is_some_and(|constraint| constraint.state.checked_per_row())
+    }
+
     /// The key a comparison probe of this column equals, if the probe is
     /// exactly representable. See [`trixdb_core::probe_domain_key`].
     pub fn probe_key(&self, probe: &trixdb_core::Value) -> Option<trixdb_core::Value> {
@@ -93,6 +135,7 @@ impl ColumnDef {
             data_type,
             nullable,
             not_null_from_key: false,
+            not_null: None,
             hidden: false,
             invisible: false,
             default_sql: None,
@@ -185,6 +228,9 @@ impl ColumnDef {
         if self.not_null_from_key {
             self.nullable = !declares;
             self.not_null_from_key = false;
+        } else if self.not_null.is_some() {
+            self.nullable = true;
+            self.settle_nullable();
         }
     }
 
@@ -205,6 +251,7 @@ impl ColumnDef {
             data_type: DataType::Int64,
             nullable: false,
             not_null_from_key: false,
+            not_null: None,
             hidden: true,
             invisible: false,
             default_sql: None,
@@ -303,6 +350,20 @@ pub struct IndexDef {
     pub state: ConstraintState,
     #[serde(default)]
     pub attributes: IndexAttributes,
+    /// The index the constraint's author asked for, when it is not one of the
+    /// constraint's own name.
+    pub key_index: Option<KeyIndexRef>,
+}
+
+/// The index a key constraint is declared to use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyIndexRef {
+    pub name: String,
+    /// It came with the constraint and goes with it. Otherwise it is an index
+    /// of its own that cannot be dropped while the constraint uses it.
+    pub owned: bool,
+    /// Whether it was declared unique.
+    pub unique: bool,
 }
 
 impl IndexDef {
@@ -319,6 +380,31 @@ impl IndexDef {
                 .iter()
                 .zip(columns)
                 .all(|(column, slot)| column.column_idx == *slot)
+    }
+
+    /// Two rows with equal keys cannot be stored, not even within a
+    /// transaction.
+    pub fn refuses_duplicates(&self) -> bool {
+        self.unique && self.state.checked_per_row()
+    }
+
+    /// No two stored rows have equal keys.
+    pub fn proves_unique(&self) -> bool {
+        self.unique && self.state.always_holds()
+    }
+
+    /// The name of the index a reader of the dictionary sees for this entry.
+    /// `None` when the constraint uses another index, or has none because it
+    /// is disabled.
+    pub fn listed_name(&self) -> Option<&str> {
+        match &self.key_index {
+            Some(key) if key.owned => Some(&key.name),
+            Some(_) => None,
+            None if self.constraint.is_some() && !self.state.enabled && !self.state.deferrable => {
+                None
+            }
+            None => Some(&self.name),
+        }
     }
 
     pub fn is_primary_alias(&self) -> bool {
@@ -428,6 +514,17 @@ pub struct TableDef {
     pub dependencies: Vec<ObjectDependency>,
 }
 
+/// A constraint of one table: what it is, with its place among those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintPlace {
+    /// Index into the table's indexes.
+    Key(usize),
+    Check(usize),
+    ForeignKey(usize),
+    /// The slot of the column.
+    NotNull(usize),
+}
+
 /// Declared CHECK constraint. The predicate is stored as SQL text and bound
 /// under the table's creation context.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -502,6 +599,83 @@ impl TableDef {
 
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|column| column.name == name)
+    }
+
+    /// New rows may not leave the column at `slot` NULL: by its own
+    /// declaration, or as part of a primary key the rows are not stored by.
+    pub fn refuses_null(&self, slot: usize) -> bool {
+        self.columns[slot].refuses_null()
+            || self.indexes.iter().any(|index| {
+                index.constraint == Some(ConstraintProvenance::PrimaryKey)
+                    && index.state.checked_per_row()
+                    && index.columns.iter().any(|key| key.column_idx == slot)
+            })
+    }
+
+    /// Where the constraint called `name` is.
+    pub fn constraint(&self, name: &str) -> Option<ConstraintPlace> {
+        let found = |at: Option<usize>, place: fn(usize) -> ConstraintPlace| at.map(place);
+        found(
+            self.indexes
+                .iter()
+                .position(|index| index.constraint.is_some() && index.name == name),
+            ConstraintPlace::Key,
+        )
+        .or_else(|| {
+            found(
+                self.checks.iter().position(|check| check.name == name),
+                ConstraintPlace::Check,
+            )
+        })
+        .or_else(|| {
+            found(
+                self.foreign_keys.iter().position(|key| key.name == name),
+                ConstraintPlace::ForeignKey,
+            )
+        })
+        .or_else(|| {
+            found(
+                self.columns.iter().position(|column| {
+                    column
+                        .not_null
+                        .as_ref()
+                        .is_some_and(|constraint| constraint.name == name)
+                }),
+                ConstraintPlace::NotNull,
+            )
+        })
+    }
+
+    pub fn constraint_state(&self, place: ConstraintPlace) -> ConstraintState {
+        match place {
+            ConstraintPlace::Key(at) => self.indexes[at].state,
+            ConstraintPlace::Check(at) => self.checks[at].state,
+            ConstraintPlace::ForeignKey(at) => self.foreign_keys[at].state,
+            ConstraintPlace::NotNull(at) => self.columns[at]
+                .not_null
+                .as_ref()
+                .map_or(ConstraintState::DISABLED, |constraint| constraint.state),
+        }
+    }
+
+    /// Every constraint with its name and state.
+    pub fn constraint_states(&self) -> impl Iterator<Item = (&str, ConstraintState)> {
+        self.indexes
+            .iter()
+            .filter(|index| index.constraint.is_some())
+            .map(|index| (index.name.as_str(), index.state))
+            .chain(self.checks.iter().map(|check| (check.name.as_str(), check.state)))
+            .chain(
+                self.foreign_keys
+                    .iter()
+                    .map(|key| (key.name.as_str(), key.state)),
+            )
+            .chain(self.columns.iter().filter_map(|column| {
+                column
+                    .not_null
+                    .as_ref()
+                    .map(|constraint| (constraint.name.as_str(), constraint.state))
+            }))
     }
 
     pub fn pk_values(&self, row: &[trixdb_core::Value]) -> Vec<trixdb_core::Value> {

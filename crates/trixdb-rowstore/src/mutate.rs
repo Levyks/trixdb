@@ -401,7 +401,7 @@ fn unique_index_guards<'a>(
 ) -> Result<Vec<(Vec<u8>, &'a IndexDef)>, DbError> {
     table
         .physical_indexes()
-        .filter(|index| index.unique && index.state.enabled)
+        .filter(|index| index.refuses_duplicates())
         .filter_map(|index| {
             let values = table.index_values(index, row);
             // The persisted constraint policy decides when NULL keys need a
@@ -470,7 +470,7 @@ fn enforce_unique_indexes_impl(
 ) -> Result<(), DbError> {
     if !table
         .physical_indexes()
-        .any(|index| index.unique && index.state.enabled)
+        .any(|index| index.refuses_duplicates())
     {
         return Ok(());
     }
@@ -486,7 +486,7 @@ fn enforce_unique_indexes_impl(
     let partitions: Vec<_> = partition_ids.into_iter().collect();
     for index in table
         .physical_indexes()
-        .filter(|index| index.unique && index.state.enabled)
+        .filter(|index| index.refuses_duplicates())
     {
         let index_values = table.index_values(index, row);
         // The persisted NULL policy decides when a key participates in

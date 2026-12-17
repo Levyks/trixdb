@@ -312,6 +312,7 @@ pub(super) fn key_columns(slots: &[usize]) -> Vec<IndexColumnDef> {
         .map(|slot| IndexColumnDef {
             column_idx: *slot,
             desc: false,
+            prefix: None,
         })
         .collect()
 }
@@ -507,6 +508,8 @@ fn declared_indexes(
             spelling: String::new(),
             constraint,
             state,
+            attributes: Default::default(),
+            key_index: None,
         });
     };
     if let Some((name, key, state)) = primary {

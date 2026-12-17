@@ -74,8 +74,10 @@ fn to_char_fill_mode_number_and_unknown_element() {
     let mut s = session();
     let v = scalar(&mut s, "SELECT TO_CHAR(5, 'FM999') FROM dual");
     assert_eq!(v, Value::Varchar("5".into()));
-    // Roman numerals are not implemented and must not evaluate to anything.
-    let failed = match s.execute("SELECT TO_CHAR(5, 'RN') FROM dual", &[]) {
+    // Fifteen columns, as on Oracle 23 Free.
+    let v = scalar(&mut s, "SELECT TO_CHAR(12, 'RN') FROM dual");
+    assert_eq!(v, Value::Varchar(format!("{:>15}", "XII")));
+    let failed = match s.execute("SELECT TO_CHAR(5, 'abc') FROM dual", &[]) {
         Err(_) => true,
         Ok(execution) => match execution.outcome {
             Outcome::Rows(cursor) => cursor.into_rows().is_err(),

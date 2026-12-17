@@ -87,6 +87,7 @@ pub(super) fn create_index(
             Ok(IndexColumnDef {
                 column_idx: slot,
                 desc: *desc,
+                prefix: None,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -105,6 +106,8 @@ pub(super) fn create_index(
         // MySQL agree that only in-table declarations produce constraint rows.
         constraint: None,
         state: ConstraintState::ENABLED_VALIDATED,
+        attributes: Default::default(),
+        key_index: None,
     };
     table.indexes.push(index.clone());
     build_index(

@@ -75,6 +75,8 @@ pub struct DialectSemantics {
     /// A numeric literal with more digits than a number holds is rounded
     /// rather than refused.
     pub rounds_long_literals: bool,
+    /// `CUME_DIST`, `PERCENT_RANK` and `RATIO_TO_REPORT` are exact numbers.
+    pub exact_window_fractions: bool,
     pub nullability: NullabilityRule,
     /// `SELECT DISTINCT` may be ordered by a value the list does not hold.
     pub distinct_orders_by_unselected: bool,
@@ -144,6 +146,7 @@ pub const ORACLE_SEMANTICS: DialectSemantics = DialectSemantics {
     backslash_escapes: false,
     key_declares_not_null: false,
     rounds_long_literals: true,
+    exact_window_fractions: true,
     nullability: NullabilityRule::Columns,
     distinct_orders_by_unselected: false,
     grouped_list_subqueries: true,
@@ -189,6 +192,7 @@ pub const MYSQL_SEMANTICS: DialectSemantics = DialectSemantics {
     backslash_escapes: true,
     key_declares_not_null: true,
     rounds_long_literals: false,
+    exact_window_fractions: false,
     nullability: NullabilityRule::Operands,
     distinct_orders_by_unselected: true,
     grouped_list_subqueries: false,

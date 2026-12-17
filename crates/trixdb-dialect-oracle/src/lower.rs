@@ -2,17 +2,21 @@
 //! calls, `SYS_CONTEXT`, `DBMS_LOB`, the hierarchy path forms, JSON clauses,
 //! ordered aggregates, `AT TIME ZONE` and `DATE` arithmetic.
 
-use sqlparser::ast::{BinaryOperator, DataType as AstDataType, Expr, Function, Ident};
-use trixdb_core::{DataType, DbError, Value};
+use sqlparser::ast::{
+    BinaryOperator, DataType as AstDataType, DateTimeField, Expr, Function, Ident, Interval,
+};
+use trixdb_core::{DataType, DatetimeFault, DbError, FunctionFault, Value};
 use trixdb_frontend_support::lower::{
     LowerHost, OrderedCall, SessionValue, call_name, json_call, ordered_call, reject_json_clauses,
     string_literal,
 };
 use trixdb_ir::Scope;
 use trixdb_ir::expr::{
-    AggregateFunc, AggregateSpec, BoundExpr, ExprKind, KeepInner, OracleFunc, OrderedAggregate,
-    ScalarFunc, WindowOrderKey,
+    AggregateFunc, AggregateSpec, BoundExpr, ExprKind, ExtractField, IntervalField, KeepInner,
+    OracleFunc, OrderedAggregate, ScalarFunc, WindowOrderKey, datetime_literal, interval_literal,
 };
+
+use crate::raise;
 
 /// A `DATE` literal or clock reading is described as `DATE`; the value
 /// representation is shared with timestamps.
@@ -34,6 +38,12 @@ pub fn identifier<H: LowerHost + ?Sized>(
         "SYSTIMESTAMP" => host.session_value(SessionValue::UtcZonedClock),
         "CURRENT_TIMESTAMP" => host.session_value(SessionValue::SessionZonedClock),
         "LOCALTIMESTAMP" => host.session_value(SessionValue::Clock),
+        "BINARY_DOUBLE_NAN" | "BINARY_FLOAT_NAN" if !shadowed() => {
+            BoundExpr::literal(Value::Float64(f64::NAN))
+        }
+        "BINARY_DOUBLE_INFINITY" | "BINARY_FLOAT_INFINITY" if !shadowed() => {
+            BoundExpr::literal(Value::Float64(f64::INFINITY))
+        }
         // The stable catalog id of the session user.
         "UID" if !shadowed() => host.session_value(SessionValue::UserId),
         "USER" if !shadowed() => host.session_value(SessionValue::UserName),
@@ -63,10 +73,65 @@ pub fn expression<H: LowerHost + ?Sized>(
         Expr::AtTimeZone {
             timestamp,
             time_zone,
-        } => Ok(Some(BoundExpr::scalar(
-            ScalarFunc::Oracle(OracleFunc::AtTimeZone),
-            vec![host.bind(timestamp, scope)?, host.bind(time_zone, scope)?],
-        ))),
+        } => {
+            let value = host.bind(timestamp, scope)?;
+            let zone = host.bind(time_zone, scope)?;
+            let session = string_literal(host.time_zone());
+            Ok(Some(BoundExpr::scalar(
+                ScalarFunc::Oracle(OracleFunc::AtTimeZone),
+                vec![value, zone, session],
+            )))
+        }
+        Expr::TypedString(typed)
+            if matches!(
+                typed.data_type,
+                AstDataType::Date | AstDataType::Timestamp(None, _)
+            ) =>
+        {
+            let text = typed.value.value.clone().into_string().unwrap_or_default();
+            let timestamp = typed.data_type != AstDataType::Date;
+            let value = datetime_literal(&text, timestamp)?;
+            let data_type = match value {
+                Value::TimestampTz { .. } => DataType::TimestampTz { precision: 9 },
+                _ if timestamp => DataType::Timestamp { precision: 9 },
+                _ => DataType::Date,
+            };
+            Ok(Some(BoundExpr::cast(BoundExpr::literal(value), data_type)))
+        }
+        Expr::Interval(interval) => interval_expression(interval).map(Some),
+        Expr::Extract { field, expr, .. } => {
+            let value = host.bind(expr, scope)?;
+            extract(field, value).map(Some)
+        }
+        Expr::Substring {
+            shorthand: false, ..
+        } => Err(raise::unknown_function("SUBSTRING")),
+        Expr::Position { .. } => Err(raise::unknown_function("POSITION")),
+        Expr::Trim {
+            trim_what: Some(what),
+            ..
+        } if matches!(
+            what.as_ref(),
+            Expr::Value(value)
+                if value.value.clone().into_string().is_some_and(|set| set.chars().count() > 1)
+        ) =>
+        {
+            Err(raise::trim_set_too_long())
+        }
+        // `SUBSTR` parses to this node; `SUBSTRING` is no Oracle function.
+        Expr::Substring {
+            expr: text,
+            substring_from: Some(from),
+            substring_for,
+            shorthand: true,
+            ..
+        } => {
+            let mut args = vec![host.bind(text, scope)?, host.bind(from, scope)?];
+            if let Some(length) = substring_for {
+                args.push(host.bind(length, scope)?);
+            }
+            crate::builtins::call(host, "SUBSTR", args).transpose()
+        }
         _ => Ok(None),
     }
 }
@@ -101,6 +166,14 @@ fn call<H: LowerHost + ?Sized>(
         // The clock calls, which `CURRENT_DATE` describes as a `DATE`.
         "SYSDATE" | "CURRENT_DATE" if host.arguments(function, scope)?.is_empty() => {
             Some(as_date(host.session_value(SessionValue::Clock)))
+        }
+        builtin if crate::builtins::is_builtin(builtin) => {
+            let args = host.arguments(function, scope)?;
+            crate::builtins::call(host, builtin, args).transpose()?
+        }
+        // Names of the shared table that Oracle has no function for.
+        foreign @ ("LEFT" | "RIGHT" | "POW" | "CEILING" | "SUBSTRING") if qualifier.is_none() => {
+            return Err(raise::unknown_function(foreign));
         }
         _ => None,
     })
@@ -146,7 +219,7 @@ fn dbms_lob<H: LowerHost + ?Sized>(
     let mut args = host.arguments(function, scope)?;
     let func = match (name, args.len()) {
         ("GETLENGTH", 1) => ScalarFunc::Length,
-        ("INSTR", 2..=4) => ScalarFunc::Instr,
+        ("INSTR", 2..=4) => ScalarFunc::Oracle(OracleFunc::Instr { bytes: false }),
         ("SUBSTR", 1..=3) => {
             let amount = if args.len() > 1 {
                 args.remove(1)
@@ -157,7 +230,7 @@ fn dbms_lob<H: LowerHost + ?Sized>(
                 args.push(BoundExpr::literal(Value::Int64(1)));
             }
             args.push(amount);
-            ScalarFunc::Substr
+            ScalarFunc::Oracle(OracleFunc::Substr { bytes: false })
         }
         _ => {
             return Err(DbError::Unsupported(format!(
@@ -206,21 +279,6 @@ fn sys_context<H: LowerHost + ?Sized>(
     }
 }
 
-/// A conversion without a format uses the session's NLS format.
-pub fn default_arguments<H: LowerHost + ?Sized>(host: &H, name: &str, args: &mut Vec<BoundExpr>) {
-    if args.len() != 1 {
-        return;
-    }
-    let format = match name {
-        "TO_DATE" => host.date_format(),
-        "TO_TIMESTAMP" => host.timestamp_format(),
-        _ => None,
-    };
-    if let Some(format) = format {
-        args.push(string_literal(format));
-    }
-}
-
 /// `+` and `-` between a date and a number of days, or two dates. Returns the
 /// operands unchanged when the operator is not date arithmetic.
 pub fn temporal_arithmetic(
@@ -233,17 +291,62 @@ pub fn temporal_arithmetic(
         matches!(expr.node(), ExprKind::Literal(Value::Null))
             || matches!(
                 expr.data_type(),
-                DataType::Int64 | DataType::Decimal { .. } | DataType::Float64
+                DataType::Int64
+                    | DataType::Decimal { .. }
+                    | DataType::BinaryDecimal { .. }
+                    | DataType::Float64
+                    | DataType::Float32
             )
     };
     let temporal = |expr: &BoundExpr| expr.data_type().is_temporal();
+    let interval = |expr: &BoundExpr| expr.data_type().is_interval();
+    let scaled = |interval, by, divide| {
+        BoundExpr::scalar(
+            ScalarFunc::Oracle(OracleFunc::ScaleInterval { divide }),
+            vec![interval, by],
+        )
+    };
     let scalar = |func, args| BoundExpr::scalar(func, args);
+    // Whatever the datetime was, a number of days moves it to a `DATE`.
+    let moved = |func, args| as_date(scalar(func, args));
     match op {
+        BinaryOperator::Plus | BinaryOperator::Minus if interval(&left) && interval(&right) => {
+            // The result has room for any leading field.
+            let (days, months) = (
+                DataType::IntervalDs {
+                    day_precision: 9,
+                    fraction_precision: 9,
+                },
+                DataType::IntervalYm { precision: 9 },
+            );
+            let data_type = match (left.data_type(), right.data_type()) {
+                (DataType::IntervalDs { .. }, DataType::IntervalDs { .. }) => days,
+                (DataType::IntervalYm { .. }, DataType::IntervalYm { .. }) => months,
+                // Refused when the operands' types are checked.
+                _ => return Err((left, right)),
+            };
+            let op = if *op == BinaryOperator::Plus {
+                trixdb_ir::BinaryOp::Plus
+            } else {
+                trixdb_ir::BinaryOp::Minus
+            };
+            Ok(BoundExpr::cast(
+                BoundExpr::binary(left, op, right),
+                data_type,
+            ))
+        }
+        BinaryOperator::Multiply if interval(&left) && days(&right) => {
+            Ok(scaled(left, right, false))
+        }
+        BinaryOperator::Multiply if days(&left) && interval(&right) => {
+            Ok(scaled(right, left, false))
+        }
+        BinaryOperator::Divide if interval(&left) && days(&right) => Ok(scaled(left, right, true)),
         BinaryOperator::Plus if temporal(&left) && days(&right) => {
-            Ok(scalar(ScalarFunc::DateAddDays, vec![left, right]))
+            Ok(moved(ScalarFunc::DateAddDays, vec![left, right]))
         }
         BinaryOperator::Plus if days(&left) && temporal(&right) => {
-            Ok(scalar(ScalarFunc::DateAddDays, vec![right, left]))
+            Ok(moved(ScalarFunc::DateAddDays, vec![right, left]))
         }
         BinaryOperator::Minus if temporal(&left) && temporal(&right) => {
             // Two DATEs differ by a number of days; with a TIMESTAMP
@@ -256,7 +359,7 @@ pub fn temporal_arithmetic(
             Ok(scalar(func, vec![left, right]))
         }
         BinaryOperator::Minus if temporal(&left) && days(&right) => {
-            Ok(scalar(ScalarFunc::DateSubDays, vec![left, right]))
+            Ok(moved(ScalarFunc::DateSubDays, vec![left, right]))
         }
         _ => Err((left, right)),
     }
@@ -290,10 +393,117 @@ fn is_timestamp(written: &Expr, bound: &BoundExpr) -> bool {
             data_type: DataType::Timestamp { .. } | DataType::TimestampTz { .. },
             ..
         } | ExprKind::Scalar {
-            func: ScalarFunc::ToTimestamp,
+            func: ScalarFunc::Oracle(OracleFunc::ToTimestamp | OracleFunc::ToTimestampTz),
             ..
         }
     )
+}
+
+/// `INTERVAL 'text' first [TO last]` with its declared digits.
+fn interval_expression(interval: &Interval) -> Result<BoundExpr, DbError> {
+    let field = |field: &DateTimeField| {
+        Ok(match field {
+            DateTimeField::Year => IntervalField::Year,
+            DateTimeField::Month => IntervalField::Month,
+            DateTimeField::Day => IntervalField::Day,
+            DateTimeField::Hour => IntervalField::Hour,
+            DateTimeField::Minute => IntervalField::Minute,
+            DateTimeField::Second => IntervalField::Second,
+            other => {
+                return Err(DbError::Syntax(format!("`{other}` is no interval field")));
+            }
+        })
+    };
+    let text = match interval.value.as_ref() {
+        Expr::Value(value) => value.value.clone().into_string(),
+        _ => None,
+    }
+    .ok_or_else(|| DbError::Syntax("INTERVAL takes a string literal".into()))?;
+    let first = field(
+        interval
+            .leading_field
+            .as_ref()
+            .ok_or_else(|| DbError::Syntax("INTERVAL needs a field".into()))?,
+    )?;
+    let last = interval.last_field.as_ref().map_or(Ok(first), field)?;
+    let value = interval_literal(&text, first, last)?;
+    let digits = |precision: Option<u64>, default: u8| {
+        precision.map_or(Ok(default), |precision| {
+            u8::try_from(precision)
+                .ok()
+                .filter(|precision| *precision <= 9)
+                .ok_or_else(raise::datetime_precision_out_of_range)
+        })
+    };
+    let lead = digits(interval.leading_precision, 2)?;
+    // The declared digits bound the leading field as it is written.
+    let written = text.trim().trim_start_matches(['+', '-']);
+    let leading = written
+        .split([' ', ':', '-', '.'])
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('0');
+    if leading.len() > usize::from(lead) {
+        return Err(DbError::OutOfRange {
+            domain: trixdb_core::RangeDomain::IntervalLeading {
+                precision: Some(lead),
+            },
+            column: None,
+        });
+    }
+    let data_type = match value {
+        Value::IntervalYm(_) => DataType::IntervalYm { precision: lead },
+        _ => DataType::IntervalDs {
+            day_precision: if first == IntervalField::Day { lead } else { 2 },
+            fraction_precision: digits(interval.fractional_seconds_precision, 6)?,
+        },
+    };
+    Ok(BoundExpr::cast(BoundExpr::literal(value), data_type))
+}
+
+/// `EXTRACT(field FROM value)`: the field has to belong to the value's type.
+fn extract(field: &DateTimeField, value: BoundExpr) -> Result<BoundExpr, DbError> {
+    let name = field.to_string().to_uppercase();
+    let data_type = value.data_type();
+    let plain = match name.as_str() {
+        "YEAR" => ExtractField::Year,
+        "MONTH" => ExtractField::Month,
+        "DAY" => ExtractField::Day,
+        "HOUR" => ExtractField::Hour,
+        "MINUTE" => ExtractField::Minute,
+        "SECOND" => ExtractField::Second,
+        "TIMEZONE_HOUR" | "TIMEZONE_MINUTE" => {
+            if !matches!(data_type, DataType::TimestampTz { .. }) {
+                return Err(DbError::Function(FunctionFault::Datetime(
+                    DatetimeFault::ExtractField,
+                )));
+            }
+            let hour = name == "TIMEZONE_HOUR";
+            return Ok(BoundExpr::scalar(
+                ScalarFunc::Oracle(OracleFunc::ZoneField { hour }),
+                vec![value],
+            ));
+        }
+        _ => {
+            return Err(DbError::Unsupported(format!("EXTRACT({name} FROM ...)")));
+        }
+    };
+    let calendar = matches!(
+        plain,
+        ExtractField::Year | ExtractField::Month | ExtractField::Day
+    );
+    let belongs = match data_type {
+        DataType::Date | DataType::DateOnly => calendar,
+        DataType::IntervalYm { .. } => matches!(plain, ExtractField::Year | ExtractField::Month),
+        DataType::IntervalDs { .. } => !matches!(plain, ExtractField::Year | ExtractField::Month),
+        _ => true,
+    };
+    if !belongs {
+        return Err(DbError::Function(FunctionFault::Datetime(
+            DatetimeFault::ExtractField,
+        )));
+    }
+    Ok(BoundExpr::scalar(ScalarFunc::Extract(plain), vec![value]))
 }
 
 /// `LISTAGG`, `MEDIAN`, the percentiles and `KEEP (DENSE_RANK ...)`.

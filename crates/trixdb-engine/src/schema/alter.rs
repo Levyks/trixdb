@@ -489,6 +489,8 @@ impl Alteration<'_> {
             spelling: String::new(),
             constraint: Some(constraint),
             state,
+            attributes: Default::default(),
+            key_index: None,
         };
         match constraint {
             TableConstraint::PrimaryKey {

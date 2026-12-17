@@ -2,6 +2,7 @@
 //! by the engine. The SQL frontend produces these values; listeners and the
 //! embedded facade consume them directly from the engine.
 
+use std::collections::BTreeMap;
 use trixdb_core::{ColumnMeta, DataType, DbError, Dialect, Domain, OwnedBind, Value};
 
 use crate::config::LanguageState;
@@ -189,6 +190,8 @@ pub struct ContextFingerprint {
     pub strict_vendor: bool,
     pub nls_date_format: Option<String>,
     pub nls_timestamp_format: Option<String>,
+    /// The session parameters the session has altered.
+    pub parameters: BTreeMap<String, String>,
     pub time_zone_minutes: i16,
     pub time_zone_region: Option<String>,
     pub routine_package: Option<String>,
@@ -207,6 +210,7 @@ impl ContextFingerprint {
             config.strict_vendor,
             config.date_format.clone(),
             config.timestamp_format.clone(),
+            config.display_params.clone(),
             config.time_zone_minutes,
             config.time_zone_region.clone(),
             config.routine_package.clone(),
@@ -223,6 +227,7 @@ impl ContextFingerprint {
         strict_vendor: bool,
         nls_date_format: Option<String>,
         nls_timestamp_format: Option<String>,
+        parameters: BTreeMap<String, String>,
         time_zone_minutes: i16,
         time_zone_region: Option<String>,
         routine_package: Option<String>,
@@ -235,6 +240,7 @@ impl ContextFingerprint {
             strict_vendor,
             nls_date_format,
             nls_timestamp_format,
+            parameters,
             time_zone_minutes,
             time_zone_region,
             routine_package,
@@ -253,6 +259,7 @@ impl ContextFingerprint {
             config.strict_vendor(),
             config.date_format().map(str::to_string),
             config.timestamp_format().map(str::to_string),
+            config.display_params().clone(),
             config.time_zone_minutes(),
             config.time_zone_region().map(str::to_string),
             config.routine_package().map(str::to_string),
@@ -268,6 +275,7 @@ impl ContextFingerprint {
             empty_string_as_null: self.empty_string_as_null,
             date_format: self.nls_date_format.clone(),
             timestamp_format: self.nls_timestamp_format.clone(),
+            parameters: self.parameters.clone(),
             time_zone_minutes: self.time_zone_minutes,
             time_zone_region: self.time_zone_region.clone(),
             routine_package: self.routine_package.clone(),

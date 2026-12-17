@@ -51,6 +51,98 @@ pub fn statistics_unavailable(schema: &str, name: &str) -> DbError {
     )
 }
 
+// Schema statement grammar.
+pub fn invalid_table_name() -> DbError {
+    ora(903, "invalid table name")
+}
+pub fn missing_left_parenthesis() -> DbError {
+    ora(906, "missing left parenthesis")
+}
+pub fn missing_right_parenthesis() -> DbError {
+    ora(907, "missing right parenthesis")
+}
+pub fn invalid_option() -> DbError {
+    ora(922, "missing or invalid option")
+}
+pub fn missing_or_invalid_integer() -> DbError {
+    ora(2017, "integer value required")
+}
+pub fn invalid_number_syntax() -> DbError {
+    ora(1722, "invalid number")
+}
+pub fn missing_expression() -> DbError {
+    ora(936, "missing expression")
+}
+pub fn missing_string() -> DbError {
+    ora(1780, "string literal required")
+}
+pub fn missing_identifier() -> DbError {
+    ora(931, "missing identifier")
+}
+pub fn invalid_lock_mode() -> DbError {
+    ora(1737, "valid modes: [ROW] SHARE, [[SHARE] ROW] EXCLUSIVE, SHARE UPDATE")
+}
+pub fn invalid_constraint_name() -> DbError {
+    ora(2250, "missing or invalid constraint name")
+}
+pub fn missing_constraint_specification() -> DbError {
+    ora(2253, "constraint specification not allowed here")
+}
+pub fn constraint_not_deferrable() -> DbError {
+    ora(2447, "cannot defer a constraint that is not deferrable")
+}
+pub fn no_such_constraint() -> DbError {
+    ora(2448, "constraint does not exist")
+}
+pub fn duplicate_null_specification() -> DbError {
+    ora(2258, "duplicate or conflicting NULL and/or NOT NULL specifications")
+}
+pub fn duplicate_key_specification() -> DbError {
+    ora(2259, "duplicate UNIQUE/PRIMARY KEY specifications")
+}
+pub fn key_already_declared() -> DbError {
+    ora(2261, "such unique or primary key already exists in the table")
+}
+pub fn missing_data_type() -> DbError {
+    ora(2263, "need to specify the datatype for this column")
+}
+pub fn invalid_alter_table_option() -> DbError {
+    ora(1735, "invalid ALTER TABLE option")
+}
+pub fn no_alter_table_option() -> DbError {
+    ora(2210, "no options specified for ALTER TABLE")
+}
+pub fn invalid_alter_index_option() -> DbError {
+    ora(2243, "invalid ALTER INDEX or ALTER MATERIALIZED VIEW option")
+}
+pub fn index_organized_without_key() -> DbError {
+    ora(25175, "no PRIMARY KEY constraint found")
+}
+pub fn invalid_sequence_name() -> DbError {
+    ora(2277, "invalid sequence name")
+}
+pub fn no_alter_sequence_option() -> DbError {
+    ora(2286, "no options specified for ALTER SEQUENCE")
+}
+pub fn single_identity_column() -> DbError {
+    ora(30669, "table can have only one identity column")
+}
+pub fn identity_column_type() -> DbError {
+    ora(30675, "identity column must be a numeric type")
+}
+pub fn unexpected_column_item() -> DbError {
+    ora(3099, "unexpected item in a column definition")
+}
+pub fn missing_keyword(word: &str) -> DbError {
+    ora(2000, format!("missing {word} keyword"))
+}
+pub fn duplicate_sequence_option(option: &str) -> DbError {
+    ora(
+        2278,
+        format!("duplicate or conflicting {option} specifications"),
+    )
+}
+
 // Declared types.
 pub fn number_precision_out_of_range() -> DbError {
     ora(
@@ -78,6 +170,23 @@ pub fn datetime_precision_out_of_range() -> DbError {
 }
 pub fn invalid_datatype() -> DbError {
     ora(902, "invalid datatype")
+}
+
+// Builtin calls.
+pub fn mixed_intervals() -> DbError {
+    ora(30081, "invalid data type for datetime/interval arithmetic")
+}
+pub fn unknown_function(name: &str) -> DbError {
+    ora(904, format!("\"{name}\": invalid identifier"))
+}
+pub fn trim_set_too_long() -> DbError {
+    ora(30001, "trim set should have only one character")
+}
+pub fn not_enough_arguments(function: &str) -> DbError {
+    ora(938, format!("not enough arguments for function {function}"))
+}
+pub fn too_many_arguments(function: &str) -> DbError {
+    ora(939, format!("too many arguments for function {function}"))
 }
 
 // PL/SQL runtime and compile conditions. These exist only in the Oracle

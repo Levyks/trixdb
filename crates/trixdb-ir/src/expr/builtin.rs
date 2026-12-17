@@ -90,8 +90,6 @@ impl ScalarFunc {
             Self::Left | Self::Right => &[Text, Numeric],
             Self::Chr | Self::Char | Self::Sqrt(_) | Self::Power | Self::Mod(_) => &[Numeric],
             Self::Trim(_) | Self::Replace(_) | Self::Instr => &[Any],
-            Self::ToDate | Self::ToTimestamp => &[Text, Text],
-            Self::ToChar => &[Any, Text],
             Self::AddMonths => &[Temporal, Numeric],
             Self::TimestampDiff | Self::DateDiffDays => &[Temporal],
             Self::DateAddDays | Self::DateSubDays => &[Temporal, Numeric],
@@ -112,7 +110,6 @@ impl ScalarFunc {
             | Self::Chr
             | Self::Substr
             | Self::Trunc
-            | Self::ToChar
             | Self::Power
             | Self::Sqrt(_)
             | Self::TimestampDiff
@@ -217,6 +214,14 @@ impl WindowKind {
         !matches!(
             self,
             Self::FirstValue | Self::LastValue | Self::NthValue | Self::RatioToReport
+        )
+    }
+
+    /// Whether the result is a share of a whole.
+    pub fn is_fraction(self) -> bool {
+        matches!(
+            self,
+            Self::PercentRank | Self::CumeDist | Self::RatioToReport
         )
     }
 
