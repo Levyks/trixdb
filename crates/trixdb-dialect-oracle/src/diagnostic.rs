@@ -191,6 +191,10 @@ fn classify(error: &DbError) -> (u32, String) {
             // Numbers below need reference evidence.
             Rule::DefaultWithGenerated => 900,
             Rule::PrimaryKeyColumnNull(_) => 1451,
+            Rule::SpatialIndexKeyParts
+            | Rule::SpatialIndexPrefix
+            | Rule::SpatialIndexGeometry
+            | Rule::SpatialIndexNotNull => 900,
         }),
         DbError::SavepointMissing(_) => plain(1086),
         DbError::SessionPoisoned => plain(600),

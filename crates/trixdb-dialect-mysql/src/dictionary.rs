@@ -782,10 +782,20 @@ impl MysqlCursor {
                     v(if index_column.desc { "D" } else { "A" })
                 },
                 Value::Null,
-                index_column.prefix.map(|p| Value::Int64(i64::from(p))).unwrap_or(Value::Null),
+                if index.attributes.spatial {
+                    Value::Int64(32)
+                } else {
+                    index_column.prefix.map(|p| Value::Int64(i64::from(p))).unwrap_or(Value::Null)
+                },
                 Value::Null,
                 v(if column.nullable { "YES" } else { "" }),
-                v(if fulltext { "FULLTEXT" } else { "BTREE" }),
+                v(if index.attributes.spatial {
+                    "SPATIAL"
+                } else if fulltext {
+                    "FULLTEXT"
+                } else {
+                    "BTREE"
+                }),
                 v(""),
                 v(""),
                 v("YES"),
@@ -1500,6 +1510,8 @@ pub fn execute_show(
                     .collect();
                 let keyword = if index.is_fulltext() {
                     "FULLTEXT KEY"
+                } else if index.attributes.spatial {
+                    "SPATIAL KEY"
                 } else if index.unique {
                     "UNIQUE KEY"
                 } else {
@@ -1649,13 +1661,23 @@ pub fn execute_show_command(
                             v(if index_column.desc { "D" } else { "A" })
                         },
                         cardinality.clone(),
-                        index_column
-                            .prefix
-                            .map(|p| Value::Int64(i64::from(p)))
-                            .unwrap_or(Value::Null),
+                        if index.attributes.spatial {
+                            Value::Int64(32)
+                        } else {
+                            index_column
+                                .prefix
+                                .map(|p| Value::Int64(i64::from(p)))
+                                .unwrap_or(Value::Null)
+                        },
                         Value::Null,
                         v(if column.nullable { "YES" } else { "" }),
-                        v(if fulltext { "FULLTEXT" } else { "BTREE" }),
+                        v(if index.attributes.spatial {
+                            "SPATIAL"
+                        } else if fulltext {
+                            "FULLTEXT"
+                        } else {
+                            "BTREE"
+                        }),
                         v(""),
                         v(""),
                         v(if index.attributes.invisible { "NO" } else { "YES" }),

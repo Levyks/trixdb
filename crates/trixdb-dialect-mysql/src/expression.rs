@@ -1295,11 +1295,24 @@ impl<H: LowerHost + ?Sized> Binder<'_, H> {
                 .name
                 .0
                 .last()
-                .map(ToString::to_string)
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.clone())
                 .unwrap_or_default();
-            return Err(DbError::Unsupported(format!(
-                "unsupported scalar function `{written}`"
-            )));
+            let schema = match function.name.0.as_slice() {
+                [qualifier, _] => qualifier.as_ident().map_or_else(
+                    || self.host.schema_name().to_string(),
+                    |ident| ident.value.clone(),
+                ),
+                _ => self
+                    .host
+                    .selected_schema()
+                    .unwrap_or(self.host.schema_name())
+                    .to_string(),
+            };
+            return Err(my(
+                1305,
+                format!("FUNCTION {schema}.{written} does not exist"),
+            ));
         };
         if written != args.len() || !(signature.min..=signature.max).contains(&written) {
             return Err(wrong_count());

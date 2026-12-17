@@ -1251,12 +1251,15 @@ fn encode_index(index: &IndexDef) -> Vec<u8> {
         w.boolf(14, key.owned);
         w.boolf(15, key.unique);
     }
+    if attributes.spatial {
+        w.boolf(16, true);
+    }
     w.out
 }
 
 fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
     let r = TlvReader::parse(data)?;
-    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?;
+    r.reject_unknown(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])?;
     let columns = decode_nested_list(r.required(3)?)?
         .iter()
         .map(|item| decode_index_column(item))
@@ -1306,6 +1309,7 @@ fn decode_index(data: &[u8]) -> Result<IndexDef, DbError> {
             comment: r.opt_strf(10)?.unwrap_or_default(),
             invisible: r.opt_boolf(11)?.unwrap_or(false),
             supports_key: r.opt_boolf(12)?.unwrap_or(false),
+            spatial: r.opt_boolf(16)?.unwrap_or(false),
         },
         key_index: match r.opt_strf(13)? {
             Some(name) => Some(crate::catalog::KeyIndexRef {

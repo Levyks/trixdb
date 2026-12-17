@@ -775,6 +775,14 @@ pub enum Rule {
     EnableUniqueViolation,
     /// `ENABLE VALIDATE` found existing rows violating a foreign key.
     EnableForeignKeyViolation,
+    /// A SPATIAL index has more than its one allowed key part.
+    SpatialIndexKeyParts,
+    /// A SPATIAL index key part has a prefix length.
+    SpatialIndexPrefix,
+    /// A SPATIAL index names a column that is not a geometry type.
+    SpatialIndexGeometry,
+    /// A SPATIAL index names a column that may hold NULL.
+    SpatialIndexNotNull,
 }
 
 impl std::fmt::Display for Rule {
@@ -998,6 +1006,18 @@ impl std::fmt::Display for Rule {
             }
             Self::EnableForeignKeyViolation => {
                 f.write_str("cannot validate constraint - parent key not found")
+            }
+            Self::SpatialIndexKeyParts => {
+                f.write_str("Too many key parts specified; max 1 parts allowed")
+            }
+            Self::SpatialIndexPrefix => f.write_str(
+                "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+            ),
+            Self::SpatialIndexGeometry => {
+                f.write_str("A SPATIAL index may only contain a geometrical type column")
+            }
+            Self::SpatialIndexNotNull => {
+                f.write_str("All parts of a SPATIAL index must be NOT NULL")
             }
         }
     }

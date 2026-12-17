@@ -575,6 +575,9 @@ fn declared_indexes(
         );
     }
     for (ordinal, spec) in plain.into_iter().enumerate() {
+        if spec.attributes.spatial {
+            validate_spatial_index(columns, &spec)?;
+        }
         let mut resolved = Vec::with_capacity(spec.keys.len());
         for (key, desc) in &spec.keys {
             let IndexKey::Column { name, prefix } = key else {
@@ -657,6 +660,36 @@ pub(super) fn validate_fulltext_columns(
                 column.name
             )));
         }
+    }
+    Ok(())
+}
+
+/// MySQL allows one NOT NULL geometry column in a SPATIAL index.
+pub(super) fn validate_spatial_index(
+    columns: &[ColumnDef],
+    spec: &NewIndex,
+) -> Result<(), DbError> {
+    if spec.keys.len() != 1 {
+        return Err(DbError::Rule(Rule::SpatialIndexKeyParts));
+    }
+    let (key, _) = &spec.keys[0];
+    let IndexKey::Column { name, prefix } = key else {
+        return Err(DbError::Unsupported(
+            "expression keys in a table index require a standalone CREATE INDEX".into(),
+        ));
+    };
+    if prefix.is_some() {
+        return Err(DbError::Rule(Rule::SpatialIndexPrefix));
+    }
+    let slot = columns
+        .iter()
+        .position(|column| !column.hidden && column.name == *name)
+        .ok_or_else(|| DbError::ColumnNotFound(name.clone()))?;
+    if !matches!(columns[slot].data_type, DataType::Geometry { .. }) {
+        return Err(DbError::Rule(Rule::SpatialIndexGeometry));
+    }
+    if columns[slot].nullable {
+        return Err(DbError::Rule(Rule::SpatialIndexNotNull));
     }
     Ok(())
 }

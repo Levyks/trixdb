@@ -43,7 +43,7 @@ fn null_coalescing_spellings_are_dialect_scoped() {
     assert_eq!(result, vec![vec![Value::Int64(3)]]);
     let message = err(&mut mysql, "SELECT NVL(NULL, 7)");
     assert!(
-        message.contains("unsupported scalar function"),
+        message.contains("does not exist"),
         "mysql must reject oracle NVL: {message}"
     );
     // IFNULL's two-argument contract is enforced exactly.
@@ -207,7 +207,7 @@ fn oracle_to_date_is_dialect_scoped() {
     let mut mysql = engine.session(SessionConfig::mysql());
     let message = err(&mut mysql, "SELECT TO_DATE('2024-01-15', 'YYYY-MM-DD')");
     assert!(
-        message.contains("unsupported scalar function"),
+        message.contains("does not exist"),
         "mysql must reject oracle TO_DATE: {message}"
     );
 }

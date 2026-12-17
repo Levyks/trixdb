@@ -446,19 +446,28 @@ pub fn lower_constraint(
             attributes: index_attributes(&index.index_options),
         })),
         TableConstraint::FulltextOrSpatial(index) => {
-            if !index.fulltext {
-                return Err(DbError::Unsupported(
-                    "SPATIAL indexes are not supported".into(),
-                ));
+            if index.fulltext {
+                ConstraintSpec::Index(Box::new(IndexSpec {
+                    name: name(index.opt_index_name.as_ref()),
+                    kind: IndexKind::Fulltext,
+                    unique: false,
+                    declared_constraint: false,
+                    keys: index_keys(rules, &index.columns)?,
+                    attributes: IndexAttributes::default(),
+                }))
+            } else {
+                ConstraintSpec::Index(Box::new(IndexSpec {
+                    name: name(index.opt_index_name.as_ref()),
+                    kind: IndexKind::Secondary,
+                    unique: false,
+                    declared_constraint: false,
+                    keys: index_keys(rules, &index.columns)?,
+                    attributes: IndexAttributes {
+                        spatial: true,
+                        ..Default::default()
+                    },
+                }))
             }
-            ConstraintSpec::Index(Box::new(IndexSpec {
-                name: name(index.opt_index_name.as_ref()),
-                kind: IndexKind::Fulltext,
-                unique: false,
-                declared_constraint: false,
-                keys: index_keys(rules, &index.columns)?,
-                attributes: IndexAttributes::default(),
-            }))
         }
         TableConstraint::Check(check) => ConstraintSpec::Check {
             name: name(check.name.as_ref()),
