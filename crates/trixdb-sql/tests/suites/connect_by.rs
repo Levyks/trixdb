@@ -7,7 +7,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -300,7 +300,7 @@ fn budget_bounded_level_generator_streams_all_rows() {
     match result {
         Ok(execution) => {
             let outcome = execution.outcome;
-            let trixdb_sql::prepared::Outcome::Rows(cursor) = outcome else {
+            let trixdb_sql::Outcome::Rows(cursor) = outcome else {
                 panic!("rows expected");
             };
             match cursor.into_rows() {

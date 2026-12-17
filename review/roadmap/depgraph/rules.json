@@ -404,6 +404,7 @@
       "trixdb_core::Phase",
       "trixdb_core::Retry",
       "trixdb_core::Row",
+      "trixdb_core::Uuid",
       "trixdb_core::Value",
       "trixdb_core::Vendor",
       "trixdb_engine::result::BatchFailure",
@@ -429,6 +430,8 @@
       "trixdb_sql::CancelSignal",
       "trixdb_sql::CatalogHeader",
       "trixdb_sql::CatalogInspection",
+      "trixdb_sql::ChunkedBatch",
+      "trixdb_sql::CursorCell",
       "trixdb_sql::DEFAULT_PERSISTENT_LAYOUT",
       "trixdb_sql::Description",
       "trixdb_sql::Durability",
@@ -517,10 +520,24 @@
       "session": "engine",
       "transaction": "engine",
       "prepared": "engine",
-      "program": "engine",
       "access": "engine",
       "account": "engine",
-      "command": "engine"
+      "command": "engine",
+      "admission": "engine",
+      "batch": "engine",
+      "execution": "engine",
+      "login": "engine",
+      "procedure": "engine",
+      "rights": "engine",
+      "schema": "engine",
+      "schema::alter": "engine",
+      "schema::index": "engine",
+      "schema::objects": "engine",
+      "schema::table": "engine",
+      "settings": "engine",
+      "statement_cache": "engine",
+      "triggers": "engine",
+      "write_program": "executor"
     },
     "patterns": {
       "DbError::Oracle": [
@@ -820,5 +837,20 @@
     "tnswire",
     "opensrv-mysql",
     "oracle-rs"
-  ]
+  ],
+  "unsupported_target_edges": {
+    "comment": "Edges cargo metadata reports only for a target no build supports, optionally for one version line (name@0.4). They are left out of the transitive closure, and reported if a graph resolved for a supported target contains them.",
+    "edges": [
+      {
+        "from": "uuid",
+        "to": "js-sys",
+        "reason": "uuid uses js-sys only on wasm built with the atomics target feature; supported wasm is single-threaded."
+      },
+      {
+        "from": "getrandom@0.4",
+        "to": "js-sys",
+        "reason": "getrandom uses js-sys only on wasm built with the atomics target feature, like uuid."
+      }
+    ]
+  }
 }

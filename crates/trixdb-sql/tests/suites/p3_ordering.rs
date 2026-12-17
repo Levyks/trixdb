@@ -4,7 +4,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();

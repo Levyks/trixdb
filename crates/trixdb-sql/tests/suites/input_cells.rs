@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn scalar(session: &mut trixdb_sql::Session, sql: &str) -> Value {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {

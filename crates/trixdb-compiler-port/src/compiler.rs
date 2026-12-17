@@ -38,6 +38,9 @@ pub struct CompileInput<'a> {
     pub storage: &'a trixdb_storage::Storage,
     /// Rights view owners and nested definitions are checked under.
     pub rights: Arc<dyn trixdb_ir::PlanRights>,
+    /// The plan controls the program is compiled under, and where its work is
+    /// counted.
+    pub instr: &'a Arc<trixdb_ir::controls::PlanInstrumentation>,
 }
 
 /// Parser-free summary of one SQL source or script, used by adapters to

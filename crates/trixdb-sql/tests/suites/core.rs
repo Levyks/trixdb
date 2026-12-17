@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn row_values(result: Execution) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = result.outcome else {

@@ -4,7 +4,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DbError, Value};
-use trixdb_sql::prepared::Outcome;
+use trixdb_sql::Outcome;
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 fn run(session: &mut Session, sql: &str) {

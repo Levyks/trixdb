@@ -7210,6 +7210,7 @@ mod staged {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use trixdb_compiler_port::procedure::OutputBuffer;
         use trixdb_core::DataType;
 
         struct MockHost {

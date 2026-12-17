@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use trixdb_core::{DataType, DbError, Value};
 use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, EngineOptions, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, EngineOptions, SessionConfig, Outcome};
 
 fn engine() -> Engine {
     Engine::in_memory().unwrap()

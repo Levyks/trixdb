@@ -13,7 +13,7 @@ use support::rows;
 use trixdb_core::Dialect;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::controls::PlanControls;
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 use trixdb_storage::Storage;
 
 fn engine_with_items() -> Engine {

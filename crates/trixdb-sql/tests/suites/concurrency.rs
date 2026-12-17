@@ -1,6 +1,6 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn count(session: &mut trixdb_sql::Session, sql: &str) -> i64 {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {

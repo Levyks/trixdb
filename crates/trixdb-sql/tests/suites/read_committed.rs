@@ -2,7 +2,7 @@
 use std::sync::{Arc, Barrier};
 
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, IsolationLevel, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, IsolationLevel, SessionConfig, Outcome};
 
 fn val_i64(session: &mut trixdb_sql::Session, sql: &str) -> i64 {
     let Outcome::Rows(mut rows) = session.execute(sql, &[]).unwrap().outcome else {

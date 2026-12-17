@@ -29,7 +29,7 @@ fn fixture(rows: i64, budget_bytes: u64) -> Session {
     session
 }
 
-fn pull_all(mut cursor: trixdb_sql::prepared::QueryCursor) -> usize {
+fn pull_all(mut cursor: trixdb_sql::QueryCursor) -> usize {
     let mut count = 0;
     while cursor.next_row().unwrap().is_some() {
         count += 1;

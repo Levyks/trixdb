@@ -27,26 +27,13 @@ trixdb-planner.workspace = true
 trixdb-executor.workspace = true
 trixdb-dialect-oracle.workspace = true
 trixdb-dialect-mysql.workspace = true
-bytes.workspace = true
-chrono.workspace = true
-pbkdf2.workspace = true
-rand.workspace = true
-sha1.workspace = true
-sha2.workspace = true
-regex = "1"
-postcard.workspace = true
-serde.workspace = true
 sqlparser.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 tempfile = "3"
 # Per-instance commit fault injection for the bootstrap atomicity test.
 trixdb-storage = { workspace = true, features = ["fault-injection"] }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
 
 [[example]]
 name = "join_lab"

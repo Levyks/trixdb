@@ -54,7 +54,7 @@ impl SqlQuery {
         let probe = input.storage.begin()?;
         let frozen = Arc::new(FrozenReadView::capture(&probe));
         let read = ReadContext::of_compile(input, &probe, &frozen, &nulls);
-        let program = QueryProgram::compile(query, &read, &usage)?;
+        let program = QueryProgram::compile_body(query, &read, &usage)?;
         let output = match &program {
             Some(program) => program.describe(&read)?,
             None => describe_uncompiled(query, &read, &usage)?.0,

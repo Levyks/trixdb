@@ -1114,6 +1114,7 @@ name = "trixdb"
 version = "0.1.0"
 dependencies = [
  "trixdb-core",
+ "trixdb-engine",
  "trixdb-sql",
 ]
 
@@ -1127,12 +1128,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-compiler-port"
+version = "0.1.0"
+dependencies = [
+ "trixdb-catalog",
+ "trixdb-core",
+ "trixdb-executor",
+ "trixdb-ir",
+ "trixdb-storage",
+]
+
+[[package]]
 name = "trixdb-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
  "thiserror",
+ "uuid",
  "wasm-bindgen",
 ]
 
@@ -1142,6 +1155,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-frontend-support",
  "trixdb-ir",
@@ -1153,6 +1167,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-frontend-support",
  "trixdb-ir",
@@ -1175,11 +1190,9 @@ dependencies = [
  "thiserror",
  "tracing",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
- "trixdb-dialect-mysql",
- "trixdb-dialect-oracle",
  "trixdb-executor",
- "trixdb-frontend-support",
  "trixdb-ir",
  "trixdb-planner",
  "trixdb-rowstore",
@@ -1213,6 +1226,7 @@ version = "0.1.0"
 dependencies = [
  "sqlparser",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-ir",
 ]
@@ -1267,6 +1281,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "trixdb-catalog",
+ "trixdb-compiler-port",
  "trixdb-core",
  "trixdb-dialect-mysql",
  "trixdb-dialect-oracle",
@@ -1337,6 +1352,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.4",
  "js-sys",
  "wasm-bindgen",
 ]

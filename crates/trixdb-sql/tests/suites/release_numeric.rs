@@ -170,7 +170,7 @@ fn lossy_decimal_string_cast_is_rejected() {
             &[],
         )
         .unwrap();
-    let trixdb_sql::prepared::Outcome::Rows(rows) = execution.outcome else {
+    let trixdb_sql::Outcome::Rows(rows) = execution.outcome else {
         panic!("expected rows")
     };
     let outcome = rows.into_rows();

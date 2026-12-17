@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-use trixdb_sql::prepared::Outcome;
+use trixdb_sql::Outcome;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {

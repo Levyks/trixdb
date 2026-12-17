@@ -80,6 +80,13 @@ class Rules:
         return "*" in allow or b in allow
 
 
+def matches(node: str, spec: str) -> bool:
+    """Whether `name@version` is the crate `spec` names: `name`, or
+    `name@prefix` for the versions under that prefix."""
+    name, _, version = spec.partition("@")
+    return name_of(node) == name and (not version or (node + ".").startswith(f"{name}@{version}."))
+
+
 def _adjacency(edges) -> dict[str, set[str]]:
     adj: dict[str, set[str]] = {}
     for a, b in edges:
@@ -146,32 +153,59 @@ def package_violations(graph: dict, rules: Rules) -> list[dict]:
                     add({"category": "external-dependency", "from": a, "to": b,
                          "id": vid("external-dependency", a, b), "detail": msg}, origin)
 
-    # transitive closure from lower components over the union of normal edges
+    # edges that exist only for a target no build supports; a graph resolved for
+    # one concrete (supported) target must not contain them
+    exempt = r.get("unsupported_target_edges", {}).get("edges", [])
+
+    def unsupported(a: str, b: str) -> bool:
+        return any(matches(a, e["from"]) and matches(b, e["to"]) for e in exempt)
+
+    for cname, cfg in sorted(graph.get("configs", {}).items()):
+        flags = cfg.get("flags", [])
+        target = flags[flags.index("--target") + 1] if "--target" in flags else "all"
+        if target == "all":
+            continue
+        for a, b in sorted(cfg["normal"]["edges"]):
+            if unsupported(a, b):
+                add({"category": "closure-forbidden", "from": a, "to": b, "id": vid("closure-forbidden", a, b),
+                     "detail": f"listed in unsupported_target_edges but built for supported target {target}"},
+                    f"tree:{cname}")
+
+    # transitive closure from lower components over the union of normal edges,
+    # by exact version: two versions of a crate have different dependencies
+    exact = [e for cfg in graph.get("configs", {}).values() for e in cfg["normal"]["edges"]]
+    exact += [e for md in graph.get("metadata", {}).values() for k in checked_kinds for e in md["edges"].get(k, [])]
+    exact_adj = _adjacency((a, b) for a, b in exact if not unsupported(a, b))
     union_adj = _adjacency(e for edges in origins.values() for e in edges)
     forbidden = set(r["forbidden_below_compiler"]["crates"])
     forbidden_comps = set(r["forbidden_below_compiler"]["components"])
     lower_pkgs = sorted(p for p, c in rules.pkg_comp.items() if c in r["lower_components"])
     for start in lower_pkgs:
-        if start not in union_adj:
-            continue
+        seeds = sorted(n for n in exact_adj if name_of(n) == start)
         prev = {start: None}
-        q = deque([start])
+        q = deque()
+        for seed in seeds:
+            for nxt in sorted(exact_adj[seed]):
+                if nxt not in prev:
+                    prev[nxt] = start
+                    q.append(nxt)
         while q:
             cur = q.popleft()
-            for nxt in sorted(union_adj.get(cur, ())):
+            for nxt in sorted(exact_adj.get(cur, ())):
                 if nxt in prev:
                     continue
                 prev[nxt] = cur
                 q.append(nxt)
-        for node in sorted(prev):
+        for found in sorted(prev):
+            node = name_of(found)
             if node == start:
                 continue
             bad = node in forbidden or rules.comp(node) in forbidden_comps or rules.comp(node) == UNMAPPED
             if not bad:
                 continue
-            path, p = [], node
+            path, p = [], found
             while p is not None:
-                path.append(p)
+                path.append(name_of(p))
                 p = prev[p]
             add({"category": "closure-forbidden", "from": start, "to": node,
                  "id": vid("closure-forbidden", start, node),

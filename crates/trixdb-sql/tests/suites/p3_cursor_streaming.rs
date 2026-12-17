@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::prepared::Outcome;
+use trixdb_sql::Outcome;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
@@ -44,7 +44,7 @@ fn int_rows(rows: Vec<trixdb_core::Row>) -> Vec<(i64, i64)> {
         .collect()
 }
 
-fn open_cursor(session: &mut trixdb_sql::Session) -> trixdb_sql::prepared::QueryCursor {
+fn open_cursor(session: &mut trixdb_sql::Session) -> trixdb_sql::QueryCursor {
     // `id + 1 > 0` is always true but not a simple-path conjunct: the query
     // must plan through the generic pipeline, which is what streams. The
     // cancellation test is the canary Ã¢â‚¬â€ a materialized cursor can never
@@ -515,7 +515,7 @@ fn simple_eligible_unbounded_scan_streams_too() {
     let outcome = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
         .unwrap();
-    let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
+    let trixdb_sql::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!("expected rows")
     };
     let first = cursor.fetch(5, 1 << 20).unwrap();
@@ -542,7 +542,7 @@ fn simple_eligible_unbounded_scan_streams_too() {
     let outcome = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
         .unwrap();
-    let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
+    let trixdb_sql::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!()
     };
     let _ = cursor.fetch(5, 1 << 20).unwrap();
@@ -556,7 +556,7 @@ fn streaming_small_scan_content_exact() {
     let outcome = session
         .execute("SELECT id, v FROM s ORDER BY id", &[])
         .unwrap();
-    let trixdb_sql::prepared::Outcome::Rows(mut cursor) = outcome.outcome else {
+    let trixdb_sql::Outcome::Rows(mut cursor) = outcome.outcome else {
         panic!()
     };
     let mut all = Vec::new();

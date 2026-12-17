@@ -111,6 +111,17 @@ fn text_and_prepared_executions_reuse_one_program_and_match_fresh_planning() {
             assert_eq!(prepared, rows(&mut fresh, sql, &binds), "{sql} {binds:?}");
         }
         let stats = cached.plan_stats();
+        // The handle shares the program the text compiled.
+        assert_eq!(stats.program_compiles, 0, "{sql}");
+        assert_eq!(stats.program_opens, 4, "{sql}");
+
+        // Without it, preparing compiles once and executing never does.
+        let mut first = engine.session(SessionConfig::oracle());
+        let statement = first.prepare(sql).unwrap();
+        for value in binds() {
+            first.execute_prepared(&statement, &[value]).unwrap();
+        }
+        let stats = first.plan_stats();
         assert_eq!(stats.program_compiles, 1, "{sql}");
         assert_eq!(stats.program_opens, 4, "{sql}");
     }

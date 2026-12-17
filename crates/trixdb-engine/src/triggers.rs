@@ -296,7 +296,14 @@ impl TriggerHost<'_, '_> {
                 "a trigger statement without a program was not refused".into(),
             ));
         };
-        let input = compile_input(env.engine, env.catalog, config, statement, rights);
+        let input = compile_input(
+            env.engine,
+            env.catalog,
+            config,
+            statement,
+            rights,
+            env.instr,
+        );
         let mutating = env.nested.borrow().mutating.clone();
         if !mutating.is_empty()
             && let Some((schema, table)) = source

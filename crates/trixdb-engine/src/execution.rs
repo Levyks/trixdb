@@ -502,6 +502,7 @@ pub(crate) fn compile_input<'a>(
     config: &'a LanguageState,
     statement: &'a Statement,
     rights: &Arc<RightsContext>,
+    instr: &'a Arc<PlanInstrumentation>,
 ) -> CompileInput<'a> {
     CompileInput {
         engine_id: engine.inner.engine_id,
@@ -510,6 +511,7 @@ pub(crate) fn compile_input<'a>(
         layout: &statement.layout,
         storage: &engine.inner.storage,
         rights: as_plan_rights(Arc::clone(rights)),
+        instr,
     }
 }
 
@@ -709,7 +711,14 @@ impl Session {
                 rights: self.rights_on(cut),
             },
         };
-        let input = compile_input(engine, cut, language, call.statement, &authorized.rights);
+        let input = compile_input(
+            engine,
+            cut,
+            language,
+            call.statement,
+            &authorized.rights,
+            &self.core.instrumentation,
+        );
         if inherited.is_none() {
             if authorized.rights.rights.is_restricted() {
                 let resolved;
@@ -756,7 +765,14 @@ impl Session {
         // and the revoked user must be told it lost access, not that its
         // handle is old.
         if rights.rights.is_restricted() {
-            let input = compile_input(&self.engine, &cut, &self.core.language, statement, &rights);
+            let input = compile_input(
+                &self.engine,
+                &cut,
+                &self.core.language,
+                statement,
+                &rights,
+                &self.core.instrumentation,
+            );
             let plan = match &statement.action {
                 StatementAction::Compiled(source) => source.access(&input)?,
                 _ => program.access.clone(),

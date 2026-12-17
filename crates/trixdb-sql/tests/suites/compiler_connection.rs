@@ -4,79 +4,147 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use trixdb_compiler_port::{CompileInput, Compiler, Program};
-use trixdb_core::{DbError, Fault, FaultContext, Phase, Value};
+use trixdb_catalog::{CatalogState, CreationContext, ProgramUnitDef, TableDef, ViewDef};
+use trixdb_compiler_port::schema::DefinitionTables;
+use trixdb_compiler_port::{
+    AccessPlan, BindConfig, ColumnDefault, CompileInput, Compiler, DefinitionExpr, NormalizedText,
+    ProceduralEntry, ProceduralRuntime, Program, ScriptAnalysis, Source, Statement,
+    StatementAction, StatementSource, TriggerCompiler, ViewAccess,
+};
+use trixdb_core::{DbError, Fault, Span, Value};
+use trixdb_ir::expr::BoundExpr;
 use trixdb_sql::compiler::SqlCompiler;
 use trixdb_engine::result::{Outcome};
 use trixdb_sql::{Engine, SessionConfig};
 
-struct CountingCompiler {
-    inner: SqlCompiler,
+/// Compilations asked for, and whether they fail.
+#[derive(Default)]
+struct Compilations {
     calls: AtomicUsize,
     fail: AtomicBool,
 }
 
-impl Compiler for CountingCompiler {
-    fn compile(&self, input: CompileInput<'_>) -> Result<Arc<Program>, Fault> {
-        self.calls.fetch_add(1, Ordering::AcqRel);
-        if self.fail.load(Ordering::Acquire) {
-            return Err(Fault::new(
-                DbError::Oracle {
-                    code: 90999,
-                    message: "injected compiler connection failure".into(),
-                },
-                FaultContext::in_phase(Phase::Prepare),
-            ));
+/// The real compiler with every compilation counted.
+#[derive(Default)]
+struct CountingCompiler {
+    inner: SqlCompiler,
+    compilations: Arc<Compilations>,
+}
+
+impl std::ops::Deref for CountingCompiler {
+    type Target = Compilations;
+
+    fn deref(&self) -> &Compilations {
+        &self.compilations
+    }
+}
+
+struct CountingSource {
+    inner: Arc<dyn StatementSource>,
+    compilations: Arc<Compilations>,
+}
+
+impl StatementSource for CountingSource {
+    fn access(&self, input: &CompileInput<'_>) -> Result<AccessPlan, DbError> {
+        self.inner.access(input)
+    }
+
+    fn compile(&self, input: &CompileInput<'_>) -> Result<Program, DbError> {
+        self.compilations.calls.fetch_add(1, Ordering::AcqRel);
+        if self.compilations.fail.load(Ordering::Acquire) {
+            return Err(DbError::Oracle {
+                code: 90999,
+                message: "injected compiler connection failure".into(),
+            });
         }
         self.inner.compile(input)
     }
 
-    fn access_plan(
-        &self,
-        input: CompileInput<'_>,
-    ) -> Result<trixdb_compiler_port::AccessPlan, Fault> {
-        self.inner.access_plan(input)
+    fn relations(&self, input: &CompileInput<'_>) -> Vec<(String, String)> {
+        self.inner.relations(input)
+    }
+}
+
+impl Compiler for CountingCompiler {
+    fn parse(&self, source: &Source<'_>) -> Result<Arc<Statement>, Fault> {
+        let mut statement = self.inner.parse(source)?.as_ref().clone();
+        if let StatementAction::Compiled(inner) = &statement.action {
+            statement.action = StatementAction::Compiled(Arc::new(CountingSource {
+                inner: Arc::clone(inner),
+                compilations: Arc::clone(&self.compilations),
+            }));
+        }
+        Ok(Arc::new(statement))
     }
 
-    fn compile_check(
+    fn procedural_entry(&self, source: &Source<'_>) -> Option<ProceduralEntry> {
+        self.inner.procedural_entry(source)
+    }
+
+    fn normalize(&self, source: &Source<'_>, empty_as_null: bool) -> Option<NormalizedText> {
+        self.inner.normalize(source, empty_as_null)
+    }
+
+    fn analyze_source(&self, source: &Source<'_>) -> Result<ScriptAnalysis, Fault> {
+        self.inner.analyze_source(source)
+    }
+
+    fn view_access(&self, catalog: &CatalogState, view: &ViewDef) -> Result<ViewAccess, Fault> {
+        self.inner.view_access(catalog, view)
+    }
+
+    fn view_tables(
         &self,
-        catalog: &trixdb_catalog::CatalogState,
-        table: &trixdb_catalog::TableDef,
-        check: &trixdb_catalog::CheckDef,
-    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
-        self.inner.compile_check(catalog, table, check)
+        catalog: &CatalogState,
+        view: &ViewDef,
+    ) -> Result<DefinitionTables, Fault> {
+        self.inner.view_tables(catalog, view)
+    }
+
+    fn unit_tables(&self, catalog: &CatalogState, unit: &ProgramUnitDef) -> DefinitionTables {
+        self.inner.unit_tables(catalog, unit)
+    }
+
+    fn bind_definition(&self, request: DefinitionExpr<'_>) -> Result<BoundExpr, Fault> {
+        self.inner.bind_definition(request)
     }
 
     fn compile_generated_column(
         &self,
-        catalog: &trixdb_catalog::CatalogState,
-        table: &trixdb_catalog::TableDef,
+        catalog: &CatalogState,
+        table: &TableDef,
         column: usize,
         sql: &str,
-        creation: &trixdb_catalog::CreationContext,
-    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
-        self.inner.compile_generated_column(catalog, table, column, sql, creation)
+        creation: &CreationContext,
+    ) -> Result<BoundExpr, Fault> {
+        self.inner
+            .compile_generated_column(catalog, table, column, sql, creation)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compile_column_default(
         &self,
-        catalog: &trixdb_catalog::CatalogState,
-        table: &trixdb_catalog::TableDef,
+        catalog: &CatalogState,
+        table: &TableDef,
         column: usize,
         sql: &str,
-        creation: &trixdb_catalog::CreationContext,
-        caller: &dyn trixdb_compiler_port::BindConfig,
+        creation: &CreationContext,
+        caller: &dyn BindConfig,
         clock: i64,
-    ) -> Result<trixdb_ir::expr::BoundExpr, Fault> {
-        self.inner.compile_column_default(catalog, table, column, sql, creation, caller, clock)
+    ) -> Result<ColumnDefault, Fault> {
+        self.inner
+            .compile_column_default(catalog, table, column, sql, creation, caller, clock)
     }
 
-    fn analyze_source(
-        &self,
-        source: &trixdb_compiler_port::Source<'_>,
-    ) -> Result<trixdb_compiler_port::ScriptAnalysis, Fault> {
-        self.inner.analyze_source(source)
+    fn triggers(&self) -> &dyn TriggerCompiler {
+        self.inner.triggers()
+    }
+
+    fn procedures(&self) -> &dyn ProceduralRuntime {
+        self.inner.procedures()
+    }
+
+    fn source_span(&self, sql: &str, dialect: trixdb_core::Dialect, error: &DbError) -> Span {
+        self.inner.source_span(sql, dialect, error)
     }
 }
 
@@ -94,11 +162,7 @@ fn rows(outcome: Outcome) -> Vec<Vec<Value>> {
 
 #[test]
 fn injected_compiler_prepare_executes_owned_query_program() {
-    let compiler = Arc::new(CountingCompiler {
-        inner: SqlCompiler,
-        calls: AtomicUsize::new(0),
-        fail: AtomicBool::new(false),
-    });
+    let compiler = Arc::new(CountingCompiler::default());
     let engine =
         Engine::in_memory_with_compiler(Arc::clone(&compiler) as Arc<dyn Compiler>).unwrap();
     let mut session = engine.session(SessionConfig::oracle());
@@ -125,13 +189,13 @@ fn injected_compiler_prepare_executes_owned_query_program() {
     assert!(matches!(error, DbError::Oracle { code: 90999, .. }), "{error:?}");
     assert_eq!(compiler.calls.load(Ordering::Acquire), before + 1);
     assert!(!session.in_transaction());
+    compiler.fail.store(false, Ordering::Release);
     let count = session
         .query("SELECT COUNT(*) FROM people", &[])
         .unwrap()
         .into_rows()
         .unwrap();
     assert_eq!(count[0].values, vec![Value::Int64(2)]);
-    compiler.fail.store(false, Ordering::Release);
 
     // Restore the real compiler and prepare through the same port.
     let before = compiler.calls.load(Ordering::Acquire);
@@ -176,11 +240,7 @@ fn injected_compiler_prepare_executes_owned_query_program() {
 
 #[test]
 fn ten_thousand_prepared_executions_reuse_one_compilation_and_return_changing_values() {
-    let compiler = Arc::new(CountingCompiler {
-        inner: SqlCompiler,
-        calls: AtomicUsize::new(0),
-        fail: AtomicBool::new(false),
-    });
+    let compiler = Arc::new(CountingCompiler::default());
     let engine =
         Engine::in_memory_with_compiler(Arc::clone(&compiler) as Arc<dyn Compiler>).unwrap();
     let mut session = engine.session(SessionConfig::oracle());
@@ -226,11 +286,7 @@ fn ten_thousand_prepared_executions_reuse_one_compilation_and_return_changing_va
 
 #[test]
 fn prepared_program_is_revalidated_reauthorized_and_rebound_on_schema_change() {
-    let compiler = Arc::new(CountingCompiler {
-        inner: SqlCompiler,
-        calls: AtomicUsize::new(0),
-        fail: AtomicBool::new(false),
-    });
+    let compiler = Arc::new(CountingCompiler::default());
     let engine =
         Engine::in_memory_with_compiler(Arc::clone(&compiler) as Arc<dyn Compiler>).unwrap();
     let mut admin = engine.session(SessionConfig::oracle());
@@ -362,6 +418,21 @@ fn prepared_page_is_resolved_for_each_open() {
                 assert_eq!(row[0].as_i64_lossless(), Some(skip + 1 + i as i64));
             }
         }
-        assert!(s.execute_prepared(&stmt, &[Value::Int64(-1),Value::Int64(-1)]).is_err());
+        // MySQL refuses a negative count. Oracle's row limiting clause reads a
+        // negative offset or row count as zero, and NULL as no rows.
+        let negative = s.execute_prepared(&stmt, &[Value::Int64(-1), Value::Int64(-1)]);
+        if mysql {
+            assert!(negative.is_err());
+        } else {
+            assert!(rows(negative.unwrap().outcome).is_empty());
+            let skip_none = s
+                .execute_prepared(&stmt, &[Value::Int64(-1), Value::Int64(2)])
+                .unwrap();
+            assert_eq!(rows(skip_none.outcome).len(), 2);
+            let null = s
+                .execute_prepared(&stmt, &[Value::Int64(0), Value::Null])
+                .unwrap();
+            assert!(rows(null.outcome).is_empty());
+        }
     }
 }

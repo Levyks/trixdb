@@ -10,7 +10,7 @@
 #[allow(unused_imports)]
 use trixdb_core::DbError;
 use trixdb_core::Dialect;
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 use trixdb_storage::Storage;
 
 fn new_session() -> trixdb_sql::Session {

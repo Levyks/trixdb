@@ -207,6 +207,7 @@ pub fn error_category(error: &DbError) -> &'static str {
         DbError::StaleStatement(_) => "stale_statement",
         DbError::WrongEngine(_) => "wrong_engine",
         DbError::Function(_) => "function",
+        DbError::OutputBufferOverflow { .. } => "output_buffer_overflow",
         DbError::UnknownSystemVariable(_) => "unknown_system_variable",
         DbError::DatabaseExists(_) => "database_exists",
         DbError::DatabaseMissing(_) => "database_missing",

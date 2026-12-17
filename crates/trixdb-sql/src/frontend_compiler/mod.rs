@@ -270,6 +270,7 @@ impl<'a, 't> ReadContext<'a, 't> {
         binds: &'a [Value],
     ) -> Self {
         Self {
+            instr: Some(std::sync::Arc::clone(input.instr)),
             storage: Some(input.storage.clone()),
             catalog_pin: Some(std::sync::Arc::clone(input.catalog)),
             ..Self::new(

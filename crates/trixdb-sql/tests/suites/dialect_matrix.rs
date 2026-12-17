@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str, binds: &[Value]) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut rows) = session.execute(sql, binds).unwrap().outcome else {

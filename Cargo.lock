@@ -2526,20 +2526,9 @@ dependencies = [
 name = "trixdb-sql"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "chrono",
- "getrandom 0.2.17",
- "pbkdf2",
- "postcard",
- "rand 0.8.8",
- "regex",
- "serde",
- "sha1",
- "sha2",
  "sqlparser",
  "tempfile",
- "thiserror 2.0.21",
- "tracing",
  "trixdb-catalog",
  "trixdb-compiler-port",
  "trixdb-core",

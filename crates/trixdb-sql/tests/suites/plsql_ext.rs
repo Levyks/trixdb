@@ -3,19 +3,19 @@
 //! cursors, WHERE CURRENT OF, exception handling, PRAGMA EXCEPTION_INIT,
 //! RAISE_APPLICATION_ERROR, SQLCODE/SQLERRM, EXECUTE IMMEDIATE, and built-in
 //! packages (DBMS_OUTPUT, DBMS_STATS, DBMS_METADATA, DBMS_LOB) executed
-//! against a real trixdb-sql Engine and Session via PlsqlHost.
+//! against a real trixdb-sql Engine and Session via ProceduralHost.
 
 #[allow(unused_imports)]
 use trixdb_core::{ColumnMeta, DbError, Row, Value};
 use trixdb_dialect_oracle::plsql::{
-    DbmsOutputBuffer, PlsqlHost, PlsqlOutBind, VarValue, execute_block_with_host,
+    OutputBuffer, ProceduralHost, PlsqlOutBind, VarValue, execute_block_with_host,
 };
 use trixdb_engine::result::{Outcome};
 use trixdb_sql::{Engine, Session, SessionConfig};
 
 struct SessionHost<'a> {
     session: &'a mut Session,
-    output: DbmsOutputBuffer,
+    output: OutputBuffer,
     schema: String,
 }
 
@@ -24,13 +24,13 @@ impl<'a> SessionHost<'a> {
         let schema = session.config().schema.clone();
         Self {
             session,
-            output: DbmsOutputBuffer::new(),
+            output: OutputBuffer::new(),
             schema,
         }
     }
 }
 
-impl<'a> PlsqlHost for SessionHost<'a> {
+impl<'a> ProceduralHost for SessionHost<'a> {
     fn numbered_binds(&self) -> bool {
         true
     }
@@ -63,7 +63,7 @@ impl<'a> PlsqlHost for SessionHost<'a> {
         }
     }
 
-    fn dbms_output(&mut self) -> &mut DbmsOutputBuffer {
+    fn output(&mut self) -> &mut OutputBuffer {
         &mut self.output
     }
 
@@ -115,7 +115,7 @@ fn run_staged(
 ) -> Result<(Vec<PlsqlOutBind>, Vec<String>), DbError> {
     let mut host = SessionHost::new(session);
     let out = execute_block_with_host(&mut host, sql, binds)?;
-    let lines = host.dbms_output().lines();
+    let lines = host.output().lines();
     Ok((out, lines))
 }
 

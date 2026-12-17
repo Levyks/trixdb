@@ -15,7 +15,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
 
 fn micros(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32, us: u32) -> i64 {
     use chrono::{NaiveDate, NaiveTime};

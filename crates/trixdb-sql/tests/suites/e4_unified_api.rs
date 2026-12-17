@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::prepared::Outcome;
+use trixdb_sql::Outcome;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn fixture() -> trixdb_sql::Session {
@@ -188,13 +188,15 @@ fn bounded_collection_rejects_overflow_without_truncating() {
 #[test]
 fn text_cache_eviction_is_lru_and_bounded() {
     let mut session = fixture();
-    let first_sql = "SELECT id FROM items WHERE id = 77001";
+    // Each text differs beyond its literal, so none shares a normalized
+    // statement with another.
+    let first_sql = "SELECT id AS first FROM items WHERE id = 77001";
     let mut cursor = session.query(first_sql, &[]).unwrap();
     while cursor.next_row().unwrap().is_some() {}
 
     // Evict with more distinct statements than the 128-entry capacity.
     for i in 0..140 {
-        let sql = format!("SELECT id FROM items WHERE id = {}", 88000 + i);
+        let sql = format!("SELECT id AS c{i} FROM items WHERE id = {}", 88000 + i);
         let mut cursor = session.query(&sql, &[]).unwrap();
         while cursor.next_row().unwrap().is_some() {}
     }
@@ -202,7 +204,7 @@ fn text_cache_eviction_is_lru_and_bounded() {
     // The most recent statement is still resident Ã¢â‚¬â€ re-execution hits.
     let before = session.plan_stats().parse_cache_hits;
     let mut cursor = session
-        .query("SELECT id FROM items WHERE id = 88139", &[])
+        .query("SELECT id AS c139 FROM items WHERE id = 88139", &[])
         .unwrap();
     while cursor.next_row().unwrap().is_some() {}
     assert_eq!(

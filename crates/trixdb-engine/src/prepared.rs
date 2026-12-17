@@ -521,7 +521,14 @@ impl Session {
         let cut = self.engine.inner.catalog.pin();
         let rights = self.rights_on(&cut);
         let language = &self.core.language;
-        let input = compile_input(&self.engine, &cut, language, &statement, &rights);
+        let input = compile_input(
+            &self.engine,
+            &cut,
+            language,
+            &statement,
+            &rights,
+            &self.core.instrumentation,
+        );
         if rights.rights.is_restricted() {
             rights.rights.check_plan(
                 &rights.security,

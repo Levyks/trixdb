@@ -6,7 +6,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
 use trixdb_dialect_oracle::plsql::VarValue;
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn fixture() -> trixdb_sql::Session {
     let engine = Engine::in_memory().unwrap();
@@ -35,7 +35,7 @@ fn run_block(
     session: &mut trixdb_sql::Session,
     sql: &str,
     binds: &[Value],
-) -> Vec<trixdb_dialect_oracle::plsql::PlsqlOutBind<trixdb_sql::prepared::QueryCursor>> {
+) -> Vec<trixdb_dialect_oracle::plsql::PlsqlOutBind<trixdb_sql::QueryCursor>> {
     let Outcome::Plsql(out_binds) = session
         .execute(sql, binds)
         .unwrap_or_else(|e| panic!("block failed: {e}\n{sql}"))

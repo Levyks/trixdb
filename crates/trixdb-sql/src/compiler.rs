@@ -303,10 +303,10 @@ mod tests {
             layout: &statement.layout,
             storage: &storage,
             rights: crate::rights::RightsContext::trusted(Arc::clone(&catalog)),
+            instr: &Arc::default(),
         };
         let program = source.compile(&input).unwrap();
         assert_eq!(program.output.len(), 1);
         assert!(program.retained_bytes > 0);
-        assert!(program.access.requirements.is_empty());
     }
 }

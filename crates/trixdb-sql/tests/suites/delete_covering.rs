@@ -12,7 +12,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
 
 fn session(engine: &Engine) -> Session {
     engine.session(SessionConfig::oracle())

@@ -209,7 +209,7 @@ fn mysql_temporal_types_keep_their_own_defaults() {
          '2024-03-01 12:00:00.000001', '18446744073709551615.5', 5)",
     );
     let outcome = s.execute("SELECT * FROM m", &[]).unwrap();
-    let trixdb_sql::prepared::Outcome::Rows(cursor) = outcome.outcome else {
+    let trixdb_sql::Outcome::Rows(cursor) = outcome.outcome else {
         panic!("expected rows")
     };
     let types: Vec<DataType> = cursor

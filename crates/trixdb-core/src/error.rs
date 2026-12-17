@@ -970,6 +970,12 @@ pub enum Retry {
 }
 
 impl DbError {
+    /// Whether the condition exists only as one vendor's error, with no neutral
+    /// meaning a shared layer could act on.
+    pub fn is_vendor_specific(&self) -> bool {
+        matches!(self, Self::Oracle { .. } | Self::Mysql { .. })
+    }
+
     /// Whether the caller may retry, and what must happen first.
     pub fn retry(&self) -> Retry {
         match self {

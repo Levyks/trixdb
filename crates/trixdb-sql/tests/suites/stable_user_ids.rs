@@ -8,7 +8,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
 
 fn rows_of(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     let execution = session

@@ -2,7 +2,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
 
 fn mysql() -> Session {
     Engine::in_memory().unwrap().session(SessionConfig::mysql())

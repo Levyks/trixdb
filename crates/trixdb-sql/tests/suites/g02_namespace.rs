@@ -14,7 +14,7 @@ fn count(session: &mut Session, sql: &str) -> usize {
         .execute(sql, &[])
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
     match execution.outcome {
-        trixdb_sql::prepared::Outcome::Rows(rows) => rows.into_rows().unwrap().len(),
+        trixdb_sql::Outcome::Rows(rows) => rows.into_rows().unwrap().len(),
         _ => panic!("rows expected"),
     }
 }
@@ -53,7 +53,7 @@ fn ids(session: &mut Session, sql: &str) -> Vec<i64> {
     let execution = session
         .execute(sql, &[])
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    let trixdb_sql::prepared::Outcome::Rows(rows) = execution.outcome else {
+    let trixdb_sql::Outcome::Rows(rows) = execution.outcome else {
         panic!("rows")
     };
     rows.into_rows()
@@ -68,7 +68,7 @@ fn ids(session: &mut Session, sql: &str) -> Vec<i64> {
 
 fn changed(e: &trixdb_engine::result::Execution) -> u64 {
     match &e.outcome {
-        trixdb_sql::prepared::Outcome::Mutation(m) => m.affected,
+        trixdb_sql::Outcome::Mutation(m) => m.affected,
         other => panic!("{other:?}"),
     }
 }
@@ -122,7 +122,7 @@ fn first_text(session: &mut Session, sql: &str) -> String {
     let execution = session
         .execute(sql, &[])
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    let trixdb_sql::prepared::Outcome::Rows(rows) = execution.outcome else {
+    let trixdb_sql::Outcome::Rows(rows) = execution.outcome else {
         panic!("rows")
     };
     match &rows.into_rows().unwrap()[0].values[0] {

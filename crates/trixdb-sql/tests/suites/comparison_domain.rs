@@ -302,7 +302,7 @@ fn non_finite_arithmetic_results_are_rejected() {
         let failed = match session.execute(sql, &[]) {
             Err(_) => true,
             Ok(execution) => {
-                let trixdb_sql::prepared::Outcome::Rows(rows) = execution.outcome else {
+                let trixdb_sql::Outcome::Rows(rows) = execution.outcome else {
                     panic!("{sql}: expected rows")
                 };
                 rows.into_rows().is_err()

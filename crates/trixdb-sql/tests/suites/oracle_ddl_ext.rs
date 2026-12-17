@@ -1,10 +1,8 @@
 //! Oracle DDL & Types Milestone 2.2 verification suite.
 //!
 //! Exercises end-to-end Session paths (CTAS, GTT, identity columns, virtual
-//! columns, Oracle types, ORA-12899) plus the `ddl` parser/executor entrypoints
-//! (`alter_table`, `alter_sequence`, `comment_on_*`, `*_synonym`,
-//! `parse_oracle_ddl_statement`, `preprocess_oracle_ddl`) for coordinator
-//! wiring.
+//! columns, Oracle types, ORA-12899, ALTER, comments, synonyms, sequences) and
+//! the `ddl` grammar entry points.
 
 #[allow(unused_imports)]
 use trixdb_core::{DataType, DbError, Value};
@@ -12,11 +10,8 @@ use trixdb_dialect_oracle::ddl::{
     OracleDdlCommand, parse_oracle_ddl_statement, preprocess_oracle_ddl,
 };
 use trixdb_sql::catalog::{IdentityGeneration, TempTableScope};
-use trixdb_sql::ddl::{
-    alter_table, create_table_with_hints, drop_object, execute_comment, execute_oracle_ddl_command,
-};
-use trixdb_sql::prepared::Outcome;
-use trixdb_sql::{Engine, LanguageState, SessionConfig};
+use trixdb_sql::Outcome;
+use trixdb_sql::{Engine, SessionConfig};
 
 fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     let Outcome::Rows(mut cursor) = session
@@ -33,85 +28,10 @@ fn rows(session: &mut trixdb_sql::Session, sql: &str) -> Vec<Vec<Value>> {
     out
 }
 
-fn run_ddl_via_entrypoints(engine: &Engine, cfg: &LanguageState, sql: &str) {
-    let storage = engine.storage();
-    let catalog = engine.catalog();
-    let mut txn = storage.begin().unwrap();
-    let state = catalog.pin();
-    let compiler = trixdb_sql::compiler::SqlCompiler;
-    if let Some(cmd) = parse_oracle_ddl_statement(sql).unwrap() {
-        execute_oracle_ddl_command(&mut txn, storage, &state, cfg, &cmd, sql, &compiler).unwrap();
-    } else {
-        let pre = preprocess_oracle_ddl(sql).unwrap();
-        let text = pre.as_ref().map(|p| p.sql.as_str()).unwrap_or(sql);
-        let hints = pre.as_ref().map(|p| &p.hints);
-        let parsed = sqlparser::parser::Parser::parse_sql(
-            trixdb_dialect_oracle::grammar_dialect(),
-            text,
-        )
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-        match &parsed {
-            sqlparser::ast::Statement::CreateTable(c) => {
-                create_table_with_hints(
-                    &mut txn,
-                    storage,
-                    &state,
-                    cfg,
-                    &trixdb_sql::rights::RightsContext::trusted(state.clone()),
-                    c,
-                    None,
-                    hints,
-                    sql,
-                    &compiler,
-                )
-                .unwrap();
-            }
-            sqlparser::ast::Statement::AlterTable(a) => {
-                alter_table(&mut txn, storage, &state, cfg, a, sql, &compiler).unwrap();
-            }
-            sqlparser::ast::Statement::Comment {
-                object_type,
-                object_name,
-                comment,
-                ..
-            } => {
-                execute_comment(
-                    &mut txn,
-                    &state,
-                    cfg,
-                    object_type,
-                    object_name,
-                    comment.as_deref(),
-                )
-                .unwrap();
-            }
-            sqlparser::ast::Statement::Drop {
-                object_type,
-                if_exists,
-                names,
-                cascade,
-                ..
-            } => {
-                drop_object(
-                    &mut txn,
-                    &state,
-                    cfg,
-                    object_type,
-                    *if_exists,
-                    names,
-                    *cascade,
-                )
-                .unwrap();
-            }
-            other => panic!("unexpected statement: {other}"),
-        }
-    }
-    txn.commit().unwrap();
-    // Reload catalog view or verify via storage reopen / catalog API.
-    let _ = engine;
+fn run(session: &mut trixdb_sql::Session, sql: &str) {
+    session
+        .execute(sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 #[test]
@@ -332,13 +252,10 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
 
     // Persistence roundtrip check for comment & synonym via reload.
     let engine = Engine::in_memory().unwrap();
-    let cfg = LanguageState::oracle();
-    engine
-        .session(SessionConfig::oracle())
-        .execute("CREATE TABLE t1 (id NUMBER)", &[])
-        .unwrap();
-    run_ddl_via_entrypoints(&engine, &cfg, "COMMENT ON TABLE t1 IS 'hello'");
-    run_ddl_via_entrypoints(&engine, &cfg, "CREATE SYNONYM s1 FOR t1");
+    let mut session = engine.session(SessionConfig::oracle());
+    run(&mut session, "CREATE TABLE t1 (id NUMBER)");
+    run(&mut session, "COMMENT ON TABLE t1 IS 'hello'");
+    run(&mut session, "CREATE SYNONYM s1 FOR t1");
     let reloaded = trixdb_sql::catalog::Catalog::load(engine.storage()).unwrap();
     assert_eq!(
         reloaded.table_comment("DEFAULT", "T1").as_deref(),
@@ -352,3 +269,151 @@ fn parser_and_preprocessor_entrypoints_cover_oracle_ddl_extensions() {
 
 
 use trixdb_sql::EngineExt as _;
+
+#[test]
+fn physical_storage_clauses_and_default_on_null() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE phys (id NUMBER, label VARCHAR2(20)) TABLESPACE users PCTFREE 10 INITRANS 2 STORAGE (INITIAL 64K NEXT 1M) LOGGING PARALLEL 4 SEGMENT CREATION IMMEDIATE",
+    );
+    assert!(engine.catalog().table("DEFAULT", "PHYS").is_some());
+    run(
+        &mut session,
+        "CREATE TABLE don_demo (id NUMBER, v VARCHAR2(10) DEFAULT ON NULL 'dflt' NOT NULL)",
+    );
+    let don = engine.catalog().table("DEFAULT", "DON_DEMO").unwrap();
+    assert!(engine.catalog().pin().column_default_on_null(don.id, "V"));
+    assert_eq!(don.columns[1].default_sql.as_deref(), Some("'dflt'"));
+}
+
+#[test]
+fn dropping_a_table_drops_its_identity_sequence() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    run(
+        &mut session,
+        "CREATE TABLE id_tbl (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label VARCHAR2(20))",
+    );
+    let catalog = engine.catalog();
+    let table = catalog.table("DEFAULT", "ID_TBL").unwrap();
+    let identity = catalog
+        .pin()
+        .column_identity(table.id, "ID")
+        .unwrap()
+        .clone();
+    let sequence = || catalog.sequence(&identity.sequence_schema, &identity.sequence_name);
+    assert!(sequence().is_some());
+    run(&mut session, "DROP TABLE id_tbl");
+    assert!(sequence().is_none());
+}
+
+#[test]
+fn alter_table_operations_add_modify_drop_unused_rename_constraints() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE alt_t (id NUMBER, code VARCHAR2(5))",
+        "INSERT INTO alt_t VALUES (1, 'ab')",
+        "ALTER TABLE alt_t ADD (label VARCHAR2(20) DEFAULT 'x')",
+        "ALTER TABLE alt_t MODIFY (code VARCHAR2(50))",
+        "ALTER TABLE alt_t MODIFY (label DEFAULT 'revised')",
+        "ALTER TABLE alt_t ADD CONSTRAINT alt_t_pk PRIMARY KEY (id)",
+        "ALTER TABLE alt_t ADD CONSTRAINT alt_t_uq UNIQUE (code)",
+        "ALTER TABLE alt_t RENAME COLUMN label TO tag",
+    ] {
+        run(&mut session, sql);
+    }
+    // The row keeps the default it was filled with; a new one takes the
+    // current default.
+    run(&mut session, "INSERT INTO alt_t (id, code) VALUES (2, 'cd')");
+    assert_eq!(
+        rows(&mut session, "SELECT id, code, tag FROM alt_t ORDER BY id"),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Varchar("ab".into()),
+                Value::Varchar("x".into())
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Varchar("cd".into()),
+                Value::Varchar("revised".into())
+            ],
+        ]
+    );
+    for sql in [
+        "ALTER TABLE alt_t SET UNUSED (tag)",
+        "ALTER TABLE alt_t DROP CONSTRAINT alt_t_uq",
+        "ALTER TABLE alt_t DROP (code)",
+        "ALTER TABLE alt_t RENAME TO alt_t2",
+    ] {
+        run(&mut session, sql);
+    }
+    let state = engine.catalog().pin();
+    assert!(state.table("DEFAULT", "ALT_T").is_none());
+    let table = state.table("DEFAULT", "ALT_T2").unwrap();
+    assert!(table.column_index("ID").is_some());
+    assert!(table.column_index("CODE").is_none());
+    assert!(table.column_index("TAG").is_none());
+    assert_eq!(
+        rows(&mut session, "SELECT * FROM alt_t2 ORDER BY id"),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+}
+
+#[test]
+fn alter_sequence_comments_and_synonyms() {
+    let engine = Engine::in_memory().unwrap();
+    let mut session = engine.session(SessionConfig::oracle());
+    for sql in [
+        "CREATE TABLE p (id NUMBER, name VARCHAR2(20))",
+        "COMMENT ON TABLE p IS 'people table'",
+        "COMMENT ON COLUMN p.name IS 'person name'",
+        "CREATE SYNONYM p_syn FOR p",
+    ] {
+        run(&mut session, sql);
+    }
+    let catalog = engine.catalog();
+    assert_eq!(
+        catalog.table_comment("DEFAULT", "P").as_deref(),
+        Some("people table")
+    );
+    assert_eq!(
+        catalog.column_comment("DEFAULT", "P", "NAME").as_deref(),
+        Some("person name")
+    );
+    assert_eq!(
+        catalog.resolve_synonym_target("DEFAULT", "P_SYN"),
+        Some(("DEFAULT".into(), "P".into()))
+    );
+    run(&mut session, "CREATE OR REPLACE SYNONYM p_syn FOR other_t");
+    assert_eq!(
+        catalog.resolve_synonym_target("DEFAULT", "P_SYN"),
+        Some(("DEFAULT".into(), "OTHER_T".into()))
+    );
+    run(&mut session, "DROP SYNONYM p_syn");
+    assert!(catalog.synonym("DEFAULT", "P_SYN").is_none());
+
+    run(&mut session, "CREATE SEQUENCE s1 START WITH 1 INCREMENT BY 1");
+    run(
+        &mut session,
+        "ALTER SEQUENCE s1 INCREMENT BY 5 MAXVALUE 100 MINVALUE 1 CACHE 10 CYCLE",
+    );
+    let sequence = catalog.sequence("DEFAULT", "S1").unwrap();
+    assert_eq!(sequence.increment, 5);
+    assert_eq!(sequence.max_value, Some(100));
+    assert!(sequence.cycle);
+
+    let error = session
+        .execute("ALTER SEQUENCE s1 START WITH 99", &[])
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        DbError::Sequence {
+            fault: trixdb_core::SequenceFault::StartNotAlterable,
+            ..
+        }
+    ));
+}

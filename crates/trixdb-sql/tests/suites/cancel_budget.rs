@@ -5,9 +5,8 @@
 //! with `DbError::ResourceExceeded` instead of exhausting memory.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionTestControl as _;
 use trixdb_core::{DbError, Value};
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn fixture(rows: i64) -> (trixdb_sql::Session, trixdb_sql::Engine) {
     let engine = Engine::in_memory().unwrap();

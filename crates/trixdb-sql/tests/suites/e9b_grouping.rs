@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
 use trixdb_engine::result::{Execution};
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 fn rows(result: Execution) -> Vec<trixdb_core::Row> {
     match result.outcome {

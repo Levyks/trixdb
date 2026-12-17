@@ -680,13 +680,29 @@ pub(super) fn view_context<'b, 't>(
     }
 }
 
+/// Where an execution counts what it does. Opening a plan only to describe it
+/// is not an execution, and its NULL parameters decide nothing.
+fn execution_stats<'a>(
+    ctx: &'a ReadContext<'_, '_>,
+    frame: &Frame<'_>,
+) -> Option<&'a trixdb_ir::controls::PlanInstrumentation> {
+    ctx.instr.as_deref().filter(|_| !frame.is_describing())
+}
+
 /// The partitions of `table` a scan bounded on its partitioning column visits.
 fn scan_partitions(
     ctx: &ReadContext<'_, '_>,
+    frame: &Frame<'_>,
     table: &TableDef,
     bounds: &[(trixdb_ir::CompareOp, i64)],
 ) -> Result<Vec<PartitionMeta>, DbError> {
-    partitions_for_scan(ctx.txn, ctx.catalog, table, bounds, ctx.instr.as_deref())
+    partitions_for_scan(
+        ctx.txn,
+        ctx.catalog,
+        table,
+        bounds,
+        execution_stats(ctx, frame),
+    )
 }
 
 fn force_base_scan(ctx: &ReadContext<'_, '_>) -> bool {
@@ -726,7 +742,7 @@ fn open_scan(
             )
         }
     };
-    let partitions = scan_partitions(ctx, &scan.table, &bounds)?;
+    let partitions = scan_partitions(ctx, frame, &scan.table, &bounds)?;
     if let Some(trace) = ctx.partition_trace {
         let total_partitions = if scan.table.partition.is_some() {
             scan_partitions_visible(ctx.txn, ctx.catalog, scan.table.id)?.len()
@@ -938,8 +954,10 @@ fn open_join(
     };
     Ok(match &join.strategy {
         JoinStrategy::Merge(spec) => {
-            let partitions = scan_partitions(ctx, &spec.right, &[])?;
-            if partitions.len() != 1 || !held || !single_partition {
+            let partitions = scan_partitions(ctx, frame, &spec.right, &[])?;
+            if !frame.is_describing()
+                && (partitions.len() != 1 || !held || !single_partition)
+            {
                 return Err(DbError::Unsupported(
                     "forced merge join rejected: a scan spans partitions or lost its order".into(),
                 ));
@@ -972,13 +990,13 @@ fn open_join(
             )
         }
         JoinStrategy::Lookup(spec) => {
-            let partitions = scan_partitions(ctx, &spec.table, &[])?;
+            let partitions = scan_partitions(ctx, frame, &spec.table, &[])?;
             let [partition] = partitions.as_slice() else {
                 return Err(DbError::Internal(
                     "unpartitioned lookup table without its partition".into(),
                 ));
             };
-            if let Some(instr) = &ctx.instr {
+            if let Some(instr) = execution_stats(ctx, frame) {
                 instr.stats.count(&instr.stats.join_lookup_scans, 1);
             }
             opened(
@@ -999,6 +1017,7 @@ fn open_join(
         }
         JoinStrategy::Indexed(spec) => {
             if let Some(general) = &spec.hashed
+                && !frame.is_describing()
                 && super::cost::estimate_outer(&join.left, ctx, frame).is_some_and(|outer| {
                     super::cost::prefer_hash(
                         &outer,
@@ -1009,12 +1028,12 @@ fn open_join(
                     )
                 })
             {
-                if let Some(instr) = &ctx.instr {
+                if let Some(instr) = execution_stats(ctx, frame) {
                     instr.stats.count(&instr.stats.cost_hash_joins, 1);
                 }
                 return open_general(general, left, ctx, frame);
             }
-            if let Some(instr) = &ctx.instr {
+            if let Some(instr) = execution_stats(ctx, frame) {
                 instr.stats.count(&instr.stats.join_lookup_scans, 1);
             }
             opened(
@@ -1022,7 +1041,7 @@ fn open_join(
                     shapes: spec.shapes.clone(),
                     left: Box::new(left.plan),
                     table: Arc::clone(&spec.table),
-                    partitions: scan_partitions(ctx, &spec.table, &[])?,
+                    partitions: scan_partitions(ctx, frame, &spec.table, &[])?,
                     left_keys: spec.left_keys.clone(),
                     right_keys: spec.right_keys.clone(),
                     residual: frame.option(&spec.residual)?,

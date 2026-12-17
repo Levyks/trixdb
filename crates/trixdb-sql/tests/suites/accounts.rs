@@ -221,10 +221,10 @@ fn user_ids_are_stable_and_dropping_a_user_removes_its_objects_and_grants() {
     let mut bob = engine.login(config("BOB")).unwrap();
     run(&mut bob, "CREATE TABLE mine (id INTEGER)");
     bob.commit().unwrap();
-    assert!(matches!(
-        fail(&mut admin, "DROP USER bob"),
-        DbError::Oracle { code: 1922, .. }
-    ));
+    assert_eq!(
+        trixdb_sql::oracle::code(&fail(&mut admin, "DROP USER bob")),
+        1922
+    );
     run(&mut admin, "DROP USER bob CASCADE");
     assert!(engine.catalog().pin().table("BOB", "MINE").is_none());
     assert!(matches!(

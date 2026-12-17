@@ -4,7 +4,7 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
 use trixdb_sql::Engine;
-use trixdb_sql::prepared::{Outcome, StatementKind};
+use trixdb_sql::{Outcome, StatementKind};
 
 fn fixture() -> Engine {
     let engine = Engine::in_memory().unwrap();
@@ -140,7 +140,7 @@ fn statement_clock_is_per_execution_not_per_prepare() {
     let first = session.execute_prepared(&stmt, &[]).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
     let second = session.execute_prepared(&stmt, &[]).unwrap();
-    let read = |execution: trixdb_sql::prepared::Execution| {
+    let read = |execution: trixdb_sql::Execution| {
         let Outcome::Rows(mut cursor) = execution.outcome else {
             panic!("expected rows");
         };

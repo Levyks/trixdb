@@ -19,7 +19,7 @@ use crate::execution::{
 use crate::prepared::{Prepared, validate_bind_arguments};
 use crate::result::{BatchMode, BoundParam, MutationResult, StatementKind};
 use crate::session::Session;
-use crate::write_program::{CompiledInsert, Lowering, fill_cells, without_triggers};
+use crate::write_program::{CompiledInsert, Lowering, fill_cells};
 
 /// Totals of the rows of one batch.
 #[derive(Default)]
@@ -329,7 +329,12 @@ impl Session {
             return Ok(None);
         };
         if compiled.has_upsert()
-            || !without_triggers(cut, inner.compiler.as_ref(), &compiled.target.table)
+            || crate::trigger::may_fire_on(
+                cut,
+                inner.compiler.triggers(),
+                &compiled.target.table.schema,
+                &compiled.target.table.name,
+            )
         {
             return Ok(None);
         }

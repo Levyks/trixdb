@@ -262,6 +262,44 @@ class ConfigRuleTests(unittest.TestCase):
         self.assertEqual([v["to"] for v in enforce.facade_violations(re_, rules)], ["trixdb_sql::Engine"])
 
 
+class UnsupportedTargetEdgeTests(unittest.TestCase):
+    """An edge cargo reports only for a target no build supports."""
+
+    CHAIN = [["trixdb-core@1", "uuid@1"], ["uuid@1", "js-sys@1"], ["js-sys@1", "futures-util@1"]]
+
+    def ids(self, all_edges, wasm_edges=()):
+        def tree(target, edges):
+            nodes = sorted({n for edge in edges for n in edge})
+            return {"flags": ["--target", target], "normal": {"nodes": nodes, "edges": list(edges)}}
+
+        graph = {"configs": {
+            "workspace": tree("all", all_edges),
+            "wasm32": tree("wasm32-unknown-unknown", wasm_edges),
+        }}
+        return {v["id"] for v in enforce.package_violations(graph, enforce.Rules(REAL_RULES))}
+
+    def test_listed_edge_is_not_followed(self):
+        self.assertEqual(self.ids(self.CHAIN), set())
+
+    def test_another_path_to_the_same_crate_is_still_forbidden(self):
+        edges = self.CHAIN + [["trixdb-core@1", "futures-util@1"]]
+        self.assertEqual(self.ids(edges), {"closure-forbidden:trixdb-core->futures-util"})
+
+    def test_listed_edge_in_a_supported_build_is_reported(self):
+        self.assertIn("closure-forbidden:uuid@1->js-sys@1", self.ids(self.CHAIN, self.CHAIN[:2]))
+
+    def test_a_version_spec_exempts_that_version_line_only(self):
+        tail = ["js-sys@1", "futures-util@1"]
+        for version, expected in [
+            ("0.4.4", set()),
+            ("0.2.16", {"closure-forbidden:trixdb-core->futures-util"}),
+            ("0.40.0", {"closure-forbidden:trixdb-core->futures-util"}),
+        ]:
+            rng = f"getrandom@{version}"
+            edges = [["trixdb-core@1", rng], [rng, "js-sys@1"], tail]
+            self.assertEqual(self.ids(edges), expected, version)
+
+
 class CargoFixtureTests(Tmp):
     """Real offline workspaces driven through check.py + cargo."""
 

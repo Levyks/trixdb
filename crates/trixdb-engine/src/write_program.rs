@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
-use trixdb_catalog::{CatalogState, CompiledSlot, TableDef};
+use trixdb_catalog::{CatalogState, CompiledSlot};
 use trixdb_compiler_port::dml::*;
 use trixdb_compiler_port::frame::Frame;
 use trixdb_compiler_port::{BindConfig, BindInputs, Compiler, DefinitionNotes};
@@ -610,10 +610,4 @@ impl CompiledInsertAll {
             captures: template.captures.clone(),
         })
     }
-}
-
-/// Whether a write to `table` fires no trigger, so a batch may skip the
-/// trigger-aware row path.
-pub fn without_triggers(catalog: &CatalogState, compiler: &dyn Compiler, table: &TableDef) -> bool {
-    !crate::trigger::may_fire_on(catalog, compiler.triggers(), &table.schema, &table.name)
 }

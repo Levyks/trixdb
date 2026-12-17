@@ -7,7 +7,6 @@
 //! same boundary. Cases that read the admission recorder need `test-support`.
 
 #[allow(unused_imports)]
-use trixdb_sql::SessionTestControl as _;
 use trixdb_core::{DbError, Value};
 use trixdb_sql::{Engine, Session, SessionConfig};
 
@@ -1051,10 +1050,7 @@ fn a_dropped_user_takes_its_stored_units_and_their_grants_with_it() {
     assert_eq!(count(&mut bob, "SELECT hr.who() FROM dual"), 1);
     // Left behind, hr's unit would run unrestricted without a principal.
     let error = fail(&mut admin, "DROP USER hr");
-    assert!(
-        matches!(error, DbError::Oracle { code: 1922, .. }),
-        "{error:?}"
-    );
+    assert_eq!(trixdb_sql::oracle::code(&error), 1922, "{error:?}");
     run(&mut admin, "DROP USER hr CASCADE");
     // The unit is gone, not merely refused: a user of that name who comes
     // back owns nothing...
@@ -2065,7 +2061,7 @@ mod batches {
 mod recorded {
     use super::*;
     use std::sync::Arc;
-    use trixdb_sql::session::{AdmissionEvent as Event, AdmissionRecorder};
+    use trixdb_sql::admission::{AdmissionEvent as Event, AdmissionRecorder};
 
     fn record(session: &mut Session) -> Arc<AdmissionRecorder> {
         let recorder = AdmissionRecorder::new();
@@ -2137,7 +2133,7 @@ mod recorded {
     /// rows it executes, the per-row driver counts the statements it runs.
     #[test]
     fn an_authorized_batch_runs_on_the_path_its_shape_selects() {
-        use trixdb_sql::session::BatchPath;
+        use trixdb_sql::admission::BatchPath;
         for (trigger, sequence) in [(false, false), (false, true), (true, false), (true, true)] {
             let label = format!("trigger={trigger}, sequence={sequence}");
             let (engine, mut admin) = accounts(trigger);
@@ -2186,7 +2182,7 @@ mod recorded {
 
     #[test]
     fn a_refused_batch_runs_no_row_on_any_path() {
-        use trixdb_sql::session::BatchPath;
+        use trixdb_sql::admission::BatchPath;
         for trigger in [false, true] {
             let (engine, mut admin) = accounts(trigger);
             run(&mut admin, "GRANT SELECT, INSERT ON emp TO bob");

@@ -74,10 +74,10 @@ fn run_statement(session: &mut Session, sql: &str, ordered: bool) -> Outcome {
                 }
             }
             other => Outcome::Affected(match other {
-                trixdb_sql::prepared::Outcome::Mutation(mutation) => mutation.affected,
-                trixdb_sql::prepared::Outcome::Command
-                | trixdb_sql::prepared::Outcome::Plsql(_) => 0,
-                trixdb_sql::prepared::Outcome::Rows(_) => unreachable!("rows handled above"),
+                trixdb_sql::Outcome::Mutation(mutation) => mutation.affected,
+                trixdb_sql::Outcome::Command
+                | trixdb_sql::Outcome::Plsql(_) => 0,
+                trixdb_sql::Outcome::Rows(_) => unreachable!("rows handled above"),
             }),
         },
         Err(error) => Outcome::Error(error_category(&error)),

@@ -1,6 +1,6 @@
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
 fn q(s: &mut Session, sql: &str) {
     let res: Result<String, trixdb_core::DbError> = (|| {
         let e = s.execute(sql, &[])?;

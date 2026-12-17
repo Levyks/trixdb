@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use trixdb_core::Value;
-use trixdb_sql::{Engine, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, SessionConfig, Outcome};
 
 /// Count physical row+index entries across partition zero (guards) and the
 /// data partition for a table, split by key kind. Returns (rows, secondary,

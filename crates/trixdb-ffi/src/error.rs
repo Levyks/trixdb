@@ -321,9 +321,8 @@ fn classify_db_error(err: &DbError) -> (ErrorCode, &'static str) {
         DbError::WrongEngine(_) => (ErrorCode::WrongEngine, "08000"),
         DbError::Unsupported(_) => (ErrorCode::Unsupported, "0A000"),
         DbError::Storage(_) | DbError::Partition(_) => (ErrorCode::Storage, "HY000"),
-        DbError::ResourceExceeded(_) => (ErrorCode::ResourceExceeded, "53000"),
-        DbError::Oracle { .. } => (ErrorCode::VendorError, "HY000"),
-        DbError::Mysql { .. } => (ErrorCode::VendorError, "HY000"),
+        DbError::ResourceExceeded(_) | DbError::OutputBufferOverflow { .. } => (ErrorCode::ResourceExceeded, "53000"),
+        vendor if vendor.is_vendor_specific() => (ErrorCode::VendorError, "HY000"),
         DbError::ColumnCountMismatch { .. }
         | DbError::SetOperationColumnCount { .. }
         | DbError::DuplicateColumn(_)
@@ -347,6 +346,6 @@ fn classify_db_error(err: &DbError) -> (ErrorCode, &'static str) {
         | DbError::Identity(_)
         | DbError::Rule(_)
         | DbError::Function(_) => (ErrorCode::InvalidArgument, "42000"),
-        DbError::Internal(_) => (ErrorCode::Internal, "XX000"),
+        _ => (ErrorCode::Internal, "XX000"),
     }
 }

@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use std::time::Instant;
 use trixdb_core::Value;
-use trixdb_sql::prepared::Outcome;
+use trixdb_sql::Outcome;
 use trixdb_sql::{Engine, SessionConfig};
 
 fn fixture(rows: i64) -> trixdb_sql::Session {

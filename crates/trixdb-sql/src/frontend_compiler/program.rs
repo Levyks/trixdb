@@ -60,26 +60,6 @@ impl PlanKey {
 impl QueryProgram {
     /// Compile `query`. `None` means its shape depends on the execution it was
     /// bound in, so every execution has to plan it from the syntax tree.
-    pub(crate) fn compile(
-        query: &Query,
-        ctx: &ReadContext<'_, '_>,
-        usage: &QueryColumnUsage,
-    ) -> Result<Option<Self>, DbError> {
-        let _span = trixdb_core::stage::enter(trixdb_core::stage::Stage::Lowering);
-        let program = Self::compile_body(query, ctx, usage)?;
-        if let Some(instr) = &ctx.instr {
-            let counter = if program.is_some() {
-                &instr.stats.program_compiles
-            } else {
-                &instr.stats.program_uncacheable
-            };
-            instr.stats.count(counter, 1);
-        }
-        Ok(program)
-    }
-
-    /// [`Self::compile`] for a block of an enclosing statement, which is not
-    /// counted as a statement program.
     pub(crate) fn compile_body(
         query: &Query,
         ctx: &ReadContext<'_, '_>,

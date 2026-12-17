@@ -234,7 +234,7 @@ fn shared_prepared_handle_evaluates_runtime_slots_per_session() {
         .unwrap()
         .outcome
     {
-        trixdb_sql::prepared::Outcome::Rows(mut c) => c.next_row().unwrap().unwrap(),
+        trixdb_sql::Outcome::Rows(mut c) => c.next_row().unwrap().unwrap(),
         _ => panic!("expected rows"),
     };
     let r2 = match s2
@@ -242,7 +242,7 @@ fn shared_prepared_handle_evaluates_runtime_slots_per_session() {
         .unwrap()
         .outcome
     {
-        trixdb_sql::prepared::Outcome::Rows(mut c) => c.next_row().unwrap().unwrap(),
+        trixdb_sql::Outcome::Rows(mut c) => c.next_row().unwrap().unwrap(),
         _ => panic!("expected rows"),
     };
     assert_eq!(r1.values[0], Value::Varchar("S1_U".into()));

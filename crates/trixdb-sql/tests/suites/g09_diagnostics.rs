@@ -12,7 +12,7 @@ use trixdb_core::{
     RangeDomain, Retry, StaleReason, TemporalFault, Vendor,
 };
 use trixdb_sql::{mysql, oracle};
-use trixdb_sql::{Engine, Session, SessionConfig, prepared::Outcome};
+use trixdb_sql::{Engine, Session, SessionConfig, Outcome};
 
 fn oracle_diag(error: &DbError, context: &FaultContext) -> Diagnostic {
     oracle::diagnose(error, context, &Default::default())
