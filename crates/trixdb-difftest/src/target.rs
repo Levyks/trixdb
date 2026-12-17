@@ -1063,6 +1063,7 @@ impl Wire {
                 let class = match (wire_class(&native), c.csfrm) {
                     ("VARCHAR2", NATIONAL_FORM) => "NVARCHAR2",
                     ("CHAR", NATIONAL_FORM) => "NCHAR",
+                    ("CLOB", NATIONAL_FORM) => "NCLOB",
                     (class, _) => class,
                 };
                 let mut d =

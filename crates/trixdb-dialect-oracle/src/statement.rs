@@ -4,7 +4,7 @@
 use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, VisitMut};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Token;
+use sqlparser::tokenizer::{Span, Token, TokenWithSpan};
 use trixdb_core::{DbError, Release};
 use trixdb_frontend_support::bind::{BindLayout, reject_reserved_markers, scan_statement};
 use trixdb_frontend_support::classify::{Classification, Effects};
@@ -97,6 +97,81 @@ pub fn parse_select_query(sql: &str) -> Result<Query, DbError> {
     Ok(*query)
 }
 
+/// Oracle's `u'...'` / `U'...'` Unicode string literal (23ai) has national
+/// character set semantics like `N'...'`: `\hhhh` denotes one UTF-16 unit and
+/// `\\` a backslash. The SQL parser has no token for it, so merge the adjacent
+/// word and quoted-string tokens into the national literal token the rest of
+/// the frontend already handles.
+fn rewrite_unicode_literals(tokens: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>, DbError> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        let unicode_prefix = match &token.token {
+            Token::Word(word) => word.quote_style.is_none() && word.value.eq_ignore_ascii_case("u"),
+            _ => false,
+        };
+        // Token spans are half-open: the word's end is the string's start only
+        // when no whitespace or comment separates them.
+        let adjacent_string = tokens.peek().is_some_and(|next| {
+            token.span.end == next.span.start && matches!(next.token, Token::SingleQuotedString(_))
+        });
+        if unicode_prefix && adjacent_string {
+            let literal = tokens.next().expect("peeked string token");
+            let Token::SingleQuotedString(raw) = &literal.token else {
+                unreachable!("peeked string token");
+            };
+            let decoded = decode_unicode_literal(raw)?;
+            out.push(TokenWithSpan::new(
+                Token::NationalStringLiteral(decoded),
+                Span::new(token.span.start, literal.span.end),
+            ));
+        } else {
+            out.push(token);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_unicode_literal(raw: &str) -> Result<String, DbError> {
+    let mut units = Vec::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut buf));
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => units.push(u16::from(b'\\')),
+            Some(first) => {
+                let mut value = first.to_digit(16).ok_or_else(|| {
+                    DbError::Syntax(
+                        "Unicode escape in u'...' literal needs '\\' or four hexadecimal digits"
+                            .into(),
+                    )
+                })?;
+                for _ in 0..3 {
+                    let digit = chars.next().and_then(|c| c.to_digit(16)).ok_or_else(|| {
+                        DbError::Syntax(
+                            "Unicode escape in u'...' literal needs four hexadecimal digits".into(),
+                        )
+                    })?;
+                    value = value * 16 + digit;
+                }
+                units.push(value as u16);
+            }
+            None => {
+                return Err(DbError::Syntax(
+                    "unterminated Unicode escape in u'...' literal".into(),
+                ));
+            }
+        }
+    }
+    String::from_utf16(&units).map_err(|_| {
+        DbError::Syntax("u'...' literal contains an invalid Unicode code unit sequence".into())
+    })
+}
+
 /// sqlparser's `FETCH` parser only accepts a single literal after `FIRST` or
 /// `NEXT`; Oracle accepts an expression. Replace every present quantity with a
 /// literal the parser accepts, keeping the original expression tokens to
@@ -129,14 +204,14 @@ fn rewrite_fetch_quantities(
             i += 1;
             continue;
         }
-        let Some(quantity_start) = (first + 1..tokens.len()).find(|&at| significant(&tokens[at].token))
+        let Some(quantity_start) =
+            (first + 1..tokens.len()).find(|&at| significant(&tokens[at].token))
         else {
             out.push(tokens[i].clone());
             i += 1;
             continue;
         };
-        if word(&tokens[quantity_start].token, "ROW")
-            || word(&tokens[quantity_start].token, "ROWS")
+        if word(&tokens[quantity_start].token, "ROW") || word(&tokens[quantity_start].token, "ROWS")
         {
             out.extend(tokens[i..quantity_start].iter().cloned());
             i = quantity_start;
@@ -168,9 +243,9 @@ fn rewrite_fetch_quantities(
         };
         let mut parser = Parser::new(&OracleDialect {})
             .with_tokens_with_locations(tokens[quantity_start..terminator].to_vec());
-        let quantity = parser.parse_expr().map_err(|error| {
-            DbError::Syntax(error.to_string())
-        })?;
+        let quantity = parser
+            .parse_expr()
+            .map_err(|error| DbError::Syntax(error.to_string()))?;
         quantities.push(quantity);
         out.extend(tokens[i..quantity_start].iter().cloned());
         out.push(sqlparser::tokenizer::TokenWithSpan::new(
@@ -192,11 +267,11 @@ struct FetchQuantities {
 impl sqlparser::ast::VisitorMut for FetchQuantities {
     type Break = ();
 
-    fn post_visit_query(
-        &mut self,
-        query: &mut Query,
-    ) -> std::ops::ControlFlow<Self::Break> {
-        if let Some(quantity) = query.fetch.as_mut().and_then(|fetch| fetch.quantity.as_mut())
+    fn post_visit_query(&mut self, query: &mut Query) -> std::ops::ControlFlow<Self::Break> {
+        if let Some(quantity) = query
+            .fetch
+            .as_mut()
+            .and_then(|fetch| fetch.quantity.as_mut())
             && let Some(expr) = self.quantities.pop_front()
         {
             *quantity = expr;
@@ -299,7 +374,8 @@ pub fn parse(sql: &str, release: Release) -> Result<OracleStatement, DbError> {
     // the planner ever visits an expression.
     let parse_with = |text: &str| -> Result<(Vec<Statement>, BindLayout), DbError> {
         let scanned = scan_statement(text, &OracleDialect {}, &crate::binds::RULES)?;
-        let (tokens, fetch_quantities) = rewrite_fetch_quantities(scanned.tokens)?;
+        let tokens = rewrite_unicode_literals(scanned.tokens)?;
+        let (tokens, fetch_quantities) = rewrite_fetch_quantities(tokens)?;
         let statements = shape::parse_with(tokens, |tokens| {
             let mut statements = Parser::new(&OracleDialect {})
                 .with_tokens_with_locations(tokens)
@@ -425,5 +501,51 @@ fn without_returning_into(sql: &str) -> Result<&str, DbError> {
     match head.get(cut..) {
         Some(word) if word.eq_ignore_ascii_case("INTO") => Ok(head[..cut].trim_end()),
         _ => Ok(sql),
+    }
+}
+
+#[cfg(test)]
+mod unicode_literal_tests {
+    use super::*;
+
+    #[test]
+    fn unicode_literal_decodes_escapes_and_backslashes() {
+        assert_eq!(
+            decode_unicode_literal("a\\00f1\\20ac\\65e5").unwrap(),
+            "a\u{f1}\u{20ac}\u{65e5}"
+        );
+        assert_eq!(decode_unicode_literal("a\\\\b").unwrap(), "a\\b");
+        assert_eq!(decode_unicode_literal("\\D83D\\DE00").unwrap(), "\u{1f600}");
+        assert_eq!(decode_unicode_literal("").unwrap(), "");
+        assert!(decode_unicode_literal("\\00g0").is_err());
+        assert!(decode_unicode_literal("\\00e").is_err());
+        assert!(decode_unicode_literal("\\").is_err());
+    }
+
+    #[test]
+    fn u_literal_parses_as_a_national_string_literal() {
+        let parsed = parse(
+            "INSERT INTO ty_nat VALUES (u'\\00e9', u'a\\00f1\\20ac\\65e5')",
+            Release::Current,
+        )
+        .unwrap();
+        let sqlparser::ast::Statement::Insert(insert) = parsed.statement else {
+            panic!("expected INSERT");
+        };
+        let source = insert.source.expect("INSERT has a source");
+        let sqlparser::ast::SetExpr::Values(values) = source.body.as_ref() else {
+            panic!("expected VALUES");
+        };
+        let row = &values.rows[0];
+        assert!(matches!(
+            &row[0],
+            Expr::Value(v)
+                if matches!(&v.value, sqlparser::ast::Value::NationalStringLiteral(s) if s == "\u{e9}")
+        ));
+        assert!(matches!(
+            &row[1],
+            Expr::Value(v)
+                if matches!(&v.value, sqlparser::ast::Value::NationalStringLiteral(s) if s == "a\u{f1}\u{20ac}\u{65e5}")
+        ));
     }
 }
