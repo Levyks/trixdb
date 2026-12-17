@@ -45,4 +45,4 @@ pub use txn::{
     TxnContext, TxnLockHandle, commit_metrics, live_commit_coordinators, reset_commit_metrics,
     run_commit_coordinator,
 };
-pub use txn::{SIGNAL_CHECK, SIGNAL_PUBLISH};
+pub use txn::{LOGICAL_LOCK, SIGNAL_PUBLISH};

@@ -1107,6 +1107,7 @@ impl Session {
         if let Some(wait) = lock_wait {
             txn.set_lock_wait(wait);
         }
+        txn.take_overtaken();
         let frame = txn.push_statement_frame();
         self.txn_manager.pending_statement_frame = Some(frame);
         let env = StatementEnv {
@@ -1170,7 +1171,7 @@ impl Session {
         match result {
             Ok(output) => Attempt::Done(output, effect, frame),
             Err(DbError::SerializationConflict)
-                if read_committed && retry.load(Ordering::Acquire) =>
+                if (txn.take_overtaken() || retry.load(Ordering::Acquire)) && read_committed =>
             {
                 Attempt::Overtaken(frame, churn)
             }

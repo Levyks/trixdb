@@ -84,6 +84,8 @@ mod exists_cardinality;
 mod exists_probe;
 #[path = "suites/fake_frontend.rs"]
 mod fake_frontend;
+#[path = "suites/foreign_key_waits.rs"]
+mod foreign_key_waits;
 #[path = "suites/fuzz_qualification.rs"]
 mod fuzz_qualification;
 #[path = "suites/g02_namespace.rs"]

@@ -194,7 +194,9 @@ impl Session {
         let txn = self.txn_manager.txn.as_mut().expect("transaction ensured");
         txn.set_suppress_statement_undo(false);
         let mut overtaken = false;
-        if read_committed && result.is_ok() {
+        if txn.take_overtaken() && read_committed && restarts < MAX_READ_COMMITTED_RESTARTS {
+            overtaken = true;
+        } else if read_committed && result.is_ok() {
             match lock_new_writes(txn, &self.engine.inner, frame) {
                 Ok(false) => {}
                 Ok(true) if restarts < MAX_READ_COMMITTED_RESTARTS => overtaken = true,
@@ -238,6 +240,7 @@ impl Session {
                 self.core
                     .discard_opened_transaction(&mut self.txn_manager, idle);
                 match outcome {
+                    _ if overtaken => Ok(None),
                     Ok(_) => Ok(None),
                     Err(failure) => Err(failure),
                 }
