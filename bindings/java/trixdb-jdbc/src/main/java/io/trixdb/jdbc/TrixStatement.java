@@ -120,7 +120,7 @@ public class TrixStatement implements Statement {
         try {
             TrixTransportMetrics.nativeCall();
             ExecutionSummary summary = execution.summary();
-            int raised = summary.status().warningCount();
+            int raised = summary.warningCount();
             if (raised > 0) {
                 // The engine counts warnings and keeps no text for them.
                 warnings = new SQLWarning("The statement raised " + raised + " warning(s)", "01000");

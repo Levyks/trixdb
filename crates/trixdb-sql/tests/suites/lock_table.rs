@@ -187,6 +187,17 @@ fn schema_changes_are_refused_while_another_transaction_holds_the_table() {
 }
 
 #[test]
+fn dropping_a_user_is_refused_while_one_of_its_tables_is_locked() {
+    let (_engine, mut owner, mut other) = world();
+    run(&mut owner, "CREATE USER bob IDENTIFIED BY pw");
+    run(&mut owner, "CREATE TABLE bob.b (id NUMBER PRIMARY KEY)");
+    run(&mut owner, "LOCK TABLE bob.b IN SHARE MODE");
+    busy(&mut other, "DROP USER bob CASCADE");
+    owner.commit().unwrap();
+    run(&mut other, "DROP USER bob CASCADE");
+}
+
+#[test]
 fn several_tables_are_locked_by_one_statement_and_released_together() {
     let (_engine, mut a, mut b) = world();
     run(&mut a, "CREATE TABLE u (id NUMBER PRIMARY KEY)");

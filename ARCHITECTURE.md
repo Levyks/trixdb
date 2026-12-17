@@ -4,11 +4,17 @@
 
 This is the target design. Code sketches describe ownership and lifetimes. Reuse sound existing types and replace incomplete ones in place. A path is complete when the embedded API, both listeners and stored invocations all use it and its predecessor is gone.
 
-## Where the split stops today
+## Where the work runs
 
-At `ca4e989`, [session/mod.rs](crates/trixdb-sql/src/session/mod.rs) owns `Engine` and `Session`. [prepared.rs](crates/trixdb-sql/src/prepared.rs) owns prepared handles and cursors. The facade and adapters consume the SQL layer. The engine lacks a direct parser import but [trigger.rs](crates/trixdb-engine/src/trigger.rs) still knows about Oracle compilation. An empty exception list in the [graph rules](review/roadmap/depgraph/rules.json) says little about where the work runs.
+`trixdb-engine` owns the session and everything that happens to it: login, rights, admission, the [execution driver](crates/trixdb-engine/src/execution.rs), the statement cache, [batches](crates/trixdb-engine/src/batch.rs), procedures, triggers and [schema commands](crates/trixdb-engine/src/schema/mod.rs). `trixdb-sql` is a compiler. It implements the ports of [trixdb-compiler-port](crates/trixdb-compiler-port/src/lib.rs) and returns typed programs. It holds no session and starts no transaction. The facade and the listeners compose the two.
 
-Trace a prepared SELECT, DDL, a trigger-driven write, a failed COMMIT and a partially read result. For each, identify who acquires a snapshot, resolves names, authorizes, allocates, owns undo, runs callbacks, publishes and encodes the result. Treat a second owner or an ambient session lookup as a defect.
+One driver runs text, prepared, batch, trigger and routine statements. It admits, authorizes on one catalog cut, opens the statement frame, executes, retries what a concurrent commit overtook, and publishes receipts once. A definition change runs in a transaction of its own under exclusive schema admission and claims the write intent of every table it changes.
+
+A stored definition carries a [creation context](crates/trixdb-catalog/src/creation.rs): dialect, schema, settings and whether its author had TrixDB's extensions. Its text compiles in that context for every later session.
+
+The depth of a syntax tree is bounded in [one place](crates/trixdb-frontend-support/src/shape.rs), right after the parser. Everything after it may recurse.
+
+Trace a prepared SELECT, DDL, a trigger-driven write, a failed COMMIT and a partially read result when changing this. For each, identify who acquires a snapshot, resolves names, authorizes, allocates, owns undo, runs callbacks, publishes and encodes the result. Treat a second owner or an ambient session lookup as a defect.
 
 ## Dependency direction
 
@@ -21,7 +27,8 @@ Trace a prepared SELECT, DDL, a trigger-driven write, a failed COMMIT and a part
 | `trixdb-ir` | Owned commands, typed expressions and relations, effects, descriptors | Parser nodes, engine/session handles, I/O |
 | `trixdb-planner` | Properties, legality, cost, compiled physical strategies | Syntax, session globals, runtime mutation |
 | `trixdb-executor` | Operator state, row visits, budget, cancellation and instrumentation | Parser, listener, transaction publication |
-| `trixdb-frontend-support` | Parser-independent compilation requests, read-only ports and profile contracts | Runtime session ownership and catch-all re-exports |
+| `trixdb-compiler-port` | Parser-independent compilation requests, programs, read-only ports and profile contracts | Parser, session ownership and execution |
+| `trixdb-frontend-support` | What both frontends need over the parser's trees and tokens | Vendor rules, runtime session ownership and catch-all re-exports |
 | `trixdb-dialect-*` | Native syntax extensions, builtins, settings policy, diagnostics, dictionary presentation and stored grammar | The other dialect's parser and runtime state |
 | `trixdb-sql` | Compile original source with the requested frontend, bind, request planning, return owned programs | Database handles, admission, execution, commit or mutable session |
 | `trixdb-engine` | Session, prepared validity, ACL, DDL application, mutation, invocation, cursor and transaction lifecycle | Direct parser, SQL implementation, dialect crate or adapter imports |

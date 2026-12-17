@@ -1,8 +1,8 @@
 use boltffi::data;
 use trixdb::{
     BindKind, BoundParam, ColumnMeta, DataType, Decimal, Description, Dialect, Domain,
-    InsertedKeys, KeyColumns, MutationResult, ParameterMeta, Row, SessionConfig, SessionStatus,
-    StatementKind, TxnState, Value,
+    InsertedKeys, KeyColumns, MutationResult, ParameterMeta, Row, SessionConfig, StatementKind,
+    TxnState, Value,
 };
 
 use crate::error::TrixError;
@@ -582,24 +582,6 @@ impl From<&TxnState> for TxnStateKind {
 }
 
 #[data]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionStatusSnapshot {
-    pub in_transaction: bool,
-    pub autocommit: bool,
-    pub warning_count: u32,
-}
-
-impl From<SessionStatus> for SessionStatusSnapshot {
-    fn from(status: SessionStatus) -> Self {
-        Self {
-            in_transaction: status.in_transaction,
-            autocommit: status.autocommit,
-            warning_count: status.warning_count,
-        }
-    }
-}
-
-#[data]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStateSnapshot {
     pub dialect: SqlDialect,
@@ -629,5 +611,10 @@ pub struct BatchOutcome {
 pub struct ExecutionSummary {
     pub kind: OutcomeKind,
     pub mutation: Option<MutationOutcome>,
-    pub status: SessionStatusSnapshot,
+    // The session after the statement. These stay fields of this record: the
+    // generator copies a nested record of plain numbers with its padding, which
+    // the reader on the other side does not expect.
+    pub in_transaction: bool,
+    pub autocommit: bool,
+    pub warning_count: u32,
 }

@@ -14,15 +14,15 @@ use boltffi::export;
 use trixdb::{
     BatchMode, BoundParam, Cancel, CancelHandle, CancelSignal, Database, Dialect, Durability,
     FetchLimits, InsertedKeys, MemoryTemplate, Outcome, Prepared, QueryCursor, Session,
-    StatementRef,
+    SessionStatus, StatementRef,
 };
 
 pub use error::{ErrorCode, ErrorPhase, RetryKind, TrixError};
 pub use types::{
     BatchOutcome, BindKindTag, ColumnDescriptor, ExecutionSummary, FfiParam, FfiRow, FfiValue,
     KeyRequest, KeyRows, MutationOutcome, OutcomeKind, ParamMeta, ParamRow, RowBatch,
-    SessionOptions, SessionStateSnapshot, SessionStatusSnapshot, SqlDialect, SqlTypeTag,
-    StatementDescription, StatementKindTag, TxnStateKind,
+    SessionOptions, SessionStateSnapshot, SqlDialect, SqlTypeTag, StatementDescription,
+    StatementKindTag, TxnStateKind,
 };
 
 boltffi::scaffolding!();
@@ -509,7 +509,7 @@ pub struct TrixExecution {
     kind: OutcomeKind,
     mutation: Option<MutationOutcome>,
     cursor: Mutex<Option<TrixCursor>>,
-    status: SessionStatusSnapshot,
+    status: SessionStatus,
 }
 
 #[export]
@@ -518,7 +518,9 @@ impl TrixExecution {
         ExecutionSummary {
             kind: self.kind,
             mutation: self.mutation.clone(),
-            status: self.status,
+            in_transaction: self.status.in_transaction,
+            autocommit: self.status.autocommit,
+            warning_count: self.status.warning_count,
         }
     }
 
@@ -576,7 +578,7 @@ impl TrixSession {
         keys: InsertedKeys,
         dialect: Dialect,
     ) -> Result<TrixExecution, TrixError> {
-        let status = SessionStatusSnapshot::from(execution.status);
+        let status = execution.status;
         match execution.outcome {
             Outcome::Rows(cursor) => Ok(TrixExecution {
                 kind: OutcomeKind::Rows,

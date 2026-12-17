@@ -586,6 +586,12 @@ pub fn drop_owned_objects(
     if !cascade && (!units.is_empty() || owned.iter().any(|(_, targets)| !targets.is_empty())) {
         return Err(DbError::Rule(Rule::DropUserNeedsCascade(owner.to_string())));
     }
+    let tables: Vec<u32> = catalog
+        .tables()
+        .filter(|table| table.schema == owner)
+        .map(|table| table.id)
+        .collect();
+    super::claim_tables(txn, &tables)?;
     for unit in &units {
         delete_program_unit(txn, &unit.schema, unit.kind, &unit.name);
         purge_execute_grants(txn, &unit.schema, &unit.name)?;

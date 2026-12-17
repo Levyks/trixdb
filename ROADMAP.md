@@ -4,30 +4,15 @@ Build one embedded OLTP engine for applications using MySQL 8.4 or Oracle 11g an
 
 ## Current position
 
-**Campaign 1 in progress. Integrated source checkpoint `9d869ca` on local `v2`. No combined build or test pass.** Start with the remaining architecture work below. Read the actual diff from `30a16df` (merge of `cb83d1e` and `654eaf0`). All three worker branches are already included. Do not repeat their merges. The earlier green engine and Java results predate this integration. A partial UUID branch check found a missing TO_CHAR arm. Its correction has not been rechecked.
+**Campaign 1 is complete. Campaign 2 is next.** The engine owns execution and SQL is a compiler, as [ARCHITECTURE.md](ARCHITECTURE.md#where-the-work-runs) describes. Verified together on Windows: every Rust suite with no ignored test, strict lint, the dependency graph, the wasm memory build, the bridge and bench workspaces, the native library and the whole Maven reactor including the packaged Spring Boot application. Not covered: other platforms, live vendor comparisons and performance, which belong to the later campaigns.
+
+TrixDB has never been deployed. Change formats in place; nothing has to migrate.
 
 Portable database images, export/import and image build plugins are deferred beyond all four campaigns. Keep migration resources, SQL replay and in-process memory templates. No release gate depends on portable images.
 
 ## Campaign 1. Architecture and embedded applications
 
-**Source already integrated, still to verify**
-
-| Revision | Changes to review |
-|---|---|
-| `18164b0` | Inherent Session methods replace SessionExt. Engine owns procedural savepoint and cancellation handling, atomic batch control and retry, typed dispatch for ordinary INSERT, UPDATE, DELETE, MERGE and RENAME TABLE. |
-| `8681a5d` | Runtime page operands, identity key receipts and catalog flags, shared diagnostic rendering, batch counts, table write intent, cursor LOB handles and ABI 2 bridge. FFI atomic batches use engine transaction handling. |
-| `481f541` | Native UUID value, row and index codecs, v4/v7 functions, strict vendor setting and Rust tests. |
-| `f4efab6` | Java UUID and LOB integration, metadata from dictionaries, Oracle schemas provisioned outside Flyway, vendor comparison assertions and reenabled Hibernate reproducers. |
-| `9d869ca` | Combined all paths. Resolved overlaps in the facade and SQL batch driver. Review the result across crates, including the standalone FFI workspace. |
-
-**Implementation remaining, in dependency order**
-
-1. Finish [execution ownership](ARCHITECTURE.md). Trace text, prepared, stream, trigger and routine callers from the facade through `trixdb-sql/src/session/ext.rs` and `ddl.rs`. Move schema effects for CREATE/DROP/ALTER, indexes, views, triggers, special writes including INSERT ALL and INSTEAD OF, statement admission, procedural invocation and remaining prepared mutation orchestration together. SQL parses, resolves and compiles typed payloads. Engine owns authorization timing, locks, effects, retries, undo, commit, cancellation and receipts. Inspect callbacks for execution still hiding in SQL. Delete replaced dispatch and redundant hooks. Keep graph enforcement meaningful.
-2. Finish prepared execution. Replace recursive child copying and per-open folding in `frontend_compiler/program.rs` with compiled slot access. Preserve type conversion, short circuiting and diagnostic phase. Count actual parse, bind, lower, fold and copy work on 10,000 hits, skewed expressions, overlapping cursors and invalidations. Check changing LIMIT/OFFSET/FETCH values against sorted, direct, nested and prepared paths including null, negative, zero and overflow. Describe must never freeze a placeholder as zero.
-3. Reconcile receipts and metadata. Check mixed batch counts, failure prefix versus committed rows, retries, cancellation, nested transactions and generated keys for explicit, default, trigger and multi-row writes. Check key width and sign. Ensure vendor diagnostics preserve phase, origin and retry state. Verify both dictionaries and JDBC metadata. Address MySQL DATABASE()/USE DEFAULT with selected versus unselected schema, CURRENT_TIMESTAMP defaults, Oracle DROP TABLE CASCADE CONSTRAINTS PURGE and LOCK TABLE against concurrent writes including empty tables, rollback and upgrades. Review lock cost and savepoint behavior.
-4. Finish UUID integration. Keep extensions explicit and strict vendor behavior independently selectable. Check strictness in nested compilation, cache keys, JDBC and listeners. Exercise binary ordering, uniqueness, joins, foreign keys, binds, v4/v7, malformed inputs, native Java UUID and vendor BINARY(16)/RAW(16) mappings. Preserve vendor generator semantics.
-5. Complete [bindings](BINDINGS.md). Regenerate BoltFFI output for ABI 2. Check signatures and native packaging. Bound handles, cancellation and expiry across fetch/close, split UTF-8 and early release. Current chunking limits JNI transfers but still materializes a stored cell in Rust. Measure and close that memory gap. Verify schema provisioning, migration lock exclusion, both Hibernate dialects, Pageable and Oracle IDENTITY with enabled assertions. Remove residual duplication and temporary workarounds when their underlying defects are fixed.
-6. Converge once the broad changes are in place. Follow [verification cadence](AGENTS.md#verification-cadence). Review all lockfiles, graph and public exports, format changed code, run combined Rust suites, strict lint, wasm, FFI, native packaging, Maven and packaged app checks. Run targeted regressions for the new paths. Check successful reopen, malformed storage, migration and fault boundaries. Record exact revision and outstanding failures. A clean compiler alone cannot close this campaign.
+Complete. Execution ownership, prepared execution, receipts, locking, UUIDs, strict vendor sessions and the Java bindings. The specifications linked above hold the resulting contracts, and the suites `receipts`, `lock_table`, `work_counts`, `row_limits`, `long_statements` and `uuids` hold the behavior.
 
 ## Campaign 2. Native compatibility and interoperability
 
